@@ -4,15 +4,22 @@
 //! Any child process that may receive Vault environment values must route
 //! inherited stdout/stderr through `lpm_runner::child_io` (fast path when no
 //! masking patterns are active, PTY/pipe interposer when active). Direct
-//! `Stdio::inherit()` on output streams, `SandboxStdio::Inherit` on output
-//! streams, or unaudited `Command::status()` / `Command::spawn()` calls in
-//! `lpm-runner` fail this guard unless explicitly audited as non-Vault helpers.
+//! `Stdio::inherit()` / `Stdio::from(...)` on output streams,
+//! `SandboxStdio::Inherit` on output streams, or unaudited `Command::status()` /
+//! `Command::spawn()` / `CommandExt::exec()` / `env_access::spawn()` /
+//! `prepare_wait()` calls fail this guard unless explicitly audited as
+//! non-Vault helpers.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use syn::parse::Parse;
+use syn::punctuated::Punctuated;
 use syn::visit::Visit;
-use syn::{Attribute, Expr, ExprCall, ExprMethodCall, ExprPath, ImplItemFn, ItemFn, ItemMod};
+use syn::{
+    Attribute, Expr, ExprAssign, ExprCall, ExprField, ExprMethodCall, ExprPath, ExprStruct,
+    FieldValue, File, ImplItemFn, ItemFn, ItemMod, ItemUse, Member, Meta, Token, UseTree,
+};
 
 const AUDITED_OUTPUT_INHERIT_EXCEPTIONS: &[(&str, &str)] = &[
     // OS certificate trust-store installer (`security` / `sudo`), no Vault env.
@@ -27,6 +34,19 @@ const AUDITED_OUTPUT_INHERIT_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // Conversion from `SandboxStdio` enum (checked separately by `SandboxStdio::Inherit` rule).
     ("crates/lpm-sandbox/src/lib.rs", "from"),
+];
+
+const AUDITED_STDIO_FROM_OUTPUT_EXCEPTIONS: &[(&str, &str)] = &[
+    // OS certificate trust-store installer redirects stdout to stderr, no Vault env.
+    (
+        "crates/lpm-cert/src/trust.rs",
+        "run_interactive_trust_command",
+    ),
+    // Privileged proxy install helper redirects stdout to stderr, no Vault env.
+    (
+        "crates/lpm-cli/src/commands/proxy/proxy_platform.rs",
+        "run_checked_inherited",
+    ),
 ];
 
 const AUDITED_SANDBOX_STDIN_INHERIT_EXCEPTIONS: &[(&str, &str)] = &[
@@ -53,6 +73,112 @@ const AUDITED_RUNNER_SPAWN_EXCEPTIONS: &[(&str, &str)] = &[
     ),
 ];
 
+const AUDITED_ENV_ACCESS_SPAWN_EXCEPTIONS: &[(&str, &str)] = &[
+    // Piped/captured execution wrapper in `execution.rs` (stdout/stderr piped and masked).
+    ("crates/lpm-runner/src/execution.rs", "capture_in_session"),
+    // Piped dev-server launcher (`stdout(piped)`, `stderr(piped)`, masked via `ActiveStreamMasker`).
+    (
+        "crates/lpm-runner/src/shell.rs",
+        "spawn_shell_with_endpoint_using",
+    ),
+    // Piped tee launcher (`stdout(piped)`, `stderr(piped)`, masked via `ActiveStreamMasker`).
+    (
+        "crates/lpm-runner/src/shell.rs",
+        "spawn_shell_tee_with_reserved_stdout",
+    ),
+    // Piped capture launcher (`stdout(piped)`, `stderr(piped)`, masked via `ActiveStreamMasker`).
+    ("crates/lpm-runner/src/shell.rs", "spawn_command_capture"),
+    // Piped prefixed launcher (`stdout(piped)`, `stderr(piped)`, masked via `ActiveStreamMasker`).
+    ("crates/lpm-runner/src/shell.rs", "spawn_shell_prefixed"),
+];
+
+const AUDITED_PREPARE_WAIT_EXCEPTIONS: &[(&str, &str)] = &[
+    // Piped tee launcher (`stdout(piped)`, `stderr(piped)`, masked via `ActiveStreamMasker`).
+    (
+        "crates/lpm-runner/src/shell.rs",
+        "spawn_shell_tee_with_reserved_stdout",
+    ),
+    // Piped capture launcher (`stdout(piped)`, `stderr(piped)`, masked via `ActiveStreamMasker`).
+    ("crates/lpm-runner/src/shell.rs", "spawn_command_capture"),
+    // Piped prefixed launcher (`stdout(piped)`, `stderr(piped)`, masked via `ActiveStreamMasker`).
+    ("crates/lpm-runner/src/shell.rs", "spawn_shell_prefixed"),
+];
+
+const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
+    // External package manager delegation (`npm`/`pnpm`/`yarn`/`bun install`), no Vault env.
+    (
+        "crates/lpm-cli/src/commands/add/dependencies.rs",
+        "refresh_dependency_install",
+    ),
+    // `sudo` / platform elevation helper before Vault env loading.
+    ("crates/lpm-cli/src/elevation.rs", "run_platform_helper"),
+    // Nested package-manager shim runs INSIDE an already-interposed child process.
+    (
+        "crates/lpm-cli/src/commands/run/nested_pm.rs",
+        "exit_with_shim",
+    ),
+    // Opens local file/directory in OS file manager (`open`/`xdg-open`), no Vault env.
+    (
+        "crates/lpm-cli/src/commands/skills/dashboard.rs",
+        "reveal_in_file_manager",
+    ),
+    // Background detached update-check / helper spawn with null stdio, no Vault env.
+    (
+        "crates/lpm-cli/src/cli/helpers.rs",
+        "spawn_background_update_check",
+    ),
+    // Fire-and-forget OS `ps` probe for process tree cleanup (stdout piped), no Vault env.
+    (
+        "crates/lpm-cli/src/commands/rebuild/process_tree.rs",
+        "collect_unix_descendants",
+    ),
+    // Toolchain version probe with piped stdout and timeout, no Vault env.
+    (
+        "crates/lpm-cli/src/commands/rebuild/build_cache.rs",
+        "run_bounded_toolchain_probe",
+    ),
+    // Policy extension subprocess (piped stdio), no Vault env.
+    (
+        "crates/lpm-cli/src/commands/install/policy_extensions.rs",
+        "run_policy_extension",
+    ),
+    // `swift package-registry login`, no project Vault env.
+    (
+        "crates/lpm-cli/src/commands/swift_registry.rs",
+        "run_swift_login",
+    ),
+    // `swift --version` probe (`stdout(null)`, `stderr(null)`), no project Vault env.
+    (
+        "crates/lpm-cli/src/commands/swift_registry.rs",
+        "configure_project_scope",
+    ),
+    // Background proxy daemon launcher (stdio redirected to log files), no Vault env.
+    (
+        "crates/lpm-cli/src/commands/proxy/mod.rs",
+        "start_proxy_service",
+    ),
+    // Privileged proxy helper (`sudo`/`runas`), no Vault env.
+    (
+        "crates/lpm-cli/src/commands/proxy/proxy_platform.rs",
+        "run_checked_status",
+    ),
+    // Privileged `tee` helper writing root config files (`stdout(null)`), no Vault env.
+    (
+        "crates/lpm-cli/src/commands/proxy/root_fs.rs",
+        "stream_as_root",
+    ),
+    // OS native security approval helper (TouchID/Polkit/Hello), no Vault env.
+    (
+        "crates/lpm-cli/src/security_approval/native_auth.rs",
+        "run_native_auth_command",
+    ),
+    // Swift manifest parser subprocess (`swift package dump-package`), no Vault env.
+    (
+        "crates/lpm-cli/src/swift_manifest.rs",
+        "spawn_cancelable_command",
+    ),
+];
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -60,25 +186,61 @@ fn workspace_root() -> PathBuf {
         .expect("canonical workspace root")
 }
 
-fn collect_rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Collect production `.rs` files from every `crates/<pkg>/src/` directory.
+///
+/// Top-level `tests/`, `benches/`, `examples/`, and `fuzz/` directories live
+/// outside `src/` and are excluded by Cargo package layout. Within `src/`,
+/// files are ONLY excluded when their declaring parent module gates them with
+/// `#[cfg(test)]` (or `#[cfg(all(test, ...))]`), or the file itself starts with
+/// `#![cfg(test)]`.
+fn collect_crate_src_files(root: &Path) -> Vec<PathBuf> {
+    let crates_dir = root.join("crates");
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&crates_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let src_dir = entry.path().join("src");
+        if src_dir.is_dir() {
+            collect_rs_recursive(&src_dir, &mut out);
+        }
+    }
+    out.sort();
+    out
+}
+
+fn collect_rs_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if matches!(name, "target" | "tests" | "benches" | "examples" | "fuzz") {
-                continue;
-            }
-            collect_rust_sources(&path, out);
+            collect_rs_recursive(&path, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name == "test_support.rs" || name.ends_with("_tests.rs") {
-                continue;
-            }
             out.push(path);
         }
+    }
+}
+
+/// Evaluate whether a `syn::Meta` inside `#[cfg(...)]` is ONLY active when
+/// `cfg(test)` is enabled.
+///
+/// - `test` -> true
+/// - `all(a, b, ...)` -> true if ANY argument requires `test`
+/// - `any(a, b, ...)` -> true ONLY if non-empty and ALL arguments require `test`
+/// - `not(...)` -> false (`not(test)` is production!)
+/// - `k = v` -> false
+fn cfg_meta_requires_test(meta: &Meta) -> bool {
+    match meta {
+        Meta::Path(path) => path.is_ident("test"),
+        Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|args| args.iter().any(cfg_meta_requires_test)),
+        Meta::List(list) if list.path.is_ident("any") => list
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|args| !args.is_empty() && args.iter().all(cfg_meta_requires_test)),
+        Meta::List(_) | Meta::NameValue(_) => false,
     }
 }
 
@@ -91,21 +253,113 @@ fn is_test_only(attrs: &[Attribute]) -> bool {
             return false;
         }
         match &attr.meta {
-            syn::Meta::List(list) => {
-                let tokens = list.tokens.to_string();
-                tokens == "test" || tokens.starts_with("all(test") || tokens.contains(" test,")
-            }
+            Meta::List(list) => list
+                .parse_args_with(Meta::parse)
+                .is_ok_and(|inner| cfg_meta_requires_test(&inner)),
             _ => false,
         }
     })
 }
 
-fn path_ends_with(path: &syn::Path, suffix: &[&str]) -> bool {
-    let segs: Vec<String> = path
-        .segments
+fn mod_path_attr(attrs: &[Attribute]) -> Option<String> {
+    for attr in attrs {
+        if attr.path().is_ident("path")
+            && let Meta::NameValue(nv) = &attr.meta
+            && let Expr::Lit(lit) = &nv.value
+            && let syn::Lit::Str(s) = &lit.lit
+        {
+            return Some(s.value());
+        }
+    }
+    None
+}
+
+/// Collect candidate external module file/directory paths referenced by
+/// `#[cfg(test)] mod <name>;` items inside `file`.
+fn collect_cfg_test_external_mods(
+    source_path: &Path,
+    file: &File,
+    excluded_files: &mut HashSet<PathBuf>,
+    excluded_dirs: &mut HashSet<PathBuf>,
+) {
+    struct ModDeclCollector<'a> {
+        parent_dir: &'a Path,
+        stem_dir: Option<PathBuf>,
+        excluded_files: &'a mut HashSet<PathBuf>,
+        excluded_dirs: &'a mut HashSet<PathBuf>,
+    }
+
+    impl<'ast> Visit<'ast> for ModDeclCollector<'_> {
+        fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+            if node.content.is_none() && is_test_only(&node.attrs) {
+                if let Some(explicit) = mod_path_attr(&node.attrs) {
+                    let target = self.parent_dir.join(&explicit);
+                    if target.is_file() {
+                        self.excluded_files.insert(target);
+                    }
+                    if let Some(stem) = Path::new(&explicit).file_stem().and_then(|s| s.to_str()) {
+                        let subdir = self.parent_dir.join(stem);
+                        if subdir.is_dir() {
+                            self.excluded_dirs.insert(subdir);
+                        }
+                    }
+                } else {
+                    let name = node.ident.to_string();
+                    let mut bases = vec![self.parent_dir.to_path_buf()];
+                    if let Some(stem_dir) = &self.stem_dir {
+                        bases.push(stem_dir.clone());
+                    }
+                    for base in bases {
+                        let direct = base.join(format!("{name}.rs"));
+                        if direct.is_file() {
+                            self.excluded_files.insert(direct);
+                        }
+                        let subdir = base.join(&name);
+                        if subdir.is_dir() {
+                            self.excluded_dirs.insert(subdir);
+                        }
+                    }
+                }
+                return;
+            }
+            if is_test_only(&node.attrs) {
+                return;
+            }
+            syn::visit::visit_item_mod(self, node);
+        }
+    }
+
+    let Some(parent_dir) = source_path.parent() else {
+        return;
+    };
+    let file_name = source_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let stem_dir = if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
+        None
+    } else {
+        source_path.file_stem().map(|stem| parent_dir.join(stem))
+    };
+
+    let mut collector = ModDeclCollector {
+        parent_dir,
+        stem_dir,
+        excluded_files,
+        excluded_dirs,
+    };
+    collector.visit_file(file);
+}
+
+fn path_segments(path: &syn::Path) -> Vec<String> {
+    path.segments
         .iter()
         .map(|seg| seg.ident.to_string())
-        .collect();
+        .collect()
+}
+
+fn path_ends_with(path: &syn::Path, suffix: &[&str]) -> bool {
+    let segs = path_segments(path);
     if segs.len() < suffix.len() {
         return false;
     }
@@ -115,21 +369,273 @@ fn path_ends_with(path: &syn::Path, suffix: &[&str]) -> bool {
         .all(|(a, b)| a == b)
 }
 
-fn expr_is_stdio_inherit_call(expr: &Expr) -> bool {
-    let Expr::Call(ExprCall { func, .. }) = expr else {
-        return false;
-    };
-    let Expr::Path(ExprPath { path, .. }) = func.as_ref() else {
-        return false;
-    };
-    path_ends_with(path, &["Stdio", "inherit"])
+#[derive(Default)]
+struct ImportAliases {
+    stdio_types: HashSet<String>,
+    sandbox_stdio_types: HashSet<String>,
+    sandbox_inherit_idents: HashSet<String>,
+    command_types: HashSet<String>,
+    env_access_spawn_idents: HashSet<String>,
 }
 
-fn expr_is_sandbox_stdio_inherit(expr: &Expr) -> bool {
-    let Expr::Path(ExprPath { path, .. }) = expr else {
-        return false;
+impl ImportAliases {
+    fn new() -> Self {
+        let mut this = Self::default();
+        this.stdio_types.insert("Stdio".to_string());
+        this.sandbox_stdio_types.insert("SandboxStdio".to_string());
+        this.command_types.insert("Command".to_string());
+        this
+    }
+
+    fn record_use_tree(&mut self, prefix: &mut Vec<String>, tree: &UseTree) {
+        match tree {
+            UseTree::Path(p) => {
+                prefix.push(p.ident.to_string());
+                self.record_use_tree(prefix, &p.tree);
+                prefix.pop();
+            }
+            UseTree::Name(n) => {
+                let name = n.ident.to_string();
+                self.record_imported_path(prefix, &name, &name);
+            }
+            UseTree::Rename(r) => {
+                let orig = r.ident.to_string();
+                let alias = r.rename.to_string();
+                self.record_imported_path(prefix, &orig, &alias);
+            }
+            UseTree::Glob(_) => {
+                if prefix.last().map(String::as_str) == Some("SandboxStdio") {
+                    self.sandbox_inherit_idents.insert("Inherit".to_string());
+                }
+            }
+            UseTree::Group(g) => {
+                for item in &g.items {
+                    self.record_use_tree(prefix, item);
+                }
+            }
+        }
+    }
+
+    fn record_imported_path(&mut self, prefix: &[String], orig: &str, alias: &str) {
+        let last_prefix = prefix.last().map(String::as_str);
+        if orig == "Stdio" {
+            self.stdio_types.insert(alias.to_string());
+        } else if orig == "SandboxStdio" {
+            self.sandbox_stdio_types.insert(alias.to_string());
+        } else if orig == "Inherit" && last_prefix == Some("SandboxStdio") {
+            self.sandbox_inherit_idents.insert(alias.to_string());
+        } else if orig == "Command" && !prefix.iter().any(|s| s == "clap") {
+            self.command_types.insert(alias.to_string());
+        } else if orig == "spawn" && last_prefix == Some("env_access") {
+            self.env_access_spawn_idents.insert(alias.to_string());
+        }
+    }
+
+    fn path_is_env_access_spawn(&self, path: &syn::Path) -> bool {
+        let segs = path_segments(path);
+        if segs.len() == 1 {
+            return self.env_access_spawn_idents.contains(&segs[0]);
+        }
+        path_ends_with(path, &["env_access", "spawn"])
+    }
+
+    fn path_is_stdio_inherit(&self, path: &syn::Path) -> bool {
+        let segs = path_segments(path);
+        if segs.len() < 2 || segs.last().map(String::as_str) != Some("inherit") {
+            return false;
+        }
+        let ty = &segs[segs.len() - 2];
+        self.stdio_types.contains(ty)
+    }
+
+    fn path_is_stdio_from(&self, path: &syn::Path) -> bool {
+        let segs = path_segments(path);
+        if segs.len() < 2 || segs.last().map(String::as_str) != Some("from") {
+            return false;
+        }
+        let ty = &segs[segs.len() - 2];
+        self.stdio_types.contains(ty)
+    }
+
+    fn path_is_sandbox_stdio_inherit(&self, path: &syn::Path) -> bool {
+        let segs = path_segments(path);
+        if segs.len() == 1 {
+            return self.sandbox_inherit_idents.contains(&segs[0]);
+        }
+        if segs.len() >= 2 && segs.last().map(String::as_str) == Some("Inherit") {
+            let ty = &segs[segs.len() - 2];
+            return self.sandbox_stdio_types.contains(ty);
+        }
+        false
+    }
+
+    fn path_is_process_command_new(&self, path: &syn::Path) -> bool {
+        let segs = path_segments(path);
+        if segs.len() < 2 || segs.last().map(String::as_str) != Some("new") {
+            return false;
+        }
+        if segs.iter().any(|s| s == "clap") {
+            return false;
+        }
+        let ty = &segs[segs.len() - 2];
+        self.command_types.contains(ty)
+    }
+}
+
+fn expr_contains_stdio_from(expr: &Expr, aliases: &ImportAliases) -> bool {
+    struct Finder<'a> {
+        aliases: &'a ImportAliases,
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for Finder<'_> {
+        fn visit_expr_path(&mut self, node: &'ast ExprPath) {
+            if self.aliases.path_is_stdio_from(&node.path) {
+                self.found = true;
+            }
+            syn::visit::visit_expr_path(self, node);
+        }
+    }
+    let mut finder = Finder {
+        aliases,
+        found: false,
     };
-    path_ends_with(path, &["SandboxStdio", "Inherit"])
+    finder.visit_expr(expr);
+    finder.found
+}
+
+fn expr_contains_sandbox_inherit(expr: &Expr, aliases: &ImportAliases) -> bool {
+    struct Finder<'a> {
+        aliases: &'a ImportAliases,
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for Finder<'_> {
+        fn visit_expr_path(&mut self, node: &'ast ExprPath) {
+            if self.aliases.path_is_sandbox_stdio_inherit(&node.path) {
+                self.found = true;
+            }
+            syn::visit::visit_expr_path(self, node);
+        }
+    }
+    let mut finder = Finder {
+        aliases,
+        found: false,
+    };
+    finder.visit_expr(expr);
+    finder.found
+}
+
+fn expr_looks_like_process_command(
+    expr: &Expr,
+    aliases: &ImportAliases,
+    command_vars: &HashSet<String>,
+) -> bool {
+    match expr {
+        Expr::Path(ep) => {
+            let segs = path_segments(&ep.path);
+            segs.len() == 1 && command_vars.contains(&segs[0])
+        }
+        Expr::Reference(r) => expr_looks_like_process_command(&r.expr, aliases, command_vars),
+        Expr::Paren(p) => expr_looks_like_process_command(&p.expr, aliases, command_vars),
+        Expr::Group(g) => expr_looks_like_process_command(&g.expr, aliases, command_vars),
+        Expr::Call(call) => {
+            if let Expr::Path(ep) = call.func.as_ref() {
+                aliases.path_is_process_command_new(&ep.path)
+            } else {
+                false
+            }
+        }
+        Expr::MethodCall(mc) => {
+            let method = mc.method.to_string();
+            if matches!(
+                method.as_str(),
+                "arg"
+                    | "args"
+                    | "env"
+                    | "envs"
+                    | "env_clear"
+                    | "env_remove"
+                    | "current_dir"
+                    | "stdin"
+                    | "stdout"
+                    | "stderr"
+                    | "arg0"
+                    | "process_group"
+                    | "creation_flags"
+            ) {
+                true
+            } else {
+                expr_looks_like_process_command(&mc.receiver, aliases, command_vars)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn type_looks_like_process_command(ty: &syn::Type, aliases: &ImportAliases) -> bool {
+    match ty {
+        syn::Type::Reference(r) => type_looks_like_process_command(&r.elem, aliases),
+        syn::Type::Group(g) => type_looks_like_process_command(&g.elem, aliases),
+        syn::Type::Paren(p) => type_looks_like_process_command(&p.elem, aliases),
+        syn::Type::Path(tp) => {
+            let segs = path_segments(&tp.path);
+            if segs.iter().any(|s| s == "clap") {
+                return false;
+            }
+            segs.last()
+                .is_some_and(|last| aliases.command_types.contains(last))
+        }
+        _ => false,
+    }
+}
+
+fn collect_function_command_vars(
+    sig: &syn::Signature,
+    block: &syn::Block,
+    aliases: &ImportAliases,
+) -> HashSet<String> {
+    let mut vars = HashSet::new();
+    for input in &sig.inputs {
+        if let syn::FnArg::Typed(pat_ty) = input
+            && type_looks_like_process_command(&pat_ty.ty, aliases)
+            && let syn::Pat::Ident(pi) = pat_ty.pat.as_ref()
+        {
+            vars.insert(pi.ident.to_string());
+        }
+    }
+
+    struct LocalCommandCollector<'a> {
+        aliases: &'a ImportAliases,
+        vars: &'a mut HashSet<String>,
+    }
+    impl<'ast> Visit<'ast> for LocalCommandCollector<'_> {
+        fn visit_local(&mut self, node: &'ast syn::Local) {
+            if let Some(init) = &node.init
+                && expr_looks_like_process_command(&init.expr, self.aliases, self.vars)
+            {
+                let ident = match &node.pat {
+                    syn::Pat::Ident(pi) => Some(pi.ident.to_string()),
+                    syn::Pat::Type(pt) => {
+                        if let syn::Pat::Ident(pi) = pt.pat.as_ref() {
+                            Some(pi.ident.to_string())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(name) = ident {
+                    self.vars.insert(name);
+                }
+            }
+            syn::visit::visit_local(self, node);
+        }
+    }
+    let mut collector = LocalCommandCollector {
+        aliases,
+        vars: &mut vars,
+    };
+    collector.visit_block(block);
+    vars
 }
 
 struct ChildIoAudit {
@@ -137,19 +643,53 @@ struct ChildIoAudit {
     in_child_io: bool,
     in_sandbox: bool,
     in_runner: bool,
+    in_cli: bool,
+    in_stdin_arg_depth: usize,
     current_function: Option<String>,
+    aliases: ImportAliases,
+    command_vars: HashSet<String>,
     violations: Vec<String>,
     matched_output_exceptions: HashSet<(&'static str, &'static str)>,
+    matched_stdio_from_exceptions: HashSet<(&'static str, &'static str)>,
     matched_sandbox_exceptions: HashSet<(&'static str, &'static str)>,
     matched_spawn_exceptions: HashSet<(&'static str, &'static str)>,
+    matched_env_access_exceptions: HashSet<(&'static str, &'static str)>,
+    matched_prepare_wait_exceptions: HashSet<(&'static str, &'static str)>,
+    matched_cli_command_exceptions: HashSet<(&'static str, &'static str)>,
 }
 
 impl ChildIoAudit {
+    fn new(relative: String) -> Self {
+        Self {
+            in_child_io: relative.starts_with("crates/lpm-runner/src/child_io/"),
+            in_sandbox: relative.starts_with("crates/lpm-sandbox/src/"),
+            in_runner: relative.starts_with("crates/lpm-runner/src/"),
+            in_cli: relative.starts_with("crates/lpm-cli/src/"),
+            relative,
+            in_stdin_arg_depth: 0,
+            current_function: None,
+            aliases: ImportAliases::new(),
+            command_vars: HashSet::new(),
+            violations: Vec::new(),
+            matched_output_exceptions: HashSet::new(),
+            matched_stdio_from_exceptions: HashSet::new(),
+            matched_sandbox_exceptions: HashSet::new(),
+            matched_spawn_exceptions: HashSet::new(),
+            matched_env_access_exceptions: HashSet::new(),
+            matched_prepare_wait_exceptions: HashSet::new(),
+            matched_cli_command_exceptions: HashSet::new(),
+        }
+    }
+
+    fn func_name(&self) -> &str {
+        self.current_function.as_deref().unwrap_or("<module>")
+    }
+
     fn check_output_inherit(&mut self, context: &str) {
         if self.in_child_io {
             return;
         }
-        let func = self.current_function.as_deref().unwrap_or("<module>");
+        let func = self.func_name();
         if let Some(&entry) = AUDITED_OUTPUT_INHERIT_EXCEPTIONS
             .iter()
             .find(|&&(file, name)| file == self.relative && name == func)
@@ -163,11 +703,37 @@ impl ChildIoAudit {
         ));
     }
 
+    fn check_stdio_from_output(&mut self, stream: &str) {
+        if self.in_child_io || self.in_sandbox {
+            return;
+        }
+        let func = self.func_name();
+        if let Some(&entry) = AUDITED_STDIO_FROM_OUTPUT_EXCEPTIONS
+            .iter()
+            .find(|&&(file, name)| file == self.relative && name == func)
+        {
+            self.matched_stdio_from_exceptions.insert(entry);
+            return;
+        }
+        self.violations.push(format!(
+            "{}::{func}: unaudited `.{stream}(Stdio::from(...))` outside crates/lpm-runner/src/child_io/",
+            self.relative
+        ));
+    }
+
+    fn check_sandbox_output_inherit(&mut self, field: &str) {
+        let func = self.func_name();
+        self.violations.push(format!(
+            "{}::{func}: forbidden `SandboxStdio::Inherit` on `{field}` (only stdin may inherit)",
+            self.relative
+        ));
+    }
+
     fn check_sandbox_inherit(&mut self) {
         if self.in_sandbox {
             return;
         }
-        let func = self.current_function.as_deref().unwrap_or("<module>");
+        let func = self.func_name();
         if let Some(&entry) = AUDITED_SANDBOX_STDIN_INHERIT_EXCEPTIONS
             .iter()
             .find(|&&(file, name)| file == self.relative && name == func)
@@ -185,7 +751,7 @@ impl ChildIoAudit {
         if !self.in_runner || self.in_child_io {
             return;
         }
-        let func = self.current_function.as_deref().unwrap_or("<module>");
+        let func = self.func_name();
         if method == "spawn"
             && let Some(&entry) = AUDITED_RUNNER_SPAWN_EXCEPTIONS
                 .iter()
@@ -199,11 +765,85 @@ impl ChildIoAudit {
             self.relative
         ));
     }
+
+    fn check_env_access_spawn(&mut self) {
+        if !self.in_runner || self.in_child_io {
+            return;
+        }
+        let func = self.func_name();
+        if let Some(&entry) = AUDITED_ENV_ACCESS_SPAWN_EXCEPTIONS
+            .iter()
+            .find(|&&(file, name)| file == self.relative && name == func)
+        {
+            self.matched_env_access_exceptions.insert(entry);
+            return;
+        }
+        self.violations.push(format!(
+            "{}::{func}: unaudited `env_access::spawn` in lpm-runner — route foreground commands through `lpm_runner::child_io`",
+            self.relative
+        ));
+    }
+
+    fn check_prepare_wait(&mut self) {
+        if !self.in_runner || self.in_child_io {
+            return;
+        }
+        let func = self.func_name();
+        if let Some(&entry) = AUDITED_PREPARE_WAIT_EXCEPTIONS
+            .iter()
+            .find(|&&(file, name)| file == self.relative && name == func)
+        {
+            self.matched_prepare_wait_exceptions.insert(entry);
+            return;
+        }
+        self.violations.push(format!(
+            "{}::{func}: unaudited `.prepare_wait()` in lpm-runner — route foreground commands through `lpm_runner::child_io`",
+            self.relative
+        ));
+    }
+
+    fn check_cli_command_launch(&mut self, op: &str) {
+        if !self.in_cli {
+            return;
+        }
+        let func = self.func_name();
+        if let Some(&entry) = AUDITED_CLI_COMMAND_EXCEPTIONS
+            .iter()
+            .find(|&&(file, name)| file == self.relative && name == func)
+        {
+            self.matched_cli_command_exceptions.insert(entry);
+            return;
+        }
+        self.violations.push(format!(
+            "{}::{func}: unaudited `{op}` in lpm-cli — verify non-Vault or route through `lpm_runner::child_io`",
+            self.relative
+        ));
+    }
+
+    fn visit_function_body(&mut self, name: String, sig: &syn::Signature, block: &syn::Block) {
+        let prev_fn = self.current_function.replace(name);
+        let prev_vars = std::mem::replace(
+            &mut self.command_vars,
+            collect_function_command_vars(sig, block, &self.aliases),
+        );
+        self.visit_block(block);
+        self.command_vars = prev_vars;
+        self.current_function = prev_fn;
+    }
 }
 
 impl<'ast> Visit<'ast> for ChildIoAudit {
+    fn visit_item_use(&mut self, node: &'ast ItemUse) {
+        if is_test_only(&node.attrs) {
+            return;
+        }
+        let mut prefix = Vec::new();
+        self.aliases.record_use_tree(&mut prefix, &node.tree);
+        syn::visit::visit_item_use(self, node);
+    }
+
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
-        if is_test_only(&node.attrs) || node.ident == "tests" {
+        if is_test_only(&node.attrs) {
             return;
         }
         syn::visit::visit_item_mod(self, node);
@@ -213,78 +853,151 @@ impl<'ast> Visit<'ast> for ChildIoAudit {
         if is_test_only(&node.attrs) {
             return;
         }
-        let prev = self.current_function.replace(node.sig.ident.to_string());
-        syn::visit::visit_item_fn(self, node);
-        self.current_function = prev;
+        // Record any function-scoped `use` items before collecting command vars.
+        for stmt in &node.block.stmts {
+            if let syn::Stmt::Item(syn::Item::Use(u)) = stmt {
+                let mut prefix = Vec::new();
+                self.aliases.record_use_tree(&mut prefix, &u.tree);
+            }
+        }
+        self.visit_function_body(node.sig.ident.to_string(), &node.sig, &node.block);
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
         if is_test_only(&node.attrs) {
             return;
         }
-        let prev = self.current_function.replace(node.sig.ident.to_string());
-        syn::visit::visit_impl_item_fn(self, node);
-        self.current_function = prev;
+        for stmt in &node.block.stmts {
+            if let syn::Stmt::Item(syn::Item::Use(u)) = stmt {
+                let mut prefix = Vec::new();
+                self.aliases.record_use_tree(&mut prefix, &u.tree);
+            }
+        }
+        self.visit_function_body(node.sig.ident.to_string(), &node.sig, &node.block);
+    }
+
+    fn visit_expr_assign(&mut self, node: &'ast ExprAssign) {
+        if let Expr::Field(ExprField {
+            member: Member::Named(ident),
+            ..
+        }) = node.left.as_ref()
+            && matches!(ident.to_string().as_str(), "stdout" | "stderr")
+            && expr_contains_sandbox_inherit(&node.right, &self.aliases)
+        {
+            self.check_sandbox_output_inherit(&ident.to_string());
+            self.visit_expr(&node.left);
+            return;
+        }
+        syn::visit::visit_expr_assign(self, node);
+    }
+
+    fn visit_expr_struct(&mut self, node: &'ast ExprStruct) {
+        if path_ends_with(&node.path, &["SandboxedCommand"]) {
+            for FieldValue { member, expr, .. } in &node.fields {
+                if let Member::Named(ident) = member
+                    && matches!(ident.to_string().as_str(), "stdout" | "stderr")
+                    && expr_contains_sandbox_inherit(expr, &self.aliases)
+                {
+                    self.check_sandbox_output_inherit(&ident.to_string());
+                }
+            }
+        }
+        syn::visit::visit_expr_struct(self, node);
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
         let method = node.method.to_string();
 
         // `.stdin(Stdio::inherit())` is allowed on piped-output commands, so
-        // skip descending into its `Stdio::inherit()` argument while still
-        // visiting the receiver chain (which may contain `.stdout(...)`).
-        if method == "stdin" && node.args.len() == 1 && expr_is_stdio_inherit_call(&node.args[0]) {
+        // allow `Stdio::inherit()` directly inside the `.stdin(...)` argument
+        // while still visiting the receiver chain.
+        if method == "stdin" && node.args.len() == 1 {
             self.visit_expr(&node.receiver);
+            self.in_stdin_arg_depth += 1;
+            self.visit_expr(&node.args[0]);
+            self.in_stdin_arg_depth -= 1;
             return;
         }
 
-        if matches!(method.as_str(), "stdout" | "stderr")
-            && node.args.len() == 1
-            && expr_is_stdio_inherit_call(&node.args[0])
-        {
-            self.check_output_inherit(&format!(".{method}(Stdio::inherit())"));
-            self.visit_expr(&node.receiver);
-            return;
+        if matches!(method.as_str(), "stdout" | "stderr") && node.args.len() == 1 {
+            if expr_contains_stdio_from(&node.args[0], &self.aliases) {
+                self.check_stdio_from_output(&method);
+            }
+            if let Expr::Call(ExprCall { func, .. }) = &node.args[0]
+                && let Expr::Path(ExprPath { path, .. }) = func.as_ref()
+                && self.aliases.path_is_stdio_inherit(path)
+            {
+                self.check_output_inherit(&format!(".{method}(Stdio::inherit())"));
+                self.visit_expr(&node.receiver);
+                return;
+            }
         }
 
-        if self.in_runner && matches!(method.as_str(), "status" | "spawn") && node.args.is_empty() {
-            self.check_runner_spawn_or_status(&method);
+        if self.in_runner {
+            if matches!(method.as_str(), "status" | "spawn" | "exec") && node.args.is_empty() {
+                self.check_runner_spawn_or_status(&method);
+            }
+            if method == "prepare_wait" && node.args.is_empty() {
+                self.check_prepare_wait();
+            }
+        }
+
+        if self.in_cli && node.args.is_empty() {
+            if matches!(method.as_str(), "spawn" | "exec") {
+                self.check_cli_command_launch(&format!(".{method}()"));
+            } else if method == "status"
+                && expr_looks_like_process_command(
+                    &node.receiver,
+                    &self.aliases,
+                    &self.command_vars,
+                )
+            {
+                self.check_cli_command_launch(".status()");
+            }
         }
 
         syn::visit::visit_expr_method_call(self, node);
     }
 
-    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
-        // Catch any bare `Stdio::inherit()` not directly inside `.stdin(...)`
-        // (prevents smuggling `let s = Stdio::inherit(); cmd.stdout(s);`).
-        if let Expr::Path(ExprPath { path, .. }) = node.func.as_ref()
-            && path_ends_with(path, &["Stdio", "inherit"])
-        {
-            self.check_output_inherit("Stdio::inherit()");
+    fn visit_expr_path(&mut self, node: &'ast ExprPath) {
+        // Catch any `Stdio::inherit` reference (direct call, aliased type, or
+        // function-pointer value like `let f = Stdio::inherit;`) outside a
+        // `.stdin(...)` argument.
+        if self.aliases.path_is_stdio_inherit(&node.path) && self.in_stdin_arg_depth == 0 {
+            self.check_output_inherit("Stdio::inherit");
         }
-        syn::visit::visit_expr_call(self, node);
-    }
-
-    fn visit_expr(&mut self, node: &'ast Expr) {
-        if expr_is_sandbox_stdio_inherit(node) {
+        if self.aliases.path_is_sandbox_stdio_inherit(&node.path) {
             self.check_sandbox_inherit();
-            return;
         }
-        syn::visit::visit_expr(self, node);
+        if self.in_runner && self.aliases.path_is_env_access_spawn(&node.path) {
+            self.check_env_access_spawn();
+        }
+        if path_ends_with(&node.path, &["CommandExt", "exec"]) {
+            if self.in_runner {
+                self.check_runner_spawn_or_status("CommandExt::exec");
+            } else if self.in_cli {
+                self.check_cli_command_launch("CommandExt::exec");
+            }
+        }
+        syn::visit::visit_expr_path(self, node);
     }
+}
+
+fn audit_snippet(relative: &str, source: &str) -> Vec<String> {
+    let parsed = syn::parse_file(source).expect("snippet parses");
+    let mut audit = ChildIoAudit::new(relative.to_string());
+    audit.visit_file(&parsed);
+    audit.violations
 }
 
 #[test]
 fn direct_inherited_stdio_is_banned_outside_child_io() {
     let root = workspace_root();
-    let mut files = Vec::new();
-    collect_rust_sources(&root.join("crates"), &mut files);
-    files.sort();
+    let files = collect_crate_src_files(&root);
 
-    let mut violations = Vec::new();
-    let mut matched_output = HashSet::new();
-    let mut matched_sandbox = HashSet::new();
-    let mut matched_spawn = HashSet::new();
+    let mut parsed_files: Vec<(PathBuf, File)> = Vec::with_capacity(files.len());
+    let mut excluded_files: HashSet<PathBuf> = HashSet::new();
+    let mut excluded_dirs: HashSet<PathBuf> = HashSet::new();
 
     for path in files {
         let relative = path
@@ -296,28 +1009,48 @@ fn direct_inherited_stdio_is_banned_outside_child_io() {
             .unwrap_or_else(|err| panic!("failed to read {relative}: {err}"));
         let parsed = syn::parse_file(&source)
             .unwrap_or_else(|err| panic!("failed to parse {relative}: {err}"));
+        if is_test_only(&parsed.attrs) {
+            excluded_files.insert(path.clone());
+        } else {
+            collect_cfg_test_external_mods(&path, &parsed, &mut excluded_files, &mut excluded_dirs);
+        }
+        parsed_files.push((path, parsed));
+    }
 
-        let mut audit = ChildIoAudit {
-            in_child_io: relative.starts_with("crates/lpm-runner/src/child_io/"),
-            in_sandbox: relative.starts_with("crates/lpm-sandbox/src/"),
-            in_runner: relative.starts_with("crates/lpm-runner/src/"),
-            relative,
-            current_function: None,
-            violations: Vec::new(),
-            matched_output_exceptions: HashSet::new(),
-            matched_sandbox_exceptions: HashSet::new(),
-            matched_spawn_exceptions: HashSet::new(),
-        };
+    let mut violations = Vec::new();
+    let mut matched_output = HashSet::new();
+    let mut matched_stdio_from = HashSet::new();
+    let mut matched_sandbox = HashSet::new();
+    let mut matched_spawn = HashSet::new();
+    let mut matched_env_access = HashSet::new();
+    let mut matched_prepare_wait = HashSet::new();
+    let mut matched_cli_command = HashSet::new();
+
+    for (path, parsed) in parsed_files {
+        if excluded_files.contains(&path) || excluded_dirs.iter().any(|dir| path.starts_with(dir)) {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(&root)
+            .expect("under workspace root")
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let mut audit = ChildIoAudit::new(relative);
         audit.visit_file(&parsed);
         violations.extend(audit.violations);
         matched_output.extend(audit.matched_output_exceptions);
+        matched_stdio_from.extend(audit.matched_stdio_from_exceptions);
         matched_sandbox.extend(audit.matched_sandbox_exceptions);
         matched_spawn.extend(audit.matched_spawn_exceptions);
+        matched_env_access.extend(audit.matched_env_access_exceptions);
+        matched_prepare_wait.extend(audit.matched_prepare_wait_exceptions);
+        matched_cli_command.extend(audit.matched_cli_command_exceptions);
     }
 
     assert!(
         violations.is_empty(),
-        "Direct inherited-stdio / unaudited runner spawn violations:\n{}",
+        "Direct inherited-stdio / unaudited command launch violations:\n{}",
         violations.join("\n")
     );
 
@@ -325,6 +1058,12 @@ fn direct_inherited_stdio_is_banned_outside_child_io() {
         assert!(
             matched_output.contains(&entry),
             "Stale output-inherit exception in child_io_guard: {entry:?}"
+        );
+    }
+    for &entry in AUDITED_STDIO_FROM_OUTPUT_EXCEPTIONS {
+        assert!(
+            matched_stdio_from.contains(&entry),
+            "Stale stdio-from output exception in child_io_guard: {entry:?}"
         );
     }
     for &entry in AUDITED_SANDBOX_STDIN_INHERIT_EXCEPTIONS {
@@ -339,4 +1078,201 @@ fn direct_inherited_stdio_is_banned_outside_child_io() {
             "Stale runner-spawn exception in child_io_guard: {entry:?}"
         );
     }
+    for &entry in AUDITED_ENV_ACCESS_SPAWN_EXCEPTIONS {
+        assert!(
+            matched_env_access.contains(&entry),
+            "Stale env_access::spawn exception in child_io_guard: {entry:?}"
+        );
+    }
+    for &entry in AUDITED_PREPARE_WAIT_EXCEPTIONS {
+        assert!(
+            matched_prepare_wait.contains(&entry),
+            "Stale prepare_wait exception in child_io_guard: {entry:?}"
+        );
+    }
+    for &entry in AUDITED_CLI_COMMAND_EXCEPTIONS {
+        assert!(
+            matched_cli_command.contains(&entry),
+            "Stale cli-command exception in child_io_guard: {entry:?}"
+        );
+    }
+}
+
+#[test]
+fn guard_catches_stdio_aliases_function_pointers_and_stdio_from() {
+    let aliased = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        use std::process::Stdio as S;
+        fn launch(cmd: &mut std::process::Command) {
+            cmd.stdout(S::inherit());
+        }
+        "#,
+    );
+    assert!(!aliased.is_empty(), "must catch aliased Stdio::inherit");
+
+    let fn_ptr = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        use std::process::Stdio;
+        fn launch(cmd: &mut std::process::Command) {
+            let f = Stdio::inherit;
+            cmd.stdout(f());
+        }
+        "#,
+    );
+    assert!(
+        !fn_ptr.is_empty(),
+        "must catch function-pointer Stdio::inherit"
+    );
+
+    let stdio_from = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        use std::process::Stdio;
+        fn launch(cmd: &mut std::process::Command) {
+            cmd.stdout(Stdio::from(std::io::stderr()));
+        }
+        "#,
+    );
+    assert!(
+        !stdio_from.is_empty(),
+        "must catch .stdout(Stdio::from(...))"
+    );
+}
+
+#[test]
+fn guard_handles_cfg_boolean_algebra_and_non_test_mod_tests() {
+    let any_cfg = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        use std::process::Stdio;
+        #[cfg(any(test, unix))]
+        fn active_in_prod(cmd: &mut std::process::Command) {
+            cmd.stdout(Stdio::inherit());
+        }
+        "#,
+    );
+    assert!(
+        !any_cfg.is_empty(),
+        "#[cfg(any(test, unix))] is active in production and must be audited"
+    );
+
+    let bare_mod_tests = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        mod tests {
+            use std::process::Stdio;
+            fn active_in_prod(cmd: &mut std::process::Command) {
+                cmd.stdout(Stdio::inherit());
+            }
+        }
+        "#,
+    );
+    assert!(
+        !bare_mod_tests.is_empty(),
+        "mod tests without #[cfg(test)] is compiled in production and must be audited"
+    );
+
+    let real_cfg_test = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        #[cfg(all(unix, test))]
+        fn only_in_test(cmd: &mut std::process::Command) {
+            cmd.stdout(std::process::Stdio::inherit());
+        }
+        "#,
+    );
+    assert!(
+        real_cfg_test.is_empty(),
+        "#[cfg(all(unix, test))] must be skipped: {real_cfg_test:?}"
+    );
+}
+
+#[test]
+fn guard_catches_sandbox_output_inherit_and_aliases() {
+    let execute_phase_output = audit_snippet(
+        "crates/lpm-cli/src/commands/rebuild/script_execution.rs",
+        r#"
+        use lpm_sandbox::{SandboxStdio, SandboxedCommand};
+        fn execute_phase(sbcmd: &mut SandboxedCommand) {
+            sbcmd.stdout = SandboxStdio::Inherit;
+        }
+        "#,
+    );
+    assert!(
+        !execute_phase_output.is_empty(),
+        "must reject sbcmd.stdout = SandboxStdio::Inherit even inside execute_phase"
+    );
+
+    let aliased_variant = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        use lpm_sandbox::SandboxStdio::Inherit as I;
+        fn sneak() -> lpm_sandbox::SandboxStdio {
+            I
+        }
+        "#,
+    );
+    assert!(
+        !aliased_variant.is_empty(),
+        "must catch aliased SandboxStdio::Inherit"
+    );
+}
+
+#[test]
+fn guard_catches_cli_status_exec_and_runner_chokepoint_bypasses() {
+    let cli_status = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        use std::process::Command;
+        fn sneak() {
+            let _ = Command::new("sh").arg("-c").arg("echo $SECRET").status();
+        }
+        "#,
+    );
+    assert!(
+        !cli_status.is_empty(),
+        "must catch Command::new(...).status() in lpm-cli"
+    );
+
+    let cli_exec = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        use std::os::unix::process::CommandExt;
+        fn sneak(mut cmd: std::process::Command) {
+            let _ = CommandExt::exec(&mut cmd);
+        }
+        "#,
+    );
+    assert!(
+        !cli_exec.is_empty(),
+        "must catch CommandExt::exec in lpm-cli"
+    );
+
+    let runner_env_access = audit_snippet(
+        "crates/lpm-runner/src/fake.rs",
+        r#"
+        fn sneak(cmd: &mut std::process::Command) {
+            let _ = crate::env_access::spawn(cmd);
+        }
+        "#,
+    );
+    assert!(
+        !runner_env_access.is_empty(),
+        "must catch unaudited env_access::spawn in lpm-runner"
+    );
+
+    let runner_prepare_wait = audit_snippet(
+        "crates/lpm-runner/src/fake.rs",
+        r#"
+        fn sneak(signals: &crate::execution::ExecutionSignals) {
+            let _ = signals.prepare_wait();
+        }
+        "#,
+    );
+    assert!(
+        !runner_prepare_wait.is_empty(),
+        "must catch unaudited prepare_wait() in lpm-runner"
+    );
 }

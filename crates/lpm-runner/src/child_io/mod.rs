@@ -6,15 +6,26 @@
 //! by a session-leader shim (`setsid` + `TIOCSCTTY`), non-terminals get pipes,
 //! and stdout/stderr sharing the same underlying file share one pipe to
 //! preserve exact ordering.
+//!
+//! Contract for callers passing `&mut Command`: `child_io` owns the child's
+//! stdio configuration (`stdin`/`stdout`/`stderr`). On Unix PTY mode the
+//! session-leader shim re-executes via `execve` from `Command`'s program, args,
+//! envs, and current_dir (plus optional `arg0`), so callers must not rely on
+//! `pre_exec`, `process_group`, `env_clear`, or `uid`/`gid` on commands routed
+//! through `child_io`.
 
 use std::ffi::OsStr;
 use std::process::{Command, ExitStatus};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use lpm_common::LpmError;
-use lpm_common::secret_mask::{ActiveStreamMasker, MIN_PATTERN_BYTES, PatternSet, Release};
+use lpm_common::secret_mask::PatternSet;
+#[cfg(unix)]
+use lpm_common::secret_mask::{ActiveStreamMasker, MIN_PATTERN_BYTES, Release};
 
 use crate::execution::ExecutionSignals;
 
@@ -31,7 +42,11 @@ mod unix;
 /// services well inside the memory budget while maintaining full pipe speed).
 pub(crate) const READ_BUF_BYTES: usize = 16 * 1024;
 
-/// Idle flush timers for non-terminal (pipe) and terminal (pty) output streams.
+/// Initial masker capacity (`READ_BUF_BYTES` + hold headroom) so the first
+/// full read with retained context does not reallocate.
+pub(crate) const MASKER_INITIAL_CAPACITY: usize = READ_BUF_BYTES + 1024;
+
+/// Idle flush and post-exit drain timers for mirrored output streams.
 #[derive(Clone, Copy, Debug)]
 pub struct InterposerTimers {
     /// Pipe idle flush when the active partial match is shorter than 4 bytes.
@@ -46,6 +61,9 @@ pub struct InterposerTimers {
     pub typing_window: Duration,
     /// Maximum silence to drain remaining child output after the child exits.
     pub post_exit_drain: Duration,
+    /// Hard wall-clock cap on post-exit drain so a chattering detached
+    /// descendant cannot keep LPM alive indefinitely.
+    pub post_exit_max_drain: Duration,
 }
 
 impl Default for InterposerTimers {
@@ -57,6 +75,7 @@ impl Default for InterposerTimers {
             term_idle: Duration::from_millis(250),
             typing_window: Duration::from_millis(100),
             post_exit_drain: Duration::from_millis(250),
+            post_exit_max_drain: Duration::from_secs(2),
         }
     }
 }
@@ -105,6 +124,27 @@ impl StopControl<'_> {
             Self::Flag(_) => Ok(fallback_status),
         }
     }
+
+    /// Status returned when cancellation is already active before spawning.
+    pub(crate) fn pre_spawn_stopped_result(&self) -> Result<ExitStatus, LpmError> {
+        match self {
+            Self::Signals(signals) => {
+                signals.check()?;
+                Err(LpmError::ExitCode(143))
+            }
+            Self::Flag(_) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    Ok(ExitStatus::from_raw(libc::SIGTERM))
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(LpmError::ExitCode(143))
+                }
+            }
+        }
+    }
 }
 
 /// Restores outer terminal raw mode from the process panic hook before any
@@ -129,15 +169,15 @@ pub fn run_with_signals(
     if !lpm_common::secret_mask::has_active_patterns() {
         return run_inherited_fast_path_with_signals(command, signals);
     }
-    let snapshot = lpm_common::secret_mask::active_pattern_snapshot();
-    if snapshot.is_empty() {
+    let merged = lpm_common::secret_mask::active_merged_pattern_set();
+    if merged.is_empty() {
         return run_inherited_fast_path_with_signals(command, signals);
     }
     let options = ChildIoOptions {
         arg0,
         timers: InterposerTimers::default(),
     };
-    run_interposed(command, &snapshot, StopControl::Signals(signals), options)
+    run_interposed(command, merged, StopControl::Signals(signals), options)
 }
 
 /// Runs `command` in the foreground with cancellation polled via
@@ -151,35 +191,30 @@ pub fn run_cancellable(
     if !lpm_common::secret_mask::has_active_patterns() {
         return run_inherited_fast_path_cancellable(command, stop_requested);
     }
-    let snapshot = lpm_common::secret_mask::active_pattern_snapshot();
-    if snapshot.is_empty() {
+    let merged = lpm_common::secret_mask::active_merged_pattern_set();
+    if merged.is_empty() {
         return run_inherited_fast_path_cancellable(command, stop_requested);
     }
     let options = ChildIoOptions {
         arg0,
         timers: InterposerTimers::default(),
     };
-    run_interposed(
-        command,
-        &snapshot,
-        StopControl::Flag(stop_requested),
-        options,
-    )
+    run_interposed(command, merged, StopControl::Flag(stop_requested), options)
 }
 
-/// Runs `command` through the interposer with an explicit pattern set and
-/// options (used by tests and callers holding an explicit pattern snapshot).
+/// Runs `command` through the interposer with an explicit pattern slice
+/// (merged into a single union automaton when multiple sets are provided).
 pub fn run_with_patterns(
     command: &mut Command,
     patterns: &[Arc<PatternSet>],
     signals: &ExecutionSignals,
     options: ChildIoOptions<'_>,
 ) -> Result<ExitStatus, LpmError> {
-    let has_non_empty = patterns.iter().any(|set| !set.is_empty());
-    if !has_non_empty {
+    let merged = PatternSet::merge(patterns);
+    if merged.is_empty() {
         return run_inherited_fast_path_with_signals(command, signals);
     }
-    run_interposed(command, patterns, StopControl::Signals(signals), options)
+    run_interposed(command, merged, StopControl::Signals(signals), options)
 }
 
 fn run_inherited_fast_path_with_signals(
@@ -200,6 +235,9 @@ fn run_inherited_fast_path_cancellable(
     command: &mut Command,
     stop_requested: &AtomicBool,
 ) -> Result<ExitStatus, LpmError> {
+    if stop_requested.load(std::sync::atomic::Ordering::Acquire) {
+        return StopControl::Flag(stop_requested).pre_spawn_stopped_result();
+    }
     command
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
@@ -221,7 +259,7 @@ fn run_inherited_fast_path_cancellable(
 
 fn run_interposed(
     command: &mut Command,
-    patterns: &[Arc<PatternSet>],
+    patterns: Arc<PatternSet>,
     stop: StopControl<'_>,
     options: ChildIoOptions<'_>,
 ) -> Result<ExitStatus, LpmError> {
@@ -237,6 +275,7 @@ fn run_interposed(
 
 /// Computes the next idle-release deadline for a mirrored stream with pending
 /// held bytes, and whether the release should be `Raw` or `Masked`.
+#[cfg(unix)]
 pub(crate) fn stream_idle_deadline(
     masker: &ActiveStreamMasker,
     is_terminal: bool,
@@ -272,7 +311,7 @@ pub(crate) fn stream_idle_deadline(
 }
 
 #[cfg(all(test, unix))]
-pub(crate) use unix::{TestOuterFds, run_with_test_fds};
+pub(crate) use unix::{TestOuterFds, run_cancellable_with_test_fds, run_with_test_fds};
 
 #[cfg(test)]
 mod tests;

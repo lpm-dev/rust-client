@@ -18,6 +18,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
+use zeroize::Zeroizing;
+
 use super::terminal::{open_pipe_cloexec, set_nonblocking};
 
 pub(super) const CMD_FOREGROUND: u8 = 1;
@@ -32,10 +34,14 @@ pub(super) const EVT_STOPPED: u8 = 3;
 pub(super) const EVT_CONTINUED: u8 = 4;
 pub(super) const EVT_TYPEAHEAD: u8 = 5;
 pub(super) const EVT_EXITED: u8 = 6;
+pub(super) const EVT_SHIM_ERROR: u8 = 7;
 
 pub(super) const MAX_TYPEAHEAD_BYTES: usize = 4096;
 
-const TRACKED_SIGNALS: [libc::c_int; 8] = [
+/// Signals whose `SIG_IGN` disposition is preserved from the parent (such as
+/// `nohup`'s `SIGHUP`). `SIGPIPE` is deliberately excluded and always reset to
+/// `SIG_DFL` in the grandchild to match `std::process::Command`.
+const PRESERVABLE_IGNORED_SIGNALS: [libc::c_int; 7] = [
     libc::SIGINT,
     libc::SIGQUIT,
     libc::SIGTERM,
@@ -43,7 +49,6 @@ const TRACKED_SIGNALS: [libc::c_int; 8] = [
     libc::SIGTSTP,
     libc::SIGTTIN,
     libc::SIGTTOU,
-    libc::SIGPIPE,
 ];
 
 /// Write end of the shim's own `SIGCHLD` self-pipe. Only written inside the
@@ -51,6 +56,7 @@ const TRACKED_SIGNALS: [libc::c_int; 8] = [
 static SHIM_SIGCHLD_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn shim_sigchld_handler(_sig: libc::c_int) {
+    let saved_errno = raw_errno();
     let fd = SHIM_SIGCHLD_WRITE_FD.load(Ordering::Relaxed);
     if fd >= 0 {
         let byte: u8 = 1;
@@ -59,16 +65,20 @@ extern "C" fn shim_sigchld_handler(_sig: libc::c_int) {
             let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
         }
     }
+    set_raw_errno(saved_errno);
 }
 
 /// Pre-built `execve` payload allocated entirely in the parent before `fork()`.
+///
+/// Environment entries are stored as NUL-terminated `Zeroizing<Vec<u8>>` so
+/// secret values are wiped deterministically on `Drop`.
 pub(super) struct ExecSpec {
     resolved_program: CString,
     fallback_sh: CString,
     _argv_storage: Vec<CString>,
     argv_ptrs: Vec<*const libc::c_char>,
     fallback_argv_ptrs: Vec<*const libc::c_char>,
-    _envp_storage: Vec<CString>,
+    _envp_storage: Vec<Zeroizing<Vec<u8>>>,
     envp_ptrs: Vec<*const libc::c_char>,
     cwd: Option<CString>,
     ignored_signals_mask: u32,
@@ -119,22 +129,27 @@ impl ExecSpec {
         }
         fallback_argv_ptrs.push(std::ptr::null());
 
-        let mut envp_storage = Vec::with_capacity(env_map.len());
+        let mut envp_storage: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(env_map.len());
         for (key, value) in &env_map {
-            let mut entry = Vec::with_capacity(key.as_bytes().len() + value.as_bytes().len() + 1);
-            entry.extend_from_slice(key.as_bytes());
-            entry.push(b'=');
-            entry.extend_from_slice(value.as_bytes());
-            envp_storage.push(CString::new(entry).map_err(|_| {
-                io::Error::new(
+            let key_bytes = key.as_bytes();
+            let val_bytes = value.as_bytes();
+            if key_bytes.contains(&0) || val_bytes.contains(&0) {
+                return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "environment entry contains NUL",
-                )
-            })?);
+                ));
+            }
+            let mut entry =
+                Zeroizing::new(Vec::with_capacity(key_bytes.len() + val_bytes.len() + 2));
+            entry.extend_from_slice(key_bytes);
+            entry.push(b'=');
+            entry.extend_from_slice(val_bytes);
+            entry.push(0);
+            envp_storage.push(entry);
         }
         let mut envp_ptrs = Vec::with_capacity(envp_storage.len() + 1);
         for entry in &envp_storage {
-            envp_ptrs.push(entry.as_ptr());
+            envp_ptrs.push(entry.as_ptr().cast::<libc::c_char>());
         }
         envp_ptrs.push(std::ptr::null());
 
@@ -144,7 +159,7 @@ impl ExecSpec {
         };
 
         let mut ignored_signals_mask = 0u32;
-        for (bit, &sig) in TRACKED_SIGNALS.iter().enumerate() {
+        for (bit, &sig) in PRESERVABLE_IGNORED_SIGNALS.iter().enumerate() {
             if signal_is_ignored(sig) {
                 ignored_signals_mask |= 1u32 << bit;
             }
@@ -204,7 +219,13 @@ fn resolve_program(program: &OsStr, path_env: &OsStr, cwd: Option<&Path>) -> io:
         if let Ok(c_path) = CString::new(candidate.as_os_str().as_bytes()) {
             // SAFETY: `c_path` is NUL-terminated.
             if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0 {
-                return Ok(candidate);
+                // Convert relative candidates to absolute paths so `chdir(cwd)`
+                // in the grandchild never doubles a relative `cwd` prefix.
+                return if candidate.is_relative() {
+                    std::path::absolute(&candidate)
+                } else {
+                    Ok(candidate)
+                };
             }
             if io::Error::last_os_error().raw_os_error() == Some(libc::EACCES) {
                 permission_denied = true;
@@ -231,8 +252,11 @@ fn signal_is_ignored(sig: libc::c_int) -> bool {
 /// Stdio wiring for the grandchild spawned by the session-leader shim.
 #[derive(Clone, Copy)]
 pub(super) struct ShimStdio {
-    /// If `true`, `dup2(slave_fd, 0)`; otherwise keep inherited fd 0.
+    /// If `true`, `dup2(slave_fd, 0)`.
     pub(super) stdin_to_slave: bool,
+    /// When `!stdin_to_slave` and `>= 0`, `dup2(stdin_fd_override, 0)` (used
+    /// for a read-only TTY reopen so `echo $SECRET >&0` fails with `EBADF`).
+    pub(super) stdin_fd_override: RawFd,
     /// If `true`, `dup2(slave_fd, 1)`; otherwise `dup2(stdout_pipe_w, 1)`.
     pub(super) stdout_to_slave: bool,
     /// If `true`, `dup2(slave_fd, 2)`; otherwise `dup2(stderr_pipe_w, 2)`.
@@ -262,8 +286,9 @@ pub(super) struct ShimHandle {
 pub(super) enum ShimEvent {
     Stopped(libc::c_int),
     Continued,
-    Typeahead(Vec<u8>),
+    Typeahead(Zeroizing<Vec<u8>>),
     Exited(libc::c_int),
+    ShimError,
 }
 
 impl ShimHandle {
@@ -275,6 +300,7 @@ impl ShimHandle {
         slave_fd: OwnedFd,
         stdio: ShimStdio,
         extra_parent_fds_to_close: &[RawFd],
+        inherited_extra_fds_to_close: &[RawFd],
     ) -> io::Result<Self> {
         let (ctl_r, ctl_w) = open_pipe_cloexec()?;
         let (evt_r, evt_w) = open_pipe_cloexec()?;
@@ -310,6 +336,7 @@ impl ShimHandle {
                     exec_err_w.as_raw_fd(),
                     stdio,
                     extra_parent_fds_to_close,
+                    inherited_extra_fds_to_close,
                 );
             }
         }
@@ -402,9 +429,10 @@ impl ShimHandle {
             EVT_STOPPED => Ok(Some(ShimEvent::Stopped(val))),
             EVT_CONTINUED => Ok(Some(ShimEvent::Continued)),
             EVT_EXITED => Ok(Some(ShimEvent::Exited(val))),
+            EVT_SHIM_ERROR => Ok(Some(ShimEvent::ShimError)),
             EVT_TYPEAHEAD => {
                 let len = usize::try_from(val).unwrap_or(0).min(MAX_TYPEAHEAD_BYTES);
-                let mut payload = vec![0u8; len];
+                let mut payload = Zeroizing::new(vec![0u8; len]);
                 let mut filled = 0usize;
                 while filled < len {
                     // SAFETY: `evt_r` is valid and `payload` slice is in bounds.
@@ -430,7 +458,7 @@ impl ShimHandle {
                 }
                 Ok(Some(ShimEvent::Typeahead(payload)))
             }
-            _ => Ok(None),
+            _ => Ok(Some(ShimEvent::ShimError)),
         }
     }
 
@@ -502,7 +530,21 @@ const fn encode_frame(tag: u8, val: libc::c_int) -> [u8; 8] {
 }
 
 #[inline]
-fn raw_errno() -> libc::c_int {
+pub(super) fn raw_errno() -> libc::c_int {
+    // SAFETY: Reading the thread-local errno value.
+    unsafe { *raw_errno_ptr() }
+}
+
+#[inline]
+pub(super) fn set_raw_errno(value: libc::c_int) {
+    // SAFETY: Writing the thread-local errno value (e.g. restoring inside a signal handler).
+    unsafe {
+        *raw_errno_ptr() = value;
+    }
+}
+
+#[inline]
+unsafe fn raw_errno_ptr() -> *mut libc::c_int {
     #[cfg(any(
         target_os = "macos",
         target_os = "freebsd",
@@ -513,12 +555,12 @@ fn raw_errno() -> libc::c_int {
     ))]
     // SAFETY: `__error` returns the thread-local errno pointer.
     unsafe {
-        *libc::__error()
+        libc::__error()
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     // SAFETY: `__errno_location` returns the thread-local errno pointer.
     unsafe {
-        *libc::__errno_location()
+        libc::__errno_location()
     }
 }
 
@@ -568,6 +610,7 @@ unsafe fn shim_main(
     exec_err_w: RawFd,
     stdio: ShimStdio,
     extra_parent_fds_to_close: &[RawFd],
+    inherited_extra_fds_to_close: &[RawFd],
 ) -> ! {
     // SAFETY: Everything in `shim_main` uses only POSIX async-signal-safe
     // syscalls and stack-allocated buffers; zero heap allocations or locks.
@@ -588,7 +631,6 @@ unsafe fn shim_main(
             let _ = write_all_raw(evt_w, &frame);
             libc::_exit(127);
         }
-        // `TIOCSCTTY` takes an int argument `0` (do not steal from another session).
         #[cfg(any(
             target_os = "macos",
             target_os = "freebsd",
@@ -619,9 +661,12 @@ unsafe fn shim_main(
         libc::sigemptyset(empty_mask.as_mut_ptr());
         libc::sigprocmask(libc::SIG_SETMASK, empty_mask.as_ptr(), std::ptr::null_mut());
 
-        // Shim ignores job-control and hang-up signals so it can call
-        // `tcsetpgrp`, drain typeahead, and report child exit status reliably.
-        for &sig in &TRACKED_SIGNALS {
+        // Clear any inherited parent handlers (`SIGWINCH`, `SIGCONT`) before
+        // ignoring job-control and hang-up signals in the shim itself.
+        set_sig_action(libc::SIGWINCH, libc::SIG_DFL, 0);
+        set_sig_action(libc::SIGCONT, libc::SIG_DFL, 0);
+        set_sig_action(libc::SIGPIPE, libc::SIG_IGN, 0);
+        for &sig in &PRESERVABLE_IGNORED_SIGNALS {
             set_sig_action(sig, libc::SIG_IGN, 0);
         }
         SHIM_SIGCHLD_WRITE_FD.store(sigchld_w, Ordering::Relaxed);
@@ -639,10 +684,14 @@ unsafe fn shim_main(
             libc::_exit(127);
         }
         if child_pid == 0 {
-            // Grandchild: own process group, restored signals, wired stdio, execve.
+            // Grandchild: own process group, foreground PTY claim BEFORE execve
+            // (while `SIGTTOU` is still ignored), restored signals, wired stdio.
             libc::setpgid(0, 0);
+            if stdio.start_foreground {
+                let _ = libc::tcsetpgrp(slave_fd, libc::getpid());
+            }
 
-            for (bit, &sig) in TRACKED_SIGNALS.iter().enumerate() {
+            for (bit, &sig) in PRESERVABLE_IGNORED_SIGNALS.iter().enumerate() {
                 let handler = if (spec.ignored_signals_mask & (1u32 << bit)) != 0 {
                     libc::SIG_IGN
                 } else {
@@ -650,12 +699,21 @@ unsafe fn shim_main(
                 };
                 set_sig_action(sig, handler, 0);
             }
-            for sig in [libc::SIGCHLD, libc::SIGWINCH, libc::SIGCONT] {
+            // Always reset `SIGPIPE` to `SIG_DFL` (matching `std::process::Command`).
+            for sig in [libc::SIGPIPE, libc::SIGCHLD, libc::SIGWINCH, libc::SIGCONT] {
                 set_sig_action(sig, libc::SIG_DFL, 0);
             }
             libc::sigprocmask(libc::SIG_SETMASK, empty_mask.as_ptr(), std::ptr::null_mut());
 
-            if stdio.stdin_to_slave && libc::dup2(slave_fd, libc::STDIN_FILENO) < 0 {
+            if stdio.stdin_to_slave {
+                if libc::dup2(slave_fd, libc::STDIN_FILENO) < 0 {
+                    let err = raw_errno().to_le_bytes();
+                    let _ = write_all_raw(exec_err_w, &err);
+                    libc::_exit(127);
+                }
+            } else if stdio.stdin_fd_override >= 0
+                && libc::dup2(stdio.stdin_fd_override, libc::STDIN_FILENO) < 0
+            {
                 let err = raw_errno().to_le_bytes();
                 let _ = write_all_raw(exec_err_w, &err);
                 libc::_exit(127);
@@ -687,11 +745,19 @@ unsafe fn shim_main(
             libc::close(sigchld_r);
             libc::close(sigchld_w);
             libc::close(exec_err_r);
+            if stdio.stdin_fd_override >= 0 {
+                libc::close(stdio.stdin_fd_override);
+            }
             if stdio.stdout_pipe_w >= 0 {
                 libc::close(stdio.stdout_pipe_w);
             }
             if stdio.stderr_pipe_w >= 0 && stdio.stderr_pipe_w != stdio.stdout_pipe_w {
                 libc::close(stdio.stderr_pipe_w);
+            }
+            for &fd in inherited_extra_fds_to_close {
+                if fd >= 3 && fd != exec_err_w {
+                    libc::close(fd);
+                }
             }
 
             if let Some(cwd) = &spec.cwd
@@ -721,10 +787,20 @@ unsafe fn shim_main(
             libc::_exit(127);
         }
 
-        // Shim parent side: put child in its own pgrp (race-free with child's
-        // `setpgid(0, 0)`) and close grandchild-only pipe write ends.
+        // Shim parent side: put child in its own pgrp and set foreground BEFORE
+        // waiting on `execve` (race-free with grandchild's `setpgid` + `tcsetpgrp`).
+        let shim_pid = libc::getpid();
         libc::setpgid(child_pid, child_pid);
+        if stdio.start_foreground {
+            libc::tcsetpgrp(slave_fd, child_pid);
+        } else {
+            libc::tcsetpgrp(slave_fd, shim_pid);
+        }
+
         libc::close(exec_err_w);
+        if stdio.stdin_fd_override >= 0 {
+            libc::close(stdio.stdin_fd_override);
+        }
         if stdio.stdout_pipe_w >= 0 {
             libc::close(stdio.stdout_pipe_w);
         }
@@ -763,13 +839,7 @@ unsafe fn shim_main(
             libc::_exit(127);
         }
 
-        let shim_pid = libc::getpid();
         let mut saved_fg: libc::pid_t = child_pid;
-        if stdio.start_foreground {
-            libc::tcsetpgrp(slave_fd, child_pid);
-        } else {
-            libc::tcsetpgrp(slave_fd, shim_pid);
-        }
 
         let started_frame = encode_frame(EVT_STARTED, child_pid);
         if !write_all_raw(evt_w, &started_frame) {
@@ -783,19 +853,27 @@ unsafe fn shim_main(
         let mut ctl_len = 0usize;
 
         loop {
-            // Drain any pending `waitpid` transitions before blocking in `poll`.
-            if let Some(raw_exit_status) =
-                poll_child_status(child_pid, shim_pid, slave_fd, evt_w, &mut saved_fg)
-            {
-                if stdio.stdin_to_slave {
-                    drain_and_send_typeahead(slave_fd, evt_w);
+            match poll_child_status(child_pid, shim_pid, slave_fd, evt_w, &mut saved_fg) {
+                ChildPoll::Running => {}
+                ChildPoll::Exited(raw_exit_status) => {
+                    if stdio.stdin_to_slave {
+                        drain_and_send_typeahead(slave_fd, evt_w);
+                    }
+                    let exit_frame = encode_frame(EVT_EXITED, raw_exit_status);
+                    let _ = write_all_raw(evt_w, &exit_frame);
+                    libc::close(slave_fd);
+                    libc::close(evt_w);
+                    libc::close(ctl_r);
+                    libc::_exit(0);
                 }
-                let exit_frame = encode_frame(EVT_EXITED, raw_exit_status);
-                let _ = write_all_raw(evt_w, &exit_frame);
-                libc::close(slave_fd);
-                libc::close(evt_w);
-                libc::close(ctl_r);
-                libc::_exit(0);
+                ChildPoll::Error => {
+                    let err_frame = encode_frame(EVT_SHIM_ERROR, raw_errno());
+                    let _ = write_all_raw(evt_w, &err_frame);
+                    libc::close(slave_fd);
+                    libc::close(evt_w);
+                    libc::close(ctl_r);
+                    libc::_exit(1);
+                }
             }
 
             let mut pfds = [
@@ -815,7 +893,12 @@ unsafe fn shim_main(
                 if raw_errno() == libc::EINTR {
                     continue;
                 }
-                break;
+                let err_frame = encode_frame(EVT_SHIM_ERROR, raw_errno());
+                let _ = write_all_raw(evt_w, &err_frame);
+                signal_child_and_fg(child_pid, shim_pid, slave_fd, saved_fg, libc::SIGHUP);
+                signal_child_and_fg(child_pid, shim_pid, slave_fd, saved_fg, libc::SIGCONT);
+                libc::close(slave_fd);
+                libc::_exit(1);
             }
 
             if (pfds[1].revents & libc::POLLIN) != 0 {
@@ -848,10 +931,13 @@ unsafe fn shim_main(
                 }
             }
         }
-
-        libc::close(slave_fd);
-        libc::_exit(0);
     }
+}
+
+enum ChildPoll {
+    Running,
+    Exited(libc::c_int),
+    Error,
 }
 
 unsafe fn poll_child_status(
@@ -860,7 +946,7 @@ unsafe fn poll_child_status(
     slave_fd: RawFd,
     evt_w: RawFd,
     saved_fg: &mut libc::pid_t,
-) -> Option<libc::c_int> {
+) -> ChildPoll {
     loop {
         let mut status: libc::c_int = 0;
         // SAFETY: `waitpid` with `WNOHANG | WUNTRACED | WCONTINUED` on our direct child.
@@ -871,11 +957,11 @@ unsafe fn poll_child_status(
                 libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED,
             )
         };
-        if waited <= 0 {
-            if waited < 0 && raw_errno() == libc::ECHILD {
-                return Some(0);
-            }
-            return None;
+        if waited == 0 {
+            return ChildPoll::Running;
+        }
+        if waited < 0 {
+            return ChildPoll::Error;
         }
         if libc::WIFSTOPPED(status) {
             // SAFETY: `slave_fd` is our controlling terminal.
@@ -891,7 +977,7 @@ unsafe fn poll_child_status(
             // SAFETY: `evt_w` is an open pipe write fd.
             let _ = unsafe { write_all_raw(evt_w, &frame) };
         } else {
-            return Some(status);
+            return ChildPoll::Exited(status);
         }
     }
 }
@@ -926,9 +1012,6 @@ unsafe fn handle_shim_cmd(
                 }
                 libc::tcsetpgrp(slave_fd, shim_pid);
                 if arg != 0 {
-                    // Resuming a stopped job in the background (`bg`): continue
-                    // it with the shim holding the PTY foreground so a terminal
-                    // read immediately triggers `SIGTTIN`.
                     let target = if *saved_fg > 0 && *saved_fg != shim_pid {
                         *saved_fg
                     } else {
@@ -994,14 +1077,11 @@ unsafe fn signal_child_and_fg(
 
 /// Drains unread input buffered in the inner PTY slave while the shim is still
 /// session leader (closing the session on macOS revokes/flushes the PTY).
-/// Switches the slave to non-canonical non-blocking mode first so even partial
-/// lines without a newline are recovered for `TIOCSTI` push-back.
+/// Reclaims foreground process-group ownership and switches the slave to
+/// non-canonical non-blocking mode so partial lines are recovered too.
 unsafe fn drain_and_send_typeahead(slave_fd: RawFd, evt_w: RawFd) {
     // SAFETY: Stack-only buffer and async-signal-safe syscalls on `slave_fd`.
     unsafe {
-        // Reclaim the inner PTY foreground process group before reading: with
-        // `SIGTTIN` ignored, a background `read()` on a controlling terminal
-        // returns `EIO` instead of draining unread typeahead.
         let _ = libc::tcsetpgrp(slave_fd, libc::getpid());
         let mut t = std::mem::MaybeUninit::<libc::termios>::zeroed();
         if libc::tcgetattr(slave_fd, t.as_mut_ptr()) == 0 {

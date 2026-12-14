@@ -33,12 +33,12 @@ mod variants;
 
 pub use active::{
     ActiveMaskGuard, ActiveMaskSession, ActiveStreamMasker, LOCKED_MASKER_FALLBACK,
-    activate_for_session, active_pattern_sets, active_pattern_snapshot, apply_pattern_sets_bytes,
-    apply_pattern_sets_str, collect_effective_pattern_sets, has_active_patterns, mask_active_bytes,
-    mask_active_str, mask_active_str_panic_safe, mask_active_string, mask_bytes_with_active,
-    mask_json_value, mask_json_value_with, mask_json_values_only, mask_json_values_only_with,
-    mask_str_with_active, matches_any_active, register_active_patterns,
-    try_active_pattern_snapshot,
+    activate_for_session, active_merged_pattern_set, active_pattern_sets, active_pattern_snapshot,
+    apply_pattern_sets_bytes, apply_pattern_sets_str, collect_effective_pattern_sets,
+    has_active_patterns, mask_active_bytes, mask_active_str, mask_active_str_panic_safe,
+    mask_active_string, mask_bytes_with_active, mask_json_value, mask_json_value_with,
+    mask_json_values_only, mask_json_values_only_with, mask_str_with_active, matches_any_active,
+    register_active_patterns, try_active_merged_pattern_set, try_active_pattern_snapshot,
 };
 pub use display::{
     GENERIC_HIDDEN_MASK, SESSION_TOKEN_MASK, format_brokered_context, format_generic_mask,

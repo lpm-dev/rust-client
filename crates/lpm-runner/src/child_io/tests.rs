@@ -1,11 +1,17 @@
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
-use lpm_common::secret_mask::{PatternSet, SecretInput, register_active_patterns};
+#[cfg(unix)]
+use lpm_common::secret_mask::register_active_patterns;
+use lpm_common::secret_mask::{PatternSet, SecretInput};
 
 use super::*;
+#[cfg(unix)]
 use crate::execution::ExecutionSignals;
 
 fn test_secret_value() -> String {
@@ -17,6 +23,34 @@ fn test_patterns() -> Vec<Arc<PatternSet>> {
         "API_TOKEN",
         test_secret_value(),
     )])]
+}
+
+#[cfg(not(unix))]
+mod fallback_tests {
+    use super::*;
+    use crate::execution::ExecutionSignals;
+
+    #[test]
+    fn fallback_pre_spawn_stop_requested_returns_nonzero_or_error() {
+        let stop = AtomicBool::new(true);
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "echo ok"]);
+        let result = run_cancellable(&mut cmd, &stop, None);
+        if let Ok(status) = result {
+            assert!(!status.success(), "pre-spawn stop must not report success");
+        }
+    }
+
+    #[test]
+    fn fallback_runs_command_with_explicit_patterns() {
+        let patterns = test_patterns();
+        let signals = ExecutionSignals::new().expect("signals");
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "exit 0"]);
+        let status = run_with_patterns(&mut cmd, &patterns, &signals, ChildIoOptions::default())
+            .expect("fallback run");
+        assert!(status.success());
+    }
 }
 
 #[cfg(unix)]
@@ -504,6 +538,12 @@ mod unix_tests {
             .expect("evt fd")
             .parse()
             .expect("parse evt fd");
+        // SAFETY: Passed from test parent without CLOEXEC; re-enable CLOEXEC
+        // immediately so the child relay helper never inherits host control fds.
+        unsafe {
+            libc::fcntl(ctl_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(evt_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
         // SAFETY: Passed from test parent without CLOEXEC.
         let ctl = unsafe { std::fs::File::from_raw_fd(ctl_fd) };
         // SAFETY: Passed from test parent without CLOEXEC.
@@ -647,6 +687,9 @@ mod unix_tests {
                         let _ = libc::tcsetpgrp(tty_fd, host_pid);
                         let _ = libc::kill(-child_pid, libc::SIGCONT);
                     },
+                    "TSTP" => unsafe {
+                        let _ = libc::kill(-child_pid, libc::SIGTSTP);
+                    },
                     "QUIT" => {
                         if !exited {
                             unsafe {
@@ -741,8 +784,6 @@ mod unix_tests {
                  printf 'DONE_ZBG:%s\\n' \"$line\"",
             ),
             "arg0_check" => {
-                // Verify `ChildIoOptions { arg0: Some("/bin/sh"), .. }` passes
-                // `/bin/sh` as `$0` through the PTY shim's `execve`.
                 let mut sh_cmd = Command::new("/bin/sh");
                 sh_cmd.args(["-c", "printf 'ARG0=%s\\n' \"$0\""]);
                 let status = run_with_patterns(
@@ -750,13 +791,113 @@ mod unix_tests {
                     &patterns,
                     &signals,
                     ChildIoOptions {
-                        arg0: Some(std::ffi::OsStr::new("/bin/sh")),
+                        arg0: Some(std::ffi::OsStr::new("lpm-custom-arg0")),
                         timers: InterposerTimers::default(),
                     },
                 )
                 .expect("arg0 run");
                 std::process::exit(status.code().unwrap_or(1));
             }
+            "ctrl_z_after_pty_run" => {
+                // Run one full PTY interposer session to completion, then
+                // block reading stdin so the test can send ^Z AFTER `child_io`
+                // has returned and verify `SIGTSTP` was restored to `SIG_DFL`.
+                let mut first = Command::new("/bin/sh");
+                first.args(["-c", "printf 'FIRST_DONE\\n'"]);
+                let st =
+                    run_with_patterns(&mut first, &patterns, &signals, ChildIoOptions::default())
+                        .expect("first pty run");
+                assert_eq!(st.code(), Some(0));
+                let _ = writeln!(std::io::stdout(), "AFTER_PTY_READY");
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                let _ = writeln!(std::io::stdout(), "AFTER_PTY_RESUMED:{}", line.trim());
+                let _ = std::io::stdout().flush();
+                std::process::exit(0);
+            }
+            "external_sigtstp_fg" => String::from(
+                "printf 'READY_EXT_TSTP\\n'; \
+                 i=0; while [ $i -lt 50 ]; do sleep 0.05; i=$((i+1)); done; \
+                 printf 'DONE_EXT_TSTP\\n'",
+            ),
+            "sigpipe_default_check" => {
+                // Simulate Rust runtime ignoring SIGPIPE in the parent before
+                // launching a foreground PTY child.
+                // SAFETY: Setting SIGPIPE to SIG_IGN is async-signal-safe.
+                unsafe {
+                    libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                }
+                let mut sh_cmd = Command::new("/bin/sh");
+                sh_cmd.args(["-c", "kill -PIPE $$; printf 'SURVIVED_SIGPIPE\\n'"]);
+                let st =
+                    run_with_patterns(&mut sh_cmd, &patterns, &signals, ChildIoOptions::default())
+                        .expect("sigpipe pty run");
+                let code = if st.signal() == Some(libc::SIGPIPE) {
+                    0
+                } else {
+                    42
+                };
+                std::process::exit(code);
+            }
+            "immediate_stty_loop" => {
+                for i in 0..8 {
+                    let mut sh_cmd = Command::new("/bin/sh");
+                    sh_cmd.args([
+                        "-c",
+                        &format!("stty -echo && stty echo && printf 'STTY_OK_{i}\\n'"),
+                    ]);
+                    let st = run_with_patterns(
+                        &mut sh_cmd,
+                        &patterns,
+                        &signals,
+                        ChildIoOptions::default(),
+                    )
+                    .expect("stty pty run");
+                    if st.code() != Some(0) {
+                        std::process::exit(10 + i);
+                    }
+                }
+                std::process::exit(0);
+            }
+            "shim_death_check" => {
+                let mut sh_cmd = Command::new("/bin/sh");
+                sh_cmd.args(["-c", "kill -KILL $PPID; sleep 1"]);
+                let res =
+                    run_with_patterns(&mut sh_cmd, &patterns, &signals, ChildIoOptions::default());
+                match res {
+                    Err(LpmError::Script(_)) => std::process::exit(0),
+                    other => panic!("expected Err(LpmError::Script) on shim death, got {other:?}"),
+                }
+            }
+            "pipe_tty_stdin_escape_check" => {
+                let extra_fd = std::env::var("LPM_TEST_EXTRA_FD").unwrap_or_default();
+                format!(
+                    "printf 'VIA_STDIN=%s\\n' '{secret}' >&0 2>/dev/null || true; \
+                     printf 'VIA_DEVTTY=%s\\n' '{secret}' >/dev/tty 2>/dev/null || true; \
+                     if [ -n '{extra_fd}' ]; then printf 'VIA_EXTRA=%s\\n' '{secret}' >&{extra_fd} 2>/dev/null || true; fi; \
+                     printf 'VIA_STDOUT=%s\\n' '{secret}'"
+                )
+            }
+            "relative_cwd_path_check" => {
+                let dir = std::env::var("LPM_TEST_REL_DIR").expect("rel dir");
+                let mut rel_cmd = Command::new("mytool");
+                rel_cmd.current_dir(&dir);
+                rel_cmd.env("PATH", "./bin:/usr/bin:/bin");
+                let st =
+                    run_with_patterns(&mut rel_cmd, &patterns, &signals, ChildIoOptions::default())
+                        .expect("relative cwd+PATH pty run");
+                std::process::exit(st.code().unwrap_or(1));
+            }
+            "large_paste_check" => format!(
+                "printf 'READY_PASTE\\n'; \
+                 count=0; \
+                 while IFS= read -r line; do \
+                   if [ \"$line\" = 'END_PASTE' ]; then break; fi; \
+                   count=$((count + ${{#line}})); \
+                 done; \
+                 printf 'PASTE_TOTAL=%s SECRET=%s\\n' \"$count\" '{secret}'"
+            ),
             other => panic!("unknown scenario: {other}"),
         };
         cmd.args(["-c", &script]);
@@ -965,6 +1106,11 @@ mod unix_tests {
 
     impl Drop for PtyTestHarness {
         fn drop(&mut self) {
+            // Close the outer PTY fds before waiting on the session-leader host:
+            // on macOS, `exit()` in a PTY session leader can block in kernel
+            // `ttywait()` while `master` stays open with unread output.
+            self.master = None;
+            self.slave = None;
             self.send_host_cmd("QUIT");
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline {
@@ -1514,6 +1660,656 @@ mod unix_tests {
         let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
         assert_eq!(code, 0);
         let text = String::from_utf8_lossy(&raw);
-        assert!(text.contains("ARG0=/bin/sh"), "arg0 lost: {text:?}");
+        assert!(
+            text.contains("ARG0=lpm-custom-arg0"),
+            "explicit arg0 lost: {text:?}"
+        );
+    }
+
+    #[test]
+    fn pipe_mode_multi_pattern_set_idle_release_never_leaks_either_secret() {
+        let secret_a = format!("{}a1b2c3d4e5f6g7h8i9j0", concat!("tok_", "setA_"));
+        let secret_b = format!("{}z9y8x7w6v5u4t3s2r1q0", concat!("tok_", "setB_"));
+        let set_a = PatternSet::build(&[SecretInput::value("SET_A", secret_a.clone())]);
+        let set_b = PatternSet::build(&[SecretInput::value("SET_B", secret_b.clone())]);
+
+        let timers = InterposerTimers {
+            pipe_short_idle: Duration::from_millis(40),
+            pipe_long_idle: Duration::from_millis(120),
+            ..InterposerTimers::default()
+        };
+
+        for patterns in [
+            vec![Arc::clone(&set_a), Arc::clone(&set_b)],
+            vec![Arc::clone(&set_b), Arc::clone(&set_a)],
+        ] {
+            let signals = ExecutionSignals::new().expect("signals");
+            let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+            drop(in_w);
+            let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+            let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+            // Trickle both secrets across an idle gap longer than `pipe_long_idle`.
+            let script = format!(
+                "printf '%s' '{}'; sleep 0.16; printf '%s\\n' '{}'; \
+                 printf '%s' '{}'; sleep 0.16; printf '%s\\n' '{}'",
+                &secret_a[..8],
+                &secret_a[8..],
+                &secret_b[..8],
+                &secret_b[8..],
+            );
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", &script]);
+
+            let status = run_with_test_fds(
+                &mut cmd,
+                &patterns,
+                &signals,
+                ChildIoOptions { arg0: None, timers },
+                TestOuterFds {
+                    stdin: in_r.as_raw_fd(),
+                    stdout: out_w.as_raw_fd(),
+                    stderr: err_w.as_raw_fd(),
+                },
+            )
+            .expect("multi-set pipe run");
+            drop(out_w);
+            drop(err_w);
+            drop(in_r);
+
+            assert_eq!(status.code(), Some(0));
+            let stdout = String::from_utf8(read_fd_to_end(out_r)).expect("utf8 stdout");
+            let _ = read_fd_to_end(err_r);
+            assert!(!stdout.contains(&secret_a), "secret_a leaked: {stdout:?}");
+            assert!(!stdout.contains(&secret_b), "secret_b leaked: {stdout:?}");
+            assert!(
+                !stdout.contains(&secret_a[..10]),
+                "prefix of secret_a leaked: {stdout:?}"
+            );
+            assert!(
+                !stdout.contains(&secret_b[..10]),
+                "prefix of secret_b leaked: {stdout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pty_mode_restores_sigtstp_disposition_so_ctrl_z_works_after_run() {
+        let mut harness =
+            PtyTestHarness::spawn("ctrl_z_after_pty_run", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"AFTER_PTY_READY",
+                Duration::from_secs(5)
+            ),
+            "helper never finished first PTY run: {}",
+            String::from_utf8_lossy(&raw)
+        );
+
+        // Send ^Z AFTER `child_io::run_with_patterns` has already returned.
+        write_master(harness.master(), &[0x1a]);
+        let stopped = harness
+            .wait_event_matching("STOPPED ", &mut raw, Duration::from_secs(5))
+            .expect("SIGTSTP must still stop the process after a PTY run returns");
+        assert_eq!(stopped, format!("STOPPED {}", libc::SIGTSTP));
+
+        harness.send_host_cmd("FG");
+        std::thread::sleep(Duration::from_millis(50));
+        write_master(harness.master(), b"ok\n");
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("AFTER_PTY_RESUMED:ok"), "{text:?}");
+    }
+
+    #[test]
+    fn pty_mode_external_sigtstp_stops_once_and_resumes_cleanly_on_fg() {
+        let mut harness =
+            PtyTestHarness::spawn("external_sigtstp_fg", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"READY_EXT_TSTP",
+                Duration::from_secs(5)
+            ),
+            "helper never ready"
+        );
+
+        // Send external `kill(-pgid, SIGTSTP)` (not ^Z through raw stdin).
+        harness.send_host_cmd("TSTP");
+        let stopped = harness
+            .wait_event_matching("STOPPED ", &mut raw, Duration::from_secs(5))
+            .expect("external SIGTSTP must suspend the relay and child");
+        assert_eq!(stopped, format!("STOPPED {}", libc::SIGTSTP));
+
+        harness.send_host_cmd("FG");
+
+        // After `fg`, the helper must complete WITHOUT a second spurious `STOPPED`.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut saw_second_stop = false;
+        let mut exit_code = None;
+        while Instant::now() < deadline {
+            if let Some(m) = harness.master.as_ref() {
+                drain_master_nonblocking(m, &mut raw);
+            }
+            match harness.evt_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(ev) if ev.starts_with("STOPPED ") => {
+                    saw_second_stop = true;
+                    harness.send_host_cmd("FG");
+                }
+                Ok(ev) if ev.starts_with("EXITED ") => {
+                    exit_code = ev
+                        .strip_prefix("EXITED ")
+                        .and_then(|s| s.parse::<i32>().ok());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(!saw_second_stop, "external SIGTSTP + fg stopped twice");
+        assert_eq!(exit_code, Some(0));
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("DONE_EXT_TSTP"), "{text:?}");
+    }
+
+    #[test]
+    fn pty_mode_resets_sigpipe_to_default_even_when_parent_ignores_sigpipe() {
+        let harness = PtyTestHarness::spawn("sigpipe_default_check", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(
+            code,
+            0,
+            "child must terminate on SIGPIPE instead of inheriting SIG_IGN: {}",
+            String::from_utf8_lossy(&raw)
+        );
+    }
+
+    #[test]
+    fn pty_mode_immediate_stty_toggles_at_startup_never_trigger_sigttou() {
+        let harness = PtyTestHarness::spawn("immediate_stty_loop", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_stop = false;
+        let mut exit_code = None;
+        while Instant::now() < deadline {
+            if let Some(m) = harness.master.as_ref() {
+                drain_master_nonblocking(m, &mut raw);
+            }
+            match harness.evt_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(ev) if ev.starts_with("STOPPED ") => {
+                    saw_stop = true;
+                    break;
+                }
+                Ok(ev) if ev.starts_with("EXITED ") => {
+                    exit_code = ev
+                        .strip_prefix("EXITED ")
+                        .and_then(|s| s.parse::<i32>().ok());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !saw_stop,
+            "foreground child hit spurious SIGTTOU at startup"
+        );
+        assert_eq!(exit_code, Some(0));
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("STTY_OK_7"), "{text:?}");
+    }
+
+    #[test]
+    fn pipe_mode_stop_requested_drains_large_shutdown_output_masked_without_deadlock() {
+        let secret = test_secret_value();
+        let patterns = test_patterns();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_trigger = Arc::clone(&stop);
+
+        let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+        drop(in_w);
+        let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+        let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+        // Drain stdout concurrently on a reader thread so OS pipe capacity never stalls.
+        let reader_handle = std::thread::spawn(move || read_fd_to_end(out_r));
+        let err_handle = std::thread::spawn(move || read_fd_to_end(err_r));
+
+        // On SIGTERM, emit >128 KiB of shutdown output containing the secret, then exit 0.
+        let line = format!("SHUTDOWN_CHUNK:{secret}:0123456789abcdef0123456789abcdef\\n");
+        let script = format!(
+            "trap 'i=0; while [ $i -lt 2500 ]; do printf \"{line}\"; i=$((i+1)); done; exit 0' TERM; \
+             printf 'READY_STOP\\n'; \
+             sleep 30 & wait"
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            stop_trigger.store(true, Ordering::Release);
+        });
+
+        let start = Instant::now();
+        let status = run_cancellable_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &stop,
+            ChildIoOptions::default(),
+            TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: out_w.as_raw_fd(),
+                stderr: err_w.as_raw_fd(),
+            },
+        )
+        .expect("pipe stop run");
+        let elapsed = start.elapsed();
+        drop(out_w);
+        drop(err_w);
+        drop(in_r);
+
+        let stdout = String::from_utf8(reader_handle.join().expect("join stdout")).expect("utf8");
+        let _ = err_handle.join().expect("join stderr");
+
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "pipe stop deadlocked or stalled: {elapsed:?}"
+        );
+        assert_eq!(status.code(), Some(0));
+        assert!(!stdout.contains(&secret), "shutdown output leaked secret");
+        assert!(
+            stdout.matches("[hidden:API_TOKEN]").count() >= 2500,
+            "shutdown output was truncated: got {} masked lines",
+            stdout.matches("[hidden:API_TOKEN]").count()
+        );
+    }
+
+    #[test]
+    fn pipe_mode_trivial_child_exits_without_idle_shutdown_delay() {
+        let patterns = test_patterns();
+        let signals = ExecutionSignals::new().expect("signals");
+
+        let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+        drop(in_w);
+        let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+        let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "true"]);
+
+        let timers = InterposerTimers {
+            post_exit_drain: Duration::from_millis(500),
+            post_exit_max_drain: Duration::from_secs(2),
+            ..InterposerTimers::default()
+        };
+        let t0 = Instant::now();
+        let status = run_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &signals,
+            ChildIoOptions { arg0: None, timers },
+            TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: out_w.as_raw_fd(),
+                stderr: err_w.as_raw_fd(),
+            },
+        )
+        .expect("trivial pipe run");
+        let elapsed = t0.elapsed();
+        drop(out_w);
+        drop(err_w);
+        drop(in_r);
+        let _ = read_fd_to_end(out_r);
+        let _ = read_fd_to_end(err_r);
+
+        assert_eq!(status.code(), Some(0));
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "trivial pipe child hit post_exit_drain delay (parent kept pipe write end?): {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn pipe_mode_chattering_orphan_respects_post_exit_max_drain_cap() {
+        let patterns = test_patterns();
+        let signals = ExecutionSignals::new().expect("signals");
+
+        let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+        drop(in_w);
+        let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+        let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+        let drain_out = std::thread::spawn(move || read_fd_to_end(out_r));
+        let drain_err = std::thread::spawn(move || read_fd_to_end(err_r));
+
+        // Background orphan emits a byte every 10ms for 4s while the direct child exits immediately.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "(i=0; while [ $i -lt 400 ]; do printf x; sleep 0.01; i=$((i+1)); done) & exit 0",
+        ]);
+
+        let timers = InterposerTimers {
+            post_exit_drain: Duration::from_millis(200),
+            post_exit_max_drain: Duration::from_millis(300),
+            ..InterposerTimers::default()
+        };
+        let t0 = Instant::now();
+        let status = run_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &signals,
+            ChildIoOptions { arg0: None, timers },
+            TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: out_w.as_raw_fd(),
+                stderr: err_w.as_raw_fd(),
+            },
+        )
+        .expect("orphan chatter run");
+        let elapsed = t0.elapsed();
+        drop(out_w);
+        drop(err_w);
+        drop(in_r);
+        let _ = drain_out.join();
+        let _ = drain_err.join();
+
+        assert_eq!(status.code(), Some(0));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "chattering orphan defeated post_exit_max_drain cap: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn pty_mode_non_controlling_tty_stdout_does_not_suspend_with_sigttin() {
+        let secret = test_secret_value();
+        let patterns = test_patterns();
+        let signals = ExecutionSignals::new().expect("signals");
+
+        let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+        drop(in_w);
+        let (outer_master, outer_slave) = open_pty_pair().expect("non-ctty outer pty");
+        set_nonblocking(outer_master.as_raw_fd(), true).expect("nonblocking");
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &format!("printf 'NON_CTTY=%s\\n' '{secret}'")]);
+
+        let status = run_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &signals,
+            ChildIoOptions::default(),
+            TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: outer_slave.as_raw_fd(),
+                stderr: outer_slave.as_raw_fd(),
+            },
+        )
+        .expect("non-ctty pty run");
+
+        assert_eq!(status.code(), Some(0));
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                &outer_master,
+                &mut raw,
+                b"NON_CTTY=",
+                Duration::from_secs(2)
+            ),
+            "expected NON_CTTY output from non-controlling outer PTY"
+        );
+        drain_master_nonblocking(&outer_master, &mut raw);
+        drop(outer_slave);
+        drop(in_r);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains(&secret), "secret leaked: {text:?}");
+        assert!(text.contains("NON_CTTY=[hidden:API_TOKEN]"), "{text:?}");
+    }
+
+    #[test]
+    fn pty_mode_shim_death_returns_error_instead_of_success() {
+        let harness = PtyTestHarness::spawn("shim_death_check", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(
+            code,
+            0,
+            "helper panicked because shim death did not return Err(LpmError::Script): {}",
+            String::from_utf8_lossy(&raw)
+        );
+    }
+
+    #[test]
+    fn pre_spawn_stop_requested_returns_nonzero_exit_status() {
+        let stop = AtomicBool::new(true);
+        let mut fast_cmd = Command::new("/bin/sh");
+        fast_cmd.args(["-c", "exit 0"]);
+        let fast_status = run_cancellable(&mut fast_cmd, &stop, None).expect("fast pre-spawn stop");
+        assert!(
+            !fast_status.success(),
+            "fast path pre-spawn stop must return non-zero"
+        );
+
+        let patterns = test_patterns();
+        let _guard = register_active_patterns(Arc::clone(&patterns[0]));
+        let mut interposed_cmd = Command::new("/bin/sh");
+        interposed_cmd.args(["-c", "exit 0"]);
+        let interposed_status =
+            run_cancellable(&mut interposed_cmd, &stop, None).expect("interposed pre-spawn stop");
+        assert!(
+            !interposed_status.success(),
+            "interposed pre-spawn stop must return non-zero"
+        );
+    }
+
+    #[test]
+    fn pipe_mode_with_tty_stdin_blocks_stdout_redirect_to_stdin_dev_tty_and_extra_fds() {
+        let secret = test_secret_value();
+        let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+        let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+        let (extra_r, extra_w) = open_pipe_cloexec().expect("extra pipe");
+        let extra_w_raw = extra_w.as_raw_fd();
+        // Deliberately clear CLOEXEC on `extra_w` to verify pipe mode closes
+        // inherited extra writable descriptors before exec.
+        // SAFETY: Valid owned descriptor.
+        unsafe {
+            libc::fcntl(extra_w_raw, libc::F_SETFD, 0);
+        }
+        let extra_fd_str = extra_w_raw.to_string();
+
+        let harness = PtyTestHarness::spawn(
+            "pipe_tty_stdin_escape_check",
+            None, // stdin = outer PTY slave!
+            Some(Stdio::from(out_w)),
+            Some(Stdio::from(err_w)),
+            &[("LPM_TEST_EXTRA_FD", &extra_fd_str)],
+            false,
+        );
+        drop(extra_w);
+
+        let mut outer_tty_raw = Vec::new();
+        let code = harness.wait_exit(&mut outer_tty_raw, Duration::from_secs(5));
+        drop(harness);
+        assert_eq!(code, 0);
+
+        let stdout = String::from_utf8(read_fd_to_end(out_r)).expect("utf8 stdout");
+        let stderr = String::from_utf8(read_fd_to_end(err_r)).expect("utf8 stderr");
+        let extra = String::from_utf8(read_fd_to_end(extra_r)).expect("utf8 extra");
+        let tty_text = String::from_utf8_lossy(&outer_tty_raw);
+
+        assert!(!stdout.contains(&secret), "stdout leaked: {stdout:?}");
+        assert!(!stderr.contains(&secret), "stderr leaked: {stderr:?}");
+        assert!(
+            !tty_text.contains(&secret),
+            "pipe mode child bypassed masking via >&0 or /dev/tty: {tty_text:?}"
+        );
+        assert!(
+            !extra.contains(&secret),
+            "pipe mode child bypassed masking via inherited extra fd: {extra:?}"
+        );
+        assert!(
+            stdout.contains("VIA_STDOUT=[hidden:API_TOKEN]"),
+            "{stdout:?}"
+        );
+    }
+
+    #[test]
+    fn pipe_mode_stalled_outer_stdout_cancels_promptly_on_stop_requested() {
+        let patterns = test_patterns();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_trigger = Arc::clone(&stop);
+
+        let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+        drop(in_w);
+        let (_out_r, out_w) = open_pipe_cloexec().expect("stalled out pipe");
+        let (_err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+        // Child floods stdout (exceeding OS pipe buffer) while `_out_r` is
+        // intentionally never read.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "dd if=/dev/zero bs=4096 count=256 2>/dev/null | tr '\\0' 'A'",
+        ]);
+
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            stop_trigger.store(true, Ordering::Release);
+        });
+
+        let t0 = Instant::now();
+        let _status = run_cancellable_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &stop,
+            ChildIoOptions::default(),
+            TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: out_w.as_raw_fd(),
+                stderr: err_w.as_raw_fd(),
+            },
+        )
+        .expect("cancelled stalled stdout");
+        let elapsed = t0.elapsed();
+        drop(out_w);
+        drop(err_w);
+        drop(in_r);
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stalled outer stdout hung past stop_requested: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn pty_mode_resolves_relative_program_using_command_cwd_and_relative_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let secret = test_secret_value();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&bin_dir).expect("mkdir bin");
+        let tool = bin_dir.join("mytool");
+        std::fs::write(
+            &tool,
+            format!("#!/bin/sh\nprintf 'REL_TOOL=%s\\n' '{secret}'\n"),
+        )
+        .expect("write tool");
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let dir_str = dir.path().to_str().expect("utf8 tempdir");
+        let harness = PtyTestHarness::spawn(
+            "relative_cwd_path_check",
+            None,
+            None,
+            None,
+            &[("LPM_TEST_REL_DIR", dir_str)],
+            false,
+        );
+        let mut raw = Vec::new();
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains(&secret), "secret leaked: {text:?}");
+        assert!(text.contains("REL_TOOL=[hidden:API_TOKEN]"), "{text:?}");
+    }
+
+    #[test]
+    fn pty_mode_large_input_paste_and_output_do_not_deadlock() {
+        let secret = test_secret_value();
+        let harness = PtyTestHarness::spawn("large_paste_check", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"READY_PASTE",
+                Duration::from_secs(5)
+            ),
+            "paste helper never ready"
+        );
+
+        std::thread::sleep(Duration::from_millis(50));
+        // Send 64 lines x 128 bytes (= 8 KiB, exceeding the 4 KiB stdin
+        // staging buffer while keeping each line under POSIX `MAX_CANON`).
+        let mut payload = Vec::with_capacity(64 * 129 + 16);
+        for _ in 0..64 {
+            payload.extend_from_slice(&[b'x'; 128]);
+            payload.push(b'\n');
+        }
+        payload.extend_from_slice(b"END_PASTE\n");
+        for chunk in payload.chunks(512) {
+            write_master(harness.master(), chunk);
+            drain_master_nonblocking(harness.master(), &mut raw);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains(&secret), "secret leaked: {text:?}");
+        assert!(text.contains("SECRET=[hidden:API_TOKEN]"), "{text:?}");
+        assert!(text.contains("PASTE_TOTAL=8192"), "{text:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pty_mode_typeahead_containing_secret_is_not_pushed_back_via_tiocsti() {
+        let secret = test_secret_value();
+        let harness = PtyTestHarness::spawn("typeahead_exit", None, None, None, &[], false);
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"FAST_DONE",
+                Duration::from_secs(5)
+            ),
+            "fast child never ready"
+        );
+
+        // Send typeahead containing a secret while the child sleeps before exit.
+        let payload = format!("{secret}\n");
+        write_master(harness.master(), payload.as_bytes());
+
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        assert_eq!(code, 0);
+
+        // Secret-bearing typeahead must be dropped rather than pushed back via TIOCSTI.
+        let mut waiting: libc::c_int = 0;
+        // SAFETY: Valid PTY fd for FIONREAD.
+        assert_eq!(
+            unsafe { libc::ioctl(harness.slave().as_raw_fd(), libc::FIONREAD, &mut waiting) },
+            0
+        );
+        assert_eq!(
+            waiting, 0,
+            "secret-bearing typeahead must not be pushed back via TIOCSTI, got {waiting} bytes"
+        );
     }
 }

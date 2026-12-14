@@ -1,7 +1,8 @@
-//! Outer terminal ownership, raw-mode transitions, winsize sync, and
-//! panic-safe restoration for the Unix `child_io` interposer.
+//! Outer terminal ownership, raw-mode transitions, POSIX PTY opening, winsize
+//! sync, inherited-fd inspection, and panic-safe restoration for `child_io`.
 
 use std::cell::UnsafeCell;
+use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
@@ -34,9 +35,12 @@ static PANIC_SLOT: PanicTermiosSlot = PanicTermiosSlot {
 };
 
 /// Restores outer terminal mode from the panic hook without acquiring locks.
+///
+/// Only halts stdin forwarding when a raw-mode slot is actually active so a
+/// caught unwind on an unrelated thread does not permanently wedge a later
+/// foreground resume.
 #[inline]
 pub(super) fn restore_terminal_on_panic() {
-    STOP_STDIN_ON_PANIC.store(true, Ordering::Release);
     if PANIC_SLOT
         .state
         .compare_exchange(
@@ -47,16 +51,13 @@ pub(super) fn restore_terminal_on_panic() {
         )
         .is_ok()
     {
+        STOP_STDIN_ON_PANIC.store(true, Ordering::Release);
         let fd = PANIC_SLOT.fd.load(Ordering::Acquire);
         if fd >= 0 {
             // SAFETY: `SLOT_RESTORING` grants exclusive read access to `termios`
             // initialized while transitioning to `SLOT_ACTIVE`.
             let saved = unsafe { *PANIC_SLOT.termios.get() };
-            // SAFETY: `TCSANOW` never blocks on output drain and never discards
-            // buffered typeahead.
-            unsafe {
-                libc::tcsetattr(fd, libc::TCSANOW, &saved);
-            }
+            let _ = set_termios_now_ignoring_ttou(fd, &saved);
         }
         PANIC_SLOT.fd.store(-1, Ordering::Release);
         PANIC_SLOT.state.store(SLOT_EMPTY, Ordering::Release);
@@ -129,6 +130,7 @@ impl OuterTerminalGuard {
         if self.raw_active {
             return Ok(());
         }
+        STOP_STDIN_ON_PANIC.store(false, Ordering::Release);
         let mut raw = self.saved;
         // SAFETY: `raw` is a valid initialized `termios` struct.
         unsafe {
@@ -196,6 +198,7 @@ impl OuterTerminalGuard {
 impl Drop for OuterTerminalGuard {
     fn drop(&mut self) {
         self.restore();
+        STOP_STDIN_ON_PANIC.store(false, Ordering::Release);
         TERMINAL_CLAIMED.store(false, Ordering::Release);
     }
 }
@@ -228,17 +231,138 @@ pub(super) fn same_open_file(a: RawFd, b: RawFd) -> bool {
     stat_a.st_dev == stat_b.st_dev && stat_a.st_ino == stat_b.st_ino
 }
 
-/// Returns `true` when this process is in the foreground process group of
-/// `tty_fd`.
-pub(super) fn is_foreground(tty_fd: RawFd) -> bool {
+/// Relationship between this process's process group and `tty_fd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ForegroundState {
+    /// `tty_fd` is our controlling terminal and we own its foreground group.
+    Foreground,
+    /// `tty_fd` is our controlling terminal and another group owns foreground.
+    Background,
+    /// `tty_fd` is a TTY without job-control association to our session
+    /// (`tcgetpgrp` returned `ENOTTY`, e.g. stdout redirected to another PTY).
+    NoJobControl,
+}
+
+impl ForegroundState {
+    #[inline]
+    pub(super) fn runs_in_foreground(self) -> bool {
+        !matches!(self, Self::Background)
+    }
+}
+
+/// Probes whether this process owns the foreground group of `tty_fd`.
+pub(super) fn foreground_state(tty_fd: RawFd) -> ForegroundState {
     // SAFETY: `tcgetpgrp` and `getpgrp` take no pointers and have no UB.
     let fg = unsafe { libc::tcgetpgrp(tty_fd) };
     if fg < 0 {
-        return false;
+        return ForegroundState::NoJobControl;
     }
     // SAFETY: `getpgrp` is always safe.
     let pgrp = unsafe { libc::getpgrp() };
-    fg == pgrp
+    if fg == pgrp {
+        ForegroundState::Foreground
+    } else {
+        ForegroundState::Background
+    }
+}
+
+/// Returns `true` when this process currently has an openable controlling
+/// terminal (`/dev/tty`).
+pub(super) fn has_controlling_tty() -> bool {
+    // SAFETY: Opening and immediately closing `/dev/tty` with `O_NOCTTY`.
+    let fd = unsafe {
+        libc::open(
+            c"/dev/tty".as_ptr(),
+            libc::O_RDONLY | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        // SAFETY: Valid fd just opened.
+        unsafe {
+            libc::close(fd);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Reopens the terminal behind `tty_fd` read-only (`O_RDONLY | O_NOCTTY`) so a
+/// child that inherits stdin without raw forwarding cannot bypass masking by
+/// writing to fd 0 (`echo $SECRET >&0` fails with `EBADF`). Falls back to
+/// `/dev/null` if the tty path cannot be resolved or reopened.
+pub(super) fn open_readonly_tty_or_null(tty_fd: RawFd) -> io::Result<OwnedFd> {
+    let mut name_buf = [0 as libc::c_char; 256];
+    // SAFETY: `ttyname_r` writes a NUL-terminated path into `name_buf`.
+    let resolved = unsafe { libc::ttyname_r(tty_fd, name_buf.as_mut_ptr(), name_buf.len()) == 0 };
+    if resolved {
+        // SAFETY: `name_buf` is NUL-terminated by `ttyname_r`.
+        let fd = unsafe {
+            libc::open(
+                name_buf.as_ptr(),
+                libc::O_RDONLY | libc::O_NOCTTY | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: Fresh owned fd.
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            return ensure_cloexec_above_stdio(owned);
+        }
+    }
+    // SAFETY: Static NUL-terminated path.
+    let null_fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if null_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Fresh owned fd.
+    ensure_cloexec_above_stdio(unsafe { OwnedFd::from_raw_fd(null_fd) })
+}
+
+/// Collects all currently open descriptors `>= 3` that lack `FD_CLOEXEC`
+/// (such as shell-inherited `3>&1`), excluding `keep_open`, so the child
+/// closes them before `execve` without scanning up to `RLIMIT_NOFILE`.
+pub(super) fn collect_inherited_extra_fds(keep_open: &[RawFd]) -> Vec<RawFd> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "ios"
+    ))]
+    let fd_dir = "/dev/fd";
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "ios"
+    )))]
+    let fd_dir = "/proc/self/fd";
+
+    let Ok(entries) = std::fs::read_dir(fd_dir) else {
+        return Vec::new();
+    };
+    let mut extras = Vec::new();
+    for entry in entries.flatten() {
+        let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<RawFd>().ok())
+        else {
+            continue;
+        };
+        if fd < 3 || keep_open.contains(&fd) {
+            continue;
+        }
+        // SAFETY: `F_GETFD` is safe on any integer fd.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+            extras.push(fd);
+        }
+    }
+    extras
 }
 
 pub(super) fn get_termios(fd: RawFd) -> io::Result<libc::termios> {
@@ -261,7 +385,7 @@ pub(super) fn set_termios_now(fd: RawFd, termios: &libc::termios) -> io::Result<
 }
 
 /// Restores terminal modes while temporarily ignoring `SIGTTOU` so a background
-/// restore during teardown or signal handling cannot stop the process.
+/// restore during teardown, signal handling, or panic cannot stop the process.
 fn set_termios_now_ignoring_ttou(fd: RawFd, termios: &libc::termios) -> io::Result<()> {
     let mut prev = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
     let mut ign = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
@@ -285,19 +409,10 @@ fn set_termios_now_ignoring_ttou(fd: RawFd, termios: &libc::termios) -> io::Resu
 /// modes into the child's PTY.
 pub(super) fn cooked_termios_from(base: &libc::termios) -> libc::termios {
     let mut t = *base;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let utf8_flag = libc::IUTF8;
-    #[cfg(not(target_os = "macos"))]
-    let utf8_flag = {
-        #[cfg(target_os = "linux")]
-        {
-            libc::IUTF8
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            0
-        }
-    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let utf8_flag = 0;
     t.c_iflag = libc::ICRNL | libc::IXON | utf8_flag;
     t.c_oflag = libc::OPOST | libc::ONLCR;
     t.c_cflag = (t.c_cflag & !(libc::CSIZE | libc::PARENB)) | libc::CS8 | libc::CREAD;
@@ -321,32 +436,93 @@ pub(super) fn sync_winsize(outer_tty_fd: RawFd, inner_master_fd: RawFd) {
     }
 }
 
-/// Opens a new PTY pair `(master, slave)` with `FD_CLOEXEC` set on both ends
-/// and neither descriptor occupying fds 0..=2.
+/// Opens a new PTY pair `(master, slave)` via POSIX `posix_openpt` +
+/// `grantpt` + `unlockpt` (avoids `-lutil` linkage issues on older glibc and
+/// opens both ends with `O_CLOEXEC` cleanly), ensuring neither descriptor
+/// occupies fds 0..=2.
 pub(super) fn open_pty_pair() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut master_raw: libc::c_int = -1;
-    let mut slave_raw: libc::c_int = -1;
-    // SAFETY: `openpty` writes owned descriptors to both pointers on success.
-    if unsafe {
-        libc::openpty(
-            &mut master_raw,
-            &mut slave_raw,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    } != 0
+    // SAFETY: `posix_openpt` returns a newly owned master fd or -1.
+    let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    let master_raw = if master_raw < 0 {
+        // Fallback for older kernels that reject `O_CLOEXEC` in `posix_openpt`.
+        // SAFETY: Standard POSIX `posix_openpt` flags.
+        unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) }
+    } else {
+        master_raw
+    };
+    if master_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `master_raw` is a fresh unique descriptor.
+    let master = ensure_cloexec_above_stdio(unsafe { OwnedFd::from_raw_fd(master_raw) })?;
+
+    // SAFETY: `master` is a valid open PTY master fd.
+    if unsafe { libc::grantpt(master.as_raw_fd()) } != 0
+        || unsafe { libc::unlockpt(master.as_raw_fd()) } != 0
     {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `openpty` returned two unique owned fds.
-    let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
-    // SAFETY: `openpty` returned two unique owned fds.
-    let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
 
-    let master = ensure_cloexec_above_stdio(master)?;
-    let slave = ensure_cloexec_above_stdio(slave)?;
+    let slave_path = pty_slave_path(master.as_raw_fd())?;
+    // SAFETY: `slave_path` is NUL-terminated.
+    let slave_raw = unsafe {
+        libc::open(
+            slave_path.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if slave_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `slave_raw` is a fresh unique descriptor.
+    let slave = ensure_cloexec_above_stdio(unsafe { OwnedFd::from_raw_fd(slave_raw) })?;
     Ok((master, slave))
+}
+
+fn pty_slave_path(master_fd: RawFd) -> io::Result<std::ffi::CString> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0 as libc::c_char; 128];
+        // SAFETY: `TIOCPTYGNAME` writes a NUL-terminated 128-byte slave path on macOS.
+        if unsafe {
+            libc::ioctl(
+                master_fd,
+                libc::c_ulong::from(libc::TIOCPTYGNAME),
+                buf.as_mut_ptr(),
+            )
+        } == 0
+        {
+            // SAFETY: NUL-terminated by `TIOCPTYGNAME`.
+            let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
+            return Ok(cstr.to_owned());
+        }
+        Err(io::Error::last_os_error())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = [0 as libc::c_char; 256];
+        // SAFETY: `ptsname_r` writes a NUL-terminated path into `buf`.
+        if unsafe { libc::ptsname_r(master_fd, buf.as_mut_ptr(), buf.len()) } == 0 {
+            // SAFETY: NUL-terminated by `ptsname_r`.
+            let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
+            return Ok(cstr.to_owned());
+        }
+        Err(io::Error::last_os_error())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        static PTSNAME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = PTSNAME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: Serialized by `PTSNAME_LOCK`; `ptsname` returns static NUL string.
+        let ptr = unsafe { libc::ptsname(master_fd) };
+        if ptr.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: Non-null NUL-terminated string from `ptsname`.
+        Ok(unsafe { CStr::from_ptr(ptr) }.to_owned())
+    }
 }
 
 /// Creates a pipe `(read, write)` with `FD_CLOEXEC` set and neither descriptor
@@ -377,7 +553,6 @@ pub(super) fn ensure_cloexec_above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
         if moved < 0 {
             return Err(io::Error::last_os_error());
         }
-        // `fd` drops here, closing the original < 3 descriptor.
         // SAFETY: `moved` is a newly created unique fd.
         return Ok(unsafe { OwnedFd::from_raw_fd(moved) });
     }
@@ -407,12 +582,31 @@ pub(super) fn set_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
 }
 
 /// Pushes unread typeahead captured from the inner PTY back into the outer
-/// controlling terminal after restoring terminal modes. Best-effort: ignored
-/// when the kernel disables `TIOCSTI` (e.g. Linux 6.2+ `legacy_tiocsti=0`) or
-/// the descriptor is no longer the controlling terminal.
-pub(super) fn push_back_typeahead(outer_tty_fd: RawFd, bytes: &[u8]) {
-    if bytes.is_empty() {
+/// controlling terminal after restoring terminal modes.
+///
+/// Drops push-back if the buffered bytes match any secret (or hold a 4+ byte
+/// partial secret prefix) so the restored outer terminal cannot echo a hidden
+/// secret raw, and skips unsafe control bytes (preserving `\t`, `\n`, `\r`,
+/// and printable/UTF-8 bytes).
+pub(super) fn push_back_typeahead(
+    outer_tty_fd: RawFd,
+    bytes: &[u8],
+    patterns: &std::sync::Arc<lpm_common::secret_mask::PatternSet>,
+) {
+    if bytes.is_empty() || lpm_common::secret_mask::matches_any_active(bytes) {
         return;
+    }
+    if !patterns.is_empty() {
+        let mut masker = lpm_common::secret_mask::Masker::new(std::sync::Arc::clone(patterns));
+        let mut out = Vec::with_capacity(bytes.len());
+        masker.feed(bytes, &mut out);
+        if masker.partial_len() >= super::MIN_PATTERN_BYTES {
+            return;
+        }
+        masker.finish(&mut out);
+        if out != bytes {
+            return;
+        }
     }
     #[cfg(any(
         target_os = "macos",
@@ -423,9 +617,12 @@ pub(super) fn push_back_typeahead(outer_tty_fd: RawFd, bytes: &[u8]) {
         target_os = "linux"
     ))]
     {
-        for byte in bytes {
+        for &byte in bytes {
+            if (byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r')) || byte == 0x7f {
+                continue;
+            }
             // SAFETY: `TIOCSTI` reads one `char` from the provided pointer.
-            let rc = unsafe { libc::ioctl(outer_tty_fd, libc::TIOCSTI, byte as *const u8) };
+            let rc = unsafe { libc::ioctl(outer_tty_fd, libc::TIOCSTI, &byte as *const u8) };
             if rc != 0 {
                 break;
             }

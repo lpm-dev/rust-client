@@ -148,6 +148,9 @@ pub struct PatternSet {
     /// Per-process keyed digest of compiled patterns and masks for O(1)
     /// content deduplication in the active-masking registry.
     content_fingerprint: [u8; 32],
+    /// Original inputs retained (with `Zeroizing` values) so multiple active
+    /// sets can be merged into a single union automaton without chaining leaks.
+    sources: Vec<SecretInput>,
     stats: PatternBuildStats,
 }
 
@@ -321,8 +324,49 @@ impl PatternSet {
             has_b64,
             public_scheme_safe,
             content_fingerprint,
+            sources: secrets.to_vec(),
             stats,
         })
+    }
+
+    /// Merges zero or more compiled [`PatternSet`]s into a single union
+    /// automaton. Zero-cost (`Arc::clone`) when exactly one non-empty set is
+    /// present; rebuilds one combined automaton when multiple distinct sets are
+    /// active so streaming idle releases and overlapping substrings never suffer
+    /// from chained-masker leaks or registration-order dependence.
+    pub fn merge(sets: &[Arc<Self>]) -> Arc<Self> {
+        let mut non_empty: Vec<&Arc<Self>> = Vec::with_capacity(sets.len());
+        for set in sets {
+            if !set.is_empty()
+                && !non_empty.iter().any(|existing| {
+                    Arc::ptr_eq(existing, set)
+                        || existing.content_fingerprint() == set.content_fingerprint()
+                })
+            {
+                non_empty.push(set);
+            }
+        }
+        match non_empty.len() {
+            0 => Self::build(&[]),
+            1 => Arc::clone(non_empty[0]),
+            _ => {
+                let total: usize = non_empty.iter().map(|s| s.sources.len()).sum();
+                let mut combined: Vec<SecretInput> = Vec::with_capacity(total);
+                for set in non_empty {
+                    for input in &set.sources {
+                        let duplicate = combined.iter().any(|existing| {
+                            existing.key == input.key
+                                && existing.kind == input.kind
+                                && existing.value.as_slice() == input.value.as_slice()
+                        });
+                        if !duplicate {
+                            combined.push(input.clone());
+                        }
+                    }
+                }
+                Self::build(&combined)
+            }
+        }
     }
 
     /// Process-local content fingerprint used to deduplicate identical compiled

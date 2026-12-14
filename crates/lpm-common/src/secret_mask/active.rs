@@ -12,12 +12,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock, TryLockError};
 
 use super::{Masker, PatternSet, Release, mask_bytes_cow, mask_str, matches_any};
-use zeroize::Zeroize;
 
 struct ActiveRegistry {
     entries: Vec<(u64, Arc<PatternSet>)>,
     sessions: Vec<(u64, Vec<Arc<PatternSet>>)>,
     snapshot: Arc<Vec<Arc<PatternSet>>>,
+    merged: Arc<PatternSet>,
 }
 
 impl ActiveRegistry {
@@ -26,6 +26,7 @@ impl ActiveRegistry {
             entries: Vec::new(),
             sessions: Vec::new(),
             snapshot: Arc::new(Vec::new()),
+            merged: Arc::clone(&EMPTY_PATTERN_SET),
         }
     }
 
@@ -57,6 +58,11 @@ impl ActiveRegistry {
                 }
             }
         }
+        self.merged = match sets.len() {
+            0 => Arc::clone(&EMPTY_PATTERN_SET),
+            1 => Arc::clone(&sets[0]),
+            _ => PatternSet::merge(&sets),
+        };
         ACTIVE_COUNT.store(sets.len(), Ordering::Release);
         self.snapshot = Arc::new(sets);
     }
@@ -67,6 +73,7 @@ static ACTIVE_REGISTRY: LazyLock<RwLock<ActiveRegistry>> =
     LazyLock::new(|| RwLock::new(ActiveRegistry::new()));
 static NEXT_GUARD_ID: AtomicU64 = AtomicU64::new(1);
 static EMPTY_SNAPSHOT: LazyLock<Arc<Vec<Arc<PatternSet>>>> = LazyLock::new(|| Arc::new(Vec::new()));
+static EMPTY_PATTERN_SET: LazyLock<Arc<PatternSet>> = LazyLock::new(|| PatternSet::build(&[]));
 
 /// Replacement emitted if a panic occurs while the active-pattern registry's
 /// write lock is held on the same thread (fail-closed rather than leaking raw
@@ -227,6 +234,32 @@ pub fn try_active_pattern_snapshot() -> Option<Arc<Vec<Arc<PatternSet>>>> {
     }
 }
 
+/// Returns the single unified [`PatternSet`] covering all currently active
+/// registrations (one `Arc::clone`, zero rebuild on read).
+#[inline]
+pub fn active_merged_pattern_set() -> Arc<PatternSet> {
+    if !has_active_patterns() {
+        return Arc::clone(&EMPTY_PATTERN_SET);
+    }
+    let reg = ACTIVE_REGISTRY
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(&reg.merged)
+}
+
+/// Non-blocking merged snapshot for panic hooks: returns `None` if the
+/// registry write lock is currently held.
+pub fn try_active_merged_pattern_set() -> Option<Arc<PatternSet>> {
+    if !has_active_patterns() {
+        return Some(Arc::clone(&EMPTY_PATTERN_SET));
+    }
+    match ACTIVE_REGISTRY.try_read() {
+        Ok(reg) => Some(Arc::clone(&reg.merged)),
+        Err(TryLockError::Poisoned(poisoned)) => Some(Arc::clone(&poisoned.into_inner().merged)),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Clones the currently registered non-empty pattern sets, deduplicated by
 /// pointer identity.
 pub fn active_pattern_sets() -> Vec<Arc<PatternSet>> {
@@ -234,40 +267,30 @@ pub fn active_pattern_sets() -> Vec<Arc<PatternSet>> {
     (*snapshot).clone()
 }
 
-/// Applies `sets` to `input`, borrowing with zero heap allocations when
-/// nothing matches.
+/// Applies `sets` to `input` using a single unified automaton, borrowing with
+/// zero heap allocations when nothing matches.
 pub fn apply_pattern_sets_bytes<'a>(sets: &[Arc<PatternSet>], input: &'a [u8]) -> Cow<'a, [u8]> {
     if sets.is_empty() || input.is_empty() {
         return Cow::Borrowed(input);
     }
-    let mut current: Cow<'a, [u8]> = Cow::Borrowed(input);
-    for set in sets {
-        if set.is_empty() {
-            continue;
-        }
-        if let Cow::Owned(masked) = mask_bytes_cow(set, current.as_ref()) {
-            current = Cow::Owned(masked);
-        }
+    if sets.len() == 1 {
+        return mask_bytes_cow(&sets[0], input);
     }
-    current
+    let merged = PatternSet::merge(sets);
+    mask_bytes_cow(&merged, input)
 }
 
-/// Applies `sets` to `input`, borrowing with zero heap allocations when
-/// nothing matches.
+/// Applies `sets` to `input` using a single unified automaton, borrowing with
+/// zero heap allocations when nothing matches.
 pub fn apply_pattern_sets_str<'a>(sets: &[Arc<PatternSet>], input: &'a str) -> Cow<'a, str> {
     if sets.is_empty() || input.is_empty() {
         return Cow::Borrowed(input);
     }
-    let mut current: Cow<'a, str> = Cow::Borrowed(input);
-    for set in sets {
-        if set.is_empty() {
-            continue;
-        }
-        if let Cow::Owned(masked) = mask_str(set, current.as_ref()) {
-            current = Cow::Owned(masked);
-        }
+    if sets.len() == 1 {
+        return mask_str(&sets[0], input);
     }
-    current
+    let merged = PatternSet::merge(sets);
+    mask_str(&merged, input)
 }
 
 /// Masks `input` against all currently active pattern sets, borrowing on the
@@ -277,8 +300,8 @@ pub fn mask_active_bytes<'a>(input: &'a [u8]) -> Cow<'a, [u8]> {
     if input.is_empty() || !has_active_patterns() {
         return Cow::Borrowed(input);
     }
-    let sets = active_pattern_snapshot();
-    apply_pattern_sets_bytes(&sets, input)
+    let merged = active_merged_pattern_set();
+    mask_bytes_cow(&merged, input)
 }
 
 /// Masks `input` against all currently active pattern sets, borrowing on the
@@ -288,8 +311,8 @@ pub fn mask_active_str<'a>(input: &'a str) -> Cow<'a, str> {
     if input.is_empty() || !has_active_patterns() {
         return Cow::Borrowed(input);
     }
-    let sets = active_pattern_snapshot();
-    apply_pattern_sets_str(&sets, input)
+    let merged = active_merged_pattern_set();
+    mask_str(&merged, input)
 }
 
 /// Masks an owned `String` in place, returning the original allocation
@@ -312,8 +335,8 @@ pub fn matches_any_active(input: &[u8]) -> bool {
     if input.is_empty() || !has_active_patterns() {
         return false;
     }
-    let sets = active_pattern_snapshot();
-    sets.iter().any(|set| matches_any(set, input))
+    let merged = active_merged_pattern_set();
+    matches_any(&merged, input)
 }
 
 /// Panic-safe masking for panic hooks: never blocks on the registry lock and
@@ -323,10 +346,10 @@ pub fn mask_active_str_panic_safe<'a>(input: &'a str) -> Cow<'a, str> {
     if input.is_empty() || !has_active_patterns() {
         return Cow::Borrowed(input);
     }
-    let Some(sets) = try_active_pattern_snapshot() else {
+    let Some(merged) = try_active_merged_pattern_set() else {
         return Cow::Borrowed(LOCKED_MASKER_FALLBACK);
     };
-    apply_pattern_sets_str(&sets, input)
+    mask_str(&merged, input)
 }
 
 /// Collects a deduplicated slice of `extra` plus all globally active patterns.
@@ -541,168 +564,102 @@ fn mask_json_value_inner(
     }
 }
 
-/// Stateful streaming masker over a captured snapshot of active pattern sets.
+/// Stateful streaming masker backed by a single unified automaton over the
+/// captured snapshot of active pattern sets.
 ///
-/// Capturing the snapshot at reader-thread spawn ensures detached or slow
-/// reader threads keep masking even if an outer guard drops, preserves
-/// multi-line secret matching across `\n` boundaries, and avoids per-line
-/// lock acquisition or `Masker` allocations.
+/// Using one merged automaton avoids chained-masker idle-release leaks and
+/// registration-order dependence when multiple pattern sets are active.
 pub struct ActiveStreamMasker {
-    maskers: Vec<Masker>,
-    scratch_a: Vec<u8>,
-    scratch_b: Vec<u8>,
-}
-
-impl Drop for ActiveStreamMasker {
-    fn drop(&mut self) {
-        self.scratch_a.zeroize();
-        self.scratch_b.zeroize();
-    }
+    masker: Option<Masker>,
 }
 
 impl ActiveStreamMasker {
     /// Captures the currently active pattern snapshot for a stream.
     pub fn capture_active() -> Self {
-        Self::from_snapshot(&active_pattern_snapshot())
+        Self::from_pattern_set(active_merged_pattern_set())
     }
 
     /// Captures the currently active pattern snapshot with an explicit initial
-    /// buffer capacity per inner masker.
+    /// buffer capacity.
     pub fn capture_active_with_capacity(capacity: usize) -> Self {
-        Self::from_snapshot_with_capacity(&active_pattern_snapshot(), capacity)
+        Self::from_pattern_set_with_capacity(active_merged_pattern_set(), capacity)
     }
 
-    /// Builds a streaming masker from a pre-captured snapshot.
+    /// Builds a streaming masker from a single unified [`PatternSet`].
+    pub fn from_pattern_set(set: Arc<PatternSet>) -> Self {
+        let masker = (!set.is_empty()).then(|| Masker::new(set));
+        Self { masker }
+    }
+
+    /// Builds a streaming masker from a single unified [`PatternSet`] with an
+    /// explicit initial buffer capacity.
+    pub fn from_pattern_set_with_capacity(set: Arc<PatternSet>, capacity: usize) -> Self {
+        let masker = (!set.is_empty()).then(|| Masker::with_capacity(set, capacity));
+        Self { masker }
+    }
+
+    /// Builds a streaming masker from a pre-captured slice of pattern sets
+    /// (merging them into one unified automaton when multiple sets are present).
     pub fn from_snapshot(sets: &[Arc<PatternSet>]) -> Self {
-        let maskers = sets
-            .iter()
-            .filter(|set| !set.is_empty())
-            .map(|set| Masker::new(Arc::clone(set)))
-            .collect();
-        Self {
-            maskers,
-            scratch_a: Vec::new(),
-            scratch_b: Vec::new(),
-        }
+        Self::from_pattern_set(PatternSet::merge(sets))
     }
 
-    /// Builds a streaming masker from a pre-captured snapshot with an explicit
-    /// initial buffer capacity per inner masker.
+    /// Builds a streaming masker from a pre-captured slice of pattern sets with
+    /// an explicit initial buffer capacity.
     pub fn from_snapshot_with_capacity(sets: &[Arc<PatternSet>], capacity: usize) -> Self {
-        let maskers = sets
-            .iter()
-            .filter(|set| !set.is_empty())
-            .map(|set| Masker::with_capacity(Arc::clone(set), capacity))
-            .collect();
-        Self {
-            maskers,
-            scratch_a: Vec::new(),
-            scratch_b: Vec::new(),
-        }
+        Self::from_pattern_set_with_capacity(PatternSet::merge(sets), capacity)
     }
 
     /// Whether this stream masker has any active patterns.
     #[inline]
     pub fn is_active(&self) -> bool {
-        !self.maskers.is_empty()
+        self.masker.is_some()
     }
 
     /// Configures the minimum visible-text partial-match length held back
-    /// across all captured maskers (e.g. `4` during active terminal typing).
+    /// (e.g. `4` during active terminal typing).
     #[inline]
     pub fn set_min_hold(&mut self, bytes: usize) {
-        for masker in &mut self.maskers {
+        if let Some(masker) = &mut self.masker {
             masker.set_min_hold(bytes);
         }
     }
 
-    /// Total bytes currently held across all captured maskers awaiting
-    /// resolution or idle release.
+    /// Bytes currently held awaiting resolution or idle release.
     #[inline]
     pub fn pending(&self) -> usize {
-        self.maskers.iter().map(Masker::pending).sum()
+        self.masker.as_ref().map_or(0, Masker::pending)
     }
 
-    /// Longest active visible-text partial match across all captured maskers.
+    /// Active visible-text partial-match length.
     #[inline]
     pub fn partial_len(&self) -> usize {
-        self.maskers
-            .iter()
-            .map(Masker::partial_len)
-            .max()
-            .unwrap_or(0)
+        self.masker.as_ref().map_or(0, Masker::partial_len)
     }
 
-    /// Feeds raw bytes through all captured maskers, writing committed output
+    /// Feeds raw bytes through the unified masker, writing committed output
     /// bytes into `out`.
     pub fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) {
         if input.is_empty() {
             return;
         }
-        match self.maskers.len() {
-            0 => out.extend_from_slice(input),
-            1 => self.maskers[0].feed(input, out),
-            _ => {
-                self.scratch_a.clear();
-                self.maskers[0].feed(input, &mut self.scratch_a);
-                let last = self.maskers.len() - 1;
-                for idx in 1..last {
-                    self.scratch_b.clear();
-                    self.maskers[idx].feed(&self.scratch_a, &mut self.scratch_b);
-                    std::mem::swap(&mut self.scratch_a, &mut self.scratch_b);
-                }
-                self.maskers[last].feed(&self.scratch_a, out);
-            }
+        match &mut self.masker {
+            None => out.extend_from_slice(input),
+            Some(masker) => masker.feed(input, out),
         }
     }
 
-    /// Releases held partial bytes across all captured maskers without
-    /// discarding matching context.
+    /// Releases held partial bytes without discarding matching context.
     pub fn release(&mut self, how: Release, out: &mut Vec<u8>) {
-        if self.pending() == 0 {
-            return;
-        }
-        match self.maskers.len() {
-            0 => {}
-            1 => self.maskers[0].release(how, out),
-            _ => {
-                self.scratch_a.clear();
-                self.maskers[0].release(how, &mut self.scratch_a);
-                let last = self.maskers.len() - 1;
-                for idx in 1..last {
-                    self.scratch_b.clear();
-                    if !self.scratch_a.is_empty() {
-                        self.maskers[idx].feed(&self.scratch_a, &mut self.scratch_b);
-                    }
-                    self.maskers[idx].release(how, &mut self.scratch_b);
-                    std::mem::swap(&mut self.scratch_a, &mut self.scratch_b);
-                }
-                if !self.scratch_a.is_empty() {
-                    self.maskers[last].feed(&self.scratch_a, out);
-                }
-                self.maskers[last].release(how, out);
-            }
+        if let Some(masker) = &mut self.masker {
+            masker.release(how, out);
         }
     }
 
     /// Flushes all held streaming state at EOF into `out`.
     pub fn finish(&mut self, out: &mut Vec<u8>) {
-        match self.maskers.len() {
-            0 => {}
-            1 => self.maskers[0].finish(out),
-            _ => {
-                self.scratch_a.clear();
-                self.maskers[0].finish(&mut self.scratch_a);
-                let last = self.maskers.len() - 1;
-                for idx in 1..last {
-                    self.scratch_b.clear();
-                    self.maskers[idx].feed(&self.scratch_a, &mut self.scratch_b);
-                    self.maskers[idx].finish(&mut self.scratch_b);
-                    std::mem::swap(&mut self.scratch_a, &mut self.scratch_b);
-                }
-                self.maskers[last].feed(&self.scratch_a, out);
-                self.maskers[last].finish(out);
-            }
+        if let Some(masker) = &mut self.masker {
+            masker.finish(out);
         }
     }
 }
@@ -937,5 +894,70 @@ mod tests {
         let text = String::from_utf8(out).expect("utf8");
         assert!(!text.contains("beta_secret_2222"), "secret leaked: {text}");
         assert!(text.ends_with(" done"), "trailing text preserved: {text}");
+    }
+
+    #[test]
+    fn active_stream_masker_multi_set_idle_release_and_substring_overlap_never_leak_in_either_order()
+     {
+        let a_secret = "Xq7m-alpha-token-0001";
+        let b_secret = "abcdeXyz123-bravo-secret-9999";
+        let sub_secret = "Xyz123-bravo";
+
+        let set_a = PatternSet::build(&[SecretInput::value("A_KEY", a_secret)]);
+        let set_b = PatternSet::build(&[SecretInput::value("B_KEY", b_secret)]);
+        let set_sub = PatternSet::build(&[SecretInput::value("SUB_KEY", sub_secret)]);
+
+        for sets in [
+            vec![Arc::clone(&set_a), Arc::clone(&set_b)],
+            vec![Arc::clone(&set_b), Arc::clone(&set_a)],
+        ] {
+            // 1. Idle release mid-secret when set A holds the last byte (`X`)
+            //    while set B holds a 6-byte prefix (`abcdeX`).
+            let mut stream = ActiveStreamMasker::from_snapshot(&sets);
+            let mut out = Vec::new();
+            stream.feed(b"tok=abcdeX", &mut out);
+            stream.release(Release::Masked, &mut out);
+            stream.feed(b"yz123-bravo-secret-9999 end\n", &mut out);
+            stream.finish(&mut out);
+            let rendered = String::from_utf8(out).expect("utf8");
+            assert!(
+                !rendered.contains("abcde") && !rendered.contains("bravo-secret"),
+                "idle release leaked across two sets: {rendered:?}"
+            );
+            assert!(rendered.starts_with("tok=[hidden"), "{rendered:?}");
+            assert!(rendered.ends_with(" end\n"), "{rendered:?}");
+
+            // 2. One-byte trickle with idle release after every byte: at most 3
+            //    prefix bytes may ever appear.
+            let mut trickle = ActiveStreamMasker::from_snapshot(&sets);
+            let mut trickle_out = Vec::new();
+            for &byte in b_secret.as_bytes() {
+                trickle.feed(&[byte], &mut trickle_out);
+                trickle.release(Release::Raw, &mut trickle_out);
+            }
+            trickle.finish(&mut trickle_out);
+            let trickle_text = String::from_utf8(trickle_out).expect("utf8");
+            assert!(
+                !trickle_text.contains(&b_secret[..4]) && !trickle_text.contains("bravo-secret"),
+                "trickle leaked across two sets: {trickle_text:?}"
+            );
+        }
+
+        // 3. Single-chunk feed with substring overlap between two sets must
+        //    mask the full outer secret regardless of registration order.
+        for sets in [
+            vec![Arc::clone(&set_sub), Arc::clone(&set_b)],
+            vec![Arc::clone(&set_b), Arc::clone(&set_sub)],
+        ] {
+            let mut stream = ActiveStreamMasker::from_snapshot(&sets);
+            let mut out = Vec::new();
+            stream.feed(format!("tok={b_secret} end\n").as_bytes(), &mut out);
+            stream.finish(&mut out);
+            let rendered = String::from_utf8(out).expect("utf8");
+            assert!(
+                !rendered.contains("abcde") && !rendered.contains("secret-9999"),
+                "overlapping substring set leaked outer secret parts: {rendered:?}"
+            );
+        }
     }
 }

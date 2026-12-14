@@ -3,31 +3,157 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use lpm_common::LpmError;
-use lpm_common::secret_mask::{ActiveStreamMasker, PatternSet, Release};
-use zeroize::Zeroize;
+use lpm_common::secret_mask::{ActiveStreamMasker, MIN_PATTERN_BYTES, PatternSet, Release};
+use zeroize::{Zeroize, Zeroizing};
 
 use super::shim::{
     CMD_BACKGROUND, CMD_FOREGROUND, CMD_SIGNAL_FG, CMD_SIGNAL_GROUP, CMD_TERMINATE_TREE, ExecSpec,
-    ShimEvent, ShimHandle, ShimStdio,
+    ShimEvent, ShimHandle, ShimStdio, raw_errno, set_raw_errno,
 };
 use super::terminal::{
-    OuterTerminalGuard, cooked_termios_from, is_foreground, is_tty, open_pipe_cloexec,
-    open_pty_pair, panic_stopped_stdin, push_back_typeahead, same_open_file, set_nonblocking,
-    set_termios_now, sync_winsize,
+    ForegroundState, OuterTerminalGuard, collect_inherited_extra_fds, cooked_termios_from,
+    foreground_state, has_controlling_tty, is_tty, open_pipe_cloexec, open_pty_pair,
+    open_readonly_tty_or_null, panic_stopped_stdin, push_back_typeahead, same_open_file,
+    set_nonblocking, set_termios_now, sync_winsize,
 };
-use super::{ChildIoOptions, InterposerTimers, READ_BUF_BYTES, StopControl, stream_idle_deadline};
+use super::{
+    ChildIoOptions, InterposerTimers, MASKER_INITIAL_CAPACITY, READ_BUF_BYTES, StopControl,
+    stream_idle_deadline,
+};
 
 const MAX_POLL_TIMEOUT_MS: libc::c_int = 1_000;
 const CANCELLABLE_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
+const STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_POLITE_RETRY_DELAY: Duration = Duration::from_millis(200);
 const STDIN_BUF_BYTES: usize = 4096;
+const MAX_PRE_STOP_DRAIN_READS: usize = 16;
+const MAX_OUT_BUF_RETAINED_CAP: usize = 64 * 1024;
+const EXTERNAL_TSTP_WAIT: Duration = Duration::from_millis(100);
+
+/// Global lock-free wakeup state for raw `SIGTSTP`/`SIGCONT`/`SIGWINCH`
+/// handlers (installed via raw `sigaction` and restored to their exact prior
+/// dispositions on drop, avoiding `signal-hook`'s permanent handler retention).
+static PTY_SIG_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+static PTY_SIGWINCH: AtomicBool = AtomicBool::new(false);
+static PTY_SIGCONT: AtomicBool = AtomicBool::new(false);
+static PTY_SIGTSTP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn pty_job_signal_handler(sig: libc::c_int) {
+    let saved = raw_errno();
+    match sig {
+        libc::SIGWINCH => PTY_SIGWINCH.store(true, Ordering::Release),
+        libc::SIGCONT => PTY_SIGCONT.store(true, Ordering::Release),
+        libc::SIGTSTP => PTY_SIGTSTP.store(true, Ordering::Release),
+        _ => {}
+    }
+    let fd = PTY_SIG_WAKE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: `write` to a non-blocking pipe is async-signal-safe.
+        unsafe {
+            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+        }
+    }
+    set_raw_errno(saved);
+}
+
+/// Restores the exact prior `sigaction` for `SIGWINCH`, `SIGCONT`, and
+/// `SIGTSTP` when the PTY relay exits, so subsequent commands in the same
+/// process keep default `^Z` job control.
+struct PtyJobSignals {
+    prev_winch: Option<libc::sigaction>,
+    prev_cont: Option<libc::sigaction>,
+    prev_tstp: Option<libc::sigaction>,
+}
+
+impl PtyJobSignals {
+    fn install(wake_write_fd: RawFd) -> Self {
+        PTY_SIGWINCH.store(false, Ordering::Release);
+        PTY_SIGCONT.store(false, Ordering::Release);
+        PTY_SIGTSTP.store(false, Ordering::Release);
+        PTY_SIG_WAKE_FD.store(wake_write_fd, Ordering::Release);
+
+        let prev_winch = install_raw_handler(libc::SIGWINCH);
+        let prev_cont = install_raw_handler(libc::SIGCONT);
+        let prev_tstp = install_raw_handler(libc::SIGTSTP);
+
+        Self {
+            prev_winch,
+            prev_cont,
+            prev_tstp,
+        }
+    }
+
+    #[inline]
+    fn take_winch(&self) -> bool {
+        PTY_SIGWINCH.swap(false, Ordering::AcqRel)
+    }
+
+    #[inline]
+    fn take_cont(&self) -> bool {
+        PTY_SIGCONT.swap(false, Ordering::AcqRel)
+    }
+
+    #[inline]
+    fn take_tstp(&self) -> bool {
+        PTY_SIGTSTP.swap(false, Ordering::AcqRel)
+    }
+
+    #[inline]
+    fn clear_stop_cont(&self) {
+        PTY_SIGTSTP.store(false, Ordering::Release);
+        PTY_SIGCONT.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for PtyJobSignals {
+    fn drop(&mut self) {
+        PTY_SIG_WAKE_FD.store(-1, Ordering::Release);
+        if let Some(prev) = self.prev_tstp.take() {
+            restore_raw_handler(libc::SIGTSTP, &prev);
+        }
+        if let Some(prev) = self.prev_cont.take() {
+            restore_raw_handler(libc::SIGCONT, &prev);
+        }
+        if let Some(prev) = self.prev_winch.take() {
+            restore_raw_handler(libc::SIGWINCH, &prev);
+        }
+        PTY_SIGWINCH.store(false, Ordering::Release);
+        PTY_SIGCONT.store(false, Ordering::Release);
+        PTY_SIGTSTP.store(false, Ordering::Release);
+    }
+}
+
+fn install_raw_handler(sig: libc::c_int) -> Option<libc::sigaction> {
+    let mut prev = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    let mut act = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: `pty_job_signal_handler` is async-signal-safe and preserves errno.
+    unsafe {
+        (*act.as_mut_ptr()).sa_sigaction =
+            pty_job_signal_handler as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut (*act.as_mut_ptr()).sa_mask);
+        (*act.as_mut_ptr()).sa_flags = libc::SA_RESTART;
+        if libc::sigaction(sig, act.as_ptr(), prev.as_mut_ptr()) == 0 {
+            Some(prev.assume_init())
+        } else {
+            None
+        }
+    }
+}
+
+fn restore_raw_handler(sig: libc::c_int, prev: &libc::sigaction) {
+    // SAFETY: Restores the exact `sigaction` saved by `install_raw_handler`.
+    unsafe {
+        libc::sigaction(sig, prev, std::ptr::null_mut());
+    }
+}
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -42,6 +168,7 @@ struct OuterFds {
     stdin: RawFd,
     stdout: RawFd,
     stderr: RawFd,
+    is_real_stdio: bool,
 }
 
 impl Default for OuterFds {
@@ -50,20 +177,21 @@ impl Default for OuterFds {
             stdin: libc::STDIN_FILENO,
             stdout: libc::STDOUT_FILENO,
             stderr: libc::STDERR_FILENO,
+            is_real_stdio: true,
         }
     }
 }
 
 pub(super) fn run(
     command: &mut Command,
-    patterns: &[Arc<PatternSet>],
+    patterns: Arc<PatternSet>,
     stop: StopControl<'_>,
     options: ChildIoOptions<'_>,
     #[cfg(test)] test_fds: Option<TestOuterFds>,
     #[cfg(not(test))] _test_fds: Option<()>,
 ) -> Result<ExitStatus, LpmError> {
     if stop.is_stopped() {
-        return stop.check_result(ExitStatus::from_raw(0));
+        return stop.pre_spawn_stopped_result();
     }
 
     #[cfg(test)]
@@ -71,6 +199,7 @@ pub(super) fn run(
         stdin: fds.stdin,
         stdout: fds.stdout,
         stderr: fds.stderr,
+        is_real_stdio: false,
     });
     #[cfg(not(test))]
     let outer = OuterFds::default();
@@ -80,7 +209,7 @@ pub(super) fn run(
     let stderr_tty = is_tty(outer.stderr);
 
     if !stdout_tty && !stderr_tty {
-        return run_pipe_mode(command, patterns, stop, options, outer);
+        return run_pipe_mode(command, patterns, stop, options, outer, stdin_tty);
     }
 
     // Attempt exclusive claim over the outer controlling terminal when a TTY is
@@ -92,7 +221,7 @@ pub(super) fn run(
         outer.stderr
     };
     let Some(outer_guard) = OuterTerminalGuard::try_claim(primary_tty_fd) else {
-        return run_pipe_mode(command, patterns, stop, options, outer);
+        return run_pipe_mode(command, patterns, stop, options, outer, stdin_tty);
     };
 
     run_pty_mode(
@@ -118,8 +247,25 @@ pub(crate) fn run_with_test_fds(
 ) -> Result<ExitStatus, LpmError> {
     run(
         command,
-        patterns,
+        PatternSet::merge(patterns),
         StopControl::Signals(signals),
+        options,
+        Some(fds),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn run_cancellable_with_test_fds(
+    command: &mut Command,
+    patterns: &[Arc<PatternSet>],
+    stop_requested: &AtomicBool,
+    options: ChildIoOptions<'_>,
+    fds: TestOuterFds,
+) -> Result<ExitStatus, LpmError> {
+    run(
+        command,
+        PatternSet::merge(patterns),
+        StopControl::Flag(stop_requested),
         options,
         Some(fds),
     )
@@ -130,11 +276,44 @@ enum ReadOutcome {
     NoData,
     Eof,
     OutBroken,
+    Cancelled,
 }
 
 enum WriteOutcome {
     Ok,
     Broken,
+    Cancelled,
+}
+
+/// Shared reusable read and masked-output buffers owned by the single-threaded
+/// relay loop (avoids per-stream buffer duplication and zeroizes on drop).
+struct SharedIoBuffers {
+    read_buf: Vec<u8>,
+    out_buf: Vec<u8>,
+}
+
+impl SharedIoBuffers {
+    fn new() -> Self {
+        Self {
+            read_buf: vec![0u8; READ_BUF_BYTES],
+            out_buf: Vec::with_capacity(READ_BUF_BYTES + 4096),
+        }
+    }
+
+    fn shrink_out_if_oversized(&mut self) {
+        if self.out_buf.capacity() > MAX_OUT_BUF_RETAINED_CAP {
+            self.out_buf.zeroize();
+            self.out_buf.clear();
+            self.out_buf.shrink_to(READ_BUF_BYTES + 4096);
+        }
+    }
+}
+
+impl Drop for SharedIoBuffers {
+    fn drop(&mut self) {
+        self.read_buf.zeroize();
+        self.out_buf.zeroize();
+    }
 }
 
 struct RelayStream {
@@ -143,8 +322,6 @@ struct RelayStream {
     is_terminal: bool,
     masker: ActiveStreamMasker,
     last_data_at: Option<Instant>,
-    read_buf: Vec<u8>,
-    out_buf: Vec<u8>,
 }
 
 impl RelayStream {
@@ -152,17 +329,18 @@ impl RelayStream {
         reader: OwnedFd,
         out_fd: RawFd,
         is_terminal: bool,
-        patterns: &[Arc<PatternSet>],
+        patterns: Arc<PatternSet>,
     ) -> io::Result<Self> {
         set_nonblocking(reader.as_raw_fd(), true)?;
         Ok(Self {
             reader: Some(reader),
             out_fd,
             is_terminal,
-            masker: ActiveStreamMasker::from_snapshot_with_capacity(patterns, READ_BUF_BYTES),
+            masker: ActiveStreamMasker::from_pattern_set_with_capacity(
+                patterns,
+                MASKER_INITIAL_CAPACITY,
+            ),
             last_data_at: None,
-            read_buf: vec![0u8; READ_BUF_BYTES],
-            out_buf: Vec::with_capacity(READ_BUF_BYTES + 4096),
         })
     }
 
@@ -175,12 +353,18 @@ impl RelayStream {
         self.reader = None;
     }
 
-    fn read_and_mask(&mut self, typing_active: bool, now: Instant) -> ReadOutcome {
+    fn read_and_mask(
+        &mut self,
+        bufs: &mut SharedIoBuffers,
+        typing_active: bool,
+        now: Instant,
+        cancel: Option<WriteCancel<'_>>,
+    ) -> ReadOutcome {
         let Some(fd) = self.reader_fd() else {
             return ReadOutcome::Eof;
         };
         // SAFETY: `fd` is owned by `self.reader` and `read_buf` is initialized.
-        let n = unsafe { libc::read(fd, self.read_buf.as_mut_ptr().cast(), self.read_buf.len()) };
+        let n = unsafe { libc::read(fd, bufs.read_buf.as_mut_ptr().cast(), bufs.read_buf.len()) };
         if n == 0 {
             self.close_reader();
             return ReadOutcome::Eof;
@@ -197,24 +381,25 @@ impl RelayStream {
         let n = n as usize;
         self.last_data_at = Some(now);
         if self.is_terminal {
-            self.masker.set_min_hold(if typing_active {
-                lpm_common::secret_mask::MIN_PATTERN_BYTES
-            } else {
-                0
-            });
+            self.masker
+                .set_min_hold(if typing_active { MIN_PATTERN_BYTES } else { 0 });
         }
-        self.out_buf.clear();
-        self.masker.feed(&self.read_buf[..n], &mut self.out_buf);
-        if !self.out_buf.is_empty()
-            && matches!(
-                write_outward(self.out_fd, &self.out_buf),
-                WriteOutcome::Broken
-            )
-        {
-            self.close_reader();
-            return ReadOutcome::OutBroken;
+        bufs.out_buf.clear();
+        self.masker.feed(&bufs.read_buf[..n], &mut bufs.out_buf);
+        let outcome = if !bufs.out_buf.is_empty() {
+            write_outward(self.out_fd, &bufs.out_buf, cancel)
+        } else {
+            WriteOutcome::Ok
+        };
+        bufs.shrink_out_if_oversized();
+        match outcome {
+            WriteOutcome::Ok => ReadOutcome::Data,
+            WriteOutcome::Broken => {
+                self.close_reader();
+                ReadOutcome::OutBroken
+            }
+            WriteOutcome::Cancelled => ReadOutcome::Cancelled,
         }
-        ReadOutcome::Data
     }
 
     fn next_release_deadline(
@@ -235,9 +420,11 @@ impl RelayStream {
 
     fn release_if_due(
         &mut self,
+        bufs: &mut SharedIoBuffers,
         last_stdin_at: Option<Instant>,
         now: Instant,
         timers: InterposerTimers,
+        cancel: Option<WriteCancel<'_>>,
     ) -> WriteOutcome {
         let Some((deadline, how)) = self.next_release_deadline(last_stdin_at, now, timers) else {
             return WriteOutcome::Ok;
@@ -246,62 +433,164 @@ impl RelayStream {
             return WriteOutcome::Ok;
         }
         self.last_data_at = Some(now);
-        self.out_buf.clear();
-        self.masker.release(how, &mut self.out_buf);
-        if !self.out_buf.is_empty()
-            && matches!(
-                write_outward(self.out_fd, &self.out_buf),
-                WriteOutcome::Broken
-            )
-        {
+        bufs.out_buf.clear();
+        self.masker.release(how, &mut bufs.out_buf);
+        let outcome = if !bufs.out_buf.is_empty() {
+            write_outward(self.out_fd, &bufs.out_buf, cancel)
+        } else {
+            WriteOutcome::Ok
+        };
+        bufs.shrink_out_if_oversized();
+        if matches!(outcome, WriteOutcome::Broken) {
             self.close_reader();
-            return WriteOutcome::Broken;
         }
-        WriteOutcome::Ok
+        outcome
     }
 
-    fn release_now(&mut self, how: Release) {
+    fn release_now(&mut self, bufs: &mut SharedIoBuffers, how: Release) {
         if self.masker.pending() == 0 {
             return;
         }
-        self.out_buf.clear();
-        self.masker.release(how, &mut self.out_buf);
-        if !self.out_buf.is_empty()
+        bufs.out_buf.clear();
+        self.masker.release(how, &mut bufs.out_buf);
+        if !bufs.out_buf.is_empty()
             && matches!(
-                write_outward(self.out_fd, &self.out_buf),
+                write_outward(self.out_fd, &bufs.out_buf, None),
                 WriteOutcome::Broken
             )
         {
             self.close_reader();
         }
+        bufs.shrink_out_if_oversized();
     }
 
-    fn finish_and_flush(&mut self) {
+    fn finish_and_flush(&mut self, bufs: &mut SharedIoBuffers, cancel: Option<WriteCancel<'_>>) {
         self.close_reader();
-        self.out_buf.clear();
-        self.masker.finish(&mut self.out_buf);
-        if !self.out_buf.is_empty() {
-            let _ = write_outward(self.out_fd, &self.out_buf);
+        bufs.out_buf.clear();
+        self.masker.finish(&mut bufs.out_buf);
+        if !bufs.out_buf.is_empty() {
+            let _ = write_outward(self.out_fd, &bufs.out_buf, cancel);
         }
-        self.out_buf.zeroize();
-        self.out_buf.clear();
+        bufs.out_buf.zeroize();
+        bufs.out_buf.clear();
     }
 }
 
-impl Drop for RelayStream {
-    fn drop(&mut self) {
-        self.read_buf.zeroize();
-        self.out_buf.zeroize();
-    }
+#[derive(Clone, Copy)]
+enum WriteCancel<'a> {
+    /// Before stop is initiated: abort immediately if `stop` or `SIGHUP` fires.
+    Active {
+        stop: &'a StopControl<'a>,
+        wake_fd: RawFd,
+        sighup: &'a AtomicBool,
+    },
+    /// After stop is initiated (or during final stop flush): cap blocking on a
+    /// stalled outer fd at `deadline` so an unread outer pipe cannot wedge
+    /// shutdown, while an active reader still drains at full speed.
+    Deadline(Instant),
 }
 
-/// Writes `bytes` completely to `fd`, yielding on `EAGAIN` (for callers whose
-/// stdout/stderr was left non-blocking) and mapping `EPIPE`/`EIO` to
-/// `WriteOutcome::Broken` so the relay immediately closes the child's side.
-fn write_outward(fd: RawFd, mut bytes: &[u8]) -> WriteOutcome {
+/// Writes `bytes` to `fd` while remaining responsive to `stop`/`SIGHUP` behind
+/// a stalled outer pipe or XOFF'd terminal.
+///
+/// Maps `EPIPE`/`EIO`/`EBADF` (and an expired post-stop `Deadline`) to
+/// `WriteOutcome::Broken` so the relay closes the child's side immediately
+/// instead of stalling shutdown on an unread pipe.
+fn write_outward(fd: RawFd, mut bytes: &[u8], cancel: Option<WriteCancel<'_>>) -> WriteOutcome {
     while !bytes.is_empty() {
-        // SAFETY: `fd` is an open output descriptor and `bytes` is readable.
-        let n = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        if let Some(c) = cancel {
+            match c {
+                WriteCancel::Active {
+                    stop,
+                    wake_fd,
+                    sighup,
+                } => {
+                    if stop.is_stopped() || sighup.load(Ordering::Acquire) {
+                        return WriteOutcome::Cancelled;
+                    }
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd,
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let timeout = if matches!(stop, StopControl::Flag(_)) {
+                        25
+                    } else {
+                        250
+                    };
+                    // SAFETY: Valid 2-element `pollfd` slice.
+                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout) };
+                    if rc < 0 {
+                        if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return WriteOutcome::Broken;
+                    }
+                    if stop.is_stopped() || sighup.load(Ordering::Acquire) {
+                        return WriteOutcome::Cancelled;
+                    }
+                    if rc == 0 {
+                        continue;
+                    }
+                    if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        return WriteOutcome::Broken;
+                    }
+                    if (pfds[0].revents & libc::POLLOUT) == 0 {
+                        continue;
+                    }
+                }
+                WriteCancel::Deadline(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return WriteOutcome::Broken;
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let timeout = remaining.as_millis().clamp(1, 50) as libc::c_int;
+                    // SAFETY: Valid single-element `pollfd`.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
+                    if rc < 0 {
+                        if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return WriteOutcome::Broken;
+                    }
+                    if rc == 0 {
+                        if Instant::now() >= deadline {
+                            return WriteOutcome::Broken;
+                        }
+                        continue;
+                    }
+                    if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        return WriteOutcome::Broken;
+                    }
+                    if (pfd.revents & libc::POLLOUT) == 0 {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // POSIX guarantees a write of `<= PIPE_BUF` bytes does not block right
+        // after `poll(POLLOUT)` reports a pipe writable (`PIPE_BUF` is 512 on
+        // macOS and 4096 on Linux).
+        let chunk = if cancel.is_some() {
+            &bytes[..bytes.len().min(libc::PIPE_BUF)]
+        } else {
+            bytes
+        };
+        // SAFETY: `fd` is an open output descriptor and `chunk` is readable.
+        let n = unsafe { libc::write(fd, chunk.as_ptr().cast(), chunk.len()) };
         if n > 0 {
             bytes = &bytes[n as usize..];
             continue;
@@ -321,8 +610,7 @@ fn write_outward(fd: RawFd, mut bytes: &[u8]) -> WriteOutcome {
                 // SAFETY: Valid single-element `pollfd`.
                 let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
                 if rc < 0 {
-                    let poll_err = io::Error::last_os_error();
-                    if poll_err.kind() == io::ErrorKind::Interrupted {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                         continue;
                     }
                     return WriteOutcome::Broken;
@@ -331,16 +619,7 @@ fn write_outward(fd: RawFd, mut bytes: &[u8]) -> WriteOutcome {
                     return WriteOutcome::Broken;
                 }
             }
-            io::ErrorKind::BrokenPipe => return WriteOutcome::Broken,
-            _ => {
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::EPIPE | libc::EIO | libc::EBADF)
-                ) {
-                    return WriteOutcome::Broken;
-                }
-                return WriteOutcome::Broken;
-            }
+            _ => return WriteOutcome::Broken,
         }
     }
     WriteOutcome::Ok
@@ -348,11 +627,11 @@ fn write_outward(fd: RawFd, mut bytes: &[u8]) -> WriteOutcome {
 
 struct SignalWake {
     read: UnixStream,
+    write_fd: RawFd,
     sighup: Arc<AtomicBool>,
-    sigwinch: Arc<AtomicBool>,
-    sigcont: Arc<AtomicBool>,
-    sigtstp: Arc<AtomicBool>,
     registrations: Vec<signal_hook::SigId>,
+    pty_signals: Option<PtyJobSignals>,
+    _write_keepalive: UnixStream,
     _handled: lpm_common::termination::HandledSignals,
 }
 
@@ -361,10 +640,8 @@ impl SignalWake {
         let (read, write) = UnixStream::pair()?;
         read.set_nonblocking(true)?;
         write.set_nonblocking(true)?;
+        let write_fd = write.as_raw_fd();
         let sighup = Arc::new(AtomicBool::new(false));
-        let sigwinch = Arc::new(AtomicBool::new(false));
-        let sigcont = Arc::new(AtomicBool::new(false));
-        let sigtstp = Arc::new(AtomicBool::new(false));
 
         let handled = lpm_common::termination::HandledSignals::enter(&[
             lpm_common::termination::Signal::Interrupt,
@@ -372,36 +649,39 @@ impl SignalWake {
             lpm_common::termination::Signal::HangUp,
         ]);
 
-        let mut registrations = Vec::with_capacity(14);
-        let mut reg_flag_and_pipe =
-            |sig: libc::c_int, flag: Option<&Arc<AtomicBool>>| -> io::Result<()> {
-                if let Some(flag) = flag {
-                    registrations.push(signal_hook::flag::register(sig, Arc::clone(flag))?);
-                }
-                registrations.push(signal_hook::low_level::pipe::register(
-                    sig,
-                    write.try_clone()?,
-                )?);
-                Ok(())
-            };
-
-        reg_flag_and_pipe(signal_hook::consts::SIGINT, None)?;
-        reg_flag_and_pipe(signal_hook::consts::SIGTERM, None)?;
-        reg_flag_and_pipe(signal_hook::consts::SIGHUP, Some(&sighup))?;
-        reg_flag_and_pipe(signal_hook::consts::SIGCHLD, None)?;
-        if pty_mode {
-            reg_flag_and_pipe(signal_hook::consts::SIGWINCH, Some(&sigwinch))?;
-            reg_flag_and_pipe(signal_hook::consts::SIGCONT, Some(&sigcont))?;
-            reg_flag_and_pipe(signal_hook::consts::SIGTSTP, Some(&sigtstp))?;
+        let mut registrations = Vec::with_capacity(6);
+        registrations.push(signal_hook::flag::register(
+            signal_hook::consts::SIGHUP,
+            Arc::clone(&sighup),
+        )?);
+        for sig in [
+            signal_hook::consts::SIGINT,
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGHUP,
+            signal_hook::consts::SIGCHLD,
+        ] {
+            registrations.push(signal_hook::low_level::pipe::register(
+                sig,
+                write.try_clone()?,
+            )?);
         }
+
+        // Keep `write` alive in `_write_keepalive` for `PtyJobSignals` (which
+        // writes to `write_fd` from raw `sigaction` handlers); `Drop` removes
+        // `pty_signals` before `_write_keepalive` is closed.
+        let pty_signals = if pty_mode {
+            Some(PtyJobSignals::install(write_fd))
+        } else {
+            None
+        };
 
         Ok(Self {
             read,
+            write_fd,
             sighup,
-            sigwinch,
-            sigcont,
-            sigtstp,
             registrations,
+            pty_signals,
+            _write_keepalive: write,
             _handled: handled,
         })
     }
@@ -409,6 +689,11 @@ impl SignalWake {
     #[inline]
     fn fd(&self) -> RawFd {
         self.read.as_raw_fd()
+    }
+
+    #[inline]
+    fn write_fd(&self) -> RawFd {
+        self.write_fd
     }
 
     fn drain(&self) {
@@ -419,6 +704,9 @@ impl SignalWake {
 
 impl Drop for SignalWake {
     fn drop(&mut self) {
+        // Drop raw `SIGTSTP`/`SIGCONT`/`SIGWINCH` handlers first while
+        // `write_fd` is still valid, then unregister `signal_hook` pipes.
+        self.pty_signals = None;
         for reg in self.registrations.drain(..) {
             signal_hook::low_level::unregister(reg);
         }
@@ -429,10 +717,11 @@ impl Drop for SignalWake {
 /// another relay already owns raw mode on the outer terminal).
 fn run_pipe_mode(
     command: &mut Command,
-    patterns: &[Arc<PatternSet>],
+    patterns: Arc<PatternSet>,
     stop: StopControl<'_>,
     options: ChildIoOptions<'_>,
     outer: OuterFds,
+    stdin_tty: bool,
 ) -> Result<ExitStatus, LpmError> {
     let wake = SignalWake::new(false)?;
     let shared_out_err = same_open_file(outer.stdout, outer.stderr);
@@ -445,9 +734,13 @@ fn run_pipe_mode(
         (Some(r), Some(w))
     };
 
-    // Keep child stdin inherited so pipelines like `echo x | lpm run y | cat`
-    // work identically to the fast path.
-    if outer.stdin == libc::STDIN_FILENO {
+    // If outer stdin is a TTY (e.g. `lpm run x 2>&1 | cat` in a human terminal),
+    // reopen it read-only so `echo $SECRET >&0` fails with `EBADF` instead of
+    // writing raw secrets to the outer terminal.
+    if stdin_tty {
+        let ro_in = open_readonly_tty_or_null(outer.stdin)?;
+        command.stdin(Stdio::from(ro_in));
+    } else if outer.stdin == libc::STDIN_FILENO {
         command.stdin(Stdio::inherit());
     } else {
         // SAFETY: Test-only custom stdin fd duplicated for the child.
@@ -456,9 +749,7 @@ fn run_pipe_mode(
             return Err(io::Error::last_os_error().into());
         }
         // SAFETY: `dup_in` is a fresh owned fd.
-        command.stdin(Stdio::from(unsafe {
-            std::os::fd::OwnedFd::from_raw_fd(dup_in)
-        }));
+        command.stdin(Stdio::from(unsafe { OwnedFd::from_raw_fd(dup_in) }));
     }
 
     if shared_out_err {
@@ -470,11 +761,51 @@ fn run_pipe_mode(
         command.stderr(Stdio::from(err_w.expect("separate stderr pipe write end")));
     }
 
-    let _directory = crate::shell::reach_directory_through_drive(command)?;
-    let mut child = crate::env_access::spawn(command)?;
+    // When running under a real controlling terminal in pipe mode (such as
+    // `lpm run x 2>&1 | cat`), detach `/dev/tty` via `setsid()` so the child
+    // cannot bypass pipe masking by writing to `/dev/tty`. Also close any
+    // non-CLOEXEC inherited descriptors `>= 3` (such as `3>&1`).
+    let detach_ctty = outer.is_real_stdio && has_controlling_tty();
+    let extra_fds = if outer.is_real_stdio {
+        collect_inherited_extra_fds(&[])
+    } else {
+        Vec::new()
+    };
+    if detach_ctty || !extra_fds.is_empty() {
+        // SAFETY: Only async-signal-safe `setsid` and `close` calls run in `pre_exec`.
+        unsafe {
+            command.pre_exec(move || {
+                if detach_ctty {
+                    let _ = libc::setsid();
+                }
+                for &fd in &extra_fds {
+                    if fd >= 3 {
+                        libc::close(fd);
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
 
+    let _directory = crate::shell::reach_directory_through_drive(command)?;
+    let spawn_result = crate::env_access::spawn(command);
+    // Drop the write ends owned by `command` immediately so the parent holds
+    // ZERO pipe write fds and sees immediate EOF when the child exits.
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = spawn_result?;
+
+    let mut bufs = SharedIoBuffers::new();
     let mut streams = Vec::with_capacity(2);
-    streams.push(RelayStream::new(out_r, outer.stdout, false, patterns)?);
+    streams.push(RelayStream::new(
+        out_r,
+        outer.stdout,
+        false,
+        Arc::clone(&patterns),
+    )?);
     if let Some(err_r) = err_r {
         streams.push(RelayStream::new(err_r, outer.stderr, false, patterns)?);
     }
@@ -482,62 +813,128 @@ fn run_pipe_mode(
     let mut exit_status: Option<ExitStatus> = None;
     let mut child_exited_at: Option<Instant> = None;
     let mut last_output_at: Option<Instant> = None;
+
+    let mut stop_sent_at: Option<Instant> = None;
+    let mut stop_sig_sent: libc::c_int = 0;
+    let mut stop_retried = false;
+    let mut stop_escalated = false;
+    let mut stop_snapshot: Option<crate::ports::DescendantProcessSnapshot> = None;
     let mut hup_forwarded = false;
 
+    wake.drain();
+    let mut check_child = true;
+
     loop {
-        wake.drain();
         let now = Instant::now();
 
         if exit_status.is_none() {
+            // Non-blocking stop state machine: signal child & descendants while
+            // keeping the `poll()` loop pumping so large shutdown output never
+            // deadlocks on a full pipe.
             if let Some(sig) = stop.stop_signal() {
-                let _ = crate::ports::stop_child_process_tree(&mut child, sig);
-                // Drain briefly after stop so any already-buffered output masks cleanly.
-                drain_pipe_streams_after_exit(&mut streams, options.timers.post_exit_drain);
-                return stop.check_result(ExitStatus::from_raw(sig));
-            }
-            if wake.sighup.swap(false, Ordering::AcqRel) && !hup_forwarded {
-                hup_forwarded = true;
-                let _ = crate::ports::stop_child_process_tree(&mut child, libc::SIGHUP);
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    exit_status = Some(status);
-                    child_exited_at = Some(now);
-                    last_output_at = Some(now);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    let _ = crate::ports::terminate_child_process_tree(&mut child);
-                    for stream in &mut streams {
-                        stream.finish_and_flush();
+                if stop_sent_at.is_none() {
+                    let pid = child.id();
+                    let snapshot = crate::ports::descendant_process_snapshot(pid);
+                    signal_pipe_child_tree(pid, &snapshot, sig, detach_ctty);
+                    stop_snapshot = Some(snapshot);
+                    stop_sent_at = Some(now);
+                    stop_sig_sent = sig;
+                    check_child = true;
+                } else if !stop_retried
+                    && stop_sig_sent != libc::SIGKILL
+                    && stop_sent_at.is_some_and(|at| {
+                        now.saturating_duration_since(at) >= STOP_POLITE_RETRY_DELAY
+                    })
+                {
+                    if let Some(snapshot) = &stop_snapshot {
+                        signal_pipe_child_tree(child.id(), snapshot, stop_sig_sent, detach_ctty);
                     }
-                    return Err(error.into());
+                    stop_retried = true;
+                    check_child = true;
+                } else if !stop_escalated
+                    && stop_sent_at
+                        .is_some_and(|at| now.saturating_duration_since(at) >= STOP_GRACE_TIMEOUT)
+                {
+                    if let Some(snapshot) = &stop_snapshot {
+                        signal_pipe_child_tree(child.id(), snapshot, libc::SIGKILL, detach_ctty);
+                    }
+                    let _ = child.kill();
+                    stop_escalated = true;
+                    check_child = true;
+                }
+            } else if wake.sighup.swap(false, Ordering::AcqRel) && !hup_forwarded {
+                hup_forwarded = true;
+                let pid = child.id();
+                let snapshot = crate::ports::descendant_process_snapshot(pid);
+                signal_pipe_child_tree(pid, &snapshot, libc::SIGHUP, detach_ctty);
+                signal_pipe_child_tree(pid, &snapshot, libc::SIGCONT, detach_ctty);
+                stop_snapshot = Some(snapshot);
+                check_child = true;
+            }
+
+            if check_child {
+                check_child = false;
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if let Some(snapshot) = stop_snapshot.take() {
+                            snapshot.signal_surviving_descendants(child.id(), libc::SIGKILL);
+                        }
+                        exit_status = Some(status);
+                        child_exited_at = Some(now);
+                        last_output_at = Some(now);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = crate::ports::terminate_child_process_tree(&mut child);
+                        for stream in &mut streams {
+                            stream.finish_and_flush(&mut bufs, None);
+                        }
+                        return Err(error.into());
+                    }
                 }
             }
         }
+
+        let write_cancel = if stop_sent_at.is_none() {
+            Some(WriteCancel::Active {
+                stop: &stop,
+                wake_fd: wake.fd(),
+                sighup: &wake.sighup,
+            })
+        } else {
+            Some(WriteCancel::Deadline(now + Duration::from_millis(50)))
+        };
 
         // Flush any due idle timers on all active streams.
         for stream in &mut streams {
-            let _ = stream.release_if_due(None, now, options.timers);
+            let _ = stream.release_if_due(&mut bufs, None, now, options.timers, write_cancel);
         }
 
         let any_reader_open = streams.iter().any(|s| s.reader_fd().is_some());
-        if exit_status.is_some() {
+        if let Some(exited_at) = child_exited_at {
             if !any_reader_open {
                 break;
             }
-            let silence_since = last_output_at.or(child_exited_at).unwrap_or(now);
-            if now.saturating_duration_since(silence_since) >= options.timers.post_exit_drain {
+            let silence_since = last_output_at.unwrap_or(exited_at);
+            if now.saturating_duration_since(silence_since) >= options.timers.post_exit_drain
+                || now.saturating_duration_since(exited_at) >= options.timers.post_exit_max_drain
+            {
                 break;
             }
+        } else if stop_escalated
+            && stop_sent_at.is_some_and(|at| {
+                now.saturating_duration_since(at) >= STOP_GRACE_TIMEOUT + Duration::from_millis(500)
+            })
+        {
+            break;
         }
 
         let timeout_ms = compute_poll_timeout_ms(
             &streams,
             None,
-            exit_status.is_some(),
-            last_output_at.or(child_exited_at),
-            matches!(stop, StopControl::Flag(_)),
+            child_exited_at,
+            last_output_at,
+            matches!(stop, StopControl::Flag(_)) || stop_sent_at.is_some(),
             now,
             options.timers,
         );
@@ -579,13 +976,22 @@ fn run_pipe_mode(
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
+                check_child = true;
                 continue;
             }
             let _ = crate::ports::terminate_child_process_tree(&mut child);
             for stream in &mut streams {
-                stream.finish_and_flush();
+                stream.finish_and_flush(&mut bufs, None);
             }
             return Err(err.into());
+        }
+
+        if pfds[0].revents != 0 {
+            wake.drain();
+            check_child = true;
+        }
+        if rc == 0 || stop_sent_at.is_some() {
+            check_child = true;
         }
 
         let after_poll = Instant::now();
@@ -593,85 +999,48 @@ fn run_pipe_mode(
             let revents = pfds[slot].revents;
             if revents != 0 {
                 let sidx = stream_indices[slot - 1];
-                if matches!(
-                    streams[sidx].read_and_mask(false, after_poll),
-                    ReadOutcome::Data
-                ) {
-                    last_output_at = Some(after_poll);
+                match streams[sidx].read_and_mask(&mut bufs, false, after_poll, write_cancel) {
+                    ReadOutcome::Data => last_output_at = Some(after_poll),
+                    ReadOutcome::Eof | ReadOutcome::OutBroken => check_child = true,
+                    ReadOutcome::Cancelled => check_child = true,
+                    ReadOutcome::NoData => {}
                 }
             }
         }
     }
 
+    let final_cancel =
+        stop_sent_at.map(|_| WriteCancel::Deadline(Instant::now() + Duration::from_millis(50)));
     for stream in &mut streams {
-        stream.finish_and_flush();
+        stream.finish_and_flush(&mut bufs, final_cancel);
     }
-    let status = exit_status.unwrap_or_else(|| ExitStatus::from_raw(0));
+    let status = match exit_status {
+        Some(status) => status,
+        None => child
+            .try_wait()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| ExitStatus::from_raw(stop_sig_sent.max(1))),
+    };
     stop.check_result(status)
 }
 
-fn drain_pipe_streams_after_exit(streams: &mut [RelayStream], max_silence: Duration) {
-    let mut last_activity = Instant::now();
-    loop {
-        let mut pfds = [
-            libc::pollfd {
-                fd: -1,
-                events: 0,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: -1,
-                events: 0,
-                revents: 0,
-            },
-        ];
-        let mut nfds: libc::nfds_t = 0;
-        let mut map = [0usize; 2];
-        for (idx, stream) in streams.iter().enumerate() {
-            if let Some(fd) = stream.reader_fd() {
-                pfds[nfds as usize] = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                map[nfds as usize] = idx;
-                nfds += 1;
+fn signal_pipe_child_tree(
+    child_pid: u32,
+    snapshot: &crate::ports::DescendantProcessSnapshot,
+    sig: libc::c_int,
+    child_is_session_leader: bool,
+) {
+    if let Ok(pid) = libc::pid_t::try_from(child_pid) {
+        // SAFETY: Signaling our direct child (or its own pgrp when `setsid` ran).
+        unsafe {
+            if child_is_session_leader {
+                libc::kill(-pid, sig);
             }
-        }
-        if nfds == 0 {
-            break;
-        }
-        let elapsed = last_activity.elapsed();
-        if elapsed >= max_silence {
-            break;
-        }
-        let remaining_ms = max_silence
-            .saturating_sub(elapsed)
-            .as_millis()
-            .min(i32::MAX as u128) as libc::c_int;
-        // SAFETY: `pfds` has `nfds` initialized descriptors.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, remaining_ms) };
-        if rc <= 0 {
-            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        let now = Instant::now();
-        for slot in 0..(nfds as usize) {
-            if pfds[slot].revents != 0
-                && matches!(
-                    streams[map[slot]].read_and_mask(false, now),
-                    ReadOutcome::Data
-                )
-            {
-                last_activity = now;
-            }
+            libc::kill(pid, sig);
         }
     }
-    for stream in streams {
-        stream.finish_and_flush();
-    }
+    snapshot.signal_surviving_descendants(child_pid, sig);
 }
 
 /// Full PTY + optional mixed-pipe interposer mode backed by the session-leader
@@ -682,7 +1051,7 @@ fn drain_pipe_streams_after_exit(streams: &mut [RelayStream], max_silence: Durat
 )]
 fn run_pty_mode(
     command: &mut Command,
-    patterns: &[Arc<PatternSet>],
+    patterns: Arc<PatternSet>,
     stop: StopControl<'_>,
     options: ChildIoOptions<'_>,
     outer: OuterFds,
@@ -693,28 +1062,28 @@ fn run_pty_mode(
 ) -> Result<ExitStatus, LpmError> {
     crate::env_access::check_spawn_allowed()?;
 
-    // Raw stdin forwarding is enabled ONLY when BOTH stdin and stdout are
-    // terminals (never in `lpm run x | less` or `echo x | lpm run y`).
-    let allow_raw_stdin = stdin_tty && stdout_tty;
+    // Raw stdin forwarding is enabled ONLY when stdin and stdout are BOTH
+    // terminals pointing to the same underlying TTY (never in `lpm run x | less`,
+    // `echo x | lpm run y`, or when stdout is redirected to a different TTY).
+    let allow_raw_stdin = stdin_tty && stdout_tty && same_open_file(outer.stdin, outer.stdout);
     let primary_tty_fd = if stdout_tty {
         outer.stdout
     } else {
         outer.stderr
     };
     let same_tty_out_err = stdout_tty && stderr_tty && same_open_file(outer.stdout, outer.stderr);
-    let started_foreground = is_foreground(primary_tty_fd);
+    let initial_fg_state = foreground_state(primary_tty_fd);
+    let started_foreground = initial_fg_state.runs_in_foreground();
 
     let spec = ExecSpec::from_command(command, options.arg0)?;
     let (master_fd, slave_fd) = open_pty_pair()?;
 
-    // Initialize the inner PTY's termios and window size before starting the
-    // child:
-    // - Foreground with raw stdin: mirror the outer terminal's exact termios.
-    // - Started in background (`&`): standard cooked modes so we never inherit
+    // Initialize inner PTY termios and window size before starting the child:
+    // - Foreground with raw stdin: mirror outer terminal's exact termios.
+    // - Started in background (`&`): standard cooked modes so we never copy
     //   the shell line-editor's raw `-icanon -echo` flags.
-    // - Non-raw mode (e.g. `echo x | lpm run y` or `lpm run x | less`): outer
-    //   terminal stays cooked with `OPOST`, so clear `OPOST` on the inner PTY
-    //   to avoid double `\n` -> `\r\r\n` translation.
+    // - Non-raw mode: outer terminal stays cooked with `OPOST`, so clear
+    //   `OPOST` on the inner PTY to avoid `\n` -> `\r\r\n` double translation.
     if let Ok(slave_default) = super::terminal::get_termios(slave_fd.as_raw_fd()) {
         let mut inner_termios = if allow_raw_stdin {
             if started_foreground {
@@ -730,13 +1099,20 @@ fn run_pty_mode(
             cooked
         };
         if !allow_raw_stdin {
-            // Ensure inner line discipline does not echo phantom stdin when
-            // stdin is not attached to the inner PTY.
             inner_termios.c_lflag &= !libc::ECHO;
         }
         let _ = set_termios_now(slave_fd.as_raw_fd(), &inner_termios);
     }
     sync_winsize(primary_tty_fd, master_fd.as_raw_fd());
+
+    // When outer stdin is a TTY but NOT raw-forwarded (e.g. `lpm run x | cat`
+    // where stdout is piped and stderr is a TTY), give the child a read-only
+    // reopen so `echo $SECRET >&0` fails with `EBADF` instead of leaking raw.
+    let ro_stdin_override = if stdin_tty && !allow_raw_stdin {
+        Some(open_readonly_tty_or_null(outer.stdin)?)
+    } else {
+        None
+    };
 
     // Set up optional side pipes for mixed TTY + pipe streams (or distinct TTYs).
     let stdout_to_slave = stdout_tty;
@@ -757,8 +1133,9 @@ fn run_pty_mode(
 
     let wake = SignalWake::new(true)?;
 
-    let mut extra_close = Vec::with_capacity(4);
+    let mut extra_close = Vec::with_capacity(6);
     extra_close.push(wake.fd());
+    extra_close.push(wake.write_fd());
     if let Some(r) = &stdout_pipe_r {
         extra_close.push(r.as_raw_fd());
     }
@@ -766,8 +1143,15 @@ fn run_pty_mode(
         extra_close.push(r.as_raw_fd());
     }
 
+    let inherited_extra_fds = if outer.is_real_stdio {
+        collect_inherited_extra_fds(&[])
+    } else {
+        Vec::new()
+    };
+
     let shim_stdio = ShimStdio {
         stdin_to_slave: allow_raw_stdin,
+        stdin_fd_override: ro_stdin_override.as_ref().map_or(-1, AsRawFd::as_raw_fd),
         stdout_to_slave,
         stderr_to_slave,
         stdout_pipe_w: stdout_pipe_w.as_ref().map_or(-1, AsRawFd::as_raw_fd),
@@ -776,83 +1160,159 @@ fn run_pty_mode(
     };
 
     let master_raw = master_fd.as_raw_fd();
-    let mut shim = ShimHandle::spawn(&spec, master_raw, slave_fd, shim_stdio, &extra_close)?;
+    let mut shim = ShimHandle::spawn(
+        &spec,
+        master_raw,
+        slave_fd,
+        shim_stdio,
+        &extra_close,
+        &inherited_extra_fds,
+    )?;
 
-    // Parent drops pipe write ends immediately so EOF is observed on child exit.
+    // Parent drops child-only pipe/override ends immediately.
+    drop(ro_stdin_override);
     drop(stdout_pipe_w);
     drop(stderr_pipe_w);
 
-    // Enter raw mode on the outer terminal only when both stdin & stdout are
-    // terminals AND we currently own the foreground process group.
+    // Enter raw mode on the outer terminal only when stdin & stdout share the
+    // same TTY AND we are not backgrounded.
     if allow_raw_stdin && started_foreground {
         let _ = outer_guard.enter_raw();
     }
 
-    // Build mirrored stream slots: index 0 is always the inner PTY master.
+    let mut bufs = SharedIoBuffers::new();
     let mut streams = Vec::with_capacity(3);
-    streams.push(RelayStream::new(master_fd, primary_tty_fd, true, patterns)?);
+    streams.push(RelayStream::new(
+        master_fd,
+        primary_tty_fd,
+        true,
+        Arc::clone(&patterns),
+    )?);
     if let Some(r) = stdout_pipe_r {
-        streams.push(RelayStream::new(r, outer.stdout, false, patterns)?);
+        streams.push(RelayStream::new(
+            r,
+            outer.stdout,
+            false,
+            Arc::clone(&patterns),
+        )?);
     }
     if let Some(r) = stderr_pipe_r {
-        streams.push(RelayStream::new(r, outer.stderr, false, patterns)?);
+        streams.push(RelayStream::new(
+            r,
+            outer.stderr,
+            false,
+            Arc::clone(&patterns),
+        )?);
     }
 
-    let mut stdin_pending = [0u8; STDIN_BUF_BYTES];
+    let mut stdin_pending = Zeroizing::new([0u8; STDIN_BUF_BYTES]);
     let mut stdin_off = 0usize;
     let mut stdin_len = 0usize;
     let mut stdin_eof = false;
     let mut last_stdin_at: Option<Instant> = None;
 
     let mut exit_raw_status: Option<libc::c_int> = None;
+    let mut shim_failed = false;
     let mut child_exited_at: Option<Instant> = None;
     let mut last_output_at: Option<Instant> = None;
-    let mut typeahead: Vec<u8> = Vec::new();
+    let mut typeahead: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     let mut stop_sent_at: Option<Instant> = None;
+    let mut stop_sig_sent: libc::c_int = 0;
+    let mut stop_retried = false;
     let mut stop_escalated = false;
+    let mut stop_snapshot: Option<crate::ports::DescendantProcessSnapshot> = None;
     let mut hup_forwarded = false;
     let mut was_foreground = started_foreground;
+    let mut suppress_stale_stop_until_cont = false;
+
+    wake.drain();
 
     loop {
-        wake.drain();
         let now = Instant::now();
 
         // 1. Handle outer cancellation (`ExecutionSignals` or `stop_requested`).
         if exit_raw_status.is_none()
+            && !shim_failed
             && let Some(sig) = stop.stop_signal()
         {
             if stop_sent_at.is_none() {
-                shim.send_cmd(CMD_TERMINATE_TREE, sig);
+                if let Ok(cpid) = u32::try_from(shim.child_pid()) {
+                    let snapshot = crate::ports::descendant_process_snapshot(cpid);
+                    shim.send_cmd(CMD_TERMINATE_TREE, sig);
+                    snapshot.signal_surviving_descendants(cpid, sig);
+                    stop_snapshot = Some(snapshot);
+                } else {
+                    shim.send_cmd(CMD_TERMINATE_TREE, sig);
+                }
                 stop_sent_at = Some(now);
+                stop_sig_sent = sig;
+            } else if !stop_retried
+                && stop_sig_sent != libc::SIGKILL
+                && stop_sent_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= STOP_POLITE_RETRY_DELAY)
+            {
+                shim.send_cmd(CMD_TERMINATE_TREE, stop_sig_sent);
+                if let (Some(snapshot), Ok(cpid)) =
+                    (&stop_snapshot, u32::try_from(shim.child_pid()))
+                {
+                    snapshot.signal_surviving_descendants(cpid, stop_sig_sent);
+                }
+                stop_retried = true;
             } else if !stop_escalated
                 && stop_sent_at
                     .is_some_and(|at| now.saturating_duration_since(at) >= STOP_GRACE_TIMEOUT)
             {
                 shim.send_cmd(CMD_TERMINATE_TREE, libc::SIGKILL);
+                if let (Some(snapshot), Ok(cpid)) =
+                    (&stop_snapshot, u32::try_from(shim.child_pid()))
+                {
+                    snapshot.signal_surviving_descendants(cpid, libc::SIGKILL);
+                }
                 stop_escalated = true;
             }
         }
 
         // 2. Handle `SIGHUP`: forward `SIGHUP + SIGCONT` to the child's group.
-        if wake.sighup.swap(false, Ordering::AcqRel) && !hup_forwarded && exit_raw_status.is_none()
+        if wake.sighup.swap(false, Ordering::AcqRel)
+            && !hup_forwarded
+            && exit_raw_status.is_none()
+            && !shim_failed
         {
             hup_forwarded = true;
             shim.send_cmd(CMD_SIGNAL_GROUP, libc::SIGHUP);
         }
 
         // 3. Handle `SIGWINCH`: propagate outer window size to inner PTY.
-        if wake.sigwinch.swap(false, Ordering::AcqRel)
+        if wake
+            .pty_signals
+            .as_ref()
+            .is_some_and(PtyJobSignals::take_winch)
             && let Some(mfd) = streams[0].reader_fd()
         {
             sync_winsize(primary_tty_fd, mfd);
         }
 
         // 4. Handle external `SIGTSTP` (e.g. `echo x | lpm run y` + `^Z`).
-        if wake.sigtstp.swap(false, Ordering::AcqRel) && exit_raw_status.is_none() {
+        //    Forward `SIGTSTP` to the child and wait briefly for its
+        //    `EVT_STOPPED` frame so normal children mirror once via `EVT_STOPPED`
+        //    (preventing a double-stop on `fg`). If the child ignores `SIGTSTP`,
+        //    fall back to stopping ourselves and suppress any late stale stop.
+        if wake
+            .pty_signals
+            .as_ref()
+            .is_some_and(PtyJobSignals::take_tstp)
+            && exit_raw_status.is_none()
+            && !shim_failed
+        {
             shim.send_cmd(CMD_SIGNAL_FG, libc::SIGTSTP);
+            let saw_stop = wait_briefly_for_shim_stop(&shim, EXTERNAL_TSTP_WAIT);
+            if !saw_stop {
+                suppress_stale_stop_until_cont = true;
+            }
             mirror_stop_and_resume(
                 libc::SIGTSTP,
                 &mut streams,
+                &mut bufs,
                 &mut outer_guard,
                 primary_tty_fd,
                 allow_raw_stdin,
@@ -863,10 +1323,15 @@ fn run_pty_mode(
             continue;
         }
 
-        // 5. Handle `SIGCONT` (e.g. `fg` on a job that was running in background
-        //    with `&`, or resumed externally).
-        if wake.sigcont.swap(false, Ordering::AcqRel) && exit_raw_status.is_none() {
-            let fg_now = is_foreground(primary_tty_fd);
+        // 5. Handle `SIGCONT` (e.g. `fg` on a job running in background with `&`).
+        if wake
+            .pty_signals
+            .as_ref()
+            .is_some_and(PtyJobSignals::take_cont)
+            && exit_raw_status.is_none()
+            && !shim_failed
+        {
+            let fg_now = foreground_state(primary_tty_fd).runs_in_foreground();
             if fg_now && !was_foreground {
                 outer_guard.refresh_saved();
                 if let Some(mfd) = streams[0].reader_fd() {
@@ -883,19 +1348,32 @@ fn run_pty_mode(
             was_foreground = fg_now;
         }
 
+        let write_cancel = if stop_sent_at.is_none() {
+            Some(WriteCancel::Active {
+                stop: &stop,
+                wake_fd: wake.fd(),
+                sighup: &wake.sighup,
+            })
+        } else {
+            Some(WriteCancel::Deadline(now + Duration::from_millis(50)))
+        };
+
         // 6. Flush due idle timers on all active streams.
         for stream in &mut streams {
-            let _ = stream.release_if_due(last_stdin_at, now, options.timers);
+            let _ =
+                stream.release_if_due(&mut bufs, last_stdin_at, now, options.timers, write_cancel);
         }
 
-        // 7. Check drain completion after child exit.
+        // 7. Check drain completion after child exit (or shim failure).
         let any_reader_open = streams.iter().any(|s| s.reader_fd().is_some());
-        if exit_raw_status.is_some() {
+        if let Some(exited_at) = child_exited_at {
             if !any_reader_open {
                 break;
             }
-            let silence_since = last_output_at.or(child_exited_at).unwrap_or(now);
-            if now.saturating_duration_since(silence_since) >= options.timers.post_exit_drain {
+            let silence_since = last_output_at.unwrap_or(exited_at);
+            if now.saturating_duration_since(silence_since) >= options.timers.post_exit_drain
+                || now.saturating_duration_since(exited_at) >= options.timers.post_exit_max_drain
+            {
                 break;
             }
         } else if stop_escalated
@@ -909,19 +1387,13 @@ fn run_pty_mode(
         let timeout_ms = compute_poll_timeout_ms(
             &streams,
             last_stdin_at,
-            exit_raw_status.is_some(),
-            last_output_at.or(child_exited_at),
+            child_exited_at,
+            last_output_at,
             matches!(stop, StopControl::Flag(_)) || stop_sent_at.is_some(),
             now,
             options.timers,
         );
 
-        // Build `pollfd` table:
-        // [0] signal wake pipe
-        // [1] shim event pipe (while child not exited)
-        // [..] open stream readers (slot 0 = PTY master, with optional POLLOUT if stdin_pending)
-        // [..] outer stdin (when raw mode active, !child_exited, !stdin_eof, stdin_pending empty)
-        // [..] outer tty HUP watcher (when not already polling outer stdin)
         let mut pfds = [libc::pollfd {
             fd: -1,
             events: 0,
@@ -937,7 +1409,7 @@ fn run_pty_mode(
         };
         nfds += 1;
 
-        let shim_slot = if exit_raw_status.is_none() {
+        let shim_slot = if exit_raw_status.is_none() && !shim_failed {
             let slot = nfds;
             pfds[nfds] = libc::pollfd {
                 fd: shim.event_fd(),
@@ -954,7 +1426,7 @@ fn run_pty_mode(
         for (idx, stream) in streams.iter().enumerate() {
             if let Some(fd) = stream.reader_fd() {
                 let mut events = libc::POLLIN;
-                if idx == 0 && stdin_off < stdin_len && exit_raw_status.is_none() {
+                if idx == 0 && stdin_off < stdin_len && exit_raw_status.is_none() && !shim_failed {
                     events |= libc::POLLOUT;
                 }
                 stream_slots[idx] = Some(nfds);
@@ -970,6 +1442,7 @@ fn run_pty_mode(
         let can_read_stdin = allow_raw_stdin
             && outer_guard.is_raw()
             && exit_raw_status.is_none()
+            && !shim_failed
             && !stdin_eof
             && !panic_stopped_stdin()
             && stdin_off >= stdin_len
@@ -988,7 +1461,11 @@ fn run_pty_mode(
             None
         };
 
-        let hup_slot = if stdin_slot.is_none() && exit_raw_status.is_none() && !hup_forwarded {
+        let hup_slot = if stdin_slot.is_none()
+            && exit_raw_status.is_none()
+            && !shim_failed
+            && !hup_forwarded
+        {
             let slot = nfds;
             // macOS `poll(2)` on a PTY slave omits `POLLHUP` when `events == 0`;
             // requesting `POLLHUP` wakes on hang-up without spinning while open.
@@ -1003,7 +1480,6 @@ fn run_pty_mode(
             None
         };
 
-        let _ = wake_slot;
         // SAFETY: `pfds[..nfds]` are initialized valid `pollfd` entries.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
         if rc < 0 {
@@ -1013,9 +1489,13 @@ fn run_pty_mode(
             }
             outer_guard.restore();
             for stream in &mut streams {
-                stream.finish_and_flush();
+                stream.finish_and_flush(&mut bufs, None);
             }
             return Err(err.into());
+        }
+
+        if pfds[wake_slot].revents != 0 {
+            wake.drain();
         }
 
         let after_poll = Instant::now();
@@ -1023,7 +1503,7 @@ fn run_pty_mode(
             after_poll.saturating_duration_since(typed) < options.timers.typing_window
         });
 
-        // Drain PTY master & pipe stream reads first (also prevents PTY full-duplex deadlock).
+        // Drain PTY master & pipe stream reads first (prevents PTY full-duplex deadlock).
         for (idx, maybe_slot) in stream_slots.iter().enumerate() {
             let Some(slot) = *maybe_slot else {
                 continue;
@@ -1031,20 +1511,20 @@ fn run_pty_mode(
             let revents = pfds[slot].revents;
             if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
                 && matches!(
-                    streams[idx].read_and_mask(typing_active, after_poll),
+                    streams[idx].read_and_mask(&mut bufs, typing_active, after_poll, write_cancel),
                     ReadOutcome::Data
                 )
             {
                 last_output_at = Some(after_poll);
             }
-            // Flush pending stdin bytes to the PTY master when writable.
             if idx == 0
                 && (revents & libc::POLLOUT) != 0
                 && stdin_off < stdin_len
                 && exit_raw_status.is_none()
+                && !shim_failed
                 && let Some(mfd) = streams[0].reader_fd()
             {
-                flush_stdin_to_master(mfd, &stdin_pending, &mut stdin_off, &mut stdin_len);
+                flush_stdin_to_master(mfd, &stdin_pending[..], &mut stdin_off, &mut stdin_len);
             }
         }
 
@@ -1071,13 +1551,15 @@ fn run_pty_mode(
                     stdin_off = 0;
                     stdin_len = n as usize;
                     if let Some(mfd) = streams[0].reader_fd() {
-                        flush_stdin_to_master(mfd, &stdin_pending, &mut stdin_off, &mut stdin_len);
+                        flush_stdin_to_master(
+                            mfd,
+                            &stdin_pending[..],
+                            &mut stdin_off,
+                            &mut stdin_len,
+                        );
                     }
                 } else if n == 0 {
-                    // In raw mode `^D` is literal 0x04; EOF (0 bytes) on a raw
-                    // TTY only occurs when the controlling terminal hangs up
-                    // (macOS often reports `POLLIN` + 0-byte read instead of
-                    // `POLLHUP` when the outer master closes).
+                    // In raw mode `^D` is literal 0x04; 0-byte read indicates hang-up.
                     if !hup_forwarded {
                         hup_forwarded = true;
                         shim.send_cmd(CMD_SIGNAL_GROUP, libc::SIGHUP);
@@ -1107,50 +1589,74 @@ fn run_pty_mode(
             shim.send_cmd(CMD_SIGNAL_GROUP, libc::SIGHUP);
         }
 
-        // Process shim events (stops, continues, typeahead, child exit).
+        // Process shim events (stops, continues, typeahead, child exit, shim errors).
         if let Some(slot) = shim_slot
             && (pfds[slot].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
         {
             match shim.read_event() {
                 Ok(Some(ShimEvent::Stopped(stop_sig))) => {
-                    mirror_stop_and_resume(
-                        stop_sig,
-                        &mut streams,
-                        &mut outer_guard,
-                        primary_tty_fd,
-                        allow_raw_stdin,
-                        &shim,
-                        &wake,
-                        &mut was_foreground,
-                    );
+                    if suppress_stale_stop_until_cont {
+                        suppress_stale_stop_until_cont = false;
+                    } else {
+                        mirror_stop_and_resume(
+                            stop_sig,
+                            &mut streams,
+                            &mut bufs,
+                            &mut outer_guard,
+                            primary_tty_fd,
+                            allow_raw_stdin,
+                            &shim,
+                            &wake,
+                            &mut was_foreground,
+                        );
+                    }
                 }
-                Ok(Some(ShimEvent::Continued)) => {}
+                Ok(Some(ShimEvent::Continued)) => {
+                    suppress_stale_stop_until_cont = false;
+                }
                 Ok(Some(ShimEvent::Typeahead(bytes))) => {
+                    // Stop reading outer stdin immediately; preserve any unsent
+                    // `stdin_pending` tail alongside the shim's drained bytes.
+                    stdin_eof = true;
                     typeahead.extend_from_slice(&bytes);
+                    if stdin_off < stdin_len {
+                        typeahead.extend_from_slice(&stdin_pending[stdin_off..stdin_len]);
+                        stdin_off = 0;
+                        stdin_len = 0;
+                    }
                 }
                 Ok(Some(ShimEvent::Exited(raw_status))) => {
+                    if let (Some(snapshot), Ok(cpid)) =
+                        (stop_snapshot.take(), u32::try_from(shim.child_pid()))
+                    {
+                        snapshot.signal_surviving_descendants(cpid, libc::SIGKILL);
+                    }
                     exit_raw_status = Some(raw_status);
                     child_exited_at = Some(after_poll);
                     last_output_at = Some(after_poll);
-                    // Stop forwarding stdin immediately on child exit.
-                    stdin_off = 0;
-                    stdin_len = 0;
                     stdin_eof = true;
-                }
-                Ok(None) => {
-                    if exit_raw_status.is_none() {
-                        exit_raw_status = Some(0);
-                        child_exited_at = Some(after_poll);
-                        last_output_at = Some(after_poll);
-                        stdin_eof = true;
+                    if stdin_off < stdin_len {
+                        typeahead.extend_from_slice(&stdin_pending[stdin_off..stdin_len]);
+                        stdin_off = 0;
+                        stdin_len = 0;
                     }
                 }
-                Err(_) => {
-                    if exit_raw_status.is_none() {
-                        exit_raw_status = Some(0);
-                        child_exited_at = Some(after_poll);
-                        last_output_at = Some(after_poll);
-                        stdin_eof = true;
+                Ok(Some(ShimEvent::ShimError)) | Ok(None) | Err(_) => {
+                    // Shim died unexpectedly (e.g. SIGKILL/OOM): signal child
+                    // group and fail closed rather than reporting exit 0.
+                    shim_failed = true;
+                    child_exited_at = Some(after_poll);
+                    last_output_at = Some(after_poll);
+                    stdin_eof = true;
+                    stdin_off = 0;
+                    stdin_len = 0;
+                    let cpid = shim.child_pid();
+                    if cpid > 0 {
+                        // SAFETY: Signaling the orphaned child process group.
+                        unsafe {
+                            libc::kill(-cpid, libc::SIGHUP);
+                            libc::kill(-cpid, libc::SIGCONT);
+                        }
                     }
                 }
             }
@@ -1158,25 +1664,73 @@ fn run_pty_mode(
     }
 
     // Flush all remaining masked output BEFORE restoring terminal & pushing typeahead.
+    let final_cancel =
+        stop_sent_at.map(|_| WriteCancel::Deadline(Instant::now() + Duration::from_millis(50)));
     for stream in &mut streams {
-        stream.finish_and_flush();
+        stream.finish_and_flush(&mut bufs, final_cancel);
     }
-    stdin_pending.zeroize();
+    // Close inner PTY master and pipe read ends before `shim.reap()` so an
+    // exiting session-leader shim cannot stall in macOS `ttywait()` if unread
+    // output remains after `post_exit_max_drain` or cancellation.
+    drop(streams);
 
     outer_guard.restore();
 
-    // Push any unconsumed typeahead captured by the shim back into the outer
+    // Push unconsumed typeahead captured by the shim back into the outer
     // controlling terminal so the user's shell receives it next.
-    if allow_raw_stdin && !typeahead.is_empty() && is_foreground(primary_tty_fd) {
-        push_back_typeahead(primary_tty_fd, &typeahead);
+    if allow_raw_stdin
+        && !typeahead.is_empty()
+        && foreground_state(primary_tty_fd) == ForegroundState::Foreground
+    {
+        push_back_typeahead(primary_tty_fd, &typeahead, &patterns);
     }
-    typeahead.zeroize();
 
-    let _child_pid = shim.child_pid();
     shim.reap();
 
-    let status = ExitStatus::from_raw(exit_raw_status.unwrap_or(0));
+    if shim_failed {
+        return Err(LpmError::Script(
+            "child_io session-leader shim exited unexpectedly".into(),
+        ));
+    }
+    let status = match exit_raw_status {
+        Some(raw) => ExitStatus::from_raw(raw),
+        None => ExitStatus::from_raw(stop_sig_sent.max(1)),
+    };
     stop.check_result(status)
+}
+
+/// Polls `shim.event_fd()` for up to `budget` waiting for an `EVT_STOPPED`
+/// produced by an external `SIGTSTP`, consuming it so `fg` does not double-stop.
+fn wait_briefly_for_shim_stop(shim: &ShimHandle, budget: Duration) -> bool {
+    let deadline = Instant::now() + budget;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let mut pfd = libc::pollfd {
+            fd: shim.event_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = remaining.as_millis().clamp(1, 100) as libc::c_int;
+        // SAFETY: Valid single `pollfd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if rc <= 0 {
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            match shim.read_event() {
+                Ok(Some(ShimEvent::Stopped(_))) => return true,
+                Ok(Some(ShimEvent::Continued)) => continue,
+                _ => return false,
+            }
+        }
+        return false;
+    }
 }
 
 fn flush_stdin_to_master(master_fd: RawFd, buf: &[u8], off: &mut usize, len: &mut usize) {
@@ -1196,7 +1750,6 @@ fn flush_stdin_to_master(master_fd: RawFd, buf: &[u8], off: &mut usize, len: &mu
                 return;
             }
         }
-        // Master closed or errored: drop remaining pending bytes.
         *off = *len;
         return;
     }
@@ -1215,6 +1768,7 @@ fn flush_stdin_to_master(master_fd: RawFd, buf: &[u8], off: &mut usize, len: &mu
 fn mirror_stop_and_resume(
     stop_sig: libc::c_int,
     streams: &mut [RelayStream],
+    bufs: &mut SharedIoBuffers,
     outer_guard: &mut OuterTerminalGuard,
     primary_tty_fd: RawFd,
     allow_raw_stdin: bool,
@@ -1222,12 +1776,19 @@ fn mirror_stop_and_resume(
     wake: &SignalWake,
     was_foreground: &mut bool,
 ) {
-    // 1. Drain any ready bytes and flush held partials BEFORE stopping so
-    //    nothing prints after the shell's "Stopped" notice.
+    // 1. Bounded drain of already-buffered bytes + flush held partials BEFORE
+    //    stopping so nothing prints after the shell's "Stopped" notice.
     let now = Instant::now();
     for stream in streams.iter_mut() {
-        while matches!(stream.read_and_mask(false, now), ReadOutcome::Data) {}
-        stream.release_now(Release::Raw);
+        for _ in 0..MAX_PRE_STOP_DRAIN_READS {
+            if !matches!(
+                stream.read_and_mask(bufs, false, now, None),
+                ReadOutcome::Data
+            ) {
+                break;
+            }
+        }
+        stream.release_now(bufs, Release::Raw);
     }
 
     // 2. Restore outer terminal modes with `TCSANOW` before stopping.
@@ -1239,11 +1800,12 @@ fn mirror_stop_and_resume(
     // 4. Resumed via `SIGCONT`: clear stale flags and re-read outer terminal
     //    attributes in case the user ran `stty` while stopped.
     wake.drain();
-    wake.sigtstp.store(false, Ordering::Release);
-    wake.sigcont.store(false, Ordering::Release);
+    if let Some(pty_signals) = &wake.pty_signals {
+        pty_signals.clear_stop_cont();
+    }
     outer_guard.refresh_saved();
 
-    let fg_now = is_foreground(primary_tty_fd);
+    let fg_now = foreground_state(primary_tty_fd).runs_in_foreground();
     *was_foreground = fg_now;
     if fg_now {
         if let Some(mfd) = streams[0].reader_fd() {
@@ -1254,9 +1816,6 @@ fn mirror_stop_and_resume(
         }
         shim.send_cmd(CMD_FOREGROUND, 0);
     } else {
-        // Resumed in background (`bg`): tell the shim to take inner PTY
-        // foreground and send `SIGCONT` to the child so any terminal read
-        // triggers `SIGTTIN`.
         shim.send_cmd(CMD_BACKGROUND, 1);
     }
 }
@@ -1300,8 +1859,8 @@ fn stop_self_with_signal(sig: libc::c_int) {
 fn compute_poll_timeout_ms(
     streams: &[RelayStream],
     last_stdin_at: Option<Instant>,
-    child_exited: bool,
-    silence_since: Option<Instant>,
+    child_exited_at: Option<Instant>,
+    last_output_at: Option<Instant>,
     poll_flag_frequently: bool,
     now: Instant,
     timers: InterposerTimers,
@@ -1320,8 +1879,10 @@ fn compute_poll_timeout_ms(
         }
     }
 
-    if child_exited && let Some(since) = silence_since {
-        consider(since + timers.post_exit_drain);
+    if let Some(exited_at) = child_exited_at {
+        let silence_since = last_output_at.unwrap_or(exited_at);
+        consider(silence_since + timers.post_exit_drain);
+        consider(exited_at + timers.post_exit_max_drain);
     }
 
     if poll_flag_frequently {
@@ -1334,7 +1895,6 @@ fn compute_poll_timeout_ms(
                 0
             } else {
                 let ms = deadline.saturating_duration_since(now).as_millis();
-                // Round up sub-millisecond remainders to at least 1 ms to avoid busy spinning.
                 let clamped = ms.max(1).min(MAX_POLL_TIMEOUT_MS as u128);
                 clamped as libc::c_int
             }
