@@ -1529,20 +1529,25 @@ impl FileCompanion<'_> {
         if let Some(Ok(sealed)) = sealed
             && let Ok(bytes) = open(&self.data_key()?, &marker_account, sealed)
         {
-            if lpm_env_companion::assessment::raw_marker_mentions_protected(&bytes) {
-                return Ok(true);
-            }
-            if let Ok(parsed) = crate::companion::marker::Marker::parse(vault_id, &bytes)
-                && (parsed
-                    .feature(crate::companion::graph::PROTECTED.name)
-                    .is_some()
-                    || parsed.restore.as_ref().is_some_and(|restore| {
-                        restore
-                            .features
-                            .contains_key(crate::companion::graph::PROTECTED.name)
-                    }))
-            {
-                return Ok(true);
+            match crate::companion::marker::Marker::parse(vault_id, &bytes) {
+                Ok(parsed) => {
+                    if parsed
+                        .feature(crate::companion::graph::PROTECTED.name)
+                        .is_some()
+                        || parsed.restore.as_ref().is_some_and(|restore| {
+                            restore
+                                .features
+                                .contains_key(crate::companion::graph::PROTECTED.name)
+                        })
+                    {
+                        return Ok(true);
+                    }
+                }
+                Err(_) => {
+                    if lpm_env_companion::assessment::raw_marker_mentions_protected(&bytes) {
+                        return Ok(true);
+                    }
+                }
             }
         }
         Ok(false)

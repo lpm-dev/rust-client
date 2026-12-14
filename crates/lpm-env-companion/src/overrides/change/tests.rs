@@ -1418,8 +1418,8 @@ fn purge_by_token_catches_url_query_encoded_variants_word_boundaries_and_refuses
         }]
     );
 
-    // Non-empty tokens shorter than 4 bytes (raw or decoded) are refused loudly without echoing.
-    for short in ["xz", "987", "%61%62"] {
+    // Non-empty tokens shorter than 4 raw bytes are refused loudly without echoing.
+    for short in ["xz", "987"] {
         let err = plan(
             &gate,
             Some(record),
@@ -1437,7 +1437,81 @@ fn purge_by_token_catches_url_query_encoded_variants_word_boundaries_and_refuses
         assert!(!err.to_string().contains(short));
     }
 
-    // 4..=7 byte tokens respect word boundaries: "1234" removes DB_SHORT_PIN
+    // Literal 5-byte secret containing `%41` is accepted (not refused because its
+    // decoded form is 3 bytes) and purges matching literal overrides.
+    let pct_record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"LITERAL_PCT":"k=a%41b","UNRELATED":"aAb"},"unset":[]}}}"#;
+    let pct_planned = plan(
+        &gate,
+        Some(pct_record),
+        vec![purge_with_tokens(&[], &[], &[], &["a%41b"])],
+        None,
+    )
+    .expect("literal 5-byte token with %XX succeeds");
+    assert_eq!(
+        pct_planned.effects,
+        vec![Effect::Purged {
+            removed: vec![("development".to_owned(), "LITERAL_PCT".to_owned())],
+        }]
+    );
+
+    // Tokens of <= 8 Unicode chars respect word boundaries (matching secret_mask):
+    // 8-char `postgres` skips `postgresql://` and `postgres_admin` while purging `user=postgres`,
+    // and 3-char CJK token respects word boundaries too.
+    let wb_record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"PG_SCHEME":"https://postgresql.org","PG_ADMIN":"postgres_admin","PG_USER":"user=postgres","CJK_EMBED":"あ秘密鍵い","CJK_EXACT":"k=秘密鍵!"},"unset":[]}}}"#;
+    let wb_planned = plan(
+        &gate,
+        Some(wb_record),
+        vec![purge_with_tokens(&[], &[], &[], &["postgres", "秘密鍵"])],
+        None,
+    )
+    .expect("8-char and multibyte word-boundary purge succeeds");
+    assert_eq!(
+        wb_planned.effects,
+        vec![Effect::Purged {
+            removed: vec![
+                ("development".to_owned(), "CJK_EXACT".to_owned()),
+                ("development".to_owned(), "PG_USER".to_owned()),
+            ],
+        }]
+    );
+
+    // Percent-decode buffer reuse wipes prior secret bytes in spare capacity.
+    let mut scratch = Zeroizing::new(Vec::new());
+    percent_decode_lossy_into(b"very_long_secret_%40_tail_bytes_0123456789", &mut scratch);
+    let old_cap = scratch.capacity();
+    percent_decode_lossy_into(b"%41b", &mut scratch);
+    assert_eq!(scratch.as_slice(), b"Ab");
+    assert!(old_cap >= 10);
+    // Inspect spare capacity directly: bytes past len must be zeroed.
+    // SAFETY: `scratch` holds an allocated buffer of `capacity()` initialized
+    // bytes written by the prior decode and wiped by `zeroize()`.
+    let spare = unsafe {
+        std::slice::from_raw_parts(scratch.as_ptr().add(scratch.len()), old_cap - scratch.len())
+    };
+    assert!(
+        spare.iter().all(|&b| b == 0),
+        "spare capacity must not retain prior secret bytes"
+    );
+
+    // Dormant protected v1 marker currently refuses Edit::Purge until protected v1
+    // is marked supported in the final Stack A PR (pin so the flip is explicit).
+    let mut protected_marker = overrides_marker();
+    protected_marker.features.insert(
+        crate::protection::PROTECTION_FEATURE.to_owned(),
+        crate::protection::protected_feature_entry(),
+    );
+    assert!(matches!(
+        plan(
+            &ProjectGate::Marked(protected_marker),
+            Some(record),
+            vec![purge_with_tokens(&[], &[], &[], &["p@ssw0rd"])],
+            None,
+        ),
+        Err(PlanError::Refused(GateError::Unsupported { feature, .. }))
+            if feature == crate::protection::PROTECTION_FEATURE
+    ));
+
+    // 4..=8 char tokens respect word boundaries: "1234" removes DB_SHORT_PIN
     // (`:1234@`) without touching `PORT=12345`.
     let pin_planned = plan(
         &gate,

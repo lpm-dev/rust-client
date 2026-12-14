@@ -136,10 +136,10 @@ pub fn judges_protection(gate: &ProjectGate) -> bool {
     })
 }
 
-/// Whether a client reads `vault_id`'s open `protection` record for an
-/// assessment: only where [`judges_protection`] holds under `gate`, the
-/// names-only listing `inventory` shows the record, and neither `access`
-/// damage nor an unfinishable step (`unfinished`) is reported.
+/// Whether a client reads `vault_id`'s `protection` record for an assessment:
+/// only where [`judges_protection`] holds under `gate`, the names-only listing
+/// `inventory` shows the record, and neither `access` damage nor an
+/// unfinishable step (`unfinished`) is reported.
 pub fn reads_protection_record(
     vault_id: &str,
     gate: &ProjectGate,
@@ -287,13 +287,16 @@ pub fn assess_gate(vault_id: &str, gate: ProjectGate, observed: Observed<'_>) ->
     if let Some(reason) = observed.access {
         found(Damage::Access(reason.to_owned()));
     }
-    let has_protected_marker = gate.marker().is_some_and(|marker| {
-        marker.feature(PROTECTED.name).is_some()
-            || marker
-                .restore
-                .as_ref()
-                .is_some_and(|restore| restore.features.contains_key(PROTECTED.name))
-    }) || observed.marker.is_some_and(raw_marker_mentions_protected);
+    let has_protected_marker = match gate.marker() {
+        Some(marker) => {
+            marker.feature(PROTECTED.name).is_some()
+                || marker
+                    .restore
+                    .as_ref()
+                    .is_some_and(|restore| restore.features.contains_key(PROTECTED.name))
+        }
+        None => observed.marker.is_some_and(raw_marker_mentions_protected),
+    };
     let has_protected_inventory = observed.inventory.is_some_and(|inventory| {
         inventory.iter().any(|account| {
             account.vault_id() == vault_id

@@ -226,19 +226,21 @@ LPMEnvResult lpm_env_backup_open_split(const uint8_t *file, size_t file_length,
 /* Validate a backup restore against local project protection/conversion states
  * on this Mac and return the mandatory four-stage restore order. Stage 1
  * (`protectionAndMarker`) writes the active `protected` marker first and then
- * the protection record directly (never via staging-phase `restore.features`).
+ * the protection record directly (never staged or replaced via
+ * `marker.restore`).
  * Input {backupProjects: [{vaultId, hasRawValues, rawKeys?: {env: [KEY]},
- * hasBrokerItems?, hasProtection?, backupGeneration?}], localProjects:
+ * hasBrokerItems, hasProtection, backupGeneration?}], localProjects:
  * [{vaultId, exists, isProtected, isConverted, convertedKeys?: {env: [KEY]},
  * stateUnknown, localGeneration?}]}, at most LPM_ENV_BACKUP_RESTORE_PLAN_INPUT_LIMIT
  * bytes (at most 10000 projects per list and 100000 total keys). Every backup
  * project must have an explicit localProjects entry (pass exists: false when
- * absent from this Mac) or planning fails closed with backup.unknown_local_state.
+ * absent from this Mac) or planning fails closed with backup.unknown_local_state;
+ * protected projects require a matching non-zero generation on both sides.
  * Output {stages: ["protectionAndMarker", "stageDisabledBrokerItems",
  * "writeValues", "activateBrokerItems"], projects: [vaultId], writeGenerations:
  * {vaultId: generation}}. Status 2 refuses malformed JSON, missing required
- * local state fields, or invalid vault/env/key/generation values without echoing
- * input. Status 5 refuses with backup.too_large, backup.too_many_projects,
+ * fields, or invalid vault/env/key/generation values without echoing input.
+ * Status 5 refuses with backup.too_large, backup.too_many_projects,
  * backup.duplicate_project {vaultId}, backup.inconsistent_project {vaultId},
  * backup.unknown_local_state {vaultId}, backup.protected_project_downgrade
  * {vaultId}, or backup.converted_project_raw_values {vaultId}.
@@ -283,9 +285,9 @@ LPMEnvResult lpm_env_companion_account_names(const uint8_t *input, size_t input_
  * and assesses again with it: only when the record's contents decide part of the
  * assessment, inventory shows the record, hasValues is true, and neither
  * accessDamage nor unfinished is given. readsProtection says the same for the
- * open protection record (no values approval needed), only when protected is
- * active at a supported schema version. A record given otherwise is ignored,
- * so its contents never count.
+ * protection record (which follows values), only when protected is active at a
+ * supported schema version. A record given otherwise is ignored, so its
+ * contents never count.
  * repairs lists what sets every damage right, each once in the order found: a
  * discardProject alone when any damage needs one, none for damaged access.
  * allows applies the operation matrix to the marker and to every damage listed,
@@ -551,7 +553,9 @@ LPMEnvResult lpm_env_overrides_read(const uint8_t *input, size_t input_length);
  * value's size), overrides.denied_name {key} (a name LPM never passes to a
  * process can't be set or unset, only removed), overrides.nul_value {key},
  * overrides.same_environment {environment},
- * overrides.environment_named_twice {environment}, overrides.too_large ({edit,
+ * overrides.environment_named_twice {environment}, overrides.token_too_short
+ * (a non-empty purge token shorter than 4 bytes; never repeated),
+ * overrides.too_large ({edit,
  * key, limit: 102400} for one value, {edit, limit: 4194304} for the values a
  * batch sets, {bytes, limit: 102400} for the record), overrides.no_values,
  * overrides.damaged, overrides.unsupported, overrides.needs_resume,

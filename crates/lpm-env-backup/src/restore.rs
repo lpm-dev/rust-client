@@ -2,8 +2,8 @@
 //!
 //! Every backup restore executes four mandatory stages in order:
 //! 1. Write the active `protected` feature marker first, then the protection
-//!    record (via `plan_enable_protection`, never via staging-phase
-//!    `restore.features`), before any broker item or value.
+//!    record directly (never staged or replaced through `marker.restore`),
+//!    before any broker item or value.
 //! 2. Stage disabled broker bindings and credentials.
 //! 3. Write project environment values.
 //! 4. Activate the staged broker items.
@@ -280,7 +280,9 @@ pub fn plan_restore(
                 vault_id: project.vault_id.clone(),
             });
         }
-        if project.has_broker_items && !project.has_protection {
+        if (project.has_broker_items && !project.has_protection)
+            || (project.has_protection != project.backup_generation.is_some())
+        {
             return Err(RestoreGuardError::InconsistentBackupProject {
                 vault_id: project.vault_id.clone(),
             });
@@ -299,10 +301,12 @@ pub fn plan_restore(
         }
         let local_converted_any =
             local.is_converted || local.converted_keys.values().any(|k| !k.is_empty());
-        let local_protected_any =
-            local.is_protected || local_converted_any || local.local_generation.is_some();
+        let local_protected_declared = local.is_protected || local_converted_any;
+        let local_protected_any = local_protected_declared || local.local_generation.is_some();
 
-        if !local.exists && local_protected_any {
+        if (!local.exists && local_protected_any)
+            || (local.exists && local_protected_declared != local.local_generation.is_some())
+        {
             return Err(RestoreGuardError::UnknownLocalState {
                 vault_id: project.vault_id.clone(),
             });
@@ -482,6 +486,38 @@ mod tests {
 
         let plan = plan_restore(&[backup], &[local]).expect("protected restore succeeds");
         assert_eq!(plan.write_generations.get("proj-1"), Some(&11));
+
+        // Omitting local_generation on an existing locally protected project fails closed.
+        let mut missing_local_gen = local_state("proj-1", true, false, &[], false);
+        missing_local_gen.local_generation = None;
+        assert_eq!(
+            plan_restore(
+                &[backup_project("proj-1", false, &[], false, true)],
+                &[missing_local_gen],
+            ),
+            Err(RestoreGuardError::UnknownLocalState {
+                vault_id: "proj-1".to_owned()
+            })
+        );
+
+        // Omitting backup_generation on a protected backup, or passing one on an
+        // unprotected backup, fails closed as InconsistentBackupProject.
+        let mut missing_backup_gen = backup_project("proj-1", false, &[], false, true);
+        missing_backup_gen.backup_generation = None;
+        assert_eq!(
+            plan_restore(&[missing_backup_gen], &[absent_local("proj-1")]),
+            Err(RestoreGuardError::InconsistentBackupProject {
+                vault_id: "proj-1".to_owned()
+            })
+        );
+        let mut stray_backup_gen = backup_project("proj-1", false, &[], false, false);
+        stray_backup_gen.backup_generation = Some(2);
+        assert_eq!(
+            plan_restore(&[stray_backup_gen], &[absent_local("proj-1")]),
+            Err(RestoreGuardError::InconsistentBackupProject {
+                vault_id: "proj-1".to_owned()
+            })
+        );
     }
 
     #[test]

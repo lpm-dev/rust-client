@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "name": "minimal generation-1 protection record",
+      "vaultId": "550e8400-e29b-41d4-a716-446655440000",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"generation\":1,\"public\":{},\"destinations\":[]}",
+      "valid": true,
+      "canonical": true
+    },
+    {
+      "name": "canonical record with sorted public keys and all six destination kinds",
+      "vaultId": "550e8400-e29b-41d4-a716-446655440000",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"generation\":4,\"public\":{\"development\":[\"APP_URL\",\"LOG_LEVEL\"],\"production\":[\"PUBLIC_ORIGIN\"]},\"destinations\":[{\"kind\":\"connect\",\"provider\":\"vercel\",\"account\":\"team_a\",\"project\":\"web\",\"environment\":\"production\"},{\"kind\":\"push\",\"provider\":\"vercel\",\"account\":\"team_a\",\"project\":\"web\",\"environment\":\"production\"},{\"kind\":\"cloudPush\",\"provider\":\"lpm\",\"account\":\"usr_1\",\"project\":\"web\",\"environment\":\"production\"},{\"kind\":\"cloudShare\",\"provider\":\"lpm\",\"account\":\"org_1\",\"project\":\"web\",\"environment\":\"production\"},{\"kind\":\"oidc\",\"provider\":\"github\",\"account\":\"acme\",\"project\":\"web\",\"environment\":\"production\"},{\"kind\":\"ciPolicy\",\"provider\":\"github\",\"account\":\"acme\",\"project\":\"web\",\"environment\":\"production\"}]}",
+      "valid": true,
+      "canonical": true
+    },
+    {
+      "name": "generation zero rejected",
+      "vaultId": "550e8400-e29b-41d4-a716-446655440000",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"generation\":0,\"public\":{},\"destinations\":[]}",
+      "valid": false,
+      "canonical": false
+    },
+    {
+      "name": "generation above signed 64-bit max rejected",
+      "vaultId": "550e8400-e29b-41d4-a716-446655440000",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"generation\":9223372036854775808,\"public\":{},\"destinations\":[]}",
+      "valid": false,
+      "canonical": false
+    },
+    {
+      "name": "unknown field rejected",
+      "vaultId": "550e8400-e29b-41d4-a716-446655440000",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"generation\":1,\"extra\":true}",
+      "valid": false,
+      "canonical": false
+    },
+    {
+      "name": "duplicate public key rejected",
+      "vaultId": "550e8400-e29b-41d4-a716-446655440000",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"generation\":1,\"public\":{\"development\":[\"APP_URL\",\"APP_URL\"]},\"destinations\":[]}",
+      "valid": false,
+      "canonical": false
+    },
+    {
+      "name": "duplicate destination rejected",
+      "vaultId": "550e8400-e29b-41d4-a716-446655440000",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"generation\":1,\"public\":{},\"destinations\":[{\"kind\":\"push\",\"provider\":\"vercel\",\"account\":\"a\",\"project\":\"p\",\"environment\":\"e\"},{\"kind\":\"push\",\"provider\":\"vercel\",\"account\":\"a\",\"project\":\"p\",\"environment\":\"e\"}]}",
+      "valid": false,
+      "canonical": false
+    },
+    {
+      "name": "invisible format character in destination rejected",
+      "vaultId": "550e8400-e29b-41d4-a716-446655440000",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"generation\":1,\"public\":{},\"destinations\":[{\"kind\":\"push\",\"provider\":\"ver\\u180Ecel\",\"account\":\"a\",\"project\":\"p\",\"environment\":\"e\"}]}",
+      "valid": false,
+      "canonical": false
+    },
+    {
+      "name": "mismatched vaultId rejected",
+      "vaultId": "other-project",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"generation\":1,\"public\":{},\"destinations\":[]}",
+      "valid": false,
+      "canonical": false
+    }
+  ]
+}

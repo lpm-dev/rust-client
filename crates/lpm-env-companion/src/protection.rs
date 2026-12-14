@@ -5,7 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use lpm_common::stored_env::{is_safe_vault_id, is_valid_environment_name, is_valid_variable_name};
+use lpm_common::stored_env::{
+    is_disallowed_metadata_char, is_safe_vault_id, is_valid_environment_name,
+    is_valid_variable_name,
+};
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
@@ -84,7 +87,7 @@ impl ApprovedDestination {
             if value.is_empty()
                 || value.len() > MAX_DESTINATION_FIELD_BYTES
                 || value.trim() != value
-                || value.chars().any(is_disallowed_text_char)
+                || value.chars().any(is_disallowed_metadata_char)
             {
                 return Err(invalid(format!(
                     "the protection record's destination {field} is invalid"
@@ -129,26 +132,6 @@ impl std::error::Error for InvalidProtectionRecord {}
 
 fn invalid(reason: impl Into<String>) -> InvalidProtectionRecord {
     InvalidProtectionRecord(reason.into())
-}
-
-fn is_disallowed_text_char(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{00AD}'
-                | '\u{034F}'
-                | '\u{061C}'
-                | '\u{115F}'
-                | '\u{1160}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{3164}'
-                | '\u{FE00}'..='\u{FE0F}'
-                | '\u{FEFF}'
-                | '\u{FFA0}'
-                | '\u{E0000}'..='\u{E007F}'
-        )
 }
 
 fn deserialize_unique_key_set<'de, D>(deserializer: D) -> Result<BTreeSet<String>, D::Error>
@@ -1725,50 +1708,91 @@ mod tests {
     }
 
     #[test]
-    fn check_transaction_refuses_staging_restore_that_introduces_protected_only_in_restore() {
-        let staging_only = Marker {
-            schema_version: 1,
-            vault_id: "proj-1".to_owned(),
-            state: ProjectState::Restoring,
-            features: BTreeMap::new(),
-            restore: Some(crate::marker::Restore {
-                phase: crate::marker::RestorePhase::Staging,
-                replaces: Vec::new(),
-                features: BTreeMap::from([(
-                    PROTECTION_FEATURE.to_owned(),
-                    protected_feature_entry(),
-                )]),
-            }),
-        };
-        let staging_bytes = staging_only.encode().expect("encode");
+    fn check_transaction_refuses_restore_that_stages_activates_or_replaces_protected() {
         let marker_acct = CompanionAccount::Marker {
             vault_id: "proj-1".to_owned(),
         }
         .name();
-        let err = check_transaction(
-            &[(marker_acct.as_str(), Some(staging_bytes.as_slice()))],
-            |_| Ok(None),
-            |_| Ok(Vec::new()),
-        )
-        .expect_err("staging restore adding protected without active marker must be refused");
-        assert!(matches!(err, crate::invariants::Refusal::InvalidMarker(_)));
+        let overrides_entry = FeatureEntry {
+            version: 1,
+            if_unsupported: Level::Refuse,
+            kinds: vec![overrides::OVERRIDES_KIND.to_owned()],
+            state: FeatureState::Active,
+        };
 
-        // Allowed when `protected` is already Active in `marker.features`.
-        let staging_with_active = Marker {
+        for forbidden in [
+            // Staging introduces protected without active marker.
+            Marker {
+                schema_version: 1,
+                vault_id: "proj-1".to_owned(),
+                state: ProjectState::Restoring,
+                features: BTreeMap::new(),
+                restore: Some(crate::marker::Restore {
+                    phase: crate::marker::RestorePhase::Staging,
+                    replaces: Vec::new(),
+                    features: BTreeMap::from([(
+                        PROTECTION_FEATURE.to_owned(),
+                        protected_feature_entry(),
+                    )]),
+                }),
+            },
+            // Activating introduces protected without active marker.
+            Marker {
+                schema_version: 1,
+                vault_id: "proj-1".to_owned(),
+                state: ProjectState::Restoring,
+                features: BTreeMap::new(),
+                restore: Some(crate::marker::Restore {
+                    phase: crate::marker::RestorePhase::Activating,
+                    replaces: Vec::new(),
+                    features: BTreeMap::from([(
+                        PROTECTION_FEATURE.to_owned(),
+                        protected_feature_entry(),
+                    )]),
+                }),
+            },
+            // Replacing protected through marker.restore (even with overrides restored).
+            Marker {
+                schema_version: 1,
+                vault_id: "proj-1".to_owned(),
+                state: ProjectState::Restoring,
+                features: BTreeMap::from([(
+                    PROTECTION_FEATURE.to_owned(),
+                    protected_feature_entry(),
+                )]),
+                restore: Some(crate::marker::Restore {
+                    phase: crate::marker::RestorePhase::Staging,
+                    replaces: vec![PROTECTION_FEATURE.to_owned()],
+                    features: BTreeMap::from([(
+                        overrides::OVERRIDES_KIND.to_owned(),
+                        overrides_entry.clone(),
+                    )]),
+                }),
+            },
+        ] {
+            let bytes = forbidden.encode().expect("encode");
+            let err = check_transaction(
+                &[(marker_acct.as_str(), Some(bytes.as_slice()))],
+                |_| Ok(None),
+                |_| Ok(Vec::new()),
+            )
+            .expect_err("restore touching protected must be refused");
+            assert!(matches!(err, crate::invariants::Refusal::InvalidMarker(_)));
+        }
+
+        // Allowed: restoring `overrides` while `protected` remains active and untouched.
+        let allowed = Marker {
             schema_version: 1,
             vault_id: "proj-1".to_owned(),
             state: ProjectState::Restoring,
             features: BTreeMap::from([(PROTECTION_FEATURE.to_owned(), protected_feature_entry())]),
             restore: Some(crate::marker::Restore {
                 phase: crate::marker::RestorePhase::Staging,
-                replaces: vec![PROTECTION_FEATURE.to_owned()],
-                features: BTreeMap::from([(
-                    PROTECTION_FEATURE.to_owned(),
-                    protected_feature_entry(),
-                )]),
+                replaces: Vec::new(),
+                features: BTreeMap::from([(overrides::OVERRIDES_KIND.to_owned(), overrides_entry)]),
             }),
         };
-        let allowed_bytes = staging_with_active.encode().expect("encode");
+        let allowed_bytes = allowed.encode().expect("encode");
         assert!(
             check_transaction(
                 &[(marker_acct.as_str(), Some(allowed_bytes.as_slice()))],
@@ -1776,6 +1800,40 @@ mod tests {
                 |_| Ok(Vec::new()),
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn valid_marker_with_vault_id_named_protected_still_repairs_overrides_damage() {
+        let mut marker = Marker::empty("protected", ProjectState::Active);
+        marker.features.insert(
+            overrides::OVERRIDES_KIND.to_owned(),
+            FeatureEntry {
+                version: 1,
+                if_unsupported: Level::Refuse,
+                kinds: vec![overrides::OVERRIDES_KIND.to_owned()],
+                state: FeatureState::Active,
+            },
+        );
+        let bytes = marker.encode().expect("encode");
+        let assessed = assess(
+            "protected",
+            Observed {
+                marker: Some(&bytes),
+                inventory: Some(&[CompanionAccount::Record {
+                    kind: overrides::OVERRIDES_KIND.to_owned(),
+                    vault_id: "protected".to_owned(),
+                    part: None,
+                }]),
+                overrides: Some(Some(b"{not valid json")),
+                ..Observed::default()
+            },
+        );
+        assert_eq!(
+            assessed.repairs(),
+            vec![crate::assessment::Repair::RemoveFeature(
+                overrides::OVERRIDES_KIND.to_owned()
+            )]
         );
     }
 

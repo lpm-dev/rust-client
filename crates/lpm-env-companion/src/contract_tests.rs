@@ -392,3 +392,37 @@ fn protected_marker_v1_fixture_matches_frozen_shape_and_refuses_reads_and_writes
         );
     }
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProtectionRecordCase {
+    name: String,
+    vault_id: String,
+    json: String,
+    valid: bool,
+    canonical: bool,
+}
+
+#[test]
+fn protection_record_v1_fixture_validates_and_round_trips_canonically() {
+    use crate::protection::ProtectionRecord;
+
+    let fixture: Fixture<ProtectionRecordCase> =
+        serde_json::from_str(include_str!("../tests/fixtures/protection-record-v1.json"))
+            .expect("protection record fixture decodes");
+    assert_eq!(fixture.schema_version, 1);
+    for case in fixture.cases {
+        let parsed = ProtectionRecord::parse(&case.vault_id, case.json.as_bytes());
+        assert_eq!(parsed.is_ok(), case.valid, "{}: {parsed:?}", case.name);
+        if let Ok(record) = parsed
+            && case.canonical
+        {
+            assert_eq!(
+                record.encode().expect("encode"),
+                case.json.as_bytes(),
+                "{} canonical JSON",
+                case.name
+            );
+        }
+    }
+}

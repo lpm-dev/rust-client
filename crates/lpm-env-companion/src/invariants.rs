@@ -13,7 +13,7 @@ use std::fmt;
 
 use crate::account::{CompanionAccount, is_in_companion_namespace};
 use crate::graph::PROTECTED;
-use crate::marker::{FeatureState, Marker, ProjectState, RestorePhase};
+use crate::marker::{Marker, ProjectState};
 
 /// Whether `account` may exist next to `marker`: the marker itself always,
 /// a record whose kind a feature or the restore in progress lists, unless
@@ -197,14 +197,11 @@ pub fn check_transaction(
         };
         if let Some(marker) = &post_marker
             && let Some(restore) = &marker.restore
-            && restore.phase == RestorePhase::Staging
-            && restore.features.contains_key(PROTECTED.name)
-            && !marker
-                .feature(PROTECTED.name)
-                .is_some_and(|entry| entry.state == FeatureState::Active)
+            && (restore.features.contains_key(PROTECTED.name)
+                || restore.replaces.iter().any(|name| name == PROTECTED.name))
         {
             return Err(Refusal::InvalidMarker(
-                "staging restore cannot introduce protected feature; activate protected in marker first"
+                "protected feature must be updated directly, never staged or replaced via marker.restore"
                     .to_owned(),
             ));
         }

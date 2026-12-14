@@ -267,38 +267,33 @@ pub fn take_keys_for_version(
 }
 
 /// Rotates `slice` left by `mid` without leaving secret bytes in std's unwiped
-/// 256-byte `ptr_rotate_memmove` stack buffer. Uses a wiped 256-byte fast path
-/// when the trailing suffix is small (the common case where `keys` is last and
-/// the suffix is `}`), falling back to a wiped 3-reversal otherwise.
+/// 256-byte `ptr_rotate_memmove` stack buffer. Uses a symmetric wiped 4 KiB
+/// scratch fast path when either side is small, falling back to in-place
+/// 3-reversal (`<[u8]>::reverse`, which swaps in registers with no stack spill).
 fn rotate_left_wiped(slice: &mut [u8], mid: usize) {
+    const SCRATCH: usize = 4096;
     let len = slice.len();
     if mid == 0 || mid == len {
         return;
     }
     let suffix_len = len - mid;
-    if suffix_len <= 256 {
-        let mut scratch = zeroize::Zeroizing::new([0u8; 256]);
+    if suffix_len <= SCRATCH {
+        let mut scratch = zeroize::Zeroizing::new([0u8; SCRATCH]);
         scratch[..suffix_len].copy_from_slice(&slice[mid..]);
         slice.copy_within(..mid, suffix_len);
         slice[..suffix_len].copy_from_slice(&scratch[..suffix_len]);
         return;
     }
-    reverse_wiped(&mut slice[..mid]);
-    reverse_wiped(&mut slice[mid..]);
-    reverse_wiped(slice);
-}
-
-fn reverse_wiped(slice: &mut [u8]) {
-    let mut lo = 0;
-    let mut hi = slice.len();
-    let mut tmp = zeroize::Zeroizing::new(0u8);
-    while lo + 1 < hi {
-        hi -= 1;
-        *tmp = slice[lo];
-        slice[lo] = slice[hi];
-        slice[hi] = *tmp;
-        lo += 1;
+    if mid <= SCRATCH {
+        let mut scratch = zeroize::Zeroizing::new([0u8; SCRATCH]);
+        scratch[..mid].copy_from_slice(&slice[..mid]);
+        slice.copy_within(mid.., 0);
+        slice[suffix_len..].copy_from_slice(&scratch[..mid]);
+        return;
     }
+    slice[..mid].reverse();
+    slice[mid..].reverse();
+    slice.reverse();
 }
 
 /// The bytes to cut to remove the member at `member` from the object it's
@@ -3025,5 +3020,29 @@ mod tests {
         ];
         let codes: HashSet<_> = kinds.iter().map(|kind| kind.code()).collect();
         assert_eq!(codes.len(), kinds.len());
+    }
+
+    #[test]
+    fn rotate_left_wiped_matches_std_rotate_left_across_all_three_paths() {
+        for (len, mid) in [
+            (0, 0),
+            (10, 0),
+            (10, 10),
+            // suffix_len <= 4096 fast path
+            (5_000, 4_999),
+            (5_000, 904),
+            // mid <= 4096 symmetric fast path (suffix_len > 4096)
+            (10_000, 97),
+            (10_000, 4_096),
+            // both > 4096 reversal path
+            (12_000, 5_000),
+            (12_000, 7_001),
+        ] {
+            let mut actual: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut expected = actual.clone();
+            rotate_left_wiped(&mut actual, mid);
+            expected.rotate_left(mid);
+            assert_eq!(actual, expected, "mismatch for len={len}, mid={mid}");
+        }
     }
 }

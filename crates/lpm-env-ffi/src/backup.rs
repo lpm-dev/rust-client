@@ -436,9 +436,7 @@ struct RestoreProjectInput {
     has_raw_values: bool,
     #[serde(default)]
     raw_keys: BoundedEnvKeys,
-    #[serde(default)]
     has_broker_items: bool,
-    #[serde(default)]
     has_protection: bool,
     #[serde(default)]
     backup_generation: Option<u64>,
@@ -913,10 +911,10 @@ mod tests {
 
         let refused_raw = plan_call(&json!({
             "backupProjects": [
-                {"vaultId": "proj-1", "hasRawValues": true, "rawKeys": {"production": ["DATABASE_URL"]}, "hasBrokerItems": false, "hasProtection": true}
+                {"vaultId": "proj-1", "hasRawValues": true, "rawKeys": {"production": ["DATABASE_URL"]}, "hasBrokerItems": false, "hasProtection": true, "backupGeneration": 1}
             ],
             "localProjects": [
-                {"vaultId": "proj-1", "exists": true, "isProtected": true, "isConverted": true, "convertedKeys": {"production": ["DATABASE_URL"]}, "stateUnknown": false}
+                {"vaultId": "proj-1", "exists": true, "isProtected": true, "isConverted": true, "convertedKeys": {"production": ["DATABASE_URL"]}, "stateUnknown": false, "localGeneration": 1}
             ]
         }));
         assert_eq!(refused_raw.status(), REFUSED);
@@ -934,7 +932,7 @@ mod tests {
                 {"vaultId": "proj-1", "hasRawValues": true, "rawKeys": {"default": ["API_KEY"]}, "hasBrokerItems": false, "hasProtection": false}
             ],
             "localProjects": [
-                {"vaultId": "proj-1", "exists": true, "isProtected": true, "isConverted": false, "stateUnknown": false}
+                {"vaultId": "proj-1", "exists": true, "isProtected": true, "isConverted": false, "stateUnknown": false, "localGeneration": 2}
             ]
         }));
         assert_eq!(refused_downgrade.status(), REFUSED);
@@ -943,18 +941,59 @@ mod tests {
             "backup.protected_project_downgrade"
         );
 
-        // Omitting `localProjects` or required local state booleans fails with status 2.
+        // Omitting localGeneration for an existing protected local project fails closed.
+        let missing_local_gen = plan_call(&json!({
+            "backupProjects": [
+                {"vaultId": "proj-1", "hasRawValues": false, "hasBrokerItems": false, "hasProtection": true, "backupGeneration": 3}
+            ],
+            "localProjects": [
+                {"vaultId": "proj-1", "exists": true, "isProtected": true, "isConverted": false, "stateUnknown": false}
+            ]
+        }));
+        assert_eq!(missing_local_gen.status(), REFUSED);
+        assert_eq!(
+            missing_local_gen.json()["code"],
+            "backup.unknown_local_state"
+        );
+
+        // Omitting backupGeneration for a protected backup fails closed.
+        let missing_backup_gen = plan_call(&json!({
+            "backupProjects": [
+                {"vaultId": "proj-1", "hasRawValues": false, "hasBrokerItems": false, "hasProtection": true}
+            ],
+            "localProjects": [
+                {"vaultId": "proj-1", "exists": false, "isProtected": false, "isConverted": false, "stateUnknown": false}
+            ]
+        }));
+        assert_eq!(missing_backup_gen.status(), REFUSED);
+        assert_eq!(
+            missing_backup_gen.json()["code"],
+            "backup.inconsistent_project"
+        );
+
+        // Omitting `localProjects` or required backup/local booleans fails with status 2.
         let omitted_local_list = plan_call(&json!({
             "backupProjects": [
-                {"vaultId": "proj-1", "hasRawValues": true}
+                {"vaultId": "proj-1", "hasRawValues": true, "hasBrokerItems": false, "hasProtection": false}
             ]
         }));
         assert_eq!(omitted_local_list.status(), 2);
         assert_eq!(omitted_local_list.json()["code"], "env.invalid_input");
 
-        let omitted_local_entry = plan_call(&json!({
+        let omitted_backup_flags = plan_call(&json!({
             "backupProjects": [
                 {"vaultId": "proj-1", "hasRawValues": true}
+            ],
+            "localProjects": [
+                {"vaultId": "proj-1", "exists": false, "isProtected": false, "isConverted": false, "stateUnknown": false}
+            ]
+        }));
+        assert_eq!(omitted_backup_flags.status(), 2);
+        assert_eq!(omitted_backup_flags.json()["code"], "env.invalid_input");
+
+        let omitted_local_entry = plan_call(&json!({
+            "backupProjects": [
+                {"vaultId": "proj-1", "hasRawValues": true, "hasBrokerItems": false, "hasProtection": false}
             ],
             "localProjects": []
         }));
@@ -966,7 +1005,7 @@ mod tests {
 
         // > 10,000 projects returns documented status 5 `backup.too_many_projects`.
         let too_many: Vec<Value> = (0..=MAX_PROJECTS)
-            .map(|i| json!({"vaultId": format!("p-{i}"), "hasRawValues": false}))
+            .map(|i| json!({"vaultId": format!("p-{i}"), "hasRawValues": false, "hasBrokerItems": false, "hasProtection": false}))
             .collect();
         let refused_many = plan_call(&json!({
             "backupProjects": too_many,
@@ -978,7 +1017,7 @@ mod tests {
         // Invalid vaultId fails with status 2 and NEVER echoes the untrusted input.
         let invalid_id = plan_call(&json!({
             "backupProjects": [
-                {"vaultId": "../secret_do_not_echo", "hasRawValues": false}
+                {"vaultId": "../secret_do_not_echo", "hasRawValues": false, "hasBrokerItems": false, "hasProtection": false}
             ],
             "localProjects": []
         }));

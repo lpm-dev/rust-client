@@ -373,19 +373,15 @@ pub(crate) fn run_repairs(
             Ok(bytes) => Marker::parse(vault_id, bytes).map_err(|_| ()),
             Err(()) => Err(()),
         });
-        let has_protected_marker = match &raw_marker {
-            Some(Ok(bytes)) => {
-                raw_marker_mentions_protected(bytes)
-                    || matches!(
-                        &marker,
-                        Some(Ok(parsed))
-                            if parsed.feature(PROTECTED.name).is_some()
-                                || parsed
-                                    .restore
-                                    .as_ref()
-                                    .is_some_and(|r| r.features.contains_key(PROTECTED.name))
-                    )
+        let has_protected_marker = match (&raw_marker, &marker) {
+            (_, Some(Ok(parsed))) => {
+                parsed.feature(PROTECTED.name).is_some()
+                    || parsed
+                        .restore
+                        .as_ref()
+                        .is_some_and(|r| r.features.contains_key(PROTECTED.name))
             }
+            (Some(Ok(bytes)), Some(Err(()))) => raw_marker_mentions_protected(bytes),
             _ => false,
         };
         let valid = || match &marker {

@@ -69,10 +69,7 @@ pub fn read_cache_hmac_key() -> Result<Option<Zeroizing<[u8; CACHE_HMAC_LEN]>>, 
     let raw = read_open_record(CACHE_HMAC_ACCOUNT, CACHE_HMAC_FALLBACK_FILE, 64)?;
     match raw {
         None => Ok(None),
-        Some(bytes) => {
-            let bytes = Zeroizing::new(bytes);
-            validate_cache_hmac_bytes(&bytes).map(Some)
-        }
+        Some(bytes) => validate_cache_hmac_bytes(&bytes).map(Some),
     }
 }
 
@@ -289,7 +286,10 @@ impl PairingAllowance {
         if self.principal.is_empty()
             || self.principal.len() > MAX_PRINCIPAL_LEN
             || self.principal.trim() != self.principal
-            || self.principal.chars().any(is_disallowed_metadata_char)
+            || self
+                .principal
+                .chars()
+                .any(lpm_common::stored_env::is_disallowed_metadata_char)
         {
             return Err("pairing allowance principal is invalid".to_owned());
         }
@@ -429,26 +429,6 @@ pub fn delete_pairing_allowance() -> Result<(), String> {
             "pairing allowance",
         )
     })
-}
-
-fn is_disallowed_metadata_char(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{00AD}'
-                | '\u{034F}'
-                | '\u{061C}'
-                | '\u{115F}'
-                | '\u{1160}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{3164}'
-                | '\u{FE00}'..='\u{FE0F}'
-                | '\u{FEFF}'
-                | '\u{FFA0}'
-                | '\u{E0000}'..='\u{E007F}'
-        )
 }
 
 fn read_open_record(
