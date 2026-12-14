@@ -454,13 +454,23 @@ pub async fn search(
 ) -> Result<Json<SearchResponse>, StatusCode> {
     let db = state.db().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
+    let query = params.q.as_deref().unwrap_or("");
+    // Under fail-closed masking, refuse free-text FTS queries over raw stored
+    // bodies so search cannot be used as a character-by-character oracle.
+    if state.is_fail_closed_masking() && !query.trim().is_empty() {
+        return Ok(Json(SearchResponse {
+            total: 0,
+            items: Vec::new(),
+        }));
+    }
+
     let status_query = params.status.as_deref().and_then(parse_status_query);
     let method_query = params.method.as_deref().and_then(parse_method_query);
     let limit = params.limit.unwrap_or(50).min(500);
 
     let results = db
         .search(
-            params.q.as_deref().unwrap_or(""),
+            query,
             params.provider.as_deref(),
             status_query,
             method_query.as_ref(),

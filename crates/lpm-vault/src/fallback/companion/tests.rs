@@ -1817,3 +1817,77 @@ fn file_brokered_detection_uses_protected_feature_kind_and_entry_existence_witho
         );
     });
 }
+
+#[test]
+fn readonly_marker_probe_with_existing_marker_never_populates_scoped_data_key() {
+    with_temp_vault_home(|_home| {
+        force_file_vault();
+        let mut protected_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+        protected_marker.features.insert(
+            crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+            crate::companion::protection::protected_feature_entry(),
+        );
+        let protected_bytes = protected_marker.encode().expect("encode protected marker");
+        with_vault_transaction(|directory| {
+            commit_unchecked(
+                directory,
+                VAULT,
+                vec![write(marker_account(), protected_bytes)],
+            )
+        })
+        .expect("seed protected marker");
+
+        // Ensure thread-local SCOPED_DATA_KEY is clear before the unlocked probe.
+        assert!(
+            crate::fallback::SCOPED_DATA_KEY
+                .with(std::cell::Cell::get)
+                .is_none()
+        );
+        let state = read_marker_protection_readonly(VAULT);
+        assert_eq!(state, crate::ProjectMarkerProtection::Protected);
+        assert!(
+            crate::fallback::SCOPED_DATA_KEY
+                .with(std::cell::Cell::get)
+                .is_none(),
+            "read-only marker probe must not populate or leak thread-local SCOPED_DATA_KEY"
+        );
+    });
+}
+
+#[test]
+fn exclude_read_falls_back_to_default_when_named_environment_is_empty() {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        let project = home.join("exclude-empty-env-proj");
+        std::fs::create_dir_all(&project).expect("create project dir");
+        std::fs::write(
+            project.join("lpm.json"),
+            format!(r#"{{"vault":"{VAULT}"}}"#),
+        )
+        .expect("write lpm.json");
+
+        let source = crate::history::Source::new(crate::history::Action::Set);
+        crate::set_env(
+            &project,
+            "default",
+            &[("SHARED_KEY", "from-default")],
+            &source,
+        )
+        .expect("set default");
+        crate::set_env(&project, "staging", &[("TEMP_KEY", "temp")], &source).expect("set staging");
+        crate::delete_env(&project, "staging", &["TEMP_KEY"], &source).expect("unset staging");
+
+        let (values, protection) =
+            crate::try_get_all_env_excluding_overrides(&project, Some("staging"))
+                .expect("exclude read");
+        assert_eq!(protection, crate::EffectiveProtection::Unprotected);
+        assert_eq!(
+            values.get("SHARED_KEY").map(String::as_str),
+            Some("from-default"),
+            "empty named environment must fall back to default on Exclude path"
+        );
+    });
+}

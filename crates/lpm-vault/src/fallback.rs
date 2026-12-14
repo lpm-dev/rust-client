@@ -357,6 +357,55 @@ pub(crate) fn use_file_data_key_in_scope(
     Ok(())
 }
 
+fn read_file_data_key_readonly(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+) -> Result<Option<[u8; 32]>, String> {
+    let Some(data) = directory.read_regular_file_readonly_capped(
+        FALLBACK_KEY_FILE,
+        "vault fallback key",
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    let material =
+        String::from_utf8(data).map_err(|_| "vault fallback key is not valid UTF-8".to_owned())?;
+    Ok(Some(decode_fallback_key(&material)?))
+}
+
+/// Loads the vault data key strictly read-only: never creates a key file,
+/// never writes/promotes to or deletes from the native keyring, and never
+/// populates the thread-local `SCOPED_DATA_KEY` cache.
+pub(crate) fn load_data_key_readonly_no_cache(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+) -> Result<Option<[u8; 32]>, String> {
+    let file_key = read_file_data_key_readonly(directory)?;
+    if force_file_data_key() {
+        return Ok(file_key);
+    }
+    match read_native_data_key(&KeyringNativeDataKeyStore) {
+        Ok(Some(native)) => {
+            if let Some(file_bytes) = file_key
+                && file_bytes != native.bytes
+            {
+                return Err(
+                    "native and file-fallback vault data keys conflict; both were preserved"
+                        .to_owned(),
+                );
+            }
+            Ok(Some(native.bytes))
+        }
+        Ok(None) => Ok(file_key),
+        Err(err) => {
+            if let Some(file_bytes) = file_key {
+                Ok(Some(file_bytes))
+            } else {
+                Err(native_unavailable_without_file_key(err))
+            }
+        }
+    }
+}
+
 fn load_data_key_with_store_unlocked(
     directory: &crate::storage_transaction::VaultStorageDirectory,
     store: &dyn NativeDataKeyStore,

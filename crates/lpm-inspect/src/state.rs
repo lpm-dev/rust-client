@@ -175,6 +175,15 @@ fn generate_auth_token() -> String {
     hex
 }
 
+fn fail_closed_fingerprint_tag(raw_fingerprint: &str) -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher as _;
+    use std::sync::LazyLock;
+
+    static STATE: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    format!("{:016x}", STATE.hash_one(raw_fingerprint))
+}
+
 impl InspectorState {
     /// Create inspector state whose local endpoint is not resolved yet.
     pub fn pending() -> Self {
@@ -468,6 +477,12 @@ impl InspectorState {
             return pattern;
         }
         if self.is_fail_closed_masking() {
+            let tag = fail_closed_fingerprint_tag(&pattern.fingerprint);
+            pattern.fingerprint = format!(
+                "{}:{}:{tag}",
+                pattern.status,
+                crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER
+            );
             pattern.paths = vec![crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned()];
             if let Some(extract) = &mut pattern.error_extract {
                 extract.message = crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned();
@@ -486,6 +501,11 @@ impl InspectorState {
         let sets = lpm_common::secret_mask::collect_effective_pattern_sets(extra.as_ref());
         if sets.is_empty() {
             return pattern;
+        }
+        if let std::borrow::Cow::Owned(masked) =
+            lpm_common::secret_mask::apply_pattern_sets_str(&sets, &pattern.fingerprint)
+        {
+            pattern.fingerprint = masked;
         }
         for path in &mut pattern.paths {
             if let std::borrow::Cow::Owned(masked) =
@@ -828,13 +848,23 @@ impl InspectorState {
     }
 
     fn mask_ws_events_for_read(&self, events: Vec<Arc<WsEvent>>) -> Vec<WsEvent> {
+        if self.is_fail_closed_masking() {
+            return events
+                .iter()
+                .map(|event| crate::mask::redact_ws_event_fail_closed(event))
+                .collect();
+        }
         if !self.has_masking_active() {
             return events.into_iter().map(|e| (*e).clone()).collect();
         }
         let extra = self.current_mask_patterns();
+        let sets = lpm_common::secret_mask::collect_effective_pattern_sets(extra.as_ref());
+        if sets.is_empty() {
+            return events.into_iter().map(|e| (*e).clone()).collect();
+        }
         events
             .into_iter()
-            .map(|event| crate::mask::mask_ws_event((*event).clone(), extra.as_ref()))
+            .map(|event| crate::mask::mask_ws_event_with_sets((*event).clone(), &sets))
             .collect()
     }
 

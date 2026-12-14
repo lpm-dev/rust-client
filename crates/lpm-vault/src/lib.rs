@@ -856,18 +856,24 @@ pub fn try_get_all_environments_excluding_overrides(
 }
 
 /// Get a single environment's secrets (with `default` fallback when `env` is
-/// `Some`) together with the project's protection policy from the same
-/// companion-gate read (zero extra reads on unprotected projects).
+/// `Some` and missing or empty, matching `lpm_env::reads_default_environment`)
+/// together with the project's protection policy from the same companion-gate
+/// read (zero extra reads on unprotected projects).
 pub fn try_get_all_env_excluding_overrides(
     project_dir: &Path,
     env: Option<&str>,
 ) -> Result<(HashMap<String, String>, EffectiveProtection), String> {
     let (mut envs, protection) = try_get_all_environments_excluding_overrides(project_dir)?;
     let values = match env {
-        Some(name) => envs
-            .remove(name)
-            .or_else(|| envs.remove(lpm_env::DEFAULT_ENVIRONMENT))
-            .unwrap_or_default(),
+        Some(name) => {
+            let own = envs.remove(name).unwrap_or_default();
+            if lpm_env::reads_default_environment(name, !own.is_empty()) {
+                envs.remove(lpm_env::DEFAULT_ENVIRONMENT)
+                    .unwrap_or_default()
+            } else {
+                own
+            }
+        }
         None => envs
             .remove(lpm_env::DEFAULT_ENVIRONMENT)
             .unwrap_or_default(),
@@ -1063,15 +1069,29 @@ pub fn project_protection_marker_state_for_vault_id(vault_id: &str) -> ProjectMa
                     if companion::protection::is_protected_marker(Some(&marker)) {
                         ProjectMarkerProtection::Protected
                     } else {
-                        // In a hybrid state where Keychain has an unprotected
-                        // marker (or no values) and file storage holds a
-                        // protected/damaged marker, take the stricter state.
-                        fallback::companion::read_marker_protection_readonly(vault_id)
+                        match keychain::has_pending_transaction_affecting_marker(vault_id) {
+                            Ok(true) => ProjectMarkerProtection::Damaged(
+                                "keychain storage has an unfinished transaction".to_owned(),
+                            ),
+                            Err(error) => ProjectMarkerProtection::Damaged(error),
+                            Ok(false) => {
+                                // In a hybrid state where Keychain has an unprotected
+                                // marker (or no values) and file storage holds a
+                                // protected/damaged marker, take the stricter state.
+                                fallback::companion::read_marker_protection_readonly(vault_id)
+                            }
+                        }
                     }
                 }
                 Err(error) => ProjectMarkerProtection::Damaged(error.to_string()),
             },
-            Ok(None) => fallback::companion::read_marker_protection_readonly(vault_id),
+            Ok(None) => match keychain::has_pending_transaction_affecting_marker(vault_id) {
+                Ok(true) => ProjectMarkerProtection::Damaged(
+                    "keychain storage has an unfinished transaction".to_owned(),
+                ),
+                Err(error) => ProjectMarkerProtection::Damaged(error),
+                Ok(false) => fallback::companion::read_marker_protection_readonly(vault_id),
+            },
             Err(error) => ProjectMarkerProtection::Damaged(error),
         }
     }
@@ -2169,12 +2189,19 @@ fn read_all_environments_excluding_overrides_unlocked(
     }
     #[cfg(target_os = "macos")]
     {
-        let (envs, protection) =
+        let (envs, keychain_protection) =
             keychain::try_read_all_environments_excluding_overrides_unlocked(vault_id)?;
-        if envs.is_some() || protection.is_protected() {
-            return Ok((envs, protection));
+        if envs.is_some() {
+            return Ok((envs, keychain_protection));
         }
-        fallback::read_all_environments_excluding_overrides_unlocked(directory, vault_id)
+        let (file_envs, file_protection) =
+            fallback::read_all_environments_excluding_overrides_unlocked(directory, vault_id)?;
+        let protection = if keychain_protection.is_protected() {
+            keychain_protection
+        } else {
+            file_protection
+        };
+        Ok((file_envs, protection))
     }
     #[cfg(not(target_os = "macos"))]
     {

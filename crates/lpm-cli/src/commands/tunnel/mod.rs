@@ -1904,13 +1904,6 @@ fn observer_replay_target(
 
 // ── Webhook inspect command ─────────────────────────────────────────
 
-/// Show captured webhooks. Supports listing and detail views.
-///
-/// Flags:
-///   --last N / -n N    — show last N webhooks (default: 20)
-///   --detail N / -d N  — show full detail for webhook #N
-///   --filter <provider> — filter by provider (stripe, github, clerk, etc.)
-///   --status <code>    — filter by status class (2xx, 4xx, 5xx, or exact code)
 async fn load_review_masking_state(project_dir: &Path) -> lpm_runner::script::ProjectMaskingState {
     let dir = project_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
@@ -2028,6 +2021,13 @@ async fn mask_captured_webhook_for_review(
     }
 }
 
+/// Show captured webhooks. Supports listing and detail views.
+///
+/// Flags:
+///   --last N / -n N    — show last N webhooks (default: 20)
+///   --detail N / -d N  — show full detail for webhook #N
+///   --filter <provider> — filter by provider (stripe, github, clerk, etc.)
+///   --status <code>    — filter by status class (2xx, 4xx, 5xx, or exact code)
 async fn run_inspect(
     project_dir: &Path,
     args: &[String],
@@ -2132,7 +2132,6 @@ async fn run_replay(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let db = open_inspector_db_for_review(project_dir, !json_output)?;
-    let masking = load_review_masking_state(project_dir).await;
     let local_target = match parse_flag_u16(args, "--port", "-p")? {
         Some(port) => lpm_common::LocalTarget::loopback_port(lpm_common::LocalScheme::Http, port),
         None => resolve_local_target(default_port)?,
@@ -2144,20 +2143,7 @@ async fn run_replay(
         .find(|a| a.parse::<usize>().is_ok())
         .and_then(|a| a.parse::<usize>().ok());
 
-    // Only read as many entries as needed (1 for --last, n for index)
-    let read_count = if is_last {
-        1
-    } else {
-        number.unwrap_or_default()
-    };
-    let mut entries = read_capture_entries(&db, read_count, None).await?;
-    mask_webhook_log_entries(&mut entries, &masking);
-
-    let target_entry = if is_last {
-        entries.first()
-    } else if let Some(n) = number {
-        entries.get(n.saturating_sub(1))
-    } else {
+    if !is_last && number.is_none() {
         if json_output {
             return Err(LpmError::Tunnel(
                 "specify a webhook number or use --last".to_string(),
@@ -2174,9 +2160,25 @@ async fn run_replay(
             install_ui::yellow("lpm tunnel replay --last")
         ));
         return Ok(());
+    }
+
+    // Only read as many entries as needed (1 for --last, n for index)
+    let read_count = if is_last {
+        1
+    } else {
+        number.unwrap_or_default()
+    };
+    let entries = read_capture_entries(&db, read_count, None).await?;
+
+    let target_entry = if is_last {
+        entries.first()
+    } else {
+        number.and_then(|n| entries.get(n.saturating_sub(1)))
     };
 
-    let entry = target_entry.ok_or_else(|| LpmError::Tunnel("Webhook not found".into()))?;
+    let mut entry = target_entry
+        .cloned()
+        .ok_or_else(|| LpmError::Tunnel("Webhook not found".into()))?;
     let webhook = db
         .get_webhook(&entry.id)
         .await
@@ -2185,6 +2187,8 @@ async fn run_replay(
 
     let idx = number.unwrap_or(1);
     if !json_output {
+        let masking = load_review_masking_state(project_dir).await;
+        mask_webhook_log_entries(std::slice::from_mut(&mut entry), &masking);
         install_ui::phase_line(crate::install_ui::terminal_line!(
             "Replaying #{}",
             install_ui::yellow(&idx.to_string())

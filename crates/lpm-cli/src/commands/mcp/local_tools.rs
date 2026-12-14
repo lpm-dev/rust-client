@@ -724,9 +724,13 @@ fn result_of_with_masking_state(
                 .status
                 .code()
                 .map_or_else(|| "a signal".to_owned(), |code| format!("status {code}"));
-            let safe_reason = lpm_common::sanitize_terminal_inline(reason);
+            let category = if reason.contains("lpm.json") {
+                "project lpm.json could not be parsed"
+            } else {
+                "project secret-protection vault state is unavailable or damaged"
+            };
             tool_error(format!(
-                "`{command}` finished ({status}), but output was redacted because project secret-protection patterns could not be loaded: {safe_reason}"
+                "`{command}` finished ({status}), but output was redacted because {category}."
             ))
         }
     }

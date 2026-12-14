@@ -531,6 +531,33 @@ impl VaultStorageDirectory {
         }
     }
 
+    /// Reads an existing regular file strictly read-only without mutating
+    /// permissions, ACLs, or Windows DACLs.
+    pub(crate) fn read_regular_file_readonly_capped(
+        &self,
+        name: &str,
+        label: &str,
+        limit: u64,
+    ) -> Result<Option<Vec<u8>>, String> {
+        validate_name(OsStr::new(name))?;
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No).nonblock(true);
+        let file = match self.directory.open_with(name, &options) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("failed to open {label}: {error}")),
+        };
+        // On Unix, `owner_only = true` is strictly read-only (uid/mode/ACL
+        // inspection); on Windows, `owner_only = true` calls `protect_file`
+        // (WRITE_DAC), so pass `cfg!(unix)` to guarantee zero mutations.
+        self.validate_regular_file(&file, OsStr::new(name), cfg!(unix))?;
+        let path = self.display.join(name);
+        match lpm_common::read_file_capped_from_open_file(file.into_std(), &path, limit) {
+            Ok((data, _)) => Ok(Some(data)),
+            Err(error) => Err(format!("failed to read {label}: {error}")),
+        }
+    }
+
     pub(crate) fn sha256_owner_only_file(
         &self,
         name: &str,

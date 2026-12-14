@@ -433,15 +433,11 @@ impl<'directory> FileCompanion<'directory> {
         })
     }
 
-    fn open_existing(
-        directory: &'directory VaultStorageDirectory,
-        vaults: VaultStorageDirectory,
-    ) -> Self {
-        Self { directory, vaults }
-    }
-
     fn entry_exists(&self, account: &CompanionAccount) -> Result<bool, String> {
-        let Some(folder) = self.folder(account.vault_id())? else {
+        let Some(folder) = self
+            .vaults
+            .open_existing_directory_readonly(&companion_folder_name(account.vault_id()))?
+        else {
             return Ok(false);
         };
         folder.entry_exists(&entry_name(account))
@@ -1171,28 +1167,35 @@ pub(crate) fn read_marker_protection_unlocked(
     let marker_acct = crate::companion::account::CompanionAccount::Marker {
         vault_id: vault_id.to_owned(),
     };
-    match folder.entry_exists(&entry_name(&marker_acct)) {
-        Ok(false) => return crate::ProjectMarkerProtection::Unprotected,
-        Ok(true) => {}
+    let sealed = match folder.read_regular_file_readonly_capped(
+        &entry_name(&marker_acct),
+        "companion marker",
+        MAX_SEALED_ENTRY_BYTES,
+    ) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return crate::ProjectMarkerProtection::Unprotected,
         Err(error) => return crate::ProjectMarkerProtection::Damaged(error),
-    }
-    drop(folder);
-    let mut companion = FileCompanion::open_existing(directory, vaults);
-    match companion.read_checked(&marker_acct) {
-        Ok(Checked::Absent) => crate::ProjectMarkerProtection::Unprotected,
-        Ok(Checked::Unreadable(reason)) => crate::ProjectMarkerProtection::Damaged(reason),
-        Ok(Checked::Present(bytes)) => {
-            match crate::companion::marker::Marker::parse(vault_id, &bytes) {
-                Ok(marker) => {
-                    if crate::companion::protection::is_protected_marker(Some(&marker)) {
-                        crate::ProjectMarkerProtection::Protected
-                    } else {
-                        crate::ProjectMarkerProtection::Unprotected
-                    }
-                }
-                Err(error) => crate::ProjectMarkerProtection::Damaged(error.to_string()),
-            }
+    };
+    let key = match super::load_data_key_readonly_no_cache(directory) {
+        Ok(Some(key)) => key,
+        Ok(None) => {
+            return crate::ProjectMarkerProtection::Damaged(
+                "companion marker exists without a readable vault data key".to_owned(),
+            );
         }
+        Err(error) => return crate::ProjectMarkerProtection::Damaged(error),
+    };
+    match open(&key, &marker_acct, sealed) {
+        Ok(bytes) => match crate::companion::marker::Marker::parse(vault_id, &bytes) {
+            Ok(marker) => {
+                if crate::companion::protection::is_protected_marker(Some(&marker)) {
+                    crate::ProjectMarkerProtection::Protected
+                } else {
+                    crate::ProjectMarkerProtection::Unprotected
+                }
+            }
+            Err(error) => crate::ProjectMarkerProtection::Damaged(error.to_string()),
+        },
         Err(error) => crate::ProjectMarkerProtection::Damaged(error),
     }
 }

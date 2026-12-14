@@ -3523,3 +3523,39 @@ fn compute_pattern_content_fingerprint(built: &super::variants::BuiltPatterns) -
 pub fn matches_any(patterns: &Arc<PatternSet>, input: &[u8]) -> bool {
     matches!(mask_bytes_cow(patterns, input), Cow::Owned(_))
 }
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn content_fingerprint_is_order_invariant_and_hashes_non_empty_prefix_pool() {
+        let secret_a = "AbCdEfGh1234567890XyZwVuTsRqPoNmAlpha11";
+        let secret_b = "AbCdEfGh1234567890XyZwVuTsRqPoNmBeta222";
+        let secret_c = "MnOpQrSt9876543210UvWxYzAbCdEfGhGamma33";
+
+        let set_ab = PatternSet::build(&[
+            SecretInput::value("KEY_A", secret_a),
+            SecretInput::value("KEY_C", secret_c),
+        ]);
+        let set_ba = PatternSet::build(&[
+            SecretInput::value("KEY_C", secret_c),
+            SecretInput::value("KEY_A", secret_a),
+        ]);
+        assert_eq!(set_ab.content_fingerprint(), set_ba.content_fingerprint());
+
+        // High-entropy values populate `prefix_pool`; verify two sets sharing
+        // the exact same prefix trigger with different tails have non-empty
+        // `prefix_pool` and distinct fingerprints.
+        let prefix_a = PatternSet::build(&[SecretInput::value("TOKEN", secret_a)]);
+        let prefix_b = PatternSet::build(&[SecretInput::value("TOKEN", secret_b)]);
+        assert!(
+            !prefix_a.prefix_pool.is_empty() && !prefix_b.prefix_pool.is_empty(),
+            "high-entropy secrets must exercise non-empty prefix_pool"
+        );
+        assert_ne!(
+            prefix_a.content_fingerprint(),
+            prefix_b.content_fingerprint()
+        );
+    }
+}

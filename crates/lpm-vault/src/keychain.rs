@@ -1755,6 +1755,33 @@ pub(crate) fn try_read_all_environments_unlocked(
     try_read_all_environments_with_digest_unlocked(vault_id).map(|(environments, _)| environments)
 }
 
+/// Checks non-interactively whether a committed Keychain transaction journal
+/// is pending for `vault_id`'s companion marker, so a read-only marker probe
+/// fails closed instead of reading a stale pre-protection marker.
+pub(crate) fn has_pending_transaction_affecting_marker(vault_id: &str) -> Result<bool, String> {
+    let Some(encoded) = crate::macos_keychain::read_open_bytes_non_interactive(
+        &service(),
+        TRANSACTION_MARKER_ACCOUNT,
+    )?
+    else {
+        return Ok(false);
+    };
+    if encoded.len() > MAX_TRANSACTION_MARKER_BYTES {
+        return Err("vault transaction marker exceeds its size limit".to_owned());
+    }
+    let journal: TransactionJournal = serde_json::from_slice(&encoded)
+        .map_err(|error| format!("vault transaction marker is not valid JSON: {error}"))?;
+    validate_transaction_journal(&journal)?;
+    if journal.state != TransactionState::Committed {
+        return Ok(false);
+    }
+    let marker_acct = lpm_env_companion::account::marker_account(vault_id);
+    Ok(journal
+        .operations
+        .iter()
+        .any(|op| op.target_account == marker_acct))
+}
+
 pub(crate) fn try_read_all_environments_with_digest_unlocked(
     vault_id: &str,
 ) -> Result<(Option<EnvironmentMap>, Option<[u8; 32]>), String> {

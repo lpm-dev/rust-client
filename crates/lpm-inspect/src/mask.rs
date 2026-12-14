@@ -323,6 +323,15 @@ pub fn mask_ws_event(event: WsEvent, extra: Option<&Arc<PatternSet>>) -> WsEvent
     if sets.is_empty() {
         return event;
     }
+    mask_ws_event_with_sets(event, &sets)
+}
+
+/// Masks a WebSocket capture event using a pre-snapshotted slice of active
+/// [`PatternSet`]s (amortizing registry lock acquisition across batches).
+pub fn mask_ws_event_with_sets(event: WsEvent, sets: &[Arc<PatternSet>]) -> WsEvent {
+    if sets.is_empty() {
+        return event;
+    }
     match event {
         WsEvent::Connected {
             connection_id,
@@ -330,11 +339,11 @@ pub fn mask_ws_event(event: WsEvent, extra: Option<&Arc<PatternSet>>) -> WsEvent
             headers,
             timestamp,
         } => {
-            let url = match apply_pattern_sets_str(&sets, &url) {
+            let url = match apply_pattern_sets_str(sets, &url) {
                 Cow::Borrowed(_) => url,
                 Cow::Owned(masked) => masked,
             };
-            let headers = mask_headers_lazy(&headers, &sets).unwrap_or(headers);
+            let headers = mask_headers_lazy(&headers, sets).unwrap_or(headers);
             WsEvent::Connected {
                 connection_id,
                 url,
@@ -353,20 +362,20 @@ pub fn mask_ws_event(event: WsEvent, extra: Option<&Arc<PatternSet>>) -> WsEvent
         } => {
             let masked_data = if is_binary {
                 match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &data) {
-                    Ok(raw) => match apply_pattern_sets_bytes(&sets, &raw) {
+                    Ok(raw) => match apply_pattern_sets_bytes(sets, &raw) {
                         Cow::Borrowed(_) => data,
                         Cow::Owned(masked_raw) => base64::Engine::encode(
                             &base64::engine::general_purpose::STANDARD,
                             &masked_raw,
                         ),
                     },
-                    Err(_) => match apply_pattern_sets_str(&sets, &data) {
+                    Err(_) => match apply_pattern_sets_str(sets, &data) {
                         Cow::Borrowed(_) => data,
                         Cow::Owned(masked) => masked,
                     },
                 }
             } else {
-                match apply_pattern_sets_str(&sets, &data) {
+                match apply_pattern_sets_str(sets, &data) {
                     Cow::Borrowed(_) => data,
                     Cow::Owned(masked) => masked,
                 }
@@ -387,7 +396,7 @@ pub fn mask_ws_event(event: WsEvent, extra: Option<&Arc<PatternSet>>) -> WsEvent
             timestamp,
         } => WsEvent::Closed {
             connection_id,
-            reason: reason.map(|r| match apply_pattern_sets_str(&sets, &r) {
+            reason: reason.map(|r| match apply_pattern_sets_str(sets, &r) {
                 Cow::Borrowed(_) => r,
                 Cow::Owned(masked) => masked,
             }),
@@ -943,6 +952,66 @@ mod tests {
         assert_eq!(
             redacted.response_body,
             FAIL_CLOSED_CAPTURE_PLACEHOLDER.as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_patterns_mask_and_fail_closed_redact_fingerprint_and_error_type() {
+        let secret = "failure-fingerprint-secret-6677";
+        let patterns = PatternSet::build(&[SecretInput::value("ERR_SECRET", secret)]);
+        let state = crate::state::InspectorState::new(3000);
+        let mut webhook = sample_webhook(
+            HashMap::new(),
+            format!(r#"{{"type":"AuthError_{secret}","message":"bad token {secret}"}}"#)
+                .into_bytes(),
+        );
+        webhook.id = "req-fail-pattern".into();
+        webhook.path = format!("/webhook?k={secret}");
+        webhook.response_status = 500;
+        state.push(webhook).await;
+
+        state.set_mask_patterns(Some(patterns));
+        let masked_patterns = state.detect_failure_patterns_persisted().await.unwrap();
+        assert_eq!(masked_patterns.len(), 1);
+        assert!(
+            !masked_patterns[0].fingerprint.contains(secret),
+            "fingerprint must not leak raw secret: {}",
+            masked_patterns[0].fingerprint
+        );
+        assert!(
+            masked_patterns[0]
+                .fingerprint
+                .contains("[hidden:ERR_SECRET]")
+        );
+        let extract = masked_patterns[0]
+            .error_extract
+            .as_ref()
+            .expect("error extract");
+        assert!(!extract.message.contains(secret));
+        assert!(
+            extract
+                .error_type
+                .as_deref()
+                .is_some_and(|t| !t.contains(secret) && t.contains("[hidden:ERR_SECRET]"))
+        );
+
+        state.set_fail_closed_masking();
+        let redacted_patterns = state.detect_failure_patterns_persisted().await.unwrap();
+        assert_eq!(redacted_patterns.len(), 1);
+        assert!(!redacted_patterns[0].fingerprint.contains(secret));
+        assert!(
+            redacted_patterns[0]
+                .fingerprint
+                .contains(FAIL_CLOSED_CAPTURE_PLACEHOLDER)
+        );
+        let redacted_extract = redacted_patterns[0]
+            .error_extract
+            .as_ref()
+            .expect("error extract");
+        assert_eq!(redacted_extract.message, FAIL_CLOSED_CAPTURE_PLACEHOLDER);
+        assert_eq!(
+            redacted_extract.error_type.as_deref(),
+            Some(FAIL_CLOSED_CAPTURE_PLACEHOLDER)
         );
     }
 }

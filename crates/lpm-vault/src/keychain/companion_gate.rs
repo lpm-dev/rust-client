@@ -293,12 +293,14 @@ pub(super) fn read_for_run(
 ) -> Result<RunRead, String> {
     let gate = authorize(storage, vault_id, Operation::ReadApplyingOverrides)?;
     let Some((values, values_access)) = read_values(storage, vault_id)? else {
+        let has_brokered_credentials =
+            detect_keychain_brokered_credentials(storage, gate.marker(), vault_id);
         return Ok(RunRead {
             values: None,
             gate,
             overrides_record: None,
             protection_record: None,
-            has_brokered_credentials: false,
+            has_brokered_credentials,
         });
     };
     let account = record_account(OVERRIDES_KIND, vault_id, None);
