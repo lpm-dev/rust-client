@@ -1389,7 +1389,8 @@ pub(super) fn root_provider_fingerprint_from_projection_parts(
     let package =
         crate::workspace_discovery_cache::read_workspace_root_package(root_dir).unwrap_or_default();
     let local_packages = root_workspace_install_packages(root_dir, &package)?;
-    let direct = direct_provider_identities_from_packages(&package, lockfile, packages, &local_packages);
+    let direct =
+        direct_provider_identities_from_packages(&package, lockfile, packages, &local_packages);
     let rows = packages
         .iter()
         .map(|lp| FingerprintPackage::from_locked(lp))

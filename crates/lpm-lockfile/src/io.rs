@@ -251,19 +251,34 @@ impl Lockfile {
 
     /// Read and validate the authoritative TOML lockfile, sharing the parsed value.
     pub fn read_shared(toml_path: &Path) -> Result<Arc<Self>, LockfileError> {
-        if let Some(lockfile) = crate::parse_cache::lookup_path_shared(toml_path) {
-            return Ok(lockfile);
-        }
-        #[cfg(not(unix))]
-        let before_stamp = crate::parse_cache::capture_path_stamp(toml_path);
+        let libc_generation = crate::libc_verification::generation();
+        let before_stamp =
+            match crate::parse_cache::lookup_path_shared_or_stamp(toml_path, libc_generation) {
+                crate::parse_cache::PathLookup::Hit(lockfile) => return Ok(lockfile),
+                crate::parse_cache::PathLookup::Miss(stamp) => stamp,
+            };
         let (content, metadata) = read_authoritative_toml_with_metadata(toml_path)?;
-        let lockfile = Self::from_toml_shared(&content)?;
+        let lockfile = crate::parse_cache::parse_shared_with_generation(&content, libc_generation)?;
         #[cfg(unix)]
-        crate::parse_cache::record_path_shared_with_metadata(&metadata, &lockfile);
+        {
+            let _ = before_stamp;
+            crate::parse_cache::record_path_shared_with_metadata(
+                toml_path,
+                &metadata,
+                content.len(),
+                libc_generation,
+                &lockfile,
+            );
+        }
         #[cfg(not(unix))]
         {
             let _ = metadata;
-            crate::parse_cache::record_path_shared_from_path(toml_path, before_stamp, &lockfile);
+            crate::parse_cache::record_path_shared_from_path(
+                toml_path,
+                before_stamp,
+                libc_generation,
+                &lockfile,
+            );
         }
         Ok(lockfile)
     }

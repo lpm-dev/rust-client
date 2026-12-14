@@ -1558,7 +1558,8 @@ fn maybe_spawn_workspace_replay_prefetch(
     } else {
         lpm_store::v2::StoreV2Paths::from_lpm_root(lpm_root)
     };
-    if workspace_lockfile_coordinator.probe_top_replay_candidates_present_in_store_v2(&store_paths) {
+    if workspace_lockfile_coordinator.probe_top_replay_candidates_present_in_store_v2(&store_paths)
+    {
         return None;
     }
 

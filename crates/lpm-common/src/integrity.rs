@@ -41,6 +41,16 @@ impl HashAlgorithm {
             HashAlgorithm::Sha512 => 64,
         }
     }
+
+    #[inline]
+    fn from_sri_prefix(prefix: &str) -> Option<Self> {
+        match prefix {
+            "sha1" => Some(Self::Sha1),
+            "sha256" => Some(Self::Sha256),
+            "sha512" => Some(Self::Sha512),
+            _ => None,
+        }
+    }
 }
 
 impl Integrity {
@@ -50,16 +60,11 @@ impl Integrity {
             LpmError::InvalidIntegrity(format!("{input} missing algorithm prefix (e.g., sha512-)"))
         })?;
 
-        let algorithm = match algo_str {
-            "sha1" => HashAlgorithm::Sha1,
-            "sha256" => HashAlgorithm::Sha256,
-            "sha512" => HashAlgorithm::Sha512,
-            other => {
-                return Err(LpmError::InvalidIntegrity(format!(
-                    "unsupported algorithm: {other} (expected sha1, sha256, or sha512)"
-                )));
-            }
-        };
+        let algorithm = HashAlgorithm::from_sri_prefix(algo_str).ok_or_else(|| {
+            LpmError::InvalidIntegrity(format!(
+                "unsupported algorithm: {algo_str} (expected sha1, sha256, or sha512)"
+            ))
+        })?;
 
         let hash = BASE64.decode(hash_b64).map_err(|e| {
             LpmError::InvalidIntegrity(format!("invalid base64 in integrity hash: {e}"))
@@ -80,12 +85,7 @@ impl Integrity {
     /// without allocating. Returns `(algorithm, digest_len)` on success.
     pub fn decode_into(input: &str, out: &mut [u8; 64]) -> Option<(HashAlgorithm, usize)> {
         let (algo_str, hash_b64) = input.split_once('-')?;
-        let algorithm = match algo_str {
-            "sha1" => HashAlgorithm::Sha1,
-            "sha256" => HashAlgorithm::Sha256,
-            "sha512" => HashAlgorithm::Sha512,
-            _ => return None,
-        };
+        let algorithm = HashAlgorithm::from_sri_prefix(algo_str)?;
         let expected = algorithm.digest_len();
         // Base64 encoding expands every 3 bytes to 4 characters; reject inputs
         // that cannot decode into at most 64 bytes before touching the buffer.
@@ -603,7 +603,11 @@ mod tests {
 
     #[test]
     fn decode_into_matches_parse_for_valid_and_invalid_sri() {
-        for algo in [HashAlgorithm::Sha1, HashAlgorithm::Sha256, HashAlgorithm::Sha512] {
+        for algo in [
+            HashAlgorithm::Sha1,
+            HashAlgorithm::Sha256,
+            HashAlgorithm::Sha512,
+        ] {
             let sri = Integrity::from_bytes(algo, b"decode-into-payload");
             let formatted = sri.to_string();
             let mut out = [0u8; 64];
@@ -622,7 +626,10 @@ mod tests {
             "sha256-AAAA",
             &format!("sha512-{}", "A".repeat(120)),
         ] {
-            assert!(Integrity::parse(invalid).is_err(), "expected parse err for {invalid}");
+            assert!(
+                Integrity::parse(invalid).is_err(),
+                "expected parse err for {invalid}"
+            );
             assert!(
                 Integrity::decode_into(invalid, &mut out).is_none(),
                 "expected decode_into None for {invalid}"

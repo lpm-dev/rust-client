@@ -80,6 +80,12 @@ pub fn link_packages_hoisted(
     force: bool,
     self_package_name: Option<&str>,
 ) -> Result<LinkResult, LpmError> {
+    debug_assert!(
+        packages
+            .iter()
+            .all(|pkg| !pkg.store_path.as_os_str().is_empty()),
+        "v1 hoisted linker requires non-empty store_path on every LinkTarget"
+    );
     let layout = LayoutPaths::for_project(project_dir);
     let node_modules = project_dir.join("node_modules");
     ensure_project_node_modules_dir(&node_modules)?;

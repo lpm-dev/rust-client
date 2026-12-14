@@ -96,7 +96,9 @@ impl GraphKeyCache {
         // graph stays outside the lock.
         let digests = linked_digests_with_sources(targets, &own_digests, &encoded_sources);
         let mut entries = self.lock();
-        entries.by_digest.reserve(targets.len());
+        if entries.by_digest.is_empty() {
+            entries.by_digest.reserve(targets.len());
+        }
         targets
             .iter()
             .zip(digests)
@@ -664,9 +666,15 @@ mod tests {
             &platform,
             LinkerModeTag::Isolated,
         );
+        let cap_after_first = cache.lock().by_digest.capacity();
         cache.derive_many(&[Arc::new(target)], &platform, LinkerModeTag::Isolated);
 
         assert_eq!(cache.len(), 1);
+        assert_eq!(
+            cache.lock().by_digest.capacity(),
+            cap_after_first,
+            "fully cached second derivation must not grow by_digest capacity"
+        );
     }
 
     #[test]

@@ -720,18 +720,14 @@ pub fn read_opened_file_capped<R: Read>(
         path: path.to_path_buf(),
         source: io::Error::new(io::ErrorKind::InvalidInput, "file size limit is too large"),
     })?;
-    let prealloc = usize::try_from(
-        estimated_len
-            .min(limit)
-            .min(MAX_PREALLOC_CAPACITY_BYTES),
-    )
-    .map_err(|_| BoundedReadError::Io {
-        path: path.to_path_buf(),
-        source: io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "bounded read buffer capacity is unsupported on this platform",
-        ),
-    })?;
+    let prealloc = usize::try_from(estimated_len.min(limit).min(MAX_PREALLOC_CAPACITY_BYTES))
+        .map_err(|_| BoundedReadError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bounded read buffer capacity is unsupported on this platform",
+            ),
+        })?;
     let mut bytes = if prealloc > 0 {
         let mut buf = vec![0u8; prealloc];
         let mut filled = 0usize;
@@ -923,19 +919,81 @@ mod tests {
         let bytes = read_opened_file_capped(&mut reader, path, 1024, 512).unwrap();
 
         assert_eq!(bytes, b"abc");
-        assert!(bytes.capacity() <= 32, "shrunk read kept capacity {}", bytes.capacity());
+        assert!(
+            bytes.capacity() <= 32,
+            "shrunk read kept capacity {}",
+            bytes.capacity()
+        );
     }
 
     #[test]
     fn zero_limit_allows_empty_and_rejects_one_byte() {
         let path = Path::new("zero-limit");
         let mut empty = Cursor::new(b"".as_slice());
-        assert_eq!(read_opened_file_capped(&mut empty, path, 0, 0).unwrap(), b"");
+        assert_eq!(
+            read_opened_file_capped(&mut empty, path, 0, 0).unwrap(),
+            b""
+        );
 
         let mut non_empty = Cursor::new(b"x".as_slice());
         assert!(matches!(
             read_opened_file_capped(&mut non_empty, path, 0, 0),
             Err(BoundedReadError::TooLarge { limit: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn chunked_short_reads_and_growing_readers_across_probe_boundary_succeed_or_reject() {
+        struct ChunkedReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            chunk: usize,
+        }
+        impl Read for ChunkedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = self.chunk.min(buf.len()).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let path = Path::new("chunked");
+        let data = vec![b'z'; 1024];
+        // Exact estimate with 1-byte reads.
+        let mut r1 = ChunkedReader {
+            data: &data,
+            pos: 0,
+            chunk: 1,
+        };
+        assert_eq!(
+            read_opened_file_capped(&mut r1, path, 2048, 1024).unwrap(),
+            data
+        );
+
+        // Reader grew past estimated_len and across the 512-byte EOF probe, ending exactly at limit.
+        let mut r2 = ChunkedReader {
+            data: &data,
+            pos: 0,
+            chunk: 7,
+        };
+        assert_eq!(
+            read_opened_file_capped(&mut r2, path, 1024, 100).unwrap(),
+            data
+        );
+
+        // Reader grew past estimated_len and 1 byte past limit.
+        let mut r3 = ChunkedReader {
+            data: &data,
+            pos: 0,
+            chunk: 7,
+        };
+        assert!(matches!(
+            read_opened_file_capped(&mut r3, path, 1023, 100),
+            Err(BoundedReadError::TooLarge { limit: 1023, .. })
         ));
     }
 

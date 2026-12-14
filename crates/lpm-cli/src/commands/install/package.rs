@@ -332,36 +332,34 @@ pub(super) fn dedupe_install_packages_by_identity(
         }
     }
 
-    let mut seen_keys: HashSet<lpm_common::PackageInstanceId> =
-        HashSet::with_capacity(packages.len());
-    let has_duplicate = packages.iter().any(|package| {
-        let key = package
-            .instance_id
-            .expect("package instance id assigned immediately above");
-        !seen_keys.insert(key)
-    });
-    drop(seen_keys);
-    if !has_duplicate {
-        synchronize_exact_edge_metadata(packages);
-        return Ok(());
-    }
-
     let mut index_by_key: HashMap<lpm_common::PackageInstanceId, usize> =
         HashMap::with_capacity(packages.len());
-    let mut deduped = Vec::with_capacity(packages.len());
-    for package in packages.drain(..) {
+    let mut first_duplicate = None;
+    for (index, package) in packages.iter().enumerate() {
         let key = package
             .instance_id
             .expect("package instance id assigned immediately above");
-        if let Some(existing_index) = index_by_key.get(&key).copied() {
-            merge_install_package(&mut deduped[existing_index], package);
-        } else {
-            index_by_key.insert(key, deduped.len());
-            deduped.push(package);
+        if index_by_key.contains_key(&key) {
+            first_duplicate = Some(index);
+            break;
+        }
+        index_by_key.insert(key, index);
+    }
+    if let Some(split_at) = first_duplicate {
+        let tail = packages.split_off(split_at);
+        for package in tail {
+            let key = package
+                .instance_id
+                .expect("package instance id assigned immediately above");
+            if let Some(existing_index) = index_by_key.get(&key).copied() {
+                merge_install_package(&mut packages[existing_index], package);
+            } else {
+                index_by_key.insert(key, packages.len());
+                packages.push(package);
+            }
         }
     }
-    synchronize_exact_edge_metadata(&mut deduped);
-    *packages = deduped;
+    synchronize_exact_edge_metadata(packages);
     Ok(())
 }
 

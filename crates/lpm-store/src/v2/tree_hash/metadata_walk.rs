@@ -1,9 +1,11 @@
-//! Parallel directory collection for the tree metadata digest.
+//! Streaming and parallel directory walk for the tree metadata digest.
 //!
 //! The digest hashes one record per entry in depth-first order with sorted
-//! names. Directory reads dominate its cost, so helper threads read directories
-//! concurrently and the caller hashes the collected entries in walk order. The
-//! digest and the first reported error match a sequential walk.
+//! names. Small trees stream on the calling thread in O(depth) memory; once
+//! cumulative unvisited directories reach [`HELPER_START_PENDING_DIRS`], the
+//! remaining subtrees promote once to helper threads so wide and deep balanced
+//! trees read concurrently. The digest and the first reported error match a
+//! sequential walk.
 
 use super::*;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -46,7 +48,7 @@ pub(super) enum MetadataReader {
 const BULK_METADATA_BUFFER_LEN: usize = 16 * 1024;
 
 #[cfg(target_os = "macos")]
-const MAX_POOLED_BULK_BUFFERS: usize = 4;
+const MAX_POOLED_BULK_BUFFERS: usize = 8;
 
 #[cfg(target_os = "macos")]
 static BULK_METADATA_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
@@ -291,30 +293,17 @@ fn acquire_helper_slots(helper_cap: usize) -> Vec<HelperSlot> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_subdirs_parallel(
+fn collect_pending_parallel(
     root: &Path,
     #[cfg(any(target_os = "linux", target_os = "macos"))] root_fd: Option<
         std::os::fd::BorrowedFd<'_>,
     >,
     reader: MetadataReader,
-    parent_path: &Path,
-    entries: &[ObjectTreeEntry],
-    subdir_count: usize,
+    pending: Vec<PendingDir>,
+    dirs: Vec<Option<CollectedDir>>,
     buffer: &mut [u8],
     helper_slots: Vec<HelperSlot>,
 ) -> (Vec<Option<CollectedDir>>, usize) {
-    let mut pending = Vec::with_capacity(subdir_count);
-    let mut dirs = Vec::with_capacity(subdir_count);
-    for entry in entries {
-        if entry.kind == ObjectTreeEntryKind::Directory {
-            let id = dirs.len();
-            dirs.push(None);
-            pending.push(PendingDir {
-                id,
-                path: parent_path.join(&entry.name),
-            });
-        }
-    }
     let walk = Walk {
         root,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -354,152 +343,141 @@ fn collect_subdirs_parallel(
     (dirs, helpers)
 }
 
+struct DfsFrame {
+    dir_path: PathBuf,
+    relative_len: usize,
+    entries: std::vec::IntoIter<ObjectTreeEntry>,
+    remaining_subdirs: usize,
+    collected_subdir_ids: Option<std::vec::IntoIter<usize>>,
+}
+
+struct HashCollectedFrame {
+    entries: std::vec::IntoIter<CollectedEntry>,
+    relative_len: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn walk_dir_streaming(
+fn maybe_promote_stack_to_parallel(
     root: &Path,
     #[cfg(any(target_os = "linux", target_os = "macos"))] root_fd: Option<
         std::os::fd::BorrowedFd<'_>,
     >,
     reader: MetadataReader,
-    current_path: &mut PathBuf,
-    relative: &mut Vec<u8>,
+    stack: &mut [DfsFrame],
+    pending_dirs: usize,
     buffer: &mut [u8],
     helper_cap: usize,
+    helpers_attempted: &mut bool,
     helpers_used: &mut usize,
-    hasher: &mut TreeMetadataHasher,
-) -> Result<(), LpmError> {
-    let entries = reader.read(
+    collected_dirs: &mut Option<Vec<Option<CollectedDir>>>,
+) {
+    if *helpers_attempted || pending_dirs < HELPER_START_PENDING_DIRS || helper_cap == 0 {
+        return;
+    }
+    *helpers_attempted = true;
+    let helper_slots = acquire_helper_slots(helper_cap);
+    if helper_slots.is_empty() {
+        return;
+    }
+    let mut pending = Vec::with_capacity(pending_dirs);
+    let mut dirs = Vec::with_capacity(pending_dirs);
+    for frame in stack.iter_mut() {
+        let mut ids = Vec::with_capacity(frame.remaining_subdirs);
+        for entry in frame.entries.as_slice() {
+            if entry.kind == ObjectTreeEntryKind::Directory {
+                let id = dirs.len();
+                dirs.push(None);
+                pending.push(PendingDir {
+                    id,
+                    path: frame.dir_path.join(&entry.name),
+                });
+                ids.push(id);
+            }
+        }
+        frame.collected_subdir_ids = Some(ids.into_iter());
+    }
+    let (dirs, helpers) = collect_pending_parallel(
         root,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         root_fd,
-        current_path,
+        reader,
+        pending,
+        dirs,
         buffer,
-    )?;
-    let subdir_count = entries
-        .iter()
-        .filter(|entry| entry.kind == ObjectTreeEntryKind::Directory)
-        .count();
-    if subdir_count >= HELPER_START_PENDING_DIRS && helper_cap > 0 {
-        let helper_slots = acquire_helper_slots(helper_cap);
-        if !helper_slots.is_empty() {
-            let (mut dirs, helpers) = collect_subdirs_parallel(
-                root,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                root_fd,
-                reader,
-                current_path,
-                &entries,
-                subdir_count,
-                buffer,
-                helper_slots,
-            );
-            *helpers_used += helpers;
-            let mut next_subdir_id = 0usize;
-            for entry in entries {
-                let relative_len = relative.len();
-                if relative_len != 0 {
-                    relative.push(b'/');
-                }
-                push_os_str_bytes(relative, &entry.name);
-                let result = match entry.kind {
-                    ObjectTreeEntryKind::Directory => {
-                        let child_id = next_subdir_id;
-                        next_subdir_id += 1;
-                        hasher.update_record(b"dir", relative, &entry, &[]);
-                        current_path.push(&entry.name);
-                        let res = hash_collected(
-                            &mut dirs,
-                            child_id,
-                            reader,
-                            current_path,
-                            relative,
-                            hasher,
-                        );
-                        current_path.pop();
-                        res
-                    }
-                    ObjectTreeEntryKind::File => {
-                        hasher.update_record(b"file", relative, &entry, &[]);
-                        Ok(())
-                    }
-                    ObjectTreeEntryKind::Symlink => {
-                        current_path.push(&entry.name);
-                        let target = read_symlink_target(current_path);
-                        current_path.pop();
-                        target.map(|target| {
-                            hasher.update_fields(
-                                b"symlink",
-                                relative,
-                                entry.mode,
-                                reader.symlink_len(&entry, &target),
-                                entry.modified_time_nanos,
-                                entry.change_time_nanos,
-                                &target,
-                            );
-                        })
-                    }
-                    ObjectTreeEntryKind::Unsupported => {
-                        Err(unsupported_entry_error(&current_path.join(&entry.name)))
-                    }
-                };
-                relative.truncate(relative_len);
-                result?;
-            }
-            return Ok(());
-        }
-    }
+        helper_slots,
+    );
+    *helpers_used = helpers;
+    *collected_dirs = Some(dirs);
+}
 
-    for entry in entries {
+fn hash_collected_iterative(
+    dirs: &mut [Option<CollectedDir>],
+    root_id: usize,
+    reader: MetadataReader,
+    current_path: &mut PathBuf,
+    relative: &mut Vec<u8>,
+    hasher: &mut TreeMetadataHasher,
+) -> Result<(), LpmError> {
+    let first_dir = dirs
+        .get_mut(root_id)
+        .and_then(Option::take)
+        .ok_or_else(|| {
+            LpmError::Store("virtual-store metadata walk lost a discovered directory".to_owned())
+        })?;
+    let mut stack = vec![HashCollectedFrame {
+        entries: first_dir.entries.map_err(|err| *err)?.into_iter(),
+        relative_len: relative.len(),
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let Some(collected) = frame.entries.next() else {
+            let finished = stack.pop().expect("active frame");
+            relative.truncate(finished.relative_len);
+            if !stack.is_empty() {
+                current_path.pop();
+            }
+            continue;
+        };
         let relative_len = relative.len();
         if relative_len != 0 {
             relative.push(b'/');
         }
-        push_os_str_bytes(relative, &entry.name);
-        let result = match entry.kind {
-            ObjectTreeEntryKind::Directory => {
-                hasher.update_record(b"dir", relative, &entry, &[]);
+        push_os_str_bytes(relative, &collected.entry.name);
+        let entry = &collected.entry;
+        match collected.kind {
+            CollectedKind::Directory(child) => {
+                hasher.update_record(b"dir", relative, entry, &[]);
                 current_path.push(&entry.name);
-                let res = walk_dir_streaming(
-                    root,
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    root_fd,
-                    reader,
-                    current_path,
+                let child_dir = dirs.get_mut(child).and_then(Option::take).ok_or_else(|| {
+                    LpmError::Store(
+                        "virtual-store metadata walk lost a discovered directory".to_owned(),
+                    )
+                })?;
+                stack.push(HashCollectedFrame {
+                    entries: child_dir.entries.map_err(|err| *err)?.into_iter(),
+                    relative_len,
+                });
+            }
+            CollectedKind::File => {
+                hasher.update_record(b"file", relative, entry, &[]);
+                relative.truncate(relative_len);
+            }
+            CollectedKind::Symlink(target) => {
+                let target = (*target)?;
+                hasher.update_fields(
+                    b"symlink",
                     relative,
-                    buffer,
-                    helper_cap,
-                    helpers_used,
-                    hasher,
+                    entry.mode,
+                    reader.symlink_len(entry, &target),
+                    entry.modified_time_nanos,
+                    entry.change_time_nanos,
+                    &target,
                 );
-                current_path.pop();
-                res
+                relative.truncate(relative_len);
             }
-            ObjectTreeEntryKind::File => {
-                hasher.update_record(b"file", relative, &entry, &[]);
-                Ok(())
+            CollectedKind::Unsupported => {
+                return Err(unsupported_entry_error(&current_path.join(&entry.name)));
             }
-            ObjectTreeEntryKind::Symlink => {
-                current_path.push(&entry.name);
-                let target = read_symlink_target(current_path);
-                current_path.pop();
-                target.map(|target| {
-                    hasher.update_fields(
-                        b"symlink",
-                        relative,
-                        entry.mode,
-                        reader.symlink_len(&entry, &target),
-                        entry.modified_time_nanos,
-                        entry.change_time_nanos,
-                        &target,
-                    );
-                })
-            }
-            ObjectTreeEntryKind::Unsupported => {
-                Err(unsupported_entry_error(&current_path.join(&entry.name)))
-            }
-        };
-        relative.truncate(relative_len);
-        result?;
+        }
     }
     Ok(())
 }
@@ -522,76 +500,144 @@ fn walk_and_hash(
         lpm_common::resources::effective_cpu_count(),
     );
     let mut buffer = reader.buffer();
-    let mut current_path = root.to_path_buf();
-    let mut relative = Vec::with_capacity(128);
     let mut helpers_used = 0usize;
-    let walk_result = walk_dir_streaming(
-        root,
+    let walk_result = (|| -> Result<(), LpmError> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        root_fd.as_ref().map(std::os::fd::AsFd::as_fd),
-        reader,
-        &mut current_path,
-        &mut relative,
-        &mut buffer.bytes,
-        helper_cap,
-        &mut helpers_used,
-        hasher,
-    );
+        let borrowed_root_fd = root_fd.as_ref().map(std::os::fd::AsFd::as_fd);
+        let root_entries = reader.read(
+            root,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            borrowed_root_fd,
+            root,
+            &mut buffer.bytes,
+        )?;
+        let root_subdirs = root_entries
+            .iter()
+            .filter(|entry| entry.kind == ObjectTreeEntryKind::Directory)
+            .count();
+        let mut stack = vec![DfsFrame {
+            dir_path: root.to_path_buf(),
+            relative_len: 0,
+            entries: root_entries.into_iter(),
+            remaining_subdirs: root_subdirs,
+            collected_subdir_ids: None,
+        }];
+        let mut pending_dirs = root_subdirs;
+        let mut helpers_attempted = false;
+        let mut collected_dirs: Option<Vec<Option<CollectedDir>>> = None;
+        let mut relative = Vec::with_capacity(128);
+
+        maybe_promote_stack_to_parallel(
+            root,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            borrowed_root_fd,
+            reader,
+            &mut stack,
+            pending_dirs,
+            &mut buffer.bytes,
+            helper_cap,
+            &mut helpers_attempted,
+            &mut helpers_used,
+            &mut collected_dirs,
+        );
+
+        while let Some(frame) = stack.last_mut() {
+            let Some(entry) = frame.entries.next() else {
+                let finished = stack.pop().expect("active frame");
+                relative.truncate(finished.relative_len);
+                continue;
+            };
+            let entry_rel_len = relative.len();
+            if entry_rel_len != 0 {
+                relative.push(b'/');
+            }
+            push_os_str_bytes(&mut relative, &entry.name);
+            match entry.kind {
+                ObjectTreeEntryKind::Directory => {
+                    hasher.update_record(b"dir", &relative, &entry, &[]);
+                    frame.remaining_subdirs -= 1;
+                    pending_dirs -= 1;
+                    if let Some(ids) = frame.collected_subdir_ids.as_mut() {
+                        let child_id = ids
+                            .next()
+                            .expect("promoted directory frame tracks every remaining subdir");
+                        let mut child_path = frame.dir_path.join(&entry.name);
+                        let dirs = collected_dirs
+                            .as_mut()
+                            .expect("promoted directory table exists");
+                        hash_collected_iterative(
+                            dirs,
+                            child_id,
+                            reader,
+                            &mut child_path,
+                            &mut relative,
+                            hasher,
+                        )?;
+                        relative.truncate(entry_rel_len);
+                    } else {
+                        let child_path = frame.dir_path.join(&entry.name);
+                        let child_entries = reader.read(
+                            root,
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            borrowed_root_fd,
+                            &child_path,
+                            &mut buffer.bytes,
+                        )?;
+                        let child_subdirs = child_entries
+                            .iter()
+                            .filter(|entry| entry.kind == ObjectTreeEntryKind::Directory)
+                            .count();
+                        pending_dirs += child_subdirs;
+                        stack.push(DfsFrame {
+                            dir_path: child_path,
+                            relative_len: entry_rel_len,
+                            entries: child_entries.into_iter(),
+                            remaining_subdirs: child_subdirs,
+                            collected_subdir_ids: None,
+                        });
+                        maybe_promote_stack_to_parallel(
+                            root,
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            borrowed_root_fd,
+                            reader,
+                            &mut stack,
+                            pending_dirs,
+                            &mut buffer.bytes,
+                            helper_cap,
+                            &mut helpers_attempted,
+                            &mut helpers_used,
+                            &mut collected_dirs,
+                        );
+                    }
+                }
+                ObjectTreeEntryKind::File => {
+                    hasher.update_record(b"file", &relative, &entry, &[]);
+                    relative.truncate(entry_rel_len);
+                }
+                ObjectTreeEntryKind::Symlink => {
+                    let target = read_symlink_target(&frame.dir_path.join(&entry.name))?;
+                    hasher.update_fields(
+                        b"symlink",
+                        &relative,
+                        entry.mode,
+                        reader.symlink_len(&entry, &target),
+                        entry.modified_time_nanos,
+                        entry.change_time_nanos,
+                        &target,
+                    );
+                    relative.truncate(entry_rel_len);
+                }
+                ObjectTreeEntryKind::Unsupported => {
+                    return Err(unsupported_entry_error(&frame.dir_path.join(&entry.name)));
+                }
+            }
+        }
+        Ok(())
+    })();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     verify_root_identity_after_walk(root, root_identity)?;
     walk_result?;
     Ok(helpers_used)
-}
-
-fn hash_collected(
-    dirs: &mut [Option<CollectedDir>],
-    id: usize,
-    reader: MetadataReader,
-    current_path: &mut PathBuf,
-    relative: &mut Vec<u8>,
-    hasher: &mut TreeMetadataHasher,
-) -> Result<(), LpmError> {
-    let dir = dirs.get_mut(id).and_then(Option::take).ok_or_else(|| {
-        LpmError::Store("virtual-store metadata walk lost a discovered directory".to_owned())
-    })?;
-    for collected in dir.entries.map_err(|err| *err)? {
-        let relative_len = relative.len();
-        if relative_len != 0 {
-            relative.push(b'/');
-        }
-        push_os_str_bytes(relative, &collected.entry.name);
-        let entry = &collected.entry;
-        let result = match collected.kind {
-            CollectedKind::Directory(child) => {
-                hasher.update_record(b"dir", relative, entry, &[]);
-                current_path.push(&entry.name);
-                let res = hash_collected(dirs, child, reader, current_path, relative, hasher);
-                current_path.pop();
-                res
-            }
-            CollectedKind::File => {
-                hasher.update_record(b"file", relative, entry, &[]);
-                Ok(())
-            }
-            CollectedKind::Symlink(target) => (*target).map(|target| {
-                hasher.update_fields(
-                    b"symlink",
-                    relative,
-                    entry.mode,
-                    reader.symlink_len(entry, &target),
-                    entry.modified_time_nanos,
-                    entry.change_time_nanos,
-                    &target,
-                );
-            }),
-            CollectedKind::Unsupported => {
-                Err(unsupported_entry_error(&current_path.join(&entry.name)))
-            }
-        };
-        relative.truncate(relative_len);
-        result?;
-    }
-    Ok(())
 }
 
 pub(super) fn tree_metadata_integrities(
@@ -697,6 +743,59 @@ mod tests {
             tree_metadata_integrity_with_helpers(tree.path(), MetadataReader::Portable).unwrap();
         assert_eq!(helpers, 0);
         assert_eq!(parallel, sequential_portable(tree.path()).unwrap());
+    }
+
+    #[test]
+    fn deep_balanced_tree_promotes_once_and_matches_sequential_digest() {
+        let tree = tempfile::tempdir().unwrap();
+        for a in 0..6 {
+            for b in 0..6 {
+                for c in 0..6 {
+                    let dir = tree.path().join(format!("a{a}/b{b}/c{c}"));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("index.js"), [a as u8, b as u8, c as u8]).unwrap();
+                }
+            }
+        }
+        settle(tree.path());
+        let (parallel, helpers) =
+            tree_metadata_integrity_with_helpers(tree.path(), MetadataReader::Portable).unwrap();
+        assert_eq!(parallel, sequential_portable(tree.path()).unwrap());
+        let helper_cap = lpm_common::resources::default_tree_walk_helper_cap(
+            lpm_common::resources::effective_cpu_count(),
+        );
+        if helper_cap > 0 {
+            assert!(
+                helpers > 0 && helpers <= helper_cap,
+                "deep balanced tree should promote once using 1..={helper_cap} helpers, got {helpers}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_wide_subtrees_do_not_spawn_more_than_one_helper_group() {
+        let tree = tempfile::tempdir().unwrap();
+        for parent in 0..5 {
+            let pdir = tree.path().join(format!("group-{parent:02}"));
+            for child in 0..18 {
+                let cdir = pdir.join(format!("sub-{child:02}"));
+                std::fs::create_dir_all(&cdir).unwrap();
+                std::fs::write(cdir.join("f.js"), b"ok").unwrap();
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("sub-00/f.js", pdir.join("link.js")).unwrap();
+        }
+        settle(tree.path());
+        let (parallel, helpers) =
+            tree_metadata_integrity_with_helpers(tree.path(), MetadataReader::Portable).unwrap();
+        assert_eq!(parallel, sequential_portable(tree.path()).unwrap());
+        let helper_cap = lpm_common::resources::default_tree_walk_helper_cap(
+            lpm_common::resources::effective_cpu_count(),
+        );
+        assert!(
+            helpers <= helper_cap,
+            "walk spawned {helpers} helpers across multiple wide dirs (cap {helper_cap})"
+        );
     }
 
     #[test]

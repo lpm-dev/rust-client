@@ -1234,3 +1234,83 @@ fn dedupe_install_packages_by_identity_refuses_one_folder_recorded_with_two_mani
     dedupe_install_packages_by_identity(&mut same).expect("one manifest merges");
     assert_eq!(same.len(), 1);
 }
+
+#[test]
+fn dedupe_install_packages_handles_unique_and_late_duplicates_in_place() {
+    let mk = |name: &str, version: &str, direct: bool| {
+        let mut p = install_package_for_tarball("ignored", None);
+        p.name = name.to_string();
+        p.version = version.to_string();
+        p.source = "registry+https://registry.npmjs.org".to_string();
+        p.instance_id = Some(lpm_common::PackageInstanceId::derive(
+            name, version, &p.source, name,
+        ));
+        p.is_direct = direct;
+        p
+    };
+
+    // Unique inputs preserve order in place without merging.
+    let mut unique = vec![
+        mk("alpha", "1.0.0", true),
+        mk("beta", "2.0.0", false),
+        mk("gamma", "3.0.0", false),
+    ];
+    dedupe_install_packages_by_identity(&mut unique).unwrap();
+    let names: Vec<&str> = unique.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["alpha", "beta", "gamma"]);
+
+    // Late duplicate merges into the first entry using the single pass index.
+    let mut late_dup = vec![
+        mk("alpha", "1.0.0", false),
+        mk("beta", "2.0.0", false),
+        mk("gamma", "3.0.0", false),
+        mk("alpha", "1.0.0", true),
+    ];
+    dedupe_install_packages_by_identity(&mut late_dup).unwrap();
+    assert_eq!(late_dup.len(), 3);
+    assert!(late_dup[0].is_direct);
+}
+
+#[test]
+fn retain_packages_and_traversal_index_support_exact_and_mixed_fallback_edges() {
+    let mk = |name: &str, version: &str| {
+        let mut p = install_package_for_tarball("ignored", None);
+        p.name = name.to_string();
+        p.version = version.to_string();
+        p.source = "registry+https://registry.npmjs.org".to_string();
+        p.instance_id = Some(lpm_common::PackageInstanceId::derive(
+            name, version, &p.source, name,
+        ));
+        p
+    };
+
+    let kept_child = mk("kept-child", "1.0.0");
+    let dropped_child = mk("dropped-child", "1.0.0");
+    let mut parent = mk("parent", "1.0.0");
+    // One exact edge + one legacy fallback edge (no entry in dependency_targets).
+    parent.dependencies = vec![
+        ("kept-child".to_string(), "1.0.0".to_string()),
+        ("dropped-child".to_string(), "1.0.0".to_string()),
+    ];
+    parent
+        .dependency_targets
+        .insert("kept-child".to_string(), kept_child.instance_id.unwrap());
+
+    let mut packages = vec![parent, kept_child, dropped_child];
+    let index = super::super::lockfile::PackageTraversalIndex::new(&packages);
+    assert_eq!(
+        index.dependency(&packages[0], "kept-child", "1.0.0"),
+        Some(1)
+    );
+    assert_eq!(
+        index.dependency(&packages[0], "dropped-child", "1.0.0"),
+        Some(2)
+    );
+
+    super::super::lockfile::retain_packages(&mut packages, &[true, true, false]);
+    assert_eq!(packages.len(), 2);
+    assert_eq!(
+        packages[0].dependencies,
+        vec![("kept-child".to_string(), "1.0.0".to_string())]
+    );
+}

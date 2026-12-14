@@ -25,7 +25,7 @@ pub(in crate::commands::install) fn prioritize_fetch_schedule(packages: &mut [In
     packages.sort_by(fetch_schedule_order);
 }
 
-const LARGE_FETCH_SCHEDULE_BYTES: u64 = 8 * 1024 * 1024;
+pub(in crate::commands::install) const LARGE_FETCH_SCHEDULE_BYTES: u64 = 8 * 1024 * 1024;
 pub(in crate::commands::install) const SECONDARY_STREAMING_CANDIDATE_MIN_BYTES: u64 =
     4 * 1024 * 1024;
 
@@ -37,7 +37,10 @@ fn large_fetch_size_bucket(package: &InstallPackage) -> u64 {
         .unwrap_or(0)
 }
 
-fn fetch_schedule_order(a: &InstallPackage, b: &InstallPackage) -> std::cmp::Ordering {
+pub(in crate::commands::install) fn fetch_schedule_order(
+    a: &InstallPackage,
+    b: &InstallPackage,
+) -> std::cmp::Ordering {
     large_fetch_size_bucket(b)
         .cmp(&large_fetch_size_bucket(a))
         .then_with(|| b.is_direct.cmp(&a.is_direct))
