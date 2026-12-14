@@ -264,6 +264,18 @@ pub(super) fn is_regular_file_or_dev_null(fd: RawFd) -> bool {
     false
 }
 
+/// Returns `true` when `fd` refers to a pipe / FIFO (`S_IFIFO`).
+pub(super) fn is_fifo(fd: RawFd) -> bool {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `stat` is valid writable storage for `fstat`.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `fstat` succeeded.
+    let stat = unsafe { stat.assume_init() };
+    (stat.st_mode & libc::S_IFMT) == libc::S_IFIFO
+}
+
 /// Returns `true` when `fd` was opened with write permission (`O_WRONLY` or
 /// `O_RDWR`).
 pub(super) fn is_fd_writable(fd: RawFd) -> bool {
@@ -273,7 +285,8 @@ pub(super) fn is_fd_writable(fd: RawFd) -> bool {
 }
 
 /// Returns `true` when `a` and `b` refer to the same underlying file/pipe/tty
-/// (`st_dev` and `st_ino` match).
+/// (`st_dev` and non-zero `st_ino` match; anonymous BSD pipes/sockets can share
+/// `st_ino == 0`).
 pub(super) fn same_open_file(a: RawFd, b: RawFd) -> bool {
     if a == b {
         return true;
@@ -291,7 +304,7 @@ pub(super) fn same_open_file(a: RawFd, b: RawFd) -> bool {
     let stat_a = unsafe { stat_a.assume_init() };
     // SAFETY: Both `fstat` calls returned 0.
     let stat_b = unsafe { stat_b.assume_init() };
-    stat_a.st_dev == stat_b.st_dev && stat_a.st_ino == stat_b.st_ino
+    stat_a.st_ino != 0 && stat_a.st_dev == stat_b.st_dev && stat_a.st_ino == stat_b.st_ino
 }
 
 /// Relationship between this process's process group and `tty_fd`.
@@ -331,48 +344,14 @@ pub(super) fn foreground_state(tty_fd: RawFd) -> ForegroundState {
 
 /// Returns `true` when this process currently has an openable controlling
 /// terminal (`/dev/tty`).
+#[inline]
 pub(super) fn has_controlling_tty() -> bool {
-    // SAFETY: Opening and immediately closing `/dev/tty` with `O_NOCTTY`.
-    let fd = unsafe {
-        libc::open(
-            c"/dev/tty".as_ptr(),
-            libc::O_RDONLY | libc::O_NOCTTY | libc::O_CLOEXEC,
-        )
-    };
-    if fd >= 0 {
-        // SAFETY: Valid fd just opened.
-        unsafe {
-            libc::close(fd);
-        }
-        true
-    } else {
-        false
-    }
+    lpm_common::process_output::has_controlling_tty()
 }
 
-/// Reopens the terminal behind `tty_fd` read-only (`O_RDONLY | O_NOCTTY`) so a
-/// child that inherits stdin without raw forwarding cannot bypass masking by
-/// writing to fd 0 (`echo $SECRET >&0` fails with `EBADF`). Falls back to
-/// `/dev/null` if the tty path cannot be resolved or reopened.
-pub(super) fn open_readonly_tty_or_null(tty_fd: RawFd) -> io::Result<OwnedFd> {
-    let mut name_buf = [0 as libc::c_char; 256];
-    // SAFETY: `ttyname_r` writes a NUL-terminated path into `name_buf`.
-    let resolved = unsafe { libc::ttyname_r(tty_fd, name_buf.as_mut_ptr(), name_buf.len()) == 0 };
-    if resolved {
-        // SAFETY: `name_buf` is NUL-terminated by `ttyname_r`.
-        let fd = unsafe {
-            libc::open(
-                name_buf.as_ptr(),
-                libc::O_RDONLY | libc::O_NOCTTY | libc::O_CLOEXEC,
-            )
-        };
-        if fd >= 0 {
-            // SAFETY: Fresh owned fd.
-            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-            return ensure_cloexec_above_stdio(owned);
-        }
-    }
-    // SAFETY: Static NUL-terminated path.
+/// Opens `/dev/null` read-only with `O_CLOEXEC` above fd 2.
+pub(super) fn open_dev_null_readonly() -> io::Result<OwnedFd> {
+    // SAFETY: Opening `/dev/null` read-only with `O_CLOEXEC`.
     let null_fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if null_fd < 0 {
         return Err(io::Error::last_os_error());
@@ -381,72 +360,11 @@ pub(super) fn open_readonly_tty_or_null(tty_fd: RawFd) -> io::Result<OwnedFd> {
     ensure_cloexec_above_stdio(unsafe { OwnedFd::from_raw_fd(null_fd) })
 }
 
-/// Collects all currently open descriptors `>= 3` that lack `FD_CLOEXEC`
-/// (such as shell-inherited `3>&1`), excluding `keep_open`, so the child
-/// closes them before `execve` without scanning up to `RLIMIT_NOFILE`.
+/// Collects all currently open descriptors `>= 3` that lack `FD_CLOEXEC`,
+/// excluding `keep_open`.
+#[inline]
 pub(super) fn collect_inherited_extra_fds(keep_open: &[RawFd]) -> Vec<RawFd> {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        target_os = "ios"
-    ))]
-    let fd_dir = "/dev/fd";
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        target_os = "ios"
-    )))]
-    let fd_dir = "/proc/self/fd";
-
-    let mut extras = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(fd_dir) {
-        for entry in entries.flatten() {
-            let Some(fd) = entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.parse::<RawFd>().ok())
-            else {
-                continue;
-            };
-            if fd < 3 || keep_open.contains(&fd) {
-                continue;
-            }
-            // SAFETY: `F_GETFD` is safe on any integer fd.
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
-                extras.push(fd);
-            }
-        }
-        return extras;
-    }
-
-    // Fail-closed fallback when `/dev/fd` or `/proc/self/fd` is unavailable:
-    // probe open descriptors up to a bounded cap so extra inherited fds are
-    // still closed instead of silently leaking through.
-    // SAFETY: `sysconf(_SC_OPEN_MAX)` is always safe.
-    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-    let limit = if open_max > 3 {
-        (open_max as RawFd).min(1024)
-    } else {
-        1024
-    };
-    for fd in 3..limit {
-        if keep_open.contains(&fd) {
-            continue;
-        }
-        // SAFETY: `F_GETFD` is safe on any integer fd.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
-            extras.push(fd);
-        }
-    }
-    extras
+    lpm_common::process_output::collect_inherited_extra_fds(keep_open)
 }
 
 pub(super) fn get_termios(fd: RawFd) -> io::Result<libc::termios> {
@@ -695,8 +613,6 @@ pub(super) fn push_back_typeahead(
     #[cfg(any(
         target_os = "macos",
         target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
         target_os = "dragonfly",
         target_os = "linux"
     ))]
@@ -715,8 +631,6 @@ pub(super) fn push_back_typeahead(
     #[cfg(not(any(
         target_os = "macos",
         target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
         target_os = "dragonfly",
         target_os = "linux"
     )))]

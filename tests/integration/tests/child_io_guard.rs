@@ -104,6 +104,8 @@ const AUDITED_ENV_ACCESS_SPAWN_EXCEPTIONS: &[(&str, &str)] = &[
 ];
 
 const AUDITED_PREPARE_WAIT_EXCEPTIONS: &[(&str, &str)] = &[
+    // Forwarding wrapper to `prepare_wait_detached(false)` inside `execution.rs`.
+    ("crates/lpm-runner/src/execution.rs", "prepare_wait"),
     // Piped tee launcher (`stdout(piped)`, `stderr(piped)`, masked via `ActiveStreamMasker`).
     (
         "crates/lpm-runner/src/shell.rs",
@@ -113,6 +115,23 @@ const AUDITED_PREPARE_WAIT_EXCEPTIONS: &[(&str, &str)] = &[
     ("crates/lpm-runner/src/shell.rs", "spawn_command_capture"),
     // Piped prefixed launcher (`stdout(piped)`, `stderr(piped)`, masked via `ActiveStreamMasker`).
     ("crates/lpm-runner/src/shell.rs", "spawn_shell_prefixed"),
+];
+
+const REQUIRED_HARDENED_LAUNCHERS: &[(&str, &str)] = &[
+    (
+        "crates/lpm-runner/src/shell.rs",
+        "spawn_shell_with_endpoint_using",
+    ),
+    (
+        "crates/lpm-runner/src/shell.rs",
+        "spawn_shell_tee_with_reserved_stdout",
+    ),
+    ("crates/lpm-runner/src/shell.rs", "spawn_command_capture"),
+    ("crates/lpm-runner/src/shell.rs", "spawn_shell_prefixed"),
+    (
+        "crates/lpm-runner/src/orchestrator.rs",
+        "spawn_service_command_with_hooks",
+    ),
 ];
 
 const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
@@ -513,6 +532,26 @@ impl ImportAliases {
         }
     }
 
+    fn expr_path_ufcs_command_stdio(&self, node: &ExprPath) -> Option<&'static str> {
+        let segs = path_segments(&node.path);
+        let op = match segs.last().map(String::as_str) {
+            Some("stdin") => "stdin",
+            Some("stdout") => "stdout",
+            Some("stderr") => "stderr",
+            _ => return None,
+        };
+        if self.qself_is_command(&node.qself) {
+            return Some(op);
+        }
+        if segs.len() >= 2
+            && !segs.iter().any(|s| s == "clap")
+            && self.command_types.contains(&segs[segs.len() - 2])
+        {
+            return Some(op);
+        }
+        None
+    }
+
     fn expr_path_is_stdio_inherit(&self, node: &ExprPath) -> bool {
         let segs = path_segments(&node.path);
         if segs.last().map(String::as_str) != Some("inherit") {
@@ -792,6 +831,7 @@ struct ChildIoAudit {
     in_cli: bool,
     in_stdin_arg_depth: usize,
     current_function: Option<String>,
+    saw_hardening_call_in_fn: bool,
     aliases: ImportAliases,
     command_vars: HashSet<String>,
     violations: Vec<String>,
@@ -814,6 +854,7 @@ impl ChildIoAudit {
             relative,
             in_stdin_arg_depth: 0,
             current_function: None,
+            saw_hardening_call_in_fn: false,
             aliases: ImportAliases::new(),
             command_vars: HashSet::new(),
             violations: Vec::new(),
@@ -967,14 +1008,52 @@ impl ChildIoAudit {
     }
 
     fn visit_function_body(&mut self, name: String, sig: &syn::Signature, block: &syn::Block) {
-        let prev_fn = self.current_function.replace(name);
+        let requires_hardening = REQUIRED_HARDENED_LAUNCHERS
+            .iter()
+            .any(|&(file, fn_name)| file == self.relative && fn_name == name);
+        let prev_fn = self.current_function.replace(name.clone());
+        let prev_hardening = std::mem::replace(&mut self.saw_hardening_call_in_fn, false);
         let prev_vars = std::mem::replace(
             &mut self.command_vars,
             collect_function_command_vars(sig, block, &self.aliases),
         );
         self.visit_block(block);
+        if requires_hardening && !self.saw_hardening_call_in_fn {
+            self.violations.push(format!(
+                "{}::{name}: audited piped launcher must invoke `configure_piped_child_hardening`, `configure_null_stdin_child_hardening`, or `isolate_service_process_tree`",
+                self.relative
+            ));
+        }
         self.command_vars = prev_vars;
+        self.saw_hardening_call_in_fn = prev_hardening;
         self.current_function = prev_fn;
+    }
+
+    fn check_stdio_setter_arg(&mut self, stream: &str, arg: &Expr) {
+        if stream == "stdin" {
+            if !self.in_runner || self.in_child_io {
+                self.in_stdin_arg_depth += 1;
+                self.visit_expr(arg);
+                self.in_stdin_arg_depth -= 1;
+            } else {
+                if !self.aliases.expr_is_safe_output_stdio(arg) {
+                    self.check_non_piped_output_stdio("stdin");
+                }
+                self.visit_expr(arg);
+            }
+            return;
+        }
+        if let Expr::Call(ExprCall { func, .. }) = arg
+            && let Expr::Path(ep) = func.as_ref()
+            && self.aliases.expr_path_is_stdio_inherit(ep)
+        {
+            self.check_output_inherit(&format!(".{stream}(Stdio::inherit())"));
+            return;
+        }
+        if !self.aliases.expr_is_safe_output_stdio(arg) {
+            self.check_non_piped_output_stdio(stream);
+        }
+        self.visit_expr(arg);
     }
 }
 
@@ -1071,46 +1150,64 @@ impl<'ast> Visit<'ast> for ChildIoAudit {
         syn::visit::visit_expr_struct(self, node);
     }
 
+    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+        if let Expr::Path(ep) = node.func.as_ref() {
+            if let Some(stream) = self.aliases.expr_path_ufcs_command_stdio(ep)
+                && node.args.len() == 2
+            {
+                self.visit_expr(&node.args[0]);
+                self.check_stdio_setter_arg(stream, &node.args[1]);
+                return;
+            }
+            let segs = path_segments(&ep.path);
+            if segs.last().is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "configure_piped_child_hardening"
+                        | "configure_null_stdin_child_hardening"
+                        | "isolate_service_process_tree"
+                )
+            }) {
+                self.saw_hardening_call_in_fn = true;
+            }
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if let Ok(expr) = node.parse_body::<Expr>() {
+            self.visit_expr(&expr);
+            return;
+        }
+        // For multi-expression macros (e.g. `format!`, `vec!`, `println!`),
+        // parse comma-separated expressions so nested `Command` / `Stdio`
+        // calls inside macro arguments are still audited.
+        if let Ok(exprs) = node.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) {
+            for expr in &exprs {
+                self.visit_expr(expr);
+            }
+        }
+    }
+
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
         let method = node.method.to_string();
 
         // Inside `lpm-runner` (outside `child_io/`), only `Stdio::null()` or
         // `Stdio::piped()` may be passed to `.stdin(...)`; interactive stdin
         // must go through `child_io` or `configure_piped_child_hardening`.
-        if method == "stdin" && node.args.len() == 1 {
+        if matches!(method.as_str(), "stdin" | "stdout" | "stderr") && node.args.len() == 1 {
             self.visit_expr(&node.receiver);
-            if !self.in_runner || self.in_child_io {
-                self.in_stdin_arg_depth += 1;
-                self.visit_expr(&node.args[0]);
-                self.in_stdin_arg_depth -= 1;
-            } else {
-                if !self.aliases.expr_is_safe_output_stdio(&node.args[0]) {
-                    self.check_non_piped_output_stdio("stdin");
-                }
-                self.visit_expr(&node.args[0]);
-            }
+            self.check_stdio_setter_arg(&method, &node.args[0]);
             return;
-        }
-
-        if matches!(method.as_str(), "stdout" | "stderr") && node.args.len() == 1 {
-            if let Expr::Call(ExprCall { func, .. }) = &node.args[0]
-                && let Expr::Path(ep) = func.as_ref()
-                && self.aliases.expr_path_is_stdio_inherit(ep)
-            {
-                self.check_output_inherit(&format!(".{method}(Stdio::inherit())"));
-                self.visit_expr(&node.receiver);
-                return;
-            }
-            if !self.aliases.expr_is_safe_output_stdio(&node.args[0]) {
-                self.check_non_piped_output_stdio(&method);
-            }
         }
 
         if self.in_runner {
             if matches!(method.as_str(), "status" | "spawn" | "exec") && node.args.is_empty() {
                 self.check_runner_spawn_or_status(&method);
             }
-            if method == "prepare_wait" && node.args.is_empty() {
+            if matches!(method.as_str(), "prepare_wait" | "prepare_wait_detached")
+                && node.args.len() <= 1
+            {
                 self.check_prepare_wait();
             }
         }
@@ -1602,5 +1699,75 @@ fn guard_catches_into_stdio_type_aliases_qself_ufcs_and_runner_stdin_inherit() {
     assert!(
         !cli_field_status.is_empty(),
         "must catch self.cmd.status() in lpm-cli"
+    );
+
+    let ufcs_stdout = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        use std::process::{Command, Stdio};
+        fn sneak(cmd: &mut Command) {
+            Command::stdout(cmd, Stdio::from(std::io::stderr()));
+        }
+        "#,
+    );
+    assert!(
+        !ufcs_stdout.is_empty(),
+        "must catch UFCS Command::stdout(cmd, Stdio::from(...))"
+    );
+
+    let ufcs_runner_stdin = audit_snippet(
+        "crates/lpm-runner/src/fake.rs",
+        r#"
+        use std::process::{Command, Stdio};
+        fn sneak(cmd: &mut Command) {
+            Command::stdin(cmd, Stdio::from(std::io::stdin()));
+        }
+        "#,
+    );
+    assert!(
+        !ufcs_runner_stdin.is_empty(),
+        "must catch UFCS Command::stdin(cmd, Stdio::from(...)) in lpm-runner"
+    );
+
+    let macro_spawn = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        use std::process::Command;
+        fn sneak() {
+            let _ = dbg!(Command::new("sh").spawn());
+        }
+        "#,
+    );
+    assert!(
+        !macro_spawn.is_empty(),
+        "must catch Command::new(\"sh\").spawn() inside macro body"
+    );
+
+    let macro_inherit = audit_snippet(
+        "crates/lpm-cli/src/fake.rs",
+        r#"
+        use std::process::{Command, Stdio};
+        fn sneak(cmd: &mut Command) {
+            let _ = dbg!(cmd.stdout(Stdio::inherit()));
+        }
+        "#,
+    );
+    assert!(
+        !macro_inherit.is_empty(),
+        "must catch cmd.stdout(Stdio::inherit()) inside macro body"
+    );
+
+    let dropped_hardening = audit_snippet(
+        "crates/lpm-runner/src/shell.rs",
+        r#"
+        use std::process::{Command, Stdio};
+        pub fn spawn_command_capture(mut command: Command) {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        "#,
+    );
+    assert!(
+        !dropped_hardening.is_empty(),
+        "must catch audited piped launcher dropping its hardening call"
     );
 }

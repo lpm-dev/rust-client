@@ -19,10 +19,10 @@ use super::shim::{
 };
 use super::terminal::{
     ForegroundState, OuterTerminalGuard, SignalClaim, collect_inherited_extra_fds,
-    cooked_termios_from, foreground_state, has_controlling_tty, is_fd_writable,
-    is_regular_file_or_dev_null, is_tty, open_pipe_cloexec, open_pty_pair,
-    open_readonly_tty_or_null, panic_stopped_stdin, push_back_typeahead, same_open_file,
-    set_nonblocking, set_termios_now, sync_winsize,
+    cooked_termios_from, foreground_state, has_controlling_tty, is_fd_writable, is_fifo,
+    is_regular_file_or_dev_null, is_tty, open_dev_null_readonly, open_pipe_cloexec, open_pty_pair,
+    panic_stopped_stdin, push_back_typeahead, same_open_file, set_nonblocking, set_termios_now,
+    sync_winsize,
 };
 use super::{
     ChildIoOptions, InterposerTimers, MASKER_INITIAL_CAPACITY, READ_BUF_BYTES, StopControl,
@@ -158,19 +158,57 @@ fn restore_raw_handler(sig: libc::c_int, prev: &libc::sigaction) {
     }
 }
 
-/// Hardens piped launchers outside `child_io` (such as cached tee and prefixed
-/// runners) when secret masking is active so children cannot bypass stdout/stderr
-/// pipes via `>&0`, `>/dev/tty`, or inherited extra descriptors.
-pub(crate) fn configure_piped_child_hardening(command: &mut Command) -> io::Result<()> {
-    if !lpm_common::secret_mask::has_active_patterns() {
-        command.stdin(Stdio::inherit());
-        return Ok(());
+/// Exclusive `SIGTSTP` guard shared with detached (`setsid`) non-`child_io`
+/// launchers (`spawn_shell_tee`, `spawn_shell_prefixed`, `spawn_command_capture`)
+/// so `^Z` pauses the detached child tree with `SIGSTOP` and resumes it with
+/// `SIGCONT` while coordinating with `TERMINAL_CLAIMED`.
+pub(crate) struct DetachedJobStopGuard {
+    // Drop `signals` BEFORE `_claim` so prior dispositions are restored before
+    // releasing `TERMINAL_CLAIMED`.
+    signals: PtyJobSignals,
+    _claim: SignalClaim,
+}
+
+impl DetachedJobStopGuard {
+    pub(crate) fn try_install(wake_write_fd: RawFd) -> Option<Self> {
+        let claim = SignalClaim::try_claim()?;
+        let signals = PtyJobSignals::install(wake_write_fd);
+        Some(Self {
+            signals,
+            _claim: claim,
+        })
     }
 
-    if is_tty(libc::STDIN_FILENO) {
-        let ro_in = open_readonly_tty_or_null(libc::STDIN_FILENO)?;
-        command.stdin(Stdio::from(ro_in));
-    } else if same_open_file(libc::STDIN_FILENO, libc::STDOUT_FILENO)
+    #[inline]
+    pub(crate) fn take_tstp(&self) -> bool {
+        self.signals.take_tstp()
+    }
+
+    /// Suspends a detached `setsid` child process tree with `SIGSTOP`, stops
+    /// LPM with `SIGTSTP`, and resumes the child tree with `SIGCONT` on `fg`/`bg`.
+    pub(crate) fn suspend_detached_child(&self, child_pid: u32) {
+        let snapshot = crate::ports::descendant_process_snapshot(child_pid);
+        signal_pipe_child_tree(child_pid, &snapshot, libc::SIGSTOP, true);
+        stop_self_with_signal(libc::SIGTSTP);
+        self.signals.clear_stop_cont();
+        signal_pipe_child_tree(child_pid, &snapshot, libc::SIGCONT, true);
+    }
+}
+
+/// Hardens piped launchers outside `child_io` (such as cached tee and prefixed
+/// runners) when secret masking is active so children cannot bypass stdout/stderr
+/// pipes via `>&0`, `>/dev/tty`, `>$(tty)`, or inherited extra descriptors.
+///
+/// Returns `true` when the child will be detached into its own session via
+/// `setsid()` so the caller can forward `SIGHUP`/`SIGQUIT`/`SIGTSTP`.
+pub(crate) fn configure_piped_child_hardening(command: &mut Command) -> bool {
+    if !lpm_common::secret_mask::has_active_patterns() {
+        command.stdin(Stdio::inherit());
+        return false;
+    }
+
+    if is_tty(libc::STDIN_FILENO)
+        || same_open_file(libc::STDIN_FILENO, libc::STDOUT_FILENO)
         || same_open_file(libc::STDIN_FILENO, libc::STDERR_FILENO)
     {
         command.stdin(Stdio::null());
@@ -178,65 +216,21 @@ pub(crate) fn configure_piped_child_hardening(command: &mut Command) -> io::Resu
         command.stdin(Stdio::inherit());
     }
 
-    let detach_ctty = has_controlling_tty();
-    let extra_fds = collect_inherited_extra_fds(&[]);
-    if detach_ctty || !extra_fds.is_empty() {
-        // SAFETY: Only async-signal-safe `setsid` and `close` run in `pre_exec`.
-        unsafe {
-            command.pre_exec(move || {
-                if detach_ctty && libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                for &fd in &extra_fds {
-                    if fd >= 3 {
-                        libc::close(fd);
-                    }
-                }
-                Ok(())
-            });
-        }
-    }
-    Ok(())
+    lpm_common::process_output::harden_piped_command_for_masking(command, false)
 }
 
 /// Hardens null-stdin piped launchers (capture, dev-endpoint, orchestrator
 /// services) when secret masking is active by detaching `/dev/tty` via
 /// `setsid()` and closing inherited extra descriptors `>= 3`.
 ///
-/// When `own_process_group` is `true`, uses `setsid()` (which creates a fresh
-/// process group with `pgid == pid` AND detaches `/dev/tty`) instead of
-/// `CommandExt::process_group(0)` whenever a controlling terminal is present so
-/// `setsid()` never fails with `EPERM`.
-pub(crate) fn configure_null_stdin_child_hardening(command: &mut Command, own_process_group: bool) {
+/// Returns `true` when the child will be detached into its own session via
+/// `setsid()`.
+pub(crate) fn configure_null_stdin_child_hardening(
+    command: &mut Command,
+    own_process_group: bool,
+) -> bool {
     command.stdin(Stdio::null());
-    if !lpm_common::secret_mask::has_active_patterns() {
-        if own_process_group {
-            command.process_group(0);
-        }
-        return;
-    }
-
-    let detach_ctty = has_controlling_tty();
-    let extra_fds = collect_inherited_extra_fds(&[]);
-    if !detach_ctty && own_process_group {
-        command.process_group(0);
-    }
-    if detach_ctty || !extra_fds.is_empty() {
-        // SAFETY: Only async-signal-safe `setsid` and `close` run in `pre_exec`.
-        unsafe {
-            command.pre_exec(move || {
-                if detach_ctty && libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                for &fd in &extra_fds {
-                    if fd >= 3 {
-                        libc::close(fd);
-                    }
-                }
-                Ok(())
-            });
-        }
-    }
+    lpm_common::process_output::harden_piped_command_for_masking(command, own_process_group)
 }
 
 #[cfg(test)]
@@ -291,9 +285,16 @@ pub(super) fn run(
     let stdin_tty = is_tty(outer.stdin);
     let stdout_tty = is_tty(outer.stdout);
     let stderr_tty = is_tty(outer.stderr);
+    let allow_raw_stdin = allows_raw_stdin(outer, stdin_tty, stdout_tty, stderr_tty);
 
-    if !stdout_tty && !stderr_tty && !stdin_tty {
-        return run_pipe_mode(command, patterns, stop, options, outer, false);
+    // When neither stdout nor stderr is a terminal, use PTY mode ONLY when raw
+    // stdin forwarding is enabled (e.g. `> out.log 2>&1` with TTY stdin). When
+    // both outputs are pipes (e.g. `2>&1 | cat`), pipe mode with `/dev/null`
+    // stdin and `setsid()` avoids an unused PTY, fails fast on `/dev/tty`
+    // reads (`ENXIO`), blocks `$(tty)` / `>&0`, and prevents background `&`
+    // jobs from stealing shell input.
+    if !stdout_tty && !stderr_tty && !allow_raw_stdin {
+        return run_pipe_mode(command, patterns, stop, options, outer, stdin_tty);
     }
 
     // Attempt exclusive claim over the outer controlling terminal whenever any
@@ -404,6 +405,7 @@ struct RelayStream {
     out_fd: Option<RawFd>,
     is_terminal: bool,
     is_regular_or_null: bool,
+    is_pipe: bool,
     masker: ActiveStreamMasker,
     last_data_at: Option<Instant>,
     pending_out: Vec<u8>,
@@ -420,11 +422,13 @@ impl RelayStream {
     ) -> io::Result<Self> {
         set_nonblocking(reader.as_raw_fd(), true)?;
         let is_regular_or_null = out_fd.is_some_and(is_regular_file_or_dev_null);
+        let is_pipe = !is_regular_or_null && !is_terminal && out_fd.is_some_and(is_fifo);
         Ok(Self {
             reader: Some(reader),
             out_fd,
             is_terminal,
             is_regular_or_null,
+            is_pipe,
             masker: ActiveStreamMasker::from_pattern_set_with_capacity(
                 patterns,
                 MASKER_INITIAL_CAPACITY,
@@ -542,7 +546,12 @@ impl RelayStream {
             confirmed = false;
 
             let remaining = &self.pending_out[self.pending_out_off..];
-            let chunk_len = remaining.len().min(libc::PIPE_BUF);
+            let chunk_len = max_nonblocking_write_len(
+                fd,
+                remaining.len().min(READ_BUF_BYTES - written_this_tick),
+                self.is_pipe,
+                self.is_terminal,
+            );
             // SAFETY: `fd` is an open output descriptor and `remaining[..chunk_len]` is valid.
             let n = unsafe { libc::write(fd, remaining.as_ptr().cast(), chunk_len) };
             if n > 0 {
@@ -706,27 +715,115 @@ impl Drop for RelayStream {
     }
 }
 
+fn allows_raw_stdin(outer: OuterFds, stdin_tty: bool, stdout_tty: bool, stderr_tty: bool) -> bool {
+    let out_is_same_tty_or_file = |fd: RawFd, fd_is_tty: bool| -> bool {
+        if fd_is_tty {
+            same_open_file(outer.stdin, fd)
+        } else {
+            is_regular_file_or_dev_null(fd)
+        }
+    };
+    stdin_tty
+        && out_is_same_tty_or_file(outer.stdout, stdout_tty)
+        && out_is_same_tty_or_file(outer.stderr, stderr_tty)
+}
+
+/// Computes a non-blocking write size for `fd` right after `POLLOUT` confirmed
+/// writability, without mutating `O_NONBLOCK` on an inherited descriptor.
+#[inline]
+fn max_nonblocking_write_len(
+    fd: RawFd,
+    max_remaining: usize,
+    is_pipe: bool,
+    is_terminal: bool,
+) -> usize {
+    #[cfg(target_os = "macos")]
+    if is_pipe {
+        // XNU `fstat` on a pipe reports the exact unread byte count in `st_size`
+        // against the 16 KiB `PIPE_SIZE` buffer. Writing `<= 16_384 - st_size`
+        // right after `POLLOUT` never blocks and eliminates 64x `PIPE_BUF=512`
+        // syscall amplification.
+        const MACOS_PIPE_SIZE: usize = 16_384;
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `stat` is valid writable storage for `fstat`.
+        if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0 {
+            // SAFETY: `fstat` succeeded.
+            let used = unsafe { stat.assume_init() }.st_size.max(0) as usize;
+            let free = MACOS_PIPE_SIZE.saturating_sub(used);
+            if free >= libc::PIPE_BUF {
+                return max_remaining.min(free);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if is_terminal {
+        // Linux `n_tty` wakes `POLLOUT` at `WAKEUP_CHARS` (256 bytes) free.
+        let _ = (fd, is_pipe);
+        return max_remaining.min(256);
+    }
+    let _ = (fd, is_pipe, is_terminal);
+    max_remaining.min(libc::PIPE_BUF)
+}
+
+/// Suspends LPM with `SIGTSTP` after the child has already exited while
+/// flushing a stalled downstream pipe (e.g. `lpm run build | less` + `^Z`).
+fn stop_self_post_exit(wake: &SignalWake, pty_ctx: Option<(&mut OuterTerminalGuard, RawFd, bool)>) {
+    if let Some((outer_guard, primary_tty_fd, allow_raw_stdin)) = pty_ctx {
+        outer_guard.restore();
+        stop_self_with_signal(libc::SIGTSTP);
+        wake.drain();
+        if let Some(ps) = &wake.pty_signals {
+            ps.clear_stop_cont();
+        }
+        outer_guard.refresh_saved();
+        if allow_raw_stdin && foreground_state(primary_tty_fd).runs_in_foreground() {
+            let _ = outer_guard.enter_raw();
+        }
+    } else {
+        stop_self_with_signal(libc::SIGTSTP);
+        wake.drain();
+        if let Some(ps) = &wake.pty_signals {
+            ps.clear_stop_cont();
+        }
+    }
+}
+
 /// Flushes any remaining masked bytes queued in `streams` after the main relay
 /// loop terminates. On normal exit, waits patiently for a slow downstream
 /// reader (e.g. `less`) so trailing output is never dropped, while still
-/// waking immediately on `SIGINT`/`SIGTERM`/`SIGHUP`/`stop_requested` so a
-/// stalled outer pipe or XOFF'd terminal never traps LPM uninterruptibly.
+/// waking immediately on `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT`/`SIGTSTP` or
+/// `stop_requested` so a stalled outer pipe never traps LPM uninterruptibly.
 fn drain_remaining_pending(
     streams: &mut [RelayStream],
     stop_was_sent: bool,
     stop: &StopControl<'_>,
     wake: &SignalWake,
+    mut pty_ctx: Option<(&mut OuterTerminalGuard, RawFd, bool)>,
 ) {
-    let mut deadline = if stop_was_sent || stop.is_stopped() || wake.sighup.load(Ordering::Acquire)
-    {
+    let stop_signaled = |wake: &SignalWake| -> bool {
+        stop.is_stopped()
+            || wake.sighup.load(Ordering::Acquire)
+            || wake.sigquit.load(Ordering::Acquire)
+    };
+    let mut deadline = if stop_was_sent || stop_signaled(wake) {
         Some(Instant::now() + POST_STOP_WRITE_STALL_TIMEOUT)
     } else {
         None
     };
 
     loop {
+        if wake
+            .pty_signals
+            .as_ref()
+            .is_some_and(PtyJobSignals::take_tstp)
+        {
+            stop_self_post_exit(
+                wake,
+                pty_ctx.as_mut().map(|(g, fd, raw)| (&mut **g, *fd, *raw)),
+            );
+        }
         let now = Instant::now();
-        if deadline.is_none() && (stop.is_stopped() || wake.sighup.load(Ordering::Acquire)) {
+        if deadline.is_none() && stop_signaled(wake) {
             deadline = Some(now + POST_STOP_WRITE_STALL_TIMEOUT);
         }
         let mut pfds = [libc::pollfd {
@@ -794,7 +891,7 @@ fn drain_remaining_pending(
             wake.drain();
         }
         let after = Instant::now();
-        if deadline.is_none() && (stop.is_stopped() || wake.sighup.load(Ordering::Acquire)) {
+        if deadline.is_none() && stop_signaled(wake) {
             deadline = Some(after + POST_STOP_WRITE_STALL_TIMEOUT);
         }
         for slot in 0..wake_slot {
@@ -816,6 +913,7 @@ struct SignalWake {
     read: UnixStream,
     write_fd: RawFd,
     sighup: Arc<AtomicBool>,
+    sigquit: Arc<AtomicBool>,
     registrations: Vec<signal_hook::SigId>,
     pty_signals: Option<PtyJobSignals>,
     _write_keepalive: UnixStream,
@@ -829,22 +927,29 @@ impl SignalWake {
         write.set_nonblocking(true)?;
         let write_fd = write.as_raw_fd();
         let sighup = Arc::new(AtomicBool::new(false));
+        let sigquit = Arc::new(AtomicBool::new(false));
 
         let handled = lpm_common::termination::HandledSignals::enter(&[
             lpm_common::termination::Signal::Interrupt,
             lpm_common::termination::Signal::Terminate,
             lpm_common::termination::Signal::HangUp,
+            lpm_common::termination::Signal::Quit,
         ]);
 
-        let mut registrations = Vec::with_capacity(6);
+        let mut registrations = Vec::with_capacity(8);
         registrations.push(signal_hook::flag::register(
             signal_hook::consts::SIGHUP,
             Arc::clone(&sighup),
+        )?);
+        registrations.push(signal_hook::flag::register(
+            signal_hook::consts::SIGQUIT,
+            Arc::clone(&sigquit),
         )?);
         for sig in [
             signal_hook::consts::SIGINT,
             signal_hook::consts::SIGTERM,
             signal_hook::consts::SIGHUP,
+            signal_hook::consts::SIGQUIT,
             signal_hook::consts::SIGCHLD,
         ] {
             registrations.push(signal_hook::low_level::pipe::register(
@@ -866,6 +971,7 @@ impl SignalWake {
             read,
             write_fd,
             sighup,
+            sigquit,
             registrations,
             pty_signals,
             _write_keepalive: write,
@@ -913,15 +1019,15 @@ fn run_pipe_mode(
     let detach_ctty = outer.is_real_stdio && has_controlling_tty();
     // Only install process-wide `PtyJobSignals` in `setsid` pipe mode when we
     // hold the exclusive terminal/signal claim so concurrent relays never
-    // overwrite each other's saved `SIGTSTP` disposition. `_signal_claim` is
+    // overwrite each other's saved `SIGTSTP` disposition. `signal_claim` is
     // declared BEFORE `wake` so Rust drops `wake` first, restoring handlers
     // before releasing the claim.
-    let _signal_claim = if detach_ctty {
+    let signal_claim = if detach_ctty {
         SignalClaim::try_claim()
     } else {
         None
     };
-    let wake = SignalWake::new(_signal_claim.is_some())?;
+    let wake = SignalWake::new(signal_claim.is_some())?;
     let shared_out_err = same_open_file(outer.stdout, outer.stderr);
 
     let (out_r, out_w) = open_pipe_cloexec()?;
@@ -932,15 +1038,15 @@ fn run_pipe_mode(
         (Some(r), Some(w))
     };
 
-    if stdin_tty {
-        // Fallback when another relay already owns the outer terminal:
-        // reopen stdin read-only so `>&0` cannot leak raw secrets.
-        let ro_in = open_readonly_tty_or_null(outer.stdin)?;
-        command.stdin(Stdio::from(ro_in));
-    } else if same_open_file(outer.stdin, outer.stdout) || same_open_file(outer.stdin, outer.stderr)
+    if stdin_tty
+        || same_open_file(outer.stdin, outer.stdout)
+        || same_open_file(outer.stdin, outer.stderr)
     {
-        // Shared writable socket/file across stdin and stdout/stderr would let
-        // `>&0` bypass pipe masking.
+        // Piped outputs with TTY stdin (e.g. `2>&1 | cat`), fallback relays
+        // when another relay owns the terminal, and shared writable
+        // sockets/files across stdin and stdout/stderr must receive `/dev/null`
+        // so `>&0`, `>$(tty)`, and background `&` reads cannot bypass masking
+        // or steal shell input.
         command.stdin(Stdio::null());
     } else if outer.stdin == libc::STDIN_FILENO {
         command.stdin(Stdio::inherit());
@@ -1023,6 +1129,7 @@ fn run_pipe_mode(
     let mut stop_escalated = false;
     let mut stop_snapshot: Option<crate::ports::DescendantProcessSnapshot> = None;
     let mut hup_forwarded = false;
+    let mut quit_forwarded = false;
 
     wake.drain();
     let mut check_child = true;
@@ -1034,11 +1141,24 @@ fn run_pipe_mode(
             // Non-blocking stop state machine: signal child & descendants while
             // keeping the `poll()` loop pumping so large shutdown output never
             // deadlocks on a full pipe.
-            if let Some(sig) = stop.stop_signal() {
+            let active_stop_sig = stop.stop_signal().or_else(|| {
+                if quit_forwarded {
+                    Some(libc::SIGQUIT)
+                } else if wake.sigquit.swap(false, Ordering::AcqRel) {
+                    quit_forwarded = true;
+                    Some(libc::SIGQUIT)
+                } else {
+                    None
+                }
+            });
+            if let Some(sig) = active_stop_sig {
                 if stop_sent_at.is_none() {
                     let pid = child.id();
                     let snapshot = crate::ports::descendant_process_snapshot(pid);
                     signal_pipe_child_tree(pid, &snapshot, sig, detach_ctty);
+                    if sig == libc::SIGQUIT {
+                        signal_pipe_child_tree(pid, &snapshot, libc::SIGCONT, detach_ctty);
+                    }
                     stop_snapshot = Some(snapshot);
                     stop_sent_at = Some(now);
                     stop_sig_sent = sig;
@@ -1065,7 +1185,7 @@ fn run_pipe_mode(
                     stop_escalated = true;
                     check_child = true;
                 }
-            } else if wake.sighup.swap(false, Ordering::AcqRel) && !hup_forwarded {
+            } else if !hup_forwarded && wake.sighup.swap(false, Ordering::AcqRel) {
                 hup_forwarded = true;
                 let pid = child.id();
                 let snapshot = crate::ports::descendant_process_snapshot(pid);
@@ -1119,18 +1239,37 @@ fn run_pipe_mode(
                         for stream in &mut streams {
                             stream.finish_into_pending();
                         }
-                        drain_remaining_pending(&mut streams, true, &stop, &wake);
+                        drain_remaining_pending(&mut streams, true, &stop, &wake, None);
                         return Err(error.into());
                     }
                 }
             }
-        } else if stop_sent_at.is_none()
-            && (stop.is_stopped() || wake.sighup.load(Ordering::Acquire))
-        {
-            // Stop signal arrived after the child exited while flushing a
-            // stalled outer backlog: arm the post-stop stall abort budget.
-            stop_sent_at = Some(now);
-            stop_sig_sent = stop.stop_signal().unwrap_or(libc::SIGHUP);
+        } else {
+            if stop_sent_at.is_none()
+                && (stop.is_stopped()
+                    || hup_forwarded
+                    || quit_forwarded
+                    || wake.sighup.load(Ordering::Acquire)
+                    || wake.sigquit.load(Ordering::Acquire))
+            {
+                // Stop signal arrived before or after child exit while flushing
+                // a stalled outer backlog: arm the post-stop stall abort budget.
+                stop_sent_at = Some(now);
+                stop_sig_sent = stop.stop_signal().unwrap_or_else(|| {
+                    if quit_forwarded || wake.sigquit.load(Ordering::Acquire) {
+                        libc::SIGQUIT
+                    } else {
+                        libc::SIGHUP
+                    }
+                });
+            }
+            if wake
+                .pty_signals
+                .as_ref()
+                .is_some_and(PtyJobSignals::take_tstp)
+            {
+                stop_self_post_exit(&wake, None);
+            }
         }
 
         // If stopping and an outer pipe has stayed unwritable past the stall
@@ -1234,7 +1373,7 @@ fn run_pipe_mode(
             for stream in &mut streams {
                 stream.finish_into_pending();
             }
-            drain_remaining_pending(&mut streams, true, &stop, &wake);
+            drain_remaining_pending(&mut streams, true, &stop, &wake, None);
             return Err(err.into());
         }
 
@@ -1262,6 +1401,11 @@ fn run_pipe_mode(
                     {
                         check_child = true;
                     }
+                } else {
+                    // `poll` returned while this fd was not writable: arm
+                    // `stalled_since` even if the prior flush exited on the
+                    // `READ_BUF_BYTES` per-tick cap without hitting `WouldBlock`.
+                    stream.stalled_since.get_or_insert(after_poll);
                 }
             }
             if let Some(slot) = read_slots[idx] {
@@ -1291,7 +1435,13 @@ fn run_pipe_mode(
     for stream in &mut streams {
         stream.finish_into_pending();
     }
-    drain_remaining_pending(&mut streams, stop_sent_at.is_some(), &stop, &wake);
+    drain_remaining_pending(
+        &mut streams,
+        stop_sent_at.is_some() || hup_forwarded || quit_forwarded,
+        &stop,
+        &wake,
+        None,
+    );
     drop(streams);
 
     let status = match exit_status {
@@ -1305,7 +1455,11 @@ fn run_pipe_mode(
                 .unwrap_or_else(|| ExitStatus::from_raw(stop_sig_sent.max(1)))
         }
     };
-    stop.check_result(status)
+    let result = stop.check_result(status)?;
+    if quit_forwarded {
+        return Err(LpmError::ExitCode(128 + libc::SIGQUIT));
+    }
+    Ok(result)
 }
 
 fn signal_pipe_child_tree(
@@ -1358,18 +1512,11 @@ fn run_pty_mode(
     // non-TTY output must be a regular file or `/dev/null` (covers `lpm run dev`,
     // `> out.log`, `2> err.log`, `> log 2>&1`, and `>/dev/null`). When stdout or
     // stderr is a pipe (e.g. `| less` or `| tee log`), keep the outer terminal
-    // cooked and give the child a read-only reopen of `outer.stdin` so `read`
-    // works without hanging and `>&0` fails with `EBADF`.
-    let out_is_same_tty_or_file = |fd: RawFd, fd_is_tty: bool| -> bool {
-        if fd_is_tty {
-            same_open_file(outer.stdin, fd)
-        } else {
-            is_regular_file_or_dev_null(fd)
-        }
-    };
-    let allow_raw_stdin = stdin_tty
-        && out_is_same_tty_or_file(outer.stdout, stdout_tty)
-        && out_is_same_tty_or_file(outer.stderr, stderr_tty);
+    // cooked, give the child `/dev/null` on stdin, and omit `TIOCSCTTY` so
+    // `read` / `read </dev/tty` fail fast without hanging, echoing passwords,
+    // leaking `$(tty)`, or stealing shell input in background `&` jobs.
+    let allow_raw_stdin = allows_raw_stdin(outer, stdin_tty, stdout_tty, stderr_tty);
+    let attach_ctty = !(stdin_tty && !allow_raw_stdin);
 
     let same_tty_out_err = stdout_tty && stderr_tty && same_open_file(outer.stdout, outer.stderr);
     let initial_fg_state = foreground_state(primary_tty_fd);
@@ -1409,26 +1556,19 @@ fn run_pty_mode(
     // enabled (so keystrokes are actually forwarded to `master_fd`, background
     // `&` jobs get `SIGTTIN`, and `>&0`/`>/dev/tty`/`>$(tty)` are all masked).
     // When outer stdin is a TTY but stdout/stderr is piped (`| less`, `| tee`),
-    // reopen outer stdin read-only so interactive `read` never hangs while `>&0`
-    // fails with `EBADF` and `/dev/tty` stays on the masked inner PTY slave.
+    // give the child `/dev/null` on stdin and skip `TIOCSCTTY` so interactive
+    // reads and `/dev/tty` prompts fail fast instead of hanging or echoing
+    // passwords, `$(tty)` cannot leak the outer TTY, and background `&` jobs
+    // never steal shell keystrokes.
     // When outer stdin is NOT a TTY, inherit it unless it shares an open file
     // with stdout/stderr (writable socket/file `>&0` bypass).
     let stdin_to_slave = allow_raw_stdin;
-    let stdin_override = if stdin_tty && !allow_raw_stdin {
-        Some(open_readonly_tty_or_null(outer.stdin)?)
-    } else if !stdin_tty
-        && (same_open_file(outer.stdin, outer.stdout) || same_open_file(outer.stdin, outer.stderr))
+    let stdin_override = if (stdin_tty && !allow_raw_stdin)
+        || (!stdin_tty
+            && (same_open_file(outer.stdin, outer.stdout)
+                || same_open_file(outer.stdin, outer.stderr)))
     {
-        // SAFETY: Opening `/dev/null` read-only with `O_CLOEXEC`.
-        let null_fd =
-            unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if null_fd < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        // SAFETY: Fresh owned fd.
-        Some(super::terminal::ensure_cloexec_above_stdio(unsafe {
-            OwnedFd::from_raw_fd(null_fd)
-        })?)
+        Some(open_dev_null_readonly()?)
     } else {
         None
     };
@@ -1481,6 +1621,7 @@ fn run_pty_mode(
         stdout_pipe_w: stdout_pipe_w.as_ref().map_or(-1, AsRawFd::as_raw_fd),
         stderr_pipe_w: stderr_pipe_w.as_ref().map_or(-1, AsRawFd::as_raw_fd),
         start_foreground: !stdin_to_slave || started_foreground,
+        attach_ctty,
     };
 
     let master_raw = master_fd.as_raw_fd();
@@ -1493,7 +1634,10 @@ fn run_pty_mode(
         &inherited_extra_fds,
     )?;
 
-    // Parent drops child-only pipe/override ends immediately.
+    // Drop `spec` immediately after `EVT_STARTED` to zeroize and release the
+    // duplicate plaintext environment buffer instead of holding it for the
+    // child's entire lifetime, alongside child-only pipe/override ends.
+    drop(spec);
     drop(stdin_override);
     drop(stdout_pipe_w);
     drop(stderr_pipe_w);
@@ -1557,6 +1701,7 @@ fn run_pty_mode(
         stop_escalated: false,
         stop_snapshot: None,
         hup_forwarded: false,
+        quit_forwarded: false,
         was_foreground: started_foreground,
         suppress_stale_stop_until: None,
     };
@@ -1566,9 +1711,19 @@ fn run_pty_mode(
     loop {
         let now = Instant::now();
 
-        // 1. Handle outer cancellation (`ExecutionSignals` or `stop_requested`).
+        // 1. Handle outer cancellation (`ExecutionSignals`, `stop_requested`, or `SIGQUIT`).
         if pty_state.exit_raw_status.is_none() && !pty_state.shim_failed {
-            if let Some(sig) = stop.stop_signal() {
+            let active_stop_sig = stop.stop_signal().or_else(|| {
+                if pty_state.quit_forwarded {
+                    Some(libc::SIGQUIT)
+                } else if wake.sigquit.swap(false, Ordering::AcqRel) {
+                    pty_state.quit_forwarded = true;
+                    Some(libc::SIGQUIT)
+                } else {
+                    None
+                }
+            });
+            if let Some(sig) = active_stop_sig {
                 if pty_state.stop_sent_at.is_none() {
                     if let Ok(cpid) = u32::try_from(shim.child_pid()) {
                         let snapshot = crate::ports::descendant_process_snapshot(cpid);
@@ -1608,19 +1763,31 @@ fn run_pty_mode(
                 }
             }
         } else if pty_state.stop_sent_at.is_none()
-            && (stop.is_stopped() || wake.sighup.load(Ordering::Acquire))
+            && (stop.is_stopped()
+                || pty_state.hup_forwarded
+                || pty_state.quit_forwarded
+                || wake.sighup.load(Ordering::Acquire)
+                || wake.sigquit.load(Ordering::Acquire))
         {
-            // Stop signal arrived after the child exited while flushing a
+            // Stop signal arrived before or after child exit while flushing a
             // stalled outer backlog: arm the post-stop stall abort budget.
             pty_state.stop_sent_at = Some(now);
-            pty_state.stop_sig_sent = stop.stop_signal().unwrap_or(libc::SIGHUP);
+            pty_state.stop_sig_sent = stop.stop_signal().unwrap_or_else(|| {
+                if pty_state.quit_forwarded || wake.sigquit.load(Ordering::Acquire) {
+                    libc::SIGQUIT
+                } else {
+                    libc::SIGHUP
+                }
+            });
         }
 
-        // 2. Handle `SIGHUP`: forward `SIGHUP + SIGCONT` to the child's group.
-        if wake.sighup.swap(false, Ordering::AcqRel)
-            && !pty_state.hup_forwarded
-            && pty_state.exit_raw_status.is_none()
+        // 2. Handle `SIGHUP`: forward `SIGHUP + SIGCONT` to the child's group
+        //    only while the child is still running (preserve flag for post-exit
+        //    stall abort otherwise).
+        if pty_state.exit_raw_status.is_none()
             && !pty_state.shim_failed
+            && !pty_state.hup_forwarded
+            && wake.sighup.swap(false, Ordering::AcqRel)
         {
             pty_state.hup_forwarded = true;
             shim.send_cmd(CMD_SIGNAL_GROUP, libc::SIGHUP);
@@ -1634,53 +1801,63 @@ fn run_pty_mode(
             && let Some(mfd) = streams[0].reader_fd()
         {
             sync_winsize(primary_tty_fd, mfd);
+            if !attach_ctty && pty_state.exit_raw_status.is_none() && !pty_state.shim_failed {
+                shim.send_cmd(CMD_SIGNAL_GROUP, libc::SIGWINCH);
+            }
         }
 
         // 4. Handle external `SIGTSTP` (e.g. `lpm run x | less` + `^Z` or
-        //    `kill -TSTP <lpm>`). Forward `SIGTSTP` to the child and wait
-        //    briefly for its `EVT_STOPPED` frame without dropping any other
-        //    shim event (`Exited`, `Typeahead`, `ShimError`).
+        //    `kill -TSTP <lpm>`). While the child is running, forward `SIGTSTP`
+        //    to the child and wait briefly for its `EVT_STOPPED` frame without
+        //    dropping any other shim event. After child exit, still mirror
+        //    `SIGTSTP` so a stalled pipeline (`lpm run build | less`) suspends
+        //    cleanly instead of freezing the shell.
         if wake
             .pty_signals
             .as_ref()
             .is_some_and(PtyJobSignals::take_tstp)
-            && pty_state.exit_raw_status.is_none()
-            && !pty_state.shim_failed
         {
-            shim.send_cmd(CMD_SIGNAL_FG, libc::SIGTSTP);
-            match wait_briefly_for_shim_stop(&shim, EXTERNAL_TSTP_WAIT, &mut pty_state) {
-                ExternalStopWait::Stopped => {
-                    mirror_stop_and_resume(
-                        libc::SIGTSTP,
-                        &mut streams,
-                        &mut scratch,
-                        &mut outer_guard,
-                        primary_tty_fd,
-                        allow_raw_stdin,
-                        &shim,
-                        &wake,
-                        &mut pty_state.was_foreground,
-                    );
+            if pty_state.exit_raw_status.is_none() && !pty_state.shim_failed {
+                shim.send_cmd(CMD_SIGNAL_FG, libc::SIGTSTP);
+                match wait_briefly_for_shim_stop(&shim, EXTERNAL_TSTP_WAIT, &mut pty_state) {
+                    ExternalStopWait::Stopped => {
+                        mirror_stop_and_resume(
+                            libc::SIGTSTP,
+                            &mut streams,
+                            &mut scratch,
+                            &mut outer_guard,
+                            primary_tty_fd,
+                            allow_raw_stdin,
+                            &shim,
+                            &wake,
+                            &mut pty_state.was_foreground,
+                        );
+                    }
+                    ExternalStopWait::TimedOut => {
+                        mirror_stop_and_resume(
+                            libc::SIGTSTP,
+                            &mut streams,
+                            &mut scratch,
+                            &mut outer_guard,
+                            primary_tty_fd,
+                            allow_raw_stdin,
+                            &shim,
+                            &wake,
+                            &mut pty_state.was_foreground,
+                        );
+                        pty_state.suppress_stale_stop_until =
+                            Some(Instant::now() + STALE_STOP_SUPPRESS_WINDOW);
+                    }
+                    ExternalStopWait::ExitedOrFailed => {
+                        // `Exited` or `ShimError` was already dispatched into
+                        // `pty_state`; do not suspend after child exit.
+                    }
                 }
-                ExternalStopWait::TimedOut => {
-                    mirror_stop_and_resume(
-                        libc::SIGTSTP,
-                        &mut streams,
-                        &mut scratch,
-                        &mut outer_guard,
-                        primary_tty_fd,
-                        allow_raw_stdin,
-                        &shim,
-                        &wake,
-                        &mut pty_state.was_foreground,
-                    );
-                    pty_state.suppress_stale_stop_until =
-                        Some(Instant::now() + STALE_STOP_SUPPRESS_WINDOW);
-                }
-                ExternalStopWait::ExitedOrFailed => {
-                    // `Exited` or `ShimError` was already dispatched into
-                    // `pty_state`; do not suspend after child exit.
-                }
+            } else {
+                stop_self_post_exit(
+                    &wake,
+                    Some((&mut outer_guard, primary_tty_fd, allow_raw_stdin)),
+                );
             }
         }
 
@@ -1876,7 +2053,13 @@ fn run_pty_mode(
             for stream in &mut streams {
                 stream.finish_into_pending();
             }
-            drain_remaining_pending(&mut streams, true, &stop, &wake);
+            drain_remaining_pending(
+                &mut streams,
+                true,
+                &stop,
+                &wake,
+                Some((&mut outer_guard, primary_tty_fd, allow_raw_stdin)),
+            );
             drop(streams);
             outer_guard.restore();
             shim.reap();
@@ -1897,6 +2080,8 @@ fn run_pty_mode(
                     } else if (revents & libc::POLLOUT) != 0 {
                         let _ = stream.try_flush_pending(after_poll, true);
                     }
+                } else {
+                    stream.stalled_since.get_or_insert(after_poll);
                 }
             }
         }
@@ -2045,7 +2230,13 @@ fn run_pty_mode(
     for stream in &mut streams {
         stream.finish_into_pending();
     }
-    drain_remaining_pending(&mut streams, pty_state.stop_sent_at.is_some(), &stop, &wake);
+    drain_remaining_pending(
+        &mut streams,
+        pty_state.stop_sent_at.is_some() || pty_state.hup_forwarded || pty_state.quit_forwarded,
+        &stop,
+        &wake,
+        Some((&mut outer_guard, primary_tty_fd, allow_raw_stdin)),
+    );
     // Close inner PTY master and pipe read ends before `shim.reap()` so an
     // exiting session-leader shim cannot stall in macOS `ttywait()` if unread
     // output remains after `post_exit_max_drain` or cancellation.
@@ -2073,7 +2264,11 @@ fn run_pty_mode(
         Some(raw) => ExitStatus::from_raw(raw),
         None => ExitStatus::from_raw(pty_state.stop_sig_sent.max(1)),
     };
-    stop.check_result(status)
+    let result = stop.check_result(status)?;
+    if pty_state.quit_forwarded {
+        return Err(LpmError::ExitCode(128 + libc::SIGQUIT));
+    }
+    Ok(result)
 }
 
 struct PtyLoopState {
@@ -2094,6 +2289,7 @@ struct PtyLoopState {
     stop_escalated: bool,
     stop_snapshot: Option<crate::ports::DescendantProcessSnapshot>,
     hup_forwarded: bool,
+    quit_forwarded: bool,
     was_foreground: bool,
     suppress_stale_stop_until: Option<Instant>,
 }

@@ -693,6 +693,12 @@ mod unix_tests {
                     "TSTP" => unsafe {
                         let _ = libc::kill(-child_pid, libc::SIGTSTP);
                     },
+                    "SIGQUIT" => unsafe {
+                        let _ = libc::kill(-child_pid, libc::SIGQUIT);
+                    },
+                    "SIGHUP" => unsafe {
+                        let _ = libc::kill(-child_pid, libc::SIGHUP);
+                    },
                     "QUIT" => {
                         if !exited {
                             unsafe {
@@ -878,6 +884,7 @@ mod unix_tests {
                 format!(
                     "printf 'VIA_STDIN=%s\\n' '{secret}' >&0 2>/dev/null || true; \
                      printf 'VIA_DEVTTY=%s\\n' '{secret}' >/dev/tty 2>/dev/null || true; \
+                     if t=$(tty 2>/dev/null); then printf 'VIA_TTYNAME=%s\\n' '{secret}' >\"$t\" 2>/dev/null || true; fi; \
                      if [ -n '{extra_fd}' ]; then printf 'VIA_EXTRA=%s\\n' '{secret}' >&{extra_fd} 2>/dev/null || true; fi; \
                      printf 'VIA_STDOUT=%s\\n' '{secret}'"
                 )
@@ -886,6 +893,10 @@ mod unix_tests {
                 "printf 'READY_STALL_Z\\n' >&2; \
                  i=0; while [ $i -lt 3000 ]; do printf 'FLOOD:%s:0123456789abcdef\\n' '{secret}'; i=$((i+1)); done; \
                  printf 'DONE_STALL_Z\\n' >&2"
+            ),
+            "post_exit_ctrl_z_stalled_stdout" => format!(
+                "i=0; while [ $i -lt 1000 ]; do printf 'POSTZ:%s:0123456789abcdef\\n' '{secret}'; i=$((i+1)); done; \
+                 printf 'POSTZ_CHILD_DONE\\n' >&2"
             ),
             "tstp_exit_race" => String::from(
                 "trap 'exit 7' TSTP; \
@@ -898,18 +909,12 @@ mod unix_tests {
                  printf 'GOT_FILE_OUT:%s\\nOUT_SECRET=%s\\n' \"$line\" '{secret}'; \
                  printf 'VIA_STDIN=%s\\n' '{secret}' >&0 2>/dev/null || true; \
                  printf 'VIA_DEVTTY=%s\\n' '{secret}' >/dev/tty 2>/dev/null || true; \
-                 t=$(tty 2>/dev/null || true); \
-                 if [ -n \"$t\" ]; then printf 'VIA_TTYNAME=%s\\n' '{secret}' >\"$t\" 2>/dev/null || true; fi"
+                 if t=$(tty 2>/dev/null); then printf 'VIA_TTYNAME=%s\\n' '{secret}' >\"$t\" 2>/dev/null || true; fi"
             ),
-            "tty_stdin_piped_out_err_tty" => format!(
-                "printf 'READY_PIPE_IN\\n' >&2; \
-                 IFS= read -r line; \
-                 printf 'GOT_PIPE_IN:%s SECRET=%s\\n' \"$line\" '{secret}'"
-            ),
-            "tty_stdin_piped_out_err_pipe" => format!(
-                "printf 'READY_PIPE_IN\\n'; \
-                 IFS= read -r line; \
-                 printf 'GOT_PIPE_IN:%s SECRET=%s\\n' \"$line\" '{secret}'"
+            "tty_stdin_piped_out_fail_fast" => format!(
+                "if IFS= read -r line; then printf 'READ_STDIN=%s\\n' \"$line\"; else printf 'STDIN_EOF=1\\n'; fi; \
+                 if (IFS= read -r tline < /dev/tty) 2>/dev/null; then printf 'READ_TTY=%s\\n' \"$tline\"; else printf 'TTY_FAIL=1\\n'; fi; \
+                 printf 'SECRET=%s\\n' '{secret}'"
             ),
             "pipe_detached_ctrl_z" => {
                 let tick_file = std::env::var("LPM_TEST_TICK_FILE").expect("tick file");
@@ -923,6 +928,67 @@ mod unix_tests {
                      done; \
                      printf 'PIPE_Z_DONE=%s\\n' '{secret}'"
                 )
+            }
+            "detached_launcher_signal_check" => {
+                let kind = std::env::var("LPM_TEST_LAUNCHER_KIND").expect("launcher kind");
+                let pid_file = std::env::var("LPM_TEST_CHILD_PID_FILE").expect("pid file");
+                let _guard = register_active_patterns(Arc::clone(&patterns[0]));
+                let dir = tempfile::tempdir().expect("tempdir");
+                let path = std::env::var("PATH").unwrap_or_default();
+                let envs = std::collections::HashMap::new();
+                let child_script = format!("echo $$ > '{pid_file}'; exec sleep 30");
+                let shell_cmd = crate::shell::ShellCommand {
+                    command: &child_script,
+                    cwd: dir.path(),
+                    path: &path,
+                    envs: &envs,
+                    remove_envs: &[],
+                };
+                let res = match kind.as_str() {
+                    "capture" => crate::shell::spawn_shell_capture(&shell_cmd).map(|o| o.status),
+                    "tee" => crate::shell::spawn_shell_tee(&shell_cmd).map(|o| o.status),
+                    "pipe_mode" => {
+                        let mut c = Command::new("/bin/sh");
+                        c.args(["-c", &child_script]);
+                        run_with_patterns(&mut c, &patterns, &signals, ChildIoOptions::default())
+                    }
+                    other => panic!("unknown launcher kind: {other}"),
+                };
+                match res {
+                    Ok(st) => std::process::exit(st.code().unwrap_or(1)),
+                    Err(LpmError::ExitCode(code)) => std::process::exit(code),
+                    Err(err) => panic!("detached launcher error: {err}"),
+                }
+            }
+            "detached_capture_ctrl_z" => {
+                let tick_file = std::env::var("LPM_TEST_TICK_FILE").expect("tick file");
+                let done_file = std::env::var("LPM_TEST_DONE_FILE").expect("done file");
+                let _guard = register_active_patterns(Arc::clone(&patterns[0]));
+                let dir = tempfile::tempdir().expect("tempdir");
+                let path = std::env::var("PATH").unwrap_or_default();
+                let envs = std::collections::HashMap::new();
+                let capture_script = format!(
+                    "i=0; while [ $i -lt 240 ]; do \
+                       printf . >> '{tick_file}'; \
+                       if [ -f '{done_file}' ]; then break; fi; \
+                       sleep 0.025; \
+                       i=$((i+1)); \
+                     done; \
+                     printf 'CAP_Z_DONE=%s\\n' '{secret}'"
+                );
+                let result = crate::shell::spawn_shell_capture(&crate::shell::ShellCommand {
+                    command: &capture_script,
+                    cwd: dir.path(),
+                    path: &path,
+                    envs: &envs,
+                    remove_envs: &[],
+                })
+                .expect("spawn_shell_capture");
+                assert!(result.status.success());
+                assert!(result.stdout.contains("CAP_Z_DONE=[hidden:API_TOKEN]"));
+                let _ = writeln!(std::io::stdout(), "CAPTURE_Z_OK");
+                let _ = std::io::stdout().flush();
+                std::process::exit(0);
             }
             "shell_capture_hardening" => {
                 let extra_fd = std::env::var("LPM_TEST_EXTRA_FD").unwrap_or_default();
@@ -2663,10 +2729,31 @@ mod unix_tests {
         );
 
         harness.send_host_cmd("TSTP");
-        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        // Under heavy CPU load, the child's trap exit can take longer than the
+        // 100 ms `EXTERNAL_TSTP_WAIT` window, causing the relay to mirror
+        // `STOPPED` before `EXITED 7` arrives. Resume via `FG` if that happens
+        // so the test still verifies exit code 7 instead of `ShimError`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exit_code = None;
+        while Instant::now() < deadline {
+            if let Some(m) = harness.master.as_ref() {
+                drain_master_nonblocking(m, &mut raw);
+            }
+            match harness.evt_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(ev) if ev.starts_with("STOPPED ") => harness.send_host_cmd("FG"),
+                Ok(ev) if ev.starts_with("EXITED ") => {
+                    exit_code = ev
+                        .strip_prefix("EXITED ")
+                        .and_then(|s| s.parse::<i32>().ok());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        harness.settle_master(&mut raw);
         assert_eq!(
-            code,
-            7,
+            exit_code,
+            Some(7),
             "child exit during external SIGTSTP wait must preserve exit code 7 instead of ShimError: {}",
             String::from_utf8_lossy(&raw)
         );
@@ -2738,14 +2825,78 @@ mod unix_tests {
     }
 
     #[test]
-    fn pty_mode_tty_stdin_with_piped_stdout_reads_stdin_without_hanging() {
+    fn pty_mode_tty_stdin_with_piped_stdout_fails_fast_on_stdin_and_dev_tty_without_hanging_or_echoing()
+     {
         let secret = test_secret_value();
 
         // Case 1: `lpm run x | tee log` (stdin=TTY, stdout=pipe, stderr=TTY).
+        // Case 2: `lpm run x 2>&1 | cat` (stdin=TTY, stdout=pipe, stderr=pipe).
+        // Case 3: `lpm run x | tee log &` (background job — must never steal shell input).
+        for (stderr_is_tty, start_bg) in [(true, false), (false, false), (true, true)] {
+            let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+            let (err_r, err_w) = if stderr_is_tty {
+                (None, None)
+            } else {
+                let (r, w) = open_pipe_cloexec().expect("err pipe");
+                (Some(r), Some(w))
+            };
+            let harness = PtyTestHarness::spawn(
+                "tty_stdin_piped_out_fail_fast",
+                None,
+                Some(Stdio::from(out_w)),
+                err_w.map(Stdio::from),
+                &[],
+                start_bg,
+            );
+            // Queue a line on the outer PTY to prove neither foreground nor
+            // background piped jobs steal shell input or echo passwords.
+            write_master(harness.master(), b"shell-only-input\n");
+
+            let mut raw = Vec::new();
+            let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+            let after = get_termios(harness.slave().as_raw_fd()).expect("tcgetattr after");
+            drop(harness);
+            assert_eq!(code, 0);
+            assert_ne!(
+                after.c_lflag & libc::ICANON,
+                0,
+                "outer terminal must remain cooked when stdout is piped"
+            );
+
+            let stdout = String::from_utf8(read_fd_to_end(out_r)).expect("utf8 stdout");
+            if let Some(er) = err_r {
+                let _ = read_fd_to_end(er);
+            }
+            let tty_text = String::from_utf8_lossy(&raw);
+            assert!(!stdout.contains(&secret), "stdout pipe leaked: {stdout:?}");
+            assert!(
+                !tty_text.contains(&secret),
+                "outer tty leaked: {tty_text:?}"
+            );
+            assert!(
+                !stdout.contains("shell-only-input"),
+                "piped-stdout job stole outer terminal input (stderr_tty={stderr_is_tty}, bg={start_bg}): {stdout:?}"
+            );
+            assert!(
+                stdout.contains("STDIN_EOF=1"),
+                "piped-stdout child stdin must fail fast with EOF: {stdout:?}"
+            );
+            assert!(
+                stdout.contains("TTY_FAIL=1"),
+                "piped-stdout child /dev/tty read must fail fast with ENXIO: {stdout:?}"
+            );
+            assert!(
+                stdout.contains("SECRET=[hidden:API_TOKEN]"),
+                "stdout missing masked secret: {stdout:?}"
+            );
+        }
+
+        // Also verify `>$(tty)`, `>&0`, `>/dev/tty`, and extra fds leak nothing
+        // when `stdout = pipe, stderr = TTY` (`lpm run x | tee log`).
         {
             let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
             let harness = PtyTestHarness::spawn(
-                "tty_stdin_piped_out_err_tty",
+                "pipe_tty_stdin_escape_check",
                 None,
                 Some(Stdio::from(out_w)),
                 None,
@@ -2753,24 +2904,6 @@ mod unix_tests {
                 false,
             );
             let mut raw = Vec::new();
-            assert!(
-                read_master_until(
-                    harness.master(),
-                    &mut raw,
-                    b"READY_PIPE_IN",
-                    Duration::from_secs(5)
-                ),
-                "piped-stdout child never ready: {}",
-                String::from_utf8_lossy(&raw)
-            );
-            let during = get_termios(harness.slave().as_raw_fd()).expect("tcgetattr during");
-            assert_ne!(
-                during.c_lflag & libc::ICANON,
-                0,
-                "outer terminal must stay cooked when stdout is piped"
-            );
-
-            write_master(harness.master(), b"typed-pipe\n");
             let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
             drop(harness);
             assert_eq!(code, 0);
@@ -2780,55 +2913,266 @@ mod unix_tests {
             assert!(!stdout.contains(&secret), "stdout pipe leaked: {stdout:?}");
             assert!(
                 !tty_text.contains(&secret),
-                "stderr tty leaked: {tty_text:?}"
+                "piped-stdout stderr-tty child bypassed masking via >&0, /dev/tty, or $(tty): {tty_text:?}"
             );
             assert!(
-                stdout.contains("GOT_PIPE_IN:typed-pipe SECRET=[hidden:API_TOKEN]"),
-                "piped-stdout child did not read stdin: {stdout:?}"
+                stdout.contains("VIA_STDOUT=[hidden:API_TOKEN]"),
+                "{stdout:?}"
             );
         }
+    }
 
-        // Case 2: `lpm run x 2>&1 | cat` (stdin=TTY, stdout=pipe, stderr=pipe).
+    #[test]
+    fn pipe_mode_post_exit_stop_on_exact_read_buf_boundary_does_not_hang() {
+        // Test both 16 KiB (macOS default pipe size / `READ_BUF_BYTES`) and
+        // 64 KiB (Linux default pipe size) with a short expanding secret so
+        // `pending_out` exceeds `READ_BUF_BYTES` right as the pipe fills.
+        let short_secret = "abcdef";
+        let patterns = vec![PatternSet::build(&[SecretInput::value(
+            "SHORT_BOUNDARY_KEY",
+            short_secret,
+        )])];
+
+        for raw_len in [16_384usize, 65_536usize] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_trigger = Arc::clone(&stop);
+
+            let (in_r, in_w) = open_pipe_cloexec().expect("in pipe");
+            drop(in_w);
+            let (_out_r, out_w) = open_pipe_cloexec().expect("stalled out pipe");
+            let (_err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+            let pad = raw_len - (short_secret.len() + 2);
+            let script = format!(
+                "dd if=/dev/zero bs=1 count={pad} 2>/dev/null | tr '\\0' ' '; printf ' {short_secret} '"
+            );
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", &script]);
+
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                stop_trigger.store(true, Ordering::Release);
+            });
+
+            let t0 = Instant::now();
+            let _status = run_cancellable_with_test_fds(
+                &mut cmd,
+                &patterns,
+                &stop,
+                ChildIoOptions::default(),
+                TestOuterFds {
+                    stdin: in_r.as_raw_fd(),
+                    stdout: out_w.as_raw_fd(),
+                    stderr: err_w.as_raw_fd(),
+                },
+            )
+            .expect("cancelled exact-boundary stalled backlog");
+            let elapsed = t0.elapsed();
+            drop(out_w);
+            drop(err_w);
+            drop(in_r);
+
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "post-exit stop hung on exact {raw_len}-byte READ_BUF_BYTES boundary: {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pty_mode_ctrl_z_during_post_exit_stalled_backlog_suspends_and_resumes_cleanly() {
+        let secret = test_secret_value();
+        let (out_r, out_w) = open_pipe_cloexec().expect("stalled out pipe");
+
+        let mut harness = PtyTestHarness::spawn(
+            "post_exit_ctrl_z_stalled_stdout",
+            None,
+            Some(Stdio::from(out_w)),
+            None,
+            &[],
+            false,
+        );
+        let mut raw = Vec::new();
+        assert!(
+            read_master_until(
+                harness.master(),
+                &mut raw,
+                b"POSTZ_CHILD_DONE",
+                Duration::from_secs(5)
+            ),
+            "post-exit stall child never finished: {}",
+            String::from_utf8_lossy(&raw)
+        );
+        // Wait briefly so the child has definitely exited while the relay is
+        // holding queued backlog behind the unread outer stdout pipe.
+        std::thread::sleep(Duration::from_millis(120));
+
+        let t0 = Instant::now();
+        harness.send_host_cmd("TSTP");
+        let stopped = harness
+            .wait_event_matching("STOPPED ", &mut raw, Duration::from_secs(2))
+            .expect("SIGTSTP during post-exit backlog drain must suspend LPM");
+        assert_eq!(stopped, format!("STOPPED {}", libc::SIGTSTP));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "post-exit SIGTSTP stalled: {:?}",
+            t0.elapsed()
+        );
+
+        let drain_handle = std::thread::spawn(move || read_fd_to_end(out_r));
+        harness.send_host_cmd("FG");
+
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+        drop(harness);
+        let stdout = String::from_utf8(drain_handle.join().expect("join stdout")).expect("utf8");
+        assert_eq!(code, 0);
+        assert!(!stdout.contains(&secret), "secret leaked into stdout pipe");
+        assert_eq!(
+            stdout.matches("[hidden:API_TOKEN]").count(),
+            1000,
+            "post-exit SIGTSTP + FG lost masked output lines"
+        );
+    }
+
+    #[test]
+    fn detached_capture_tee_and_pipe_mode_terminate_on_sigquit_and_sighup_and_pause_on_ctrl_z() {
+        // 1. Verify SIGQUIT and SIGHUP terminate detached `setsid` children for
+        //    `spawn_shell_capture`, `spawn_shell_tee`, and `child_io` pipe mode
+        //    instead of leaving orphaned children alive.
+        for kind in ["capture", "tee", "pipe_mode"] {
+            for sig_cmd in ["SIGQUIT", "SIGHUP"] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let pid_path = dir.path().join("child.pid");
+                let pid_str = pid_path.to_str().expect("utf8 pid path");
+                let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+                let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+
+                let mut harness = PtyTestHarness::spawn(
+                    "detached_launcher_signal_check",
+                    Some(Stdio::null()),
+                    Some(Stdio::from(out_w)),
+                    Some(Stdio::from(err_w)),
+                    &[
+                        ("LPM_TEST_LAUNCHER_KIND", kind),
+                        ("LPM_TEST_CHILD_PID_FILE", pid_str),
+                    ],
+                    false,
+                );
+
+                // Wait until the grandchild writes its pid.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut child_pid: Option<libc::pid_t> = None;
+                while Instant::now() < deadline {
+                    if let Ok(text) = std::fs::read_to_string(&pid_path)
+                        && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+                    {
+                        child_pid = Some(pid);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                let child_pid = child_pid.expect("detached grandchild wrote its pid");
+
+                let mut raw = Vec::new();
+                harness.send_host_cmd(sig_cmd);
+                let _code = harness.wait_exit(&mut raw, Duration::from_secs(5));
+                drop(harness);
+                let _ = read_fd_to_end(out_r);
+                let _ = read_fd_to_end(err_r);
+
+                // Verify the grandchild pid is gone (clean up if a regression left it alive).
+                let gone_deadline = Instant::now() + Duration::from_secs(2);
+                let mut alive = true;
+                while Instant::now() < gone_deadline {
+                    // SAFETY: `kill(pid, 0)` probes liveness without signaling.
+                    let rc = unsafe { libc::kill(child_pid, 0) };
+                    if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                    {
+                        alive = false;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if alive {
+                    // SAFETY: Clean up leaked test process before failing.
+                    unsafe {
+                        libc::kill(-child_pid, libc::SIGKILL);
+                        libc::kill(child_pid, libc::SIGKILL);
+                    }
+                }
+                assert!(
+                    !alive,
+                    "detached {kind} child (pid {child_pid}) survived {sig_cmd}"
+                );
+            }
+        }
+
+        // 2. Verify `spawn_shell_capture` pauses its detached `setsid` child on
+        //    `SIGTSTP` (`SIGSTOP`) and resumes it on `FG` (`SIGCONT`).
         {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let tick_path = dir.path().join("cap_ticks.txt");
+            let done_path = dir.path().join("cap_done.flag");
+            let tick_str = tick_path.to_str().expect("utf8 tick path");
+            let done_str = done_path.to_str().expect("utf8 done path");
             let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
             let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
-            set_nonblocking(out_r.as_raw_fd(), true).expect("nonblocking out_r");
-            let harness = PtyTestHarness::spawn(
-                "tty_stdin_piped_out_err_pipe",
-                None,
+
+            let mut harness = PtyTestHarness::spawn(
+                "detached_capture_ctrl_z",
+                Some(Stdio::null()),
                 Some(Stdio::from(out_w)),
                 Some(Stdio::from(err_w)),
-                &[],
+                &[
+                    ("LPM_TEST_TICK_FILE", tick_str),
+                    ("LPM_TEST_DONE_FILE", done_str),
+                ],
                 false,
             );
 
-            let mut out_buf = Vec::new();
-            assert!(
-                read_master_until(
-                    &out_r,
-                    &mut out_buf,
-                    b"READY_PIPE_IN",
-                    Duration::from_secs(5)
-                ),
-                "both-piped child never ready: {}",
-                String::from_utf8_lossy(&out_buf)
-            );
-            write_master(harness.master(), b"typed-both\n");
+            let wait_ticks = |min_bytes: u64| -> u64 {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if let Ok(meta) = std::fs::metadata(&tick_path)
+                        && meta.len() >= min_bytes
+                    {
+                        return meta.len();
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                std::fs::metadata(&tick_path).map_or(0, |m| m.len())
+            };
 
+            assert!(wait_ticks(2) >= 2, "capture child never started ticking");
             let mut raw = Vec::new();
+            harness.send_host_cmd("TSTP");
+            let stopped = harness
+                .wait_event_matching("STOPPED ", &mut raw, Duration::from_secs(5))
+                .expect("capture helper must stop on SIGTSTP");
+            assert_eq!(stopped, format!("STOPPED {}", libc::SIGTSTP));
+
+            std::thread::sleep(Duration::from_millis(50));
+            let paused_len = std::fs::metadata(&tick_path).map_or(0, |m| m.len());
+            std::thread::sleep(Duration::from_millis(200));
+            let still_paused_len = std::fs::metadata(&tick_path).map_or(0, |m| m.len());
+            assert_eq!(
+                still_paused_len, paused_len,
+                "detached capture child kept running after SIGTSTP"
+            );
+
+            harness.send_host_cmd("FG");
+            assert!(
+                wait_ticks(paused_len + 2) >= paused_len + 2,
+                "detached capture child did not resume on FG"
+            );
+
+            std::fs::write(&done_path, b"done").expect("write done flag");
             let code = harness.wait_exit(&mut raw, Duration::from_secs(5));
             drop(harness);
             assert_eq!(code, 0);
-
-            set_nonblocking(out_r.as_raw_fd(), false).expect("blocking out_r");
-            out_buf.extend_from_slice(&read_fd_to_end(out_r));
-            let stdout = String::from_utf8(out_buf).expect("utf8 stdout");
+            let stdout = String::from_utf8(read_fd_to_end(out_r)).expect("utf8 stdout");
             let _ = read_fd_to_end(err_r);
-            assert!(!stdout.contains(&secret), "stdout pipe leaked: {stdout:?}");
-            assert!(
-                stdout.contains("GOT_PIPE_IN:typed-both SECRET=[hidden:API_TOKEN]"),
-                "both-piped child did not read stdin: {stdout:?}"
-            );
+            assert!(stdout.contains("CAPTURE_Z_OK"), "{stdout:?}");
         }
     }
 

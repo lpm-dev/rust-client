@@ -880,7 +880,6 @@ fn start_restart_service(
         }
     };
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    super::isolate_service_process_tree(&mut command);
     crate::shell::strip_inherited_env_hooks(&mut command);
     crate::shell::strip_command_env_keys(&mut command, env.stripped_vault_keys());
     command.envs(env.vars());

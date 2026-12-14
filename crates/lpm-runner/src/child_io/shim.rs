@@ -269,6 +269,11 @@ pub(super) struct ShimStdio {
     pub(super) stderr_pipe_w: RawFd,
     /// Whether the child starts as foreground of the inner PTY.
     pub(super) start_foreground: bool,
+    /// Whether the shim acquires the inner PTY slave as its controlling terminal
+    /// (`TIOCSCTTY`). Disabled for piped-output TTY-stdin runs (`| tee`, `| less`)
+    /// so `/dev/tty` reads fail fast (`ENXIO`) rather than hanging or echoing
+    /// passwords onto the outer terminal.
+    pub(super) attach_ctty: bool,
 }
 
 /// Parent-side handle to the live session-leader shim process.
@@ -471,6 +476,7 @@ impl ShimHandle {
         // Dropping `ctl_w` notifies the shim to tear down if still alive.
         self.ctl_w = None;
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut backoff = Duration::from_micros(50);
         let mut status: libc::c_int = 0;
         loop {
             // SAFETY: Reaping our own direct child pid.
@@ -483,12 +489,18 @@ impl ShimHandle {
                 // SAFETY: Bounded escalation if the shim failed to exit.
                 unsafe {
                     libc::kill(self.shim_pid, libc::SIGKILL);
-                    libc::waitpid(self.shim_pid, &mut status, 0);
+                    loop {
+                        let rc = libc::waitpid(self.shim_pid, &mut status, 0);
+                        if rc >= 0 || raw_errno() != libc::EINTR {
+                            break;
+                        }
+                    }
                 }
                 self.reaped = true;
                 return;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_millis(5));
         }
     }
 }
@@ -624,36 +636,39 @@ unsafe fn shim_main(
             }
         }
 
-        // Become session leader and acquire the inner PTY as controlling terminal.
+        // Become session leader and optionally acquire the inner PTY as
+        // controlling terminal.
         if libc::setsid() < 0 {
             let err = raw_errno();
             let frame = encode_frame(EVT_EXEC_ERROR, err);
             let _ = write_all_raw(evt_w, &frame);
             libc::_exit(127);
         }
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly",
-            target_os = "ios"
-        ))]
-        let tiocsctty = libc::c_ulong::from(libc::TIOCSCTTY);
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly",
-            target_os = "ios"
-        )))]
-        let tiocsctty = libc::TIOCSCTTY;
-        if libc::ioctl(slave_fd, tiocsctty, 0 as libc::c_int) < 0 {
-            let err = raw_errno();
-            let frame = encode_frame(EVT_EXEC_ERROR, err);
-            let _ = write_all_raw(evt_w, &frame);
-            libc::_exit(127);
+        if stdio.attach_ctty {
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly",
+                target_os = "ios"
+            ))]
+            let tiocsctty = libc::c_ulong::from(libc::TIOCSCTTY);
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly",
+                target_os = "ios"
+            )))]
+            let tiocsctty = libc::TIOCSCTTY;
+            if libc::ioctl(slave_fd, tiocsctty, 0 as libc::c_int) < 0 {
+                let err = raw_errno();
+                let frame = encode_frame(EVT_EXEC_ERROR, err);
+                let _ = write_all_raw(evt_w, &frame);
+                libc::_exit(127);
+            }
         }
 
         // Unblock all signals in the shim so `SIGCHLD` is always delivered.
@@ -687,7 +702,7 @@ unsafe fn shim_main(
             // Grandchild: own process group, foreground PTY claim BEFORE execve
             // (while `SIGTTOU` is still ignored), restored signals, wired stdio.
             libc::setpgid(0, 0);
-            if stdio.start_foreground {
+            if stdio.attach_ctty && stdio.start_foreground {
                 let _ = libc::tcsetpgrp(slave_fd, libc::getpid());
             }
 
@@ -791,10 +806,12 @@ unsafe fn shim_main(
         // waiting on `execve` (race-free with grandchild's `setpgid` + `tcsetpgrp`).
         let shim_pid = libc::getpid();
         libc::setpgid(child_pid, child_pid);
-        if stdio.start_foreground {
-            libc::tcsetpgrp(slave_fd, child_pid);
-        } else {
-            libc::tcsetpgrp(slave_fd, shim_pid);
+        if stdio.attach_ctty {
+            if stdio.start_foreground {
+                libc::tcsetpgrp(slave_fd, child_pid);
+            } else {
+                libc::tcsetpgrp(slave_fd, shim_pid);
+            }
         }
 
         libc::close(exec_err_w);
@@ -926,7 +943,15 @@ unsafe fn shim_main(
                         let arg =
                             i32::from_le_bytes([ctl_buf[4], ctl_buf[5], ctl_buf[6], ctl_buf[7]]);
                         ctl_len = 0;
-                        handle_shim_cmd(opcode, arg, child_pid, shim_pid, slave_fd, &mut saved_fg);
+                        handle_shim_cmd(
+                            opcode,
+                            arg,
+                            child_pid,
+                            shim_pid,
+                            slave_fd,
+                            stdio.attach_ctty,
+                            &mut saved_fg,
+                        );
                     }
                 }
             }
@@ -988,31 +1013,36 @@ unsafe fn handle_shim_cmd(
     child_pid: libc::pid_t,
     shim_pid: libc::pid_t,
     slave_fd: RawFd,
+    attach_ctty: bool,
     saved_fg: &mut libc::pid_t,
 ) {
     // SAFETY: All calls are POSIX async-signal-safe syscalls on valid pids/fds.
     unsafe {
         match opcode {
             CMD_FOREGROUND => {
-                let target = if *saved_fg > 0 && *saved_fg != shim_pid {
+                let target = if attach_ctty && *saved_fg > 0 && *saved_fg != shim_pid {
                     *saved_fg
                 } else {
                     child_pid
                 };
-                libc::tcsetpgrp(slave_fd, target);
+                if attach_ctty {
+                    libc::tcsetpgrp(slave_fd, target);
+                }
                 libc::kill(-target, libc::SIGCONT);
                 if target != child_pid {
                     libc::kill(-child_pid, libc::SIGCONT);
                 }
             }
             CMD_BACKGROUND => {
-                let fg = libc::tcgetpgrp(slave_fd);
-                if fg > 0 && fg != shim_pid {
-                    *saved_fg = fg;
+                if attach_ctty {
+                    let fg = libc::tcgetpgrp(slave_fd);
+                    if fg > 0 && fg != shim_pid {
+                        *saved_fg = fg;
+                    }
+                    libc::tcsetpgrp(slave_fd, shim_pid);
                 }
-                libc::tcsetpgrp(slave_fd, shim_pid);
                 if arg != 0 {
-                    let target = if *saved_fg > 0 && *saved_fg != shim_pid {
+                    let target = if attach_ctty && *saved_fg > 0 && *saved_fg != shim_pid {
                         *saved_fg
                     } else {
                         child_pid
@@ -1024,11 +1054,15 @@ unsafe fn handle_shim_cmd(
                 }
             }
             CMD_SIGNAL_FG => {
-                let fg = libc::tcgetpgrp(slave_fd);
-                let target = if fg > 0 && fg != shim_pid {
-                    fg
-                } else if *saved_fg > 0 && *saved_fg != shim_pid {
-                    *saved_fg
+                let target = if attach_ctty {
+                    let fg = libc::tcgetpgrp(slave_fd);
+                    if fg > 0 && fg != shim_pid {
+                        fg
+                    } else if *saved_fg > 0 && *saved_fg != shim_pid {
+                        *saved_fg
+                    } else {
+                        child_pid
+                    }
                 } else {
                     child_pid
                 };

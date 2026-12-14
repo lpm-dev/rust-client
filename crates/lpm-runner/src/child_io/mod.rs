@@ -7,6 +7,15 @@
 //! and stdout/stderr sharing the same underlying file share one pipe to
 //! preserve exact ordering.
 //!
+//! Raw stdin forwarding is enabled when outer stdin is a terminal and every
+//! output is either that same terminal or a regular file / `/dev/null` (so
+//! `lpm run dev`, `> out.log`, `2> err.log`, and `> log 2>&1` all stay fully
+//! interactive and mask `>&0`, `>/dev/tty`, and `>$(tty)`). When stdout or
+//! stderr is a pipe (`| less`, `| tee`), the outer terminal stays cooked so
+//! downstream pagers keep ownership, child stdin is `/dev/null`, and `/dev/tty`
+//! is detached so prompts fail fast rather than hanging, leaking `$(tty)`,
+//! echoing passwords, or stealing shell input in background `&` jobs.
+//!
 //! Contract for callers passing `&mut Command`: `child_io` owns the child's
 //! stdio configuration (`stdin`/`stdout`/`stderr`). On Unix PTY mode the
 //! session-leader shim re-executes via `execve` from `Command`'s program, args,
@@ -148,10 +157,16 @@ impl StopControl<'_> {
     }
 }
 
+#[cfg(unix)]
+pub(crate) use unix::DetachedJobStopGuard;
+
 /// Configures stdin and descriptor hardening on piped child launchers outside
 /// `child_io` (such as cached tee and prefixed runners) when secret masking is
 /// active, taking the zero-overhead inherited-stdin fast path otherwise.
-pub(crate) fn configure_piped_child_hardening(command: &mut Command) -> std::io::Result<()> {
+///
+/// Returns `true` on Unix when the child will be detached into its own
+/// session via `setsid()` so the caller can forward `SIGHUP`/`SIGQUIT`/`SIGTSTP`.
+pub(crate) fn configure_piped_child_hardening(command: &mut Command) -> bool {
     #[cfg(unix)]
     {
         unix::configure_piped_child_hardening(command)
@@ -159,7 +174,7 @@ pub(crate) fn configure_piped_child_hardening(command: &mut Command) -> std::io:
     #[cfg(not(unix))]
     {
         command.stdin(std::process::Stdio::inherit());
-        Ok(())
+        false
     }
 }
 
@@ -168,15 +183,22 @@ pub(crate) fn configure_piped_child_hardening(command: &mut Command) -> std::io:
 /// and orchestrator services). When `own_process_group` is `true`, ensures the
 /// child starts in its own process group (`setsid()` when detaching a
 /// controlling terminal, `process_group(0)` otherwise).
-pub(crate) fn configure_null_stdin_child_hardening(command: &mut Command, own_process_group: bool) {
+///
+/// Returns `true` on Unix when the child will be detached into its own session
+/// via `setsid()`.
+pub(crate) fn configure_null_stdin_child_hardening(
+    command: &mut Command,
+    own_process_group: bool,
+) -> bool {
     #[cfg(unix)]
     {
-        unix::configure_null_stdin_child_hardening(command, own_process_group);
+        unix::configure_null_stdin_child_hardening(command, own_process_group)
     }
     #[cfg(not(unix))]
     {
         let _ = own_process_group;
         command.stdin(std::process::Stdio::null());
+        false
     }
 }
 

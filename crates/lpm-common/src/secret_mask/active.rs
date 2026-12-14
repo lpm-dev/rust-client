@@ -973,4 +973,22 @@ mod tests {
             assert_eq!(masked_bytes.as_ref(), b"[hidden:OUTER]");
         }
     }
+
+    #[test]
+    fn effective_pattern_set_reuses_merged_arc_when_extra_already_registered_among_multiple_sets() {
+        let _serial = lock_active_tests();
+        let set_a = PatternSet::build(&[SecretInput::value("KEY_A", "secret-alpha-1111")]);
+        let set_b = PatternSet::build(&[SecretInput::value("KEY_B", "secret-beta-2222")]);
+
+        let _ga = register_active_patterns(Arc::clone(&set_a));
+        let _gb = register_active_patterns(Arc::clone(&set_b));
+
+        let merged = active_merged_pattern_set();
+        let effective = collect_effective_pattern_sets(Some(&set_a));
+        assert_eq!(effective.len(), 1);
+        assert!(
+            Arc::ptr_eq(&effective[0], &merged),
+            "effective_pattern_set must reuse the pre-merged Arc without rebuilding the NFA"
+        );
+    }
 }

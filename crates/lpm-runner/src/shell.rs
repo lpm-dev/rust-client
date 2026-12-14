@@ -519,7 +519,7 @@ where
     }
     command.env("PATH", cmd.path);
 
-    crate::child_io::configure_null_stdin_child_hardening(&mut command, true);
+    let _ = crate::child_io::configure_null_stdin_child_hardening(&mut command, true);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -931,7 +931,7 @@ pub fn spawn_shell_tee_with_reserved_stdout(
         .current_dir(cmd.cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::child_io::configure_piped_child_hardening(&mut command)?;
+    let detached = crate::child_io::configure_piped_child_hardening(&mut command);
 
     // Scrub credential + runtime-hijack env hooks the parent process
     // inherited. Runs BEFORE project envs so a legitimate
@@ -945,8 +945,8 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     }
     command.env("PATH", cmd.path);
 
-    let signals = crate::execution::ExecutionSignals::new()?;
-    let wait = signals.prepare_wait()?;
+    let signals = crate::execution::ExecutionSignals::new_for_detached(detached)?;
+    let wait = signals.prepare_wait_detached(detached)?;
     let _directory = reach_directory_through_drive(&mut command)?;
     let mut child = crate::env_access::spawn(&mut command)
         .map_err(|e| LpmError::Script(format!("failed to execute '{}': {e}", cmd.command)))?;
@@ -1028,10 +1028,10 @@ pub fn spawn_command_capture(
     display_name: &str,
 ) -> Result<CapturedOutput, LpmError> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    crate::child_io::configure_null_stdin_child_hardening(&mut command, false);
+    let detached = crate::child_io::configure_null_stdin_child_hardening(&mut command, false);
 
-    let signals = crate::execution::ExecutionSignals::new()?;
-    let wait = signals.prepare_wait()?;
+    let signals = crate::execution::ExecutionSignals::new_for_detached(detached)?;
+    let wait = signals.prepare_wait_detached(detached)?;
     let _directory = reach_directory_through_drive(&mut command)?;
     let mut child = crate::env_access::spawn(&mut command)
         .map_err(|e| LpmError::Script(format!("failed to execute '{display_name}': {e}")))?;
@@ -1100,7 +1100,7 @@ pub fn spawn_shell_prefixed(
         .current_dir(cmd.cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::child_io::configure_piped_child_hardening(&mut command)?;
+    let detached = crate::child_io::configure_piped_child_hardening(&mut command);
 
     strip_inherited_env_hooks(&mut command);
     strip_command_env_keys(&mut command, cmd.remove_envs);
@@ -1110,8 +1110,8 @@ pub fn spawn_shell_prefixed(
     }
     command.env("PATH", cmd.path);
 
-    let signals = crate::execution::ExecutionSignals::new()?;
-    let wait = signals.prepare_wait()?;
+    let signals = crate::execution::ExecutionSignals::new_for_detached(detached)?;
+    let wait = signals.prepare_wait_detached(detached)?;
     let _directory = reach_directory_through_drive(&mut command)?;
     let mut child = crate::env_access::spawn(&mut command)
         .map_err(|e| LpmError::Script(format!("failed to execute '{}': {e}", cmd.command)))?;
