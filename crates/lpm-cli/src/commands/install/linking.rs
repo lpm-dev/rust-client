@@ -102,7 +102,7 @@ pub(super) fn local_source_sri_for_target(target: &LinkTarget) -> String {
 /// performed.
 pub(super) async fn populate_local_folder_objects(
     project_dir: &Path,
-    link_targets: &[LinkTarget],
+    link_targets: &[Arc<LinkTarget>],
     store_v2: &Arc<lpm_store::v2::Store>,
 ) -> Result<u64, LpmError> {
     let coordinator = super::workspace_materialization::current();
@@ -205,7 +205,7 @@ fn local_directory_sri(
 /// sha256 would name other entries than the links after the fetch look for.
 pub(super) fn stored_integrities_known(
     packages: &[InstallPackage],
-    link_targets: &[LinkTarget],
+    link_targets: &[Arc<LinkTarget>],
 ) -> bool {
     packages.iter().zip(link_targets).all(|(package, target)| {
         target.materialization.is_local_directory()
@@ -218,8 +218,9 @@ pub(super) fn stored_integrities_known(
 
 /// Whether `sri` is the one a fetched package's object is stored under.
 pub(super) fn names_stored_object(sri: &str) -> bool {
-    lpm_common::integrity::Integrity::parse(sri)
-        .is_ok_and(|integrity| integrity.algorithm == lpm_common::integrity::HashAlgorithm::Sha512)
+    let mut scratch = [0u8; 64];
+    lpm_common::integrity::Integrity::decode_into(sri, &mut scratch)
+        .is_some_and(|(algorithm, _)| algorithm == lpm_common::integrity::HashAlgorithm::Sha512)
 }
 
 /// The integrity the store keeps a package's object under, by package
@@ -254,7 +255,7 @@ pub(super) fn checked_pins_in_store(
 
 pub(super) fn build_v2_targets(
     packages: &[InstallPackage],
-    link_targets: &[LinkTarget],
+    link_targets: &[Arc<LinkTarget>],
 ) -> Result<Vec<lpm_linker::v2::V2Target>, LpmError> {
     if packages.len() != link_targets.len() {
         return Err(LpmError::Internal(format!(
@@ -293,7 +294,7 @@ pub(super) fn build_v2_targets(
         })?;
         v2_targets.push(lpm_linker::v2::V2Target {
             instance_id,
-            target: Arc::new(target.clone()),
+            target: Arc::clone(target),
             dependency_targets: package.dependency_targets.clone(),
             peer_targets: package.peer_targets.clone(),
             source_sri: sri,
@@ -432,7 +433,7 @@ pub(super) fn build_materialized_baseline_index(
 pub(super) fn refresh_links_after_patches(
     project_dir: &Path,
     packages: &[InstallPackage],
-    targets: &[LinkTarget],
+    targets: &[Arc<LinkTarget>],
     store: &lpm_store::v2::Store,
     linker_mode: lpm_linker::LinkerMode,
     compatibility_bin_names: &[String],
@@ -468,7 +469,7 @@ pub(super) fn refresh_links_after_patches(
 pub(super) fn relink_bins_after_lifecycle_build(
     project_dir: &Path,
     packages: &[InstallPackage],
-    link_targets: &[LinkTarget],
+    link_targets: &[Arc<LinkTarget>],
     linker_mode: lpm_linker::LinkerMode,
     lpm_root: &lpm_common::LpmRoot,
     object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
@@ -492,15 +493,16 @@ pub(super) fn relink_bins_after_lifecycle_build(
             compatibility_bin_names,
         )?
     } else {
+        let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
         match linker_mode {
             lpm_linker::LinkerMode::Hoisted => lpm_linker::link_packages_hoisted(
                 project_dir,
-                link_targets,
+                &v1_targets,
                 false,
                 self_package_name,
             )?,
             lpm_linker::LinkerMode::Isolated => {
-                lpm_linker::link_packages(project_dir, link_targets, false, self_package_name)?
+                lpm_linker::link_packages(project_dir, &v1_targets, false, self_package_name)?
             }
         }
     };
@@ -512,7 +514,7 @@ pub(super) struct OnlineLinkPhaseInput<'a> {
     pub(super) project_dir: &'a Path,
     pub(super) package_name: Option<&'a str>,
     pub(super) packages: &'a [InstallPackage],
-    pub(super) link_targets: &'a [LinkTarget],
+    pub(super) link_targets: &'a [Arc<LinkTarget>],
     pub(super) event_driven_link: bool,
     pub(super) event_link_handles: Vec<LinkHandle>,
     pub(super) v2_mode: bool,
@@ -647,7 +649,8 @@ pub(super) async fn run_online_link_phase(
             symlinked_count += result.symlinks_created;
         }
 
-        let finalize = lpm_linker::link_finalize(project_dir, link_targets, package_name)?;
+        let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
+        let finalize = lpm_linker::link_finalize(project_dir, &v1_targets, package_name)?;
         symlinked_count += finalize.symlinks_created;
 
         LinkResult {
@@ -660,7 +663,6 @@ pub(super) async fn run_online_link_phase(
         }
     } else if v2_mode {
         let store_v2 = store_v2.expect("v2_mode implies virtual-store store handle is available");
-        let v2_targets = build_v2_targets(packages, link_targets)?;
 
         if v2_event_driven {
             let plan = v2_plan.expect("v2_event_driven implies v2_plan is Some");
@@ -695,6 +697,7 @@ pub(super) async fn run_online_link_phase(
                 materialized: prepared.materialized,
             }
         } else {
+            let v2_targets = build_v2_targets(packages, link_targets)?;
             lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
                 project_dir,
                 v2_targets,
@@ -705,12 +708,13 @@ pub(super) async fn run_online_link_phase(
             )?
         }
     } else {
+        let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
         match linker_mode {
             lpm_linker::LinkerMode::Hoisted => {
-                lpm_linker::link_packages_hoisted(project_dir, link_targets, force, package_name)?
+                lpm_linker::link_packages_hoisted(project_dir, &v1_targets, force, package_name)?
             }
             lpm_linker::LinkerMode::Isolated => {
-                lpm_linker::link_packages(project_dir, link_targets, force, package_name)?
+                lpm_linker::link_packages(project_dir, &v1_targets, force, package_name)?
             }
         }
     };
@@ -811,20 +815,32 @@ pub(super) async fn run_link_and_finish(
     let linked_member_dirs = workspace::linked_member_dirs_for_packages(project_dir, &packages);
     let virtual_store = store_version.uses_virtual_store();
     let mut graph_linked_members = Vec::new();
-    let link_targets: Vec<LinkTarget> = packages
+    let link_targets: Vec<Arc<LinkTarget>> = packages
         .iter()
-        .map(|p| -> Result<LinkTarget, LpmError> {
+        .map(|p| -> Result<Arc<LinkTarget>, LpmError> {
             let linked_member_dir = p.linked_member_dir(project_dir, &linked_member_dirs);
             let materialization =
                 p.link_materialization(linked_member_dir.is_some(), virtual_store);
             graph_linked_members.extend(linked_member_dir);
-            // Typed-error path for the source-aware store path. See
-            // `run_with_options` for the same conversion in the
-            // cold-resolve link batch.
-            Ok(LinkTarget {
+            let store_path = if virtual_store
+                && matches!(materialization, lpm_linker::Materialization::CasBacked)
+                && matches!(p.source_kind(), Ok(lpm_lockfile::Source::Registry { .. }))
+            {
+                PathBuf::new()
+            } else {
+                p.store_path_or_err(&store, project_dir, None)?
+            };
+            let patch_fingerprint = (!patch_fingerprints.is_empty())
+                .then(|| {
+                    patch_fingerprints
+                        .get(&(p.name.clone(), p.version.clone()))
+                        .cloned()
+                })
+                .flatten();
+            Ok(Arc::new(LinkTarget {
                 name: p.name.clone(),
                 version: p.version.clone(),
-                store_path: p.store_path_or_err(&store, project_dir, None)?,
+                store_path,
                 dependencies: link_dependencies_for_package(p, &source_index)?,
                 aliases: p.aliases.clone(),
                 is_direct: p.is_direct,
@@ -832,10 +848,8 @@ pub(super) async fn run_link_and_finish(
                 wrapper_id: p.wrapper_id_for_source(),
                 materialization,
                 peers: p.peers.clone(),
-                patch_fingerprint: patch_fingerprints
-                    .get(&(p.name.clone(), p.version.clone()))
-                    .cloned(),
-            })
+                patch_fingerprint,
+            }))
         })
         .collect::<Result<_, _>>()?;
     workspace::note_graph_linked_members(graph_linked_members);
@@ -862,15 +876,16 @@ pub(super) async fn run_link_and_finish(
             pkg.name.as_deref(),
         )?
     } else {
+        let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
         match linker_mode {
             lpm_linker::LinkerMode::Hoisted => lpm_linker::link_packages_hoisted(
                 project_dir,
-                &link_targets,
+                &v1_targets,
                 force,
                 pkg.name.as_deref(),
             )?,
             lpm_linker::LinkerMode::Isolated => {
-                lpm_linker::link_packages(project_dir, &link_targets, force, pkg.name.as_deref())?
+                lpm_linker::link_packages(project_dir, &v1_targets, force, pkg.name.as_deref())?
             }
         }
     };

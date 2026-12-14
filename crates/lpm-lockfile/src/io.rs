@@ -6,14 +6,20 @@ use crate::{
     ValidatedLockfile,
 };
 
-fn read_authoritative_toml(path: &Path) -> Result<String, LockfileError> {
-    lpm_common::read_text_file_capped(path, TOML_LOCKFILE_SIZE_CAP_BYTES).map_err(|error| {
-        LockfileError::Read {
+fn read_authoritative_toml_with_metadata(
+    path: &Path,
+) -> Result<(String, std::fs::Metadata), LockfileError> {
+    lpm_common::read_text_file_capped_with_metadata(path, TOML_LOCKFILE_SIZE_CAP_BYTES).map_err(
+        |error| LockfileError::Read {
             path: error.path().to_path_buf(),
             kind: error.kind(),
             message: error.to_string(),
-        }
-    })
+        },
+    )
+}
+
+fn read_authoritative_toml(path: &Path) -> Result<String, LockfileError> {
+    read_authoritative_toml_with_metadata(path).map(|(content, _)| content)
 }
 
 impl ValidatedLockfile {
@@ -26,8 +32,7 @@ impl ValidatedLockfile {
 
     /// Read and validate the authoritative TOML lockfile from disk.
     pub fn read_fast(toml_path: &Path) -> Result<Self, LockfileError> {
-        let content = read_authoritative_toml(toml_path)?;
-        Self::from_toml(&content)
+        Lockfile::read_shared(toml_path).map(Self)
     }
 }
 
@@ -87,7 +92,7 @@ impl Lockfile {
     pub fn read_project_view_with_path(
         project_dir: &Path,
     ) -> Result<ProjectLockfileView, LockfileError> {
-        let selected = read_project_document(project_view_root(project_dir))?;
+        let selected = read_project_document_shared(project_view_root(project_dir))?;
         let lockfile = if selected.importer == "." {
             Lockfile::root_importer_from_shared(selected.lockfile.0)?
         } else {
@@ -109,7 +114,7 @@ impl Lockfile {
     /// [`Self::read_project_view`] without a workspace member's package rows,
     /// for callers that read only its importer metadata and root records.
     pub fn read_project_metadata_view(project_dir: &Path) -> Result<Self, LockfileError> {
-        let selected = read_project_document(project_view_root(project_dir))?;
+        let selected = read_project_document_shared(project_view_root(project_dir))?;
         let lockfile = selected.lockfile.as_lockfile();
         if selected.importer == "."
             && lockfile.has_workspace_projections()
@@ -133,7 +138,7 @@ impl Lockfile {
                 ancestor.join("package.json").is_file() || ancestor.join(LOCKFILE_NAME).exists()
             })
             .unwrap_or(project_dir);
-        read_project_document(project_root)
+        read_project_document_shared(project_root)
             .map(|selected| Arc::unwrap_or_clone(selected.lockfile.0))
     }
 
@@ -151,7 +156,7 @@ impl Lockfile {
                 .find(|ancestor| ancestor.join("package.json").is_file())
                 .unwrap_or(project_dir)
         };
-        match read_project_document(project_root) {
+        match read_project_document_shared(project_root) {
             Ok(selected) => {
                 let mut owner = Arc::unwrap_or_clone(selected.lockfile.0);
                 owner.replace_importer(&selected.importer, lockfile)?;
@@ -246,7 +251,21 @@ impl Lockfile {
 
     /// Read and validate the authoritative TOML lockfile, sharing the parsed value.
     pub fn read_shared(toml_path: &Path) -> Result<Arc<Self>, LockfileError> {
-        Self::from_toml_shared(&read_authoritative_toml(toml_path)?)
+        if let Some(lockfile) = crate::parse_cache::lookup_path_shared(toml_path) {
+            return Ok(lockfile);
+        }
+        #[cfg(not(unix))]
+        let before_stamp = crate::parse_cache::capture_path_stamp(toml_path);
+        let (content, metadata) = read_authoritative_toml_with_metadata(toml_path)?;
+        let lockfile = Self::from_toml_shared(&content)?;
+        #[cfg(unix)]
+        crate::parse_cache::record_path_shared_with_metadata(&metadata, &lockfile);
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            crate::parse_cache::record_path_shared_from_path(toml_path, before_stamp, &lockfile);
+        }
+        Ok(lockfile)
     }
 
     pub(crate) fn parse_uncached(input: &str) -> Result<Self, LockfileError> {
@@ -420,13 +439,6 @@ pub fn remove_obsolete_binary_lockfile(toml_path: &Path) -> Result<(), LockfileE
     }
 }
 
-struct ProjectDocument {
-    path: PathBuf,
-    importer: String,
-    lockfile: ValidatedLockfile,
-    content: String,
-}
-
 fn locate_project_document(project_root: &Path) -> Result<PathBuf, LockfileError> {
     let mut local: Option<Result<PathBuf, LockfileError>> = None;
     for root in project_root.ancestors() {
@@ -490,20 +502,39 @@ fn project_view_root(project_dir: &Path) -> &Path {
     }
 }
 
-fn read_project_document(project_root: &Path) -> Result<ProjectDocument, LockfileError> {
+struct ProjectDocument<C = String> {
+    path: PathBuf,
+    importer: String,
+    lockfile: ValidatedLockfile,
+    content: C,
+}
+
+fn read_project_document(project_root: &Path) -> Result<ProjectDocument<String>, LockfileError> {
+    read_project_document_with(project_root, |path| {
+        let content = read_authoritative_toml(path)?;
+        let lockfile = ValidatedLockfile::from_toml(&content)?;
+        Ok((content, lockfile))
+    })
+}
+
+fn read_project_document_shared(project_root: &Path) -> Result<ProjectDocument<()>, LockfileError> {
+    read_project_document_with(project_root, |path| {
+        ValidatedLockfile::read_fast(path).map(|lockfile| ((), lockfile))
+    })
+}
+
+fn read_project_document_with<C>(
+    project_root: &Path,
+    mut load: impl FnMut(&Path) -> Result<(C, ValidatedLockfile), LockfileError>,
+) -> Result<ProjectDocument<C>, LockfileError> {
     let mut local = None;
     for root in project_root.ancestors() {
         let path = root.join(LOCKFILE_NAME);
         if !path.exists() {
             continue;
         }
-        let read = || {
-            let content = read_authoritative_toml(&path)?;
-            let lockfile = ValidatedLockfile::from_toml(&content)?;
-            Ok::<_, LockfileError>((content, lockfile))
-        };
         if root == project_root {
-            local = Some(read().map(|(content, lockfile)| ProjectDocument {
+            local = Some(load(&path).map(|(content, lockfile)| ProjectDocument {
                 path,
                 importer: ".".into(),
                 lockfile,
@@ -511,7 +542,7 @@ fn read_project_document(project_root: &Path) -> Result<ProjectDocument, Lockfil
             }));
             continue;
         }
-        let (content, lockfile) = match read() {
+        let (content, lockfile) = match load(&path) {
             Ok(document) => document,
             Err(error) => {
                 if local.is_some() {

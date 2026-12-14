@@ -76,6 +76,31 @@ impl Integrity {
         Ok(Integrity { algorithm, hash })
     }
 
+    /// Parse an SRI string directly into a caller-supplied 64-byte stack buffer
+    /// without allocating. Returns `(algorithm, digest_len)` on success.
+    pub fn decode_into(input: &str, out: &mut [u8; 64]) -> Option<(HashAlgorithm, usize)> {
+        let (algo_str, hash_b64) = input.split_once('-')?;
+        let algorithm = match algo_str {
+            "sha1" => HashAlgorithm::Sha1,
+            "sha256" => HashAlgorithm::Sha256,
+            "sha512" => HashAlgorithm::Sha512,
+            _ => return None,
+        };
+        let expected = algorithm.digest_len();
+        // Base64 encoding expands every 3 bytes to 4 characters; reject inputs
+        // that cannot decode into at most 64 bytes before touching the buffer.
+        if hash_b64.len() > 96 {
+            return None;
+        }
+        let mut scratch = [0u8; 72];
+        let written = BASE64.decode_slice(hash_b64, &mut scratch).ok()?;
+        if written != expected {
+            return None;
+        }
+        out[..written].copy_from_slice(&scratch[..written]);
+        Some((algorithm, written))
+    }
+
     /// Compute integrity hash from raw bytes.
     pub fn from_bytes(algorithm: HashAlgorithm, data: &[u8]) -> Self {
         let mut hasher = IntegrityHasher::new(algorithm);
@@ -574,5 +599,34 @@ mod tests {
         assert!(!contradict(&sha512(b"archive"), &sha1(b"another")));
         assert!(contradict("sha512-one", "sha512-two"));
         assert!(!contradict("sha512-one", "sha512-one"));
+    }
+
+    #[test]
+    fn decode_into_matches_parse_for_valid_and_invalid_sri() {
+        for algo in [HashAlgorithm::Sha1, HashAlgorithm::Sha256, HashAlgorithm::Sha512] {
+            let sri = Integrity::from_bytes(algo, b"decode-into-payload");
+            let formatted = sri.to_string();
+            let mut out = [0u8; 64];
+            let (decoded_algo, len) = Integrity::decode_into(&formatted, &mut out)
+                .expect("valid SRI should decode without allocating");
+            assert_eq!(decoded_algo, algo);
+            assert_eq!(&out[..len], sri.hash.as_slice());
+        }
+
+        let mut out = [0u8; 64];
+        for invalid in [
+            "",
+            "sha512",
+            "md5-AAAA",
+            "sha256-not!base64",
+            "sha256-AAAA",
+            &format!("sha512-{}", "A".repeat(120)),
+        ] {
+            assert!(Integrity::parse(invalid).is_err(), "expected parse err for {invalid}");
+            assert!(
+                Integrity::decode_into(invalid, &mut out).is_none(),
+                "expected decode_into None for {invalid}"
+            );
+        }
     }
 }

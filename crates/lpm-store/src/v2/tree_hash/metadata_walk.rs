@@ -43,17 +43,18 @@ pub(super) enum MetadataReader {
 }
 
 #[cfg(target_os = "macos")]
-const BULK_METADATA_BUFFER_LEN: usize = 64 * 1024;
+const BULK_METADATA_BUFFER_LEN: usize = 16 * 1024;
 
 #[cfg(target_os = "macos")]
-thread_local! {
-    static BULK_METADATA_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+const MAX_POOLED_BULK_BUFFERS: usize = 4;
+
+#[cfg(target_os = "macos")]
+static BULK_METADATA_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
 struct ReaderBuffer {
     bytes: Vec<u8>,
     #[cfg(target_os = "macos")]
-    return_to_tls: bool,
+    return_to_pool: bool,
 }
 
 impl ReaderBuffer {
@@ -61,25 +62,23 @@ impl ReaderBuffer {
         match reader {
             #[cfg(target_os = "macos")]
             MetadataReader::Bulk => {
-                let mut bytes = BULK_METADATA_SCRATCH
-                    .try_with(|cell| {
-                        cell.try_borrow_mut()
-                            .map(|mut buf| std::mem::take(&mut *buf))
-                            .unwrap_or_default()
-                    })
+                let mut bytes = BULK_METADATA_POOL
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop()
                     .unwrap_or_default();
                 if bytes.len() < BULK_METADATA_BUFFER_LEN {
                     bytes.resize(BULK_METADATA_BUFFER_LEN, 0);
                 }
                 Self {
                     bytes,
-                    return_to_tls: true,
+                    return_to_pool: true,
                 }
             }
             MetadataReader::Portable => Self {
                 bytes: Vec::new(),
                 #[cfg(target_os = "macos")]
-                return_to_tls: false,
+                return_to_pool: false,
             },
         }
     }
@@ -88,15 +87,14 @@ impl ReaderBuffer {
 impl Drop for ReaderBuffer {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
-        if self.return_to_tls && !self.bytes.is_empty() {
+        if self.return_to_pool && self.bytes.len() >= BULK_METADATA_BUFFER_LEN {
             let bytes = std::mem::take(&mut self.bytes);
-            let _ = BULK_METADATA_SCRATCH.try_with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut()
-                    && slot.capacity() < bytes.capacity()
-                {
-                    *slot = bytes;
-                }
-            });
+            let mut pool = BULK_METADATA_POOL
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if pool.len() < MAX_POOLED_BULK_BUFFERS {
+                pool.push(bytes);
+            }
         }
     }
 }
@@ -150,7 +148,7 @@ impl MetadataReader {
 enum CollectedKind {
     Directory(usize),
     File,
-    Symlink(Result<Vec<u8>, LpmError>),
+    Symlink(Box<Result<Vec<u8>, LpmError>>),
     Unsupported,
 }
 
@@ -160,8 +158,7 @@ struct CollectedEntry {
 }
 
 struct CollectedDir {
-    path: PathBuf,
-    entries: Result<Vec<CollectedEntry>, LpmError>,
+    entries: Result<Vec<CollectedEntry>, Box<LpmError>>,
 }
 
 struct PendingDir {
@@ -178,7 +175,7 @@ struct WalkState {
 struct Walk<'a> {
     root: &'a Path,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    root_fd: Option<std::os::fd::OwnedFd>,
+    root_fd: Option<std::os::fd::BorrowedFd<'a>>,
     reader: MetadataReader,
     state: Mutex<WalkState>,
     changed: Condvar,
@@ -206,14 +203,14 @@ impl Walk<'_> {
         }
     }
 
-    /// Read one directory and publish it; returns the number of waiting directories.
-    fn process(&self, dir: PendingDir, buffer: &mut [u8]) -> usize {
+    /// Read one directory and publish it.
+    fn process(&self, dir: PendingDir, buffer: &mut [u8]) {
         let read = self
             .reader
             .read(
                 self.root,
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                self.root_fd.as_ref().map(std::os::fd::AsFd::as_fd),
+                self.root_fd,
                 &dir.path,
                 buffer,
             )
@@ -224,15 +221,16 @@ impl Walk<'_> {
                         let kind = match entry.kind {
                             ObjectTreeEntryKind::Directory => CollectedKind::Directory(usize::MAX),
                             ObjectTreeEntryKind::File => CollectedKind::File,
-                            ObjectTreeEntryKind::Symlink => CollectedKind::Symlink(
+                            ObjectTreeEntryKind::Symlink => CollectedKind::Symlink(Box::new(
                                 read_symlink_target(&dir.path.join(&entry.name)),
-                            ),
+                            )),
                             ObjectTreeEntryKind::Unsupported => CollectedKind::Unsupported,
                         };
                         CollectedEntry { entry, kind }
                     })
                     .collect::<Vec<_>>()
-            });
+            })
+            .map_err(Box::new);
 
         let mut state = self.lock();
         let entries = read.map(|mut entries| {
@@ -248,15 +246,10 @@ impl Walk<'_> {
             }
             entries
         });
-        state.dirs[dir.id] = Some(CollectedDir {
-            path: dir.path,
-            entries,
-        });
+        state.dirs[dir.id] = Some(CollectedDir { entries });
         state.active -= 1;
-        let pending = state.pending.len();
         drop(state);
         self.changed.notify_all();
-        pending
     }
 
     fn work(&self) {
@@ -279,16 +272,243 @@ fn read_symlink_target(path: &Path) -> Result<Vec<u8>, LpmError> {
     Ok(bytes)
 }
 
-struct Collected {
-    dirs: Vec<Option<CollectedDir>>,
-    helpers: usize,
+fn unsupported_entry_error(path: &Path) -> LpmError {
+    LpmError::Store(format!(
+        "unsupported virtual-store object entry type at {}",
+        path.display()
+    ))
 }
 
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos")),
-    allow(clippy::unnecessary_wraps)
-)]
-fn collect(root: &Path, reader: MetadataReader) -> Result<Collected, LpmError> {
+fn acquire_helper_slots(helper_cap: usize) -> Vec<HelperSlot> {
+    let mut slots = Vec::new();
+    for _ in 0..helper_cap {
+        let Some(slot) = HelperSlot::try_acquire(helper_cap) else {
+            break;
+        };
+        slots.push(slot);
+    }
+    slots
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_subdirs_parallel(
+    root: &Path,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] root_fd: Option<
+        std::os::fd::BorrowedFd<'_>,
+    >,
+    reader: MetadataReader,
+    parent_path: &Path,
+    entries: &[ObjectTreeEntry],
+    subdir_count: usize,
+    buffer: &mut [u8],
+    helper_slots: Vec<HelperSlot>,
+) -> (Vec<Option<CollectedDir>>, usize) {
+    let mut pending = Vec::with_capacity(subdir_count);
+    let mut dirs = Vec::with_capacity(subdir_count);
+    for entry in entries {
+        if entry.kind == ObjectTreeEntryKind::Directory {
+            let id = dirs.len();
+            dirs.push(None);
+            pending.push(PendingDir {
+                id,
+                path: parent_path.join(&entry.name),
+            });
+        }
+    }
+    let walk = Walk {
+        root,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        root_fd,
+        reader,
+        state: Mutex::new(WalkState {
+            pending,
+            active: 0,
+            dirs,
+        }),
+        changed: Condvar::new(),
+    };
+    let mut helpers = 0;
+    std::thread::scope(|scope| {
+        for slot in helper_slots {
+            // A failed spawn drops `slot` and leaves the remaining reads on active threads.
+            if std::thread::Builder::new()
+                .name("lpm-tree-walk".to_owned())
+                .spawn_scoped(scope, || {
+                    let _slot = slot;
+                    walk.work();
+                })
+                .is_ok()
+            {
+                helpers += 1;
+            }
+        }
+        while let Some(dir) = walk.next_dir() {
+            walk.process(dir, buffer);
+        }
+    });
+    let dirs = walk
+        .state
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .dirs;
+    (dirs, helpers)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_dir_streaming(
+    root: &Path,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] root_fd: Option<
+        std::os::fd::BorrowedFd<'_>,
+    >,
+    reader: MetadataReader,
+    current_path: &mut PathBuf,
+    relative: &mut Vec<u8>,
+    buffer: &mut [u8],
+    helper_cap: usize,
+    helpers_used: &mut usize,
+    hasher: &mut TreeMetadataHasher,
+) -> Result<(), LpmError> {
+    let entries = reader.read(
+        root,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        root_fd,
+        current_path,
+        buffer,
+    )?;
+    let subdir_count = entries
+        .iter()
+        .filter(|entry| entry.kind == ObjectTreeEntryKind::Directory)
+        .count();
+    if subdir_count >= HELPER_START_PENDING_DIRS && helper_cap > 0 {
+        let helper_slots = acquire_helper_slots(helper_cap);
+        if !helper_slots.is_empty() {
+            let (mut dirs, helpers) = collect_subdirs_parallel(
+                root,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                root_fd,
+                reader,
+                current_path,
+                &entries,
+                subdir_count,
+                buffer,
+                helper_slots,
+            );
+            *helpers_used += helpers;
+            let mut next_subdir_id = 0usize;
+            for entry in entries {
+                let relative_len = relative.len();
+                if relative_len != 0 {
+                    relative.push(b'/');
+                }
+                push_os_str_bytes(relative, &entry.name);
+                let result = match entry.kind {
+                    ObjectTreeEntryKind::Directory => {
+                        let child_id = next_subdir_id;
+                        next_subdir_id += 1;
+                        hasher.update_record(b"dir", relative, &entry, &[]);
+                        current_path.push(&entry.name);
+                        let res = hash_collected(
+                            &mut dirs,
+                            child_id,
+                            reader,
+                            current_path,
+                            relative,
+                            hasher,
+                        );
+                        current_path.pop();
+                        res
+                    }
+                    ObjectTreeEntryKind::File => {
+                        hasher.update_record(b"file", relative, &entry, &[]);
+                        Ok(())
+                    }
+                    ObjectTreeEntryKind::Symlink => {
+                        current_path.push(&entry.name);
+                        let target = read_symlink_target(current_path);
+                        current_path.pop();
+                        target.map(|target| {
+                            hasher.update_fields(
+                                b"symlink",
+                                relative,
+                                entry.mode,
+                                reader.symlink_len(&entry, &target),
+                                entry.modified_time_nanos,
+                                entry.change_time_nanos,
+                                &target,
+                            );
+                        })
+                    }
+                    ObjectTreeEntryKind::Unsupported => {
+                        Err(unsupported_entry_error(&current_path.join(&entry.name)))
+                    }
+                };
+                relative.truncate(relative_len);
+                result?;
+            }
+            return Ok(());
+        }
+    }
+
+    for entry in entries {
+        let relative_len = relative.len();
+        if relative_len != 0 {
+            relative.push(b'/');
+        }
+        push_os_str_bytes(relative, &entry.name);
+        let result = match entry.kind {
+            ObjectTreeEntryKind::Directory => {
+                hasher.update_record(b"dir", relative, &entry, &[]);
+                current_path.push(&entry.name);
+                let res = walk_dir_streaming(
+                    root,
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    root_fd,
+                    reader,
+                    current_path,
+                    relative,
+                    buffer,
+                    helper_cap,
+                    helpers_used,
+                    hasher,
+                );
+                current_path.pop();
+                res
+            }
+            ObjectTreeEntryKind::File => {
+                hasher.update_record(b"file", relative, &entry, &[]);
+                Ok(())
+            }
+            ObjectTreeEntryKind::Symlink => {
+                current_path.push(&entry.name);
+                let target = read_symlink_target(current_path);
+                current_path.pop();
+                target.map(|target| {
+                    hasher.update_fields(
+                        b"symlink",
+                        relative,
+                        entry.mode,
+                        reader.symlink_len(&entry, &target),
+                        entry.modified_time_nanos,
+                        entry.change_time_nanos,
+                        &target,
+                    );
+                })
+            }
+            ObjectTreeEntryKind::Unsupported => {
+                Err(unsupported_entry_error(&current_path.join(&entry.name)))
+            }
+        };
+        relative.truncate(relative_len);
+        result?;
+    }
+    Ok(())
+}
+
+fn walk_and_hash(
+    root: &Path,
+    reader: MetadataReader,
+    hasher: &mut TreeMetadataHasher,
+) -> Result<usize, LpmError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let root_fd = has_persistent_root_fd_headroom()
         .then(|| open_root_dir_fd(root).ok())
@@ -296,76 +516,45 @@ fn collect(root: &Path, reader: MetadataReader) -> Result<Collected, LpmError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let root_identity =
         dir_identity_before_walk(root, root_fd.as_ref().map(std::os::fd::AsFd::as_fd));
-    let walk = Walk {
-        root,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        root_fd,
-        reader,
-        state: Mutex::new(WalkState {
-            pending: vec![PendingDir {
-                id: 0,
-                path: root.to_path_buf(),
-            }],
-            active: 0,
-            dirs: vec![None],
-        }),
-        changed: Condvar::new(),
-    };
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     run_after_root_open_hook(root);
     let helper_cap = lpm_common::resources::default_tree_walk_helper_cap(
         lpm_common::resources::effective_cpu_count(),
     );
-    let mut helpers = 0;
-    let mut helpers_requested = false;
-    std::thread::scope(|scope| {
-        let mut buffer = reader.buffer();
-        while let Some(dir) = walk.next_dir() {
-            let pending = walk.process(dir, &mut buffer.bytes);
-            if !helpers_requested && pending >= HELPER_START_PENDING_DIRS {
-                helpers_requested = true;
-                for _ in 0..helper_cap {
-                    let Some(slot) = HelperSlot::try_acquire(helper_cap) else {
-                        break;
-                    };
-                    // A failed spawn drops `slot` and leaves the remaining reads on active threads.
-                    if std::thread::Builder::new()
-                        .name("lpm-tree-walk".to_owned())
-                        .spawn_scoped(scope, || {
-                            let _slot = slot;
-                            walk.work();
-                        })
-                        .is_ok()
-                    {
-                        helpers += 1;
-                    }
-                }
-            }
-        }
-    });
+    let mut buffer = reader.buffer();
+    let mut current_path = root.to_path_buf();
+    let mut relative = Vec::with_capacity(128);
+    let mut helpers_used = 0usize;
+    let walk_result = walk_dir_streaming(
+        root,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        root_fd.as_ref().map(std::os::fd::AsFd::as_fd),
+        reader,
+        &mut current_path,
+        &mut relative,
+        &mut buffer.bytes,
+        helper_cap,
+        &mut helpers_used,
+        hasher,
+    );
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     verify_root_identity_after_walk(root, root_identity)?;
-    Ok(Collected {
-        dirs: walk
-            .state
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
-            .dirs,
-        helpers,
-    })
+    walk_result?;
+    Ok(helpers_used)
 }
 
 fn hash_collected(
     dirs: &mut [Option<CollectedDir>],
     id: usize,
     reader: MetadataReader,
+    current_path: &mut PathBuf,
     relative: &mut Vec<u8>,
     hasher: &mut TreeMetadataHasher,
 ) -> Result<(), LpmError> {
     let dir = dirs.get_mut(id).and_then(Option::take).ok_or_else(|| {
         LpmError::Store("virtual-store metadata walk lost a discovered directory".to_owned())
     })?;
-    for collected in dir.entries? {
+    for collected in dir.entries.map_err(|err| *err)? {
         let relative_len = relative.len();
         if relative_len != 0 {
             relative.push(b'/');
@@ -375,13 +564,16 @@ fn hash_collected(
         let result = match collected.kind {
             CollectedKind::Directory(child) => {
                 hasher.update_record(b"dir", relative, entry, &[]);
-                hash_collected(dirs, child, reader, relative, hasher)
+                current_path.push(&entry.name);
+                let res = hash_collected(dirs, child, reader, current_path, relative, hasher);
+                current_path.pop();
+                res
             }
             CollectedKind::File => {
                 hasher.update_record(b"file", relative, entry, &[]);
                 Ok(())
             }
-            CollectedKind::Symlink(target) => target.map(|target| {
+            CollectedKind::Symlink(target) => (*target).map(|target| {
                 hasher.update_fields(
                     b"symlink",
                     relative,
@@ -392,10 +584,9 @@ fn hash_collected(
                     &target,
                 );
             }),
-            CollectedKind::Unsupported => Err(LpmError::Store(format!(
-                "unsupported virtual-store object entry type at {}",
-                dir.path.join(&entry.name).display()
-            ))),
+            CollectedKind::Unsupported => {
+                Err(unsupported_entry_error(&current_path.join(&entry.name)))
+            }
         };
         relative.truncate(relative_len);
         result?;
@@ -423,9 +614,8 @@ pub(super) fn tree_clone_check(
     with_strict: bool,
     with_restored: bool,
 ) -> Result<CloneCheck, LpmError> {
-    let Collected { mut dirs, .. } = collect(root, reader)?;
     let mut hasher = TreeMetadataHasher::for_clone_check(with_strict, with_restored);
-    hash_collected(&mut dirs, 0, reader, &mut Vec::new(), &mut hasher)?;
+    walk_and_hash(root, reader, &mut hasher)?;
     Ok(hasher.finish_clone_check())
 }
 
@@ -433,9 +623,8 @@ fn tree_metadata_integrities_with_helpers(
     root: &Path,
     reader: MetadataReader,
 ) -> Result<(TreeMetadataDigests, usize), LpmError> {
-    let Collected { mut dirs, helpers } = collect(root, reader)?;
     let mut hasher = TreeMetadataHasher::new();
-    hash_collected(&mut dirs, 0, reader, &mut Vec::new(), &mut hasher)?;
+    let helpers = walk_and_hash(root, reader, &mut hasher)?;
     Ok((hasher.finish(), helpers))
 }
 
@@ -443,9 +632,8 @@ fn tree_metadata_integrity_with_helpers(
     root: &Path,
     reader: MetadataReader,
 ) -> Result<(String, usize), LpmError> {
-    let Collected { mut dirs, helpers } = collect(root, reader)?;
     let mut hasher = TreeMetadataHasher::strict_only();
-    hash_collected(&mut dirs, 0, reader, &mut Vec::new(), &mut hasher)?;
+    let helpers = walk_and_hash(root, reader, &mut hasher)?;
     Ok((hasher.finish_strict(), helpers))
 }
 
@@ -558,6 +746,23 @@ mod tests {
         assert_eq!(
             tree_metadata_integrity(tree.path(), MetadataReader::Bulk).unwrap(),
             tree_metadata_integrity(tree.path(), MetadataReader::Portable).unwrap()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bulk_reader_buffer_pool_stays_bounded() {
+        let buffers: Vec<ReaderBuffer> = (0..(MAX_POOLED_BULK_BUFFERS + 4))
+            .map(|_| MetadataReader::Bulk.buffer())
+            .collect();
+        drop(buffers);
+        let pooled = BULK_METADATA_POOL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert!(
+            pooled <= MAX_POOLED_BULK_BUFFERS,
+            "bulk metadata pool retained {pooled} buffers (max {MAX_POOLED_BULK_BUFFERS})"
         );
     }
 

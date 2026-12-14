@@ -1375,15 +1375,24 @@ pub(super) fn root_provider_fingerprint_from_projection(
     lockfile: &lpm_lockfile::Lockfile,
     omit_policy: InstallOmitPolicy,
 ) -> Option<String> {
+    let packages = lockfile.packages.iter().collect::<Vec<_>>();
+    root_provider_fingerprint_from_projection_parts(root_dir, lockfile, &packages, omit_policy)
+}
+
+pub(super) fn root_provider_fingerprint_from_projection_parts(
+    root_dir: &Path,
+    lockfile: &lpm_lockfile::Lockfile,
+    packages: &[&lpm_lockfile::LockedPackage],
+    omit_policy: InstallOmitPolicy,
+) -> Option<String> {
     let manifest = root_manifest_bytes(root_dir);
     let package =
         crate::workspace_discovery_cache::read_workspace_root_package(root_dir).unwrap_or_default();
     let local_packages = root_workspace_install_packages(root_dir, &package)?;
-    let direct = direct_provider_identities(&package, lockfile, &local_packages);
-    let rows = lockfile
-        .packages
+    let direct = direct_provider_identities_from_packages(&package, lockfile, packages, &local_packages);
+    let rows = packages
         .iter()
-        .map(FingerprintPackage::from_locked)
+        .map(|lp| FingerprintPackage::from_locked(lp))
         .collect::<Vec<_>>();
     let local = local_provider_fingerprints(root_dir, &local_packages);
     Some(root_provider_fingerprint(
@@ -2031,10 +2040,19 @@ fn direct_provider_identities(
     lockfile: &lpm_lockfile::Lockfile,
     local_packages: &[InstallPackage],
 ) -> Vec<ProviderIdentity> {
+    let packages = lockfile.packages.iter().collect::<Vec<_>>();
+    direct_provider_identities_from_packages(package, lockfile, &packages, local_packages)
+}
+
+fn direct_provider_identities_from_packages(
+    package: &lpm_workspace::PackageJson,
+    lockfile: &lpm_lockfile::Lockfile,
+    packages: &[&lpm_lockfile::LockedPackage],
+    local_packages: &[InstallPackage],
+) -> Vec<ProviderIdentity> {
     let deps = super::manifest_install_deps(package);
     let mut direct = Vec::with_capacity(deps.len());
-    let packages = lockfile.packages.iter().collect::<Vec<_>>();
-    let rows = super::lockfile::LockedRows::indexed(&packages);
+    let rows = super::lockfile::LockedRows::indexed(packages);
     for (local_name, requested_spec) in &deps {
         let target = lockfile
             .root_aliases

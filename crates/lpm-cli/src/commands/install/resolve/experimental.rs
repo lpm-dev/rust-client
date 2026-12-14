@@ -939,7 +939,7 @@ fn merge_pre_resolved_packages(
 
 fn populate_v2_local_source_objects(
     project_dir: &Path,
-    link_targets: &[LinkTarget],
+    link_targets: &[Arc<LinkTarget>],
     store_v2: &lpm_store::v2::Store,
 ) -> Result<(), LpmError> {
     for target in link_targets {
@@ -1142,12 +1142,19 @@ fn build_experimental_link_targets(
     store: &PackageStore,
     packages: &[InstallPackage],
     patch_fingerprints: &HashMap<(String, String), String>,
-) -> Result<Vec<LinkTarget>, LpmError> {
+) -> Result<Vec<Arc<LinkTarget>>, LpmError> {
     let source_index = source_dependency_index(packages);
     packages
         .iter()
-        .map(|package| -> Result<LinkTarget, LpmError> {
-            Ok(LinkTarget {
+        .map(|package| -> Result<Arc<LinkTarget>, LpmError> {
+            let patch_fingerprint = (!patch_fingerprints.is_empty())
+                .then(|| {
+                    patch_fingerprints
+                        .get(&(package.name.clone(), package.version.clone()))
+                        .cloned()
+                })
+                .flatten();
+            Ok(Arc::new(LinkTarget {
                 name: package.name.clone(),
                 version: package.version.clone(),
                 store_path: package.store_path_or_err(store, project_dir, None)?,
@@ -1158,10 +1165,8 @@ fn build_experimental_link_targets(
                 wrapper_id: package.wrapper_id_for_source(),
                 materialization: package.materialization_for_source(),
                 peers: package.peers.clone(),
-                patch_fingerprint: patch_fingerprints
-                    .get(&(package.name.clone(), package.version.clone()))
-                    .cloned(),
-            })
+                patch_fingerprint,
+            }))
         })
         .collect::<Result<_, _>>()
 }
@@ -1171,7 +1176,7 @@ fn link_experimental_targets(
     project_dir: &Path,
     store_v2: Option<&lpm_store::v2::Store>,
     packages: &[InstallPackage],
-    link_targets: &[LinkTarget],
+    link_targets: &[Arc<LinkTarget>],
     linker_mode: lpm_linker::LinkerMode,
     force: bool,
     self_package_name: Option<&str>,
@@ -1189,12 +1194,13 @@ fn link_experimental_targets(
         );
     }
 
+    let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
     match linker_mode {
         lpm_linker::LinkerMode::Hoisted => {
-            lpm_linker::link_packages_hoisted(project_dir, link_targets, force, self_package_name)
+            lpm_linker::link_packages_hoisted(project_dir, &v1_targets, force, self_package_name)
         }
         lpm_linker::LinkerMode::Isolated => {
-            lpm_linker::link_packages(project_dir, link_targets, force, self_package_name)
+            lpm_linker::link_packages(project_dir, &v1_targets, force, self_package_name)
         }
     }
 }

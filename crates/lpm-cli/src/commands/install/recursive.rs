@@ -397,15 +397,16 @@ async fn run_selected_workspace_install(
         let root_provider_fingerprint = root_target_index
             .and_then(|_| {
                 workspace_lockfile_coordinator
-                    .projection(".")
-                    .ok()
-                    .and_then(|lockfile| {
-                        workspace_resolution::root_provider_fingerprint_from_projection(
+                    .with_projection_packages(".", |metadata, packages| {
+                        workspace_resolution::root_provider_fingerprint_from_projection_parts(
                             &workspace.root,
-                            &lockfile,
+                            &metadata,
+                            packages,
                             options.omit_policy,
                         )
                     })
+                    .ok()
+                    .flatten()
             })
             .map(Arc::<str>::from);
         let lockfile_coordinator_ms = duration_ms(lockfile_coordinator_started.elapsed());
@@ -647,16 +648,22 @@ async fn run_selected_workspace_install(
             lockfile_coordinator_ms,
             replay_check_ms,
         };
-        let workspace_replay_prefetch = maybe_spawn_workspace_replay_prefetch(
-            lockfile_replay_ready,
-            &targets,
-            &workspace_root,
-            &lpm_root,
-            client,
-            &options,
-            locked_integrities.as_deref(),
-            &workspace_lockfile_coordinator,
-            &materialization_coordinator,
+        let workspace_replay_prefetch = crate::workspace_discovery_cache::with_discovery(
+            Arc::clone(&workspace),
+            Arc::clone(&workspace_freshness_cache),
+            || {
+                maybe_spawn_workspace_replay_prefetch(
+                    lockfile_replay_ready,
+                    &targets,
+                    &workspace_root,
+                    &lpm_root,
+                    client,
+                    &options,
+                    locked_integrities.as_deref(),
+                    &workspace_lockfile_coordinator,
+                    &materialization_coordinator,
+                )
+            },
         );
         let has_workspace_replay_prefetch = workspace_replay_prefetch.is_some();
         let scheduler = async {
@@ -1539,6 +1546,19 @@ fn maybe_spawn_workspace_replay_prefetch(
             .iter()
             .any(|target| target.path != workspace_root && target.path.join(".npmrc").exists())
     {
+        return None;
+    }
+
+    let store_version = lpm_store::StoreVersion::from_env();
+    if !store_version.uses_virtual_store() {
+        return None;
+    }
+    let store_paths = if matches!(store_version, lpm_store::StoreVersion::V3) {
+        lpm_store::v2::StoreV2Paths::from_lpm_root_v3(lpm_root)
+    } else {
+        lpm_store::v2::StoreV2Paths::from_lpm_root(lpm_root)
+    };
+    if workspace_lockfile_coordinator.probe_top_replay_candidates_present_in_store_v2(&store_paths) {
         return None;
     }
 

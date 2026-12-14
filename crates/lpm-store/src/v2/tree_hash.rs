@@ -1538,6 +1538,7 @@ fn read_bulk_metadata_entries_confined(
         if count == 0 {
             break;
         }
+        entries.reserve(count as usize);
 
         let mut offset = 0_usize;
         for _ in 0..count {

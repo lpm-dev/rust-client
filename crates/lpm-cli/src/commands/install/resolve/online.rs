@@ -1141,6 +1141,9 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         && !npm_firewall_mode.disables_tarball_prefetch()
         && !tarball_prefetch_held
         && !socket_active
+        && !store_v2_handle
+            .as_deref()
+            .is_some_and(|store_v2| top_registry_packages_present_in_store_v2(&packages, store_v2))
     {
         // Only registry packages reachable without passing through an optional
         // engine-constrained ancestor download while Node is probed.
@@ -1292,5 +1295,74 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         auto_isolated_peer_conflicts,
         linker_mode,
         deferred_engine_check,
+    })
+}
+
+fn top_registry_packages_present_in_store_v2(
+    packages: &[InstallPackage],
+    store_v2: &lpm_store::v2::Store,
+) -> bool {
+    const PROBE_LIMIT: usize = 3;
+    const LARGE_BYTES: u64 = 8 * 1024 * 1024;
+    let mut top: [Option<&InstallPackage>; PROBE_LIMIT] = [None; PROBE_LIMIT];
+    let mut top_len = 0usize;
+    let order = |a: &InstallPackage, b: &InstallPackage| {
+        let bucket = |p: &InstallPackage| {
+            p.unpacked_size
+                .map(std::num::NonZeroU64::get)
+                .filter(|&size| size >= LARGE_BYTES)
+                .unwrap_or(0)
+        };
+        bucket(b)
+            .cmp(&bucket(a))
+            .then_with(|| b.is_direct.cmp(&a.is_direct))
+            .then_with(|| b.dependencies.len().cmp(&a.dependencies.len()))
+            .then_with(|| b.peers.len().cmp(&a.peers.len()))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.source.cmp(&b.source))
+    };
+    for package in packages {
+        if !matches!(
+            package.source_kind(),
+            Ok(lpm_lockfile::Source::Registry { .. })
+        ) {
+            continue;
+        }
+        if package.integrity.as_deref().is_none_or(str::is_empty) {
+            continue;
+        }
+        if top_len < PROBE_LIMIT {
+            top[top_len] = Some(package);
+            top_len += 1;
+            top[..top_len].sort_by(|left, right| {
+                order(
+                    left.expect("filled top slot"),
+                    right.expect("filled top slot"),
+                )
+            });
+        } else if let Some(worst) = top[PROBE_LIMIT - 1]
+            && order(package, worst) == std::cmp::Ordering::Less
+        {
+            top[PROBE_LIMIT - 1] = Some(package);
+            top.sort_by(|left, right| {
+                order(
+                    left.expect("filled top slot"),
+                    right.expect("filled top slot"),
+                )
+            });
+        }
+    }
+    if top_len == 0 {
+        return true;
+    }
+    top[..top_len].iter().flatten().all(|package| {
+        package.integrity.as_deref().is_some_and(|integrity| {
+            let checked = store_v2.checked_pin(&package.name, &package.version, integrity);
+            store_v2
+                .paths()
+                .object_dir(checked.as_deref().unwrap_or(integrity))
+                .is_ok_and(|dir| dir.exists())
+        })
     })
 }

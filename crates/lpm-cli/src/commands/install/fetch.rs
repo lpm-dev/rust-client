@@ -784,7 +784,7 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
 pub(super) struct OnlineFetchPhaseResult {
     pub(super) packages: Vec<InstallPackage>,
     pub(super) packages_for_lockfile: Option<Vec<InstallPackage>>,
-    pub(super) link_targets: Vec<LinkTarget>,
+    pub(super) link_targets: Vec<Arc<LinkTarget>>,
     pub(super) event_driven_link: bool,
     pub(super) event_link_handles: Vec<LinkHandle>,
     pub(super) v2_mode: bool,
@@ -1166,28 +1166,32 @@ pub(super) async fn run_online_fetch_phase(
     let linked_member_dirs = workspace::linked_member_dirs_for_packages(project_dir, &packages);
     let virtual_store = store_v2_handle.is_some();
     let mut graph_linked_members = Vec::new();
-    let link_targets: Vec<LinkTarget> = packages
+    let link_targets: Vec<Arc<LinkTarget>> = packages
         .iter()
-        .map(|p| -> Result<LinkTarget, LpmError> {
+        .map(|p| -> Result<Arc<LinkTarget>, LpmError> {
             let linked_member_dir = p.linked_member_dir(project_dir, &linked_member_dirs);
             let materialization =
                 p.link_materialization(linked_member_dir.is_some(), virtual_store);
             graph_linked_members.extend(linked_member_dir);
-            // Typed-error path for the source-aware store path.
-            // - Source::Tarball (https://) routes to the integrity-
-            // keyed CAS.
-            // - Source::Tarball (file:) routes to the local-CAS
-            // ( follow-up).
-            // - Source::Directory routes to the folder's canonical
-            // path, which the virtual store copies from; Source::Link
-            // routes to the folder itself (where it will be, before it
-            // exists), which the virtual store links.
-            // - Source::Registry routes to the
-            // (name, version)-keyed slot.
-            Ok(LinkTarget {
+            let store_path = if virtual_store
+                && matches!(materialization, lpm_linker::Materialization::CasBacked)
+                && matches!(p.source_kind(), Ok(lpm_lockfile::Source::Registry { .. }))
+            {
+                PathBuf::new()
+            } else {
+                p.store_path_or_err(&store, project_dir, None)?
+            };
+            let patch_fingerprint = (!patch_fingerprints.is_empty())
+                .then(|| {
+                    patch_fingerprints
+                        .get(&(p.name.clone(), p.version.clone()))
+                        .cloned()
+                })
+                .flatten();
+            Ok(Arc::new(LinkTarget {
                 name: p.name.clone(),
                 version: p.version.clone(),
-                store_path: p.store_path_or_err(&store, project_dir, None)?,
+                store_path,
                 dependencies: link_dependencies_for_package(p, &source_index)?,
                 aliases: p.aliases.clone(),
                 is_direct: p.is_direct,
@@ -1195,10 +1199,8 @@ pub(super) async fn run_online_fetch_phase(
                 wrapper_id: p.wrapper_id_for_source(),
                 materialization,
                 peers: p.peers.clone(),
-                patch_fingerprint: patch_fingerprints
-                    .get(&(p.name.clone(), p.version.clone()))
-                    .cloned(),
-            })
+                patch_fingerprint,
+            }))
         })
         .collect::<Result<_, _>>()?;
     workspace::note_graph_linked_members(graph_linked_members);
@@ -1263,7 +1265,7 @@ pub(super) async fn run_online_fetch_phase(
                 lpm_linker::Materialization::CasBacked => match p.integrity.as_deref() {
                     Some(sri) if names_stored_object(sri) => acc.push(lpm_linker::v2::V2Target {
                         instance_id: p.instance_id.expect("link inputs have exact instance IDs"),
-                        target: Arc::new(lt.clone()),
+                        target: Arc::clone(lt),
                         dependency_targets: p.dependency_targets.clone(),
                         peer_targets: p.peer_targets.clone(),
                         source_sri: sri.to_string(),
@@ -1279,7 +1281,7 @@ pub(super) async fn run_online_fetch_phase(
                 | lpm_linker::Materialization::LinkedDirectory => {
                     acc.push(lpm_linker::v2::V2Target {
                         instance_id: p.instance_id.expect("link inputs have exact instance IDs"),
-                        target: Arc::new(lt.clone()),
+                        target: Arc::clone(lt),
                         dependency_targets: p.dependency_targets.clone(),
                         peer_targets: p.peer_targets.clone(),
                         source_sri: local_source_sri_for_target(lt),
@@ -1416,7 +1418,8 @@ pub(super) async fn run_online_fetch_phase(
     // The v1 event-driven path mutates project-local wrappers, so recursive
     // resolve-ahead disables it until the deterministic commit turn.
     if event_driven_link {
-        lpm_linker::cleanup_stale_entries(project_dir, &link_targets)?;
+        let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
+        lpm_linker::cleanup_stale_entries(project_dir, &v1_targets)?;
     }
 
     let mut to_download = Vec::new();

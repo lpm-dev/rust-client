@@ -520,7 +520,7 @@ pub(super) struct OnlineAutoBuildPhaseInput<'a> {
     pub(super) project_dir: &'a Path,
     pub(super) policy_project_dir: &'a Path,
     pub(super) packages: &'a [InstallPackage],
-    pub(super) link_targets: &'a [LinkTarget],
+    pub(super) link_targets: &'a [std::sync::Arc<LinkTarget>],
     pub(super) package_name: Option<&'a str>,
     pub(super) store: &'a lpm_store::PackageStore,
     pub(super) lpm_root: &'a lpm_common::LpmRoot,

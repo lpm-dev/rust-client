@@ -608,7 +608,7 @@ fn estimate_lockfile_capacity(
     root_resolution_count: usize,
 ) -> usize {
     512 + package_count
-        .saturating_mul(640)
+        .saturating_mul(1152)
         .saturating_add(importer_count.saturating_mul(512))
         .saturating_add(root_resolution_count.saturating_mul(160))
 }

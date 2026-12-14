@@ -10,7 +10,7 @@ use rayon::prelude::*;
 
 struct CachedProjectionContent {
     revision: u64,
-    content: Option<Arc<str>>,
+    content: Option<Arc<String>>,
 }
 
 pub(super) struct WorkspaceLockfileCoordinator {
@@ -251,7 +251,10 @@ impl WorkspaceLockfileCoordinator {
         existing.project_importer(importer)
     }
 
-    fn projection_content(&self, importer: &str) -> Result<Arc<str>, lpm_lockfile::LockfileError> {
+    fn projection_content(
+        &self,
+        importer: &str,
+    ) -> Result<Arc<String>, lpm_lockfile::LockfileError> {
         loop {
             let revision = {
                 let cache = self
@@ -275,7 +278,7 @@ impl WorkspaceLockfileCoordinator {
                 .get(importer)
                 .map(Arc::clone);
             let content = if let Some(lockfile) = staged {
-                Arc::<str>::from(lockfile.to_toml()?)
+                Arc::new(lockfile.to_toml()?)
             } else {
                 let existing = self.existing.as_ref().ok_or_else(|| {
                     lpm_lockfile::LockfileError::NotFound(
@@ -285,7 +288,7 @@ impl WorkspaceLockfileCoordinator {
                 #[cfg(test)]
                 self.projection_materializations
                     .fetch_add(1, Ordering::Relaxed);
-                Arc::<str>::from(existing.project_importer_to_toml(importer)?)
+                Arc::new(existing.project_importer_to_toml(importer)?)
             };
 
             let mut cache = self
@@ -344,6 +347,99 @@ impl WorkspaceLockfileCoordinator {
             }
         }
         result
+    }
+
+    pub(super) fn probe_top_replay_candidates_present_in_store_v2(
+        &self,
+        store_paths: &lpm_store::v2::StoreV2Paths,
+    ) -> bool {
+        let Some(existing) = self.existing.as_ref() else {
+            return true;
+        };
+        let lockfile = existing.as_lockfile();
+        let packages_iter: Box<dyn Iterator<Item = &lpm_lockfile::LockedPackage> + '_> =
+            if lockfile.workspace_packages.is_empty() {
+                Box::new(lockfile.packages.iter())
+            } else {
+                Box::new(lockfile.workspace_packages.values())
+            };
+        const PROBE_LIMIT: usize = 3;
+        let mut top: [Option<&lpm_lockfile::LockedPackage>; PROBE_LIMIT] = [None; PROBE_LIMIT];
+        let mut top_len = 0usize;
+        let candidate_order =
+            |a: &lpm_lockfile::LockedPackage, b: &lpm_lockfile::LockedPackage| {
+                const LARGE_BYTES: u64 = 8 * 1024 * 1024;
+                let bucket = |lp: &lpm_lockfile::LockedPackage| {
+                    lp.unpacked_size
+                        .map(std::num::NonZeroU64::get)
+                        .filter(|&size| size >= LARGE_BYTES)
+                        .unwrap_or(0)
+                };
+                bucket(b)
+                    .cmp(&bucket(a))
+                    .then_with(|| b.dependencies.len().cmp(&a.dependencies.len()))
+                    .then_with(|| b.peers.len().cmp(&a.peers.len()))
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| a.version.cmp(&b.version))
+                    .then_with(|| a.source.cmp(&b.source))
+            };
+        for lp in packages_iter {
+            if !matches!(
+                lp.source_kind(),
+                None | Some(Ok(lpm_lockfile::Source::Registry { .. }))
+            ) {
+                continue;
+            }
+            if !lp
+                .integrity
+                .as_deref()
+                .is_some_and(|sri| sri.starts_with("sha512-"))
+            {
+                continue;
+            }
+            if super::lockfile::platform_meta_from_lockfile(lp)
+                .as_ref()
+                .is_some_and(|platform| !lpm_resolver::is_platform_compatible(platform))
+            {
+                continue;
+            }
+            if top[..top_len].iter().flatten().any(|existing| {
+                existing.name == lp.name
+                    && existing.version == lp.version
+                    && existing.source == lp.source
+                    && existing.integrity == lp.integrity
+            }) {
+                continue;
+            }
+            if top_len < PROBE_LIMIT {
+                top[top_len] = Some(lp);
+                top_len += 1;
+                top[..top_len].sort_by(|left, right| {
+                    candidate_order(
+                        left.expect("filled top slot"),
+                        right.expect("filled top slot"),
+                    )
+                });
+            } else if let Some(worst) = top[PROBE_LIMIT - 1]
+                && candidate_order(lp, worst) == std::cmp::Ordering::Less
+            {
+                top[PROBE_LIMIT - 1] = Some(lp);
+                top.sort_by(|left, right| {
+                    candidate_order(
+                        left.expect("filled top slot"),
+                        right.expect("filled top slot"),
+                    )
+                });
+            }
+        }
+        if top_len == 0 {
+            return true;
+        }
+        top[..top_len].iter().flatten().all(|lp| {
+            lp.integrity
+                .as_deref()
+                .is_some_and(|sri| store_paths.object_dir(sri).is_ok_and(|dir| dir.exists()))
+        })
     }
 
     pub(super) fn unique_replay_packages_for_prefetch(
@@ -1963,7 +2059,7 @@ fn read_standalone_lockfile_snapshot(project_dir: &Path) -> Option<ActiveLockfil
     let Ok(lockfile) = lpm_lockfile::Lockfile::from_toml_shared(&raw) else {
         return Some(ActiveLockfileSnapshot {
             path: local_path,
-            content: Arc::from(""),
+            content: Arc::new(String::new()),
             is_workspace_projection: false,
             disk_stamp: None,
         });
@@ -1971,7 +2067,7 @@ fn read_standalone_lockfile_snapshot(project_dir: &Path) -> Option<ActiveLockfil
     if lockfile.workspace_packages.is_empty() && lockfile.importers.keys().all(|key| key == ".") {
         return Some(ActiveLockfileSnapshot {
             path: local_path,
-            content: Arc::from(raw),
+            content: Arc::new(raw),
             is_workspace_projection: false,
             disk_stamp: Some(stamp),
         });
@@ -1979,7 +2075,7 @@ fn read_standalone_lockfile_snapshot(project_dir: &Path) -> Option<ActiveLockfil
     None
 }
 
-pub(crate) fn active_lockfile_content(project_dir: &Path) -> Arc<str> {
+pub(crate) fn active_lockfile_content(project_dir: &Path) -> Arc<String> {
     ACTIVE_TARGET
         .try_with(|target| {
             target
@@ -1991,7 +2087,7 @@ pub(crate) fn active_lockfile_content(project_dir: &Path) -> Arc<str> {
             if let Some(snapshot) = read_standalone_lockfile_snapshot(project_dir) {
                 return snapshot.content;
             }
-            Arc::from(
+            Arc::new(
                 lpm_lockfile::Lockfile::read_for_project(project_dir)
                     .and_then(|project| project.lockfile.to_toml())
                     .unwrap_or_default(),
@@ -2001,7 +2097,7 @@ pub(crate) fn active_lockfile_content(project_dir: &Path) -> Arc<str> {
 
 pub(super) struct ActiveLockfileSnapshot {
     pub(super) path: PathBuf,
-    pub(super) content: Arc<str>,
+    pub(super) content: Arc<String>,
     pub(super) is_workspace_projection: bool,
     pub(super) disk_stamp: Option<Option<crate::install_state::SyncNoopFileStamp>>,
 }
@@ -2046,7 +2142,7 @@ pub(super) fn active_lockfile_snapshot(project_dir: &Path) -> ActiveLockfileSnap
         .unwrap_or_default();
     ActiveLockfileSnapshot {
         path,
-        content: Arc::from(content),
+        content: Arc::new(content),
         is_workspace_projection: false,
         disk_stamp: None,
     }
