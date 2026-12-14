@@ -40,7 +40,7 @@ time = { version = "0.3", features = ["parsing"] }
 # See `tls_identity.rs` for the loader.
 pkcs8 = { workspace = true }
 rpassword = { workspace = true }
-zstd = { version = "0.14", default-features = false }
+zstd = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

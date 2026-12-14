@@ -1,7 +1,7 @@
 //! Conversions between a local cache entry and a portable remote-cache
 //! artifact that read the archive already written instead of the project.
 //!
-//! The local entry holds its outputs as `outputs.tar.gz` with paths relative
+//! The local entry holds its outputs as `outputs.tar.zst` with paths relative
 //! to the project. The remote artifact holds `.lpm-cache/meta.json`,
 //! `stdout.log` and `stderr.log`, then the same files under `outputs/`, so a
 //! restore reads the metadata, and can turn the artifact down, before any
@@ -9,11 +9,12 @@
 
 use super::{
     CacheMeta, MAX_CACHE_ARCHIVE_ENTRIES, MAX_CACHE_ENTRY_BYTES, MAX_CACHE_LOG_BYTES,
-    PublishedCacheEntry, append_bytes, cache_entry_lock_path, cache_meta_json,
-    check_archive_size_limits, create_private_cache_file, directory_identity, open_cache_entry,
-    open_cache_entry_file, open_task_cache, publish_cache_entry, read_cache_log, read_cache_meta,
-    read_entry_to_string, sync_file, validate_archive_entry_type, validate_archive_path,
-    validate_cache_key, validate_local_cache_entry, validate_text_entry_size, write_cache_meta,
+    OUTPUTS_ARCHIVE_NAME, PublishedCacheEntry, append_bytes, archive_decoder, archive_encoder,
+    cache_entry_lock_path, cache_meta_json, check_archive_size_limits, create_private_cache_file,
+    directory_identity, finish_archive_stream, open_cache_entry, open_cache_entry_file,
+    open_task_cache, publish_cache_entry, read_cache_log, read_cache_meta, read_entry_to_string,
+    sync_file, validate_archive_entry_type, validate_archive_path, validate_cache_key,
+    validate_local_cache_entry, validate_text_entry_size, write_cache_meta,
     write_private_cache_file,
 };
 use lpm_common::{LpmError, LpmRoot};
@@ -36,7 +37,7 @@ fn archive_limits() -> lpm_extractor::TarArchiveLimits {
 /// `writer`, from the entry, which holds the outputs as the task left them.
 /// Fails when the key's entry is no longer the one that run published.
 ///
-/// Returns `writer`, after the gzip stream is finished, so a caller that
+/// Returns `writer`, after the zstd stream is finished, so a caller that
 /// hashes what it writes can take the digests from it.
 pub fn write_remote_artifact_from_local_entry<W: Write>(
     published: &PublishedCacheEntry,
@@ -73,9 +74,9 @@ pub(super) fn write_remote_artifact_from_local_entry_with_root<W: Write>(
         let meta = read_cache_meta(&entry, key)?;
         let stdout = read_cache_log(&entry, "stdout.log")?;
         let stderr = read_cache_log(&entry, "stderr.log")?;
-        let archive = open_cache_entry_file(&entry, "outputs.tar.gz", "task cache archive")?;
+        let archive = open_cache_entry_file(&entry, OUTPUTS_ARCHIVE_NAME, "task cache archive")?;
 
-        let encoder = flate2::write::GzEncoder::new(writer, flate2::Compression::fast());
+        let encoder = archive_encoder(writer, "remote cache artifact")?;
         let mut builder = tar::Builder::new(encoder);
         append_bytes(
             &mut builder,
@@ -87,24 +88,20 @@ pub(super) fn write_remote_artifact_from_local_entry_with_root<W: Write>(
         let mut copied = 0;
         if let Some(archive) = archive {
             let mut total_bytes = 0;
-            let reader = std::io::BufReader::with_capacity(
-                super::ARCHIVE_IO_BUFFER_BYTES,
-                flate2::bufread::GzDecoder::new(std::io::BufReader::with_capacity(
-                    super::ARCHIVE_IO_BUFFER_BYTES,
-                    archive,
-                )),
-            );
-            lpm_extractor::visit_tar_archive(reader, archive_limits(), |mut entry| {
-                let path = entry.path().to_path_buf();
-                validate_output_entry(&entry, &path, &mut total_bytes, "task cache archive")?;
-                copy_entry(
-                    &mut builder,
-                    &mut entry,
-                    &Path::new(REMOTE_OUTPUTS_DIR).join(&path),
-                )?;
-                copied += 1;
-                Ok(std::ops::ControlFlow::<()>::Continue(()))
-            })?;
+            let reader = archive_decoder(archive, "task cache archive")?;
+            let (reader, _) =
+                lpm_extractor::visit_tar_archive(reader, archive_limits(), |mut entry| {
+                    let path = entry.path().to_path_buf();
+                    validate_output_entry(&entry, &path, &mut total_bytes, "task cache archive")?;
+                    copy_entry(
+                        &mut builder,
+                        &mut entry,
+                        &Path::new(REMOTE_OUTPUTS_DIR).join(&path),
+                    )?;
+                    copied += 1;
+                    Ok(std::ops::ControlFlow::<()>::Continue(()))
+                })?;
+            finish_archive_stream(reader, "task cache archive")?;
         }
         if copied != meta.output_file_count {
             return Err(LpmError::Task(format!(
@@ -122,7 +119,7 @@ pub(super) fn write_remote_artifact_from_local_entry_with_root<W: Write>(
         })?;
         encoder
             .finish()
-            .map_err(|e| LpmError::Task(format!("failed to finish remote cache gzip stream: {e}")))
+            .map_err(|e| LpmError::Task(format!("failed to finish remote cache zstd stream: {e}")))
     })
 }
 
@@ -169,19 +166,13 @@ fn write_local_entry_from_remote_artifact(
     let mut stdout = None;
     let mut stderr = None;
     let mut outputs: Option<
-        tar::Builder<flate2::write::GzEncoder<std::io::BufWriter<std::fs::File>>>,
+        tar::Builder<zstd::stream::write::Encoder<'static, std::io::BufWriter<std::fs::File>>>,
     > = None;
     let mut output_file_count = 0;
     let mut total_bytes = 0;
 
-    let reader = std::io::BufReader::with_capacity(
-        super::ARCHIVE_IO_BUFFER_BYTES,
-        flate2::bufread::GzDecoder::new(std::io::BufReader::with_capacity(
-            super::ARCHIVE_IO_BUFFER_BYTES,
-            artifact,
-        )),
-    );
-    lpm_extractor::visit_tar_archive(reader, archive_limits(), |mut entry| {
+    let reader = archive_decoder(artifact, label)?;
+    let (reader, _) = lpm_extractor::visit_tar_archive(reader, archive_limits(), |mut entry| {
         let path = entry.path().to_path_buf();
         let log = match path.to_str() {
             Some(REMOTE_META) => Some((&mut meta_json, lpm_common::STATE_FILE_SIZE_CAP_BYTES)),
@@ -216,18 +207,19 @@ fn write_local_entry_from_remote_artifact(
         validate_output_entry(&entry, &path, &mut total_bytes, label)?;
         let builder = match &mut outputs {
             Some(builder) => builder,
-            empty => empty.insert(tar::Builder::new(flate2::write::GzEncoder::new(
+            empty => empty.insert(tar::Builder::new(archive_encoder(
                 std::io::BufWriter::with_capacity(
                     super::ARCHIVE_IO_BUFFER_BYTES,
-                    create_private_cache_file(staging, "outputs.tar.gz")?,
+                    create_private_cache_file(staging, OUTPUTS_ARCHIVE_NAME)?,
                 ),
-                flate2::Compression::fast(),
-            ))),
+                "task cache archive",
+            )?)),
         };
         copy_entry(builder, &mut entry, &relative)?;
         output_file_count += 1;
         Ok(std::ops::ControlFlow::<()>::Continue(()))
     })?;
+    finish_archive_stream(reader, label)?;
 
     let meta_json =
         meta_json.ok_or_else(|| LpmError::Task(format!("{label} is missing {REMOTE_META}")))?;
@@ -253,7 +245,7 @@ fn write_local_entry_from_remote_artifact(
     if let Some(builder) = outputs {
         let buffered = builder
             .into_inner()
-            .and_then(flate2::write::GzEncoder::finish)
+            .and_then(zstd::stream::write::Encoder::finish)
             .map_err(|e| LpmError::Task(format!("failed to finish task cache archive: {e}")))?;
         let file = buffered
             .into_inner()

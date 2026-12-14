@@ -207,7 +207,7 @@ mod tests {
     #[test]
     fn artifact_digest_and_signature_tag_match_independently_computed_values() {
         let mut writer = DigestWriter::new(Vec::new(), Some("remote-cache-kat-key")).unwrap();
-        // Written in uneven pieces, as a gzip encoder writes.
+        // Written in uneven pieces, as a streaming compressor writes.
         for piece in b"remote cache artifact kat\n".repeat(64).chunks(37) {
             writer.write_all(piece).unwrap();
         }

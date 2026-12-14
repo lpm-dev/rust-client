@@ -71,6 +71,7 @@ lpm-tunnel = { path = "../../crates/lpm-tunnel" }
 lpm-global = { path = "../../crates/lpm-global" }
 tar = { workspace = true }
 flate2 = { workspace = true }
+zstd = { workspace = true }
 zip = { workspace = true }
 toml = { workspace = true }
 aes-gcm = { workspace = true }

@@ -7,7 +7,7 @@
 //!     meta.json       ← timing, command, key info
 //!     stdout.log      ← captured stdout
 //!     stderr.log      ← captured stderr
-//!     outputs.tar.gz  ← archived output files
+//!     outputs.tar.zst ← archived output files
 //! ```
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -578,7 +578,7 @@ fn restore_cache_locked_if(
     }
     let stdout = read_cache_log(entry, "stdout.log")?;
     let stderr = read_cache_log(entry, "stderr.log")?;
-    let archive = open_cache_entry_file(entry, "outputs.tar.gz", "task cache archive")?;
+    let archive = open_cache_entry_file(entry, OUTPUTS_ARCHIVE_NAME, "task cache archive")?;
 
     if meta.output_file_count > 0 && archive.is_none() {
         return Err(LpmError::Task(
@@ -589,7 +589,7 @@ fn restore_cache_locked_if(
         #[cfg(test)]
         wait_for_cache_race_barrier(
             &CACHE_FILE_READ_RACE_BARRIER,
-            &entry.path.join("outputs.tar.gz"),
+            &entry.path.join(OUTPUTS_ARCHIVE_NAME),
         );
         restore_archive_with_expected_count_if(
             root,
@@ -797,7 +797,7 @@ fn store_cache_locked(
         let output_file_count = if output_globs.is_empty() {
             0
         } else {
-            let mut archive = create_private_cache_file(open, "outputs.tar.gz")?;
+            let mut archive = create_private_cache_file(open, OUTPUTS_ARCHIVE_NAME)?;
             create_archive_in_file(project_dir, output_globs, &mut archive)?
         };
         write_cache_meta(
@@ -879,7 +879,7 @@ fn publish_cache_entry(
                 entry.display()
             )));
         }
-        let stored_bytes = ["outputs.tar.gz", "stdout.log", "stderr.log"]
+        let stored_bytes = [OUTPUTS_ARCHIVE_NAME, "stdout.log", "stderr.log"]
             .into_iter()
             .filter_map(|name| published.symlink_metadata(name).ok())
             .map(|metadata| metadata.len())
@@ -1122,7 +1122,7 @@ fn validate_local_cache_entry(cache: &OpenTaskCache, key: &str) -> Result<CacheM
     let meta = read_cache_meta(&entry, key)?;
     drop(read_cache_log(&entry, "stdout.log")?);
     drop(read_cache_log(&entry, "stderr.log")?);
-    let archive = open_cache_entry_file(&entry, "outputs.tar.gz", "task cache archive")?;
+    let archive = open_cache_entry_file(&entry, OUTPUTS_ARCHIVE_NAME, "task cache archive")?;
     if meta.output_file_count > 0 && archive.is_none() {
         return Err(LpmError::Task(
             "cache entry is missing outputs archive".into(),
@@ -1306,7 +1306,7 @@ fn write_remote_artifact(
     let canonical_project = std::fs::canonicalize(args.project_dir)?;
     let project = Dir::open_ambient_dir(&canonical_project, cap_std::ambient_authority())?;
     let buffered = std::io::BufWriter::with_capacity(ARCHIVE_IO_BUFFER_BYTES, artifact);
-    let enc = flate2::write::GzEncoder::new(buffered, flate2::Compression::fast());
+    let enc = archive_encoder(buffered, "remote cache artifact")?;
     let mut builder = tar::Builder::new(enc);
 
     append_collected_output_files(
@@ -1354,7 +1354,7 @@ fn write_remote_artifact(
     })?;
     let buffered = encoder
         .finish()
-        .map_err(|e| LpmError::Task(format!("failed to finish remote cache gzip stream: {e}")))?;
+        .map_err(|e| LpmError::Task(format!("failed to finish remote cache zstd stream: {e}")))?;
     let artifact = buffered
         .into_inner()
         .map_err(|error| LpmError::Io(error.into_error()))?;
@@ -1505,13 +1505,7 @@ fn restore_remote_artifact_locked_if(
     applies: impl FnOnce(&CacheMeta) -> bool,
     validate: impl FnOnce(&CacheMeta) -> Result<bool, LpmError>,
 ) -> Result<Option<CacheHit>, LpmError> {
-    let dec = std::io::BufReader::with_capacity(
-        ARCHIVE_IO_BUFFER_BYTES,
-        flate2::bufread::GzDecoder::new(std::io::BufReader::with_capacity(
-            ARCHIVE_IO_BUFFER_BYTES,
-            file,
-        )),
-    );
+    let dec = archive_decoder(file, "remote cache artifact")?;
     let mut total_bytes: u64 = 0;
     let mut meta: Option<CacheMeta> = None;
     let mut applies = Some(applies);
@@ -1528,7 +1522,7 @@ fn restore_remote_artifact_locked_if(
     // An artifact names its metadata first, so one the check refuses is
     // turned down before any output is staged; an older one, which names it
     // after them, before any is applied.
-    let (_, refused) = lpm_extractor::visit_tar_archive(dec, archive_limits, |mut entry| {
+    let (dec, refused) = lpm_extractor::visit_tar_archive(dec, archive_limits, |mut entry| {
         let path = entry.path().to_path_buf();
         validate_archive_path(&path, "remote cache artifact")?;
         validate_archive_entry_type(entry.header().entry_type(), &path, "remote cache artifact")?;
@@ -1595,6 +1589,7 @@ fn restore_remote_artifact_locked_if(
     if refused.is_some() {
         return Ok(None);
     }
+    finish_archive_stream(dec, "remote cache artifact")?;
     let staged_outputs = match staged {
         Some(staged) => staged,
         None => StagedOutputs::new_with_project(root, project)?,
@@ -1785,7 +1780,7 @@ pub struct FolderWithoutEnvProject {
     pub manifests: Option<String>,
 }
 
-/// Create a .tar.gz archive of files matching output globs.
+/// Create a .tar.zst archive of files matching output globs.
 /// Returns the number of files archived.
 #[cfg(test)]
 fn create_archive(
@@ -1809,7 +1804,7 @@ fn create_archive_in_file(
     file.set_len(0)?;
     file.rewind()?;
     let buffered = std::io::BufWriter::with_capacity(ARCHIVE_IO_BUFFER_BYTES, file);
-    let enc = flate2::write::GzEncoder::new(buffered, flate2::Compression::fast());
+    let enc = archive_encoder(buffered, "task cache archive")?;
     let mut builder = tar::Builder::new(enc);
 
     let file_count = append_output_files(&mut builder, project_dir, output_globs, None)?;
@@ -1822,7 +1817,7 @@ fn create_archive_in_file(
         .map_err(|e| LpmError::Task(format!("failed to finish task cache archive: {e}")))?;
     let buffered = encoder
         .finish()
-        .map_err(|e| LpmError::Task(format!("failed to finish task cache gzip stream: {e}")))?;
+        .map_err(|e| LpmError::Task(format!("failed to finish task cache zstd stream: {e}")))?;
     let file = buffered
         .into_inner()
         .map_err(|error| LpmError::Io(error.into_error()))?;
@@ -2168,7 +2163,78 @@ fn is_never_an_output(path: &Path) -> bool {
     })
 }
 
+pub(super) const OUTPUTS_ARCHIVE_NAME: &str = "outputs.tar.zst";
 const ARCHIVE_IO_BUFFER_BYTES: usize = 64 * 1024;
+const ARCHIVE_ZSTD_LEVEL: i32 = 3;
+// Level 3 uses at most an 8 MiB window; capping prevents oversized window allocations on untrusted remote artifacts.
+const ARCHIVE_ZSTD_WINDOW_LOG_MAX: u32 = 23;
+const MAX_ARCHIVE_TRAILING_ZERO_BYTES: usize = 16 * 1024;
+
+pub(super) fn archive_encoder<W: Write>(
+    writer: W,
+    label: &str,
+) -> Result<zstd::stream::write::Encoder<'static, W>, LpmError> {
+    let mut encoder = zstd::stream::write::Encoder::new(writer, ARCHIVE_ZSTD_LEVEL)
+        .map_err(|e| LpmError::Task(format!("failed to initialize {label} zstd encoder: {e}")))?;
+    encoder
+        .include_checksum(true)
+        .map_err(|e| LpmError::Task(format!("failed to configure {label} zstd checksum: {e}")))?;
+    Ok(encoder)
+}
+
+pub(super) fn archive_decoder<R: Read>(
+    reader: R,
+    label: &str,
+) -> Result<std::io::BufReader<zstd::stream::read::Decoder<'static, std::io::BufReader<R>>>, LpmError>
+{
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(std::io::BufReader::with_capacity(
+        ARCHIVE_IO_BUFFER_BYTES,
+        reader,
+    ))
+    .map_err(|e| LpmError::Task(format!("failed to initialize {label} zstd decoder: {e}")))?;
+    decoder
+        .window_log_max(ARCHIVE_ZSTD_WINDOW_LOG_MAX)
+        .map_err(|e| {
+            LpmError::Task(format!(
+                "failed to configure {label} zstd window limit: {e}"
+            ))
+        })?;
+    Ok(std::io::BufReader::with_capacity(
+        ARCHIVE_IO_BUFFER_BYTES,
+        decoder,
+    ))
+}
+
+/// Drains the decompressed stream to EOF after tar end-of-archive blocks so
+/// zstd verifies the frame epilogue and content checksum and rejects truncated
+/// frames or unexpected trailing payload.
+pub(super) fn finish_archive_stream<R: Read>(mut reader: R, label: &str) -> Result<(), LpmError> {
+    let mut trailing_zeros = 0usize;
+    let mut buf = [0u8; 4096];
+    loop {
+        let read = match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(LpmError::Task(format!(
+                    "{label} zstd stream failed integrity check: {error}"
+                )));
+            }
+        };
+        if buf[..read].iter().any(|&byte| byte != 0) {
+            return Err(LpmError::Task(format!(
+                "{label} contains unexpected trailing data after end of archive"
+            )));
+        }
+        trailing_zeros = trailing_zeros.saturating_add(read);
+        if trailing_zeros > MAX_ARCHIVE_TRAILING_ZERO_BYTES {
+            return Err(LpmError::Task(format!(
+                "{label} contains excessive trailing padding after end of archive"
+            )));
+        }
+    }
+}
 const MAX_CACHE_LOG_BYTES: u64 = lpm_common::TASK_OUTPUT_CAPTURE_BYTES as u64 + 64;
 
 /// Hard cap on one restored cache entry.
@@ -2881,7 +2947,7 @@ mod tests {
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(archived_time))
             .unwrap();
-        let archive = project.path().join("outputs.tar.gz");
+        let archive = project.path().join("outputs.tar.zst");
         create_archive(project.path(), &["dist/**".into()], &archive).unwrap();
         fs::remove_dir_all(project.path().join("dist")).unwrap();
 
@@ -2909,7 +2975,7 @@ mod tests {
         fs::write(dir.path().join("dist/index.js"), "remote output").unwrap();
 
         let key = unique_key("remote-roundtrip");
-        let artifact_path = dir.path().join("remote-artifact.tar.gz");
+        let artifact_path = dir.path().join("remote-artifact.tar.zst");
 
         cache
             .create_remote(RemoteArtifactCreate {
@@ -3031,7 +3097,7 @@ mod tests {
         assert_eq!(seen.take(), folders);
         assert_build_outputs(project.path());
 
-        let artifact_path = project.path().join("artifact.tar.gz");
+        let artifact_path = project.path().join("artifact.tar.zst");
         drop(
             artifact::write_remote_artifact_from_local_entry_with_root(
                 &cache.root,
@@ -3071,7 +3137,11 @@ mod tests {
             project.path(),
             &folders(&[("../other", None)]),
         );
-        fs::write(cache.entry(&key).join("outputs.tar.gz"), b"not an archive").unwrap();
+        fs::write(
+            cache.entry(&key).join(OUTPUTS_ARCHIVE_NAME),
+            b"not an archive",
+        )
+        .unwrap();
 
         let refused = restore_cache_with_root_if(
             &cache.root,
@@ -3110,7 +3180,7 @@ mod tests {
         .unwrap();
         let mut names = Vec::new();
         lpm_extractor::visit_tar_archive(
-            flate2::read::GzDecoder::new(artifact.as_slice()),
+            zstd::stream::read::Decoder::new(artifact.as_slice()).unwrap(),
             lpm_extractor::TarArchiveLimits::new(64),
             |entry| {
                 names.push(entry.path().to_string_lossy().into_owned());
@@ -3130,12 +3200,13 @@ mod tests {
 
         // What follows the metadata of an artifact a check refuses is never
         // read, so an entry no artifact holds there fails nothing.
-        let artifact_path = project.path().join("artifact.tar.gz");
+        let artifact_path = project.path().join("artifact.tar.zst");
         {
-            let encoder = flate2::write::GzEncoder::new(
+            let encoder = archive_encoder(
                 fs::File::create(&artifact_path).unwrap(),
-                flate2::Compression::fast(),
-            );
+                "remote cache artifact",
+            )
+            .unwrap();
             let mut archive = tar::Builder::new(encoder);
             let meta = CacheMeta {
                 command: "build".into(),
@@ -3320,7 +3391,7 @@ mod tests {
         )
         .unwrap();
 
-        let artifact_path = project.path().join("artifact.tar.gz");
+        let artifact_path = project.path().join("artifact.tar.zst");
         let artifact = artifact::write_remote_artifact_from_local_entry_with_root(
             &cache.root,
             &published,
@@ -3365,7 +3436,7 @@ mod tests {
                     .file_name()
                     .to_string_lossy()
                     .starts_with(".task-cache-stage-")
-                    && fs::metadata(entry.path().join("outputs.tar.gz"))
+                    && fs::metadata(entry.path().join(OUTPUTS_ARCHIVE_NAME))
                         .is_ok_and(|archive| archive.len() > 0)
             })
         };
@@ -3448,7 +3519,7 @@ mod tests {
             panic!("the first store of a key publishes its entry");
         };
 
-        let held: u64 = ["outputs.tar.gz", "stdout.log", "stderr.log"]
+        let held: u64 = [OUTPUTS_ARCHIVE_NAME, "stdout.log", "stderr.log"]
             .into_iter()
             .map(|name| fs::metadata(cache.entry(&key).join(name)).unwrap().len())
             .sum();
@@ -3499,7 +3570,7 @@ mod tests {
         write_build_outputs(source.path());
         let key = unique_key("entry-from-artifact");
         let outputs = ["dist/**".to_string()];
-        let artifact_path = source.path().join("artifact.tar.gz");
+        let artifact_path = source.path().join("artifact.tar.zst");
         cache
             .create_remote(RemoteArtifactCreate {
                 key: &key,
@@ -3543,7 +3614,7 @@ mod tests {
         cache
             .store(&key, project.path(), "local", &outputs, "", "", 1)
             .unwrap();
-        let artifact_path = project.path().join("artifact.tar.gz");
+        let artifact_path = project.path().join("artifact.tar.zst");
         cache
             .create_remote(RemoteArtifactCreate {
                 key: &key,
@@ -3573,7 +3644,7 @@ mod tests {
         let cache = TestCache::new();
         let project = tempfile::tempdir().unwrap();
         write_build_outputs(project.path());
-        let artifact_path = project.path().join("artifact.tar.gz");
+        let artifact_path = project.path().join("artifact.tar.zst");
         cache
             .create_remote(RemoteArtifactCreate {
                 key: "aaaa",
@@ -3604,7 +3675,7 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         fs::create_dir(source.path().join("dist")).unwrap();
         fs::write(source.path().join("dist/value.txt"), "verified").unwrap();
-        let artifact_path = source.path().join("artifact.tar.gz");
+        let artifact_path = source.path().join("artifact.tar.zst");
         cache
             .create_remote(RemoteArtifactCreate {
                 key: "deadbeef",
@@ -3618,7 +3689,7 @@ mod tests {
             })
             .unwrap();
         let verified = fs::File::open(&artifact_path).unwrap();
-        fs::rename(&artifact_path, source.path().join("verified.tar.gz")).unwrap();
+        fs::rename(&artifact_path, source.path().join("verified.tar.zst")).unwrap();
         fs::write(source.path().join("dist/value.txt"), "replacement").unwrap();
         cache
             .create_remote(RemoteArtifactCreate {
@@ -3661,7 +3732,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let sentinel = outside.path().join("sentinel");
         fs::write(&sentinel, "must-remain").unwrap();
-        let artifact_path = project.path().join("artifact.tar.gz");
+        let artifact_path = project.path().join("artifact.tar.zst");
         symlink(&sentinel, &artifact_path).unwrap();
 
         let result = cache.create_remote(RemoteArtifactCreate {
@@ -3697,7 +3768,7 @@ mod tests {
             project.path().join("dist/value.txt"),
         )
         .unwrap();
-        let artifact_path = project.path().join("artifact.tar.gz");
+        let artifact_path = project.path().join("artifact.tar.zst");
         fs::write(&artifact_path, "previous-artifact").unwrap();
 
         let result = cache.create_remote(RemoteArtifactCreate {
@@ -3727,7 +3798,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         fs::create_dir(project.path().join("dist")).unwrap();
         fs::write(project.path().join("dist/value.txt"), "cached").unwrap();
-        let artifact_path = project.path().join("artifact.tar.gz");
+        let artifact_path = project.path().join("artifact.tar.zst");
         fs::write(&artifact_path, "previous").unwrap();
         fs::set_permissions(&artifact_path, fs::Permissions::from_mode(0o644)).unwrap();
 
@@ -3756,7 +3827,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         fs::create_dir(project.path().join("dist")).unwrap();
         fs::write(project.path().join("dist/value.txt"), "cached").unwrap();
-        let artifact_path = project.path().join("dist/artifact.tar.gz");
+        let artifact_path = project.path().join("dist/artifact.tar.zst");
 
         cache
             .create_remote(RemoteArtifactCreate {
@@ -3771,14 +3842,15 @@ mod tests {
             })
             .unwrap();
 
-        let decoder = flate2::read::GzDecoder::new(fs::File::open(artifact_path).unwrap());
+        let decoder =
+            zstd::stream::read::Decoder::new(fs::File::open(artifact_path).unwrap()).unwrap();
         let mut archive = tar::Archive::new(decoder);
         let entries: Vec<_> = archive
             .entries()
             .unwrap()
             .map(|entry| entry.unwrap().path().unwrap().into_owned())
             .collect();
-        assert!(!entries.contains(&PathBuf::from("outputs/dist/artifact.tar.gz")));
+        assert!(!entries.contains(&PathBuf::from("outputs/dist/artifact.tar.zst")));
     }
 
     #[test]
@@ -3788,7 +3860,7 @@ mod tests {
         fs::create_dir_all(source.path().join("dist")).unwrap();
         fs::write(source.path().join("dist/current.txt"), "remote output").unwrap();
         let key = unique_key("remote-exact-outputs");
-        let artifact_path = source.path().join("artifact.tar.gz");
+        let artifact_path = source.path().join("artifact.tar.zst");
         cache
             .create_remote(RemoteArtifactCreate {
                 key: &key,
@@ -4030,7 +4102,7 @@ mod tests {
         fs::write(dir.path().join("dist/index.js"), "remote output").unwrap();
 
         let key = unique_key("remote-key");
-        let artifact_path = dir.path().join("remote-key.tar.gz");
+        let artifact_path = dir.path().join("remote-key.tar.zst");
         cache
             .create_remote(RemoteArtifactCreate {
                 key: &key,
@@ -4055,17 +4127,14 @@ mod tests {
 
     #[test]
     fn remote_artifact_rejects_unexpected_top_level_entry() {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-
         let cache = TestCache::new();
         let dir = tempfile::tempdir().unwrap();
-        let artifact_path = dir.path().join("unexpected.tar.gz");
+        let artifact_path = dir.path().join("unexpected.tar.zst");
         let key = unique_key("remote-unexpected");
 
         {
             let file = fs::File::create(&artifact_path).unwrap();
-            let enc = GzEncoder::new(file, Compression::fast());
+            let enc = archive_encoder(file, "remote cache artifact").unwrap();
             let mut builder = tar::Builder::new(enc);
 
             let meta = CacheMeta {
@@ -4083,7 +4152,7 @@ mod tests {
             )
             .unwrap();
             append_bytes(&mut builder, Path::new("outside.txt"), b"nope").unwrap();
-            builder.finish().unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
         }
 
         let err = cache
@@ -4105,7 +4174,7 @@ mod tests {
         fs::write(outside.path().join("secret.txt"), "outside-secret").unwrap();
         symlink(outside.path(), project.path().join("dist")).unwrap();
         let archive_dir = tempfile::tempdir().unwrap();
-        let archive_path = archive_dir.path().join("outputs.tar.gz");
+        let archive_path = archive_dir.path().join("outputs.tar.zst");
 
         let error = create_archive(project.path(), &["dist/**".into()], &archive_path)
             .expect_err("an output symlink outside the project must be rejected");
@@ -4129,7 +4198,7 @@ mod tests {
         let error = create_archive(
             project.path(),
             &["dist/**".into()],
-            &project.path().join("outputs.tar.gz"),
+            &project.path().join("outputs.tar.zst"),
         )
         .expect_err("symlink output semantics must not change during restore");
 
@@ -4315,9 +4384,9 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         fs::create_dir(outside.path().join("dist")).unwrap();
         fs::write(outside.path().join("dist/value.txt"), "external-value").unwrap();
-        let outside_archive = outside.path().join("outside.tar.gz");
+        let outside_archive = outside.path().join("outside.tar.zst");
         create_archive(outside.path(), &["dist/**".into()], &outside_archive).unwrap();
-        let archive_path = cache.entry(&key).join("outputs.tar.gz");
+        let archive_path = cache.entry(&key).join(OUTPUTS_ARCHIVE_NAME);
         let target = tempfile::tempdir().unwrap();
         let barrier = install_race_barrier(&CACHE_FILE_READ_RACE_BARRIER, archive_path.clone());
         let root = cache.root;
@@ -4348,7 +4417,7 @@ mod tests {
         let project = root.path().join("project[abc]");
         fs::create_dir_all(project.join("dist")).unwrap();
         fs::write(project.join("dist/value.txt"), "value").unwrap();
-        let archive_path = root.path().join("outputs.tar.gz");
+        let archive_path = root.path().join("outputs.tar.zst");
 
         let file_count = create_archive(&project, &["dist/**".into()], &archive_path).unwrap();
 
@@ -4412,7 +4481,7 @@ mod tests {
         fs::create_dir(project.path().join("dist")).unwrap();
         let output = project.path().join("dist/value.txt");
         fs::write(&output, "a").unwrap();
-        let archive_path = project.path().join("outputs.tar.gz");
+        let archive_path = project.path().join("outputs.tar.zst");
         let barrier = install_race_barrier(&ARCHIVE_SIZE_RACE_BARRIER, output.clone());
         let project_path = project.path().to_path_buf();
         let worker = std::thread::spawn(move || {
@@ -4442,7 +4511,7 @@ mod tests {
         fs::create_dir(project.path().join("dist")).unwrap();
         let output = project.path().join("dist/value.txt");
         fs::write(&output, "before").unwrap();
-        let archive_path = project.path().join("outputs.tar.gz");
+        let archive_path = project.path().join("outputs.tar.zst");
         let barrier = install_race_barrier(&ARCHIVE_SIZE_RACE_BARRIER, output.clone());
         let project_path = project.path().to_path_buf();
         let worker = std::thread::spawn(move || {
@@ -4482,7 +4551,7 @@ mod tests {
         fs::create_dir(project.path().join("dist")).unwrap();
         let output = project.path().join("dist/value.txt");
         fs::write(&output, "before").unwrap();
-        let archive_path = project.path().join("outputs.tar.gz");
+        let archive_path = project.path().join("outputs.tar.zst");
         let barrier = install_race_barrier(&ARCHIVE_SIZE_RACE_BARRIER, output.clone());
         let project_path = project.path().to_path_buf();
         let worker = std::thread::spawn(move || {
@@ -4529,7 +4598,7 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         fs::create_dir_all(source.path().join("dist")).unwrap();
         fs::write(source.path().join("dist/value.txt"), "remote-value").unwrap();
-        let artifact_path = source.path().join("artifact.tar.gz");
+        let artifact_path = source.path().join("artifact.tar.zst");
         let key = unique_key("remote-destination-symlink");
         cache
             .create_remote(RemoteArtifactCreate {
@@ -4560,15 +4629,12 @@ mod tests {
 
     #[test]
     fn restore_remote_artifact_validation_failure_leaves_project_unchanged() {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-
         let cache = TestCache::new();
         let artifact_dir = tempfile::tempdir().unwrap();
-        let artifact_path = artifact_dir.path().join("missing-meta.tar.gz");
+        let artifact_path = artifact_dir.path().join("missing-meta.tar.zst");
         {
             let file = fs::File::create(&artifact_path).unwrap();
-            let enc = GzEncoder::new(file, Compression::fast());
+            let enc = archive_encoder(file, "remote cache artifact").unwrap();
             let mut builder = tar::Builder::new(enc);
             append_bytes(
                 &mut builder,
@@ -4576,7 +4642,7 @@ mod tests {
                 b"rejected-value",
             )
             .unwrap();
-            builder.finish().unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
         }
 
         let target = tempfile::tempdir().unwrap();
@@ -4599,14 +4665,11 @@ mod tests {
 
     #[test]
     fn restore_archive_failure_leaves_project_unchanged() {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-
         let archive_dir = tempfile::tempdir().unwrap();
-        let archive_path = archive_dir.path().join("partially-invalid.tar.gz");
+        let archive_path = archive_dir.path().join("partially-invalid.tar.zst");
         {
             let file = fs::File::create(&archive_path).unwrap();
-            let enc = GzEncoder::new(file, Compression::fast());
+            let enc = archive_encoder(file, "task cache archive").unwrap();
             let mut builder = tar::Builder::new(enc);
             append_bytes(&mut builder, Path::new("dist/value.txt"), b"rejected-value").unwrap();
 
@@ -4618,7 +4681,7 @@ mod tests {
             header.set_link_name("/etc/passwd").unwrap();
             header.set_cksum();
             builder.append(&header, std::io::empty()).unwrap();
-            builder.finish().unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
         }
 
         let target = tempfile::tempdir().unwrap();
@@ -4640,7 +4703,7 @@ mod tests {
         fs::create_dir(source.path().join("dist")).unwrap();
         fs::write(source.path().join("dist/value.txt"), "cached-value").unwrap();
         let archive_dir = tempfile::tempdir().unwrap();
-        let archive_path = archive_dir.path().join("outputs.tar.gz");
+        let archive_path = archive_dir.path().join("outputs.tar.zst");
         create_archive(source.path(), &["dist/**".into()], &archive_path).unwrap();
 
         let target = tempfile::tempdir().unwrap();
@@ -4738,7 +4801,7 @@ mod tests {
             .unwrap();
         }
         let archive_dir = tempfile::tempdir().unwrap();
-        let archive_path = archive_dir.path().join("outputs.tar.gz");
+        let archive_path = archive_dir.path().join("outputs.tar.zst");
         create_archive(source.path(), &["dist/**".into()], &archive_path).unwrap();
         let target = tempfile::tempdir().unwrap();
 
@@ -4764,7 +4827,7 @@ mod tests {
         relative.push("value.txt");
         fs::write(source.path().join(&relative), "cached-value").unwrap();
         let archive_dir = tempfile::tempdir().unwrap();
-        let archive_path = archive_dir.path().join("outputs.tar.gz");
+        let archive_path = archive_dir.path().join("outputs.tar.zst");
         create_archive(source.path(), &["dist/**".into()], &archive_path).unwrap();
         let target = tempfile::tempdir().unwrap();
 
@@ -4790,7 +4853,7 @@ mod tests {
             .unwrap();
         }
         let archive_dir = tempfile::tempdir().unwrap();
-        let archive_path = archive_dir.path().join("outputs.tar.gz");
+        let archive_path = archive_dir.path().join("outputs.tar.zst");
         create_archive(source.path(), &["dist/**".into()], &archive_path).unwrap();
         (archive_dir, archive_path)
     }
@@ -5169,21 +5232,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn restore_rejects_replacement_of_staging_before_output_glob_validation() {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-
         let cache = TestCache::new();
         let project = tempfile::tempdir().unwrap();
-        let archive_path = project.path().join("staged.tar.gz");
+        let archive_path = project.path().join("staged.tar.zst");
         {
             let file = fs::File::create(&archive_path).unwrap();
-            let encoder = GzEncoder::new(file, Compression::fast());
+            let encoder = archive_encoder(file, "task cache archive").unwrap();
             let mut builder = tar::Builder::new(encoder);
             append_bytes(&mut builder, Path::new("dist/value.txt"), b"verified").unwrap();
-            builder.finish().unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
         }
         let file = fs::File::open(&archive_path).unwrap();
-        let decoder = flate2::read::GzDecoder::new(file);
+        let decoder = zstd::stream::read::Decoder::new(file).unwrap();
         let mut archive = tar::Archive::new(decoder);
         let mut entries = archive.entries().unwrap();
         let mut entry = entries.next().unwrap().unwrap();
@@ -5320,8 +5380,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn staged_restore_refuses_to_commit_through_a_parent_replaced_by_a_symlink() {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
         use std::os::unix::fs::symlink;
 
         let cache = TestCache::new();
@@ -5329,13 +5387,13 @@ mod tests {
         fs::create_dir(project.path().join("dist")).unwrap();
         let archive = tempfile::NamedTempFile::new().unwrap();
         {
-            let encoder = GzEncoder::new(archive.reopen().unwrap(), Compression::fast());
+            let encoder = archive_encoder(archive.reopen().unwrap(), "task cache archive").unwrap();
             let mut builder = tar::Builder::new(encoder);
             append_bytes(&mut builder, Path::new("dist/value.txt"), b"cached").unwrap();
             builder.into_inner().unwrap().finish().unwrap();
         }
         let mut archive =
-            tar::Archive::new(flate2::read::GzDecoder::new(archive.reopen().unwrap()));
+            tar::Archive::new(zstd::stream::read::Decoder::new(archive.reopen().unwrap()).unwrap());
         let mut entries = archive.entries().unwrap();
         let mut entry = entries.next().unwrap().unwrap();
         let header = entry.header().clone();
@@ -6310,9 +6368,9 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         fs::create_dir(source.path().join("dist")).unwrap();
         fs::write(source.path().join("dist/value.txt"), "outside-cache").unwrap();
-        let outside_archive = source.path().join("outside.tar.gz");
+        let outside_archive = source.path().join("outside.tar.zst");
         create_archive(source.path(), &["dist/**".into()], &outside_archive).unwrap();
-        symlink(&outside_archive, entry.join("outputs.tar.gz")).unwrap();
+        symlink(&outside_archive, entry.join(OUTPUTS_ARCHIVE_NAME)).unwrap();
 
         let project = tempfile::tempdir().unwrap();
         fs::create_dir(project.path().join("dist")).unwrap();
@@ -6577,7 +6635,7 @@ mod tests {
         )
         .unwrap();
         let artifact_dir = tempfile::tempdir().unwrap();
-        let artifact = artifact_dir.path().join("artifact.tar.gz");
+        let artifact = artifact_dir.path().join("artifact.tar.zst");
         let (finished_tx, finished_rx) = mpsc::channel();
 
         std::thread::scope(|scope| {
@@ -6613,17 +6671,14 @@ mod tests {
 
     #[test]
     fn restore_archive_rejects_path_traversal() {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-
         let dir = tempfile::tempdir().unwrap();
-        let archive_path = dir.path().join("evil.tar.gz");
+        let archive_path = dir.path().join("evil.tar.zst");
 
-        // Create a tar.gz with a path-traversal entry by writing raw header bytes.
+        // Create a tar.zst with a path-traversal entry by writing raw header bytes.
         // The `tar` crate's `set_path` rejects `..` so we write the header manually.
         {
             let file = fs::File::create(&archive_path).unwrap();
-            let enc = GzEncoder::new(file, Compression::fast());
+            let enc = archive_encoder(file, "task cache archive").unwrap();
             let mut builder = tar::Builder::new(enc);
 
             let data = b"pwned";
@@ -6642,7 +6697,7 @@ mod tests {
             header.set_cksum();
 
             builder.append(&header, &data[..]).unwrap();
-            builder.finish().unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
         }
 
         let result = restore_archive(&archive_path, dir.path(), &["dist/**".into()]);
@@ -6656,15 +6711,12 @@ mod tests {
 
     #[test]
     fn restore_archive_rejects_absolute_paths() {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-
         let dir = tempfile::tempdir().unwrap();
-        let archive_path = dir.path().join("absolute.tar.gz");
+        let archive_path = dir.path().join("absolute.tar.zst");
 
         {
             let file = fs::File::create(&archive_path).unwrap();
-            let enc = GzEncoder::new(file, Compression::fast());
+            let enc = archive_encoder(file, "task cache archive").unwrap();
             let mut builder = tar::Builder::new(enc);
 
             let data = b"pwned";
@@ -6681,7 +6733,7 @@ mod tests {
             header.set_cksum();
 
             builder.append(&header, &data[..]).unwrap();
-            builder.finish().unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
         }
 
         let result = restore_archive(&archive_path, dir.path(), &["dist/**".into()]);
@@ -6695,17 +6747,14 @@ mod tests {
 
     #[test]
     fn restore_archive_allows_normal_paths() {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
         use tar::Builder;
 
         let dir = tempfile::tempdir().unwrap();
-        let archive_path = dir.path().join("good.tar.gz");
+        let archive_path = dir.path().join("good.tar.zst");
 
-        // Create a normal tar.gz
         {
             let file = fs::File::create(&archive_path).unwrap();
-            let enc = GzEncoder::new(file, Compression::fast());
+            let enc = archive_encoder(file, "task cache archive").unwrap();
             let mut builder = Builder::new(enc);
 
             let data = b"hello";
@@ -6715,7 +6764,7 @@ mod tests {
             header.set_mode(0o644);
             header.set_cksum();
             builder.append(&header, &data[..]).unwrap();
-            builder.finish().unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
         }
 
         restore_archive(&archive_path, dir.path(), &["dist/**".into()]).unwrap();
@@ -6728,16 +6777,14 @@ mod tests {
     /// A symlink entry can disclose arbitrary files after restoration.
     #[test]
     fn restore_archive_refuses_symlink_entry() {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
         use tar::Builder;
 
         let dir = tempfile::tempdir().unwrap();
-        let archive_path = dir.path().join("symlink.tar.gz");
+        let archive_path = dir.path().join("symlink.tar.zst");
 
         {
             let file = fs::File::create(&archive_path).unwrap();
-            let enc = GzEncoder::new(file, Compression::fast());
+            let enc = archive_encoder(file, "task cache archive").unwrap();
             let mut builder = Builder::new(enc);
 
             let mut header = tar::Header::new_gnu();
@@ -6748,7 +6795,7 @@ mod tests {
             header.set_link_name("/etc/passwd").unwrap();
             header.set_cksum();
             builder.append(&header, std::io::empty()).unwrap();
-            builder.finish().unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
         }
 
         let err = restore_archive(&archive_path, dir.path(), &["dist/**".into()]).unwrap_err();
@@ -6762,16 +6809,14 @@ mod tests {
     /// FIFOs and device entries have no legitimate task-output meaning.
     #[test]
     fn restore_archive_refuses_fifo_entry() {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
         use tar::Builder;
 
         let dir = tempfile::tempdir().unwrap();
-        let archive_path = dir.path().join("fifo.tar.gz");
+        let archive_path = dir.path().join("fifo.tar.zst");
 
         {
             let file = fs::File::create(&archive_path).unwrap();
-            let enc = GzEncoder::new(file, Compression::fast());
+            let enc = archive_encoder(file, "task cache archive").unwrap();
             let mut builder = Builder::new(enc);
 
             let mut header = tar::Header::new_gnu();
@@ -6781,11 +6826,101 @@ mod tests {
             header.set_path("evil-fifo").unwrap();
             header.set_cksum();
             builder.append(&header, std::io::empty()).unwrap();
-            builder.finish().unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
         }
 
         let err = restore_archive(&archive_path, dir.path(), &["dist/**".into()]).unwrap_err();
         assert!(err.to_string().contains("non-regular entry"));
+    }
+
+    #[test]
+    fn restore_archive_rejects_truncated_zstd_frame() {
+        let source = tempfile::tempdir().unwrap();
+        fs::create_dir(source.path().join("dist")).unwrap();
+        fs::write(source.path().join("dist/out.js"), "console.log('ok')\n").unwrap();
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archive_path = archive_dir.path().join("outputs.tar.zst");
+        create_archive(source.path(), &["dist/**".into()], &archive_path).unwrap();
+
+        let mut bytes = fs::read(&archive_path).unwrap();
+        bytes.truncate(bytes.len() - 2);
+        fs::write(&archive_path, bytes).unwrap();
+
+        let target = tempfile::tempdir().unwrap();
+        let err = restore_archive(&archive_path, target.path(), &["dist/**".into()]).unwrap_err();
+        assert!(
+            err.to_string().contains("integrity") || err.to_string().contains("eof"),
+            "truncated zstd frame must be rejected, got: {err}"
+        );
+        assert!(!target.path().join("dist/out.js").exists());
+    }
+
+    #[test]
+    fn restore_archive_rejects_corrupted_zstd_checksum() {
+        let source = tempfile::tempdir().unwrap();
+        fs::create_dir(source.path().join("dist")).unwrap();
+        fs::write(source.path().join("dist/out.js"), "console.log('ok')\n").unwrap();
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archive_path = archive_dir.path().join("outputs.tar.zst");
+        create_archive(source.path(), &["dist/**".into()], &archive_path).unwrap();
+
+        let mut bytes = fs::read(&archive_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&archive_path, bytes).unwrap();
+
+        let target = tempfile::tempdir().unwrap();
+        let err = restore_archive(&archive_path, target.path(), &["dist/**".into()]).unwrap_err();
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("checksum") || msg.contains("integrity"),
+            "corrupted zstd checksum must be rejected, got: {err}"
+        );
+        assert!(!target.path().join("dist/out.js").exists());
+    }
+
+    #[test]
+    fn restore_archive_rejects_oversized_zstd_window_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("wide-window.tar.zst");
+        {
+            let file = fs::File::create(&archive_path).unwrap();
+            let mut enc = zstd::stream::write::Encoder::new(file, 1).unwrap();
+            enc.window_log(ARCHIVE_ZSTD_WINDOW_LOG_MAX + 1).unwrap();
+            let mut builder = tar::Builder::new(enc);
+            append_bytes(&mut builder, Path::new("dist/out.js"), b"hello").unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let target = tempfile::tempdir().unwrap();
+        let err = restore_archive(&archive_path, target.path(), &["dist/**".into()]).unwrap_err();
+        assert!(
+            !target.path().join("dist/out.js").exists(),
+            "oversized zstd window must not restore outputs; err={err}"
+        );
+    }
+
+    #[test]
+    fn restore_archive_rejects_trailing_nonzero_data_after_tar_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("trailing.tar.zst");
+        {
+            let file = fs::File::create(&archive_path).unwrap();
+            let enc = archive_encoder(file, "task cache archive").unwrap();
+            let mut builder = tar::Builder::new(enc);
+            append_bytes(&mut builder, Path::new("dist/out.js"), b"hello").unwrap();
+            let mut enc = builder.into_inner().unwrap();
+            enc.write_all(b"smuggled trailing bytes").unwrap();
+            enc.finish().unwrap();
+        }
+
+        let target = tempfile::tempdir().unwrap();
+        let err = restore_archive(&archive_path, target.path(), &["dist/**".into()]).unwrap_err();
+        assert!(
+            err.to_string().contains("trailing data"),
+            "trailing non-zero bytes after tar EOF must be rejected, got: {err}"
+        );
+        assert!(!target.path().join("dist/out.js").exists());
     }
 
     // -- glob pattern validation --
