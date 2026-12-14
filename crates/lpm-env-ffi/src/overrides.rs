@@ -16,7 +16,7 @@ use lpm_env_companion::lifecycle::{Mutation, needs_resume};
 use lpm_env_companion::marker::MAX_RECORD_BYTES;
 use lpm_env_companion::overrides::change::{
     ChangePlan, Edit, EditError, Effect, EnvironmentMove, Inventory, InventoryNeed, PlanError,
-    check_edit, check_set, check_writable, plan_change, plan_without_values,
+    check_edit, check_purge_names, check_set, check_writable, plan_change, plan_without_values,
 };
 use lpm_env_companion::overrides::evaluate_all;
 use serde::{Deserialize, Serialize};
@@ -206,6 +206,7 @@ enum EditRequest<'b> {
         environments: Vec<String>,
         keys: Vec<String>,
         values: Vec<(usize, &'b str)>,
+        tokens: Vec<(usize, &'b str)>,
     },
 }
 
@@ -244,6 +245,8 @@ struct DecodedEdit {
     keys: Option<Bounded<String, MAX_EDITS, true>>,
     #[serde(default, deserialize_with = "present")]
     values: Option<Bounded<usize, MAX_EDITS, true>>,
+    #[serde(default, deserialize_with = "present")]
+    tokens: Option<Bounded<usize, MAX_EDITS, true>>,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -303,6 +306,7 @@ impl DecodedEdit {
             environments,
             keys,
             values,
+            tokens,
         } = self;
         if matches!(action, Action::Purge) {
             if environment.is_some()
@@ -320,13 +324,19 @@ impl DecodedEdit {
             for index in value_indices {
                 decoded_values.push((index, texts.text(index)?));
             }
+            let token_indices = tokens.map_or_else(Vec::new, |t| t.0);
+            let mut decoded_tokens = Vec::with_capacity(token_indices.len());
+            for index in token_indices {
+                decoded_tokens.push((index, texts.text(index)?));
+            }
             return Some(EditRequest::Purge {
                 environments: environments.map_or_else(Vec::new, |e| e.0),
                 keys: keys.map_or_else(Vec::new, |k| k.0),
                 values: decoded_values,
+                tokens: decoded_tokens,
             });
         }
-        if environments.is_some() || keys.is_some() || values.is_some() {
+        if environments.is_some() || keys.is_some() || values.is_some() || tokens.is_some() {
             return None;
         }
         Some(
@@ -609,13 +619,20 @@ fn edits(
                 environments,
                 keys,
                 values,
+                tokens,
             } => {
+                // Validate environment and key names before copying secret blobs
+                // or enforcing the batch byte cap, preserving the documented refusal order.
+                check_purge_names(&environments, &keys).map_err(refused(index))?;
                 let mut copied_values = Vec::new();
                 if has_values && !values.is_empty() {
                     let mut seen_blobs = std::collections::HashSet::with_capacity(values.len());
                     copied_values.reserve(values.len());
                     for (blob_index, value) in values {
-                        if !seen_blobs.insert(blob_index) || value.len() > MAX_RECORD_BYTES {
+                        if !seen_blobs.insert(blob_index)
+                            || value.is_empty()
+                            || value.len() > MAX_RECORD_BYTES
+                        {
                             continue;
                         }
                         copied = copied.saturating_add(value.len());
@@ -625,14 +642,30 @@ fn edits(
                         copied_values.push(Zeroizing::new(value.to_owned()));
                     }
                 }
+                let mut copied_tokens = Vec::new();
+                if has_values && !tokens.is_empty() {
+                    let mut seen_blobs = std::collections::HashSet::with_capacity(tokens.len());
+                    copied_tokens.reserve(tokens.len());
+                    for (blob_index, token) in tokens {
+                        if !seen_blobs.insert(blob_index) || token.len() > MAX_RECORD_BYTES {
+                            continue;
+                        }
+                        copied = copied.saturating_add(token.len());
+                        if copied > MAX_BATCH_VALUE_BYTES {
+                            return Err(EditsFailure::ValuesTooLarge { index });
+                        }
+                        copied_tokens.push(Zeroizing::new(token.to_owned()));
+                    }
+                }
                 Edit::Purge {
                     environments,
                     keys,
                     values: copied_values,
+                    tokens: copied_tokens,
                 }
             }
         };
-        if !matches!(edit, Edit::Set { .. }) {
+        if !matches!(edit, Edit::Set { .. } | Edit::Purge { .. }) {
             check_edit(&edit).map_err(refused(index))?;
         }
         edits.push(edit);
@@ -893,7 +926,7 @@ pub unsafe extern "C" fn lpm_env_overrides_plan(input: *const u8, length: usize)
                         return refused_with(
                             "overrides.too_large",
                             Some(format!(
-                                "the values one batch sets total more than {} MiB",
+                                "the values in one batch total more than {} MiB",
                                 MAX_BATCH_VALUE_BYTES / (1024 * 1024)
                             )),
                             details,

@@ -4,10 +4,14 @@
 //! repair runs only against the state the person reviewed.
 
 use super::account::CompanionAccount;
-use super::assessment::{Observed, Repair, assess_gate, gate_of, reads_overrides_record};
+use super::assessment::{
+    Observed, Repair, assess_gate, gate_of, reads_overrides_record, reads_protection_record,
+};
+use super::graph::PROTECTED;
 use super::lifecycle::{FoundMarker, execute, plan_discard};
 use super::marker::Marker;
 use super::overrides::OVERRIDES_KIND;
+use super::protection::protection_account;
 use super::{Checked, CompanionBackend, Opened};
 
 /// What's damaged in one project's newer data, and how each problem is
@@ -80,6 +84,20 @@ impl CompanionReview {
         }
     }
 
+    /// A review of one problem that the CLI refuses to repair (Vault-only),
+    /// such as damaged protection records or an unreadable marker beside a
+    /// `protection` or `brokered` record.
+    pub(crate) fn unrepairable(vault_id: &str, description: String) -> Self {
+        Self {
+            vault_id: vault_id.to_owned(),
+            problems: vec![CompanionProblem {
+                description,
+                repair: None,
+            }],
+            repairs: Vec::new(),
+        }
+    }
+
     /// The distinct repairs to run, a project-wide discard alone when one
     /// is needed, since it removes everything the others would.
     pub fn repairs(&self) -> &[CompanionRepair] {
@@ -99,6 +117,14 @@ fn marker_account(vault_id: &str) -> CompanionAccount {
     CompanionAccount::Marker {
         vault_id: vault_id.to_owned(),
     }
+}
+
+pub(crate) fn inventory_has_protection(inventory: &[CompanionAccount]) -> bool {
+    inventory.iter().any(|account| {
+        account
+            .kind()
+            .is_some_and(|kind| PROTECTED.kinds.contains(&kind))
+    })
 }
 
 /// Review `vault_id`'s companion data as the engine judges it, after its
@@ -147,6 +173,13 @@ pub(crate) fn review(
     } else {
         None
     };
+    let protection_is_judged =
+        reads_protection_record(vault_id, &gate, Some(&inventory), access, unfinished);
+    let protection = if protection_is_judged {
+        Some(backend.read(&protection_account(vault_id))?)
+    } else {
+        None
+    };
     let history = match (unfinished, gate.marker()) {
         (None, Some(parsed)) => history_damage(backend, vault_id, parsed)?,
         _ => Vec::new(),
@@ -160,7 +193,7 @@ pub(crate) fn review(
             overrides: overrides
                 .as_ref()
                 .map(|record| record.as_deref().map(Vec::as_slice)),
-            protection: None,
+            protection: protection.as_ref().map(|record| record.as_deref()),
             access,
             unfinished,
             history: &history,
@@ -280,16 +313,39 @@ pub(crate) fn run_repairs(
 ) -> Result<Vec<CompanionRepair>, String> {
     let repairs = reviewed.repairs().to_vec();
     for repair in &repairs {
+        let inventory = backend.inventory(vault_id)?;
+        let has_protected_inventory = inventory_has_protection(&inventory);
+        if matches!(repair, CompanionRepair::DiscardProject) && has_protected_inventory {
+            return Err(
+                "refusing to discard secret protection data from the CLI; repair it in LPM Vault"
+                    .to_owned(),
+            );
+        }
+        if matches!(repair, CompanionRepair::RemoveFeature(feature) if feature == PROTECTED.name) {
+            return Err(
+                "refusing to remove secret protection from the CLI; repair it in LPM Vault"
+                    .to_owned(),
+            );
+        }
         let marker = backend
             .read(&marker_account(vault_id))?
             .map(|bytes| Marker::parse(vault_id, &bytes));
-        let inventory = backend.inventory(vault_id)?;
+        let has_protected_marker = matches!(
+            &marker,
+            Some(Ok(marker)) if marker.feature(PROTECTED.name).is_some()
+        );
         let valid = || match &marker {
             Some(Ok(marker)) => Ok(marker),
             _ => Err(CHANGED_SINCE_REVIEW.to_owned()),
         };
         let plan = match repair {
             CompanionRepair::DiscardProject => {
+                if has_protected_marker {
+                    return Err(
+                        "refusing to discard secret protection data from the CLI; repair it in LPM Vault"
+                            .to_owned(),
+                    );
+                }
                 let found = match &marker {
                     None => FoundMarker::Absent,
                     Some(Err(_)) => FoundMarker::Invalid,

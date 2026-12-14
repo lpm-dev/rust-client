@@ -260,18 +260,24 @@ pub fn change(project_dir: &Path, edits: &[Edit]) -> Result<Change, String> {
     })
 }
 
-/// Purge personal overrides matching any key in `keys` or any set value in
-/// `values`, scoped to `environments` (or every environment when empty).
+/// Purge personal overrides matching any key in `keys`, any non-empty set
+/// value in `values`, or any secret token (`>= 4` bytes, raw or percent-decoded)
+/// in `tokens`, scoped to `environments` (or every environment when empty).
 pub fn purge(
     project_dir: &Path,
     environments: &[&str],
     keys: &[&str],
     values: &[&str],
+    tokens: &[&str],
 ) -> Result<Change, String> {
     let edit = Edit::Purge {
         environments: environments.iter().map(|s| (*s).to_owned()).collect(),
         keys: keys.iter().map(|s| (*s).to_owned()).collect(),
         values: values
+            .iter()
+            .map(|s| zeroize::Zeroizing::new((*s).to_owned()))
+            .collect(),
+        tokens: tokens
             .iter()
             .map(|s| zeroize::Zeroizing::new((*s).to_owned()))
             .collect(),
@@ -621,7 +627,7 @@ mod tests {
             )
             .expect("seed overrides");
 
-            let purged = purge(&dir, &[], &["DB_URL"], &["secret-login"]).expect("purge");
+            let purged = purge(&dir, &[], &["DB_URL"], &["secret-login"], &[]).expect("purge");
             assert_eq!(
                 purged.effects,
                 vec![Effect::Purged {
@@ -635,7 +641,7 @@ mod tests {
             assert_eq!(remaining["default"].set.len(), 1);
             assert_eq!(remaining["default"].set["KEEP"], "other");
 
-            let purged_last = purge(&dir, &["default"], &["KEEP"], &[]).expect("purge last");
+            let purged_last = purge(&dir, &["default"], &["KEEP"], &[], &[]).expect("purge last");
             assert_eq!(
                 purged_last.effects,
                 vec![Effect::Purged {

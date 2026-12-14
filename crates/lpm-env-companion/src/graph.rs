@@ -112,10 +112,12 @@ pub enum AccessClass {
 }
 
 /// A record's access class. Every kind follows values, unknown kinds
-/// included, except the parts of `history` and `releases`, which are
-/// ciphertext under `key`.
+/// included, except the parts of `history` and `releases` (ciphertext under
+/// `key`) and the `protection` record (open metadata, no ACL).
 pub fn record_access_class(kind: &str, part: Option<u16>) -> AccessClass {
-    if part.is_some() && matches!(kind, "history" | "releases") {
+    if (part.is_some() && matches!(kind, "history" | "releases"))
+        || (part.is_none() && kind == "protection")
+    {
         AccessClass::Open
     } else {
         AccessClass::FollowsValues
@@ -140,14 +142,15 @@ mod tests {
     }
 
     #[test]
-    fn only_history_and_release_parts_are_open() {
+    fn history_release_parts_and_protection_record_are_open() {
         assert_eq!(record_access_class("history", Some(0)), AccessClass::Open);
         assert_eq!(record_access_class("releases", Some(7)), AccessClass::Open);
+        assert_eq!(record_access_class("protection", None), AccessClass::Open);
         for (kind, part) in [
             ("history-head", None),
             ("key", None),
             ("overrides", None),
-            ("protection", None),
+            ("protection", Some(0)),
             ("brokered", None),
             ("meta", None),
             ("future", Some(1)),

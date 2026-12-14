@@ -132,6 +132,20 @@ impl fmt::Display for GateError {
                 }
                 Ok(())
             }
+            Self::Damaged(damage)
+                if matches!(
+                    damage,
+                    Damage::MissingRecord { kind }
+                        | Damage::InvalidRecord { kind, .. }
+                        | Damage::UnlistedRecord { kind }
+                        if crate::graph::PROTECTED.kinds.contains(&kind.as_str())
+                ) =>
+            {
+                write!(
+                    formatter,
+                    "This env project's secret protection data is damaged ({damage}). Open LPM Vault to repair it."
+                )
+            }
             Self::Damaged(damage) => {
                 write!(
                     formatter,

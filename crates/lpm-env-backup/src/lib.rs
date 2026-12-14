@@ -335,7 +335,10 @@ mod tests {
 
     #[test]
     fn format_v2_broker_credentials_round_trip_through_split_key_channel_and_v1_rejects_them() {
-        let v2_payload = r#"{"createdAt":1761171075,"producer":{"name":"LPM Vault","version":"1.5.0"},"projects":[],"app":{"protection":{"proj-1":{"generation":1}},"bindings":{"proj-1":[{"bindingId":"b-db"}]}},"keys":{"brokerCredentials":[{"vaultId":"proj-1","bindingId":"b-db","credential":"c2VjcmV0LWRiLWNyZWQ="},{"vaultId":"proj-1","bindingId":"b-api","credential":"YXBpLXRva2Vu"}]}}"#;
+        let project = r#"{"vaultId":"proj-1","name":"demo","hidden":false,"cliAccess":"automatic","environments":{}}"#;
+        let v2_payload = format!(
+            r#"{{"createdAt":1761171075,"producer":{{"name":"LPM Vault","version":"1.5.0"}},"projects":[{project}],"app":{{"protection":{{"proj-1":{{"generation":1}}}},"bindings":{{"proj-1":[{{"bindingId":"b-db"}}]}}}},"keys":{{"brokerCredentials":[{{"vaultId":"proj-1","bindingId":"b-db","credential":"c2VjcmV0LWRiLWNyZWQ="}},{{"credential":"YXBpLXRva2Vu","bindingId":"b-api","vaultId":"proj-1"}}]}}}}"#
+        );
         let file = seal(v2_payload.as_bytes(), &strong()).expect("seal v2");
         assert_eq!(inspect(&file).expect("inspect").format_version, 2);
 
@@ -345,10 +348,10 @@ mod tests {
 
         let split = open_split(&file, &strong()).expect("open_split v2");
         assert_eq!(split.format_version(), 2);
-        assert_eq!(
-            split.payload(),
-            br#"{"createdAt":1761171075,"producer":{"name":"LPM Vault","version":"1.5.0"},"projects":[],"app":{"protection":{"proj-1":{"generation":1}},"bindings":{"proj-1":[{"bindingId":"b-db"}]}}}"#
+        let expected_payload = format!(
+            r#"{{"createdAt":1761171075,"producer":{{"name":"LPM Vault","version":"1.5.0"}},"projects":[{project}],"app":{{"protection":{{"proj-1":{{"generation":1}}}},"bindings":{{"proj-1":[{{"bindingId":"b-db"}}]}}}}}}"#
         );
+        assert_eq!(split.payload(), expected_payload.as_bytes());
 
         let mut expected = Vec::new();
         for (vault_id, binding_id, cred) in [
@@ -384,10 +387,12 @@ mod tests {
     }
 
     #[test]
-    fn broker_credentials_cap_at_1024_and_reject_duplicates_or_non_canonical_base64() {
-        let make = |entries: Vec<String>| {
+    fn broker_credentials_cap_at_1024_bind_to_projects_and_reject_invalid_ids_or_base64() {
+        let proj1 = r#"{"vaultId":"proj-1","name":"p1","hidden":false,"cliAccess":"automatic","environments":{}}"#;
+        let proj2 = r#"{"vaultId":"proj-2","name":"p2","hidden":false,"cliAccess":"automatic","environments":{}}"#;
+        let make = |projects: &str, entries: Vec<String>| {
             format!(
-                r#"{{"createdAt":1761171075,"producer":{{"name":"LPM Vault","version":"1.5.0"}},"projects":[],"keys":{{"brokerCredentials":[{}]}}}}"#,
+                r#"{{"createdAt":1761171075,"producer":{{"name":"LPM Vault","version":"1.5.0"}},"projects":[{projects}],"keys":{{"brokerCredentials":[{}]}}}}"#,
                 entries.join(",")
             )
         };
@@ -396,34 +401,50 @@ mod tests {
                 format!(r#"{{"vaultId":"proj-1","bindingId":"bind-{i}","credential":"AAAA"}}"#)
             })
             .collect();
-        let at_cap = make(entries_1024.clone());
+        let at_cap = make(proj1, entries_1024.clone());
         assert_eq!(payload::validate(at_cap.as_bytes()), Ok(()));
 
         let mut entries_1025 = entries_1024;
         entries_1025
             .push(r#"{"vaultId":"proj-1","bindingId":"bind-over","credential":"AAAA"}"#.to_owned());
-        let over_cap = make(entries_1025);
+        let over_cap = make(proj1, entries_1025);
         assert_eq!(
             payload::validate(over_cap.as_bytes()).map_err(|e| e.kind),
             Err(PayloadErrorKind::Keys)
         );
 
-        // Duplicate (vaultId, bindingId) rejected; same bindingId across different vaultId accepted.
-        let dup = make(vec![
-            r#"{"vaultId":"proj-1","bindingId":"b1","credential":"AAAA"}"#.to_owned(),
-            r#"{"vaultId":"proj-1","bindingId":"b1","credential":"BBBB"}"#.to_owned(),
-        ]);
+        // Orphan brokerCredential referencing an unlisted project is rejected.
+        let orphan = make(
+            proj1,
+            vec![r#"{"vaultId":"proj-other","bindingId":"b1","credential":"AAAA"}"#.to_owned()],
+        );
+        assert_eq!(
+            payload::validate(orphan.as_bytes()).map_err(|e| e.kind),
+            Err(PayloadErrorKind::Keys)
+        );
+
+        // Duplicate (vaultId, bindingId) rejected; same bindingId across different listed projects accepted.
+        let dup = make(
+            proj1,
+            vec![
+                r#"{"vaultId":"proj-1","bindingId":"b1","credential":"AAAA"}"#.to_owned(),
+                r#"{"vaultId":"proj-1","bindingId":"b1","credential":"BBBB"}"#.to_owned(),
+            ],
+        );
         assert_eq!(
             payload::validate(dup.as_bytes()).map_err(|e| e.kind),
             Err(PayloadErrorKind::Keys)
         );
-        let distinct_vault = make(vec![
-            r#"{"vaultId":"proj-1","bindingId":"b1","credential":"AAAA"}"#.to_owned(),
-            r#"{"vaultId":"proj-2","bindingId":"b1","credential":"BBBB"}"#.to_owned(),
-        ]);
+        let distinct_vault = make(
+            &format!("{proj1},{proj2}"),
+            vec![
+                r#"{"vaultId":"proj-1","bindingId":"b1","credential":"AAAA"}"#.to_owned(),
+                r#"{"vaultId":"proj-2","bindingId":"b1","credential":"BBBB"}"#.to_owned(),
+            ],
+        );
         assert_eq!(payload::validate(distinct_vault.as_bytes()), Ok(()));
 
-        // Non-canonical base64, escaped credential, or unsafe vault/binding ID rejected.
+        // Non-canonical base64, escaped credential, unsafe vaultId, or loose bindingId rejected.
         for bad in [
             r#"{"vaultId":"proj-1","bindingId":"b1","credential":"AB=="}"#,
             r#"{"vaultId":"proj-1","bindingId":"b1","credential":"AAB="}"#,
@@ -432,8 +453,10 @@ mod tests {
             r#"{"vaultId":"proj-1","bindingId":"b1","credential":"AA\u0041A"}"#,
             r#"{"vaultId":"__bad__","bindingId":"b1","credential":"AAAA"}"#,
             r#"{"vaultId":"proj-1","bindingId":"bad/id","credential":"AAAA"}"#,
+            r#"{"vaultId":"proj-1","bindingId":"_leading","credential":"AAAA"}"#,
+            r#"{"vaultId":"proj-1","bindingId":"a..b","credential":"AAAA"}"#,
         ] {
-            let payload = make(vec![bad.to_owned()]);
+            let payload = make(proj1, vec![bad.to_owned()]);
             assert_eq!(
                 payload::validate(payload.as_bytes()).map_err(|e| e.kind),
                 Err(PayloadErrorKind::Keys),
@@ -443,26 +466,88 @@ mod tests {
     }
 
     #[test]
+    fn in_place_compaction_handles_max_ids_and_credential_first_ordering_at_any_keys_position() {
+        let max_v = "v".repeat(128);
+        let max_b = "b".repeat(128);
+        let big_cred = "QUFB".repeat(16 * 1024); // 64 KiB credential
+        let project = format!(
+            r#"{{"vaultId":"{max_v}","name":"demo","hidden":false,"cliAccess":"automatic","environments":{{}}}}"#
+        );
+        let entry =
+            format!(r#"{{"credential":"{big_cred}","vaultId":"{max_v}","bindingId":"{max_b}"}}"#);
+        let sharing_acct = "0123456789abcdef".repeat(4);
+        let sharing_val = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        // Exercise `keys` at the start, middle, and end of the payload, with
+        // out-of-order fields in both `sharingKeys` and `brokerCredentials`.
+        let cases = [
+            format!(
+                r#"{{"keys":{{"sharingKeys":[{{"live":"{sharing_val}","pending":"{sharing_val}","account":"{sharing_acct}"}}],"brokerCredentials":[{entry}]}},"createdAt":1761171075,"producer":{{"name":"LPM Vault","version":"1.5.0"}},"projects":[{project}]}}"#
+            ),
+            format!(
+                r#"{{"createdAt":1761171075,"keys":{{"brokerCredentials":[{entry}]}},"producer":{{"name":"LPM Vault","version":"1.5.0"}},"projects":[{project}]}}"#
+            ),
+            format!(
+                r#"{{"createdAt":1761171075,"producer":{{"name":"LPM Vault","version":"1.5.0"}},"projects":[{project}],"keys":{{"brokerCredentials":[{entry}]}}}}"#
+            ),
+        ];
+        for (idx, json) in cases.iter().enumerate() {
+            let file = seal(json.as_bytes(), &strong()).expect("seal");
+            let split = open_split(&file, &strong()).expect("open_split");
+            assert!(
+                payload::validate(split.payload()).is_ok(),
+                "case {idx} remaining payload must be valid JSON"
+            );
+            let mut cursor = split.keys();
+            if idx == 0 {
+                assert_eq!(cursor[0], 2);
+                assert_eq!(&cursor[33..77], sharing_val.as_bytes());
+                assert_eq!(cursor[77], 3);
+                assert_eq!(&cursor[110..154], sharing_val.as_bytes());
+                cursor = &cursor[154..];
+            }
+            assert_eq!(cursor[0], payload::BROKER_CREDENTIAL_RECORD);
+            assert_eq!(u16::from_be_bytes([cursor[1], cursor[2]]) as usize, 128);
+            assert_eq!(&cursor[3..131], max_v.as_bytes());
+            assert_eq!(u16::from_be_bytes([cursor[131], cursor[132]]) as usize, 128);
+            assert_eq!(&cursor[133..261], max_b.as_bytes());
+            assert_eq!(
+                u32::from_be_bytes([cursor[261], cursor[262], cursor[263], cursor[264]]) as usize,
+                big_cred.len()
+            );
+            assert_eq!(&cursor[265..], big_cred.as_bytes());
+        }
+    }
+
+    #[test]
     #[cfg(not(miri))]
     fn opening_split_v2_broker_credentials_leaves_no_secret_in_freed_memory() {
-        use crate::freed_memory_probe::{MARKER, watch};
-        // Base64-like valid marker built from MARKER (which is 24 ASCII letters/digits/underscores -> replace '_' with 'A' and ensure len % 4 == 0).
-        // Use a valid canonical base64 slice containing MARKER directly by checking MARKER bytes:
-        // MARKER is b"LPM_BACKUP_SECRET_MARKER_9f8e7d6c5b4a3210".
-        // Check that `watch` finds zero copies of MARKER when embedded in a project value alongside brokerCredentials!
-        let secret = std::str::from_utf8(MARKER).expect("ASCII");
+        use crate::freed_memory_probe::{BASE64_MARKER, watch};
+        let cred_marker = std::str::from_utf8(BASE64_MARKER).expect("ASCII base64");
+        // Negative control: verify the probe detects a leaked copy of BASE64_MARKER.
+        let mut leaked_copy = Vec::with_capacity(BASE64_MARKER.len() * 2);
+        leaked_copy.extend_from_slice(BASE64_MARKER);
+        assert!(
+            watch(move || drop(leaked_copy)),
+            "probe must detect BASE64_MARKER in freed memory"
+        );
+
         let payload = format!(
-            r#"{{"createdAt":1761171075,"producer":{{"name":"LPM Vault","version":"1.5.0"}},"projects":[{{"vaultId":"v1","name":"n","hidden":false,"cliAccess":"automatic","environments":{{"default":{{"K":"{secret}"}}}}}}],"keys":{{"brokerCredentials":[{{"vaultId":"v1","bindingId":"b1","credential":"QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="}}]}}}}"#
+            r#"{{"createdAt":1761171075,"producer":{{"name":"LPM Vault","version":"1.5.0"}},"projects":[{{"vaultId":"v1","name":"n","hidden":false,"cliAccess":"automatic","environments":{{}}}}],"keys":{{"brokerCredentials":[{{"credential":"{cred_marker}","vaultId":"v1","bindingId":"b1"}}]}}}}"#
         );
         let file = seal(payload.as_bytes(), &strong()).expect("seal v2");
         let leaked = watch(|| {
             let split = open_split(&file, &strong()).expect("open_split");
-            assert!(!split.keys().is_empty());
+            assert!(
+                split
+                    .keys()
+                    .windows(BASE64_MARKER.len())
+                    .any(|w| w == BASE64_MARKER)
+            );
             drop(split);
         });
         assert!(
             !leaked,
-            "opening split v2 backup left secret in freed memory"
+            "opening split v2 backup left broker credential in freed memory"
         );
     }
 }

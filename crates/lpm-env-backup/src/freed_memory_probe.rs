@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 compile_error!("the freed-memory probe reads blocks with x86_64 or aarch64 assembly");
 
 pub(crate) const MARKER: &[u8] = b"probe-secret-5ac1d9e3";
+/// Canonical standard base64 marker (20 bytes, valid base64 with no padding)
+/// so tests can embed a watched secret directly inside `brokerCredentials`.
+pub(crate) const BASE64_MARKER: &[u8] = b"probeSecret5ac1d9e3A";
 
 struct Probe;
 
@@ -121,7 +124,8 @@ fn note_size(size: usize) {
 /// `block` must be valid for reading `length` bytes.
 unsafe fn scan(block: *const u8, length: usize, found: &AtomicBool) {
     const CHUNK: usize = 4096;
-    if length < MARKER.len() || !watched() {
+    const MIN_LEN: usize = BASE64_MARKER.len();
+    if length < MIN_LEN || !watched() {
         return;
     }
     // Each chunk follows the end of the one before, so a marker split
@@ -139,6 +143,9 @@ unsafe fn scan(block: *const u8, length: usize, found: &AtomicBool) {
         if window[..filled]
             .windows(MARKER.len())
             .any(|candidate| candidate == MARKER)
+            || window[..filled]
+                .windows(BASE64_MARKER.len())
+                .any(|candidate| candidate == BASE64_MARKER)
         {
             found.store(true, Ordering::Relaxed);
             return;

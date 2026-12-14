@@ -1481,3 +1481,69 @@ fn a_damaged_record_refuses_override_changes_in_the_file_store() {
         );
     });
 }
+
+#[test]
+fn file_store_repair_never_discards_protection_record_on_unreadable_or_invalid_marker() {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        seed_values();
+        let prot_bytes = crate::companion::protection::ProtectionRecord::empty(VAULT)
+            .encode()
+            .expect("encode protection");
+        with_vault_transaction(|directory| {
+            commit_unchecked(
+                directory,
+                VAULT,
+                vec![
+                    write(marker_account(), b"{corrupt marker".to_vec()),
+                    write(record("protection", None), prot_bytes.clone()),
+                ],
+            )
+        })
+        .expect("seed invalid marker beside protection record");
+        crate::companion::forget(VAULT);
+
+        let reviewed = review();
+        assert!(!reviewed.problems.is_empty());
+        assert!(
+            reviewed.repairs().is_empty(),
+            "CLI repair must offer no discard when protection record is present: {reviewed:?}"
+        );
+
+        // Even an unreadable (corrupted ciphertext) marker beside a protection record
+        // must map to no CLI repair, never DiscardProject.
+        let marker_file = vaults_path(home)
+            .join(companion_folder_name(VAULT))
+            .join(entry_name(&marker_account()));
+        std::fs::write(
+            &marker_file,
+            vec![0_u8; MAX_SEALED_ENTRY_BYTES as usize + 1],
+        )
+        .expect("corrupt marker past cap");
+        crate::companion::forget(VAULT);
+
+        let reviewed_unreadable = review();
+        assert!(!reviewed_unreadable.problems.is_empty());
+        assert!(
+            reviewed_unreadable.repairs().is_empty(),
+            "file store must not discard protection when marker is unreadable: {reviewed_unreadable:?}"
+        );
+
+        // Defense in depth: forcing a DiscardProject through run_repairs is refused
+        // and leaves the protection record intact.
+        let forced = CompanionReview::discard(VAULT, "forced".to_owned());
+        let err = with_vault_transaction(|directory| {
+            let mut companion = FileCompanion::open(directory)?;
+            crate::companion::repair::run_repairs(&mut companion, VAULT, &forced)
+        })
+        .expect_err("run_repairs must refuse DiscardProject when protection is present");
+        assert!(err.contains("LPM Vault"), "{err}");
+
+        let still_there = with_vault_transaction(|directory| {
+            let mut companion = FileCompanion::open(directory)?;
+            companion.read(&record("protection", None))
+        })
+        .expect("read protection");
+        assert_eq!(still_there, Some(prot_bytes));
+    });
+}

@@ -6,10 +6,8 @@
 //! reads the project's marker inside its lock, finishes any interrupted
 //! lifecycle step, and applies the operation matrix before touching values.
 
-#[cfg(target_os = "macos")]
-pub(crate) use lpm_env_companion::graph;
 pub(crate) use lpm_env_companion::{
-    account, assessment, gate, invariants, lifecycle, marker, overrides,
+    account, assessment, gate, graph, invariants, lifecycle, marker, overrides, protection,
 };
 
 #[cfg(debug_assertions)]

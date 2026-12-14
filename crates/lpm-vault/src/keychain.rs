@@ -1361,6 +1361,16 @@ fn validate_transaction_target(account: &str, value: Option<&[u8]>) -> Result<()
     if crate::companion::account::is_in_companion_namespace(account) {
         let parsed = CompanionAccount::parse(account)
             .ok_or_else(|| "vault transaction companion account is invalid".to_owned())?;
+        if let CompanionAccount::Record { kind, .. } | CompanionAccount::Staged { kind, .. } =
+            &parsed
+            && crate::companion::graph::PROTECTED
+                .kinds
+                .contains(&kind.as_str())
+        {
+            return Err(
+                "secret protection records cannot be modified by CLI transactions".to_owned(),
+            );
+        }
         if let (CompanionAccount::Marker { vault_id }, Some(value)) = (&parsed, value) {
             Marker::parse(vault_id, value)
                 .map_err(|error| format!("vault transaction feature marker is invalid: {error}"))?;
@@ -1374,8 +1384,8 @@ fn validate_transaction_target(account: &str, value: Option<&[u8]>) -> Result<()
         return Ok(());
     }
     if account == crate::protection_records::PAIRING_ALLOWANCE_ACCOUNT {
-        if let Some(value) = value {
-            crate::protection_records::PairingAllowance::parse_bytes(value)?;
+        if value.is_some() {
+            return Err("pairing allowance is written by LPM Vault only".to_owned());
         }
         return Ok(());
     }
@@ -4313,19 +4323,19 @@ mod tests {
         assert!(validate_transaction_target(CACHE_HMAC_ACCOUNT, Some(&[0xffu8; 31])).is_err());
         assert!(validate_transaction_target(CACHE_HMAC_ACCOUNT, Some(&[0xffu8; 33])).is_err());
 
-        // Valid pairing allowance is accepted; malformed or unknown fields are rejected.
+        // Pairing allowance writes are refused on the CLI transaction path; deletions are allowed.
         let allowance =
             PairingAllowance::new("AB12CD", "usr_123", "https://lpm.dev", 1_797_100_600)
                 .expect("valid allowance");
         let encoded = allowance.encode().expect("encode");
-        assert!(validate_transaction_target(PAIRING_ALLOWANCE_ACCOUNT, Some(&encoded)).is_ok());
+        assert!(validate_transaction_target(PAIRING_ALLOWANCE_ACCOUNT, Some(&encoded)).is_err());
         assert!(validate_transaction_target(PAIRING_ALLOWANCE_ACCOUNT, None).is_ok());
-        assert!(
-            validate_transaction_target(
-                PAIRING_ALLOWANCE_ACCOUNT,
-                Some(br#"{"code":"AB12CD","principal":"u","origin":"https://lpm.dev","expiresAt":1,"extra":true}"#)
-            )
-            .is_err()
-        );
+
+        // Protection and brokered companion records cannot be modified by CLI transactions.
+        for kind in ["protection", "brokered"] {
+            let account = crate::companion::account::record_account(kind, "proj-1", None);
+            assert!(validate_transaction_target(&account, Some(b"{}")).is_err());
+            assert!(validate_transaction_target(&account, None).is_err());
+        }
     }
 }

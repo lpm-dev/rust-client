@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "name": "valid_ten_minute_allowance",
+      "nowSecs": 1797100000,
+      "json": "{\"code\":\"AB12CD\",\"principal\":\"usr_123\",\"origin\":\"https://lpm.dev\",\"expiresAt\":1797100600}",
+      "valid": true,
+      "active": true
+    },
+    {
+      "name": "valid_localhost_allowance",
+      "nowSecs": 1797100000,
+      "json": "{\"code\":\"ZX98CV\",\"principal\":\"usr_dev\",\"origin\":\"http://localhost:3000\",\"expiresAt\":1797100300}",
+      "valid": true,
+      "active": true
+    },
+    {
+      "name": "expired_allowance_parses_as_inactive",
+      "nowSecs": 1797100600,
+      "json": "{\"code\":\"AB12CD\",\"principal\":\"usr_123\",\"origin\":\"https://lpm.dev\",\"expiresAt\":1797100600}",
+      "valid": true,
+      "active": false
+    },
+    {
+      "name": "ttl_exceeding_ten_minutes_is_inactive",
+      "nowSecs": 1797100000,
+      "json": "{\"code\":\"AB12CD\",\"principal\":\"usr_123\",\"origin\":\"https://lpm.dev\",\"expiresAt\":1797100601}",
+      "valid": true,
+      "active": false
+    },
+    {
+      "name": "unknown_field_rejected",
+      "nowSecs": 1797100000,
+      "json": "{\"code\":\"AB12CD\",\"principal\":\"usr_123\",\"origin\":\"https://lpm.dev\",\"expiresAt\":1797100600,\"extra\":1}",
+      "valid": false,
+      "active": false
+    },
+    {
+      "name": "non_canonical_origin_rejected",
+      "nowSecs": 1797100000,
+      "json": "{\"code\":\"AB12CD\",\"principal\":\"usr_123\",\"origin\":\"https://lpm.dev/\",\"expiresAt\":1797100600}",
+      "valid": false,
+      "active": false
+    }
+  ]
+}

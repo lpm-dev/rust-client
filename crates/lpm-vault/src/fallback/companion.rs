@@ -1380,20 +1380,25 @@ pub(crate) fn review_companion_data_unlocked(
     vault_id: &str,
 ) -> Result<CompanionReview, String> {
     let mut companion = FileCompanion::open(directory)?;
+    let discard_or_vault_only =
+        |companion: &FileCompanion<'_>, description: String| -> Result<CompanionReview, String> {
+            if companion.folder_has_protection(vault_id)? {
+                Ok(CompanionReview::unrepairable(vault_id, description))
+            } else {
+                Ok(CompanionReview::discard(vault_id, description))
+            }
+        };
     match companion.recover(vault_id) {
         Ok(()) => {}
         Err(RecoveryError::Stuck(reason)) => {
-            return Ok(CompanionReview::discard(
-                vault_id,
-                Damage::Unfinished(reason).to_string(),
-            ));
+            return discard_or_vault_only(&companion, Damage::Unfinished(reason).to_string());
         }
         Err(RecoveryError::Failed(error)) => return Err(error),
     }
     let strays = companion.stray_entries(vault_id)?;
     if !strays.is_empty() {
-        return Ok(CompanionReview::discard(
-            vault_id,
+        return discard_or_vault_only(
+            &companion,
             format!(
                 "its folder holds files LPM doesn't write: {}",
                 strays
@@ -1402,11 +1407,10 @@ pub(crate) fn review_companion_data_unlocked(
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-        ));
+        );
     }
     // A marker that won't decrypt says nothing about what the project holds,
-    // so only discarding everything repairs it. A record that won't decrypt
-    // is judged by the review, which removes its feature alone.
+    // so only discarding everything repairs it (unless protection records exist).
     let marker = CompanionAccount::Marker {
         vault_id: vault_id.to_owned(),
     };
@@ -1422,7 +1426,7 @@ pub(crate) fn review_companion_data_unlocked(
             Some(Ok(sealed)) => open(&companion.data_key()?, &marker, sealed).err(),
         };
         if let Some(error) = unreadable {
-            return Ok(CompanionReview::discard(vault_id, error));
+            return discard_or_vault_only(&companion, error);
         }
     }
     let gate = crate::companion::authorize(&mut companion, vault_id, Operation::Maintenance)?;
@@ -1446,6 +1450,12 @@ pub(crate) fn repair_companion_data_unlocked(
     }
     let mut companion = FileCompanion::open(directory)?;
     if reviewed.repairs() == [CompanionRepair::DiscardProject] {
+        if companion.folder_has_protection(vault_id)? {
+            return Err(
+                "refusing to discard secret protection data from the CLI; repair it in LPM Vault"
+                    .to_owned(),
+            );
+        }
         companion.discard_project(vault_id)?;
         return Ok(vec![CompanionRepair::DiscardProject]);
     }
@@ -1487,6 +1497,23 @@ impl FileCompanion<'_> {
             .into_iter()
             .filter(|name| parse_entry_name(vault_id, name).is_none())
             .collect())
+    }
+
+    /// Whether `vault_id`'s folder holds any `protection` or `brokered` entry,
+    /// ignoring stray files so strays do not mask or fabricate protection.
+    fn folder_has_protection(&self, vault_id: &str) -> Result<bool, String> {
+        let Some(folder) = self.folder(vault_id)? else {
+            return Ok(false);
+        };
+        Ok(folder.entry_names()?.into_iter().any(|name| {
+            parse_entry_name(vault_id, &name)
+                .and_then(|account| account.kind().map(str::to_owned))
+                .is_some_and(|kind| {
+                    crate::companion::graph::PROTECTED
+                        .kinds
+                        .contains(&kind.as_str())
+                })
+        }))
     }
 
     /// Discard every companion record of `vault_id`, keeping its values:

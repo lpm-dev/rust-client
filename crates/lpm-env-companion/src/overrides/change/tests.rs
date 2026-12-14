@@ -1374,6 +1374,15 @@ fn a_project_without_values_keeps_the_gate_a_plan_with_values_keeps() {
 }
 
 fn purge(environments: &[&str], keys: &[&str], values: &[&str]) -> Edit {
+    purge_with_tokens(environments, keys, values, &[])
+}
+
+fn purge_with_tokens(
+    environments: &[&str],
+    keys: &[&str],
+    values: &[&str],
+    tokens: &[&str],
+) -> Edit {
     Edit::Purge {
         environments: environments.iter().map(|s| (*s).to_owned()).collect(),
         keys: keys.iter().map(|s| (*s).to_owned()).collect(),
@@ -1381,7 +1390,57 @@ fn purge(environments: &[&str], keys: &[&str], values: &[&str]) -> Edit {
             .iter()
             .map(|s| Zeroizing::new((*s).to_owned()))
             .collect(),
+        tokens: tokens
+            .iter()
+            .map(|s| Zeroizing::new((*s).to_owned()))
+            .collect(),
     }
+}
+
+#[test]
+fn purge_by_token_catches_url_query_and_percent_encoded_variants_while_ignoring_empty_or_short() {
+    let gate = ProjectGate::Marked(overrides_marker());
+    let record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"DB_QUERY":"postgres://u:p@ssw0rd@h/db?sslmode=require","DB_ENCODED":"postgres://u:p%40ssw0rd@h/db","DB_BARE":"p@ssw0rd","EMPTY":"","SHORT_FLAG":"ok","KEEP":"unrelated"},"unset":[]}}}"#;
+
+    // Empty string in `values` and `< 4`-byte token in `tokens` must NOT wipe unrelated overrides.
+    let noop = plan(
+        &gate,
+        Some(record),
+        vec![purge_with_tokens(&[], &[], &[""], &["ok"])],
+        None,
+    )
+    .expect("short/empty purge is safe no-op");
+    assert!(noop.mutations.is_empty());
+    assert_eq!(
+        noop.effects,
+        vec![Effect::Purged {
+            removed: Vec::new()
+        }]
+    );
+
+    // Token match catches raw URL with query string, percent-encoded URL, and bare password.
+    let planned = plan(
+        &gate,
+        Some(record),
+        vec![purge_with_tokens(&[], &[], &[], &["p@ssw0rd"])],
+        None,
+    )
+    .expect("token purge succeeds");
+    assert_eq!(
+        planned.effects,
+        vec![Effect::Purged {
+            removed: vec![
+                ("development".to_owned(), "DB_BARE".to_owned()),
+                ("development".to_owned(), "DB_ENCODED".to_owned()),
+                ("development".to_owned(), "DB_QUERY".to_owned()),
+            ],
+        }]
+    );
+    let written = written_record(&planned).expect("record rewritten");
+    assert!(written.contains("\"EMPTY\":\"\""));
+    assert!(written.contains("\"SHORT_FLAG\":\"ok\""));
+    assert!(written.contains("\"KEEP\":\"unrelated\""));
+    assert!(!written.contains("ssw0rd"));
 }
 
 #[test]

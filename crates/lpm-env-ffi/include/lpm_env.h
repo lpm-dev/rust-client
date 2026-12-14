@@ -9,6 +9,7 @@
 #define LPM_ENV_SEAL_INPUT_LIMIT (64 * 1024)
 #define LPM_ENV_BACKUP_FILE_LIMIT (64 * 1024 * 1024)
 #define LPM_ENV_BACKUP_PASSPHRASE_LIMIT (4 * 1024)
+#define LPM_ENV_BACKUP_RESTORE_PLAN_INPUT_LIMIT (8 * 1024 * 1024)
 #define LPM_ENV_HISTORY_INPUT_LIMIT (4 * 1024 * 1024)
 #define LPM_ENV_OVERRIDES_INPUT_LIMIT (16 * 1024 * 1024)
 
@@ -222,14 +223,20 @@ LPMEnvResult lpm_env_backup_open_split(const uint8_t *file, size_t file_length,
                                      const uint8_t *passphrase, size_t passphrase_length,
                                      size_t *payload_offset, size_t *payload_length,
                                      size_t *keys_offset, size_t *keys_length);
-/* Validate a backup restore against projects already converted on this Mac and
- * return the mandatory four-stage restore order. Input {backupProjects:
- * [{vaultId, hasRawValues, rawKeys?, hasBrokerItems?, hasProtection?}],
- * localConverted?: [{vaultId, convertedKeys?}]}, at most LPM_ENV_INPUT_LIMIT
- * bytes. Output {stages: ["protectionAndMarker", "stageDisabledBrokerItems",
- * "writeValues", "activateBrokerItems"], projects: [vaultId]}. Refuses with
- * backup.converted_project_raw_values {vaultId} if restoring would write raw
- * values into a locally converted project.
+/* Validate a backup restore against local project protection/conversion states
+ * on this Mac and return the mandatory four-stage restore order. Input
+ * {backupProjects: [{vaultId, hasRawValues, rawKeys?: {env: [KEY]},
+ * hasBrokerItems?, hasProtection?}], localProjects?: [{vaultId, isProtected?,
+ * isConverted?, convertedKeys?: {env: [KEY]}, stateUnknown?}]}, at most
+ * LPM_ENV_BACKUP_RESTORE_PLAN_INPUT_LIMIT bytes (at most 10000 projects per
+ * list and 100000 total keys). Output {stages: ["protectionAndMarker",
+ * "stageDisabledBrokerItems", "writeValues", "activateBrokerItems"], projects:
+ * [vaultId]}. Status 2 refuses malformed JSON or invalid vault/env/key names
+ * without echoing input. Status 5 refuses with backup.too_large,
+ * backup.too_many_projects, backup.duplicate_project {vaultId},
+ * backup.inconsistent_project {vaultId}, backup.unknown_local_state {vaultId},
+ * backup.protected_project_downgrade {vaultId}, or
+ * backup.converted_project_raw_values {vaultId}.
  * status: 0=planned, 2=invalid input, 3=panic, 5=refused. */
 LPMEnvResult lpm_env_backup_plan_restore(const uint8_t *input, size_t length);
 /* Companion storage: records kept next to an env project's values item in the
@@ -266,11 +273,13 @@ LPMEnvResult lpm_env_companion_account_names(const uint8_t *input, size_t input_
  * reason?, repair:
  * {action: "discardProject" | "removeFeature" | "removeUnlisted", feature?} |
  * null}], repairs: [{action, feature?}], allows: {readExcludingOverrides,
- * readApplyingOverrides, write}, readsOverrides}. readsOverrides says whether
- * the client reads the overrides record, with the values' approval, and
- * assesses again with it: only when the record's contents decide part of the
+ * readApplyingOverrides, write}, readsOverrides, readsProtection}. readsOverrides
+ * says whether the client reads the overrides record, with the values' approval,
+ * and assesses again with it: only when the record's contents decide part of the
  * assessment, inventory shows the record, hasValues is true, and neither
- * accessDamage nor unfinished is given. A record given otherwise is ignored,
+ * accessDamage nor unfinished is given. readsProtection says the same for the
+ * open protection record (no values approval needed), only when protected is
+ * active at a supported schema version. A record given otherwise is ignored,
  * so its contents never count.
  * repairs lists what sets every damage right, each once in the order found: a
  * discardProject alone when any damage needs one, none for damaged access.
@@ -481,8 +490,9 @@ LPMEnvResult lpm_env_overrides_read(const uint8_t *input, size_t input_length);
  * | {action: "environmentDuplicated", from, to} | {action: "environmentCreated",
  * environment} | {action: "environmentsChanged", renamed: [{from, to}],
  * removed: [environment]} | {action: "purge", environments?: [environment],
- * keys?: [key], values?: [blob]}]}, at most 1024 edits, with at most 1024 list
- * entries across environmentsChanged and purge edits, and at most 131072
+ * keys?: [key], values?: [blob], tokens?: [blob]}]}, at most 1024 edits, with
+ * at most 1024 list entries across environmentsChanged and purge edits, and at
+ * most 131072
  * names; past any of them is invalid input. hasValues, which every plan
  * states, is false when the project's values item is absent: overrides live
  * beside values, so after the marker's refusals a batch that gives no key an

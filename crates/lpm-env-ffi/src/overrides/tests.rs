@@ -1181,4 +1181,53 @@ fn purge_rejects_extra_fields_and_invalid_blobs_or_keys() {
     );
     assert_eq!(status, 5, "{refused}");
     assert_eq!(refused["code"], "overrides.invalid_key");
+
+    // Name validation in purge runs before batch byte limits (and before copying blobs).
+    let big = vec![b'x'; MAX_RECORD_BYTES];
+    let blob_count = (MAX_BATCH_VALUE_BYTES / MAX_RECORD_BYTES) + 2;
+    let blobs: Vec<&[u8]> = vec![big.as_slice(); blob_count];
+    let indices: Vec<usize> = (1..=blob_count).collect();
+    let (status, refused, _) = call(
+        lpm_env_overrides_plan,
+        &json!({
+            "vaultId": VAULT,
+            "hasValues": true,
+            "edits": [{"action": "purge", "keys": ["1BAD"], "values": indices}]
+        }),
+        &blobs,
+    );
+    assert_eq!(status, 5, "{refused}");
+    assert_eq!(refused["code"], "overrides.invalid_key");
+}
+
+#[test]
+fn purge_with_tokens_removes_url_query_and_percent_encoded_override_aliases() {
+    let mut store = Store::default();
+    let (status, _) = store.change(
+        json!([
+            {"action": "set", "environment": "development", "key": "DB_QUERY", "value": 1},
+            {"action": "set", "environment": "development", "key": "DB_ENC", "value": 2},
+            {"action": "set", "environment": "development", "key": "KEEP", "value": 3},
+        ]),
+        &[
+            b"postgres://u:p@ssw0rd@h/db?sslmode=require",
+            b"postgres://u:p%40ssw0rd@h/db",
+            b"safe",
+        ],
+    );
+    assert_eq!(status, 0);
+
+    let (status, response) =
+        store.change(json!([{"action": "purge", "tokens": [1]}]), &[b"p@ssw0rd"]);
+    assert_eq!(status, 0, "{response}");
+    assert_eq!(
+        response["effects"],
+        json!([{
+            "kind": "purged",
+            "removed": [
+                {"environment": "development", "key": "DB_ENC"},
+                {"environment": "development", "key": "DB_QUERY"},
+            ]
+        }])
+    );
 }

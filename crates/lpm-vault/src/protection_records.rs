@@ -8,10 +8,14 @@
 //!
 //! Both account names start with `__` (like `__org_associations__`), so Vault
 //! never lists them as projects and older companion engines ignore them.
+//! On macOS, every Keychain operation on these records is strictly
+//! non-interactive and never prompts for Touch ID.
 
+use hmac::{Hmac, KeyInit, Mac};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::storage_transaction::VaultStorageDirectory;
@@ -75,30 +79,60 @@ pub fn read_cache_hmac_key() -> Result<Option<Zeroizing<[u8; CACHE_HMAC_LEN]>>, 
 /// Read the Mac-level cache HMAC key, creating and storing 32 random bytes
 /// once if absent.
 ///
-/// Never overwrites a damaged record: if an existing record has the wrong
-/// length, this returns an error.
+/// Never overwrites a damaged record or a key created concurrently by another
+/// writer (such as LPM Vault): add-only creation lets the concurrent writer win
+/// and returns its stored key.
 pub fn get_or_create_cache_hmac_key() -> Result<Zeroizing<[u8; CACHE_HMAC_LEN]>, String> {
-    if let Some(existing) = read_cache_hmac_key()? {
-        return Ok(existing);
-    }
-    crate::with_project_vault_transaction(|directory| {
-        if let Some(bytes) =
-            read_open_record_unlocked(directory, CACHE_HMAC_ACCOUNT, CACHE_HMAC_FALLBACK_FILE, 64)?
-        {
-            let bytes = Zeroizing::new(bytes);
-            return validate_cache_hmac_bytes(&bytes);
+    #[cfg(target_os = "macos")]
+    if !crate::force_file_vault_backend() {
+        // Fast path on macOS Keychain: single non-interactive open read, no lock.
+        if let Some(existing) = read_cache_hmac_key()? {
+            return Ok(existing);
         }
-        let mut key = Zeroizing::new([0u8; CACHE_HMAC_LEN]);
-        rand::rng().fill_bytes(&mut *key);
-        write_open_record_unlocked(
-            directory,
-            CACHE_HMAC_ACCOUNT,
-            CACHE_HMAC_FALLBACK_FILE,
-            &*key,
-            "cache HMAC key",
-        )?;
-        Ok(key)
+    }
+    // Single lock acquisition for file fallback and for macOS cold creation.
+    crate::with_project_vault_transaction(|directory| {
+        get_or_create_cache_hmac_key_with(
+            || {
+                read_open_record_unlocked(
+                    directory,
+                    CACHE_HMAC_ACCOUNT,
+                    CACHE_HMAC_FALLBACK_FILE,
+                    64,
+                )
+            },
+            |candidate| {
+                add_open_record_if_absent_unlocked(
+                    directory,
+                    CACHE_HMAC_ACCOUNT,
+                    CACHE_HMAC_FALLBACK_FILE,
+                    candidate,
+                    "cache HMAC key",
+                )
+            },
+        )
     })
+}
+
+fn get_or_create_cache_hmac_key_with(
+    mut read: impl FnMut() -> Result<Option<Vec<u8>>, String>,
+    mut add_if_absent: impl FnMut(&[u8; CACHE_HMAC_LEN]) -> Result<bool, String>,
+) -> Result<Zeroizing<[u8; CACHE_HMAC_LEN]>, String> {
+    if let Some(bytes) = read()? {
+        let bytes = Zeroizing::new(bytes);
+        return validate_cache_hmac_bytes(&bytes);
+    }
+    let mut candidate = Zeroizing::new([0u8; CACHE_HMAC_LEN]);
+    rand::rng().fill_bytes(&mut *candidate);
+    if add_if_absent(&candidate)? {
+        return Ok(candidate);
+    }
+    // Another writer (e.g., LPM Vault) created the key concurrently: re-read
+    // and return the winning key without overwriting it.
+    let stored =
+        read()?.ok_or_else(|| "cache HMAC key disappeared after concurrent creation".to_owned())?;
+    let stored = Zeroizing::new(stored);
+    validate_cache_hmac_bytes(&stored)
 }
 
 /// Store an explicit 32-byte Mac-level cache HMAC key (for home move or tests).
@@ -110,6 +144,7 @@ pub fn write_cache_hmac_key(key: &[u8; CACHE_HMAC_LEN]) -> Result<(), String> {
             CACHE_HMAC_FALLBACK_FILE,
             key,
             "cache HMAC key",
+            true,
         )
     })
 }
@@ -126,38 +161,16 @@ pub fn delete_cache_hmac_key() -> Result<(), String> {
     })
 }
 
-/// Compute RFC 2104 HMAC-SHA256 over the concatenation of `chunks`.
-///
-/// Key pad buffers are wiped on drop so key material does not linger on stack.
+/// Compute RFC 2104 HMAC-SHA256 over the concatenation of `chunks` using
+/// `hmac::Hmac<Sha256>` (whose `zeroize` feature wipes internal pads and
+/// hash midstates on drop).
 pub fn hmac_sha256(key: &[u8], chunks: &[&[u8]]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-
-    let mut key_block = Zeroizing::new([0u8; BLOCK_SIZE]);
-    if key.len() > BLOCK_SIZE {
-        let digest = Sha256::digest(key);
-        key_block[..32].copy_from_slice(&digest);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = Zeroizing::new([0x36u8; BLOCK_SIZE]);
-    let mut opad = Zeroizing::new([0x5cu8; BLOCK_SIZE]);
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad.as_slice());
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key)
+        .expect("HMAC-SHA256 accepts keys of any length");
     for chunk in chunks {
-        inner.update(chunk);
+        mac.update(chunk);
     }
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad.as_slice());
-    outer.update(inner_digest);
-    outer.finalize().into()
+    mac.finalize().into_bytes().into()
 }
 
 /// Compute a domain-separated, length-prefixed HMAC-SHA256 fingerprint for a
@@ -274,6 +287,7 @@ impl PairingAllowance {
         }
         if self.principal.is_empty()
             || self.principal.len() > MAX_PRINCIPAL_LEN
+            || self.principal.trim() != self.principal
             || self.principal.chars().any(is_disallowed_metadata_char)
         {
             return Err("pairing allowance principal is invalid".to_owned());
@@ -313,8 +327,7 @@ impl PairingAllowance {
     /// Whether this allowance authorizes pairing `code` for `principal` on
     /// `origin` at `now_secs`.
     ///
-    /// Uses constant-time byte comparison on the uppercased pairing code so
-    /// code checks do not short-circuit.
+    /// Uses `subtle::ConstantTimeEq` on the uppercased pairing code.
     pub fn matches(&self, code: &str, principal: &str, origin: &str, now_secs: u64) -> bool {
         if !self.is_active(now_secs) {
             return false;
@@ -323,15 +336,16 @@ impl PairingAllowance {
             return false;
         };
         let normalized_code = Zeroizing::new(code.to_ascii_uppercase());
-        let code_ok = constant_time_bytes_eq(self.code.as_bytes(), normalized_code.as_bytes());
+        let code_ok = bool::from(self.code.as_bytes().ct_eq(normalized_code.as_bytes()));
         code_ok && self.principal == principal && self.origin == canonical_origin
     }
 }
 
 /// Read the active pairing allowance at `now_secs`.
 ///
-/// Returns `Ok(None)` if absent or already expired. Fails closed (`Err`) if the
-/// stored record is malformed or claims a TTL exceeding 10 minutes.
+/// Returns `Ok(None)` if absent or already expired (deleting expired records so
+/// a clock rollback cannot revive them). Fails closed (`Err`) if the stored
+/// record is malformed or claims a TTL exceeding 10 minutes.
 pub fn read_pairing_allowance(now_secs: u64) -> Result<Option<PairingAllowance>, String> {
     let raw = read_open_record(
         PAIRING_ALLOWANCE_ACCOUNT,
@@ -344,6 +358,7 @@ pub fn read_pairing_allowance(now_secs: u64) -> Result<Option<PairingAllowance>,
     let bytes = Zeroizing::new(bytes);
     let allowance = PairingAllowance::parse_bytes(&bytes)?;
     if now_secs >= allowance.expires_at {
+        let _ = delete_pairing_allowance();
         return Ok(None);
     }
     if allowance.expires_at - now_secs > PAIRING_ALLOWANCE_MAX_TTL_SECS {
@@ -352,6 +367,48 @@ pub fn read_pairing_allowance(now_secs: u64) -> Result<Option<PairingAllowance>,
         ));
     }
     Ok(Some(allowance))
+}
+
+/// Atomically consume (read and delete) an active pairing allowance inside the
+/// vault lock so a single allowance cannot be replayed across multiple runs.
+///
+/// Expired records are deleted and return `Ok(None)`. Malformed or over-TTL
+/// records fail closed (`Err`).
+pub fn take_pairing_allowance(now_secs: u64) -> Result<Option<PairingAllowance>, String> {
+    crate::with_project_vault_transaction(|directory| {
+        let raw = read_open_record_unlocked(
+            directory,
+            PAIRING_ALLOWANCE_ACCOUNT,
+            PAIRING_ALLOWANCE_FALLBACK_FILE,
+            PAIRING_ALLOWANCE_MAX_BYTES as u64,
+        )?;
+        let Some(bytes) = raw else {
+            return Ok(None);
+        };
+        let bytes = Zeroizing::new(bytes);
+        let allowance = PairingAllowance::parse_bytes(&bytes)?;
+        if now_secs >= allowance.expires_at {
+            delete_open_record_unlocked(
+                directory,
+                PAIRING_ALLOWANCE_ACCOUNT,
+                PAIRING_ALLOWANCE_FALLBACK_FILE,
+                "pairing allowance",
+            )?;
+            return Ok(None);
+        }
+        if allowance.expires_at - now_secs > PAIRING_ALLOWANCE_MAX_TTL_SECS {
+            return Err(format!(
+                "pairing allowance TTL exceeds {PAIRING_ALLOWANCE_MAX_TTL_SECS} seconds"
+            ));
+        }
+        delete_open_record_unlocked(
+            directory,
+            PAIRING_ALLOWANCE_ACCOUNT,
+            PAIRING_ALLOWANCE_FALLBACK_FILE,
+            "pairing allowance",
+        )?;
+        Ok(Some(allowance))
+    })
 }
 
 /// Store a validated pairing allowance whose TTL at `now_secs` does not exceed
@@ -366,6 +423,7 @@ pub fn write_pairing_allowance(allowance: &PairingAllowance, now_secs: u64) -> R
             PAIRING_ALLOWANCE_FALLBACK_FILE,
             &bytes,
             "pairing allowance",
+            true,
         )
     })
 }
@@ -386,19 +444,14 @@ fn is_disallowed_metadata_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
         )
-}
-
-fn constant_time_bytes_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
 }
 
 fn read_open_record(
@@ -414,7 +467,7 @@ fn read_open_record(
     #[cfg(target_os = "macos")]
     {
         let _ = (fallback_file, max_bytes);
-        crate::macos_keychain::read_bytes(&vault_service(), account)
+        crate::macos_keychain::read_open_bytes_non_interactive(&vault_service(), account)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -436,11 +489,41 @@ fn read_open_record_unlocked(
     #[cfg(target_os = "macos")]
     {
         let _ = (directory, fallback_file, max_bytes);
-        crate::macos_keychain::read_bytes(&vault_service(), account)
+        crate::macos_keychain::read_open_bytes_non_interactive(&vault_service(), account)
     }
     #[cfg(not(target_os = "macos"))]
     {
         directory.read_owner_only_file_capped(fallback_file, account, max_bytes)
+    }
+}
+
+fn add_open_record_if_absent_unlocked(
+    directory: &VaultStorageDirectory,
+    account: &str,
+    fallback_file: &str,
+    bytes: &[u8],
+    label: &str,
+) -> Result<bool, String> {
+    if crate::force_file_vault_backend() {
+        if directory.entry_exists(fallback_file)? {
+            return Ok(false);
+        }
+        directory.write_owner_only_file_durable(fallback_file, bytes, label)?;
+        return Ok(true);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (directory, fallback_file, label);
+        crate::macos_keychain::add_open_bytes_non_interactive(&vault_service(), account, bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = account;
+        if directory.entry_exists(fallback_file)? {
+            return Ok(false);
+        }
+        directory.write_owner_only_file_durable(fallback_file, bytes, label)?;
+        Ok(true)
     }
 }
 
@@ -450,6 +533,7 @@ fn write_open_record_unlocked(
     fallback_file: &str,
     bytes: &[u8],
     label: &str,
+    update_first: bool,
 ) -> Result<(), String> {
     if crate::force_file_vault_backend() {
         return directory.write_owner_only_file_durable(fallback_file, bytes, label);
@@ -457,11 +541,16 @@ fn write_open_record_unlocked(
     #[cfg(target_os = "macos")]
     {
         let _ = (directory, fallback_file, label);
-        crate::macos_keychain::write_bytes(&vault_service(), account, bytes)
+        crate::macos_keychain::write_open_bytes_non_interactive(
+            &vault_service(),
+            account,
+            bytes,
+            update_first,
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = account;
+        let _ = (account, update_first);
         directory.write_owner_only_file_durable(fallback_file, bytes, label)
     }
 }
@@ -479,7 +568,7 @@ fn delete_open_record_unlocked(
     #[cfg(target_os = "macos")]
     {
         let _ = (directory, fallback_file, label);
-        crate::macos_keychain::delete(&vault_service(), account).map(|_| ())
+        crate::macos_keychain::delete_open_non_interactive(&vault_service(), account)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -510,7 +599,6 @@ mod tests {
 
     #[test]
     fn hmac_sha256_matches_rfc_4231_test_vectors() {
-        // RFC 4231 Test Case 1
         let key1 = [0x0bu8; 20];
         let mac1 = hmac_sha256(&key1, &[b"Hi There"]);
         assert_eq!(
@@ -518,14 +606,12 @@ mod tests {
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
 
-        // RFC 4231 Test Case 2
         let mac2 = hmac_sha256(b"Jefe", &[b"what do ya want ", b"for nothing?"]);
         assert_eq!(
             hex::encode(mac2),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
 
-        // RFC 4231 Test Case 6 (key longer than 64-byte block size)
         let key6 = [0xaau8; 131];
         let mac6 = hmac_sha256(
             &key6,
@@ -554,6 +640,22 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_cache_hmac_creator_wins_without_being_overwritten() {
+        let concurrent_key = [0x5Au8; CACHE_HMAC_LEN];
+        let stored = std::cell::RefCell::new(None::<Vec<u8>>);
+        let result = get_or_create_cache_hmac_key_with(
+            || Ok(stored.borrow().clone()),
+            |_candidate| {
+                // Simulate Vault creating the key between read and add.
+                *stored.borrow_mut() = Some(concurrent_key.to_vec());
+                Ok(false)
+            },
+        )
+        .expect("re-read winning key");
+        assert_eq!(*result, concurrent_key);
+    }
+
+    #[test]
     fn cache_hmac_key_round_trips_is_idempotent_and_fails_closed_when_damaged() {
         with_temp_vault_home(|_home| {
             force_file_vault();
@@ -574,7 +676,6 @@ mod tests {
                 explicit
             );
 
-            // Corrupt the stored file to 16 bytes -> must fail closed and never overwrite.
             let file_path = crate::lpm_root_dir()
                 .expect("lpm root")
                 .join(CACHE_HMAC_FALLBACK_FILE);
@@ -592,7 +693,40 @@ mod tests {
     }
 
     #[test]
-    fn pairing_allowance_round_trips_enforces_ten_minute_ttl_and_redacts_code() {
+    fn pairing_allowance_round_trips_consumes_once_deletes_on_expiry_and_matches_fixture() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fixture {
+            schema_version: u8,
+            cases: Vec<FixtureCase>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FixtureCase {
+            name: String,
+            now_secs: u64,
+            json: String,
+            valid: bool,
+            active: bool,
+        }
+
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../tests/fixtures/pairing-allowance-v1.json"))
+                .expect("fixture decodes");
+        assert_eq!(fixture.schema_version, 1);
+        for case in fixture.cases {
+            let parsed = PairingAllowance::parse_bytes(case.json.as_bytes());
+            assert_eq!(parsed.is_ok(), case.valid, "{}", case.name);
+            if let Ok(allowance) = parsed {
+                assert_eq!(
+                    allowance.is_active(case.now_secs),
+                    case.active,
+                    "{}",
+                    case.name
+                );
+            }
+        }
+
         with_temp_vault_home(|_home| {
             force_file_vault();
 
@@ -611,26 +745,41 @@ mod tests {
                 "Debug must redact pairing code"
             );
 
+            // Reject invisible/whitespace principals.
+            assert!(
+                PairingAllowance::new("AB12CD", " usr_123", "https://lpm.dev", now + 60).is_err()
+            );
+            assert!(
+                PairingAllowance::new("AB12CD", "usr\u{200B}_123", "https://lpm.dev", now + 60)
+                    .is_err()
+            );
+
             write_pairing_allowance(&allowance, now).expect("write allowance");
 
-            let loaded = read_pairing_allowance(now + 1)
-                .expect("read active")
+            // take_pairing_allowance consumes once; second take returns None.
+            let taken = take_pairing_allowance(now + 1)
+                .expect("take active")
                 .expect("active allowance");
-            assert!(loaded.matches("ab12cd", "usr_123", "https://lpm.dev/", now + 1));
-            assert!(!loaded.matches("ZZZZZZ", "usr_123", "https://lpm.dev", now + 1));
-            assert!(!loaded.matches("AB12CD", "usr_other", "https://lpm.dev", now + 1));
-            assert!(!loaded.matches("AB12CD", "usr_123", "https://evil.example", now + 1));
-            assert!(!loaded.matches(
-                "AB12CD",
-                "usr_123",
-                "https://lpm.dev",
-                now + PAIRING_ALLOWANCE_MAX_TTL_SECS
-            ));
+            assert!(taken.matches("ab12cd", "usr_123", "https://lpm.dev/", now + 1));
+            assert!(!taken.matches("ZZZZZZ", "usr_123", "https://lpm.dev", now + 1));
+            assert!(!taken.matches("AB12CD", "usr_other", "https://lpm.dev", now + 1));
+            assert!(!taken.matches("AB12CD", "usr_123", "https://evil.example", now + 1));
+            assert!(
+                take_pairing_allowance(now + 2)
+                    .expect("second take")
+                    .is_none()
+            );
 
-            // Expired at `expires_at` -> Ok(None).
+            // Expired read deletes the record so a clock rollback cannot revive it.
+            write_pairing_allowance(&allowance, now).expect("rewrite allowance");
             assert!(
                 read_pairing_allowance(now + PAIRING_ALLOWANCE_MAX_TTL_SECS)
                     .expect("expired returns None")
+                    .is_none()
+            );
+            assert!(
+                read_pairing_allowance(now + 1)
+                    .expect("clock rollback must not revive deleted expired allowance")
                     .is_none()
             );
 

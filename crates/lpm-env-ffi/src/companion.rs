@@ -13,6 +13,7 @@ use lpm_common::stored_env::is_safe_vault_id;
 use lpm_env_companion::account::CompanionAccount;
 use lpm_env_companion::assessment::{
     Assessment, Observed, Repair, assess_gate, gate_of, reads_overrides_record,
+    reads_protection_record,
 };
 use lpm_env_companion::gate::{Damage, Operation, ProjectGate};
 use lpm_env_companion::graph::{AccessClass, record_access_class};
@@ -377,6 +378,7 @@ pub unsafe extern "C" fn lpm_env_companion_assess(input: *const u8, length: usiz
         repairs: Vec<RepairOutput>,
         allows: Allows,
         reads_overrides: bool,
+        reads_protection: bool,
     }
     fn repair_output(repair: Repair) -> RepairOutput {
         match repair {
@@ -443,6 +445,13 @@ pub unsafe extern "C" fn lpm_env_companion_assess(input: *const u8, length: usiz
                     request.access_damage.as_deref(),
                     request.unfinished.as_deref(),
                 );
+            let reads_protection = reads_protection_record(
+                &request.vault_id,
+                &gate,
+                inventory.as_deref(),
+                request.access_damage.as_deref(),
+                request.unfinished.as_deref(),
+            );
             let assessment = assess_gate(
                 &request.vault_id,
                 gate,
@@ -457,6 +466,7 @@ pub unsafe extern "C" fn lpm_env_companion_assess(input: *const u8, length: usiz
                     protection: request
                         .protection
                         .as_ref()
+                        .filter(|_| reads_protection)
                         .map(|read| read.bytes.as_ref().map(|bytes| bytes.0.as_slice())),
                     access: request.access_damage.as_deref(),
                     unfinished: request.unfinished.as_deref(),
@@ -503,6 +513,7 @@ pub unsafe extern "C" fn lpm_env_companion_assess(input: *const u8, length: usiz
                     write: allows(Operation::Write),
                 },
                 reads_overrides,
+                reads_protection,
             })
         })
     }

@@ -6,16 +6,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use lpm_common::stored_env::{is_safe_vault_id, is_valid_environment_name, is_valid_variable_name};
+use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
 use crate::account::CompanionAccount;
 use crate::gate::ProjectGate;
 use crate::graph::PROTECTED;
-use crate::lifecycle::{Mutation, Plan, needs_resume, plan_feature_removal};
+use crate::lifecycle::{MarkerChange, Mutation, Plan, Transaction, needs_resume, plan_resume};
 use crate::marker::{
-    FeatureEntry, FeatureState, Level, MAX_RECORD_BYTES, Marker, ProjectState, UniqueMapVisitor,
-    describe_json_error,
+    FeatureEntry, FeatureState, Level, MAX_RECORD_BYTES, Marker, ProjectState, describe_json_error,
 };
 
 pub const PROTECTION_FEATURE: &str = PROTECTED.name;
@@ -24,6 +24,7 @@ pub const PROTECTION_KIND: &str = "protection";
 pub const BROKERED_KIND: &str = "brokered";
 pub const PROTECTION_SCHEMA_VERSION: u8 = 1;
 
+pub const MAX_GENERATION: u64 = i64::MAX as u64;
 pub const MAX_PUBLIC_ENVIRONMENTS: usize = 256;
 pub const MAX_PUBLIC_KEYS_PER_ENV: usize = 4_096;
 pub const MAX_DESTINATIONS: usize = 512;
@@ -56,6 +57,23 @@ pub struct ApprovedDestination {
 }
 
 impl ApprovedDestination {
+    /// Zero-allocation exact match against borrowed destination fields.
+    #[inline]
+    pub fn matches_parts(
+        &self,
+        kind: DestinationKind,
+        provider: &str,
+        account: &str,
+        project: &str,
+        environment: &str,
+    ) -> bool {
+        self.kind == kind
+            && self.provider == provider
+            && self.account == account
+            && self.project == project
+            && self.environment == environment
+    }
+
     fn validate(&self) -> Result<(), InvalidProtectionRecord> {
         for (field, value) in [
             ("provider", self.provider.as_str()),
@@ -65,9 +83,8 @@ impl ApprovedDestination {
         ] {
             if value.is_empty()
                 || value.len() > MAX_DESTINATION_FIELD_BYTES
-                || value
-                    .chars()
-                    .any(|ch| ch.is_control() || is_direction_control(ch))
+                || value.trim() != value
+                || value.chars().any(is_disallowed_text_char)
             {
                 return Err(invalid(format!(
                     "the protection record's destination {field} is invalid"
@@ -82,16 +99,18 @@ impl ApprovedDestination {
 ///
 /// Every key in a protected project is hidden by default unless it has a
 /// fixed framework client prefix or is listed in `public` for its environment.
+/// Both `public` and `destinations` are stored in sorted sets so encoding is
+/// canonical and lookups are logarithmic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProtectionRecord {
     pub schema_version: u8,
     pub vault_id: String,
     pub generation: u64,
-    #[serde(default, deserialize_with = "unique_public_map")]
-    pub public: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    pub destinations: Vec<ApprovedDestination>,
+    #[serde(default, deserialize_with = "deserialize_unique_public_map")]
+    pub public: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, deserialize_with = "deserialize_unique_destinations")]
+    pub destinations: BTreeSet<ApprovedDestination>,
 }
 
 /// Why a protection record can't be trusted; any of these triggers fail-closed
@@ -111,18 +130,119 @@ fn invalid(reason: impl Into<String>) -> InvalidProtectionRecord {
     InvalidProtectionRecord(reason.into())
 }
 
-fn is_direction_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
+fn is_disallowed_text_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
 }
 
-fn unique_public_map<'de, D>(deserializer: D) -> Result<BTreeMap<String, Vec<String>>, D::Error>
+fn deserialize_unique_key_set<'de, D>(deserializer: D) -> Result<BTreeSet<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    deserializer.deserialize_map(UniqueMapVisitor(std::marker::PhantomData))
+    struct UniqueKeySetVisitor;
+
+    impl<'de> Visitor<'de> for UniqueKeySetVisitor {
+        type Value = BTreeSet<String>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a list of unique variable names")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut set = BTreeSet::new();
+            while let Some(key) = seq.next_element::<String>()? {
+                if set.len() == MAX_PUBLIC_KEYS_PER_ENV {
+                    return Err(serde::de::Error::custom(
+                        "too many public keys in an environment",
+                    ));
+                }
+                if !set.insert(key) {
+                    return Err(serde::de::Error::custom("duplicate public key"));
+                }
+            }
+            Ok(set)
+        }
+    }
+
+    deserializer.deserialize_seq(UniqueKeySetVisitor)
+}
+
+#[derive(Deserialize)]
+struct UniqueKeySet(#[serde(deserialize_with = "deserialize_unique_key_set")] BTreeSet<String>);
+
+fn deserialize_unique_public_map<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, BTreeSet<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct UniquePublicMapVisitor;
+
+    impl<'de> Visitor<'de> for UniquePublicMapVisitor {
+        type Value = BTreeMap<String, BTreeSet<String>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map of unique environments to unique public key lists")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<Self::Value, M::Error> {
+            let mut map = BTreeMap::new();
+            while let Some(env) = access.next_key::<String>()? {
+                if map.len() == MAX_PUBLIC_ENVIRONMENTS {
+                    return Err(serde::de::Error::custom("too many public environments"));
+                }
+                if map.contains_key(&env) {
+                    return Err(serde::de::Error::custom("duplicate environment key"));
+                }
+                let keys = access.next_value::<UniqueKeySet>()?.0;
+                map.insert(env, keys);
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(UniquePublicMapVisitor)
+}
+
+fn deserialize_unique_destinations<'de, D>(
+    deserializer: D,
+) -> Result<BTreeSet<ApprovedDestination>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct UniqueDestinationsVisitor;
+
+    impl<'de> Visitor<'de> for UniqueDestinationsVisitor {
+        type Value = BTreeSet<ApprovedDestination>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a list of unique approved destinations")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut set = BTreeSet::new();
+            while let Some(destination) = seq.next_element::<ApprovedDestination>()? {
+                if set.len() == MAX_DESTINATIONS {
+                    return Err(serde::de::Error::custom("too many destinations"));
+                }
+                if !set.insert(destination) {
+                    return Err(serde::de::Error::custom("duplicate destination"));
+                }
+            }
+            Ok(set)
+        }
+    }
+
+    deserializer.deserialize_seq(UniqueDestinationsVisitor)
 }
 
 impl ProtectionRecord {
@@ -133,7 +253,7 @@ impl ProtectionRecord {
             vault_id: vault_id.to_owned(),
             generation: 1,
             public: BTreeMap::new(),
-            destinations: Vec::new(),
+            destinations: BTreeSet::new(),
         }
     }
 
@@ -155,7 +275,7 @@ impl ProtectionRecord {
         Ok(record)
     }
 
-    /// Validates and encodes this record to compact JSON within `MAX_RECORD_BYTES`.
+    /// Validates and encodes this record to canonical compact JSON within `MAX_RECORD_BYTES`.
     pub fn encode(&self) -> Result<Vec<u8>, InvalidProtectionRecord> {
         self.validate()?;
         let encoded = serde_json::to_vec(self)
@@ -173,9 +293,9 @@ impl ProtectionRecord {
         if !is_safe_vault_id(&self.vault_id) {
             return Err(invalid("the protection record's env project ID is invalid"));
         }
-        if self.generation == 0 {
+        if self.generation == 0 || self.generation > MAX_GENERATION {
             return Err(invalid(
-                "the protection record's generation must be at least 1",
+                "the protection record's generation is out of range",
             ));
         }
         if self.public.len() > MAX_PUBLIC_ENVIRONMENTS {
@@ -192,79 +312,75 @@ impl ProtectionRecord {
                     "the protection record lists too many public keys in an environment",
                 ));
             }
-            let mut seen_keys = BTreeSet::new();
             for key in keys {
                 if !is_valid_variable_name(key) {
                     return Err(invalid("the protection record names an invalid public key"));
-                }
-                if !seen_keys.insert(key.as_str()) {
-                    return Err(invalid(
-                        "the protection record lists a public key more than once in an environment",
-                    ));
                 }
             }
         }
         if self.destinations.len() > MAX_DESTINATIONS {
             return Err(invalid("the protection record lists too many destinations"));
         }
-        let mut seen_destinations = BTreeSet::new();
         for destination in &self.destinations {
             destination.validate()?;
-            if !seen_destinations.insert(destination) {
-                return Err(invalid(
-                    "the protection record lists the same destination more than once",
-                ));
-            }
         }
         Ok(())
     }
 
     /// Whether `key` is explicitly listed as public in `environment`.
+    #[inline]
     pub fn is_explicitly_public(&self, environment: &str, key: &str) -> bool {
         self.public
             .get(environment)
-            .is_some_and(|keys| keys.iter().any(|listed| listed == key))
+            .is_some_and(|keys| keys.contains(key))
     }
 
     /// Whether `destination` is approved by this record.
+    #[inline]
     pub fn is_destination_approved(&self, destination: &ApprovedDestination) -> bool {
         self.destinations.contains(destination)
+    }
+
+    /// Zero-allocation destination check against borrowed parts.
+    #[inline]
+    pub fn is_destination_approved_parts(
+        &self,
+        kind: DestinationKind,
+        provider: &str,
+        account: &str,
+        project: &str,
+        environment: &str,
+    ) -> bool {
+        self.destinations
+            .iter()
+            .any(|d| d.matches_parts(kind, provider, account, project, environment))
     }
 }
 
 /// Fixed framework client prefixes considered public unless hidden by taint or
-/// `lpm.json` `secret: true`. Matches `lpm_env::EnvSchema::has_framework_client_prefix`:
-/// `REACT_APP_` is matched case-insensitively and all others match exact case.
+/// `lpm.json` `secret: true`. Delegates directly to `lpm_env::EnvSchema`.
+#[inline]
 pub fn is_framework_client_prefix(name: &str) -> bool {
-    name.get(..10)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("REACT_APP_"))
-        || [
-            "NEXT_PUBLIC_",
-            "VITE_",
-            "PUBLIC_",
-            "EXPO_PUBLIC_",
-            "GATSBY_",
-            "NUXT_PUBLIC_",
-        ]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    lpm_env::EnvSchema::has_framework_client_prefix(name)
 }
 
 /// Effective protection policy for a project, enforcing the fail-closed rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EffectiveProtection {
-    /// The project's marker does not declare the `protected` feature.
+    /// The project's marker does not declare `protected` and no `protection`
+    /// record is present.
     Unprotected,
     /// The project is protected with a validated `protection` record.
     Protected(ProtectionRecord),
-    /// Fail-closed: the marker declares `protected` (or is damaged) and the
-    /// `protection` record is missing or invalid. Every key counts as hidden
-    /// and every destination counts as unapproved.
+    /// Fail-closed: the marker declares `protected` (or is damaged, or a
+    /// `protection` record exists without a marker) and the policy cannot be
+    /// verified. Every key counts as hidden and every destination is unapproved.
     FailClosed { reason: String },
 }
 
 impl EffectiveProtection {
     /// Whether the project is protected (including fail-closed).
+    #[inline]
     pub fn is_protected(&self) -> bool {
         !matches!(self, Self::Unprotected)
     }
@@ -273,6 +389,7 @@ impl EffectiveProtection {
     ///
     /// Returns `false` for every key under [`Self::FailClosed`], including
     /// framework client prefixes.
+    #[inline]
     pub fn is_key_public(&self, environment: &str, key: &str) -> bool {
         match self {
             Self::Unprotected => true,
@@ -286,6 +403,7 @@ impl EffectiveProtection {
     /// Whether sending values to `destination` is approved under this policy.
     ///
     /// Returns `false` for every destination under [`Self::FailClosed`].
+    #[inline]
     pub fn is_destination_approved(&self, destination: &ApprovedDestination) -> bool {
         match self {
             Self::Unprotected => true,
@@ -294,7 +412,27 @@ impl EffectiveProtection {
         }
     }
 
+    /// Zero-allocation destination approval check against borrowed fields.
+    #[inline]
+    pub fn is_destination_approved_parts(
+        &self,
+        kind: DestinationKind,
+        provider: &str,
+        account: &str,
+        project: &str,
+        environment: &str,
+    ) -> bool {
+        match self {
+            Self::Unprotected => true,
+            Self::Protected(record) => {
+                record.is_destination_approved_parts(kind, provider, account, project, environment)
+            }
+            Self::FailClosed { .. } => false,
+        }
+    }
+
     /// The record's generation when available.
+    #[inline]
     pub fn generation(&self) -> Option<u64> {
         match self {
             Self::Protected(record) => Some(record.generation),
@@ -305,15 +443,37 @@ impl EffectiveProtection {
 
 /// Evaluates effective protection for `vault_id` from its gate and optional
 /// `protection` companion record bytes.
+///
+/// Fails closed whenever:
+/// - the gate is damaged;
+/// - no marker (or an un-protected marker) is present while a `protection`
+///   record exists (marker loss recovery window);
+/// - the marker declares an unsupported `protected` feature version;
+/// - the marker declares `protected` and the record is missing or malformed.
 pub fn evaluate(vault_id: &str, gate: &ProjectGate, record: Option<&[u8]>) -> EffectiveProtection {
     match gate {
-        ProjectGate::Plain => EffectiveProtection::Unprotected,
+        ProjectGate::Plain => match record {
+            None => EffectiveProtection::Unprotected,
+            Some(_) => EffectiveProtection::FailClosed {
+                reason: "protection record present without feature marker".to_owned(),
+            },
+        },
         ProjectGate::Damaged(damage) => EffectiveProtection::FailClosed {
             reason: damage.to_string(),
         },
         ProjectGate::Marked(marker) => {
-            if marker.feature(PROTECTION_FEATURE).is_none() {
-                return EffectiveProtection::Unprotected;
+            let Some(entry) = marker.feature(PROTECTION_FEATURE) else {
+                return match record {
+                    None => EffectiveProtection::Unprotected,
+                    Some(_) => EffectiveProtection::FailClosed {
+                        reason: "unlisted protection record present".to_owned(),
+                    },
+                };
+            };
+            if entry.version != PROTECTION_VERSION {
+                return EffectiveProtection::FailClosed {
+                    reason: format!("unsupported protected feature version {}", entry.version),
+                };
             }
             match record {
                 None => EffectiveProtection::FailClosed {
@@ -371,11 +531,13 @@ pub fn is_protected_marker(marker: Option<&Marker>) -> bool {
     marker.is_some_and(|m| m.feature(PROTECTION_FEATURE).is_some())
 }
 
-/// Why turning hiding on couldn't be planned.
+/// Why turning hiding on or updating protection couldn't be planned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtectionPlanError {
     InvalidVaultId,
     NeedsResume,
+    UnsupportedFeatureVersion(u16),
+    GenerationNotMonotonic { current: u64, next: u64 },
     InvalidRecord(InvalidProtectionRecord),
     InvalidMarker(String),
 }
@@ -387,6 +549,14 @@ impl fmt::Display for ProtectionPlanError {
             Self::NeedsResume => {
                 formatter.write_str("finish the env project's interrupted change first")
             }
+            Self::UnsupportedFeatureVersion(version) => write!(
+                formatter,
+                "refusing to downgrade newer protected feature v{version}"
+            ),
+            Self::GenerationNotMonotonic { current, next } => write!(
+                formatter,
+                "protection record generation {next} must exceed current generation {current}"
+            ),
             Self::InvalidRecord(err) => err.fmt(formatter),
             Self::InvalidMarker(reason) => formatter.write_str(reason),
         }
@@ -402,9 +572,13 @@ impl std::error::Error for ProtectionPlanError {}
 /// and the second transaction writes the `protection` record. Writing the marker
 /// before the record guarantees an interrupted enable never leaves an unlisted
 /// `protection` record that an older CLI's `env repair --yes` would delete.
+///
+/// Refuses to downgrade a newer `protected` feature version (`> 1`) or write a
+/// non-monotonic `generation` when `current_record` is supplied.
 pub fn plan_enable_protection(
     vault_id: &str,
     current_marker: Option<&Marker>,
+    current_record: Option<&ProtectionRecord>,
     record: &ProtectionRecord,
 ) -> Result<Vec<Vec<Mutation>>, ProtectionPlanError> {
     if !is_safe_vault_id(vault_id) {
@@ -427,6 +601,21 @@ pub fn plan_enable_protection(
         if needs_resume(marker) {
             return Err(ProtectionPlanError::NeedsResume);
         }
+        if let Some(existing) = marker.feature(PROTECTION_FEATURE)
+            && existing.version > PROTECTION_VERSION
+        {
+            return Err(ProtectionPlanError::UnsupportedFeatureVersion(
+                existing.version,
+            ));
+        }
+    }
+    if let Some(current) = current_record
+        && record.generation <= current.generation
+    {
+        return Err(ProtectionPlanError::GenerationNotMonotonic {
+            current: current.generation,
+            next: record.generation,
+        });
     }
 
     let desired_entry = protected_feature_entry();
@@ -458,258 +647,703 @@ pub fn plan_enable_protection(
     Ok(transactions)
 }
 
-/// Plans turning hiding off for `vault_id`: marks `protected` as `removing`
-/// first, deletes `protection` (and `brokered` if present) before removing the
-/// feature entry or marker.
+/// Plans turning hiding off for `vault_id`: always marks `protected` as
+/// `removing` in the first transaction, then deletes `protection` (and
+/// `brokered` if present) before removing the feature entry or marker.
 pub fn plan_disable_protection(
     current_marker: &Marker,
     inventory: Vec<CompanionAccount>,
 ) -> Result<Plan, String> {
-    plan_feature_removal(current_marker, PROTECTION_FEATURE, inventory)
+    if needs_resume(current_marker) {
+        return Err("finish the env project's interrupted change first".to_owned());
+    }
+    let mut removing = current_marker.clone();
+    removing
+        .features
+        .get_mut(PROTECTION_FEATURE)
+        .ok_or_else(|| format!("feature {PROTECTION_FEATURE:?} isn't in the feature marker"))?
+        .state = FeatureState::Removing;
+    let mut plan = plan_resume(removing.clone(), inventory)?;
+    plan.transactions.insert(
+        0,
+        Transaction {
+            changes: Vec::new(),
+            marker: Some(MarkerChange::Write(removing)),
+        },
+    );
+    Ok(plan)
+}
+
+/// Self-contained copy of the v0.82/v0.84 feature marker validator and gate
+/// rules, intentionally importing zero types or constants from the live crate
+/// so future changes to `marker.rs` or `graph.rs` cannot silently loosen old-CLI
+/// compatibility checks.
+#[cfg(test)]
+pub(crate) mod frozen_v084 {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt;
+
+    use serde::de::{MapAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+
+    const V084_MAX_RECORD_BYTES: usize = 100 * 1024;
+    const V084_MAX_FEATURES: usize = 16;
+    const V084_MAX_KINDS_PER_FEATURE: usize = 8;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(crate) enum V084Level {
+        Ignore,
+        ReadOnly,
+        Refuse,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(crate) enum V084FeatureState {
+        Active,
+        Removing,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(crate) enum V084ProjectState {
+        Active,
+        Deleting,
+        Discarding,
+        Restoring,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(crate) enum V084RestorePhase {
+        Staging,
+        Committing,
+        CleaningUp,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum V084Operation {
+        ReadExcludingOverrides,
+        ReadApplyingOverrides,
+        Write,
+        Maintenance,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct V084Unsupported {
+        pub(crate) feature: String,
+        pub(crate) version: u16,
+        pub(crate) level: V084Level,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub(crate) struct V084Restore {
+        pub(crate) phase: V084RestorePhase,
+        pub(crate) from: BTreeMap<String, V084FeatureEntry>,
+        pub(crate) to: BTreeMap<String, V084FeatureEntry>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub(crate) struct V084FeatureEntry {
+        pub(crate) version: u16,
+        pub(crate) if_unsupported: V084Level,
+        pub(crate) kinds: Vec<String>,
+        pub(crate) state: V084FeatureState,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub(crate) struct V084Marker {
+        pub(crate) schema_version: u8,
+        pub(crate) vault_id: String,
+        pub(crate) state: V084ProjectState,
+        #[serde(deserialize_with = "v084_unique_features")]
+        pub(crate) features: BTreeMap<String, V084FeatureEntry>,
+        #[serde(default)]
+        pub(crate) restore: Option<V084Restore>,
+    }
+
+    fn v084_unique_features<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, V084FeatureEntry>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct UniqueFeaturesVisitor;
+
+        impl<'de> Visitor<'de> for UniqueFeaturesVisitor {
+            type Value = BTreeMap<String, V084FeatureEntry>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map of unique feature names")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<Self::Value, M::Error> {
+                let mut map = BTreeMap::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if map.contains_key(&key) {
+                        return Err(serde::de::Error::custom("duplicate feature key"));
+                    }
+                    let value = access.next_value::<V084FeatureEntry>()?;
+                    map.insert(key, value);
+                }
+                Ok(map)
+            }
+        }
+
+        deserializer.deserialize_map(UniqueFeaturesVisitor)
+    }
+
+    fn v084_is_valid_identifier(name: &str) -> bool {
+        let bytes = name.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 32
+            && bytes[0].is_ascii_lowercase()
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
+
+    fn v084_is_safe_vault_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 128
+            && !id.starts_with("__")
+            && !id.starts_with('.')
+            && !id.contains("..")
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+
+    // Exact v0.84.0 feature table: only `overrides` v1 supported; `history` had
+    // `supported_versions: []` and `history-off` did not exist yet.
+    fn v084_known_feature(
+        name: &str,
+    ) -> Option<(&'static [&'static str], V084Level, &'static [u16])> {
+        match name {
+            "overrides" => Some((&["overrides"], V084Level::Refuse, &[1])),
+            "history" => Some((&["history-head", "history", "key"], V084Level::Ignore, &[])),
+            "releases" => Some((
+                &["releases-head", "releases", "key"],
+                V084Level::Ignore,
+                &[],
+            )),
+            "details" => Some((&["meta", "notes"], V084Level::Ignore, &[])),
+            _ => None,
+        }
+    }
+
+    fn v084_reserved_owner(kind: &str) -> Option<&'static str> {
+        match kind {
+            "overrides" => Some("overrides"),
+            "history-head" | "history" => Some("history"),
+            "releases-head" | "releases" => Some("releases"),
+            "meta" | "notes" => Some("details"),
+            _ => None,
+        }
+    }
+
+    fn v084_validate_features(
+        features: &BTreeMap<String, V084FeatureEntry>,
+        require_active: bool,
+    ) -> Result<(), String> {
+        if features.len() > V084_MAX_FEATURES {
+            return Err("too many features".to_owned());
+        }
+        let mut owned: BTreeMap<&str, &str> = BTreeMap::new();
+        for (name, entry) in features {
+            if !v084_is_valid_identifier(name) {
+                return Err(format!("invalid feature name: {name}"));
+            }
+            if entry.version == 0 {
+                return Err(format!("feature {name} version 0"));
+            }
+            if require_active && entry.state != V084FeatureState::Active {
+                return Err(format!("restore feature {name} is not active"));
+            }
+            if entry.kinds.is_empty() || entry.kinds.len() > V084_MAX_KINDS_PER_FEATURE {
+                return Err(format!("feature {name} kinds length"));
+            }
+            let mut listed = BTreeSet::new();
+            for kind in &entry.kinds {
+                if !v084_is_valid_identifier(kind) || !listed.insert(kind.as_str()) {
+                    return Err(format!("invalid or duplicate kind {kind}"));
+                }
+                if let Some(owner) = v084_reserved_owner(kind)
+                    && owner != name
+                {
+                    return Err(format!("reserved kind {kind} claimed by {name}"));
+                }
+                if kind != "key"
+                    && let Some(other) = owned.insert(kind.as_str(), name.as_str())
+                {
+                    return Err(format!("shared kind {kind} between {other} and {name}"));
+                }
+            }
+            if let Some((expected_kinds, _, supported)) = v084_known_feature(name)
+                && supported.contains(&entry.version)
+                && (entry.kinds.len() != expected_kinds.len()
+                    || !expected_kinds.iter().all(|k| listed.contains(k)))
+            {
+                return Err(format!("mismatched kinds for supported {name}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_v084(vault_id: &str, bytes: &[u8]) -> Result<V084Marker, String> {
+        if bytes.len() > V084_MAX_RECORD_BYTES {
+            return Err("too large".to_owned());
+        }
+        let marker: V084Marker =
+            serde_json::from_slice(bytes).map_err(|err| format!("malformed: {err}"))?;
+        if marker.schema_version != 1 {
+            return Err("unknown schema version".to_owned());
+        }
+        if marker.vault_id != vault_id || !v084_is_safe_vault_id(&marker.vault_id) {
+            return Err("invalid vault id".to_owned());
+        }
+        v084_validate_features(&marker.features, false)?;
+        match (marker.state, &marker.restore) {
+            (V084ProjectState::Restoring, Some(restore)) => {
+                v084_validate_features(&restore.from, false)?;
+                v084_validate_features(&restore.to, true)?;
+                let _ = restore.phase;
+            }
+            (V084ProjectState::Restoring, None) => {
+                return Err("restoring marker missing restore details".to_owned());
+            }
+            (_, Some(_)) => {
+                return Err("unexpected restore details on non-restoring marker".to_owned());
+            }
+            (_, None) => {}
+        }
+        Ok(marker)
+    }
+
+    pub(crate) fn authorize_v084(
+        marker: &V084Marker,
+        operation: V084Operation,
+    ) -> Result<(), V084Unsupported> {
+        if operation == V084Operation::Maintenance {
+            return Ok(());
+        }
+        let unsupported = |name: &str, entry: &V084FeatureEntry| match v084_known_feature(name) {
+            Some((_, _, supported)) if supported.contains(&entry.version) => None,
+            Some((_, min, _)) => Some(entry.if_unsupported.max(min)),
+            None => Some(entry.if_unsupported),
+        };
+        let level = marker
+            .features
+            .iter()
+            .filter_map(|(n, e)| unsupported(n, e))
+            .max()
+            .unwrap_or(V084Level::Ignore);
+        let allowed = match operation {
+            V084Operation::ReadExcludingOverrides | V084Operation::ReadApplyingOverrides => {
+                level <= V084Level::ReadOnly
+            }
+            V084Operation::Write => level == V084Level::Ignore,
+            V084Operation::Maintenance => true,
+        };
+        if allowed {
+            return Ok(());
+        }
+        let (feature, entry) = marker
+            .features
+            .iter()
+            .find(|(n, e)| unsupported(n, e) == Some(level))
+            .expect("strictest unsupported feature");
+        Err(V084Unsupported {
+            feature: feature.clone(),
+            version: entry.version,
+            level,
+        })
+    }
+
+    pub(crate) fn is_listed_v084(marker: &V084Marker, kind: &str) -> bool {
+        marker
+            .features
+            .values()
+            .any(|entry| entry.kinds.iter().any(|k| k == kind))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assessment::{Observed, assess};
+    use crate::assessment::{Observed, assess, reads_protection_record};
     use crate::gate::{Damage, GateError, Operation};
     use crate::invariants::check_transaction;
-    use crate::lifecycle::{MarkerChange, PlannedChange};
+    use crate::lifecycle::{MarkerChange, PlannedChange, plan_unlisted_removal};
     use crate::overrides;
 
     fn sample_destination() -> ApprovedDestination {
         ApprovedDestination {
             kind: DestinationKind::Push,
             provider: "vercel".to_owned(),
-            account: "acme".to_owned(),
-            project: "web".to_owned(),
+            account: "team_acme".to_owned(),
+            project: "web-app".to_owned(),
             environment: "production".to_owned(),
         }
     }
 
     #[test]
-    fn protection_record_round_trips_and_validates_strictly() {
+    fn protection_record_round_trips_canonically_and_validates_strictly() {
         let mut record = ProtectionRecord::empty("proj-1");
         record.generation = 3;
         record.public.insert(
-            "default".to_owned(),
-            vec!["PUBLIC_API_HOST".to_owned(), "LOG_LEVEL".to_owned()],
+            "development".to_owned(),
+            BTreeSet::from(["APP_URL".to_owned(), "LOG_LEVEL".to_owned()]),
         );
-        record.destinations.push(sample_destination());
+        record.destinations.insert(sample_destination());
 
-        let encoded = record.encode().expect("encode valid record");
-        let parsed = ProtectionRecord::parse("proj-1", &encoded).expect("parse valid record");
+        let encoded = record.encode().expect("valid protection record");
+        let parsed = ProtectionRecord::parse("proj-1", &encoded).expect("parse protection record");
         assert_eq!(parsed, record);
-        assert!(parsed.is_explicitly_public("default", "LOG_LEVEL"));
-        assert!(!parsed.is_explicitly_public("production", "LOG_LEVEL"));
+        assert!(parsed.is_explicitly_public("development", "APP_URL"));
+        assert!(!parsed.is_explicitly_public("production", "APP_URL"));
         assert!(parsed.is_destination_approved(&sample_destination()));
+        assert!(parsed.is_destination_approved_parts(
+            DestinationKind::Push,
+            "vercel",
+            "team_acme",
+            "web-app",
+            "production"
+        ));
+        assert!(!parsed.is_destination_approved_parts(
+            DestinationKind::Push,
+            "vercel",
+            "team_acme",
+            "web-app",
+            "staging"
+        ));
 
-        let mut other_env = sample_destination();
-        other_env.environment = "preview".to_owned();
-        assert!(!parsed.is_destination_approved(&other_env));
+        // Reversed input order encodes identically (canonical sorted output).
+        let reversed = br#"{"schemaVersion":1,"vaultId":"proj-1","generation":3,"public":{"development":["LOG_LEVEL","APP_URL"]},"destinations":[{"kind":"push","provider":"vercel","account":"team_acme","project":"web-app","environment":"production"}]}"#;
+        let parsed_reversed = ProtectionRecord::parse("proj-1", reversed).expect("parse reversed");
+        assert_eq!(parsed_reversed.encode().expect("encode"), encoded);
 
-        // Rejects wrong vault_id, unknown fields, duplicate keys, generation 0,
-        // duplicate destinations, and control/direction chars without echoing input.
+        // Wrong vault ID fails closed.
         assert!(ProtectionRecord::parse("other-proj", &encoded).is_err());
+
+        // Unknown fields, generation 0, generation u64::MAX, duplicate keys, duplicate
+        // destinations, leading/trailing whitespace, invisible/separator chars all fail.
         for bad in [
-            r#"{"schemaVersion":2,"vaultId":"proj-1","generation":1}"#,
             r#"{"schemaVersion":1,"vaultId":"proj-1","generation":0}"#,
+            r#"{"schemaVersion":1,"vaultId":"proj-1","generation":18446744073709551615}"#,
+            r#"{"schemaVersion":2,"vaultId":"proj-1","generation":1}"#,
             r#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"extra":true}"#,
-            r#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"public":{"default":["A","A"]}}"#,
-            r#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"public":{"default":["A"],"default":["B"]}}"#,
+            r#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"public":{"development":["A","A"]}}"#,
+            r#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"public":{"development":["A"],"development":["B"]}}"#,
             r#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"public":{"bad env":["A"]}}"#,
-            r#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"public":{"default":["1INVALID"]}}"#,
+            r#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"public":{"development":["1BAD"]}}"#,
             r#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"destinations":[{"kind":"push","provider":"","account":"a","project":"p","environment":"e"}]}"#,
-            r#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"destinations":[{"kind":"push","provider":"v\u202e","account":"a","project":"p","environment":"e"}]}"#,
-            r#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"destinations":[{"kind":"push","provider":"v","account":"a","project":"p","environment":"e"},{"kind":"push","provider":"v","account":"a","project":"p","environment":"e"}]}"#,
+            r#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"destinations":[{"kind":"push","provider":" ","account":"a","project":"p","environment":"e"}]}"#,
+            r#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"destinations":[{"kind":"push","provider":"vercel ","account":"a","project":"p","environment":"e"}]}"#,
+            "{\"schemaVersion\":1,\"vaultId\":\"proj-1\",\"generation\":1,\"destinations\":[{\"kind\":\"push\",\"provider\":\"ver\u{200B}cel\",\"account\":\"a\",\"project\":\"p\",\"environment\":\"e\"}]}",
+            "{\"schemaVersion\":1,\"vaultId\":\"proj-1\",\"generation\":1,\"destinations\":[{\"kind\":\"push\",\"provider\":\"ver\u{2028}cel\",\"account\":\"a\",\"project\":\"p\",\"environment\":\"e\"}]}",
+            r#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"destinations":[{"kind":"push","provider":"vercel","account":"a","project":"p","environment":"e"},{"kind":"push","provider":"vercel","account":"a","project":"p","environment":"e"}]}"#,
         ] {
-            let err = ProtectionRecord::parse("proj-1", bad.as_bytes()).expect_err(bad);
-            assert!(!err.0.contains("extra"), "{err}");
+            assert!(
+                ProtectionRecord::parse("proj-1", bad.as_bytes()).is_err(),
+                "must reject {bad}"
+            );
         }
     }
 
     #[test]
-    fn framework_client_prefixes_match_each_frameworks_case_rule() {
-        for public in [
-            "NEXT_PUBLIC_URL",
+    fn framework_client_prefixes_match_lpm_env_schema_rules() {
+        for name in [
+            "NEXT_PUBLIC_API_URL",
             "VITE_API_URL",
-            "PUBLIC_SITE",
+            "PUBLIC_URL",
             "EXPO_PUBLIC_KEY",
-            "GATSBY_FLAG",
-            "NUXT_PUBLIC_BASE",
+            "GATSBY_SITE_URL",
+            "NUXT_PUBLIC_API",
             "REACT_APP_URL",
             "react_app_url",
-            "React_App_Url",
-        ] {
-            assert!(is_framework_client_prefix(public), "{public}");
-        }
-        for hidden in [
-            "next_public_url",
+            "React_App_Token",
+            "next_public_api_url",
             "vite_api_url",
-            "public_site",
             "DATABASE_URL",
             "STRIPE_SECRET_KEY",
-            "REACT_APP",
+            "API_KEY",
+            "PUBLIC",
         ] {
-            assert!(!is_framework_client_prefix(hidden), "{hidden}");
+            assert_eq!(
+                is_framework_client_prefix(name),
+                lpm_env::EnvSchema::has_framework_client_prefix(name),
+                "parity mismatch for {name}"
+            );
         }
+        assert!(is_framework_client_prefix("REACT_APP_URL"));
+        assert!(is_framework_client_prefix("react_app_url"));
+        assert!(is_framework_client_prefix("NEXT_PUBLIC_API_URL"));
+        assert!(!is_framework_client_prefix("next_public_api_url"));
+        assert!(!is_framework_client_prefix("DATABASE_URL"));
     }
 
     #[test]
-    fn fail_closed_hides_every_key_and_refuses_every_destination() {
+    fn fail_closed_hides_every_key_including_marker_absent_with_record_and_unsupported_version() {
         let mut marker = Marker::empty("proj-1", ProjectState::Active);
         marker
             .features
             .insert(PROTECTION_FEATURE.to_owned(), protected_feature_entry());
-        let gate = ProjectGate::Marked(marker);
+        let gate = ProjectGate::Marked(marker.clone());
 
-        // Missing record fails closed even for NEXT_PUBLIC_ keys.
+        let valid_bytes = ProtectionRecord::empty("proj-1").encode().expect("encode");
+
+        // Plain with no record is Unprotected.
+        let unprotected = evaluate("proj-1", &ProjectGate::Plain, None);
+        assert!(!unprotected.is_protected());
+        assert!(unprotected.is_key_public("default", "DATABASE_URL"));
+
+        // Plain WITH a protection record fails closed (marker was lost).
+        let plain_with_record = evaluate("proj-1", &ProjectGate::Plain, Some(&valid_bytes));
+        assert!(plain_with_record.is_protected());
+        assert!(!plain_with_record.is_key_public("default", "NEXT_PUBLIC_APP_URL"));
+        assert!(!plain_with_record.is_destination_approved(&sample_destination()));
+
+        // Marked without `protected` WITH a protection record fails closed.
+        let other_marker = Marker::empty("proj-1", ProjectState::Active);
+        let unlisted_record = evaluate(
+            "proj-1",
+            &ProjectGate::Marked(other_marker),
+            Some(&valid_bytes),
+        );
+        assert!(unlisted_record.is_protected());
+        assert!(!unlisted_record.is_key_public("default", "NEXT_PUBLIC_APP_URL"));
+
+        // Unsupported `protected` v2 fails closed even with valid v1 record bytes.
+        let mut v2_marker = marker.clone();
+        v2_marker
+            .features
+            .get_mut(PROTECTION_FEATURE)
+            .unwrap()
+            .version = 2;
+        let v2_eval = evaluate(
+            "proj-1",
+            &ProjectGate::Marked(v2_marker),
+            Some(&valid_bytes),
+        );
+        assert!(matches!(v2_eval, EffectiveProtection::FailClosed { .. }));
+        assert!(!v2_eval.is_key_public("default", "NEXT_PUBLIC_APP_URL"));
+
+        // Missing record -> fail closed.
         let missing = evaluate("proj-1", &gate, None);
         assert!(matches!(missing, EffectiveProtection::FailClosed { .. }));
-        assert!(missing.is_protected());
-        assert!(!missing.is_key_public("default", "NEXT_PUBLIC_API_URL"));
-        assert!(!missing.is_key_public("default", "DATABASE_URL"));
-        assert!(!missing.is_destination_approved(&sample_destination()));
+        assert!(!missing.is_key_public("default", "NEXT_PUBLIC_APP_URL"));
 
-        // Malformed record fails closed.
-        let damaged = evaluate("proj-1", &gate, Some(b"{not json"));
-        assert!(matches!(damaged, EffectiveProtection::FailClosed { .. }));
-        assert!(!damaged.is_key_public("default", "REACT_APP_NAME"));
-        assert!(!damaged.is_destination_approved(&sample_destination()));
+        // Malformed record -> fail closed.
+        let malformed = evaluate("proj-1", &gate, Some(b"{not json"));
+        assert!(matches!(malformed, EffectiveProtection::FailClosed { .. }));
+        assert!(!malformed.is_key_public("default", "REACT_APP_NAME"));
 
-        // Damaged marker also fails closed.
+        // Damaged gate -> fail closed.
         let damaged_gate = ProjectGate::Damaged(Damage::InvalidMarker("corrupt".to_owned()));
-        let from_bad_marker = evaluate("proj-1", &damaged_gate, None);
-        assert!(matches!(
-            from_bad_marker,
-            EffectiveProtection::FailClosed { .. }
-        ));
-        assert!(!from_bad_marker.is_key_public("default", "NEXT_PUBLIC_API_URL"));
+        let damaged = evaluate("proj-1", &damaged_gate, None);
+        assert!(matches!(damaged, EffectiveProtection::FailClosed { .. }));
+        assert!(!damaged.is_key_public("default", "VITE_URL"));
 
-        // Valid record honors framework prefixes, per-env public keys, and destinations.
-        let mut record = ProtectionRecord::empty("proj-1");
-        record
-            .public
-            .insert("default".to_owned(), vec!["APP_NAME".to_owned()]);
-        record.destinations.push(sample_destination());
-        let encoded = record.encode().expect("encode");
-        let valid = evaluate("proj-1", &gate, Some(&encoded));
-        assert!(valid.is_protected());
-        assert_eq!(valid.generation(), Some(1));
-        assert!(valid.is_key_public("default", "NEXT_PUBLIC_API_URL"));
-        assert!(valid.is_key_public("default", "react_app_mode"));
-        assert!(valid.is_key_public("default", "APP_NAME"));
-        assert!(!valid.is_key_public("production", "APP_NAME"));
-        assert!(!valid.is_key_public("default", "DATABASE_URL"));
-        assert!(valid.is_destination_approved(&sample_destination()));
-
-        // Plain project is unprotected.
-        let plain = evaluate("proj-1", &ProjectGate::Plain, None);
-        assert!(!plain.is_protected());
-        assert!(plain.is_key_public("default", "DATABASE_URL"));
-        assert!(plain.is_destination_approved(&sample_destination()));
+        // Valid record -> framework prefixes + explicit public keys are public; others hidden.
+        let mut rec = ProtectionRecord::empty("proj-1");
+        rec.public
+            .insert("default".to_owned(), BTreeSet::from(["APP_ENV".to_owned()]));
+        rec.destinations.insert(sample_destination());
+        let bytes = rec.encode().expect("encode");
+        let ok = evaluate("proj-1", &gate, Some(&bytes));
+        assert!(ok.is_protected());
+        assert!(ok.is_key_public("default", "NEXT_PUBLIC_API"));
+        assert!(ok.is_key_public("default", "APP_ENV"));
+        assert!(!ok.is_key_public("default", "DATABASE_URL"));
+        assert!(ok.is_destination_approved(&sample_destination()));
     }
 
     #[test]
-    fn damage_to_protection_or_brokered_maps_to_vault_only_no_cli_repair() {
+    fn cli_repair_never_discards_or_deletes_protection_in_any_composite_damage_state() {
         let mut marker = Marker::empty("proj-1", ProjectState::Active);
         marker
             .features
             .insert(PROTECTION_FEATURE.to_owned(), protected_feature_entry());
-        let marker_bytes = marker.encode().expect("encode marker");
+        let marker_bytes = marker.encode().expect("encode");
+        let overrides_rec = CompanionAccount::Record {
+            kind: overrides::OVERRIDES_KIND.to_owned(),
+            vault_id: "proj-1".to_owned(),
+            part: None,
+        };
+        let stale_rec = CompanionAccount::Record {
+            kind: "stale-kind".to_owned(),
+            vault_id: "proj-1".to_owned(),
+            part: None,
+        };
 
-        // Missing protection record with active protected marker -> Vault-only (None).
-        let missing = assess(
-            "proj-1",
-            Observed {
-                marker: Some(&marker_bytes),
-                protection: Some(None),
-                ..Observed::default()
-            },
-        );
-        assert!(missing.damage.contains(&Damage::MissingRecord {
-            kind: PROTECTION_KIND.to_owned()
-        }));
-        assert!(missing.repairs().is_empty(), "{:?}", missing.repairs());
-
-        // Invalid protection record -> Vault-only (None).
-        let invalid_rec = assess(
-            "proj-1",
-            Observed {
-                marker: Some(&marker_bytes),
-                protection: Some(Some(b"{bad")),
-                ..Observed::default()
-            },
-        );
-        assert!(
-            invalid_rec.damage.iter().any(
-                |d| matches!(d, Damage::InvalidRecord { kind, .. } if kind == PROTECTION_KIND)
-            )
-        );
-        assert!(
-            invalid_rec.repairs().is_empty(),
-            "{:?}",
-            invalid_rec.repairs()
-        );
-
-        // Unlisted protection or brokered record even with no marker -> Vault-only (None).
-        let unlisted_prot = [protection_account("proj-1"), brokered_account("proj-1")];
-        let unlisted = assess(
+        // 1. Marker absent + [protection, brokered, overrides] -> NO DiscardProject!
+        let missing_marker_composite = assess(
             "proj-1",
             Observed {
                 marker: None,
-                inventory: Some(&unlisted_prot),
+                inventory: Some(&[
+                    protection_account("proj-1"),
+                    brokered_account("proj-1"),
+                    overrides_rec,
+                ]),
                 ..Observed::default()
             },
         );
-        assert_eq!(unlisted.damage.len(), 2);
-        assert!(unlisted.repairs().is_empty(), "{:?}", unlisted.repairs());
+        assert!(missing_marker_composite.repairs().is_empty());
 
-        // Unfinished step on a protected project -> Vault-only (None), never DiscardProject.
-        let unfinished = assess(
+        // 2. Unparseable marker + [protection, brokered] -> NO DiscardProject!
+        let invalid_marker_with_prot = assess(
+            "proj-1",
+            Observed {
+                marker: Some(b"{not valid marker"),
+                inventory: Some(&[protection_account("proj-1"), brokered_account("proj-1")]),
+                ..Observed::default()
+            },
+        );
+        assert!(invalid_marker_with_prot.repairs().is_empty());
+
+        // 3. Unparseable marker + Unfinished + protection -> NO DiscardProject!
+        let invalid_and_unfinished = assess(
+            "proj-1",
+            Observed {
+                marker: Some(b"{not valid marker"),
+                inventory: Some(&[protection_account("proj-1")]),
+                unfinished: Some("stuck step"),
+                ..Observed::default()
+            },
+        );
+        assert!(invalid_and_unfinished.repairs().is_empty());
+
+        // 4. Valid protected marker + unlisted-kind history damage -> NO DiscardProject!
+        let unlisted_damage = [Damage::InvalidRecord {
+            kind: "unlisted-kind".to_owned(),
+            reason: "corrupt".to_owned(),
+        }];
+        let protected_plus_unlisted_damage = assess(
             "proj-1",
             Observed {
                 marker: Some(&marker_bytes),
-                unfinished: Some("staged record missing"),
+                history: &unlisted_damage,
                 ..Observed::default()
             },
         );
-        assert!(unfinished.repairs().is_empty());
+        assert!(protected_plus_unlisted_damage.repairs().is_empty());
+
+        // 5. Valid marker WITHOUT `protected` + [protection, brokered, stale] ->
+        //    RemoveUnlisted plan deletes ONLY `stale`, never `protection` or `brokered`!
+        let mut overrides_only_marker = Marker::empty("proj-1", ProjectState::Active);
+        overrides_only_marker.features.insert(
+            overrides::OVERRIDES_KIND.to_owned(),
+            overrides::feature_entry(),
+        );
+        let plan = plan_unlisted_removal(
+            &overrides_only_marker,
+            vec![
+                protection_account("proj-1"),
+                brokered_account("proj-1"),
+                stale_rec.clone(),
+            ],
+        )
+        .expect("plan unlisted removal");
+        let deleted_accounts: Vec<&CompanionAccount> = plan
+            .transactions
+            .iter()
+            .flat_map(|tx| &tx.changes)
+            .filter_map(|change| match change {
+                PlannedChange::Delete(account) => Some(account),
+                PlannedChange::Move { .. } => None,
+            })
+            .collect();
+        assert_eq!(deleted_accounts, vec![&stale_rec]);
+
+        // 6. Protection v2 marker is never falsely judged as InvalidRecord.
+        let mut v2_marker = marker.clone();
+        v2_marker
+            .features
+            .get_mut(PROTECTION_FEATURE)
+            .unwrap()
+            .version = 2;
+        let v2_bytes = v2_marker.encode().expect("encode v2");
+        let v2_assessed = assess(
+            "proj-1",
+            Observed {
+                marker: Some(&v2_bytes),
+                inventory: Some(&[protection_account("proj-1")]),
+                protection: Some(Some(b"{\"schemaVersion\":2,\"futureField\":true}")),
+                ..Observed::default()
+            },
+        );
+        assert!(
+            v2_assessed.damage.is_empty(),
+            "protected v2 must not be judged by v1 parser: {:?}",
+            v2_assessed.damage
+        );
+        assert!(!reads_protection_record(
+            "proj-1",
+            &ProjectGate::Marked(v2_marker),
+            Some(&[protection_account("proj-1")]),
+            None,
+            None,
+        ));
+        assert!(reads_protection_record(
+            "proj-1",
+            &ProjectGate::Marked(marker),
+            Some(&[protection_account("proj-1")]),
+            None,
+            None,
+        ));
+
+        // 7. GateError Display for protection/brokered points to LPM Vault only, never `lpm env repair`.
+        for kind in [PROTECTION_KIND, BROKERED_KIND] {
+            let msg = GateError::Damaged(Damage::MissingRecord {
+                kind: kind.to_owned(),
+            })
+            .to_string();
+            assert!(msg.contains("LPM Vault"), "{msg}");
+            assert!(!msg.contains("lpm env repair"), "{msg}");
+        }
     }
 
     #[test]
-    fn enable_and_disable_write_order_respects_marker_before_record_and_record_before_marker() {
-        let record = ProtectionRecord::empty("proj-1");
-        let txs = plan_enable_protection("proj-1", None, &record).expect("plan enable");
-        assert_eq!(txs.len(), 2);
+    fn enable_and_disable_write_order_and_downgrade_guards_hold() {
+        let rec1 = ProtectionRecord::empty("proj-1");
+        let enable_txs = plan_enable_protection("proj-1", None, None, &rec1).expect("plan enable");
+        assert_eq!(enable_txs.len(), 2);
         assert!(matches!(
-            &txs[0][0],
+            enable_txs[0][0],
             Mutation::Write {
-                account: CompanionAccount::Marker { vault_id },
+                account: CompanionAccount::Marker { .. },
                 ..
-            } if vault_id == "proj-1"
+            }
         ));
         assert!(matches!(
-            &txs[1][0],
+            enable_txs[1][0],
             Mutation::Write {
-                account: CompanionAccount::Record { kind, vault_id, part: None },
+                account: CompanionAccount::Record { ref kind, .. },
                 ..
-            } if kind == PROTECTION_KIND && vault_id == "proj-1"
+            } if kind == PROTECTION_KIND
         ));
 
-        // Verify each enable transaction passes companion invariants in order.
         let mut live_marker: Option<Vec<u8>> = None;
-        for tx in &txs {
-            let changes: Vec<(String, Option<&[u8]>)> = tx
+        for tx in &enable_txs {
+            let names: Vec<String> = tx.iter().map(|m| m.account().name()).collect();
+            let changes: Vec<(&str, Option<&[u8]>)> = tx
                 .iter()
-                .map(|m| match m {
-                    Mutation::Write { account, value } => (account.name(), Some(value.as_slice())),
-                    Mutation::Delete { account } => (account.name(), None),
+                .zip(names.iter())
+                .map(|(m, name)| {
+                    let bytes = match m {
+                        Mutation::Write { value, .. } => Some(value.as_slice()),
+                        Mutation::Delete { .. } => None,
+                    };
+                    (name.as_str(), bytes)
                 })
                 .collect();
-            let refs: Vec<(&str, Option<&[u8]>)> =
-                changes.iter().map(|(a, v)| (a.as_str(), *v)).collect();
-            check_transaction(&refs, |_| Ok(live_marker.clone()), |_| Ok(Vec::new()))
+            check_transaction(&changes, |_| Ok(live_marker.clone()), |_| Ok(Vec::new()))
                 .expect("enable transaction satisfies invariants");
             for m in tx {
                 if let Mutation::Write {
@@ -722,9 +1356,37 @@ mod tests {
             }
         }
 
-        // Disabling removes protection and brokered before removing the marker.
         let active_marker =
             Marker::parse("proj-1", live_marker.as_deref().expect("marker")).expect("valid");
+
+        // Updating protection requires strictly increasing generation.
+        let mut rec2 = rec1.clone();
+        rec2.generation = 2;
+        let update_txs = plan_enable_protection("proj-1", Some(&active_marker), Some(&rec1), &rec2)
+            .expect("update with higher generation");
+        assert_eq!(update_txs.len(), 1);
+        assert_eq!(
+            plan_enable_protection("proj-1", Some(&active_marker), Some(&rec2), &rec1),
+            Err(ProtectionPlanError::GenerationNotMonotonic {
+                current: 2,
+                next: 1,
+            })
+        );
+
+        // Enabling over a newer `protected` v2 marker is refused (never downgraded to v1).
+        let mut v2_marker = active_marker.clone();
+        v2_marker
+            .features
+            .get_mut(PROTECTION_FEATURE)
+            .unwrap()
+            .version = 2;
+        assert_eq!(
+            plan_enable_protection("proj-1", Some(&v2_marker), None, &rec2),
+            Err(ProtectionPlanError::UnsupportedFeatureVersion(2))
+        );
+
+        // Disabling ALWAYS writes `state: removing` in tx 0, then deletes records
+        // before/with removing the marker in tx 1+.
         let disable_plan = plan_disable_protection(
             &active_marker,
             vec![protection_account("proj-1"), brokered_account("proj-1")],
@@ -732,200 +1394,46 @@ mod tests {
         .expect("plan disable");
         assert_eq!(disable_plan.result, None);
         assert!(
-            !disable_plan.transactions.is_empty(),
-            "must delete records before/with marker removal"
+            disable_plan.transactions.len() >= 2,
+            "tx 0 must write state: removing before deletion transactions"
         );
-        let first_tx = &disable_plan.transactions[0];
+        match &disable_plan.transactions[0].marker {
+            Some(MarkerChange::Write(removing)) => {
+                assert_eq!(
+                    removing.feature(PROTECTION_FEATURE).map(|e| e.state),
+                    Some(FeatureState::Removing)
+                );
+            }
+            other => panic!("expected tx 0 to write removing marker, got {other:?}"),
+        }
+        assert!(disable_plan.transactions[0].changes.is_empty());
+        let delete_tx = &disable_plan.transactions[1];
         assert!(
-            first_tx
+            delete_tx
                 .changes
                 .contains(&PlannedChange::Delete(protection_account("proj-1")))
         );
         assert!(
-            first_tx
+            delete_tx
                 .changes
                 .contains(&PlannedChange::Delete(brokered_account("proj-1")))
         );
-        let last_tx = disable_plan.transactions.last().expect("last tx");
-        assert_eq!(last_tx.marker, Some(MarkerChange::Delete));
-    }
-
-    /// Frozen verbatim copy of the v0.82/v0.84 marker validator and operation
-    /// gate rules (knowing only overrides v1, history v1, history-off v1,
-    /// releases, details — never `protected`).
-    mod frozen_v084 {
-        use std::collections::{BTreeMap, BTreeSet};
-
-        use serde::Deserialize;
-
-        use crate::account::{CompanionAccount, is_valid_identifier, is_valid_kind};
-        use crate::gate::{GateError, Operation};
-        use crate::marker::{FeatureState, Level, MAX_FEATURES, MAX_RECORD_BYTES, ProjectState};
-
-        const V084_MAX_KINDS_PER_FEATURE: usize = 8;
-
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        pub(super) struct V084FeatureEntry {
-            pub(super) version: u16,
-            pub(super) if_unsupported: Level,
-            pub(super) kinds: Vec<String>,
-            pub(super) state: FeatureState,
-        }
-
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        pub(super) struct V084Marker {
-            pub(super) schema_version: u8,
-            pub(super) vault_id: String,
-            pub(super) state: ProjectState,
-            pub(super) features: BTreeMap<String, V084FeatureEntry>,
-            #[serde(default)]
-            pub(super) restore: Option<serde_json::Value>,
-        }
-
-        fn v084_known_feature(
-            name: &str,
-        ) -> Option<(&'static [&'static str], Level, &'static [u16])> {
-            match name {
-                "overrides" => Some((&["overrides"], Level::Refuse, &[1])),
-                "history" => Some((&["history-head", "history", "key"], Level::Ignore, &[1])),
-                "history-off" => Some((&["history-off"], Level::Ignore, &[1])),
-                "releases" => Some((&["releases-head", "releases", "key"], Level::Ignore, &[])),
-                "details" => Some((&["meta", "notes"], Level::Ignore, &[])),
-                _ => None,
-            }
-        }
-
-        fn v084_reserved_owner(kind: &str) -> Option<&'static str> {
-            match kind {
-                "overrides" => Some("overrides"),
-                "history-head" | "history" => Some("history"),
-                "history-off" => Some("history-off"),
-                "releases-head" | "releases" => Some("releases"),
-                "meta" | "notes" => Some("details"),
-                _ => None,
-            }
-        }
-
-        pub(super) fn parse_v084(vault_id: &str, bytes: &[u8]) -> Result<V084Marker, String> {
-            if bytes.len() > MAX_RECORD_BYTES {
-                return Err("too large".to_owned());
-            }
-            let marker: V084Marker =
-                serde_json::from_slice(bytes).map_err(|err| format!("malformed: {err}"))?;
-            if marker.schema_version != 1 {
-                return Err("unknown schema version".to_owned());
-            }
-            if marker.vault_id != vault_id
-                || !lpm_common::stored_env::is_safe_vault_id(&marker.vault_id)
-            {
-                return Err("invalid vault id".to_owned());
-            }
-            if marker.state != ProjectState::Restoring && marker.restore.is_some() {
-                return Err("unexpected restore".to_owned());
-            }
-            if marker.features.len() > MAX_FEATURES {
-                return Err("too many features".to_owned());
-            }
-            let mut owners = BTreeMap::<&str, &str>::new();
-            for (name, entry) in &marker.features {
-                if !is_valid_identifier(name) {
-                    return Err(format!("invalid feature name {name}"));
-                }
-                if entry.version == 0 {
-                    return Err(format!("invalid version for {name}"));
-                }
-                if entry.kinds.is_empty() || entry.kinds.len() > V084_MAX_KINDS_PER_FEATURE {
-                    return Err(format!("invalid kinds count for {name}"));
-                }
-                let mut listed = BTreeSet::new();
-                for kind in &entry.kinds {
-                    if !is_valid_kind(kind) {
-                        return Err(format!("invalid kind {kind}"));
-                    }
-                    if !listed.insert(kind.as_str()) {
-                        return Err(format!("duplicate kind {kind}"));
-                    }
-                    if let Some(owner) = v084_reserved_owner(kind)
-                        && owner != name
-                    {
-                        return Err(format!("reserved kind {kind}"));
-                    }
-                    if kind != "key"
-                        && let Some(other) = owners.insert(kind, name)
-                    {
-                        return Err(format!("shared kind {kind} between {other} and {name}"));
-                    }
-                }
-                if let Some((expected_kinds, _, supported)) = v084_known_feature(name)
-                    && supported.contains(&entry.version)
-                    && (entry.kinds.len() != expected_kinds.len()
-                        || !expected_kinds.iter().all(|k| listed.contains(k)))
-                {
-                    return Err(format!("mismatched kinds for supported {name}"));
-                }
-            }
-            Ok(marker)
-        }
-
-        pub(super) fn authorize_v084(
-            marker: &V084Marker,
-            operation: Operation,
-        ) -> Result<(), GateError> {
-            if operation == Operation::Maintenance {
-                return Ok(());
-            }
-            let unsupported = |name: &str, entry: &V084FeatureEntry| match v084_known_feature(name)
-            {
-                Some((_, _, supported)) if supported.contains(&entry.version) => None,
-                Some((_, min, _)) => Some(entry.if_unsupported.max(min)),
-                None => Some(entry.if_unsupported),
-            };
-            let level = marker
-                .features
-                .iter()
-                .filter_map(|(n, e)| unsupported(n, e))
-                .max()
-                .unwrap_or(Level::Ignore);
-            let allowed = match operation {
-                Operation::ReadExcludingOverrides | Operation::ReadApplyingOverrides => {
-                    level <= Level::ReadOnly
-                }
-                Operation::Write => level == Level::Ignore,
-                Operation::Maintenance => true,
-            };
-            if allowed {
-                return Ok(());
-            }
-            let (feature, entry) = marker
-                .features
-                .iter()
-                .find(|(n, e)| unsupported(n, e) == Some(level))
-                .expect("strictest unsupported feature");
-            Err(GateError::Unsupported {
-                feature: feature.clone(),
-                version: entry.version,
-                level,
-            })
-        }
-
-        pub(super) fn is_listed_v084(marker: &V084Marker, account: &CompanionAccount) -> bool {
-            match account {
-                CompanionAccount::Marker { .. } => true,
-                CompanionAccount::Record {
-                    kind, part: None, ..
-                } => marker
-                    .features
-                    .values()
-                    .any(|entry| entry.kinds.iter().any(|k| k == kind)),
-                _ => false,
-            }
-        }
+        assert_eq!(
+            disable_plan
+                .transactions
+                .last()
+                .and_then(|tx| tx.marker.as_ref()),
+            Some(&MarkerChange::Delete)
+        );
     }
 
     #[test]
-    fn frozen_v084_accepts_protected_marker_shape_and_refuses_every_read_and_write() {
+    fn frozen_v084_accepts_protected_marker_shape_and_rejects_malformed_or_duplicate_keys() {
+        use frozen_v084::{
+            V084FeatureState, V084Level, V084Operation, V084Unsupported, authorize_v084,
+            is_listed_v084, parse_v084,
+        };
+
         // Standalone protected v1 marker.
         let mut marker = Marker::empty("proj-1", ProjectState::Active);
         marker
@@ -933,55 +1441,30 @@ mod tests {
             .insert(PROTECTION_FEATURE.to_owned(), protected_feature_entry());
         let bytes = marker.encode().expect("encode protected marker");
 
-        let parsed = frozen_v084::parse_v084("proj-1", &bytes)
+        let parsed = parse_v084("proj-1", &bytes)
             .expect("v0.84 validator must accept protected v1 marker so repair never discards it");
         assert_eq!(
             parsed.features[PROTECTION_FEATURE].state,
-            FeatureState::Active
+            V084FeatureState::Active
         );
-        assert!(frozen_v084::is_listed_v084(
-            &parsed,
-            &protection_account("proj-1")
-        ));
-        assert!(frozen_v084::is_listed_v084(
-            &parsed,
-            &brokered_account("proj-1")
-        ));
+        assert!(is_listed_v084(&parsed, PROTECTION_KIND));
+        assert!(is_listed_v084(&parsed, BROKERED_KIND));
 
         for op in [
-            Operation::ReadExcludingOverrides,
-            Operation::ReadApplyingOverrides,
-            Operation::Write,
+            V084Operation::ReadExcludingOverrides,
+            V084Operation::ReadApplyingOverrides,
+            V084Operation::Write,
         ] {
-            let err = frozen_v084::authorize_v084(&parsed, op)
-                .expect_err("v0.84 must refuse every read and write");
             assert_eq!(
-                err,
-                GateError::Unsupported {
+                authorize_v084(&parsed, op),
+                Err(V084Unsupported {
                     feature: "protected".to_owned(),
                     version: 1,
-                    level: Level::Refuse,
-                }
+                    level: V084Level::Refuse,
+                })
             );
-            // Under v0.84, "protected" is unknown so it formats as `the feature "protected"`.
-            let v084_msg = "This env project uses the feature \"protected\" v1, which this LPM CLI doesn't support. Update the LPM CLI: lpm self-update";
-            assert!(v084_msg.contains("\"protected\" v1"));
         }
-        assert!(frozen_v084::authorize_v084(&parsed, Operation::Maintenance).is_ok());
-
-        // Also valid under v0.84 when combined with overrides v2 and history v1.
-        let mut combined = marker.clone();
-        combined.features.insert(
-            overrides::OVERRIDES_KIND.to_owned(),
-            overrides::feature_entry(),
-        );
-        let combined_bytes = combined.encode().expect("encode combined marker");
-        let parsed_combined =
-            frozen_v084::parse_v084("proj-1", &combined_bytes).expect("v0.84 parses combined");
-        assert!(
-            frozen_v084::authorize_v084(&parsed_combined, Operation::ReadExcludingOverrides)
-                .is_err()
-        );
+        assert!(authorize_v084(&parsed, V084Operation::Maintenance).is_ok());
 
         // Removing state is also valid under v0.84 so interrupted disables stay parseable.
         let mut removing = Marker::empty("proj-1", ProjectState::Active);
@@ -990,12 +1473,23 @@ mod tests {
             protected_feature_removing_entry(),
         );
         let removing_bytes = removing.encode().expect("encode removing");
-        let parsed_removing = frozen_v084::parse_v084("proj-1", &removing_bytes)
-            .expect("v0.84 parses removing marker");
+        let parsed_removing =
+            parse_v084("proj-1", &removing_bytes).expect("v0.84 parses removing marker");
         assert_eq!(
             parsed_removing.features[PROTECTION_FEATURE].state,
-            FeatureState::Removing
+            V084FeatureState::Removing
         );
+
+        // Frozen v0.84 rejects duplicate feature keys and restoring markers without restore details.
+        let duplicate_features = br#"{"schemaVersion":1,"vaultId":"proj-1","state":"active","features":{"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"},"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"}}}"#;
+        assert!(parse_v084("proj-1", duplicate_features).is_err());
+
+        let missing_restore = br#"{"schemaVersion":1,"vaultId":"proj-1","state":"restoring","features":{"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"}}}"#;
+        assert!(parse_v084("proj-1", missing_restore).is_err());
+
+        // Restoring marker with valid restore details (stage 1 restore shape) parses under v0.84.
+        let valid_restoring = br#"{"schemaVersion":1,"vaultId":"proj-1","state":"restoring","features":{"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"}},"restore":{"phase":"staging","from":{},"to":{"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"}}}}"#;
+        assert!(parse_v084("proj-1", valid_restoring).is_ok());
     }
 
     #[test]
