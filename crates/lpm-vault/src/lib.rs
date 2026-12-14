@@ -33,6 +33,7 @@ pub mod history;
 mod links;
 pub mod override_marker;
 pub mod overrides;
+pub mod protection_records;
 mod selected_environment;
 pub mod signature;
 pub mod sync;

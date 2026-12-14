@@ -12,8 +12,10 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::passphrase::Passphrase;
 
 pub(crate) const MAGIC: [u8; 8] = *b"LPMBKUP\0";
-/// The format version this crate writes and the only one it reads.
-pub const FORMAT_VERSION: u16 = 1;
+/// Format version 1 (accepted for reading; older Vaults only read v1).
+pub const FORMAT_VERSION_V1: u16 = 1;
+/// The format version this crate writes (format v2).
+pub const FORMAT_VERSION: u16 = 2;
 pub(crate) const HEADER_LEN: usize = 80;
 const SALT_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
@@ -71,6 +73,7 @@ pub enum ContainerError {
 }
 
 struct Header {
+    format_version: u16,
     salt: [u8; SALT_LEN],
     nonce: [u8; NONCE_LEN],
 }
@@ -79,7 +82,7 @@ impl Header {
     fn encode(&self, ciphertext_len: usize) -> [u8; HEADER_LEN] {
         let mut header = [0_u8; HEADER_LEN];
         header[..8].copy_from_slice(&MAGIC);
-        header[8..10].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
+        header[8..10].copy_from_slice(&self.format_version.to_be_bytes());
         header[10] = KDF_PROFILE;
         header[11] = AEAD;
         header[16..48].copy_from_slice(&self.salt);
@@ -104,7 +107,10 @@ impl Header {
         if format_version == 0 {
             return Err(ContainerError::Damaged);
         }
-        if format_version != FORMAT_VERSION || file[10] != KDF_PROFILE || file[11] != AEAD {
+        if !(FORMAT_VERSION_V1..=FORMAT_VERSION).contains(&format_version)
+            || file[10] != KDF_PROFILE
+            || file[11] != AEAD
+        {
             return Err(ContainerError::NewerFormat { format_version });
         }
         if file[12..16] != [0; 4] {
@@ -120,6 +126,7 @@ impl Header {
             return Err(ContainerError::Damaged);
         }
         Ok(Self {
+            format_version,
             salt: file[16..48].try_into().expect("salt bytes"),
             nonce: file[48..72].try_into().expect("nonce bytes"),
         })
@@ -128,20 +135,29 @@ impl Header {
 
 /// Reads a file's header without the passphrase.
 pub fn inspect(file: &[u8]) -> Result<FileInfo, ContainerError> {
-    Header::decode(file).map(|_| FileInfo {
-        format_version: FORMAT_VERSION,
+    Header::decode(file).map(|header| FileInfo {
+        format_version: header.format_version,
     })
 }
 
 /// Encrypts `payload` into a backup file. The caller has already checked
 /// what the payload holds and that the passphrase is strong enough.
 pub(crate) fn seal(payload: &[u8], passphrase: &Passphrase) -> Result<Vec<u8>, ContainerError> {
+    seal_version(payload, passphrase, FORMAT_VERSION)
+}
+
+pub(crate) fn seal_version(
+    payload: &[u8],
+    passphrase: &Passphrase,
+    format_version: u16,
+) -> Result<Vec<u8>, ContainerError> {
     if payload.len() > MAX_PAYLOAD_BYTES {
         return Err(ContainerError::TooLarge);
     }
     let mut random = Zeroizing::new([0_u8; SALT_LEN + NONCE_LEN]);
     getrandom::fill(random.as_mut()).map_err(|_| ContainerError::Random)?;
     let header = Header {
+        format_version,
         salt: random[..SALT_LEN].try_into().expect("salt bytes"),
         nonce: random[SALT_LEN..].try_into().expect("nonce bytes"),
     };
@@ -176,6 +192,7 @@ pub const PAYLOAD_OFFSET: usize = LENGTH_PREFIX_LEN;
 /// A backup's decrypted plaintext, in an allocation exactly its length, and
 /// the length of the payload at [`PAYLOAD_OFFSET`] in it.
 pub(crate) struct Plaintext {
+    pub(crate) format_version: u16,
     pub(crate) bytes: Zeroizing<Vec<u8>>,
     pub(crate) payload_len: usize,
 }
@@ -221,6 +238,7 @@ pub(crate) fn open(file: &[u8], passphrase: &Passphrase) -> Result<Plaintext, Co
     }
     debug_assert_eq!(plaintext.len(), plaintext.capacity());
     Ok(Plaintext {
+        format_version: header.format_version,
         bytes: plaintext,
         payload_len,
     })
@@ -336,6 +354,7 @@ pub(crate) mod tests {
         CHEAP_KDF.with(|cheap| cheap.set(false));
         let passphrase = passphrase();
         let header = Header {
+            format_version: FORMAT_VERSION_V1,
             salt: std::array::from_fn(|index| index as u8),
             nonce: std::array::from_fn(|index| 0xA0 + index as u8),
         };
@@ -345,7 +364,9 @@ pub(crate) mod tests {
             hex(&Sha256::digest(&file)),
             "d0cbac7a16fba56bbad5e785311737ac0039c9d2499e992c6bd3541f72950d8b"
         );
-        assert_eq!(open(&file, &passphrase).expect("open").payload(), payload);
+        let opened = open(&file, &passphrase).expect("open");
+        assert_eq!(opened.format_version, FORMAT_VERSION_V1);
+        assert_eq!(opened.payload(), payload);
         let key = derive_key(&passphrase, &header.salt).expect("key");
         assert_eq!(
             hex(key.as_ref()),
@@ -367,7 +388,7 @@ pub(crate) mod tests {
         let file = seal(payload, &passphrase()).expect("seal");
         assert_eq!(file.len(), HEADER_LEN + PADDING_UNIT + TAG_LEN);
         assert_eq!(&file[..8], b"LPMBKUP\0");
-        assert_eq!(&file[8..12], &[0, 1, 1, 1]);
+        assert_eq!(&file[8..12], &[0, 2, 1, 1]);
         assert_eq!(&file[12..16], &[0; 4]);
         assert_eq!(
             inspect(&file),
@@ -375,7 +396,31 @@ pub(crate) mod tests {
                 format_version: FORMAT_VERSION
             })
         );
-        assert_eq!(open(&file, &passphrase()).expect("open").payload(), payload);
+        let opened = open(&file, &passphrase()).expect("open");
+        assert_eq!(opened.format_version, FORMAT_VERSION);
+        assert_eq!(opened.payload(), payload);
+    }
+
+    #[test]
+    fn a_version_one_file_still_inspects_and_opens_alongside_version_two() {
+        let payload = br#"{"createdAt":0}"#;
+        let v1 = seal_version(payload, &passphrase(), FORMAT_VERSION_V1).expect("seal v1");
+        assert_eq!(&v1[8..10], &[0, 1]);
+        assert_eq!(
+            inspect(&v1),
+            Ok(FileInfo {
+                format_version: FORMAT_VERSION_V1
+            })
+        );
+        let opened = open(&v1, &passphrase()).expect("open v1");
+        assert_eq!(opened.format_version, FORMAT_VERSION_V1);
+        assert_eq!(opened.payload(), payload);
+        // Header format_version is bound as AAD: rewriting v1's version byte to v2 fails auth.
+        let tampered = with_byte(&v1, 9, 2);
+        assert_eq!(
+            open(&tampered, &passphrase()).err(),
+            Some(ContainerError::WrongPassphrase)
+        );
     }
 
     #[test]
@@ -461,7 +506,7 @@ pub(crate) mod tests {
             file[..file.len() - 1].to_vec(),
             [file.as_slice(), b"\0"].concat(),
             with_byte(&file, 12, 1),
-            with_byte(&file, 9, 2),
+            with_byte(&file, 9, 3),
             vec![0_u8; MAX_FILE_BYTES + 1],
         ] {
             assert!(open(&bytes, &passphrase()).is_err());
@@ -474,7 +519,7 @@ pub(crate) mod tests {
     #[test]
     fn a_later_version_profile_or_cipher_reads_as_a_newer_format() {
         let file = seal(b"{}", &passphrase()).expect("seal");
-        for (index, value, format_version) in [(9, 2, 2), (10, 2, 1), (11, 2, 1)] {
+        for (index, value, format_version) in [(9, 3, 3), (10, 2, 2), (11, 2, 2)] {
             assert_eq!(
                 inspect(&with_byte(&file, index, value)).err(),
                 Some(ContainerError::NewerFormat { format_version })
@@ -547,6 +592,7 @@ pub(crate) mod tests {
 
     fn encrypt_plaintext(mut plaintext: Vec<u8>, passphrase: &Passphrase) -> Vec<u8> {
         let header = Header {
+            format_version: FORMAT_VERSION,
             salt: [7; SALT_LEN],
             nonce: [9; NONCE_LEN],
         };

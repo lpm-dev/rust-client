@@ -1372,3 +1372,164 @@ fn a_project_without_values_keeps_the_gate_a_plan_with_values_keeps() {
         "damaged"
     );
 }
+
+fn purge(environments: &[&str], keys: &[&str], values: &[&str]) -> Edit {
+    Edit::Purge {
+        environments: environments.iter().map(|s| (*s).to_owned()).collect(),
+        keys: keys.iter().map(|s| (*s).to_owned()).collect(),
+        values: values
+            .iter()
+            .map(|s| Zeroizing::new((*s).to_owned()))
+            .collect(),
+    }
+}
+
+#[test]
+fn purge_removes_matching_keys_and_values_across_all_environments() {
+    let gate = ProjectGate::Marked(overrides_marker());
+    let record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"DATABASE_URL":"postgres://u:secret@h/db","DIRECT_URL":"postgres://u:secret@h/db","KEEP":"safe"},"unset":["OLD_KEY"]},"production":{"set":{"ALIAS_DB":"postgres://u:secret@h/db","OTHER":"keep"},"unset":["DATABASE_URL"]}}}"#;
+
+    let planned = plan(
+        &gate,
+        Some(record),
+        vec![purge(
+            &[],
+            &["DATABASE_URL", "OLD_KEY"],
+            &["postgres://u:secret@h/db"],
+        )],
+        None,
+    )
+    .expect("purge succeeds");
+
+    assert_eq!(
+        planned.effects,
+        vec![Effect::Purged {
+            removed: vec![
+                ("development".to_owned(), "DATABASE_URL".to_owned()),
+                ("development".to_owned(), "DIRECT_URL".to_owned()),
+                ("development".to_owned(), "OLD_KEY".to_owned()),
+                ("production".to_owned(), "ALIAS_DB".to_owned()),
+                ("production".to_owned(), "DATABASE_URL".to_owned()),
+            ],
+        }]
+    );
+    let written = written_record(&planned).expect("record rewritten");
+    assert!(written.contains("\"KEEP\":\"safe\""));
+    assert!(written.contains("\"OTHER\":\"keep\""));
+    assert!(!written.contains("secret"));
+    assert!(!written.contains("DATABASE_URL"));
+    assert!(!written.contains("DIRECT_URL"));
+    assert!(!written.contains("ALIAS_DB"));
+    assert!(!written.contains("OLD_KEY"));
+}
+
+#[test]
+fn purge_scoped_to_environments_leaves_other_environments_intact() {
+    let gate = ProjectGate::Marked(overrides_marker());
+    let record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"A":"v1"},"unset":[]},"production":{"set":{"A":"v1"},"unset":[]}}}"#;
+
+    let planned = plan(
+        &gate,
+        Some(record),
+        vec![purge(&["development"], &["A"], &[])],
+        None,
+    )
+    .expect("scoped purge succeeds");
+
+    assert_eq!(
+        planned.effects,
+        vec![Effect::Purged {
+            removed: vec![("development".to_owned(), "A".to_owned())],
+        }]
+    );
+    let written = written_record(&planned).expect("record rewritten");
+    assert!(!written.contains("development"));
+    assert!(written.contains("\"production\":{\"set\":{\"A\":\"v1\""));
+}
+
+#[test]
+fn purge_emptying_record_deletes_overrides_record_and_preserves_other_features() {
+    let marker = with_history(overrides_marker());
+    let gate = ProjectGate::Marked(marker);
+    let record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"SECRET":"val"},"unset":[]}}}"#;
+
+    let need = needed(plan(
+        &gate,
+        Some(record),
+        vec![purge(&[], &[], &["val"])],
+        None,
+    ));
+    assert_eq!(need, Some(InventoryNeed::Project));
+
+    let mut project = history_inventory();
+    project.push(overrides_account());
+    let inv = project_inventory(project);
+    let planned = plan(
+        &gate,
+        Some(record),
+        vec![purge(&[], &[], &["val"])],
+        Some(&inv),
+    )
+    .expect("purge removes last override and record");
+
+    assert_eq!(
+        planned.effects,
+        vec![Effect::Purged {
+            removed: vec![("development".to_owned(), "SECRET".to_owned())],
+        }]
+    );
+    assert_eq!(deleted(&planned), vec![overrides_account().name()]);
+    let next_marker = written_marker(&planned).expect("marker kept for history");
+    assert!(!next_marker.features.contains_key(OVERRIDES_KIND));
+    assert!(next_marker.features.contains_key(crate::history::FEATURE));
+}
+
+#[test]
+fn purge_respects_case_insensitive_key_matching_and_redacts_debug() {
+    let gate = ProjectGate::Marked(overrides_marker());
+    let record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"db_pass":"secret-value","KEEP":"ok"},"unset":[]}}}"#;
+
+    let edit = purge(&[], &["DB_PASS"], &["secret-value"]);
+    let debug = format!("{edit:?}");
+    assert!(!debug.contains("secret-value"), "Debug must redact values");
+    assert!(debug.contains("value_count: 1"));
+
+    let planned =
+        plan_change_with_case_policy(VAULT, &gate, Some(record.as_bytes()), &[edit], None, true)
+            .expect("case-insensitive purge succeeds");
+    assert_eq!(
+        planned.effects,
+        vec![Effect::Purged {
+            removed: vec![("development".to_owned(), "db_pass".to_owned())],
+        }]
+    );
+}
+
+#[test]
+fn purge_validates_environments_and_keys_and_succeeds_without_values() {
+    assert_eq!(
+        check_edit(&purge(&["bad env!"], &[], &[])),
+        Err(EditError::InvalidEnvironment("bad env!".to_owned()))
+    );
+    assert_eq!(
+        check_edit(&purge(&[], &["1BAD_KEY"], &[])),
+        Err(EditError::InvalidKey)
+    );
+    assert!(
+        check_edit(&purge(&[], &["LD_PRELOAD"], &[])).is_ok(),
+        "purge accepts denied variable names so stale overrides can be removed"
+    );
+
+    let planned = plan_without_values(
+        &ProjectGate::Plain,
+        &[purge(&["development"], &["SECRET"], &["val"])],
+    )
+    .expect("purge on project without values succeeds as no-op");
+    assert!(planned.mutations.is_empty());
+    assert_eq!(
+        planned.effects,
+        vec![Effect::Purged {
+            removed: Vec::new(),
+        }]
+    );
+}

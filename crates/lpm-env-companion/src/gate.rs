@@ -156,6 +156,7 @@ pub fn feature_description(feature: &str) -> String {
         "history-off" => "a local history setting".to_owned(),
         "releases" => "a release log".to_owned(),
         "details" => "project details".to_owned(),
+        "protected" => "secret protection".to_owned(),
         other => format!("the feature \"{other}\""),
     }
 }

@@ -160,6 +160,7 @@ pub(crate) fn review(
             overrides: overrides
                 .as_ref()
                 .map(|record| record.as_deref().map(Vec::as_slice)),
+            protection: None,
             access,
             unfinished,
             history: &history,

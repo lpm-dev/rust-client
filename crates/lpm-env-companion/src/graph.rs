@@ -63,7 +63,22 @@ const DETAILS: KnownFeature = KnownFeature {
     supported_versions: &[],
 };
 
-const KNOWN_FEATURES: [KnownFeature; 5] = [OVERRIDES, HISTORY, HISTORY_OFF, RELEASES, DETAILS];
+pub const PROTECTED: KnownFeature = KnownFeature {
+    name: "protected",
+    kinds: &["protection", "brokered"],
+    required: &["protection"],
+    minimum: Level::Refuse,
+    supported_versions: &[],
+};
+
+const KNOWN_FEATURES: [KnownFeature; 6] = [
+    OVERRIDES,
+    HISTORY,
+    HISTORY_OFF,
+    RELEASES,
+    DETAILS,
+    PROTECTED,
+];
 
 pub fn known_feature(name: &str) -> Option<&'static KnownFeature> {
     KNOWN_FEATURES.iter().find(|feature| feature.name == name)
@@ -118,6 +133,8 @@ mod tests {
         assert_eq!(reserved_owner("releases"), Some("releases"));
         assert_eq!(reserved_owner("notes"), Some("details"));
         assert_eq!(reserved_owner("history-off"), Some("history-off"));
+        assert_eq!(reserved_owner("protection"), Some("protected"));
+        assert_eq!(reserved_owner("brokered"), Some("protected"));
         assert_eq!(reserved_owner("key"), None);
         assert_eq!(reserved_owner("future-kind"), None);
     }
@@ -130,6 +147,8 @@ mod tests {
             ("history-head", None),
             ("key", None),
             ("overrides", None),
+            ("protection", None),
+            ("brokered", None),
             ("meta", None),
             ("future", Some(1)),
             ("history", None),

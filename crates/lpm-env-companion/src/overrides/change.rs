@@ -65,6 +65,14 @@ pub enum Edit {
         renamed: Vec<(String, String)>,
         removed: Vec<String>,
     },
+    /// Purge every override in `environments` (or every environment when
+    /// empty) whose name matches `keys` (set or unset) or whose set value
+    /// equals one of `values`.
+    Purge {
+        environments: Vec<String>,
+        keys: Vec<String>,
+        values: Vec<Zeroizing<String>>,
+    },
 }
 
 impl fmt::Debug for Edit {
@@ -115,6 +123,16 @@ impl fmt::Debug for Edit {
                 .field("renamed", renamed)
                 .field("removed", removed)
                 .finish(),
+            Self::Purge {
+                environments,
+                keys,
+                values,
+            } => formatter
+                .debug_struct("Purge")
+                .field("environments", environments)
+                .field("keys", keys)
+                .field("value_count", &values.len())
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -177,6 +195,11 @@ pub enum Effect {
         moved: Vec<EnvironmentMove>,
         removed: Vec<(String, usize)>,
     },
+    /// Overrides purged by key or value match: sorted `(environment, key)`
+    /// pairs, never values.
+    Purged {
+        removed: Vec<(String, String)>,
+    },
 }
 
 /// One rename of [`Effect::EnvironmentsChanged`].
@@ -203,6 +226,7 @@ impl Effect {
                 moved.iter().any(|change| change.moved > 0)
                     || removed.iter().any(|(_, count)| *count > 0)
             }
+            Self::Purged { removed } => !removed.is_empty(),
         }
     }
 }
@@ -886,6 +910,70 @@ impl Overrides {
                     })
                     .collect();
                 Ok(Effect::EnvironmentsChanged { moved, removed })
+            }
+            Edit::Purge {
+                environments,
+                keys,
+                values,
+            } => {
+                for environment in environments {
+                    check_environment(environment)?;
+                }
+                let mut key_set = std::collections::HashSet::with_capacity(keys.len());
+                for key in keys {
+                    if !is_valid_variable_name(key) {
+                        return Err(EditError::InvalidKey);
+                    }
+                    key_set.insert(match_key(key, self.case_insensitive));
+                }
+                if key_set.is_empty() && values.is_empty() {
+                    return Ok(Effect::Purged {
+                        removed: Vec::new(),
+                    });
+                }
+                let env_filter: Option<std::collections::HashSet<&str>> = if environments.is_empty()
+                {
+                    None
+                } else {
+                    Some(environments.iter().map(String::as_str).collect())
+                };
+                let value_set: std::collections::HashSet<&str> =
+                    values.iter().map(|value| value.as_str()).collect();
+
+                let mut removed = Vec::new();
+                let mut empty_envs = Vec::new();
+                for (environment, names) in &mut self.environments {
+                    if let Some(filter) = &env_filter
+                        && !filter.contains(environment.as_str())
+                    {
+                        continue;
+                    }
+                    let mut env_removed = Vec::new();
+                    names.retain(|matched, named| {
+                        let matches_key = key_set.contains(matched);
+                        let matches_value = match &named.decision {
+                            Decision::Set(stored) => value_set.contains(stored.as_str()),
+                            Decision::Unset => false,
+                        };
+                        if matches_key || matches_value {
+                            env_removed.push(named.spelling.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    env_removed.sort_unstable();
+                    for key in env_removed {
+                        removed.push((environment.clone(), key));
+                    }
+                    if names.is_empty() {
+                        empty_envs.push(environment.clone());
+                    }
+                }
+                for environment in empty_envs {
+                    self.environments.remove(&environment);
+                }
+                Ok(Effect::Purged { removed })
             }
         }
     }

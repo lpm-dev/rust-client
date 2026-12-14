@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "name": "protected v1 active marker with protection and brokered kinds",
+      "vaultId": "550e8400-e29b-41d4-a716-446655440000",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"state\":\"active\",\"features\":{\"protected\":{\"version\":1,\"ifUnsupported\":\"refuse\",\"kinds\":[\"protection\",\"brokered\"],\"state\":\"active\"}}}",
+      "validUnderV084": true,
+      "refusedUnderV084": true,
+      "listedKinds": ["protection", "brokered"]
+    },
+    {
+      "name": "protected v1 removing marker during turn-off",
+      "vaultId": "550e8400-e29b-41d4-a716-446655440000",
+      "json": "{\"schemaVersion\":1,\"vaultId\":\"550e8400-e29b-41d4-a716-446655440000\",\"state\":\"active\",\"features\":{\"protected\":{\"version\":1,\"ifUnsupported\":\"refuse\",\"kinds\":[\"protection\",\"brokered\"],\"state\":\"removing\"}}}",
+      "validUnderV084": true,
+      "refusedUnderV084": true,
+      "listedKinds": ["protection", "brokered"]
+    }
+  ]
+}

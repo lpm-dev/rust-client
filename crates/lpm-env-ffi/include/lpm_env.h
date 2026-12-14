@@ -208,7 +208,11 @@ LPMEnvResult lpm_env_backup_open(const uint8_t *file, size_t file_length,
  *   2 live sharing key, 3 pending sharing key: account digest (32 bytes), key as
  *     44 standard base64 digits;
  *   4 legacy wrapping key: key as 64 lowercase hex digits;
- *   5 key floor: name digest (32 bytes), version as a big-endian uint32.
+ *   5 key floor: name digest (32 bytes), version as a big-endian uint32;
+ *   6 broker credential (format v2, up to 1024 entries): vault_id length
+ *     (big-endian uint16), vault_id bytes, binding_id length (big-endian
+ *     uint16), binding_id bytes, credential length (big-endian uint32),
+ *     canonical standard base64 credential bytes.
  * Keys and floors are written as their stores keep them; an account digest's hex
  * is its store account (sharing keys under "__x25519_private_key__." and its
  * ".pending" form), and a floor's is its file name after
@@ -218,6 +222,16 @@ LPMEnvResult lpm_env_backup_open_split(const uint8_t *file, size_t file_length,
                                      const uint8_t *passphrase, size_t passphrase_length,
                                      size_t *payload_offset, size_t *payload_length,
                                      size_t *keys_offset, size_t *keys_length);
+/* Validate a backup restore against projects already converted on this Mac and
+ * return the mandatory four-stage restore order. Input {backupProjects:
+ * [{vaultId, hasRawValues, rawKeys?, hasBrokerItems?, hasProtection?}],
+ * localConverted?: [{vaultId, convertedKeys?}]}, at most LPM_ENV_INPUT_LIMIT
+ * bytes. Output {stages: ["protectionAndMarker", "stageDisabledBrokerItems",
+ * "writeValues", "activateBrokerItems"], projects: [vaultId]}. Refuses with
+ * backup.converted_project_raw_values {vaultId} if restoring would write raw
+ * values into a locally converted project.
+ * status: 0=planned, 2=invalid input, 3=panic, 5=refused. */
+LPMEnvResult lpm_env_backup_plan_restore(const uint8_t *input, size_t length);
 /* Companion storage: records kept next to an env project's values item in the
  * shared credential store, with a feature marker, decided exactly as the CLI
  * decides them. Nothing here reads or writes a store. Each function takes one
@@ -239,7 +253,8 @@ LPMEnvResult lpm_env_companion_account_names(const uint8_t *input, size_t input_
  * scope. Input {vaultId, marker: bytes | null (absent), inventory?: [names] from a
  * names-only listing in the same scope (other projects' names are ignored),
  * overrides?: {bytes: bytes | null} when the overrides record was read, found or
- * not, accessDamage?: why access was found damaged, unfinished?: why a resume
+ * not, protection?: {bytes: bytes | null} when the protection record was read,
+ * found or not, accessDamage?: why access was found damaged, unfinished?: why a resume
  * found the interrupted step can never be finished, hasValues?: whether the
  * values item exists, which a caller that doesn't read overrides may leave out,
  * as unknown}. Output {marker: "absent" |
@@ -465,8 +480,9 @@ LPMEnvResult lpm_env_overrides_read(const uint8_t *input, size_t input_length);
  * "environmentRenamed", from, to} | {action: "environmentRemoved", environment}
  * | {action: "environmentDuplicated", from, to} | {action: "environmentCreated",
  * environment} | {action: "environmentsChanged", renamed: [{from, to}],
- * removed: [environment]}]}, at most 1024 edits, with at most 1024 renames and
- * removals of environments changed together across them, and at most 131072
+ * removed: [environment]} | {action: "purge", environments?: [environment],
+ * keys?: [key], values?: [blob]}]}, at most 1024 edits, with at most 1024 list
+ * entries across environmentsChanged and purge edits, and at most 131072
  * names; past any of them is invalid input. hasValues, which every plan
  * states, is false when the project's values item is absent: overrides live
  * beside values, so after the marker's refusals a batch that gives no key an
@@ -504,7 +520,8 @@ LPMEnvResult lpm_env_overrides_read(const uint8_t *input, size_t input_length);
  * to, moved, replaced, kept} | {kind: "notCopied", from, to, count, existing} |
  * {kind: "existing", environment, count} | {kind: "environmentsChanged",
  * moved: [{from, to, moved, replaced, kept}], removed: [{environment,
- * removed}]}. A set's value blob holds UTF-8 text: a value blob past the
+ * removed}]} | {kind: "purged", removed: [{environment, key}]}. A set's or
+ * purge's value blob holds UTF-8 text: a value blob past the
  * input's blobs, or one that isn't UTF-8, is invalid input, refused with the
  * rest of the input's shape. Refusals then come in this order: the marker's
  * (overrides.damaged, overrides.unsupported, overrides.needs_resume); each

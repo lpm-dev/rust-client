@@ -1367,6 +1367,18 @@ fn validate_transaction_target(account: &str, value: Option<&[u8]>) -> Result<()
         }
         return Ok(());
     }
+    if account == crate::protection_records::CACHE_HMAC_ACCOUNT {
+        if let Some(value) = value {
+            crate::protection_records::validate_cache_hmac_bytes(value)?;
+        }
+        return Ok(());
+    }
+    if account == crate::protection_records::PAIRING_ALLOWANCE_ACCOUNT {
+        if let Some(value) = value {
+            crate::protection_records::PairingAllowance::parse_bytes(value)?;
+        }
+        return Ok(());
+    }
     let value = value
         .map(|value| {
             std::str::from_utf8(value)
@@ -4286,5 +4298,34 @@ mod tests {
                 "accepted {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn mac_level_open_records_validate_in_vault_transactions() {
+        use crate::protection_records::{
+            CACHE_HMAC_ACCOUNT, PAIRING_ALLOWANCE_ACCOUNT, PairingAllowance,
+        };
+
+        // Raw non-UTF-8 32-byte cache HMAC key is accepted; wrong lengths are rejected.
+        let key = [0xffu8; 32];
+        assert!(validate_transaction_target(CACHE_HMAC_ACCOUNT, Some(&key)).is_ok());
+        assert!(validate_transaction_target(CACHE_HMAC_ACCOUNT, None).is_ok());
+        assert!(validate_transaction_target(CACHE_HMAC_ACCOUNT, Some(&[0xffu8; 31])).is_err());
+        assert!(validate_transaction_target(CACHE_HMAC_ACCOUNT, Some(&[0xffu8; 33])).is_err());
+
+        // Valid pairing allowance is accepted; malformed or unknown fields are rejected.
+        let allowance =
+            PairingAllowance::new("AB12CD", "usr_123", "https://lpm.dev", 1_797_100_600)
+                .expect("valid allowance");
+        let encoded = allowance.encode().expect("encode");
+        assert!(validate_transaction_target(PAIRING_ALLOWANCE_ACCOUNT, Some(&encoded)).is_ok());
+        assert!(validate_transaction_target(PAIRING_ALLOWANCE_ACCOUNT, None).is_ok());
+        assert!(
+            validate_transaction_target(
+                PAIRING_ALLOWANCE_ACCOUNT,
+                Some(br#"{"code":"AB12CD","principal":"u","origin":"https://lpm.dev","expiresAt":1,"extra":true}"#)
+            )
+            .is_err()
+        );
     }
 }

@@ -521,6 +521,7 @@ mod tests {
                 marker: marker.as_deref(),
                 inventory: Some(&inventory),
                 overrides: Some(overrides.as_deref()),
+                protection: None,
                 access: planting
                     .claims
                     .iter()

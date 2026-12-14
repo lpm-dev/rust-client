@@ -315,3 +315,43 @@ fn every_override_change_fixture_plans_the_transaction_it_records() {
         }
     }
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProtectedMarkerCase {
+    name: String,
+    vault_id: String,
+    json: String,
+    valid_under_v084: bool,
+    refused_under_v084: bool,
+    listed_kinds: Vec<String>,
+}
+
+#[test]
+fn protected_marker_v1_fixture_matches_frozen_shape_and_refuses_reads_and_writes() {
+    let fixture: Fixture<ProtectedMarkerCase> =
+        serde_json::from_str(include_str!("../tests/fixtures/protected-marker-v1.json"))
+            .expect("protected marker fixture decodes");
+    assert_eq!(fixture.schema_version, 1);
+    for case in fixture.cases {
+        let parsed = Marker::parse(&case.vault_id, case.json.as_bytes());
+        assert_eq!(parsed.is_ok(), case.valid_under_v084, "{}", case.name);
+        let marker = parsed.expect("valid protected marker");
+        assert_eq!(
+            marker.encode().expect("encode"),
+            case.json.as_bytes(),
+            "{} canonical JSON",
+            case.name
+        );
+        if case.refused_under_v084 {
+            assert_eq!(marker.level(), Level::Refuse, "{}", case.name);
+        }
+        for kind in &case.listed_kinds {
+            assert!(
+                marker.lists_kind(kind),
+                "{}: missing kind {kind}",
+                case.name
+            );
+        }
+    }
+}

@@ -3,13 +3,19 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use lpm_env_backup::passphrase::{self, MAX_INPUT_BYTES};
+use lpm_env_backup::restore::{
+    BackupProjectRestore, LocalConvertedProject, RestoreGuardError, plan_restore,
+};
 use lpm_env_backup::{
     ContainerError, MAX_FILE_BYTES, MAX_PAYLOAD_BYTES, OpenError, Passphrase, PassphraseError,
     PayloadError, SealError,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{ABI_VERSION, LPMEnvResult, bytes, failure, result};
+
+const RESTORE_PLAN_INPUT_LIMIT: usize = 2 * 1024 * 1024;
 
 const REFUSED: u32 = 5;
 
@@ -289,6 +295,102 @@ pub unsafe extern "C" fn lpm_env_backup_open_split(
     })
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestorePlanRequest {
+    backup_projects: Vec<RestoreProjectInput>,
+    #[serde(default)]
+    local_converted: Vec<LocalConvertedInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestoreProjectInput {
+    vault_id: String,
+    has_raw_values: bool,
+    #[serde(default)]
+    raw_keys: Vec<String>,
+    #[serde(default)]
+    has_broker_items: bool,
+    #[serde(default)]
+    has_protection: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LocalConvertedInput {
+    vault_id: String,
+    #[serde(default)]
+    converted_keys: Vec<String>,
+}
+
+/// Validate a restore against locally converted projects on this Mac and return
+/// the mandatory four-stage restore order.
+///
+/// # Safety
+/// `input` must reference `length` readable bytes during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpm_env_backup_plan_restore(
+    input: *const u8,
+    length: usize,
+) -> LPMEnvResult {
+    if length > RESTORE_PLAN_INPUT_LIMIT {
+        return refusal("backup.too_large", Value::Null);
+    }
+    // SAFETY: Forwarded from this function's contract; length is bounded above.
+    let Some(raw) = (unsafe { bytes(input, length) }) else {
+        return failure(2, "env.invalid_input");
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(request) = serde_json::from_slice::<RestorePlanRequest>(raw) else {
+            return failure(2, "env.invalid_input");
+        };
+        let backup_projects: Vec<BackupProjectRestore> = request
+            .backup_projects
+            .into_iter()
+            .map(|p| BackupProjectRestore {
+                vault_id: p.vault_id,
+                has_raw_values: p.has_raw_values,
+                raw_keys: p.raw_keys,
+                has_broker_items: p.has_broker_items,
+                has_protection: p.has_protection,
+            })
+            .collect();
+        let local_converted: Vec<LocalConvertedProject> = request
+            .local_converted
+            .into_iter()
+            .map(|c| LocalConvertedProject {
+                vault_id: c.vault_id,
+                converted_keys: c.converted_keys,
+            })
+            .collect();
+        match plan_restore(&backup_projects, &local_converted) {
+            Ok(plan) => {
+                let stages: Vec<&'static str> =
+                    plan.stages.iter().map(|stage| stage.as_str()).collect();
+                let output = json!({
+                    "abiVersion": ABI_VERSION,
+                    "stages": stages,
+                    "projects": plan.projects,
+                });
+                result(0, serde_json::to_vec(&output).unwrap_or_default(), None)
+            }
+            Err(error) => {
+                let code = format!("backup.{}", error.code());
+                let details = match &error {
+                    RestoreGuardError::InvalidVaultId(vault_id)
+                    | RestoreGuardError::DuplicateProject(vault_id)
+                    | RestoreGuardError::ConvertedProjectWouldReceiveRawValues { vault_id } => {
+                        json!({ "vaultId": vault_id })
+                    }
+                };
+                refusal(&code, details)
+            }
+        }
+    }))
+    .unwrap_or_else(|_| failure(3, "env.engine_panic"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
@@ -446,7 +548,7 @@ mod tests {
         let sealed = seal(PAYLOAD, PASSPHRASE);
         assert_eq!(sealed.status(), 0);
         let file = sealed.data().to_vec();
-        assert_eq!(&file[..12], b"LPMBKUP\0\0\x01\x01\x01");
+        assert_eq!(&file[..12], b"LPMBKUP\0\0\x02\x01\x01");
         let (opened, offset, length) = open(&file, PASSPHRASE);
         assert_eq!(opened.status(), 0);
         assert_eq!(&opened.data()[offset..offset + length], PAYLOAD);
@@ -480,10 +582,10 @@ mod tests {
         let file = seal(PAYLOAD, PASSPHRASE).data().to_vec();
         let info = inspect(&file);
         assert_eq!(info.status(), 0);
-        assert_eq!(info.json(), json!({ "abiVersion": 2, "formatVersion": 1 }));
+        assert_eq!(info.json(), json!({ "abiVersion": 2, "formatVersion": 2 }));
         let mut newer = file.clone();
-        newer[9] = 2;
-        assert_eq!(inspect(&newer).json()["formatVersion"], 2);
+        newer[9] = 3;
+        assert_eq!(inspect(&newer).json()["formatVersion"], 3);
         for (bytes, code) in [
             (b"not a backup".to_vec(), "backup.not_a_backup"),
             (file[..100].to_vec(), "backup.damaged"),
@@ -572,9 +674,85 @@ mod tests {
             "size_t *payload_offset, size_t *payload_length);",
             "lpm_env_backup_open_split(const uint8_t *file, size_t file_length,",
             "size_t *keys_offset, size_t *keys_length);",
+            "lpm_env_backup_plan_restore(const uint8_t *input, size_t length);",
         ] {
             assert!(header.contains(function), "{function}");
         }
+    }
+
+    #[test]
+    fn opening_split_hands_over_format_v2_broker_credentials_in_wiped_key_channel() {
+        let payload = br#"{"createdAt":1761171075,"producer":{"name":"LPM Vault","version":"1.5.0"},"projects":[],"keys":{"brokerCredentials":[{"vaultId":"proj-1","bindingId":"b-db","credential":"c2VjcmV0"}]}}"#;
+        let sealed = seal(payload, PASSPHRASE);
+        assert_eq!(sealed.status(), 0);
+        let file = sealed.data().to_vec();
+        let (opened, payload_range, keys_range) = open_split(&file, PASSPHRASE);
+        assert_eq!(opened.status(), 0);
+        assert_eq!(
+            &opened.data()[payload_range],
+            br#"{"createdAt":1761171075,"producer":{"name":"LPM Vault","version":"1.5.0"},"projects":[]}"#
+        );
+        let record = &opened.data()[keys_range];
+        assert_eq!(record[0], 6);
+        assert_eq!(u16::from_be_bytes([record[1], record[2]]) as usize, 6);
+        assert_eq!(&record[3..9], b"proj-1");
+        assert_eq!(u16::from_be_bytes([record[9], record[10]]) as usize, 4);
+        assert_eq!(&record[11..15], b"b-db");
+        assert_eq!(
+            u32::from_be_bytes([record[15], record[16], record[17], record[18]]) as usize,
+            8
+        );
+        assert_eq!(&record[19..], b"c2VjcmV0");
+    }
+
+    #[test]
+    fn plan_restore_enforces_four_stage_order_and_refuses_raw_values_into_converted_project() {
+        let plan_call = |req: &Value| {
+            let bytes = serde_json::to_vec(req).expect("json");
+            // SAFETY: Slice stays live for the synchronous call.
+            Owned(unsafe { lpm_env_backup_plan_restore(bytes.as_ptr(), bytes.len()) })
+        };
+
+        let ok = plan_call(&json!({
+            "backupProjects": [
+                {"vaultId": "proj-1", "hasRawValues": true, "rawKeys": ["APP_URL"], "hasBrokerItems": true, "hasProtection": true}
+            ],
+            "localConverted": [
+                {"vaultId": "proj-1", "convertedKeys": ["DATABASE_URL"]}
+            ]
+        }));
+        assert_eq!(ok.status(), 0);
+        assert_eq!(
+            ok.json(),
+            json!({
+                "abiVersion": 2,
+                "stages": [
+                    "protectionAndMarker",
+                    "stageDisabledBrokerItems",
+                    "writeValues",
+                    "activateBrokerItems"
+                ],
+                "projects": ["proj-1"]
+            })
+        );
+
+        let refused = plan_call(&json!({
+            "backupProjects": [
+                {"vaultId": "proj-1", "hasRawValues": true, "rawKeys": ["DATABASE_URL"], "hasBrokerItems": false}
+            ],
+            "localConverted": [
+                {"vaultId": "proj-1", "convertedKeys": ["DATABASE_URL"]}
+            ]
+        }));
+        assert_eq!(refused.status(), REFUSED);
+        assert_eq!(
+            refused.json(),
+            json!({
+                "abiVersion": 2,
+                "code": "backup.converted_project_raw_values",
+                "vaultId": "proj-1"
+            })
+        );
     }
 
     #[test]

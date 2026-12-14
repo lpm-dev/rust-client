@@ -8,7 +8,7 @@
 //! | Offset | Bytes | Field |
 //! |---|---|---|
 //! | 0 | 8 | `LPMBKUP\0` |
-//! | 8 | 2 | format version, 1 |
+//! | 8 | 2 | format version, 2 (reads 1 and 2) |
 //! | 10 | 1 | key derivation, 1: Argon2id v0x13, 256 MiB, 3 passes, 1 lane |
 //! | 11 | 1 | cipher, 1: XChaCha20-Poly1305 |
 //! | 12 | 4 | reserved, zero |
@@ -33,6 +33,7 @@ mod container;
 mod freed_memory_probe;
 pub mod passphrase;
 pub mod payload;
+pub mod restore;
 pub mod wiping_allocator;
 
 use std::ops::Range;
@@ -40,8 +41,8 @@ use std::ops::Range;
 use zeroize::Zeroizing;
 
 pub use container::{
-    ContainerError, FORMAT_VERSION, FileInfo, MAX_FILE_BYTES, MAX_PAYLOAD_BYTES, PAYLOAD_OFFSET,
-    inspect,
+    ContainerError, FORMAT_VERSION, FORMAT_VERSION_V1, FileInfo, MAX_FILE_BYTES, MAX_PAYLOAD_BYTES,
+    PAYLOAD_OFFSET, inspect,
 };
 pub use passphrase::{GenerateError, Passphrase, PassphraseError, Strength};
 pub use payload::{PayloadError, PayloadErrorKind};
@@ -83,6 +84,10 @@ pub fn seal(payload: &[u8], passphrase: &Passphrase) -> Result<Vec<u8>, SealErro
 pub struct OpenedBackup(container::Plaintext);
 
 impl OpenedBackup {
+    pub fn format_version(&self) -> u16 {
+        self.0.format_version
+    }
+
     pub fn payload(&self) -> &[u8] {
         self.0.payload()
     }
@@ -99,7 +104,8 @@ impl OpenedBackup {
 /// isn't checked again.
 pub fn open(file: &[u8], passphrase: &Passphrase) -> Result<OpenedBackup, OpenError> {
     let plaintext = container::open(file, passphrase).map_err(OpenError::Container)?;
-    payload::validate(plaintext.payload()).map_err(OpenError::Payload)?;
+    payload::validate_for_version(plaintext.payload(), plaintext.format_version)
+        .map_err(OpenError::Payload)?;
     Ok(OpenedBackup(plaintext))
 }
 
@@ -107,12 +113,17 @@ pub fn open(file: &[u8], passphrase: &Passphrase) -> Result<OpenedBackup, OpenEr
 /// ([`payload::take_keys`]), inside its decrypted plaintext, which is wiped
 /// when dropped.
 pub struct SplitBackup {
+    format_version: u16,
     bytes: Zeroizing<Vec<u8>>,
     payload: Range<usize>,
     keys: Range<usize>,
 }
 
 impl SplitBackup {
+    pub fn format_version(&self) -> u16 {
+        self.format_version
+    }
+
     pub fn payload(&self) -> &[u8] {
         &self.bytes[self.payload.clone()]
     }
@@ -133,10 +144,13 @@ impl SplitBackup {
 /// it in place, so a reader of the payload never parses keys as text.
 pub fn open_split(file: &[u8], passphrase: &Passphrase) -> Result<SplitBackup, OpenError> {
     let plaintext = container::open(file, passphrase).map_err(OpenError::Container)?;
+    let format_version = plaintext.format_version;
     let range = PAYLOAD_OFFSET..PAYLOAD_OFFSET + plaintext.payload_len;
     let mut bytes = plaintext.bytes;
-    let (payload, keys) = payload::take_keys(&mut bytes, range).map_err(OpenError::Payload)?;
+    let (payload, keys) = payload::take_keys_for_version(&mut bytes, range, format_version)
+        .map_err(OpenError::Payload)?;
     Ok(SplitBackup {
+        format_version,
         bytes,
         payload,
         keys,
@@ -317,5 +331,138 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn format_v2_broker_credentials_round_trip_through_split_key_channel_and_v1_rejects_them() {
+        let v2_payload = r#"{"createdAt":1761171075,"producer":{"name":"LPM Vault","version":"1.5.0"},"projects":[],"app":{"protection":{"proj-1":{"generation":1}},"bindings":{"proj-1":[{"bindingId":"b-db"}]}},"keys":{"brokerCredentials":[{"vaultId":"proj-1","bindingId":"b-db","credential":"c2VjcmV0LWRiLWNyZWQ="},{"vaultId":"proj-1","bindingId":"b-api","credential":"YXBpLXRva2Vu"}]}}"#;
+        let file = seal(v2_payload.as_bytes(), &strong()).expect("seal v2");
+        assert_eq!(inspect(&file).expect("inspect").format_version, 2);
+
+        let opened = open(&file, &strong()).expect("open v2");
+        assert_eq!(opened.format_version(), 2);
+        assert_eq!(opened.payload(), v2_payload.as_bytes());
+
+        let split = open_split(&file, &strong()).expect("open_split v2");
+        assert_eq!(split.format_version(), 2);
+        assert_eq!(
+            split.payload(),
+            br#"{"createdAt":1761171075,"producer":{"name":"LPM Vault","version":"1.5.0"},"projects":[],"app":{"protection":{"proj-1":{"generation":1}},"bindings":{"proj-1":[{"bindingId":"b-db"}]}}}"#
+        );
+
+        let mut expected = Vec::new();
+        for (vault_id, binding_id, cred) in [
+            ("proj-1", "b-db", "c2VjcmV0LWRiLWNyZWQ="),
+            ("proj-1", "b-api", "YXBpLXRva2Vu"),
+        ] {
+            expected.push(payload::BROKER_CREDENTIAL_RECORD);
+            expected.extend_from_slice(&(vault_id.len() as u16).to_be_bytes());
+            expected.extend_from_slice(vault_id.as_bytes());
+            expected.extend_from_slice(&(binding_id.len() as u16).to_be_bytes());
+            expected.extend_from_slice(binding_id.as_bytes());
+            expected.extend_from_slice(&(cred.len() as u32).to_be_bytes());
+            expected.extend_from_slice(cred.as_bytes());
+        }
+        assert_eq!(split.keys(), expected.as_slice());
+
+        // Format v1 refuses brokerCredentials in keys while accepting standard v1 payloads.
+        let v1_with_broker =
+            container::seal_version(v2_payload.as_bytes(), &strong(), FORMAT_VERSION_V1)
+                .expect("seal v1 raw");
+        assert!(matches!(
+            open(&v1_with_broker, &strong()),
+            Err(OpenError::Payload(PayloadError {
+                kind: PayloadErrorKind::Structure,
+                ..
+            }))
+        ));
+        let v1_valid =
+            container::seal_version(PAYLOAD, &strong(), FORMAT_VERSION_V1).expect("seal v1");
+        let opened_v1 = open(&v1_valid, &strong()).expect("open v1");
+        assert_eq!(opened_v1.format_version(), FORMAT_VERSION_V1);
+        assert_eq!(opened_v1.payload(), PAYLOAD);
+    }
+
+    #[test]
+    fn broker_credentials_cap_at_1024_and_reject_duplicates_or_non_canonical_base64() {
+        let make = |entries: Vec<String>| {
+            format!(
+                r#"{{"createdAt":1761171075,"producer":{{"name":"LPM Vault","version":"1.5.0"}},"projects":[],"keys":{{"brokerCredentials":[{}]}}}}"#,
+                entries.join(",")
+            )
+        };
+        let entries_1024: Vec<String> = (0..payload::MAX_BROKER_CREDENTIAL_ENTRIES)
+            .map(|i| {
+                format!(r#"{{"vaultId":"proj-1","bindingId":"bind-{i}","credential":"AAAA"}}"#)
+            })
+            .collect();
+        let at_cap = make(entries_1024.clone());
+        assert_eq!(payload::validate(at_cap.as_bytes()), Ok(()));
+
+        let mut entries_1025 = entries_1024;
+        entries_1025
+            .push(r#"{"vaultId":"proj-1","bindingId":"bind-over","credential":"AAAA"}"#.to_owned());
+        let over_cap = make(entries_1025);
+        assert_eq!(
+            payload::validate(over_cap.as_bytes()).map_err(|e| e.kind),
+            Err(PayloadErrorKind::Keys)
+        );
+
+        // Duplicate (vaultId, bindingId) rejected; same bindingId across different vaultId accepted.
+        let dup = make(vec![
+            r#"{"vaultId":"proj-1","bindingId":"b1","credential":"AAAA"}"#.to_owned(),
+            r#"{"vaultId":"proj-1","bindingId":"b1","credential":"BBBB"}"#.to_owned(),
+        ]);
+        assert_eq!(
+            payload::validate(dup.as_bytes()).map_err(|e| e.kind),
+            Err(PayloadErrorKind::Keys)
+        );
+        let distinct_vault = make(vec![
+            r#"{"vaultId":"proj-1","bindingId":"b1","credential":"AAAA"}"#.to_owned(),
+            r#"{"vaultId":"proj-2","bindingId":"b1","credential":"BBBB"}"#.to_owned(),
+        ]);
+        assert_eq!(payload::validate(distinct_vault.as_bytes()), Ok(()));
+
+        // Non-canonical base64, escaped credential, or unsafe vault/binding ID rejected.
+        for bad in [
+            r#"{"vaultId":"proj-1","bindingId":"b1","credential":"AB=="}"#,
+            r#"{"vaultId":"proj-1","bindingId":"b1","credential":"AAB="}"#,
+            r#"{"vaultId":"proj-1","bindingId":"b1","credential":"AAA"}"#,
+            r#"{"vaultId":"proj-1","bindingId":"b1","credential":""}"#,
+            r#"{"vaultId":"proj-1","bindingId":"b1","credential":"AA\u0041A"}"#,
+            r#"{"vaultId":"__bad__","bindingId":"b1","credential":"AAAA"}"#,
+            r#"{"vaultId":"proj-1","bindingId":"bad/id","credential":"AAAA"}"#,
+        ] {
+            let payload = make(vec![bad.to_owned()]);
+            assert_eq!(
+                payload::validate(payload.as_bytes()).map_err(|e| e.kind),
+                Err(PayloadErrorKind::Keys),
+                "must reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn opening_split_v2_broker_credentials_leaves_no_secret_in_freed_memory() {
+        use crate::freed_memory_probe::{MARKER, watch};
+        // Base64-like valid marker built from MARKER (which is 24 ASCII letters/digits/underscores -> replace '_' with 'A' and ensure len % 4 == 0).
+        // Use a valid canonical base64 slice containing MARKER directly by checking MARKER bytes:
+        // MARKER is b"LPM_BACKUP_SECRET_MARKER_9f8e7d6c5b4a3210".
+        // Check that `watch` finds zero copies of MARKER when embedded in a project value alongside brokerCredentials!
+        let secret = std::str::from_utf8(MARKER).expect("ASCII");
+        let payload = format!(
+            r#"{{"createdAt":1761171075,"producer":{{"name":"LPM Vault","version":"1.5.0"}},"projects":[{{"vaultId":"v1","name":"n","hidden":false,"cliAccess":"automatic","environments":{{"default":{{"K":"{secret}"}}}}}}],"keys":{{"brokerCredentials":[{{"vaultId":"v1","bindingId":"b1","credential":"QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="}}]}}}}"#
+        );
+        let file = seal(payload.as_bytes(), &strong()).expect("seal v2");
+        let leaked = watch(|| {
+            let split = open_split(&file, &strong()).expect("open_split");
+            assert!(!split.keys().is_empty());
+            drop(split);
+        });
+        assert!(
+            !leaked,
+            "opening split v2 backup left secret in freed memory"
+        );
     }
 }

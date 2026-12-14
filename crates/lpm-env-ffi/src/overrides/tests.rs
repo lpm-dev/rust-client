@@ -1079,3 +1079,106 @@ fn an_edit_s_refusal_comes_before_the_record_s_damage() {
     assert_eq!(status, 5, "{refused}");
     assert_eq!(refused["code"], "overrides.damaged");
 }
+
+#[test]
+fn purge_removes_matching_keys_and_value_blobs_without_echoing_secrets() {
+    let mut store = Store::default();
+    let (status, _) = store.change(
+        json!([
+            {"action": "set", "environment": "development", "key": "DB_URL", "value": 1},
+            {"action": "set", "environment": "development", "key": "DIRECT_URL", "value": 1},
+            {"action": "set", "environment": "development", "key": "KEEP", "value": 2},
+            {"action": "set", "environment": "production", "key": "ALIAS", "value": 1},
+            {"action": "unset", "environment": "production", "key": "DB_URL"},
+        ]),
+        &[b"postgres://u:secret-pass@h/db", b"safe-value"],
+    );
+    assert_eq!(status, 0);
+
+    let (status, response) = store.change(
+        json!([
+            {"action": "purge", "keys": ["DB_URL"], "values": [1, 1]}
+        ]),
+        &[b"postgres://u:secret-pass@h/db"],
+    );
+    assert_eq!(status, 0, "{response}");
+    assert_eq!(response["result"], "planned");
+    let raw_response = serde_json::to_string(&response).expect("json");
+    assert!(
+        !raw_response.contains("secret-pass"),
+        "purge output must never echo secret values"
+    );
+    assert_eq!(
+        response["effects"],
+        json!([{
+            "kind": "purged",
+            "removed": [
+                {"environment": "development", "key": "DB_URL"},
+                {"environment": "development", "key": "DIRECT_URL"},
+                {"environment": "production", "key": "ALIAS"},
+                {"environment": "production", "key": "DB_URL"},
+            ]
+        }])
+    );
+
+    let (status, listed, _) = store.read(false);
+    assert_eq!(status, 0);
+    assert_eq!(
+        listed["environments"],
+        json!([{
+            "environment": "development",
+            "set": [{"key": "KEEP", "passed": true}],
+            "unset": []
+        }])
+    );
+
+    let (status, response) = store.change(
+        json!([
+            {"action": "purge", "environments": ["development"], "keys": ["KEEP"]}
+        ]),
+        &[],
+    );
+    assert_eq!(status, 0, "{response}");
+    assert_eq!(response["result"], "planned");
+    assert_eq!(response["markerAfter"], "absent");
+    assert!(store.0.is_empty());
+}
+
+#[test]
+fn purge_rejects_extra_fields_and_invalid_blobs_or_keys() {
+    let (status, refused, _) = call(
+        lpm_env_overrides_plan,
+        &json!({
+            "vaultId": VAULT,
+            "hasValues": true,
+            "edits": [{"action": "purge", "key": "A"}]
+        }),
+        &[],
+    );
+    assert_eq!(status, 2, "{refused}");
+    assert_eq!(refused["code"], "overrides.invalid_input");
+
+    let (status, refused, _) = call(
+        lpm_env_overrides_plan,
+        &json!({
+            "vaultId": VAULT,
+            "hasValues": true,
+            "edits": [{"action": "purge", "values": [1]}]
+        }),
+        &[&[0xff, 0xfe]],
+    );
+    assert_eq!(status, 2, "{refused}");
+    assert_eq!(refused["code"], "overrides.invalid_input");
+
+    let (status, refused, _) = call(
+        lpm_env_overrides_plan,
+        &json!({
+            "vaultId": VAULT,
+            "hasValues": false,
+            "edits": [{"action": "purge", "keys": ["1BAD"]}]
+        }),
+        &[],
+    );
+    assert_eq!(status, 5, "{refused}");
+    assert_eq!(refused["code"], "overrides.invalid_key");
+}

@@ -10,11 +10,12 @@ use std::collections::HashSet;
 
 use crate::account::CompanionAccount;
 use crate::gate::{Damage, GateError, Operation, ProjectGate};
-use crate::graph::{HISTORY, HISTORY_OFF, OVERRIDES, SHARED_KEY_KIND, known_feature};
+use crate::graph::{HISTORY, HISTORY_OFF, OVERRIDES, PROTECTED, SHARED_KEY_KIND, known_feature};
 use crate::invariants::is_listed;
 use crate::lifecycle::needs_resume;
 use crate::marker::{FeatureState, Marker};
 use crate::overrides;
+use crate::protection;
 
 /// What a client saw of one project.
 #[derive(Debug, Clone, Copy, Default)]
@@ -26,6 +27,8 @@ pub struct Observed<'a> {
     pub inventory: Option<&'a [CompanionAccount]>,
     /// The overrides record when the client read it, found or not.
     pub overrides: Option<Option<&'a [u8]>>,
+    /// The protection record when the client read it, found or not.
+    pub protection: Option<Option<&'a [u8]>>,
     /// Why the client found the project's access damaged, if it did.
     pub access: Option<&'a str>,
     /// Why the project's interrupted step can never be finished, when the
@@ -204,6 +207,28 @@ pub fn assess_gate(vault_id: &str, gate: ProjectGate, observed: Observed<'_>) ->
         {
             found(damaged);
         }
+        if observed.access.is_none()
+            && observed.unfinished.is_none()
+            && let Some(record) = observed.protection
+            && gate
+                .marker()
+                .and_then(|marker| marker.feature(PROTECTED.name))
+                .is_some_and(|entry| entry.state == FeatureState::Active)
+        {
+            match record {
+                None => found(Damage::MissingRecord {
+                    kind: protection::PROTECTION_KIND.to_owned(),
+                }),
+                Some(bytes) => {
+                    if let Err(err) = protection::ProtectionRecord::parse(vault_id, bytes) {
+                        found(Damage::InvalidRecord {
+                            kind: protection::PROTECTION_KIND.to_owned(),
+                            reason: err.to_string(),
+                        });
+                    }
+                }
+            }
+        }
     }
     for damage in observed.history {
         found(damage.clone());
@@ -293,12 +318,23 @@ impl Assessment {
         repairs
     }
 
-    /// The repair for `damage`, or `None` for damaged access, which the
-    /// app's reconcile fixes.
+    /// The repair for `damage`, or `None` for damaged access or protection
+    /// damage, which only LPM Vault repairs.
     pub fn repair(&self, damage: &Damage) -> Option<Repair> {
         let marker = self.gate.marker();
+        let has_protected = marker.is_some_and(|m| m.feature(PROTECTED.name).is_some());
         match damage {
             Damage::Access(_) => None,
+            // Damage to `protection` or `brokered` (whether missing, invalid, or
+            // unlisted) is Vault-only so CLI repair can never weaken protection.
+            Damage::MissingRecord { kind }
+            | Damage::InvalidRecord { kind, .. }
+            | Damage::UnlistedRecord { kind }
+                if PROTECTED.kinds.contains(&kind.as_str()) =>
+            {
+                None
+            }
+            Damage::Unfinished(_) if has_protected => None,
             Damage::InvalidMarker(_) | Damage::Unfinished(_) => Some(Repair::DiscardProject),
             Damage::UnlistedRecord { .. } if marker.is_none() => Some(Repair::DiscardProject),
             Damage::UnlistedRecord { .. } => Some(Repair::RemoveUnlisted),
@@ -470,6 +506,7 @@ mod tests {
                     marker: Some(OVERRIDES_MARKER),
                     inventory: Some(&inventory),
                     overrides: Some(Some(b"not a record")),
+                    protection: None,
                     access,
                     unfinished,
                     history: &[],
@@ -500,6 +537,7 @@ mod tests {
                     marker: Some(marker),
                     inventory: Some(&inventory),
                     overrides: Some(overrides),
+                    protection: None,
                     access: None,
                     unfinished: None,
                     history: &[],
@@ -523,6 +561,7 @@ mod tests {
                 marker: Some(OVERRIDES_MARKER),
                 inventory: Some(&inventory),
                 overrides: Some(Some(RECORD)),
+                protection: None,
                 access: None,
                 unfinished: None,
                 history: &[],

@@ -305,6 +305,8 @@ pub unsafe extern "C" fn lpm_env_companion_assess(input: *const u8, length: usiz
         #[serde(default)]
         overrides: Option<Read>,
         #[serde(default)]
+        protection: Option<Read>,
+        #[serde(default)]
         access_damage: Option<String>,
         #[serde(default)]
         unfinished: Option<String>,
@@ -451,6 +453,10 @@ pub unsafe extern "C" fn lpm_env_companion_assess(input: *const u8, length: usiz
                         .overrides
                         .as_ref()
                         .filter(|_| reads_overrides)
+                        .map(|read| read.bytes.as_ref().map(|bytes| bytes.0.as_slice())),
+                    protection: request
+                        .protection
+                        .as_ref()
                         .map(|read| read.bytes.as_ref().map(|bytes| bytes.0.as_slice())),
                     access: request.access_damage.as_deref(),
                     unfinished: request.unfinished.as_deref(),

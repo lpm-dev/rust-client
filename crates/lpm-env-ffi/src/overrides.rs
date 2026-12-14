@@ -202,6 +202,11 @@ enum EditRequest<'b> {
         renamed: Bounded<Object<RenameRequest>, MAX_EDITS, true>,
         removed: Bounded<String, MAX_EDITS, true>,
     },
+    Purge {
+        environments: Vec<String>,
+        keys: Vec<String>,
+        values: Vec<(usize, &'b str)>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -233,6 +238,12 @@ struct DecodedEdit {
     renamed: Option<Bounded<Object<RenameRequest>, MAX_EDITS, true>>,
     #[serde(default, deserialize_with = "present")]
     removed: Option<Bounded<String, MAX_EDITS, true>>,
+    #[serde(default, deserialize_with = "present")]
+    environments: Option<Bounded<String, MAX_EDITS, true>>,
+    #[serde(default, deserialize_with = "present")]
+    keys: Option<Bounded<String, MAX_EDITS, true>>,
+    #[serde(default, deserialize_with = "present")]
+    values: Option<Bounded<usize, MAX_EDITS, true>>,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -248,6 +259,7 @@ enum Action {
     EnvironmentDuplicated,
     EnvironmentCreated,
     EnvironmentsChanged,
+    Purge,
 }
 
 /// The text of each blob a set names, read once however many sets name it.
@@ -288,7 +300,35 @@ impl DecodedEdit {
             to,
             renamed,
             removed,
+            environments,
+            keys,
+            values,
         } = self;
+        if matches!(action, Action::Purge) {
+            if environment.is_some()
+                || key.is_some()
+                || value.is_some()
+                || from.is_some()
+                || to.is_some()
+                || renamed.is_some()
+                || removed.is_some()
+            {
+                return None;
+            }
+            let value_indices = values.map_or_else(Vec::new, |v| v.0);
+            let mut decoded_values = Vec::with_capacity(value_indices.len());
+            for index in value_indices {
+                decoded_values.push((index, texts.text(index)?));
+            }
+            return Some(EditRequest::Purge {
+                environments: environments.map_or_else(Vec::new, |e| e.0),
+                keys: keys.map_or_else(Vec::new, |k| k.0),
+                values: decoded_values,
+            });
+        }
+        if environments.is_some() || keys.is_some() || values.is_some() {
+            return None;
+        }
         Some(
             match (action, environment, key, value, from, to, renamed, removed) {
                 (
@@ -565,6 +605,32 @@ fn edits(
                     .collect(),
                 removed: removed.0,
             },
+            EditRequest::Purge {
+                environments,
+                keys,
+                values,
+            } => {
+                let mut copied_values = Vec::new();
+                if has_values && !values.is_empty() {
+                    let mut seen_blobs = std::collections::HashSet::with_capacity(values.len());
+                    copied_values.reserve(values.len());
+                    for (blob_index, value) in values {
+                        if !seen_blobs.insert(blob_index) || value.len() > MAX_RECORD_BYTES {
+                            continue;
+                        }
+                        copied = copied.saturating_add(value.len());
+                        if copied > MAX_BATCH_VALUE_BYTES {
+                            return Err(EditsFailure::ValuesTooLarge { index });
+                        }
+                        copied_values.push(Zeroizing::new(value.to_owned()));
+                    }
+                }
+                Edit::Purge {
+                    environments,
+                    keys,
+                    values: copied_values,
+                }
+            }
         };
         if !matches!(edit, Edit::Set { .. }) {
             check_edit(&edit).map_err(refused(index))?;
@@ -648,6 +714,15 @@ enum EffectOutput<'a> {
         moved: Vec<MoveOutput<'a>>,
         removed: Vec<RemovedOutput<'a>>,
     },
+    #[serde(rename_all = "camelCase")]
+    Purged { removed: Vec<PurgedKeyOutput<'a>> },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PurgedKeyOutput<'a> {
+    environment: &'a str,
+    key: &'a str,
 }
 
 #[derive(Serialize)]
@@ -743,6 +818,12 @@ impl<'a> From<&'a Effect> for EffectOutput<'a> {
                         environment,
                         removed: *removed,
                     })
+                    .collect(),
+            },
+            Effect::Purged { removed } => Self::Purged {
+                removed: removed
+                    .iter()
+                    .map(|(environment, key)| PurgedKeyOutput { environment, key })
                     .collect(),
             },
         }
