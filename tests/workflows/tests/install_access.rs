@@ -744,8 +744,6 @@ async fn a_gitlab_job_whose_firewall_check_spends_its_own_token_lists_the_warnin
     assert_spend_warning_once_in_json(&install);
 }
 
-/// The install printed one JSON document whose `warnings` hold the firewall
-/// spend warning once, and didn't print it on stderr as well.
 #[tokio::test]
 async fn adding_a_source_package_in_a_gitlab_job_keeps_the_warning_in_json() {
     for dry_run in [false, true] {
@@ -777,6 +775,8 @@ async fn adding_a_source_package_in_a_gitlab_job_keeps_the_warning_in_json() {
     }
 }
 
+/// The install printed one JSON document whose `warnings` hold the firewall
+/// spend warning once, and didn't print it on stderr as well.
 fn assert_spend_warning_once_in_json(install: &std::process::Output) {
     let report: serde_json::Value =
         serde_json::from_slice(&install.stdout).expect("install prints one JSON document");

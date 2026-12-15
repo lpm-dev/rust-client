@@ -3120,12 +3120,8 @@ fn report_npm_firewall_preflight(
     json_output: bool,
 ) -> Result<NpmFirewallPreflightStats, LpmError> {
     // With --json the command's own document carries it, once: a target's
-    // report can be one a workspace install never prints. While a caller
-    // such as `lpm dev` mutes stderr, it stays for the caller to print.
-    if !json_output
-        && !crate::output::stderr_suppressed()
-        && let Some(warning) = crate::oidc::take_spent_by_the_firewall_warning()
-    {
+    // report can be one a workspace install never prints.
+    if let Some(warning) = crate::oidc::take_spent_by_the_firewall_warning_to_print(json_output) {
         output::warn(&warning);
     }
     let mut stats = result.stats;

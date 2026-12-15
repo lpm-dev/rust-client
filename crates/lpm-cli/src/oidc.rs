@@ -819,6 +819,16 @@ pub(crate) fn take_spent_by_the_firewall_warning() -> Option<String> {
     }
 }
 
+/// The firewall spend warning for a firewall report to print now. None with
+/// `--json`, whose document carries it, and none while a caller such as
+/// `lpm dev` mutes stderr, so the caller prints it once stderr is back.
+pub(crate) fn take_spent_by_the_firewall_warning_to_print(json_output: bool) -> Option<String> {
+    if json_output || crate::output::stderr_suppressed() {
+        return None;
+    }
+    take_spent_by_the_firewall_warning()
+}
+
 /// Adds the firewall spend warning, if this command has one to give, to the
 /// `warnings` of `report`, the command's own JSON document.
 pub(crate) fn attach_spent_by_the_firewall_warning(report: &mut serde_json::Value) {
@@ -3124,6 +3134,29 @@ mod tests {
             take_spent_by_the_firewall_warning().is_none(),
             "reported once"
         );
+    }
+
+    #[test]
+    fn a_firewall_report_leaves_the_warning_while_stderr_is_muted() {
+        let _env = scoped(&[("LPM_OIDC_TOKEN", "job-jwt")]);
+        reset_spent_by_the_firewall();
+        record_spent_by_the_firewall("LPM_OIDC_TOKEN");
+
+        assert!(
+            take_spent_by_the_firewall_warning_to_print(true).is_none(),
+            "the JSON document carries it"
+        );
+        {
+            let _mute = crate::output::suppress_stderr(true).unwrap();
+            assert!(
+                take_spent_by_the_firewall_warning_to_print(false).is_none(),
+                "kept while stderr is muted"
+            );
+        }
+        let warning = take_spent_by_the_firewall_warning_to_print(false)
+            .expect("printed once stderr is back");
+        assert!(warning.contains("exchanged LPM_OIDC_TOKEN"), "{warning}");
+        assert!(take_spent_by_the_firewall_warning_to_print(false).is_none());
     }
 
     #[tokio::test]

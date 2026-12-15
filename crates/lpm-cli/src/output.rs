@@ -61,11 +61,14 @@ static STDERR_SUPPRESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::
 
 /// A stderr suppression; stderr comes back when the last one drops.
 pub struct StderrSuppression {
-    _gag: gag::Gag,
+    gag: Option<gag::Gag>,
 }
 
 impl Drop for StderrSuppression {
     fn drop(&mut self) {
+        // Stderr comes back before the count drops, so no one sees it
+        // unmuted while it is still muted.
+        drop(self.gag.take());
         STDERR_SUPPRESSIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
@@ -77,9 +80,16 @@ pub fn suppress_stderr(enabled: bool) -> Result<Option<StderrSuppression>, Strin
         return Ok(None);
     }
 
-    let gag = gag::Gag::stderr().map_err(|error| format!("failed to suppress stderr: {error}"))?;
+    // Counted before stderr is muted, so no one writes into the mute
+    // thinking stderr is still there.
     STDERR_SUPPRESSIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    Ok(Some(StderrSuppression { _gag: gag }))
+    match gag::Gag::stderr() {
+        Ok(gag) => Ok(Some(StderrSuppression { gag: Some(gag) })),
+        Err(error) => {
+            STDERR_SUPPRESSIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            Err(format!("failed to suppress stderr: {error}"))
+        }
+    }
 }
 
 /// Whether a nested command's stderr is suppressed right now, so a warning
