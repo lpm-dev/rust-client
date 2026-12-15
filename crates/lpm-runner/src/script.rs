@@ -1127,7 +1127,22 @@ pub struct DevScriptEndpointOptions {
     pub stop_requested: Arc<AtomicBool>,
     pub on_endpoint: shell::EndpointResultCallback,
     pub on_shutdown_started: Option<crate::ShutdownStartedCallback>,
+    pub on_environment_loaded: Option<DevEnvironmentLoadedCallback>,
 }
+
+/// What a dev launch learned while loading its environment, without values
+/// or names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DevEnvironmentSummary {
+    /// The environment loaded, such as `development`.
+    pub environment: Option<String>,
+    /// Whether the project has personal overrides on this computer, which
+    /// keep its task output off a remote cache.
+    pub personal_overrides: bool,
+}
+
+/// Receives the summary once the launch has loaded its environment.
+pub type DevEnvironmentLoadedCallback = Box<dyn FnOnce(DevEnvironmentSummary) + Send>;
 
 pub fn run_dev_script_with_envs(
     project_dir: &Path,
@@ -1191,6 +1206,13 @@ pub fn run_dev_script_with_envs_and_config(
         service: None,
     };
     let mut env_vars = loaded.layers.take_child_env()?;
+    if let Some(on_environment_loaded) = endpoint_options.on_environment_loaded {
+        on_environment_loaded(DevEnvironmentSummary {
+            environment: loaded.env_name.clone(),
+            personal_overrides: env_vars.override_count() > 0
+                || env_vars.overrides_identity().is_some(),
+        });
+    }
     for (key, value) in extra_envs {
         env_vars.insert_runtime(key.clone(), value.clone());
     }
@@ -3114,6 +3136,7 @@ mod tests {
             stop_requested: Arc::new(AtomicBool::new(stop_requested)),
             on_endpoint: Box::new(move |_| endpoint_reported.store(true, Ordering::Release)),
             on_shutdown_started: None,
+            on_environment_loaded: None,
         }
     }
 

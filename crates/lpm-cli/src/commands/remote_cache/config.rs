@@ -242,6 +242,61 @@ pub(super) fn registry_origin_for_auth(base_url: &str) -> Option<String> {
     (serialized != "null").then_some(serialized)
 }
 
+/// The checkout's task cache policy as `lpm run` would apply it, resolved
+/// offline and without credentials, for `lpm sessions`.
+pub(crate) fn session_task_cache_policy(
+    lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+    personal_overrides: bool,
+) -> lpm_runner::dev_session::TaskCachePolicy {
+    use lpm_runner::dev_session::RemoteTaskCachePolicy;
+
+    let cacheable_tasks = lpm_config.is_some_and(|config| {
+        config
+            .tasks
+            .values()
+            .any(|task| task.cache && !task.outputs.is_empty())
+    });
+    let remote = if !remote_cache_requested(lpm_config) {
+        RemoteTaskCachePolicy::Off
+    } else {
+        let config = lpm_config.and_then(|cfg| cfg.remote_cache.as_ref());
+        match resolve_provider(config) {
+            Err(_) => RemoteTaskCachePolicy::Invalid,
+            Ok(provider) if personal_overrides => RemoteTaskCachePolicy::LocalOnly {
+                provider: provider.as_str().to_owned(),
+            },
+            Ok(provider) => {
+                let own_config = config.filter(|cfg| cfg.provider == provider);
+                let origin = match provider {
+                    RemoteCacheProvider::Lpm => {
+                        resolve_base_url(own_config.and_then(|cfg| cfg.url.as_deref()), None)
+                            .ok()
+                            .and_then(|url| registry_origin_for_auth(&url))
+                    }
+                    RemoteCacheProvider::Vercel | RemoteCacheProvider::Github => None,
+                };
+                let team = match provider {
+                    RemoteCacheProvider::Lpm | RemoteCacheProvider::Vercel => {
+                        non_empty_env("LPM_REMOTE_CACHE_TEAM")
+                            .or_else(|| own_config.and_then(|cfg| cfg.team.clone()))
+                    }
+                    RemoteCacheProvider::Github => None,
+                };
+                RemoteTaskCachePolicy::Remote {
+                    provider: provider.as_str().to_owned(),
+                    origin,
+                    team,
+                    read_only: read_only(config),
+                }
+            }
+        }
+    };
+    lpm_runner::dev_session::TaskCachePolicy {
+        cacheable_tasks,
+        remote,
+    }
+}
+
 pub(super) fn env_flag(name: &str) -> Option<bool> {
     let value = std::env::var(name).ok()?;
     match value.trim().to_ascii_lowercase().as_str() {

@@ -855,6 +855,144 @@ setInterval(() => {}, 1000);
     );
 }
 
+/// The first published `lpm dev` record under `home` that `matches`, read
+/// until one does or `deadline` passes. Staged and set-aside files are
+/// hidden and never read.
+fn wait_for_published_record(
+    home: &Path,
+    deadline: Instant,
+    matches: impl Fn(&serde_json::Value) -> bool,
+) -> Option<serde_json::Value> {
+    let sessions_dir = home.join(".lpm").join("dev-sessions");
+    while Instant::now() < deadline {
+        for entry in fs::read_dir(&sessions_dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(entry.path()) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                continue;
+            };
+            if record.get("launch").is_some() && matches(&record) {
+                return Some(record);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_service_dev_unpublishes_a_tunnel_the_relay_closed_normally() {
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("ws://{}/connect", relay.local_addr().unwrap());
+    let (tunnel_seen, tunnel_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let relay_task = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let (socket, _) = relay.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            websocket
+                .send(Message::text(
+                    serde_json::json!({
+                        "type": "hello",
+                        "subdomain": "multi-close.lpm.test",
+                        "tunnel_url": "https://multi-close.lpm.test",
+                        "session_id": "session-multi-close",
+                        "plan": "pro",
+                        "base_domain": "lpm.test",
+                        "domain_kind": "account"
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            let _ = tunnel_seen_rx.await;
+            websocket.close(None).await.unwrap();
+        })
+        .await
+        .expect("normally closing tunnel relay workflow timed out");
+    });
+    let project = TempProject::empty(r#"{"name":"multi-service-tunnel-close","version":"1.0.0"}"#);
+    // Both services run until the test has watched the record, then exit.
+    let stop_when_told =
+        "setInterval(() => { if (require('node:fs').existsSync('stop')) process.exit(0); }, 50);\n";
+    project.write_file(
+        "web.js",
+        &format!(
+            r#"
+const http = require('node:http');
+const server = http.createServer((_request, response) => response.end('ok'));
+server.listen(Number(process.env.PORT), '127.0.0.1');
+{stop_when_told}"#
+        ),
+    );
+    project.write_file("worker.js", stop_when_told);
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "services": {
+                "web": { "command": "node web.js", "primary": true, "readyTimeout": 5 },
+                "worker": { "command": "node worker.js" }
+            }
+        }"#,
+    );
+    let home = project.home().to_path_buf();
+    let stop = project.path().join("stop");
+    let mut command = lpm_spawnable(&project);
+    command.env("LPM_TUNNEL_RELAY", relay_url).args([
+        "--token",
+        "workflow-token",
+        "dev",
+        "--tunnel",
+        "--no-inspect",
+        "--no-install",
+        "--no-open",
+        "--no-dashboard",
+    ]);
+    let output_task = tokio::task::spawn_blocking(move || {
+        command_output_with_deadline(command, Duration::from_secs(10))
+    });
+
+    let watched = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let published = wait_for_published_record(&home, deadline, |record| {
+            record["launch"]["tunnel"]["domain"] == "multi-close.lpm.test"
+        });
+        let _ = tunnel_seen.send(());
+        let unpublished = published.as_ref().is_some_and(|published| {
+            let launch = &published["launch"];
+            wait_for_published_record(&home, deadline, |record| {
+                record["launch"]["sessionId"] == launch["sessionId"]
+                    && record["launch"]["generation"].as_u64() > launch["generation"].as_u64()
+                    && record["launch"]
+                        .get("tunnel")
+                        .is_none_or(serde_json::Value::is_null)
+            })
+            .is_some()
+        });
+        fs::write(&stop, b"").unwrap();
+        (published.is_some(), unpublished)
+    })
+    .await
+    .unwrap();
+    let output = finish_bounded_tunnel_workflow(output_task, relay_task).await;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        watched.0,
+        "the confirmed tunnel was never published:\n{stderr}"
+    );
+    assert!(
+        watched.1,
+        "the record kept a tunnel the relay closed while the services ran:\n{stderr}"
+    );
+    drop(project);
+}
+
 #[test]
 fn dev_fails_when_a_ready_service_exits_nonzero() {
     let project = TempProject::empty(r#"{"name":"dev-exit","version":"1.0.0"}"#);
@@ -1005,6 +1143,7 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
     let mut first_owner = None;
     let mut restarted_owner = None;
     let mut target_port = None;
+    let mut first_launch = None::<serde_json::Value>;
     while Instant::now() < deadline {
         if let Ok(entries) = fs::read_dir(&sessions_dir) {
             for entry in entries.flatten() {
@@ -1016,12 +1155,21 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
                 };
                 let owner = record["ownerPid"].as_u64();
                 let port = record["target"]["port"].as_u64();
+                let launch = &record["launch"];
                 if first_owner.is_none() {
                     first_owner = owner;
                     target_port = port;
+                    first_launch = Some(launch.clone());
                 } else if owner != first_owner {
                     restarted_owner = owner;
                     assert_eq!(port, target_port);
+                    let first_launch = first_launch.as_ref().unwrap();
+                    assert_eq!(launch["sessionId"], first_launch["sessionId"]);
+                    assert!(
+                        launch["generation"].as_u64() > first_launch["generation"].as_u64(),
+                        "a republished record must carry a newer generation: {launch}"
+                    );
+                    assert_eq!(launch["preview"]["port"].as_u64(), port);
                     break;
                 }
             }
@@ -1050,6 +1198,86 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_ne!(first_owner, restarted_owner);
+}
+
+#[test]
+fn dev_publishes_its_launch_id_preview_url_and_task_cache_policy_with_the_session() {
+    let project = TempProject::empty(
+        r#"{"name":"dev-launch","version":"1.0.0","scripts":{"dev":"node server.js"}}"#,
+    );
+    project.write_file(
+        "server.js",
+        r#"
+const net = require("net");
+const server = net.createServer();
+server.listen(Number(process.env.PORT), "127.0.0.1", () => {
+  setTimeout(() => server.close(() => process.exit(0)), 4000);
+});
+"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"build":{"cache":true,"outputs":["dist/**"]}}}"#,
+    );
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let child = lpm_spawnable(&project)
+        .args(["dev", "--no-open", "--no-install", "--port", &port])
+        .env_remove("LPM_REMOTE_CACHE")
+        .spawn()
+        .expect("failed to start lpm dev fixture");
+    let sessions_dir = project.home().join(".lpm").join("dev-sessions");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut published = None;
+    while Instant::now() < deadline && published.is_none() {
+        if let Ok(entries) = fs::read_dir(&sessions_dir) {
+            published = entries
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
+                .filter_map(|entry| fs::read(entry.path()).ok())
+                .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .find(|record| record.get("launch").is_some());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = child
+        .wait_with_output()
+        .expect("failed to wait for lpm dev fixture");
+
+    let record = published.unwrap_or_else(|| {
+        panic!(
+            "lpm dev published no session launch:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let launch = &record["launch"];
+    let session_id = launch["sessionId"].as_str().unwrap();
+    assert_eq!(session_id.len(), 32);
+    assert!(session_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(launch["generation"], 1);
+    assert_eq!(launch["readiness"], "listener");
+    assert_eq!(launch["preview"]["scheme"], "http");
+    assert_eq!(launch["preview"]["host"], "localhost");
+    assert_eq!(launch["preview"]["port"].to_string(), port);
+    assert_eq!(launch["preview"]["port"], record["target"]["port"]);
+    assert_eq!(launch["preview"]["basePath"], "/");
+    assert!(launch.get("tunnel").is_none());
+    assert!(launch.get("network").is_none());
+    assert_eq!(launch["taskCache"]["cacheableTasks"], true);
+    assert_eq!(launch["taskCache"]["remote"]["mode"], "off");
+    assert!(
+        launch["startedAtMs"].as_u64() <= launch["readyAtMs"].as_u64(),
+        "a launch is ready only after it started: {launch}"
+    );
+    assert!(
+        fs::read_dir(&sessions_dir).map_or(true, |entries| entries.count() == 0),
+        "lpm dev left its session record behind after it stopped"
+    );
 }
 
 // ─── tunnel: --help dispatches and exits cleanly ──────────────────────

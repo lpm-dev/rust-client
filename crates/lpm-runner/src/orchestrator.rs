@@ -63,8 +63,18 @@ pub struct PortReassignment {
 pub type ServicePortMap = HashMap<String, u16>;
 pub type ServiceEndpointMap = HashMap<String, DevEndpoint>;
 pub type PortsAssignedCallback = Box<dyn Fn(&ServicePortMap) -> Result<(), LpmError> + Send>;
-pub type AllReadyCallback = Box<dyn FnOnce(ServiceEndpointMap) -> Result<(), LpmError> + Send>;
-pub type EndpointChangedCallback = Box<dyn Fn(DevEndpoint) -> Result<(), LpmError> + Send + Sync>;
+pub type AllReadyCallback = Box<dyn FnOnce(ReadyServices) -> Result<(), LpmError> + Send>;
+
+/// Every initial service's verified endpoint, and when each service passed
+/// its readiness check.
+#[derive(Debug, Default)]
+pub struct ReadyServices {
+    pub endpoints: ServiceEndpointMap,
+    pub ready_at: HashMap<String, std::time::SystemTime>,
+}
+/// Called with a restarted service's endpoint and when it became ready.
+pub type EndpointChangedCallback =
+    Box<dyn Fn(DevEndpoint, std::time::SystemTime) -> Result<(), LpmError> + Send + Sync>;
 
 type PortReassignments = HashMap<String, PortReassignment>;
 
@@ -214,6 +224,8 @@ pub struct OrchestratorOptions {
     pub manage_primary_endpoint: bool,
     /// Public frontend port that child services must not bind.
     pub reserved_frontend_port: Option<u16>,
+    /// Called once the shared environment is loaded, before any service starts.
+    pub on_environment_loaded: Option<crate::script::DevEnvironmentLoadedCallback>,
 }
 
 /// Maximum number of restart attempts before marking a service as permanently failed.
@@ -1528,6 +1540,15 @@ pub fn run_services_with_config(
         service_paths.insert(name.clone(), service_path);
         service_envs.insert(name.clone(), env);
     }
+    if let Some(on_environment_loaded) = options.on_environment_loaded.take() {
+        on_environment_loaded(crate::script::DevEnvironmentSummary {
+            environment: loaded.env_name.clone(),
+            personal_overrides: loaded.layers.override_count() > 0
+                || service_envs
+                    .values()
+                    .any(|env| env.overrides_identity().is_some()),
+        });
+    }
 
     // Assign colors
     let service_names: Vec<String> = groups.iter().flatten().cloned().collect();
@@ -1891,7 +1912,11 @@ pub fn run_services_with_config(
 
         let initial_publication_complete = !startup_interrupted;
         if initial_publication_complete && let Some(callback) = options.on_all_ready.take() {
-            invoke_all_ready_callback(callback, std::mem::take(&mut service_endpoints))?;
+            let ready_at = initial_ready
+                .iter()
+                .map(|(name, ready_at)| (name.clone(), wall_time_of(*ready_at)))
+                .collect();
+            invoke_all_ready_callback(callback, std::mem::take(&mut service_endpoints), ready_at)?;
         }
 
         recovery::supervise_services(recovery::RecoveryContext {
@@ -1959,11 +1984,23 @@ pub(crate) fn with_follow_up_failure(
     error
 }
 
+/// The wall-clock time of `instant`, a moment of this run.
+fn wall_time_of(instant: Instant) -> std::time::SystemTime {
+    let now = std::time::SystemTime::now();
+    now.checked_sub(Instant::now().saturating_duration_since(instant))
+        .unwrap_or(now)
+}
+
 fn invoke_all_ready_callback(
     callback: AllReadyCallback,
     endpoints: ServiceEndpointMap,
+    ready_at: HashMap<String, std::time::SystemTime>,
 ) -> Result<(), LpmError> {
-    match std::thread::spawn(move || callback(endpoints)).join() {
+    let ready = ReadyServices {
+        endpoints,
+        ready_at,
+    };
+    match std::thread::spawn(move || callback(ready)).join() {
         Ok(result) => result,
         Err(_) => Err(LpmError::Internal(
             "all-services-ready callback panicked".to_string(),
@@ -5536,13 +5573,13 @@ require('net').createServer().listen(Number(process.env.PORT), '127.0.0.1');
         let options = OrchestratorOptions {
             command_rx: Some(command_rx),
             manage_primary_endpoint: true,
-            on_all_ready: Some(Box::new(move |mut endpoints| {
+            on_all_ready: Some(Box::new(move |mut ready| {
                 publication_tx
-                    .send((true, endpoints.remove("web").unwrap()))
+                    .send((true, ready.endpoints.remove("web").unwrap()))
                     .unwrap();
                 Ok(())
             })),
-            on_endpoint_changed: Some(Box::new(move |endpoint| {
+            on_endpoint_changed: Some(Box::new(move |endpoint, _| {
                 changed_tx.send((false, endpoint)).unwrap();
                 Ok(())
             })),
@@ -6038,6 +6075,46 @@ require('net').createServer().listen(Number(process.env.PORT), '127.0.0.1');
 
     #[cfg(unix)]
     #[test]
+    fn all_services_ready_reports_when_each_service_became_ready() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let services = HashMap::from([
+            (
+                "web".to_string(),
+                simple_service("while :; do sleep 1; done"),
+            ),
+            (
+                "worker".to_string(),
+                ServiceConfig {
+                    depends_on: vec!["web".to_string()],
+                    ..simple_service("sleep 1; while :; do sleep 1; done")
+                },
+            ),
+        ]);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (command_tx, command_rx) = std::sync::mpsc::channel();
+        let options = OrchestratorOptions {
+            command_rx: Some(command_rx),
+            on_all_ready: Some(Box::new(move |ready| {
+                ready_tx.send(ready.ready_at).unwrap();
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let project_dir = dir.path().to_path_buf();
+        let handle = std::thread::spawn(move || run_services(&project_dir, &services, options));
+
+        let ready_at = ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        command_tx.send(OrchestratorCommand::StopAll).unwrap();
+        handle.join().unwrap().unwrap();
+
+        assert!(
+            ready_at["web"] < ready_at["worker"],
+            "the web service was reported ready only when the last service was: {ready_at:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn publication_failure_keeps_its_code_and_names_the_shutdown_boundary_failure() {
         let dir = tempfile::TempDir::new().unwrap();
         let services = HashMap::from([(
@@ -6216,11 +6293,13 @@ require('net').createServer().listen(Number(process.env.PORT), '127.0.0.1');
         let options = OrchestratorOptions {
             command_rx: Some(cmd_rx),
             manage_primary_endpoint: true,
-            on_all_ready: Some(Box::new(move |mut endpoints| {
-                initial_tx.send(endpoints.remove("web").unwrap()).unwrap();
+            on_all_ready: Some(Box::new(move |mut ready| {
+                initial_tx
+                    .send(ready.endpoints.remove("web").unwrap())
+                    .unwrap();
                 Ok(())
             })),
-            on_endpoint_changed: Some(Box::new(move |endpoint| {
+            on_endpoint_changed: Some(Box::new(move |endpoint, _| {
                 restart_tx.send(endpoint).unwrap();
                 Ok(())
             })),

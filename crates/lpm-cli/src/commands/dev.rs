@@ -1,5 +1,6 @@
 mod dependencies;
 mod primary_endpoint;
+mod session_record;
 
 use super::dev_ui;
 use crate::install_ui;
@@ -831,7 +832,7 @@ fn publish_primary_endpoint(
     service_endpoint_slot: &Arc<Mutex<lpm_runner::orchestrator::ServiceEndpointMap>>,
     inspector_state: Option<&lpm_inspect::state::InspectorState>,
     tunnel_live_target: Option<&Arc<RwLock<LocalTarget>>>,
-    prepared_session: lpm_runner::dev_session::PreparedDevSession,
+    prepare_session: impl FnOnce() -> Result<lpm_runner::dev_session::PreparedDevSession, LpmError>,
     prepared_proxy_plan: Option<PreparedProxyRoutePlan>,
     before_visible_commit: impl FnOnce() -> Result<(), LpmError>,
 ) -> Result<(), LpmError> {
@@ -922,7 +923,10 @@ fn publish_primary_endpoint(
         None => None,
     };
 
-    let session_lease = match prepared_session.commit() {
+    // Staged under the session lock, which a tunnel reconnect's republish
+    // also holds, so the record never goes back to an earlier generation
+    // and a failed commit restores the record published last.
+    let session_lease = match prepare_session().and_then(|prepared| prepared.commit()) {
         Ok(session) => session,
         Err(error) => {
             let mut rollback_errors = Vec::new();
@@ -1119,6 +1123,13 @@ struct DevFrontends {
     child_target: LocalTarget,
     local_target: LocalTarget,
     network_port: Option<u16>,
+    /// Whether LPM serves the session on a LAN address. A child that listens
+    /// on every interface itself shows from each scan instead, so a restart
+    /// that stops doing so can't leave LAN access published.
+    lan_served: bool,
+    /// Whether `handles` hold LPM's browser-facing HTTPS frontend, rather
+    /// than only LAN frontends next to the child's own loopback address.
+    browser_frontend: bool,
     upstream: Option<lpm_proxy::FrontendUpstream>,
     handles: Vec<lpm_proxy::HttpProxyHandle>,
 }
@@ -1135,6 +1146,26 @@ impl DevFrontends {
         Ok(())
     }
 
+    /// The browser-facing target once the child serves `child_target`: LPM's
+    /// own frontend keeps its port, a direct child target is the target itself.
+    fn local_target_for(&self, child_target: &LocalTarget) -> LocalTarget {
+        if self.browser_frontend {
+            LocalTarget {
+                base_path: child_target.base_path.clone(),
+                ..self.local_target.clone()
+            }
+        } else {
+            child_target.clone()
+        }
+    }
+
+    /// The port LAN devices reach the session on, for its record: `None`
+    /// unless some LAN address actually serves it.
+    #[inline]
+    fn lan_port(&self) -> Option<u16> {
+        self.network_port.filter(|_| self.lan_served)
+    }
+
     fn update_child_target(&mut self, child_target: LocalTarget) -> Result<(), LpmError> {
         self.validate_child_target(&child_target)?;
         if let Some(upstream) = &self.upstream {
@@ -1142,14 +1173,36 @@ impl DevFrontends {
                 LpmError::Dev(format!("update LPM dev frontend upstream: {error}"))
             })?;
         }
-        if self.handles.is_empty() {
-            self.local_target = child_target.clone();
-        } else {
-            self.local_target.base_path = child_target.base_path.clone();
-        }
+        self.local_target = self.local_target_for(&child_target);
         self.child_target = child_target;
         Ok(())
     }
+}
+
+/// What the primary service's readiness confirmation is based on.
+fn primary_readiness_evidence(
+    config: &lpm_runner::lpm_json::LpmJsonConfig,
+    service: &str,
+) -> lpm_runner::dev_session::ReadinessEvidence {
+    match config.services.get(service) {
+        Some(service) if service.ready_url.is_some() || service.ready_port.is_some() => {
+            lpm_runner::dev_session::ReadinessEvidence::ReadinessCheck
+        }
+        _ => lpm_runner::dev_session::ReadinessEvidence::Listener,
+    }
+}
+
+/// The `*.localhost` names the proxy routes to `service`.
+fn primary_proxy_hosts(
+    routes: Option<&[lpm_runner::local_domains::LocalDomainRoute]>,
+    service: &str,
+) -> Vec<String> {
+    routes
+        .into_iter()
+        .flatten()
+        .filter(|route| route.service.as_deref() == Some(service))
+        .map(|route| route.host.clone())
+        .collect()
 }
 
 /// Build the consent value for `ensure_https_with_consent` based on the dev flags.
@@ -1354,6 +1407,7 @@ pub async fn run(
     if let Some(config) = lpm_config.as_ref() {
         preflight_service_directories(project_dir, &config.services)?;
     }
+    let launch_recorder = session_record::LaunchRecorder::new(lpm_config.clone(), env_mode);
     let has_services = lpm_config.as_ref().is_some_and(|c| !c.services.is_empty());
     let orchestrator_command_controller = lpm_config.as_ref().and_then(|config| {
         (has_services && (dashboard || tunnel)).then(|| {
@@ -1603,6 +1657,18 @@ pub async fn run(
     let mut multi_tunnel_live_target = None;
     let mut multi_tunnel_published = None;
     let mut multi_tunnel_forwarding_controller = None;
+    let dev_session_slot = Arc::new(Mutex::new(None::<lpm_runner::dev_session::DevSessionLease>));
+    let confirmed_tunnel = session_record::ConfirmedTunnel::default();
+    if has_services {
+        let confirmed = confirmed_tunnel.clone();
+        let recorder = Arc::clone(&launch_recorder);
+        // Each refresh also publishes a confirmed tunnel an earlier attempt
+        // failed to, which no relay callback would retry.
+        session_record::keep_record(&dev_session_slot, move |record| {
+            confirmed.sync(&recorder, record);
+            session_record::refresh_record(record);
+        });
+    }
     if tunnel && has_services {
         let (tunnel_target_tx, target_rx) = tokio::sync::oneshot::channel::<LocalTarget>();
         multi_tunnel_target_tx = Some(tunnel_target_tx);
@@ -1750,6 +1816,13 @@ pub async fn run(
         let tunnel_cancel = tokio_util::sync::CancellationToken::new();
         options_clone.shutdown = Some(tunnel_cancel.clone());
         let tunnel_auth_display = tunnel_auth_token;
+        let tunnel_protected = tunnel_auth_display.is_some();
+        let confirmed_for_connect = confirmed_tunnel.clone();
+        let record_for_connect = Arc::clone(&dev_session_slot);
+        let recorder_for_connect = Arc::clone(&launch_recorder);
+        let confirmed_for_end = confirmed_tunnel.clone();
+        let record_for_end = Arc::clone(&dev_session_slot);
+        let recorder_for_end = Arc::clone(&launch_recorder);
         let (tunnel_ready_tx, tunnel_ready_rx) = tokio::sync::oneshot::channel();
         multi_tunnel_ready_rx = Some(tunnel_ready_rx);
         let tunnel_ready_tx = Arc::new(Mutex::new(Some(tunnel_ready_tx)));
@@ -1763,6 +1836,11 @@ pub async fn run(
         tunnel_shutdown_boundary = Some(shutdown_boundary);
         tunnel_handle = Some(tokio::spawn(async move {
             let _tunnel_completion = tunnel_completion;
+            // A relay's normal close, which returns `Ok`, ends the tunnel too,
+            // and the services keep running without it.
+            let _unpublish = session_record::UnpublishOnEnd::new(move || {
+                confirmed_for_end.ended(&recorder_for_end, &record_for_end);
+            });
             let local_target = tokio::select! {
                 target = target_rx => {
                     let Ok(target) = target else {
@@ -1781,6 +1859,11 @@ pub async fn run(
             let connect = lpm_tunnel::client::connect_with_usage_fallible(
                 &options_clone,
                 move |session| {
+                    confirmed_for_connect.confirmed(
+                        session_record::tunnel_exposure(session, tunnel_protected),
+                        &recorder_for_connect,
+                        &record_for_connect,
+                    );
                     let usage = usage_for_connect
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1909,8 +1992,6 @@ pub async fn run(
         print_startup_banner(&startup, project_dir);
         let open_browser = primary_service.is_some() && should_open_browser(true, no_open, is_ci());
         let frontend_slot = Arc::new(Mutex::new(None::<DevFrontends>));
-        let dev_session_slot =
-            Arc::new(Mutex::new(None::<lpm_runner::dev_session::DevSessionLease>));
         let service_endpoint_slot = Arc::new(Mutex::new(
             lpm_runner::orchestrator::ServiceEndpointMap::new(),
         ));
@@ -1995,8 +2076,20 @@ pub async fn run(
             let local_display_host = local_display_host.clone();
             let service_endpoint_slot = Arc::clone(&service_endpoint_slot);
             let tls_material = tls_material.clone();
+            let launch_recorder = Arc::clone(&launch_recorder);
+            let confirmed_tunnel = confirmed_tunnel.clone();
             Box::new(
-                move |endpoints: lpm_runner::orchestrator::ServiceEndpointMap| {
+                move |ready: lpm_runner::orchestrator::ReadyServices| {
+                    let lpm_runner::orchestrator::ReadyServices {
+                        endpoints,
+                        ready_at: services_ready_at,
+                    } = ready;
+                    // Ready since its primary service passed its check, which
+                    // services started after it don't move.
+                    let ready_at = primary_service
+                        .as_ref()
+                        .and_then(|service| services_ready_at.get(service).copied())
+                        .unwrap_or_else(std::time::SystemTime::now);
                     let publication_result = (|| -> Result<(), LpmError> {
                     let (prepared_proxy_plan, registered_proxy_routes) = if register_local_proxy {
                         let final_targets = endpoints
@@ -2073,17 +2166,9 @@ pub async fn run(
                         local_target.port,
                         local_target.base_path
                     );
-                    let prepared_session = lpm_runner::dev_session::PreparedDevSession::prepare(
-                        &project_dir,
-                        child_target.clone(),
-                        endpoint.owner_pid,
-                        endpoint.owner_identity.clone(),
-                        Some(primary_service),
-                        https,
-                    )?;
 
                     if let Some(sender) = tunnel_target_tx
-                        && let Err(_target) = sender.send(child_target)
+                        && let Err(_target) = sender.send(child_target.clone())
                     {
                         return Err(LpmError::Tunnel(
                                 "tunnel stopped before the primary service became ready".to_string(),
@@ -2097,6 +2182,39 @@ pub async fn run(
                             ))
                         })
                         .transpose()?;
+                    let launch = launch_recorder.launch(session_record::PublishedEndpoint {
+                        ready_at,
+                        readiness: primary_readiness_evidence(&proxy_config, &primary_service),
+                        preview: Some(session_record::preview_url(
+                            &local_target,
+                            &local_display_host,
+                        )),
+                        proxy_hosts: primary_proxy_hosts(
+                            registered_proxy_routes.as_deref(),
+                            &primary_service,
+                        ),
+                        network: session_record::network_exposure(
+                            active_frontends.lan_port(),
+                            local_target.scheme == LocalScheme::Https,
+                        ),
+                        tunnel: tunnel_publication.as_ref().map(|publication| {
+                            session_record::tunnel_exposure(
+                                &publication.session,
+                                publication.tunnel_auth.is_some(),
+                            )
+                        }),
+                    });
+                    let prepared_session = launch_recorder.prepare(
+                        lpm_runner::dev_session::DevSessionEndpoint {
+                            project_dir: &project_dir,
+                            target: child_target,
+                            owner_pid: endpoint.owner_pid,
+                            owner_identity: endpoint.owner_identity.clone(),
+                            service: Some(primary_service),
+                            https_active: https,
+                        },
+                        launch,
+                    )?;
                     publish_initial_runtime(
                         &runtime_handle,
                         &endpoint,
@@ -2113,6 +2231,8 @@ pub async fn run(
                         prepared_proxy_plan,
                         || Ok(()),
                     )?;
+                    // A reconnect before the first record found no record to update.
+                    confirmed_tunnel.sync(&launch_recorder, &dev_session_slot);
                     let terminal_free = !lpm_runner::orchestrator::dashboard_owns_terminal();
                     if terminal_free
                         && let Some(routes) = registered_proxy_routes.as_deref()
@@ -2168,94 +2288,134 @@ pub async fn run(
             let service_endpoint_slot = Arc::clone(&service_endpoint_slot);
             let inspector_state = multi_inspector_state.clone();
             let tunnel_live_target = multi_tunnel_live_target.clone();
-            Box::new(move |endpoint: lpm_runner::dev_endpoint::DevEndpoint| {
-                let service = endpoint.service.clone().ok_or_else(|| {
-                    LpmError::Internal(
-                        "restarted service endpoint is missing its service name".to_string(),
-                    )
-                })?;
-                let final_targets = {
-                    let endpoints = service_endpoint_slot.lock().map_err(|_| {
-                        LpmError::Internal("service endpoint state is poisoned".to_string())
-                    })?;
-                    let mut candidate = endpoints.clone();
-                    candidate.insert(service.clone(), endpoint.clone());
-                    candidate
-                        .iter()
-                        .map(|(name, endpoint)| (name.clone(), endpoint.target.clone()))
-                        .collect()
-                };
-
-                let primary_changed = primary_service.as_deref() == Some(service.as_str());
-                if primary_changed {
-                    frontend_slot
-                        .lock()
-                        .map_err(|_| {
-                            LpmError::Internal("dev frontend state is poisoned".to_string())
-                        })?
-                        .as_ref()
-                        .ok_or_else(|| {
-                            LpmError::Internal("dev frontend state is not initialized".to_string())
-                        })?
-                        .validate_child_target(&endpoint.target)?;
-                }
-                let prepared_session = primary_changed
-                    .then(|| {
-                        lpm_runner::dev_session::PreparedDevSession::prepare(
-                            &project_dir,
-                            endpoint.target.clone(),
-                            endpoint.owner_pid,
-                            endpoint.owner_identity.clone(),
-                            Some(service.clone()),
-                            https,
+            let local_display_host = local_display_host.clone();
+            let launch_recorder = Arc::clone(&launch_recorder);
+            let confirmed_tunnel = confirmed_tunnel.clone();
+            Box::new(
+                move |endpoint: lpm_runner::dev_endpoint::DevEndpoint, ready_at| {
+                    let service = endpoint.service.clone().ok_or_else(|| {
+                        LpmError::Internal(
+                            "restarted service endpoint is missing its service name".to_string(),
                         )
-                    })
-                    .transpose()?;
-
-                let prepared_proxy_plan = if register_local_proxy {
-                    let plan = lpm_runner::local_domains::plan_multi_service_routes(
-                        &proxy_config,
-                        &final_targets,
-                    )
-                    .map_err(LpmError::Dev)?;
-                    Some(runtime_handle.block_on(prepare_proxy_route_plan(
-                        &project_dir,
-                        plan.routes,
-                        Arc::clone(&proxy_lease),
-                    ))?)
-                } else {
-                    None
-                };
-
-                if !primary_changed {
-                    let mut published_endpoints = service_endpoint_slot.lock().map_err(|_| {
-                        LpmError::Internal("service endpoint state is poisoned".to_string())
                     })?;
-                    if let Some(proxy_plan) = prepared_proxy_plan {
-                        runtime_handle.block_on(proxy_plan.finalize())?;
+                    let final_targets = {
+                        let endpoints = service_endpoint_slot.lock().map_err(|_| {
+                            LpmError::Internal("service endpoint state is poisoned".to_string())
+                        })?;
+                        let mut candidate = endpoints.clone();
+                        candidate.insert(service.clone(), endpoint.clone());
+                        candidate
+                            .iter()
+                            .map(|(name, endpoint)| (name.clone(), endpoint.target.clone()))
+                            .collect()
+                    };
+
+                    let primary_changed = primary_service.as_deref() == Some(service.as_str());
+                    let next_frontend = if primary_changed {
+                        let frontends = frontend_slot.lock().map_err(|_| {
+                            LpmError::Internal("dev frontend state is poisoned".to_string())
+                        })?;
+                        let frontends = frontends.as_ref().ok_or_else(|| {
+                            LpmError::Internal("dev frontend state is not initialized".to_string())
+                        })?;
+                        frontends.validate_child_target(&endpoint.target)?;
+                        Some((
+                            frontends.local_target_for(&endpoint.target),
+                            frontends.lan_port(),
+                        ))
+                    } else {
+                        None
+                    };
+
+                    let (prepared_proxy_plan, planned_routes) = if register_local_proxy {
+                        let plan = lpm_runner::local_domains::plan_multi_service_routes(
+                            &proxy_config,
+                            &final_targets,
+                        )
+                        .map_err(LpmError::Dev)?;
+                        let planned_routes = plan.routes.clone();
+                        (
+                            Some(runtime_handle.block_on(prepare_proxy_route_plan(
+                                &project_dir,
+                                plan.routes,
+                                Arc::clone(&proxy_lease),
+                            ))?),
+                            Some(planned_routes),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    if !primary_changed {
+                        let mut published_endpoints =
+                            service_endpoint_slot.lock().map_err(|_| {
+                                LpmError::Internal("service endpoint state is poisoned".to_string())
+                            })?;
+                        if let Some(proxy_plan) = prepared_proxy_plan {
+                            runtime_handle.block_on(proxy_plan.finalize())?;
+                        }
+                        published_endpoints.insert(service, endpoint);
+                        return Ok(());
                     }
-                    published_endpoints.insert(service, endpoint);
-                    return Ok(());
-                }
 
-                let prepared_session = prepared_session.ok_or_else(|| {
-                    LpmError::Internal("primary endpoint publication is missing its session".into())
-                })?;
+                    let Some((local_target, network_port)) = next_frontend else {
+                        return Err(rollback_prepared_proxy_after(
+                            &runtime_handle,
+                            LpmError::Internal(
+                                "primary endpoint publication is missing its frontend".into(),
+                            ),
+                            prepared_proxy_plan,
+                        ));
+                    };
+                    let record_service = service.clone();
+                    let record_target = endpoint.target.clone();
+                    let record_owner_pid = endpoint.owner_pid;
+                    let record_owner_identity = endpoint.owner_identity.clone();
+                    let prepare_session = || {
+                        let launch = launch_recorder.launch(session_record::PublishedEndpoint {
+                            ready_at,
+                            readiness: primary_readiness_evidence(&proxy_config, &record_service),
+                            preview: Some(session_record::preview_url(
+                                &local_target,
+                                &local_display_host,
+                            )),
+                            proxy_hosts: primary_proxy_hosts(
+                                planned_routes.as_deref(),
+                                &record_service,
+                            ),
+                            network: session_record::network_exposure(
+                                network_port,
+                                local_target.scheme == LocalScheme::Https,
+                            ),
+                            tunnel: confirmed_tunnel.latest(),
+                        });
+                        launch_recorder.prepare(
+                            lpm_runner::dev_session::DevSessionEndpoint {
+                                project_dir: &project_dir,
+                                target: record_target,
+                                owner_pid: record_owner_pid,
+                                owner_identity: record_owner_identity,
+                                service: Some(record_service.clone()),
+                                https_active: https,
+                            },
+                            launch,
+                        )
+                    };
 
-                publish_primary_endpoint(
-                    &runtime_handle,
-                    service,
-                    endpoint,
-                    &frontend_slot,
-                    &dev_session_slot,
-                    &service_endpoint_slot,
-                    inspector_state.as_ref(),
-                    tunnel_live_target.as_ref(),
-                    prepared_session,
-                    prepared_proxy_plan,
-                    || Ok(()),
-                )
-            }) as lpm_runner::orchestrator::EndpointChangedCallback
+                    publish_primary_endpoint(
+                        &runtime_handle,
+                        service,
+                        endpoint,
+                        &frontend_slot,
+                        &dev_session_slot,
+                        &service_endpoint_slot,
+                        inspector_state.as_ref(),
+                        tunnel_live_target.as_ref(),
+                        prepare_session,
+                        prepared_proxy_plan,
+                        || Ok(()),
+                    )
+                },
+            ) as lpm_runner::orchestrator::EndpointChangedCallback
         });
 
         let on_shutdown_started = tunnel_shutdown_boundary.clone().map(|boundary| {
@@ -2278,6 +2438,7 @@ pub async fn run(
             primary_command_port,
             manage_primary_endpoint,
             reserved_frontend_port: requested_port.filter(|_| https),
+            on_environment_loaded: Some(launch_recorder.environment_callback()),
         };
 
         if dashboard {
@@ -2423,6 +2584,12 @@ pub async fn run(
     let script_stop_requested = Arc::new(AtomicBool::new(false));
     let script_stop_for_runner = Arc::clone(&script_stop_requested);
     let script_tunnel_shutdown_slot = Arc::clone(&single_tunnel_shutdown_slot);
+    let script_environment_loaded = launch_recorder.environment_callback();
+    let session_record = session_record::SingleServiceRecord::new(Arc::clone(&launch_recorder));
+    session_record::keep_record(
+        &session_record,
+        session_record::SingleServiceRecord::refresh,
+    );
     let script_handle = lpm_common::own_thread::run_on_own_thread(
         "lpm-dev-script",
         Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
@@ -2452,6 +2619,7 @@ pub async fn run(
                             .clone();
                         boundary.map_or(Ok(()), |boundary| boundary.request_and_wait())
                     })),
+                    on_environment_loaded: Some(script_environment_loaded),
                 },
             )
         },
@@ -2471,6 +2639,7 @@ pub async fn run(
         }
     };
 
+    let ready_at = std::time::SystemTime::now();
     let endpoint = match endpoint_result {
         Some(Ok(Some(endpoint))) => Some(endpoint),
         Some(Ok(None)) | None => None,
@@ -2484,7 +2653,6 @@ pub async fn run(
 
     let setup_result = async {
         let mut frontends = None;
-        let mut dev_session_lease = None;
         if let Some(endpoint) = endpoint {
             let endpoint_owner_pid = endpoint.owner_pid;
             let endpoint_owner_identity = endpoint.owner_identity;
@@ -2527,8 +2695,19 @@ pub async fn run(
                 {
                     dev_ui::trusted_detail("Tunnel domain", &install_ui::cyan(domain));
                 }
+                let tunnel_record = Arc::clone(&session_record);
+                let ended_record = Arc::clone(&session_record);
+                let on_connected: crate::commands::tunnel::TunnelConnectedHook =
+                    Arc::new(move |session: &lpm_tunnel::TunnelSession| {
+                        tunnel_record.tunnel_connected(session_record::tunnel_exposure(
+                            session,
+                            tunnel_auth,
+                        ));
+                    });
                 tunnel_handle = Some(tokio::spawn(async move {
                     let _tunnel_completion = tunnel_completion;
+                    let _unpublish =
+                        session_record::UnpublishOnEnd::new(move || ended_record.tunnel_ended());
                     let result = crate::commands::tunnel::run_start(
                         Some(&tunnel_token),
                         tunnel_target,
@@ -2545,6 +2724,7 @@ pub async fn run(
                         !quiet,
                         crate::commands::tunnel::TunnelView::Lines,
                         Some(shutdown_rx),
+                        Some(on_connected),
                     )
                     .await;
                     if let Err(error) = &result {
@@ -2573,24 +2753,36 @@ pub async fn run(
             dev_ui::blank_line();
             dev_ui::done_ready("Local server", startup_started.elapsed());
 
+            let mut proxy_hosts = Vec::new();
             if let Some(config) = lpm_config.as_ref()
                 && let Some(plan) = lpm_runner::local_domains::plan_single_service_route(
                     config,
                     child_target.clone(),
                 )
             {
+                proxy_hosts = plan.routes.iter().map(|route| route.host.clone()).collect();
                 register_proxy_route_plan(project_dir, plan.routes, Arc::clone(&proxy_lease))
                     .await?;
             }
 
-            dev_session_lease = Some(lpm_runner::dev_session::DevSessionLease::register(
-                project_dir,
-                child_target,
-                endpoint_owner_pid,
-                endpoint_owner_identity,
-                None,
-                https,
-            )?);
+            session_record.register(
+                lpm_runner::dev_session::DevSessionEndpoint {
+                    project_dir,
+                    target: child_target,
+                    owner_pid: endpoint_owner_pid,
+                    owner_identity: endpoint_owner_identity,
+                    service: None,
+                    https_active: https,
+                },
+                session_record::PublishedEndpoint {
+                    ready_at,
+                    readiness: lpm_runner::dev_session::ReadinessEvidence::Listener,
+                    preview: Some(session_record::preview_url(&target, &local_display_host)),
+                    proxy_hosts,
+                    network: session_record::network_exposure(active_frontends.lan_port(), https),
+                    tunnel: None,
+                },
+            )?;
             if should_open_browser(true, no_open, is_ci()) {
                 let _ = lpm_common::browser::open(&url);
             }
@@ -2598,13 +2790,14 @@ pub async fn run(
         } else {
             print_startup_banner(&startup, project_dir);
         }
-        Ok::<_, LpmError>((frontends, dev_session_lease))
+        Ok::<_, LpmError>(frontends)
     }
     .await;
 
-    let (frontends, dev_session_lease) = match setup_result {
+    let frontends = match setup_result {
         Ok(runtime) => runtime,
         Err(error) => {
+            session_record.release();
             let (tunnel_shutdown_result, tunnel_task_left) =
                 shutdown_spawned_tunnel(tunnel_handle.take(), tunnel_shutdown_boundary.as_ref())
                     .await;
@@ -2658,7 +2851,7 @@ pub async fn run(
             (script_result, Ok(()), TunnelTaskLeft(None))
         };
     drop(frontends);
-    drop(dev_session_lease);
+    session_record.release();
     let result = release_proxy_lease_after(script_result, &proxy_lease).await;
     let result = release_hosts_file_after(result, hosts_file_lease);
     let result = combine_tunnel_cleanup_results(result, tunnel_shutdown_result);
@@ -4255,6 +4448,8 @@ async fn start_single_service_frontends(
             child_target: child_target.clone(),
             local_target: child_target.clone(),
             network_port: network.then_some(child_target.port),
+            lan_served: false,
+            browser_frontend: false,
             upstream: None,
             handles: Vec::new(),
         });
@@ -4294,6 +4489,8 @@ async fn start_single_service_frontends(
             local_target: LocalTarget::loopback(LocalScheme::Https, handle.port())
                 .with_base_path(child_target.base_path.clone()),
             network_port: network.then_some(handle.port()),
+            lan_served: network,
+            browser_frontend: true,
             upstream: Some(upstream),
             handles: vec![handle],
         });
@@ -4303,66 +4500,80 @@ async fn start_single_service_frontends(
         .then(|| lpm_proxy::FrontendUpstream::new(child_target.clone()))
         .transpose()
         .map_err(|error| LpmError::Network(format!("prepare LPM network frontend: {error}")))?;
-    let mut handles = Vec::new();
-    if network {
-        let network_info = lpm_network::get_network_info(child_target.port, false)?;
-        for address in network_info
-            .addresses
-            .iter()
-            .filter(|address| !address.is_ipv6)
-        {
-            let Ok(ip) = address.ip.parse::<IpAddr>() else {
-                continue;
-            };
-            match tokio::net::TcpListener::bind((ip, child_target.port)).await {
-                Ok(listener) => {
-                    let handle = lpm_proxy::start_http_frontend_on_listener_with_upstream(
-                        listener,
-                        upstream
-                            .as_ref()
-                            .expect("network frontends must share an upstream")
-                            .clone(),
-                    )
-                    .map_err(|error| {
-                        LpmError::Network(format!(
-                            "start LPM network frontend on {ip}:{}: {error}",
-                            child_target.port
-                        ))
-                    })?;
-                    handles.push(handle);
-                }
-                Err(error) => {
-                    let listeners = lpm_runner::ports::list_listening_ports();
-                    let owned = lan_listener_is_owned_by_child(
-                        &listeners,
-                        ip,
-                        child_target.port,
-                        child_owner_pid,
-                    );
-                    let reachable = tokio::time::timeout(
-                        std::time::Duration::from_millis(300),
-                        tokio::net::TcpStream::connect((ip, child_target.port)),
-                    )
-                    .await
-                    .is_ok_and(|result| result.is_ok());
-                    if !owned || !reachable {
-                        return Err(LpmError::Network(format!(
-                            "bind LPM network frontend on {ip}:{}: {error}; the existing listener is not owned by the verified child endpoint",
-                            child_target.port,
-                        )));
-                    }
-                }
-            }
+    let (handles, lan_served) = match upstream.as_ref() {
+        Some(upstream) => {
+            let network_info = lpm_network::get_network_info(child_target.port, false)?;
+            let addresses: Vec<IpAddr> = network_info
+                .addresses
+                .iter()
+                .filter(|address| !address.is_ipv6)
+                .filter_map(|address| address.ip.parse().ok())
+                .collect();
+            start_lan_frontends(&addresses, &child_target, child_owner_pid, upstream).await?
         }
-    }
+        None => (Vec::new(), false),
+    };
 
     Ok(DevFrontends {
         network_port: network.then_some(child_target.port),
+        lan_served,
+        browser_frontend: false,
         local_target: child_target.clone(),
         child_target,
         upstream,
         handles,
     })
+}
+
+/// Binds an HTTP frontend for the child on each LAN address, or accepts the
+/// child's own listener there. Also returns whether LPM serves any of them.
+async fn start_lan_frontends(
+    addresses: &[IpAddr],
+    child_target: &LocalTarget,
+    child_owner_pid: Option<u32>,
+    upstream: &lpm_proxy::FrontendUpstream,
+) -> Result<(Vec<lpm_proxy::HttpProxyHandle>, bool), LpmError> {
+    let mut handles = Vec::with_capacity(addresses.len());
+    for &ip in addresses {
+        match tokio::net::TcpListener::bind((ip, child_target.port)).await {
+            Ok(listener) => {
+                let handle = lpm_proxy::start_http_frontend_on_listener_with_upstream(
+                    listener,
+                    upstream.clone(),
+                )
+                .map_err(|error| {
+                    LpmError::Network(format!(
+                        "start LPM network frontend on {ip}:{}: {error}",
+                        child_target.port
+                    ))
+                })?;
+                handles.push(handle);
+            }
+            Err(error) => {
+                let listeners = lpm_runner::ports::list_listening_ports();
+                let owned = lan_listener_is_owned_by_child(
+                    &listeners,
+                    ip,
+                    child_target.port,
+                    child_owner_pid,
+                );
+                let reachable = tokio::time::timeout(
+                    std::time::Duration::from_millis(300),
+                    tokio::net::TcpStream::connect((ip, child_target.port)),
+                )
+                .await
+                .is_ok_and(|result| result.is_ok());
+                if !owned || !reachable {
+                    return Err(LpmError::Network(format!(
+                        "bind LPM network frontend on {ip}:{}: {error}; the existing listener is not owned by the verified child endpoint",
+                        child_target.port,
+                    )));
+                }
+            }
+        }
+    }
+    let served = !handles.is_empty();
+    Ok((handles, served))
 }
 
 fn lan_listener_is_owned_by_child(
@@ -4736,6 +4947,116 @@ mod tests {
             .unwrap();
         assert_eq!(stopped, lpm_proxy::ProxyResponse::Stopped);
         server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn lan_frontends_with_no_address_to_bind_publish_no_lan_access() {
+        let child = LocalTarget::loopback(LocalScheme::Http, 41_873);
+        let upstream = lpm_proxy::FrontendUpstream::new(child.clone()).unwrap();
+
+        let (handles, served) = start_lan_frontends(&[], &child, None, &upstream)
+            .await
+            .unwrap();
+        let frontends = DevFrontends {
+            child_target: child.clone(),
+            local_target: child.clone(),
+            network_port: Some(child.port),
+            lan_served: served,
+            browser_frontend: false,
+            upstream: Some(upstream),
+            handles,
+        };
+
+        assert_eq!(frontends.network_port, Some(child.port));
+        assert_eq!(
+            frontends.lan_port(),
+            None,
+            "LAN access was published although no LAN address serves the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bound_lan_frontend_publishes_lan_access() {
+        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let child = LocalTarget {
+            address: std::net::Ipv6Addr::LOCALHOST.into(),
+            ..LocalTarget::loopback(LocalScheme::Http, port)
+        };
+        let upstream = lpm_proxy::FrontendUpstream::new(child.clone()).unwrap();
+
+        let (handles, served) =
+            start_lan_frontends(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &child, None, &upstream)
+                .await
+                .unwrap();
+
+        assert!(served);
+        assert_eq!(handles.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_child_s_own_lan_listener_is_not_lan_access_lpm_serves() {
+        let child = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = child.local_addr().unwrap().port();
+        let target = LocalTarget::loopback(LocalScheme::Http, port);
+        let upstream = lpm_proxy::FrontendUpstream::new(target.clone()).unwrap();
+
+        let (handles, served) = start_lan_frontends(
+            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            &target,
+            Some(std::process::id()),
+            &upstream,
+        )
+        .await
+        .unwrap();
+
+        assert!(handles.is_empty());
+        assert!(
+            !served,
+            "the child's own listener was published as LAN access LPM serves"
+        );
+        drop(child);
+    }
+
+    #[tokio::test]
+    async fn a_child_behind_lan_frontends_stays_its_own_browser_target_after_a_restart() {
+        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let before = LocalTarget {
+            address: std::net::Ipv6Addr::LOCALHOST.into(),
+            ..LocalTarget::loopback(LocalScheme::Http, port)
+        };
+        let upstream = lpm_proxy::FrontendUpstream::new(before.clone()).unwrap();
+        let (handles, _) =
+            start_lan_frontends(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &before, None, &upstream)
+                .await
+                .unwrap();
+        let frontends = DevFrontends {
+            child_target: before.clone(),
+            local_target: before.clone(),
+            network_port: Some(port),
+            lan_served: true,
+            browser_frontend: false,
+            upstream: Some(upstream),
+            handles,
+        };
+        let after = LocalTarget {
+            address: Ipv4Addr::LOCALHOST.into(),
+            base_path: "/app".to_string(),
+            ..before.clone()
+        };
+
+        assert_eq!(
+            frontends.local_target_for(&after),
+            after,
+            "the preview kept the address the child no longer listens on"
+        );
     }
 
     #[tokio::test]
@@ -5486,12 +5807,15 @@ mod tests {
             endpoint.clone(),
         )]);
         let prepared_session = lpm_runner::dev_session::PreparedDevSession::prepare(
-            project.path(),
-            new_target.clone(),
-            endpoint.owner_pid,
-            endpoint.owner_identity.clone(),
-            endpoint.service.clone(),
-            false,
+            lpm_runner::dev_session::DevSessionEndpoint {
+                project_dir: project.path(),
+                target: new_target.clone(),
+                owner_pid: endpoint.owner_pid,
+                owner_identity: endpoint.owner_identity.clone(),
+                service: endpoint.service.clone(),
+                https_active: false,
+            },
+            None,
         )
         .unwrap();
         let frontend_slot = Arc::new(Mutex::new(None));
@@ -5531,6 +5855,8 @@ mod tests {
                 child_target: new_target.clone(),
                 local_target: new_target,
                 network_port: None,
+                lan_served: false,
+                browser_frontend: false,
                 upstream: None,
                 handles: Vec::new(),
             },
@@ -5583,12 +5909,15 @@ mod tests {
             service: Some("web".to_string()),
         };
         let prepared_session = lpm_runner::dev_session::PreparedDevSession::prepare(
-            project.path(),
-            new_target.clone(),
+            lpm_runner::dev_session::DevSessionEndpoint {
+                project_dir: project.path(),
+                target: new_target.clone(),
+                owner_pid: None,
+                owner_identity: None,
+                service: endpoint.service.clone(),
+                https_active: false,
+            },
             None,
-            None,
-            endpoint.service.clone(),
-            false,
         )
         .unwrap();
         let inspector_db = lpm_inspect::db::InspectorDb::open(project.path()).unwrap();
@@ -5644,6 +5973,8 @@ mod tests {
                     child_target: new_target.clone(),
                     local_target: new_target,
                     network_port: None,
+                    lan_served: false,
+                    browser_frontend: false,
                     upstream: None,
                     handles: Vec::new(),
                 },
@@ -6314,27 +6645,23 @@ mod tests {
             service: Some("web".to_string()),
         };
         let old_session = lpm_runner::dev_session::DevSessionLease::register(
-            project.path(),
-            old_target.clone(),
+            lpm_runner::dev_session::DevSessionEndpoint {
+                project_dir: project.path(),
+                target: old_target.clone(),
+                owner_pid: None,
+                owner_identity: None,
+                service: Some("web".to_string()),
+                https_active: false,
+            },
             None,
-            None,
-            Some("web".to_string()),
-            false,
-        )
-        .unwrap();
-        let prepared_session = lpm_runner::dev_session::PreparedDevSession::prepare(
-            project.path(),
-            new_target.clone(),
-            None,
-            None,
-            Some("web".to_string()),
-            false,
         )
         .unwrap();
         let frontend_slot = Arc::new(Mutex::new(Some(DevFrontends {
             child_target: old_target.clone(),
             local_target: old_target.clone(),
             network_port: None,
+            lan_served: false,
+            browser_frontend: false,
             upstream: None,
             handles: Vec::new(),
         })));
@@ -6342,6 +6669,25 @@ mod tests {
         let service_endpoint_slot = Arc::new(Mutex::new(
             lpm_runner::orchestrator::ServiceEndpointMap::from([("web".to_string(), old_endpoint)]),
         ));
+        let prepare_session = || {
+            assert!(
+                dev_session_slot.try_lock().is_err(),
+                "the restart record was staged outside the session lock a tunnel republish takes"
+            );
+            let prepared = lpm_runner::dev_session::PreparedDevSession::prepare(
+                lpm_runner::dev_session::DevSessionEndpoint {
+                    project_dir: project.path(),
+                    target: new_target.clone(),
+                    owner_pid: None,
+                    owner_identity: None,
+                    service: Some("web".to_string()),
+                    https_active: false,
+                },
+                None,
+            )?;
+            block_staged_dev_session(&root);
+            Ok(prepared)
+        };
         let inspector = lpm_inspect::state::InspectorState::new_for_target(old_target.clone());
         let tunnel_target = Arc::new(RwLock::new(old_target.clone()));
         let runtime_handle = tokio::runtime::Handle::current();
@@ -6356,12 +6702,9 @@ mod tests {
                 &service_endpoint_slot,
                 Some(&inspector),
                 Some(&tunnel_target),
-                prepared_session,
+                prepare_session,
                 Some(proxy_plan),
-                || {
-                    block_staged_dev_session(&root);
-                    Ok(())
-                },
+                || Ok(()),
             )
         })
         .unwrap_err();

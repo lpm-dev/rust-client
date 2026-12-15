@@ -115,6 +115,7 @@ pub async fn run(
                 !json_output,
                 TunnelView::Live,
                 None,
+                None,
             )
             .await
         }
@@ -144,6 +145,7 @@ pub async fn run(
                     token_provider,
                     !json_output,
                     TunnelView::Live,
+                    None,
                     None,
                 )
                 .await;
@@ -444,6 +446,9 @@ pub(crate) enum TunnelView {
 /// port (fatal on `AddrInUse`); `None` → auto-pick a free ephemeral port
 /// (best-effort, warns and continues without an inspector on the rare
 /// failure).
+/// Told each time the relay confirms the tunnel, including after a reconnect.
+pub(crate) type TunnelConnectedHook = Arc<dyn Fn(&lpm_tunnel::TunnelSession) + Send + Sync>;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_start(
     token: Option<&str>,
@@ -461,6 +466,7 @@ pub(crate) async fn run_start(
     show_capture_warning: bool,
     view: TunnelView,
     shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+    on_connected: Option<TunnelConnectedHook>,
 ) -> Result<(), LpmError> {
     let token = token.ok_or_else(|| {
         LpmError::Tunnel("authentication required. Run `lpm login` first.".into())
@@ -620,6 +626,9 @@ pub(crate) async fn run_start(
             state
                 .start_session_immediate(session_id, domain, local, name)
                 .map_err(|error| inspector_write_error("persist inspector session start", error))?;
+            if let Some(on_connected) = on_connected.as_ref() {
+                on_connected(session);
+            }
             tokio::spawn(async move {
                 state.set_tunnel_url(url).await;
             });
