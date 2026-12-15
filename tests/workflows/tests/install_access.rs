@@ -697,6 +697,79 @@ async fn a_gitlab_job_whose_firewall_check_spent_its_own_token_is_told_why_its_p
     assert!(!stderr.contains("gitlab-own-jwt"), "{stderr}");
 }
 
+const SPENT_FOR_THE_FIREWALL: &str =
+    "the npm firewall check exchanged LPM_OIDC_TOKEN, this job's own OIDC token";
+
+#[tokio::test]
+async fn a_gitlab_job_whose_firewall_check_spends_its_own_token_is_warned_at_the_install() {
+    let registry = registry_for_a_gitlab_job_with_the_firewall_on().await;
+    let project = gitlab_job_project();
+
+    let install = lpm_in_a_gitlab_job(&project, &registry.url(), false)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a GitLab job");
+
+    let stderr = String::from_utf8_lossy(&install.stderr);
+    assert!(install.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(SPENT_FOR_THE_FIREWALL)
+            && stderr.contains("`lpm publish`")
+            && stderr.contains("`id_tokens` entry of their own, LPM_OIDC_READ_TOKEN"),
+        "the install must warn that its firewall check spent the publish token: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches(SPENT_FOR_THE_FIREWALL).count(),
+        1,
+        "warned once: {stderr}"
+    );
+    assert!(!stderr.contains("gitlab-own-jwt"), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_gitlab_job_whose_firewall_check_spends_its_own_token_lists_the_warning_in_json() {
+    let registry = registry_for_a_gitlab_job_with_the_firewall_on().await;
+    let project = gitlab_job_project();
+
+    let install = lpm_in_a_gitlab_job(&project, &registry.url(), false)
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a GitLab job");
+
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&install.stdout).expect("install prints one JSON document");
+    let warnings = report["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings.iter().any(|warning| warning
+            .as_str()
+            .is_some_and(|text| text.contains(SPENT_FOR_THE_FIREWALL))),
+        "the JSON report lists the warning: {report}"
+    );
+}
+
+#[tokio::test]
+async fn a_gitlab_job_with_its_own_read_token_is_not_warned_about_its_publish_token() {
+    let registry = registry_for_a_gitlab_job_with_the_firewall_on().await;
+    let project = gitlab_job_project();
+
+    let install = lpm_in_a_gitlab_job(&project, &registry.url(), true)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a GitLab job");
+
+    let stderr = String::from_utf8_lossy(&install.stderr);
+    assert!(install.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("the npm firewall check exchanged"),
+        "{stderr}"
+    );
+}
+
 #[tokio::test]
 async fn a_gitlab_job_with_the_firewall_on_and_no_read_token_skips_an_optional_private_package_and_says_why()
  {

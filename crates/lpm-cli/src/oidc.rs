@@ -734,6 +734,32 @@ fn spent_up_front(variable: &str) -> String {
     )
 }
 
+/// The job's own fixed token, `LPM_OIDC_TOKEN` or the legacy
+/// `LPM_GITLAB_OIDC_TOKEN`, that this command's npm firewall check exchanged
+/// up front, until the firewall's report takes it to warn once.
+static SPENT_BY_THE_FIREWALL: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+/// Why a later publish in the job can't use `variable`, the job's own token,
+/// which the npm firewall check exchanged.
+fn spent_by_the_firewall(variable: &str) -> String {
+    format!(
+        "the npm firewall check exchanged {variable}, this job's own OIDC token, for a read \
+         token. LPM.dev takes each OIDC token once, so a later `lpm publish` or `lpm release` in \
+         this job can't use {variable}. {}",
+        own_read_token_advice(variable)
+    )
+}
+
+/// The warning for an npm firewall check of this command that exchanged the
+/// job's own OIDC token, once: a later call returns `None`.
+pub(crate) fn take_spent_by_the_firewall_warning() -> Option<String> {
+    SPENT_BY_THE_FIREWALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .map(spent_by_the_firewall)
+}
+
 /// What a refusal of an already-exchanged `variable` adds for a read.
 fn read_reuse_hint(variable: &str) -> String {
     let advice = if variable == READ_TOKEN_ENV && nonblank_env("GITHUB_ACTIONS").is_none() {
@@ -1060,9 +1086,21 @@ pub fn package_read_exchange() -> lpm_registry::CiReadExchange {
                 lpm_registry::CiReadPurpose::RefusedRead => ReadSources::Spendable,
                 lpm_registry::CiReadPurpose::Upfront => ReadSources::Any,
             };
+            // Without a token minted for reads, the up-front exchange, the
+            // npm firewall's, takes the job's own: the one a publish needs.
+            let spends_own_token = (sources == ReadSources::Any
+                && nonblank_env(READ_TOKEN_ENV).is_none())
+            .then(fixed_lpm_assertion)
+            .flatten()
+            .map(|(variable, _)| variable);
             let registry_url = client.base_url().to_owned();
             let exchanged =
                 exchange_read_oidc_token_from(&client, &registry_url, sources, &spent).await?;
+            if let Some(variable) = spends_own_token {
+                *SPENT_BY_THE_FIREWALL
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(variable);
+            }
             Ok(lpm_registry::CiReadToken {
                 token: exchanged.token,
                 expires_at: exchanged.expires_at.map(Into::into),
