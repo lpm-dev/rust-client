@@ -57,7 +57,8 @@ runs:
       id: fetch
       if: >-
         github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
-        env.LPM_CARGO_CACHE_HIT != 'true' && env.LPM_CARGO_CACHE_TARGET != 'true'
+        ((env.LPM_CARGO_CACHE_HIT != 'true' && env.LPM_CARGO_CACHE_TARGET != 'true') ||
+        env.LPM_CARGO_REGISTRY_KEY != '')
       continue-on-error: true
       shell: bash
       run: |
@@ -82,3 +83,13 @@ runs:
       with:
         path: ${{ env.LPM_CARGO_CACHE_PATHS }}
         key: ${{ env.LPM_CARGO_CACHE_KEY }}
+
+    - name: Save shared registry alongside the macOS build cache
+      if: >-
+        github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+        env.LPM_CARGO_REGISTRY_KEY != '' && steps.fetch.outcome == 'success' && steps.fetch.outputs.skip != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.LPM_CARGO_REGISTRY_PATHS }}
+        key: ${{ env.LPM_CARGO_REGISTRY_KEY }}

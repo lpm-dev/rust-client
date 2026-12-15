@@ -78,6 +78,7 @@ jobs:
           MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
           MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
           MERGE_FREEZE: ${{ vars.MERGE_FREEZE }}
+          RUSTUP_TOOLCHAIN: stable
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: python3 scripts/ci/ci-plan.py plan --github-output "$GITHUB_OUTPUT"
 
@@ -452,6 +453,10 @@ jobs:
       fail-fast: false
       matrix:
         partition: ${{ fromJSON(needs.plan.outputs.mode == 'pr-leaf' && '[1]' || '[1,2]') }}
+    env:
+      MODE: ${{ needs.plan.outputs.mode }}
+      PACKAGES: ${{ needs.plan.outputs.packages }}
+      PARTITION: hash:${{ matrix.partition }}/2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -480,14 +485,14 @@ jobs:
           node-version: "22"
 
       - name: Prepare Verdaccio
+        if: needs.plan.outputs.mode != 'pr-leaf'
         uses: ./.github/actions/prepare-verdaccio
 
+      - name: Build workspace tests
+        run: python3 scripts/ci/workspace-tests.py build
+
       - name: Workspace tests
-        env:
-          MODE: ${{ needs.plan.outputs.mode }}
-          PACKAGES: ${{ needs.plan.outputs.packages }}
-          PARTITION: hash:${{ matrix.partition }}/2
-        run: python3 scripts/ci/workspace-tests.py
+        run: python3 scripts/ci/workspace-tests.py run
 
       - name: Upload test timings
         if: ${{ !cancelled() }}
@@ -593,7 +598,7 @@ jobs:
 
   macos-build-checks:
     needs: plan
-    if: needs.plan.outputs.tier == 'true'
+    if: contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'macos-build-checks')
     name: macOS clippy, release warnings, keychain and app bundle checks
     runs-on: macos-15
     timeout-minutes: 60
@@ -924,7 +929,7 @@ jobs:
   # `cfg(windows)` or `cfg(not(unix))` is linted nowhere else.
   windows-clippy:
     needs: plan
-    if: needs.plan.outputs.tier == 'true'
+    if: contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'windows-clippy')
     name: Windows clippy
     runs-on: windows-latest
     timeout-minutes: 45

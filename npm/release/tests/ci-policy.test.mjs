@@ -341,7 +341,7 @@ test("every gated job waits for the plan and runs only when its tier is switched
       const job = ciJob(ci, id);
       assert.ok(job, `ci.yml is missing ${id}`);
       assert.match(job, /^    needs: plan$/m, `${id} must wait for the plan`);
-      if (["lint", "workspace-tests", "wiping-allocator-miri", "engine-compatibility"].includes(id)) {
+      if (["lint", "workspace-tests", "wiping-allocator-miri", "engine-compatibility", "macos-build-checks", "windows-clippy"].includes(id)) {
         assert.ok(job.includes(`    if: contains(fromJSON(needs.plan.outputs.jobs || '[]'), '${id}')\n`));
       } else {
         assert.match(job, new RegExp(`^    if: needs\\.plan\\.outputs\\.${tier} == 'true'$`, "m"), `${id} must run only in the ${tier} tier`);
@@ -630,15 +630,16 @@ test("every test run under the retrying profile annotates its retried tests", ()
 
 test("only leaf PRs use one partition and the plan pins PR changes to the checked-out merge base", () => {
   const plan = ciJob(readCiWorkflow(), "plan");
+  assert.match(plan, /RUSTUP_TOOLCHAIN: stable/);
   assert.match(plan, /PR_BASE_SHA: \$\{\{ github.event.pull_request.base.sha \}\}/);
   assert.match(plan, /fetch-depth: \$\{\{ github.event_name == 'pull_request' && 2 \|\| 1 \}\}/);
   const job = ciJob(readCiWorkflow(), "workspace-tests");
   assert.match(job, /partition: \$\{\{ fromJSON\(needs.plan.outputs.mode == 'pr-leaf' && '\[1\]' \|\| '\[1,2\]'\) \}\}/);
-  const run = ciStep(job, "Workspace tests");
-  assert.match(run, /MODE: \$\{\{ needs.plan.outputs.mode \}\}/);
-  assert.match(run, /PACKAGES: \$\{\{ needs.plan.outputs.packages \}\}/);
-  assert.match(run, /PARTITION: hash:\$\{\{ matrix.partition \}\}\/2/);
-  assert.match(run, /run: python3 scripts\/ci\/workspace-tests.py/);
+  assert.match(job, /MODE: \$\{\{ needs.plan.outputs.mode \}\}/);
+  assert.match(job, /PACKAGES: \$\{\{ needs.plan.outputs.packages \}\}/);
+  assert.match(job, /PARTITION: hash:\$\{\{ matrix.partition \}\}\/2/);
+  assert.match(ciStep(job, "Build workspace tests"), /run: python3 scripts\/ci\/workspace-tests\.py build$/m);
+  assert.match(ciStep(job, "Workspace tests"), /run: python3 scripts\/ci\/workspace-tests\.py run$/m);
 });
 
 test("release verification runs what pull requests leave out", () => {
@@ -759,5 +760,55 @@ test("Cargo build caches store only target and restore dependencies from the sha
   assert.match(restore, /if \[ "\$TARGET" = true \]; then paths=target; fi/);
   assert.match(restore, /name: Restore shared registry\n      if: steps.key.outputs.target == 'true'/);
   assert.match(restore, /registry_family="cargo-\$RUNNER_OS-\$RUNNER_ARCH-registry-registry-"/);
-  assert.doesNotMatch(restore, /~\/.cargo\/registry\\n/, "avoid storing both unpacked and compressed crates");
+  assert.ok(restore.includes("registry_paths=$'~/.cargo/registry/index\\n~/.cargo/registry/cache\\n~/.cargo/git/db'"));
+});
+
+test("main macOS builds refill a missing registry independently of their target cache", () => {
+  const restore = readRepoFile(".github/actions/cargo-cache/restore/action.yml");
+  const save = compositeSteps(readRepoFile(".github/actions/cargo-cache/save/action.yml"));
+  assert.match(ciJob(readCiWorkflow(), "macos-build-checks"), /name: macos-build-checks\n +target: true/);
+  assert.match(restore, /inputs\.name == 'macos-build-checks' && steps\.registry\.outputs\.cache-hit != 'true'/);
+  assert.match(restore, /restore-keys: \$\{\{ steps\.key\.outputs\.registry-restore-keys \}\}/);
+  const fetch = save.find((step) => step.includes('cargo "+$pinned" fetch --locked'));
+  assert.match(stepCondition(fetch), /env\.LPM_CARGO_REGISTRY_KEY != ''/);
+  const registry = save.find((step) => step.includes("key: ${{ env.LPM_CARGO_REGISTRY_KEY }}"));
+  assert.match(registry, /path: \$\{\{ env\.LPM_CARGO_REGISTRY_PATHS \}\}/);
+  assert.match(stepCondition(registry), /env\.LPM_CARGO_REGISTRY_KEY != '' && steps\.fetch\.outcome == 'success' && steps\.fetch\.outputs\.skip != 'true'/);
+  assert.doesNotMatch(stepCondition(registry), /LPM_CARGO_CACHE_HIT/);
+});
+
+test("build jobs restore the exact registry entry that the registry job saves", {
+  skip: process.platform === "win32" && "runs the cache key script with bash",
+}, () => {
+  const restore = readRepoFile(".github/actions/cargo-cache/restore/action.yml");
+  const script = compositeSteps(restore)[0].split("      run: |\n")[1];
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cargo-cache-"));
+  function outputs(name, target, saves) {
+    const result = spawnSync("bash", ["-c", script], {
+      cwd: directory,
+      encoding: "utf8",
+      env: {
+        ...process.env, NAME: name, TARGET: String(target), SOURCES: "locked", SAVES: String(saves),
+        RUNNER_OS: "Linux", RUNNER_ARCH: "X64", GITHUB_OUTPUT: name, GITHUB_ENV: name + ".env",
+      },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return fs.readFileSync(path.join(directory, name), "utf8").replaceAll("\r\n", "\n");
+  }
+  try {
+    const registry = outputs("registry", false, true);
+    const build = outputs("linux-test", true, false);
+    const main = outputs("macos-build-checks", true, true);
+    const key = registry.match(/^key=(.+)$/m)[1];
+    const paths = registry.match(/^paths<<LPM_CARGO_CACHE_PATHS\n([^<]+?)\nLPM_CARGO_CACHE_PATHS$/m)[1];
+    assert.ok(build.includes(`registry-key=${key}\n`));
+    assert.ok(build.includes(`registry-paths<<LPM_REGISTRY_PATHS\n${paths}\nLPM_REGISTRY_PATHS\n`));
+    assert.match(build, /^paths<<LPM_CARGO_CACHE_PATHS\ntarget\nLPM_CARGO_CACHE_PATHS$/m);
+    assert.equal(paths, "~/.cargo/registry/index\n~/.cargo/registry/cache\n~/.cargo/git/db");
+    const week = key.slice(0, -"locked".length);
+    assert.ok(main.includes(`registry-restore-keys<<LPM_REGISTRY_KEYS\n${week}\nLPM_REGISTRY_KEYS\n`));
+    assert.ok(build.includes(`registry-restore-keys<<LPM_REGISTRY_KEYS\n${week}\ncargo-Linux-X64-registry-registry-\nLPM_REGISTRY_KEYS\n`));
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });

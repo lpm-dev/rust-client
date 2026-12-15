@@ -54,7 +54,8 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(ci_plan.EXPECTED, {
             'pr': tier,
             'pr-cli': tier - {'wiping-allocator-miri', 'engine-compatibility'},
-            'pr-leaf': {'lint', 'workspace-tests', 'wiping-allocator-miri', 'engine-compatibility'},
+            'pr-leaf': {'lint', 'workspace-tests', 'wiping-allocator-miri', 'engine-compatibility',
+                        'macos-build-checks', 'windows-clippy'},
             'pr-docs': {'lint'},
             'queue': tier | platform,
             'follow': set(),
@@ -544,7 +545,8 @@ class ChangeSelectionTests(unittest.TestCase):
             'lpm-cli': ['lpm-middle'],
             'lpm-middle': ['lpm-base'],
             'lpm-base': [],
-            'lpm-leaf': [],
+            'lpm-leaf': ['lpm-http'],
+            'lpm-http': [],
             'lpm-env-ffi': ['lpm-allocator'],
             'lpm-allocator': [],
             'lpm-workflows': [],
@@ -558,21 +560,38 @@ class ChangeSelectionTests(unittest.TestCase):
     def test_transitive_consumers_include_platform_dependencies_and_cli_workflows(self):
         mode, packages = ci_plan.select_pr(['crates/lpm-base/src/lib.rs'], self.metadata())
         self.assertEqual(mode, 'pr-cli')
-        self.assertEqual(set(packages), {'lpm-base', 'lpm-middle', 'lpm-cli', 'lpm-workflows', 'lpm-integration-tests'})
+        self.assertEqual(set(packages), {'lpm-base', 'lpm-middle', 'lpm-cli', 'lpm-workflows', 'lpm-http', 'lpm-integration-tests'})
 
     def test_leaf_changes_keep_integration_checks_without_building_cli_workflows(self):
         mode, packages = ci_plan.select_pr(['crates/lpm-allocator/src/a.rs', 'README.md'], self.metadata())
         self.assertEqual(mode, 'pr-leaf')
-        self.assertEqual(set(packages), {'lpm-env-ffi', 'lpm-allocator', 'lpm-integration-tests'})
+        self.assertEqual(set(packages), {'lpm-env-ffi', 'lpm-allocator', 'lpm-http', 'lpm-integration-tests'})
 
     def test_a_change_that_affects_both_the_cli_and_engine_keeps_the_full_tier(self):
         self.assertEqual(ci_plan.select_pr(['crates/lpm-allocator/src/a.rs', 'crates/lpm-cli/src/main.rs'],
                                            self.metadata()), ('pr', []))
 
+    def test_regression_tests_alongside_a_crate_change_keep_the_affected_selection(self):
+        metadata = self.metadata()
+        for package in metadata['packages']:
+            if package['name'] == 'lpm-workflows':
+                package['manifest_path'] = '/repo/tests/workflows/Cargo.toml'
+        paths = ['crates/lpm-base/src/lib.rs', 'crates/lpm-middle/tests/regression.rs',
+                 'tests/workflows/tests/add.rs']
+        self.assertEqual(ci_plan.select_pr(paths, metadata),
+                         ci_plan.select_pr(paths[:1], metadata))
+        self.assertEqual(ci_plan.select_pr(paths[2:], metadata)[0], 'pr-cli')
+
+    def test_the_probe_compiled_by_another_crates_tests_runs_the_full_suite(self):
+        metadata = self.metadata()
+        metadata['packages'].append({'name': 'lpm-vault', 'dependencies': [],
+                                     'manifest_path': '/repo/crates/lpm-vault/Cargo.toml'})
+        self.assertEqual(ci_plan.select_pr(['crates/lpm-vault/src/freed_memory_probe.rs'], metadata), ('pr', []))
+
     def test_docs_only_keep_lint_and_unclassified_paths_restore_the_full_tier(self):
         self.assertEqual(ci_plan.select_pr(['README.md', 'docs/guide.md'], self.metadata()), ('pr-docs', []))
         for path in ('Cargo.lock', 'Cargo.toml', '.github/a.yml', 'scripts/ci/test.sh', 'crates/lpm-cli/build.rs',
-                     'crates/lpm-new/src/main.rs', 'crates/lpm-cli/Cargo.toml', 'tests/workflows/tests/add.rs'):
+                     'crates/lpm-new/src/main.rs', 'crates/lpm-cli/Cargo.toml', 'tests/workflows/tests/fixtures/config.json'):
             self.assertEqual(ci_plan.select_pr(['README.md', path], self.metadata()), ('pr', []), path)
         self.assertEqual(ci_plan.select_pr([], self.metadata()), ('pr', []))
 
@@ -607,6 +626,16 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(self.plan('pull_request'), {
             'mode': 'pr', 'tier': 'true', 'platform': 'false', 'post_merge': 'false',
             'jobs': ci_plan.json.dumps(sorted(ci_plan.TIER))})
+
+    def test_a_narrowed_pull_request_exports_its_packages_and_required_jobs(self):
+        packages = ['lpm-env-ffi', 'lpm-http', 'lpm-integration-tests']
+        with patch.object(ci_plan, 'pull_request_plan', return_value=('pr-leaf', packages)) as select:
+            outputs = self.plan('pull_request', PR_BASE_SHA=SHA)
+        select.assert_called_once_with(SHA)
+        self.assertEqual(outputs, {
+            'mode': 'pr-leaf', 'tier': 'false', 'platform': 'false', 'post_merge': 'false',
+            'jobs': ci_plan.json.dumps(sorted(ci_plan.EXPECTED['pr-leaf'])),
+            'packages': ' '.join(packages)})
 
     def test_a_queue_entry_cancels_the_runs_of_its_dead_merge_groups(self):
         cancelled = []

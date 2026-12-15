@@ -61,7 +61,8 @@ FIRST_ATTEMPT = {
 EXPECTED = {
     'pr': TIER,
     'pr-cli': TIER - {'wiping-allocator-miri', 'engine-compatibility'},
-    'pr-leaf': frozenset({'lint', 'workspace-tests', 'wiping-allocator-miri', 'engine-compatibility'}),
+    'pr-leaf': frozenset({'lint', 'workspace-tests', 'wiping-allocator-miri', 'engine-compatibility',
+                          'macos-build-checks', 'windows-clippy'}),
     'pr-docs': frozenset({'lint'}),
     'queue': TIER | PLATFORM,
     'follow': frozenset(),
@@ -162,15 +163,18 @@ def select_pr(paths, metadata):
 
     affected = set()
     for source in sources:
-        match = re.fullmatch(r'(crates/lpm-[a-z0-9-]+)/src/.+\.rs', source)
+        # The lpm-env tests compile this file through #[path] without depending on lpm-vault.
+        if source == 'crates/lpm-vault/src/freed_memory_probe.rs':
+            return 'pr', []
+        match = re.fullmatch(r'(crates/lpm-[a-z0-9-]+|tests/(?:integration|workflows))/(?:src|tests)/.+\.rs', source)
         if not match or match[1] not in owners:
             return 'pr', []
         affected.add(owners[match[1]])
 
-    # Inventory tests read workspace sources, and workflow tests execute lpm-rs
-    # without a Cargo dependency on the CLI.
     if 'lpm-windows-bindgen' in affected:
         return 'pr', []
+    # Inventory tests read workspace sources, and workflow tests execute lpm-rs
+    # without a Cargo dependency on the CLI.
     affected.add('lpm-integration-tests')
     consumers.setdefault('lpm-cli', set()).add('lpm-workflows')
     consumers.setdefault('lpm-workflows', set()).add('lpm-cli')
@@ -179,6 +183,9 @@ def select_pr(paths, metadata):
         new = consumers.get(pending.pop(), set()) - affected
         affected.update(new)
         pending.extend(new)
+    # The production_clients tests scan all crates. Running them does not
+    # mean every consumer of lpm-http changed.
+    affected.add('lpm-http')
     if 'lpm-cli' in affected:
         if affected & {'lpm-env-ffi', 'lpm-env-companion', 'lpm-env-backup'}:
             return 'pr', []

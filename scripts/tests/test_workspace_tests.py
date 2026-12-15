@@ -25,8 +25,9 @@ class WorkspaceCommands(unittest.TestCase):
         self.assertIn('--prebuilt', run)
 
     def test_leaf_pr_runs_once_without_requiring_a_cli(self):
-        [run] = workspace.commands('pr-leaf', ['lpm-env-ffi'], 'hash:1/2')
+        build, run = workspace.commands('pr-leaf', ['lpm-env-ffi'], 'hash:1/2')
         self.assertIn('lpm-env-ffi', run)
+        self.assertEqual(build[3:-1], run[2:run.index('--no-fail-fast')])
         self.assertNotIn('--partition', run)
         self.assertNotIn('--features', run)
 

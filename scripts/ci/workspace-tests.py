@@ -2,7 +2,7 @@
 """Build and test the same Cargo selection on each Linux runner."""
 import os
 import re
-import subprocess
+import sys
 
 
 def commands(mode, packages, partition):
@@ -22,7 +22,7 @@ def commands(mode, packages, partition):
     if mode == 'pr-leaf':
         if 'lpm-cli' in packages or 'lpm-workflows' in packages:
             raise ValueError('CLI workflows require a feature-built binary')
-        return [run + selection + options]
+        return [['cargo', 'nextest', 'run', *selection, '--no-run'], run + selection + options]
     if mode == 'pr-cli' and not {'lpm-cli', 'lpm-workflows'}.issubset(packages):
         raise ValueError('Missing CLI or workflow tests')
     selection.extend(['--features', 'lpm-cli/internal-test-sigstore-mock'])
@@ -34,5 +34,6 @@ def commands(mode, packages, partition):
 
 
 if __name__ == '__main__':
-    for command in commands(os.environ['MODE'], os.environ['PACKAGES'].split(), os.environ['PARTITION']):
-        subprocess.run(command, check=True)
+    build, run = commands(os.environ['MODE'], os.environ['PACKAGES'].split(), os.environ['PARTITION'])
+    command = {'build': build, 'run': run}[sys.argv[1]]
+    os.execvp(command[0], command)
