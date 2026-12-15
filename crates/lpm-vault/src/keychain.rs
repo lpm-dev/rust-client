@@ -295,9 +295,9 @@ pub(crate) trait ProjectStorage {
         account: &str,
     ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String>;
     /// Reads multiple accounts with their claimed access in one batch when the
-    /// backend supports batched broker forwarding. When `accounts[0]` is
-    /// absent, skips any trailing personal-overrides record so runs never read
-    /// or apply overrides left without values.
+    /// backend supports batched broker forwarding. Direct backends skip
+    /// trailing personal-overrides reads when `accounts[0]` is absent so runs
+    /// never apply overrides left without values.
     fn read_batch_with_access(
         &mut self,
         accounts: &[&str],
@@ -306,21 +306,20 @@ pub(crate) trait ProjectStorage {
         let Some((&first_account, rest)) = accounts.split_first() else {
             return Ok(out);
         };
-        let first = self.read_with_access(first_account)?;
+        let first = self
+            .read_with_access(first_account)?
+            .map(|(bytes, access)| (zeroize::Zeroizing::new(bytes), access));
         let first_absent = first.is_none();
         out.push(first);
         for account in rest {
-            if first_absent
-                && matches!(
-                    CompanionAccount::parse(account),
-                    Some(CompanionAccount::Record { kind, .. })
-                        if kind == crate::companion::overrides::OVERRIDES_KIND
-                )
-            {
+            if first_absent && crate::companion::is_overrides_record_account(account) {
                 out.push(None);
                 continue;
             }
-            out.push(self.read_with_access(account)?);
+            out.push(
+                self.read_with_access(account)?
+                    .map(|(bytes, access)| (zeroize::Zeroizing::new(bytes), access)),
+            );
         }
         Ok(out)
     }
@@ -543,11 +542,7 @@ impl<S: ProjectStorage> ProjectStorage for ListedStorage<'_, S> {
             if idx > 0
                 && first_absent
                 && read.is_none()
-                && matches!(
-                    CompanionAccount::parse(account),
-                    Some(CompanionAccount::Record { kind, .. })
-                        if kind == crate::companion::overrides::OVERRIDES_KIND
-                )
+                && crate::companion::is_overrides_record_account(account)
             {
                 continue;
             }
@@ -899,7 +894,6 @@ fn apply_project_transaction_after_recovery(
     // journal so no other process can observe, discard, or roll forward an
     // in-progress transaction.
     let _journal_pin = crate::storage_transaction::enter_vault_lock_pin();
-    let gen_at_journal = crate::storage_transaction::vault_lock_release_generation();
     let mut commit_was_verified = false;
     let mut foreign_journal_present = false;
     let result = (|| {
@@ -934,13 +928,7 @@ fn apply_project_transaction_after_recovery(
         journal.state = TransactionState::Committed;
         write_journal(storage, &journal, true)?;
         commit_was_verified = true;
-        roll_forward_prepared_project_transaction(
-            storage,
-            &journal,
-            &mutations,
-            &staged_accesses,
-            gen_at_journal,
-        )
+        roll_forward_prepared_project_transaction(storage, &journal, &mutations, &staged_accesses)
     })();
 
     if let Err(error) = result {
@@ -1254,7 +1242,6 @@ fn roll_forward_prepared_project_transaction(
     journal: &TransactionJournal,
     mutations: &[ProjectStorageMutation],
     staged_accesses: &[Option<CliAccess>],
-    gen_at_journal: u64,
 ) -> Result<(), String> {
     if journal.operations.len() != mutations.len()
         || journal.operations.len() != staged_accesses.len()
@@ -1288,9 +1275,9 @@ fn roll_forward_prepared_project_transaction(
             _ => return Err("vault transaction mutation changed after preparation".to_owned()),
         }
     }
-    let verify_marker_owner =
-        crate::storage_transaction::vault_lock_release_generation() != gen_at_journal;
-    finish_project_transaction_checked(storage, journal, verify_marker_owner)
+    // Atomic add + `_journal_pin` guarantee this transaction owns the marker
+    // throughout roll-forward; recovery still verifies `transaction_id`.
+    finish_project_transaction_checked(storage, journal, false)
 }
 
 /// Replay a `committed` journal. When it changes companion records, the
@@ -5180,8 +5167,10 @@ mod tests {
                 );
 
                 // Backstop: apply_project_transaction_after_recovery refuses overwriting
-                // any existing journal.
-                write_journal(&mut storage.inner, &make_foreign(), false).unwrap();
+                // any existing journal and leaves it byte-identical.
+                let foreign = make_foreign();
+                let foreign_bytes = serde_json::to_vec(&foreign).unwrap();
+                write_journal(&mut storage.inner, &foreign, false).unwrap();
                 let err = apply_project_transaction_after_recovery(
                     &mut storage.inner,
                     vec![ProjectStorageMutation::Write {
@@ -5191,6 +5180,15 @@ mod tests {
                 )
                 .expect_err("must refuse overwriting an existing journal");
                 assert!(err.contains("refusing to overwrite"), "got: {err}");
+                assert_eq!(
+                    storage
+                        .inner
+                        .read(TRANSACTION_MARKER_ACCOUNT)
+                        .unwrap()
+                        .as_deref(),
+                    Some(foreign_bytes.as_slice()),
+                    "refused transaction must leave the foreign journal byte-identical and unrecovered"
+                );
                 Ok(())
             })
             .expect("vault transaction");
@@ -5331,7 +5329,11 @@ mod tests {
                 &mut self,
                 account: &str,
             ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String> {
-                Ok(self.read_batch_with_access(&[account])?.pop().flatten())
+                Ok(self
+                    .read_batch_with_access(&[account])?
+                    .pop()
+                    .flatten()
+                    .map(|(mut bytes, access)| (std::mem::take(&mut *bytes), access)))
             }
 
             fn read_batch_with_access(
@@ -5371,9 +5373,9 @@ mod tests {
                                     cross_class_tainted_keys,
                                 );
                             }
-                            out.push(data.map(|mut b| {
+                            out.push(data.map(|b| {
                                 (
-                                    std::mem::take(&mut *b),
+                                    b,
                                     match access {
                                         Some(crate::broker::KeychainAccessClass::Automatic) => {
                                             ClaimedAccess::Automatic

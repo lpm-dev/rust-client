@@ -584,7 +584,7 @@ enum KeychainStorageError {
 }
 
 /// Result of reading a single Keychain item together with its claimed access.
-pub(crate) type KeychainItemWithAccess = Option<(Vec<u8>, ClaimedAccess)>;
+pub(crate) type KeychainItemWithAccess = Option<(zeroize::Zeroizing<Vec<u8>>, ClaimedAccess)>;
 
 struct SecurityFrameworkBackend;
 
@@ -910,25 +910,19 @@ impl SecurityFrameworkBackend {
         if RUN_APPROVED.get() {
             let ctx = authentication_context();
             let mut out = Vec::with_capacity(accounts.len());
-            let first = Self::read_with_access_through(service, accounts[0], ctx.clone())?;
+            let first = Self::read_with_access_through(service, accounts[0], ctx.clone())?
+                .map(|(bytes, access)| (zeroize::Zeroizing::new(bytes), access));
             let first_absent = first.is_none();
             out.push(first);
             for account in &accounts[1..] {
-                if first_absent
-                    && matches!(
-                        crate::companion::account::CompanionAccount::parse(account),
-                        Some(crate::companion::account::CompanionAccount::Record { kind, .. })
-                            if kind == crate::companion::overrides::OVERRIDES_KIND
-                    )
-                {
+                if first_absent && crate::companion::is_overrides_record_account(account) {
                     out.push(None);
                     continue;
                 }
-                out.push(Self::read_with_access_through(
-                    service,
-                    account,
-                    ctx.clone(),
-                )?);
+                out.push(
+                    Self::read_with_access_through(service, account, ctx.clone())?
+                        .map(|(bytes, access)| (zeroize::Zeroizing::new(bytes), access)),
+                );
             }
             return Ok(out);
         }
@@ -951,19 +945,16 @@ impl SecurityFrameworkBackend {
                 // skip unused overrides reads to avoid an extra Keychain lookup.
                 let first_absent = first_val.is_none();
                 let mut out = Vec::with_capacity(accounts.len());
-                out.push(first_val);
+                out.push(first_val.map(|(bytes, access)| (zeroize::Zeroizing::new(bytes), access)));
                 for account in &accounts[1..] {
-                    if first_absent
-                        && matches!(
-                            crate::companion::account::CompanionAccount::parse(account),
-                            Some(crate::companion::account::CompanionAccount::Record { kind, .. })
-                                if kind == crate::companion::overrides::OVERRIDES_KIND
-                        )
-                    {
+                    if first_absent && crate::companion::is_overrides_record_account(account) {
                         out.push(None);
                         continue;
                     }
-                    out.push(Self::read_with_access(service, account)?);
+                    out.push(
+                        Self::read_with_access(service, account)?
+                            .map(|(bytes, access)| (zeroize::Zeroizing::new(bytes), access)),
+                    );
                 }
                 Ok(out)
             }
@@ -998,9 +989,9 @@ impl SecurityFrameworkBackend {
                                             projected,
                                             cross_class_tainted_keys,
                                         );
-                                        out.push(data.map(|mut bytes| {
+                                        out.push(data.map(|bytes| {
                                             (
-                                                std::mem::take(&mut *bytes),
+                                                bytes,
                                                 access.map_or(
                                                     ClaimedAccess::Contradictory,
                                                     map_broker_access,
@@ -1039,25 +1030,19 @@ impl SecurityFrameworkBackend {
                 RUN_APPROVED.set(true);
                 let ctx = authentication_context();
                 let mut out = Vec::with_capacity(accounts.len());
-                let first = Self::read_with_access_through(service, accounts[0], ctx.clone())?;
+                let first = Self::read_with_access_through(service, accounts[0], ctx.clone())?
+                    .map(|(bytes, access)| (zeroize::Zeroizing::new(bytes), access));
                 let first_absent = first.is_none();
                 out.push(first);
                 for account in &accounts[1..] {
-                    if first_absent
-                        && matches!(
-                            crate::companion::account::CompanionAccount::parse(account),
-                            Some(crate::companion::account::CompanionAccount::Record { kind, .. })
-                                if kind == crate::companion::overrides::OVERRIDES_KIND
-                        )
-                    {
+                    if first_absent && crate::companion::is_overrides_record_account(account) {
                         out.push(None);
                         continue;
                     }
-                    out.push(Self::read_with_access_through(
-                        service,
-                        account,
-                        ctx.clone(),
-                    )?);
+                    out.push(
+                        Self::read_with_access_through(service, account, ctx.clone())?
+                            .map(|(bytes, access)| (zeroize::Zeroizing::new(bytes), access)),
+                    );
                 }
                 Ok(out)
             }

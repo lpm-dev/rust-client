@@ -755,8 +755,19 @@ fn execute_batch_in_fake(
             TypedKeychainOp::ReadData {
                 account,
                 include_access,
-                ..
+                environments,
             } => {
+                if (matches!(kind, Some(AccountKind::Values)) || is_overrides)
+                    && matches!(environments, EnvironmentScope::Named(_))
+                    && !environments
+                        .required_classes(&sensitive)
+                        .is_subset(&window_classes)
+                {
+                    return batch_err(BrokerError::new(
+                        BrokerErrorCode::ScopeDenied,
+                        "requested environment is outside the approved environment classes",
+                    ));
+                }
                 let source_map = if batch.mode == RequestMode::LockedScreenCacheOnly {
                     &st.locked_screen_cache
                 } else {
@@ -1475,5 +1486,47 @@ mod tests {
             st.hello_count, 1,
             "batched cold notices must share one verified hello handshake"
         );
+    }
+
+    #[test]
+    fn single_env_read_outside_approved_window_returns_scope_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = FakeAgentState::default();
+        state.insert_item(
+            "proj-1",
+            br#"{"environments":{"default":{"DEV":"1"},"production":{"PROD":"secret"}}}"#.to_vec(),
+            KeychainAccessClass::RequireApproval,
+        );
+        state.approved_classes.insert(
+            "proj-1".to_owned(),
+            BTreeSet::from([EnvironmentClass::Development]),
+        );
+
+        let agent = FakeBrokerAgent::start(dir.path().join("single-scope.sock"), state).unwrap();
+        let mut client = test_client(&agent);
+
+        let prod_read = KeychainBatchRequest {
+            home: test_home(),
+            vault_id: "proj-1".to_owned(),
+            mode: RequestMode::Normal,
+            allowed_stage_accounts: Vec::new(),
+            operations: vec![TypedKeychainOp::ReadData {
+                account: "proj-1".to_owned(),
+                include_access: true,
+                environments: EnvironmentScope::single("production"),
+            }],
+        };
+        let err = client
+            .execute_batch(
+                &prod_read,
+                &AccountScopeContext {
+                    vault_id: "proj-1".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .expect_err(
+                "single-env read of production under dev-only window must return ScopeDenied",
+            );
+        assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
     }
 }

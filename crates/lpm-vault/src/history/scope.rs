@@ -119,7 +119,6 @@ pub(crate) fn observe_read(vault_id: &str, environments: Option<&EnvironmentMap>
 
 /// Clears a previously observed "before" snapshot for `vault_id` when a write
 /// path re-reads fresh base state after temporarily releasing the vault lock.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn reset_before(vault_id: &str) {
     SCOPE.with_borrow_mut(|scope| {
         if let Some(tracked) = scope.as_mut().and_then(|scope| scope.get_mut(vault_id)) {

@@ -267,8 +267,8 @@ struct BatchedProtectionInputs<'a> {
     values_access: Option<ClaimedAccess>,
     prot_account: &'a str,
     brokered_account: Option<&'a str>,
-    prot_read: Option<(Vec<u8>, ClaimedAccess)>,
-    brokered_read: Option<Option<(Vec<u8>, ClaimedAccess)>>,
+    prot_read: crate::macos_keychain::KeychainItemWithAccess,
+    brokered_read: Option<crate::macos_keychain::KeychainItemWithAccess>,
 }
 
 fn evaluate_batched_protection_and_brokered(
@@ -287,7 +287,6 @@ fn evaluate_batched_protection_and_brokered(
     let prot_record = match prot_read {
         None => None,
         Some((bytes, access)) => {
-            let bytes = zeroize::Zeroizing::new(bytes);
             match access {
                 ClaimedAccess::Contradictory => {
                     return Err(damaged(Damage::Access(CONTRADICTORY_PROTECTION.to_owned())));
@@ -332,7 +331,6 @@ fn evaluate_batched_protection_and_brokered(
         }
         Some(None) => crate::EffectiveBrokered::None,
         Some(Some((bytes, access))) => {
-            let bytes = zeroize::Zeroizing::new(bytes);
             if access == ClaimedAccess::Contradictory {
                 crate::EffectiveBrokered::FailClosed {
                     reason: "brokered mirror approval attributes contradict each other".to_owned(),
@@ -412,7 +410,6 @@ pub(super) fn read_values_excluding_overrides_with_protection(
     let values = match values_raw {
         None => None,
         Some((bytes, access)) => {
-            let bytes = zeroize::Zeroizing::new(bytes);
             if access == ClaimedAccess::Contradictory {
                 return Err(damaged(Damage::Access(CONTRADICTORY_VALUES.to_owned())));
             }
@@ -712,7 +709,6 @@ pub(super) fn read_for_run(
     let values = match values_raw {
         None => None,
         Some((bytes, access)) => {
-            let bytes = zeroize::Zeroizing::new(bytes);
             if access == ClaimedAccess::Contradictory {
                 return Err(damaged(Damage::Access(CONTRADICTORY_VALUES.to_owned())));
             }
@@ -755,7 +751,6 @@ pub(super) fn read_for_run(
     let record = match overrides_raw {
         None => None,
         Some((bytes, access)) => {
-            let bytes = zeroize::Zeroizing::new(bytes);
             match access {
                 ClaimedAccess::Contradictory => return Err(contradictory_record()),
                 // The values were just read under their approval, in this

@@ -354,10 +354,7 @@ fn open_and_run<T>(
         MarkerHistory::Both => return Err(HistoryError::Damaged),
         MarkerHistory::On => {}
     }
-    let Maintained { opened, .. } = {
-        let _pin = crate::storage_transaction::enter_vault_lock_pin();
-        open_maintained(store, vault_id, &mut SystemRandom)?
-    };
+    let Maintained { opened, .. } = open_maintained(store, vault_id, &mut SystemRandom)?;
     let mut read = |part: u16| read_part(store, vault_id, part);
     run(&mut Parts { read: &mut read }, &opened, values).map(Some)
 }
@@ -470,17 +467,14 @@ pub fn status(project_dir: &Path) -> Result<HistoryStatus, HistoryError> {
                         }
                         _ => {}
                     }
-                    let opened = {
-                        let _pin = crate::storage_transaction::enter_vault_lock_pin();
-                        match open_maintained(store, &vault_id, &mut SystemRandom) {
-                            Ok(Maintained { opened, .. }) => opened,
-                            Err(NotRecorded::Damaged) => return Ok(paused(Paused::Damaged)),
-                            Err(NotRecorded::NewerVersion) => {
-                                return Ok(paused(Paused::NewerVersion));
-                            }
-                            Err(other) => {
-                                return Ok(paused(Paused::Unavailable(other.to_string())));
-                            }
+                    let opened = match open_maintained(store, &vault_id, &mut SystemRandom) {
+                        Ok(Maintained { opened, .. }) => opened,
+                        Err(NotRecorded::Damaged) => return Ok(paused(Paused::Damaged)),
+                        Err(NotRecorded::NewerVersion) => {
+                            return Ok(paused(Paused::NewerVersion));
+                        }
+                        Err(other) => {
+                            return Ok(paused(Paused::Unavailable(other.to_string())));
                         }
                     };
                     let mut read = |part: u16| read_part(store, &vault_id, part);
@@ -590,8 +584,8 @@ pub fn commit_rollback(
             crate::broker::EnvironmentScope::AllProjectEnvironments,
             || {
                 let recording = super::scope::begin(&vault_id, &source);
-                crate::authorize_companion(directory, &vault_id, Operation::Write)?;
                 let gen_before = crate::storage_transaction::vault_lock_release_generation();
+                crate::authorize_companion(directory, &vault_id, Operation::Write)?;
                 let ((values, _), _pin) =
                     crate::read_all_environments_for_write_unlocked(directory, &vault_id)?;
                 if crate::storage_transaction::vault_lock_release_generation() != gen_before {
@@ -769,8 +763,8 @@ pub fn forget(
             &vault_id,
             crate::broker::EnvironmentScope::AllProjectEnvironments,
             || {
-                crate::authorize_companion(directory, &vault_id, Operation::Write)?;
                 let gen_before = crate::storage_transaction::vault_lock_release_generation();
+                crate::authorize_companion(directory, &vault_id, Operation::Write)?;
                 let ((values, _), _pin) =
                     crate::read_all_environments_for_write_unlocked(directory, &vault_id)?;
                 if crate::storage_transaction::vault_lock_release_generation() != gen_before {

@@ -215,8 +215,20 @@ fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
         std::fs::read_to_string(workspace_root().join("crates/lpm-cli/src/commands/env/local.rs"))
             .unwrap();
     assert!(
-        local_src.contains("try_get_all_environments_with_protection"),
-        "multi-env CLI views (diff / print --all / list) must use `try_get_all_environments_with_protection`"
+        local_src.contains("try_get_all_environments_with_protection_for_env"),
+        "single-env CLI views (env get / export / list) must declare single-env scope via `try_get_all_environments_with_protection_for_env`"
+    );
+
+    let vault_lib_src =
+        std::fs::read_to_string(workspace_root().join("crates/lpm-vault/src/lib.rs")).unwrap();
+    let excl_fn_start = vault_lib_src
+        .find("pub fn try_get_run_environment_excluding_overrides(")
+        .expect("try_get_run_environment_excluding_overrides exists");
+    let excl_fn_slice = &vault_lib_src[excl_fn_start..excl_fn_start + 1200];
+    assert!(
+        excl_fn_slice.contains("broker::EnvironmentScope::single(target_env)")
+            && excl_fn_slice.contains("stored.values_projected && !envs.contains_key(target_env)"),
+        "`try_get_run_environment_excluding_overrides` must scope reads to `EnvironmentScope::single` and fail closed with ScopeDenied when a projected view omits the requested environment"
     );
 
     for rel in [

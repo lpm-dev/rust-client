@@ -288,6 +288,10 @@ pub(super) fn open_maintained(
     {
         return Ok(Maintained { head, key, opened });
     }
+    // Pin `.vault-keychain.lock` only once maintenance mutations are actually
+    // needed so read-only opens never hold the lock across an initial approval
+    // prompt; `maintain_key` re-reads fresh head/key state under the pin.
+    let _pin = crate::storage_transaction::enter_vault_lock_pin();
     maintain_key(store, vault_id, random)?;
     let (head, key) = read_head_and_key(store, vault_id)?;
     let opened = Opened::open(vault_id, &head, &key).map_err(|_| NotRecorded::Damaged)?;

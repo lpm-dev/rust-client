@@ -23,6 +23,16 @@ use lifecycle::LifecycleStore;
 use marker::Marker;
 use zeroize::Zeroizing;
 
+/// Whether `account` names a project's personal-overrides companion record.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[inline]
+pub(crate) fn is_overrides_record_account(account: &str) -> bool {
+    matches!(
+        CompanionAccount::parse(account),
+        Some(CompanionAccount::Record { kind, .. }) if kind == overrides::OVERRIDES_KIND
+    )
+}
+
 /// A store of one platform's companion records.
 pub(crate) trait CompanionBackend: LifecycleStore {
     /// The companion records and staged records of `vault_id`, by name only.

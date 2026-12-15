@@ -118,8 +118,9 @@ pub(super) fn env_get(
     let (resolved_env, config) = resolve_env_from_flag(env_input, project_dir)?;
     let env_label = resolved_env.as_deref().unwrap_or("default");
 
-    let stored = lpm_vault::try_get_all_environments_with_protection(project_dir)
-        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    let stored =
+        lpm_vault::try_get_all_environments_with_protection_for_env(project_dir, env_label)
+            .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
 
     if stored.protection.is_protected() {
         let schema = config.as_ref().and_then(|c| c.env_schema.as_ref());
@@ -447,8 +448,9 @@ pub(super) fn env_export(
     let (resolved_env, config) = resolve_env_from_flag(env_input, project_dir)?;
     let env_label = resolved_env.as_deref().unwrap_or("default");
 
-    let stored = lpm_vault::try_get_all_environments_with_protection(project_dir)
-        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    let stored =
+        lpm_vault::try_get_all_environments_with_protection_for_env(project_dir, env_label)
+            .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
 
     if stored.protection.is_protected() {
         let schema = config.as_ref().and_then(|c| c.env_schema.as_ref());
@@ -673,8 +675,9 @@ pub(super) fn vars_list(
 ) -> Result<(), LpmError> {
     let env_label = env_name.unwrap_or("default");
 
-    let stored = lpm_vault::try_get_all_environments_with_protection(project_dir)
-        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    let stored =
+        lpm_vault::try_get_all_environments_with_protection_for_env(project_dir, env_label)
+            .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
 
     if stored.protection.is_protected() {
         let schema = config.and_then(|c| c.env_schema.as_ref());

@@ -216,7 +216,6 @@ pub(crate) fn clear_protected_vaults_in_scope() {
 
 /// Marks the active [`OperationScope`] as protected once the project's marker
 /// or protection record indicates secret hiding is active.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn mark_current_scope_protected(vault_id: &str) {
     note_vault_protected(vault_id);
     CURRENT_SCOPE.with_borrow_mut(|slot| {

@@ -443,26 +443,32 @@ pub(crate) fn read_all_unlocked(
     directory: &VaultStorageDirectory,
     vault_id: &str,
 ) -> Result<AllOverrides, String> {
-    crate::broker::with_operation_scope(
+    read_all_scoped_unlocked(
+        directory,
         vault_id,
         crate::broker::EnvironmentScope::AllProjectEnvironments,
-        || {
-            if crate::force_file_vault_backend() {
-                return crate::fallback::companion::read_all_overrides_unlocked(
-                    directory, vault_id,
-                );
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let _ = directory;
-                crate::keychain::overrides::read_all_unlocked(vault_id)
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                crate::fallback::companion::read_all_overrides_unlocked(directory, vault_id)
-            }
-        },
     )
+}
+
+pub(crate) fn read_all_scoped_unlocked(
+    directory: &VaultStorageDirectory,
+    vault_id: &str,
+    scope: crate::broker::EnvironmentScope,
+) -> Result<AllOverrides, String> {
+    crate::broker::with_operation_scope(vault_id, scope, || {
+        if crate::force_file_vault_backend() {
+            return crate::fallback::companion::read_all_overrides_unlocked(directory, vault_id);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = directory;
+            crate::keychain::overrides::read_all_unlocked(vault_id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            crate::fallback::companion::read_all_overrides_unlocked(directory, vault_id)
+        }
+    })
 }
 
 fn check_unlocked(
