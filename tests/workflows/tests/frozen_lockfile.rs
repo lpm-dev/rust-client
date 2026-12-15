@@ -1173,7 +1173,7 @@ fn frozen_member_install_rejects_a_drifted_member_manifest_before_any_hook() {
 }
 
 #[test]
-fn member_install_that_is_not_frozen_still_runs_its_dev_preinstall_first() {
+fn member_install_that_is_not_frozen_still_runs_its_dev_preinstall() {
     let project = workspace_with_hooked_lib();
     install_workspace_once(&project);
     write_app(&project, &[]);
@@ -1194,5 +1194,177 @@ fn member_install_that_is_not_frozen_still_runs_its_dev_preinstall_first() {
     assert!(
         project.path().join("app-dev-preinstall.marker").exists(),
         "the member's pnpm:devPreinstall runs"
+    );
+}
+
+#[test]
+fn frozen_member_install_rejects_a_drifted_linked_member_before_any_hook() {
+    let project = workspace_with_hooked_lib();
+    write_app(&project, &[]);
+    install_workspace_once(&project);
+    // app still matches lpm.lock; only lib, which app links, drifted.
+    project.write_file(
+        "packages/lib/package.json",
+        &serde_json::json!({
+            "name": "lib",
+            "version": "1.0.0",
+            "dependencies": { "left-pad": "^1.3.0" },
+            "scripts": {
+                "pnpm:devPreinstall": "node -e \"require('fs').writeFileSync('../../lib-dev-preinstall.marker', 'ran')\"",
+                "postinstall": "node -e \"require('fs').writeFileSync('../../lib-postinstall.marker', 'ran')\""
+            }
+        })
+        .to_string(),
+    );
+
+    assert_frozen_member_installs_fail_before_hooks(&project, "Frozen lockfile mismatch");
+}
+
+#[test]
+fn a_fresh_ci_member_install_with_a_linked_member_writes_both_importers() {
+    let project = workspace_with_hooked_lib();
+    write_app(&project, &[]);
+    assert!(!project.path().join("lpm.lock").exists());
+
+    let output = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .env("CI", "true")
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the member install");
+
+    assert!(
+        output.status.success(),
+        "a first install in CI writes the lockfile, though the linked member writes it first:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lockfile = std::fs::read_to_string(project.path().join("lpm.lock")).expect("read lpm.lock");
+    for importer in ["packages/app", "packages/lib"] {
+        assert!(
+            lockfile.contains(importer),
+            "{importer} is missing:\n{lockfile}"
+        );
+    }
+}
+
+#[test]
+fn frozen_member_install_rejects_a_workspace_that_fails_discovery_before_any_hook() {
+    let project = workspace_with_hooked_lib();
+    write_app(&project, &[]);
+    install_workspace_once(&project);
+    // Two members with one name: the workspace no longer discovers.
+    project.write_file(
+        "packages/lib-copy/package.json",
+        r#"{ "name": "lib", "version": "1.0.0" }"#,
+    );
+    remove_hook_markers(&project);
+
+    let output = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run the member install");
+
+    assert!(
+        !output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for marker in HOOK_MARKERS {
+        assert!(
+            !project.path().join(marker).exists(),
+            "a hook ({marker}) ran before the workspace was refused"
+        );
+    }
+}
+
+#[test]
+fn frozen_member_install_checks_again_after_its_dev_preinstall_changes_its_manifest() {
+    let project = workspace_with_hooked_lib();
+    write_app(&project, &[]);
+    install_workspace_once(&project);
+    // Scripts are not part of the locked manifest, so app still matches
+    // lpm.lock until its own pnpm:devPreinstall adds a dependency.
+    let add_dependency = "node -e \"const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.dependencies['left-pad']='^1.3.0';fs.writeFileSync('package.json',JSON.stringify(p));fs.writeFileSync('../../app-dev-preinstall.marker','ran')\"";
+    project.write_file(
+        "packages/app/package.json",
+        &serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": { "lib": "workspace:*" },
+            "scripts": { "pnpm:devPreinstall": add_dependency }
+        })
+        .to_string(),
+    );
+    remove_hook_markers(&project);
+
+    let output = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run the member install");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "the edited manifest no longer matches: {stderr}"
+    );
+    assert!(
+        project.path().join("app-dev-preinstall.marker").exists(),
+        "app's own pnpm:devPreinstall runs, as the check before it passed"
+    );
+    for marker in ["lib-dev-preinstall.marker", "lib-postinstall.marker"] {
+        assert!(
+            !project.path().join(marker).exists(),
+            "the linked member's hook ({marker}) ran after app's manifest changed: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_ci_install_of_a_package_in_a_new_member_is_refused_as_frozen() {
+    let project = workspace_with_hooked_lib();
+    install_workspace_once(&project);
+    write_app(&project, &[]);
+    let manifest = std::fs::read(project.path().join("packages/app/package.json")).unwrap();
+    let lockfile = std::fs::read(project.path().join("lpm.lock")).unwrap();
+
+    let output = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .env("CI", "true")
+        .args([
+            "install",
+            "left-pad",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run the member install");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("frozen installs do not accept package specs"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(project.path().join("packages/app/package.json")).unwrap(),
+        manifest
+    );
+    assert_eq!(
+        std::fs::read(project.path().join("lpm.lock")).unwrap(),
+        lockfile
     );
 }

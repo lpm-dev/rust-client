@@ -1818,12 +1818,42 @@ pub(super) fn validate_frozen_preflight_for_projects(
     )
 }
 
-/// Whether the workspace of the member install running here has a lockfile,
-/// its `lpm.lock` or a member's older one, which decides frozen mode as a
-/// recursive install decides it. `None` outside a member install.
-pub(super) fn active_workspace_has_lockfile() -> Option<bool> {
+/// Whether `Auto` freezes this command's installs in each workspace, by
+/// root, as the command decided before any of its installs could write the
+/// workspace's first lockfile.
+static AUTO_FROZEN_DECISIONS: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, bool>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Records, the first time this command asks for the workspace at `root`,
+/// whether `Auto` freezes its installs (`has_lockfile`), and returns the
+/// decision the command keeps: a member install that writes the workspace's
+/// first lockfile doesn't freeze the installs after it.
+pub(super) fn decide_auto_frozen(root: &Path, has_lockfile: bool) -> bool {
+    *AUTO_FROZEN_DECISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(crate::workspace_discovery_cache::canonicalize_or_original(
+            root,
+        ))
+        .or_insert(has_lockfile)
+}
+
+/// Whether `Auto` freezes the member install running here in CI: the
+/// command's decision for its workspace, or else whether the workspace had
+/// a lockfile when its transaction began, as a recursive install decides.
+/// `None` outside a member install.
+pub(super) fn active_workspace_freezes_auto() -> Option<bool> {
     ACTIVE_TARGET
-        .try_with(|target| target.coordinator.existing.is_some())
+        .try_with(|target| {
+            AUTO_FROZEN_DECISIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&crate::workspace_discovery_cache::canonicalize_or_original(
+                    &target.coordinator.root,
+                ))
+                .copied()
+                .unwrap_or_else(|| target.coordinator.existing.is_some())
+        })
         .ok()
 }
 
