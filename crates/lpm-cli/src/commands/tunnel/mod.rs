@@ -167,13 +167,20 @@ fn resolve_local_target(port: Option<u16>) -> Result<lpm_common::LocalTarget, Lp
             port,
         ));
     }
-    let sessions = lpm_runner::dev_session::discover_active_sessions()?;
-    select_active_target(&sessions)
+    let discovered = lpm_runner::dev_session::discover_active_sessions()?;
+    select_active_target(&discovered)
 }
 
 fn select_active_target(
-    sessions: &[lpm_runner::dev_session::ActiveDevSession],
+    discovered: &lpm_runner::dev_session::ActiveSessions,
 ) -> Result<lpm_common::LocalTarget, LpmError> {
+    let sessions = discovered.sessions.as_slice();
+    if !discovered.complete && sessions.len() <= 1 {
+        return Err(LpmError::Tunnel(
+            "could not verify every running `lpm dev` session, so the endpoint to share is uncertain; pass a port, for example `lpm tunnel 5173`"
+                .to_string(),
+        ));
+    }
     match sessions {
         [session] => Ok(session.target.clone()),
         [] => Err(LpmError::Tunnel(
@@ -1836,10 +1843,10 @@ fn project_inspector_state(
 }
 
 fn observer_replay_target(
-    sessions: &[lpm_runner::dev_session::ActiveDevSession],
+    discovered: &lpm_runner::dev_session::ActiveSessions,
 ) -> lpm_common::LocalTarget {
-    match sessions {
-        [session] => session.target.clone(),
+    match discovered.sessions.as_slice() {
+        [session] if discovered.complete => session.target.clone(),
         _ => lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, 0),
     }
 }
@@ -4921,15 +4928,44 @@ mod tests {
             target: lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, port),
         };
 
-        let none = select_active_target(&[]).unwrap_err();
+        let found = |sessions: Vec<_>, complete| lpm_runner::dev_session::ActiveSessions {
+            sessions,
+            complete,
+        };
+
+        let none = select_active_target(&found(vec![], true)).unwrap_err();
         assert!(none.to_string().contains("no active `lpm dev` endpoint"));
 
-        let one = select_active_target(&[session(5173)]).unwrap();
+        let one = select_active_target(&found(vec![session(5173)], true)).unwrap();
         assert_eq!(one.port, 5173);
 
-        let multiple = select_active_target(&[session(5173), session(5174)]).unwrap_err();
+        let multiple =
+            select_active_target(&found(vec![session(5173), session(5174)], true)).unwrap_err();
         assert!(multiple.to_string().contains("multiple active"));
         assert!(multiple.to_string().contains("5173, 5174"));
+    }
+
+    #[test]
+    fn an_incomplete_scan_never_picks_the_one_verified_session_to_share() {
+        let session = lpm_runner::dev_session::ActiveDevSession {
+            lpm_pid: 1,
+            owner_pid: Some(2),
+            project_dir: std::path::PathBuf::from("/project"),
+            service: None,
+            target: lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, 5173),
+        };
+        let uncertain = lpm_runner::dev_session::ActiveSessions {
+            sessions: vec![session],
+            complete: false,
+        };
+
+        let error = select_active_target(&uncertain).unwrap_err();
+
+        assert!(
+            error.to_string().contains("could not verify every running"),
+            "{error}"
+        );
+        assert_eq!(observer_replay_target(&uncertain).port, 0);
     }
 
     #[test]
@@ -4942,10 +4978,17 @@ mod tests {
             target: lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, port),
         };
 
-        assert_eq!(observer_replay_target(&[]).port, 0);
-        assert_eq!(observer_replay_target(&[session(5173)]).port, 5173);
+        let found = |sessions| lpm_runner::dev_session::ActiveSessions {
+            sessions,
+            complete: true,
+        };
+        assert_eq!(observer_replay_target(&found(vec![])).port, 0);
         assert_eq!(
-            observer_replay_target(&[session(5173), session(5174)]).port,
+            observer_replay_target(&found(vec![session(5173)])).port,
+            5173
+        );
+        assert_eq!(
+            observer_replay_target(&found(vec![session(5173), session(5174)])).port,
             0
         );
     }

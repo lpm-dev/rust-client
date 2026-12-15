@@ -223,6 +223,14 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "NamedTempFile exclusively creates a randomized sibling before persist",
     ),
     (
+        "crates/lpm-common/src/atomic_write.rs::rename_without_replacing",
+        "renames an entry to a name only when nothing is there, with renameat2 RENAME_NOREPLACE, renamex_np RENAME_EXCL or MoveFileExW without MOVEFILE_REPLACE_EXISTING, so it can never replace a newer file",
+    ),
+    (
+        "crates/lpm-runner/src/dev_session.rs::remove_record_if_unchanged_with",
+        "moves a session record aside to a fresh random hidden name in the same directory before comparing it, so a record published meanwhile is never deleted; nothing is written",
+    ),
+    (
         "crates/lpm-runner/src/dev_session.rs::commit_reversible_with_directory_sync",
         "publishes a randomized same-directory staging file installed by the shared secure writer and retains the prior record for rollback",
     ),

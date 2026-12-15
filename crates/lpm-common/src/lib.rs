@@ -66,7 +66,7 @@ pub mod volume;
 #[cfg(unix)]
 pub use atomic_write::replace_symlink_atomic;
 pub use atomic_write::{
-    AtomicWriteOptions, write_file_atomic, write_file_atomic_in_dir_with,
+    AtomicWriteOptions, rename_without_replacing, write_file_atomic, write_file_atomic_in_dir_with,
     write_file_atomic_in_dir_with_derived_name, write_file_atomic_in_dir_with_options,
     write_file_atomic_with, write_file_atomic_with_options,
 };

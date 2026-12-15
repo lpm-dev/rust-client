@@ -271,7 +271,7 @@ impl RawReadAudit {
                 "std::fs::read_to_string"
             ) | (
                 "crates/lpm-runner/src/ports.rs",
-                "parse_proc_net_tcp_file",
+                "read_proc_net_tcp",
                 "std::fs::read_to_string"
             ) | (
                 "crates/lpm-runner/src/ports.rs",

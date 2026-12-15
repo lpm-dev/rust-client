@@ -4961,7 +4961,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn remove_staged_dev_session(root: &lpm_common::LpmRoot) {
+    /// Puts a folder where the staged record was, so its commit fails: a
+    /// folder can't be renamed over the published record, and unlike a
+    /// deleted file the commit doesn't stage it again.
+    fn block_staged_dev_session(root: &lpm_common::LpmRoot) {
         let staged = fs::read_dir(root.dev_sessions_dir())
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -4971,7 +4974,8 @@ mod tests {
                     .is_some_and(|name| name.ends_with(".next"))
             })
             .expect("prepared dev session did not create a staged record");
-        fs::remove_file(staged).unwrap();
+        fs::remove_file(&staged).unwrap();
+        fs::create_dir(&staged).unwrap();
     }
 
     #[test]
@@ -5653,7 +5657,8 @@ mod tests {
                 Some(&tunnel_published),
                 Some(proxy_plan),
                 || {
-                    remove_staged_dev_session(&root);
+                    // Without its folder the record can't be staged again.
+                    fs::remove_dir_all(root.dev_sessions_dir()).unwrap();
                     Ok(())
                 },
             )
@@ -6354,14 +6359,14 @@ mod tests {
                 prepared_session,
                 Some(proxy_plan),
                 || {
-                    remove_staged_dev_session(&root);
+                    block_staged_dev_session(&root);
                     Ok(())
                 },
             )
         })
         .unwrap_err();
 
-        assert!(error.to_string().contains("No such file or directory"));
+        assert!(error.to_string().contains("Not a directory"), "{error}");
         assert_eq!(
             frontend_slot.lock().unwrap().as_ref().unwrap().child_target,
             old_target
@@ -6374,10 +6379,12 @@ mod tests {
         assert_eq!(*tunnel_target.read().unwrap(), old_target);
         let session_path = fs::read_dir(root.dev_sessions_dir())
             .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .expect("the old generation's record is gone");
         let session: lpm_runner::dev_session::ActiveDevSession =
             serde_json::from_slice(&fs::read(session_path).unwrap()).unwrap();
         assert_eq!(session.target, old_target);
