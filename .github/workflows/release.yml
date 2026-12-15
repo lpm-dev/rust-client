@@ -957,6 +957,7 @@ jobs:
             -v exact="$APPLE_KEYCHAIN_ACCESS_GROUP" \
             -v wildcard="$APPLE_TEAM_ID.*" \
             '{ value = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); if (value == exact || value == wildcard) found = 1 } END { exit(found ? 0 : 1) }'
+          "$GITHUB_WORKSPACE/scripts/ci/check-macos-ui-frameworks.sh" "$RUNNER_TEMP/lpm-rs-app-bundle"
           "$GITHUB_WORKSPACE/scripts/assemble-macos-app.sh" \
             "$RUNNER_TEMP/lpm-rs-app-bundle" \
             "$APP_BUNDLE" \

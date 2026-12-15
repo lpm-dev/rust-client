@@ -1,0 +1,2563 @@
+//! The menu bar item and its popover. Every AppKit object lives on the main
+//! thread; scans and revalidation run on a worker and come back as owned,
+//! sanitized data.
+
+use super::launch::ReadySignal;
+use super::main_queue::run_on_main;
+use super::refresh::RefreshState;
+use crate::control::{ControlServer, MenuIdentity, Operation};
+use crate::label::LabelCache;
+use crate::model::{
+    CacheBadge, LanAccess, SessionState, SessionView, Snapshot, ago, now_ms, snapshot_and_prune,
+};
+use lpm_common::LpmRoot;
+use lpm_runner::dev_session::{DevSessionId, ReadinessEvidence, TunnelAccess};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{
+    AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
+    define_class, msg_send, sel,
+};
+use objc2_app_kit::{
+    NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSBezelStyle, NSBox, NSBoxType, NSButton, NSColor, NSControlSize, NSEvent,
+    NSEventModifierFlags, NSFont, NSImage, NSLayoutAttribute, NSLineBreakMode, NSPasteboard,
+    NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSScrollView, NSScroller, NSScrollerStyle,
+    NSStackView, NSStatusBar, NSStatusItem, NSTextField, NSUserInterfaceLayoutOrientation,
+    NSVariableStatusItemLength, NSView, NSViewController, NSWorkspace,
+};
+use objc2_core_foundation::CGFloat;
+use objc2_foundation::{
+    NSArray, NSData, NSNotification, NSPoint, NSRect, NSRectEdge, NSString, NSURL,
+};
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::mpsc;
+
+const CONTENT_WIDTH: CGFloat = 400.0;
+const MAX_ROWS_HEIGHT: CGFloat = 460.0;
+/// The width of a line inside the popover's margins.
+const LINE_WIDTH: CGFloat = CONTENT_WIDTH - 32.0;
+const PASTEBOARD_STRING_TYPE: &str = "public.utf8-plain-text";
+const WAKE_NOTIFICATION: &str = "NSWorkspaceDidWakeNotification";
+
+/// Work the main thread hands the worker.
+enum WorkerRequest {
+    Refresh,
+    /// Keep the control socket reachable; off the main thread, so a home on
+    /// a mount that stops answering never stalls the menu bar.
+    KeepReachable(std::sync::Weak<crate::control::ServedControl>),
+    Resolve {
+        id: DevSessionId,
+        generation: u64,
+        then: UrlUse,
+    },
+    RevealFolder(PathBuf),
+}
+
+#[derive(Clone, Copy)]
+enum UrlUse {
+    Open,
+    Copy,
+}
+
+/// Whether a finished scan rebuilds the open popover rather than only its
+/// header: when the rows changed, or when expanded details show ages the
+/// scan just renewed.
+fn rebuilds_after_scan(finished: super::refresh::Finished, any_expanded: bool) -> bool {
+    finished.changed || any_expanded
+}
+
+/// How long a checked URL stays good to open or copy: the session can
+/// restart while the reply waits for the main thread.
+const RESOLUTION_FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// When a URL check began and how long it ran awake. `Instant` stops while
+/// the Mac sleeps, so only a clock that keeps counting can age the check.
+#[derive(Debug, Clone, Copy)]
+struct CheckedAt {
+    /// The continuous clock when the check began.
+    began: Option<std::time::Duration>,
+    /// How long the check ran by `Instant`.
+    ran: std::time::Duration,
+}
+
+impl CheckedAt {
+    /// The time since the check finished plus any sleep while it ran, by
+    /// the continuous clock at `now`; unknown counts as too old.
+    fn age(self, now: Option<std::time::Duration>) -> std::time::Duration {
+        match (self.began, now) {
+            (Some(began), Some(now)) => now.saturating_sub(began).saturating_sub(self.ran),
+            _ => std::time::Duration::MAX,
+        }
+    }
+}
+
+/// The time on a clock that keeps counting while the Mac sleeps.
+fn continuous_clock() -> Option<std::time::Duration> {
+    crate::control::monotonic_now()
+}
+
+/// `result`, unless the check behind it is older than a URL stays good.
+fn still_fresh(result: Result<String, String>, age: std::time::Duration) -> Result<String, String> {
+    if age > RESOLUTION_FRESH_FOR && result.is_ok() {
+        return Err("The session was checked too long ago. Try again.".to_string());
+    }
+    result
+}
+
+/// The note a revalidated preview leaves, and whether the list must be
+/// scanned again: only when the check failed, as the session then changed
+/// or stopped.
+fn after_resolution(
+    result: Result<String, String>,
+    then: UrlUse,
+    acted: bool,
+) -> (Option<String>, bool) {
+    match (result, then) {
+        (Ok(_), UrlUse::Open) if acted => (None, false),
+        (Ok(url), UrlUse::Open) => (Some(format!("macOS could not open {url}.")), false),
+        (Ok(url), UrlUse::Copy) if acted => (Some(format!("Copied {url}")), false),
+        (Ok(url), UrlUse::Copy) => (Some(format!("macOS could not copy {url}.")), false),
+        (Err(error), _) => (Some(lpm_common::sanitize_server_text(&error, 200)), true),
+    }
+}
+
+/// What the worker or the control socket hands back.
+enum MainMessage {
+    Snapshot(Result<Snapshot, String>),
+    /// A checked preview URL, with when the check ran.
+    Resolved(Result<String, String>, UrlUse, CheckedAt),
+    FolderChecked(Result<PathBuf, String>),
+    /// Acknowledge through the sender, then show the popover.
+    Reveal(Ticket, Option<std::time::Duration>),
+    /// Take the ticket, then quit.
+    Quit(Ticket),
+    RecordsChanged,
+    /// The LPM home the menu locked was replaced.
+    Orphaned,
+}
+
+/// What a button in the popover does, by its tag.
+enum RowAction {
+    Resolve {
+        id: DevSessionId,
+        generation: u64,
+        then: UrlUse,
+    },
+    RevealFolder(PathBuf),
+    ToggleDetails(String),
+}
+
+struct Ui {
+    status_item: Retained<NSStatusItem>,
+    popover: Retained<NSPopover>,
+    view_controller: Retained<NSViewController>,
+    /// The popover's one content view; a render replaces what it holds.
+    container: Retained<NSView>,
+    /// The header's count, updated in place while a scan runs.
+    summary: RefCell<Option<Retained<NSTextField>>>,
+    /// The footer's Refresh button, whose title follows the scan in place.
+    refresh_button: RefCell<Option<Retained<NSButton>>>,
+    /// The rows' scroll view, whose position survives a re-render.
+    scroll: RefCell<Option<Retained<NSScrollView>>>,
+}
+
+#[derive(Default)]
+struct ViewState {
+    refresh: RefreshState,
+    notice: Option<String>,
+    expanded: HashSet<String>,
+    actions: Vec<RowAction>,
+    /// Counts renders. A button's tag carries the render that made it, so a
+    /// click that lands after a re-render can't act on another session.
+    epoch: u32,
+    /// A reveal that came before the status item existed.
+    reveal_pending: bool,
+    /// When the popover last began to close.
+    closed_at: Option<std::time::Instant>,
+    phase: PopoverPhase,
+    /// A click or reveal that came while the popover was closing.
+    show_when_closed: bool,
+}
+
+/// Where the popover is, from its delegate's calls. `isShown` stays true
+/// while it animates closed, and content swapped then can leave the next
+/// popover empty in a corner of the screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PopoverPhase {
+    #[default]
+    Closed,
+    Shown,
+    Closing,
+}
+
+impl PopoverPhase {
+    /// Whether a change rebuilds the content now; otherwise the next show
+    /// does.
+    fn rebuilds(self) -> bool {
+        self == Self::Shown
+    }
+}
+
+/// What a click on the menu bar item does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Toggle {
+    Show,
+    Close,
+    /// Show the popover once its close has run.
+    ShowWhenClosed,
+    Nothing,
+}
+
+fn toggle_for(
+    phase: PopoverPhase,
+    closed_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Toggle {
+    match phase {
+        PopoverPhase::Shown => Toggle::Close,
+        _ if closed_by_this_click(closed_at, now) => Toggle::Nothing,
+        PopoverPhase::Closing => Toggle::ShowWhenClosed,
+        PopoverPhase::Closed => Toggle::Show,
+    }
+}
+
+/// A transient popover closes on the mouse-down of a click on its own menu
+/// bar item, whose action then comes on mouse-up: that click closed it and
+/// must not open it again.
+const SAME_CLICK: std::time::Duration = std::time::Duration::from_millis(300);
+
+fn closed_by_this_click(closed_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    closed_at.is_some_and(|closed_at| now.saturating_duration_since(closed_at) < SAME_CLICK)
+}
+
+/// A button tag: the render in the high half, the action in the low half.
+fn action_tag(epoch: u32, index: usize) -> isize {
+    let index = u32::try_from(index).unwrap_or(u32::MAX);
+    ((i64::from(epoch) << 32) | i64::from(index)) as isize
+}
+
+fn split_action_tag(tag: isize) -> (u32, usize) {
+    let tag = tag as i64;
+    ((tag >> 32) as u32, (tag & 0xffff_ffff) as usize)
+}
+
+pub(super) struct Ivars {
+    worker: mpsc::Sender<WorkerRequest>,
+    control: RefCell<Option<std::sync::Arc<crate::control::ServedControl>>>,
+    ready: RefCell<ReadySignal>,
+    ui: RefCell<Option<Ui>>,
+    state: RefCell<ViewState>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and Controller has
+    // no Drop implementation.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LPMSessionsMenuController"]
+    #[ivars = Ivars]
+    pub(super) struct Controller;
+
+    unsafe impl NSObjectProtocol for Controller {}
+
+    unsafe impl NSApplicationDelegate for Controller {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn application_did_finish_launching(&self, _notification: &NSNotification) {
+            self.install_status_item();
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn application_will_terminate(&self, _notification: &NSNotification) {
+            drop(self.ivars().control.borrow_mut().take());
+        }
+    }
+
+    unsafe impl NSPopoverDelegate for Controller {
+        #[unsafe(method(popoverWillShow:))]
+        fn popover_will_show(&self, _notification: &NSNotification) {
+            self.ivars().state.borrow_mut().phase = PopoverPhase::Shown;
+            self.keep_reachable();
+            self.request_refresh();
+        }
+
+        #[unsafe(method(popoverWillClose:))]
+        fn popover_will_close(&self, _notification: &NSNotification) {
+            let mut state = self.ivars().state.borrow_mut();
+            state.phase = PopoverPhase::Closing;
+            state.closed_at = Some(std::time::Instant::now());
+        }
+
+        #[unsafe(method(popoverDidClose:))]
+        fn popover_did_close(&self, _notification: &NSNotification) {
+            let show = {
+                let mut state = self.ivars().state.borrow_mut();
+                state.phase = PopoverPhase::Closed;
+                std::mem::take(&mut state.show_when_closed)
+            };
+            if show {
+                self.show_popover();
+            }
+        }
+    }
+
+    impl Controller {
+        #[unsafe(method(togglePopover:))]
+        fn toggle_popover(&self, _sender: Option<&AnyObject>) {
+            let toggle = {
+                let mut state = self.ivars().state.borrow_mut();
+                let toggle = toggle_for(state.phase, state.closed_at, std::time::Instant::now());
+                if toggle == Toggle::ShowWhenClosed {
+                    state.show_when_closed = true;
+                }
+                toggle
+            };
+            match toggle {
+                Toggle::Show => self.show_popover(),
+                Toggle::Close => self.close_popover(),
+                Toggle::ShowWhenClosed | Toggle::Nothing => {}
+            }
+        }
+
+        #[unsafe(method(refreshSessions:))]
+        fn refresh_sessions(&self, _sender: Option<&AnyObject>) {
+            self.request_refresh();
+        }
+
+        #[unsafe(method(quitMenu:))]
+        fn quit_menu(&self, _sender: Option<&AnyObject>) {
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
+
+        #[unsafe(method(rowAction:))]
+        fn row_action(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else {
+                return;
+            };
+            // SAFETY: every button that targets this action is an NSControl.
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            let (epoch, index) = split_action_tag(tag);
+            if epoch == self.ivars().state.borrow().epoch {
+                self.perform(index);
+            }
+        }
+
+        #[unsafe(method(workspaceDidWake:))]
+        fn workspace_did_wake(&self, _notification: &NSNotification) {
+            self.keep_reachable();
+            self.records_changed();
+        }
+    }
+);
+
+define_class!(
+    // SAFETY: NSView has no subclassing requirements and FlippedView has no
+    // Drop implementation.
+    #[unsafe(super(NSView, objc2_app_kit::NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LPMSessionsFlippedView"]
+    struct FlippedView;
+
+    impl FlippedView {
+        /// Origin at the top, so a scroll position is a distance from the
+        /// first row and stays on it when rows below change height.
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+define_class!(
+    // SAFETY: NSStackView has no subclassing requirements and RowSummary
+    // has no Drop implementation.
+    #[unsafe(super(NSStackView, NSView, objc2_app_kit::NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = std::cell::Cell<isize>]
+    #[name = "LPMSessionsRowSummary"]
+    struct RowSummary;
+
+    impl RowSummary {
+        /// The action a click on the summary sends, tagged as a button's.
+        #[unsafe(method(tag))]
+        fn tag(&self) -> isize {
+            self.ivars().get()
+        }
+
+        /// Its buttons keep their own clicks; anywhere else on it, its
+        /// labels included, a click is the summary's.
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            // SAFETY: NSView's hitTest: takes a point in the superview's
+            // coordinates and returns a descendant, itself or nil.
+            let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
+            match hit {
+                Some(button) if button.isKindOfClass(NSButton::class()) => Some(button),
+                Some(_) => Some(Retained::into_super(Retained::into_super(self.retain()))),
+                None => None,
+            }
+        }
+
+        /// Taken, so the mouse-up that ends the click comes here too.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            if self.mouse_inRect(point, self.bounds()) {
+                // SAFETY: with no target the action goes up the responder
+                // chain to the app delegate, the controller, whose
+                // rowAction: reads the sender's tag, which this view has.
+                unsafe {
+                    NSApplication::sharedApplication(self.mtm()).sendAction_to_from(
+                        sel!(rowAction:),
+                        None,
+                        Some(self.as_ref()),
+                    );
+                }
+            }
+        }
+    }
+);
+
+impl RowSummary {
+    /// The lines of a row a click toggles the details of, with `tag` the
+    /// toggle's action.
+    fn new(mtm: MainThreadMarker, tag: isize) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(std::cell::Cell::new(tag));
+        // SAFETY: NSStackView's initializer for a view sized by constraints.
+        let summary: Retained<Self> = unsafe { msg_send![super(this), init] };
+        summary.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+        summary.setAlignment(NSLayoutAttribute::Leading);
+        summary.setSpacing(4.0);
+        summary
+    }
+}
+
+impl FlippedView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        // SAFETY: NSView's designated initializer for a view sized by
+        // constraints.
+        unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+}
+
+thread_local! {
+    static CONTROLLER: RefCell<Option<Retained<Controller>>> = const { RefCell::new(None) };
+}
+
+fn post(message: MainMessage) {
+    run_on_main(move || {
+        CONTROLLER.with(|controller| {
+            if let Some(controller) = controller.borrow().as_ref() {
+                controller.receive(message);
+            }
+        });
+    });
+}
+
+/// Runs the menu until it quits. Returns only on a startup failure.
+pub(super) fn run(
+    mtm: MainThreadMarker,
+    root: LpmRoot,
+    server: ControlServer,
+    mut ready: ReadySignal,
+) -> i32 {
+    let app = NSApplication::sharedApplication(mtm);
+    if !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory) {
+        ready.failed("macOS refused to show a menu bar item for LPM");
+        return 1;
+    }
+    let sessions_dir = root.dev_sessions_dir();
+    let worker = spawn_worker(root);
+    let controller = Controller::new(mtm, worker, ready);
+    CONTROLLER.with(|slot| *slot.borrow_mut() = Some(controller.clone()));
+    app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+
+    let identity = MenuIdentity {
+        version: super::VERSION.to_owned(),
+        build: super::build_identity().map(str::to_owned),
+    };
+    let served = server.serve(identity, |asked: crate::control::Asked| {
+        match asked.operation {
+            Operation::Hello => {}
+            Operation::Reveal => {
+                return post_and_wait(
+                    |ticket| post(MainMessage::Reveal(ticket, asked.reply_by)),
+                    reveal_wait(asked.reply_by, continuous_clock()),
+                );
+            }
+            Operation::Quit => quit_or_exit(
+                |ticket| post(MainMessage::Quit(ticket)),
+                QUIT_WAIT,
+                || std::process::exit(0),
+            ),
+            Operation::Unknown => return Err("unsupported operation".to_string()),
+        }
+        Ok(())
+    });
+    match served {
+        Ok(served) => *controller.ivars().control.borrow_mut() = Some(std::sync::Arc::new(served)),
+        Err(error) => {
+            controller
+                .ivars()
+                .ready
+                .borrow_mut()
+                .failed(&format!("could not answer requests: {error}"));
+            return 1;
+        }
+    }
+    super::watch::watch(sessions_dir, || post(MainMessage::RecordsChanged));
+    // SAFETY: the controller implements the selector, and the observer is
+    // never removed because it lives as long as the process.
+    unsafe {
+        NSWorkspace::sharedWorkspace()
+            .notificationCenter()
+            .addObserver_selector_name_object(
+                &controller,
+                sel!(workspaceDidWake:),
+                Some(&NSString::from_str(WAKE_NOTIFICATION)),
+                None,
+            );
+    }
+    app.run();
+    0
+}
+
+/// Calls its closure when dropped while the thread panics.
+struct OnPanic<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnPanic<F> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            (self.0)();
+        }
+    }
+}
+
+/// How long a reveal request waits for the main thread to take it.
+const REVEAL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+const TICKET_PENDING: u8 = 0;
+const TICKET_TAKEN: u8 = 1;
+const TICKET_GIVEN_UP: u8 = 2;
+
+/// A request handed to the main thread, which either takes it or its
+/// waiter gives up on it, never both.
+struct Ticket {
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    woken: mpsc::Sender<()>,
+}
+
+impl Ticket {
+    /// A pending ticket, and what its taking wakes.
+    fn new() -> (Self, mpsc::Receiver<()>) {
+        let (woken, wakes) = mpsc::channel();
+        (
+            Self {
+                state: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(TICKET_PENDING)),
+                woken,
+            },
+            wakes,
+        )
+    }
+
+    /// Takes the request, unless its waiter gave up on it first.
+    fn take(&self) -> bool {
+        let taken = self
+            .state
+            .compare_exchange(
+                TICKET_PENDING,
+                TICKET_TAKEN,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok();
+        if taken {
+            let _ = self.woken.send(());
+        }
+        taken
+    }
+}
+
+/// Hands a message to the main thread through `post` and waits for it to
+/// take it: a stuck main thread must not pass for a menu that showed
+/// itself, and one that takes it as the wait ends still counts.
+fn post_and_wait(post: impl FnOnce(Ticket), wait: std::time::Duration) -> Result<(), String> {
+    let (ticket, wakes) = Ticket::new();
+    let state = std::sync::Arc::clone(&ticket.state);
+    post(ticket);
+    let _ = wakes.recv_timeout(wait);
+    match state.compare_exchange(
+        TICKET_PENDING,
+        TICKET_GIVEN_UP,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    ) {
+        Ok(_) => Err("the menu did not respond".to_string()),
+        Err(_) => Ok(()),
+    }
+}
+
+/// How long a quit waits for the main thread before the menu exits by
+/// itself: one whose main thread never takes it would keep its lock, so no
+/// command could close or replace it.
+const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Hands a quit to the main thread through `post`, and runs `exit` when the
+/// main thread doesn't take it within `wait`; it can't act on it later.
+fn quit_or_exit(post: impl FnOnce(Ticket), wait: std::time::Duration, exit: impl FnOnce()) {
+    if post_and_wait(post, wait).is_err() {
+        exit();
+    }
+}
+
+/// How long before its client stops waiting a reveal must be taken, so the
+/// reply still reaches it.
+const REPLY_MARGIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long a reveal waits for the main thread: as long as its client
+/// waits, a second without a deadline, and never longer than a client
+/// can, as the control thread answers no one else meanwhile.
+fn reveal_wait(
+    reply_by: Option<std::time::Duration>,
+    now: Option<std::time::Duration>,
+) -> std::time::Duration {
+    reply_by
+        .zip(now)
+        .map_or(REVEAL_WAIT, |(reply_by, now)| {
+            reply_by.saturating_sub(now).saturating_sub(REPLY_MARGIN)
+        })
+        .min(crate::control::IO_TIMEOUT)
+}
+
+/// Acknowledges a reveal request, and whether it may still show the menu:
+/// one taken too late for its client to hear the reply, or that the menu's
+/// own control thread stopped waiting for, was reported as unanswered, so it
+/// never shows the menu later.
+fn take_reveal(
+    ticket: &Ticket,
+    reply_by: Option<std::time::Duration>,
+    now: Option<std::time::Duration>,
+) -> bool {
+    let in_time = reply_by
+        .is_none_or(|reply_by| now.is_some_and(|now| now.saturating_add(REPLY_MARGIN) < reply_by));
+    in_time && ticket.take()
+}
+
+/// The headline and hint of an empty list. A scan that couldn't read every
+/// record never says that nothing runs; the warning below it says why.
+fn empty_list_text(complete: bool) -> (&'static str, Option<&'static str>) {
+    if complete {
+        (
+            "No lpm dev sessions are running.",
+            Some(
+                "Run lpm dev in a project and it appears here. Closing this menu leaves every dev server running.",
+            ),
+        )
+    } else {
+        ("No lpm dev session could be listed.", None)
+    }
+}
+
+/// Keeps the menu's control socket reachable, and the message that quits
+/// the menu once its LPM home was replaced. Nothing once the menu let go
+/// of its control.
+fn keep_reachable_off_main(
+    control: &std::sync::Weak<crate::control::ServedControl>,
+) -> Option<MainMessage> {
+    let control = control.upgrade()?;
+    match control.keep_reachable() {
+        Ok(crate::control::Reachability::Orphaned) => Some(MainMessage::Orphaned),
+        Ok(crate::control::Reachability::Rebound) => {
+            tracing::debug!("bound the Sessions control socket again");
+            None
+        }
+        Ok(crate::control::Reachability::Bound) => None,
+        Err(error) => {
+            tracing::debug!(%error, "could not bind the Sessions control socket again");
+            None
+        }
+    }
+}
+
+/// Runs a worker's `body` on its channel, and when it panics closes the
+/// channel before `report` runs, so once the menu hears the worker stopped,
+/// no request it sends can reach it.
+fn run_guarded<R>(
+    receiver: mpsc::Receiver<R>,
+    report: impl FnMut(),
+    body: impl FnOnce(&mpsc::Receiver<R>),
+) {
+    let _reports_a_panic = OnPanic(report);
+    // Declared after the guard, so it drops first.
+    let receiver = receiver;
+    body(&receiver);
+}
+
+fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
+    let (sender, receiver) = mpsc::channel::<WorkerRequest>();
+    let spawned = std::thread::Builder::new()
+        .name("lpm-sessions-worker".to_string())
+        .spawn(move || {
+            // A refresh in progress would otherwise wait for an answer that
+            // never comes; later requests then find the worker gone.
+            let report = || {
+                post(MainMessage::Snapshot(Err(
+                    "The background scan stopped.".to_string()
+                )));
+            };
+            run_guarded(receiver, report, |receiver| {
+                let mut labels = LabelCache::default();
+                let mut pending = std::collections::VecDeque::new();
+                while let Some(request) = pending.pop_front().or_else(|| receiver.recv().ok()) {
+                    match request {
+                        WorkerRequest::Refresh => {
+                            // Several refresh requests queued while one ran are one.
+                            while let Ok(next) = receiver.try_recv() {
+                                if !matches!(next, WorkerRequest::Refresh) {
+                                    pending.push_back(next);
+                                }
+                            }
+                            // Records of exited LPM processes go, so they can't
+                            // pile up toward the scan's limit when only the menu
+                            // looks; a replaced record is never removed.
+                            let scanned = snapshot_and_prune(&root, &mut labels);
+                            if let Ok(snapshot) = &scanned {
+                                let current: HashSet<&std::path::Path> = snapshot
+                                    .sessions
+                                    .iter()
+                                    .map(|session| session.project_dir.as_path())
+                                    .collect();
+                                labels.retain(|project| current.contains(project));
+                            }
+                            post(MainMessage::Snapshot(
+                                scanned.map_err(|error| error.to_string()),
+                            ));
+                        }
+                        WorkerRequest::Resolve {
+                            id,
+                            generation,
+                            then,
+                        } => {
+                            let began = continuous_clock();
+                            let started = std::time::Instant::now();
+                            let resolved = crate::open::resolve_exact(&root, &id, generation);
+                            post(MainMessage::Resolved(
+                                resolved,
+                                then,
+                                CheckedAt {
+                                    began,
+                                    ran: started.elapsed(),
+                                },
+                            ));
+                        }
+                        WorkerRequest::KeepReachable(control) => {
+                            if let Some(message) = keep_reachable_off_main(&control) {
+                                post(message);
+                            }
+                        }
+                        WorkerRequest::RevealFolder(path) => {
+                            let checked = if path.is_dir() {
+                                Ok(path)
+                            } else {
+                                Err("The checkout folder no longer exists.".to_string())
+                            };
+                            post(MainMessage::FolderChecked(checked));
+                        }
+                    }
+                }
+            });
+        });
+    if spawned.is_err() {
+        tracing::error!("could not start the Sessions worker thread");
+    }
+    sender
+}
+
+impl Controller {
+    fn new(
+        mtm: MainThreadMarker,
+        worker: mpsc::Sender<WorkerRequest>,
+        ready: ReadySignal,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars {
+            worker,
+            control: RefCell::new(None),
+            ready: RefCell::new(ready),
+            ui: RefCell::new(None),
+            state: RefCell::new(ViewState::default()),
+        });
+        // SAFETY: NSObject's designated initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn install_status_item(&self) {
+        let mtm = self.mtm();
+        let status_item =
+            NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        let Some(button) = status_item.button(mtm) else {
+            self.ivars()
+                .ready
+                .borrow_mut()
+                .failed("macOS gave the menu bar item no button");
+            NSApplication::sharedApplication(mtm).terminate(None);
+            return;
+        };
+        match menu_icon().or_else(|| symbol("square.stack.3d.up", "LPM Sessions")) {
+            Some(image) => {
+                image.setTemplate(true);
+                button.setImage(Some(&image));
+            }
+            None => button.setTitle(&NSString::from_str("LPM")),
+        }
+        button.setToolTip(Some(&NSString::from_str("LPM Sessions")));
+        button.setAccessibilityLabel(Some(&NSString::from_str("LPM Sessions")));
+        // SAFETY: the controller implements the selector and outlives the item.
+        unsafe {
+            button.setTarget(Some(self));
+            button.setAction(Some(sel!(togglePopover:)));
+        }
+
+        let popover = NSPopover::new(mtm);
+        popover.setBehavior(NSPopoverBehavior::Transient);
+        popover.setAnimates(true);
+        popover.setDelegate(Some(ProtocolObject::from_ref(self)));
+        let view_controller = NSViewController::new(mtm);
+        // Set once: a view controller's view replaced while the popover is
+        // on screen makes it vanish and come back at the new size.
+        let container = NSView::new(mtm);
+        view_controller.setView(&container);
+        popover.setContentViewController(Some(&view_controller));
+        *self.ivars().ui.borrow_mut() = Some(Ui {
+            status_item,
+            popover,
+            view_controller,
+            container,
+            summary: RefCell::new(None),
+            refresh_button: RefCell::new(None),
+            scroll: RefCell::new(None),
+        });
+        self.ivars().ready.borrow_mut().ready();
+        if std::mem::take(&mut self.ivars().state.borrow_mut().reveal_pending) {
+            self.show_popover();
+        }
+    }
+
+    fn popover_shown(&self) -> bool {
+        self.ivars().state.borrow().phase == PopoverPhase::Shown
+    }
+
+    fn show_popover(&self) {
+        let mtm = self.mtm();
+        self.ivars().state.borrow_mut().notice = None;
+        self.rebuild();
+        let ui = self.ivars().ui.borrow();
+        let Some(ui) = ui.as_ref() else {
+            return;
+        };
+        let Some(button) = ui.status_item.button(mtm) else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        // SAFETY: respondsToSelector: is defined on every NSObject.
+        let can_activate: bool = unsafe { msg_send![&*app, respondsToSelector: sel!(activate)] };
+        if can_activate {
+            app.activate();
+        }
+        if !app.isActive() {
+            // A reveal from the terminal comes with no click, and from macOS
+            // 14 activate() only asks; the popover still needs the keyboard.
+            #[allow(
+                deprecated,
+                reason = "the cooperative activate() can't take focus here"
+            )]
+            app.activateIgnoringOtherApps(true);
+        }
+        ui.popover.showRelativeToRect_ofView_preferredEdge(
+            button.bounds(),
+            &button,
+            NSRectEdge::MinY,
+        );
+        if let Some(window) = ui.view_controller.view().window() {
+            window.makeKeyWindow();
+        }
+    }
+
+    fn close_popover(&self) {
+        if let Some(ui) = self.ivars().ui.borrow().as_ref() {
+            ui.popover.close();
+        }
+    }
+
+    fn request_refresh(&self) {
+        let start = self.ivars().state.borrow_mut().refresh.request();
+        if start {
+            self.start_scan();
+        }
+        self.update_summary();
+    }
+
+    fn start_scan(&self) {
+        if self.ivars().worker.send(WorkerRequest::Refresh).is_err() {
+            self.ivars()
+                .state
+                .borrow_mut()
+                .refresh
+                .finished(Err("The background scan stopped.".to_string()));
+            self.render();
+        }
+    }
+
+    fn records_changed(&self) {
+        self.keep_reachable();
+        self.ivars().state.borrow_mut().refresh.changed();
+        // A closed popover scans and renders when it next opens.
+        if self.popover_shown() {
+            self.request_refresh();
+        }
+    }
+
+    /// Has the worker bind the control socket again if its file went away,
+    /// so commands can still reach this menu, and quit the menu once its
+    /// LPM home was replaced, which a menu started since may own.
+    fn keep_reachable(&self) {
+        let control = self
+            .ivars()
+            .control
+            .borrow()
+            .as_ref()
+            .map(std::sync::Arc::downgrade);
+        if let Some(control) = control {
+            let _ = self
+                .ivars()
+                .worker
+                .send(WorkerRequest::KeepReachable(control));
+        }
+    }
+
+    /// Refreshes the header's count without rebuilding the rows.
+    fn update_summary(&self) {
+        let ui = self.ivars().ui.borrow();
+        let Some(ui) = ui.as_ref() else {
+            return;
+        };
+        let state = self.ivars().state.borrow();
+        if let Some(summary) = ui.summary.borrow().as_ref() {
+            summary.setStringValue(&NSString::from_str(&summary_text(&state)));
+        }
+        if let Some(button) = ui.refresh_button.borrow().as_ref() {
+            button.setTitle(&NSString::from_str(refresh_title(&state)));
+        }
+    }
+
+    fn receive(&self, message: MainMessage) {
+        match message {
+            MainMessage::Snapshot(result) => {
+                let finished = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    let finished = state.refresh.finished(
+                        result.map_err(|error| lpm_common::sanitize_server_text(&error, 200)),
+                    );
+                    let ViewState {
+                        refresh, expanded, ..
+                    } = &mut *state;
+                    if let Some(snapshot) = refresh.snapshot.as_ref()
+                        && !expanded.is_empty()
+                    {
+                        let current: HashSet<String> =
+                            snapshot.sessions.iter().map(session_key).collect();
+                        expanded.retain(|key| current.contains(key));
+                    }
+                    finished
+                };
+                // A closed popover is built when it next opens.
+                if self.popover_shown() {
+                    let expanded = !self.ivars().state.borrow().expanded.is_empty();
+                    if rebuilds_after_scan(finished, expanded) {
+                        self.render();
+                    } else {
+                        self.update_summary();
+                    }
+                }
+                if finished.rescan {
+                    self.start_scan();
+                }
+            }
+            MainMessage::Resolved(result, then, checked) => {
+                let result = still_fresh(result, checked.age(continuous_clock()));
+                let acted = match (&result, then) {
+                    (Ok(url), UrlUse::Open) => open_url(url),
+                    (Ok(url), UrlUse::Copy) => copy_text(url),
+                    (Err(_), _) => false,
+                };
+                let (notice, rescan) = after_resolution(result, then, acted);
+                let notice_changed = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    let changed = state.notice != notice;
+                    state.notice = notice;
+                    changed
+                };
+                if rescan {
+                    self.request_refresh();
+                }
+                if notice_changed && self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::FolderChecked(Ok(path)) => reveal_in_finder(&path),
+            MainMessage::FolderChecked(Err(error)) => {
+                self.ivars().state.borrow_mut().notice = Some(error);
+                if self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::Reveal(ticket, reply_by) => {
+                if take_reveal(&ticket, reply_by, continuous_clock()) {
+                    let phase = self.ivars().state.borrow().phase;
+                    if self.ivars().ui.borrow().is_none() {
+                        self.ivars().state.borrow_mut().reveal_pending = true;
+                    } else if phase == PopoverPhase::Closing {
+                        self.ivars().state.borrow_mut().show_when_closed = true;
+                    } else if phase == PopoverPhase::Closed {
+                        self.show_popover();
+                    }
+                }
+            }
+            MainMessage::Quit(ticket) => {
+                if ticket.take() {
+                    NSApplication::sharedApplication(self.mtm()).terminate(None);
+                }
+            }
+            MainMessage::RecordsChanged => self.records_changed(),
+            MainMessage::Orphaned => {
+                NSApplication::sharedApplication(self.mtm()).terminate(None);
+            }
+        }
+    }
+
+    fn perform(&self, index: usize) {
+        let action = {
+            let state = self.ivars().state.borrow();
+            match state.actions.get(index) {
+                Some(RowAction::Resolve {
+                    id,
+                    generation,
+                    then,
+                }) => RowAction::Resolve {
+                    id: id.clone(),
+                    generation: *generation,
+                    then: *then,
+                },
+                Some(RowAction::RevealFolder(path)) => RowAction::RevealFolder(path.clone()),
+                Some(RowAction::ToggleDetails(key)) => RowAction::ToggleDetails(key.clone()),
+                None => return,
+            }
+        };
+        match action {
+            RowAction::Resolve {
+                id,
+                generation,
+                then,
+            } => {
+                let sent = self.ivars().worker.send(WorkerRequest::Resolve {
+                    id,
+                    generation,
+                    then,
+                });
+                if sent.is_err() {
+                    self.ivars().state.borrow_mut().notice =
+                        Some("The background scan stopped.".to_string());
+                    self.render();
+                }
+            }
+            RowAction::RevealFolder(path) => {
+                if self
+                    .ivars()
+                    .worker
+                    .send(WorkerRequest::RevealFolder(path))
+                    .is_err()
+                {
+                    self.ivars().state.borrow_mut().notice =
+                        Some("The background scan stopped.".to_string());
+                    self.render();
+                }
+            }
+            RowAction::ToggleDetails(key) => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if !state.expanded.remove(&key) {
+                        state.expanded.insert(key);
+                    }
+                }
+                self.render();
+            }
+        }
+    }
+
+    /// Rebuilds the popover's content if it is on screen; a closed or
+    /// closing one is rebuilt when it next shows.
+    fn render(&self) {
+        let rebuilds = self.ivars().state.borrow().phase.rebuilds();
+        if rebuilds {
+            self.rebuild();
+        }
+    }
+
+    fn rebuild(&self) {
+        let mtm = self.mtm();
+        let ui = self.ivars().ui.borrow();
+        let Some(ui) = ui.as_ref() else {
+            return;
+        };
+        let mut state = self.ivars().state.borrow_mut();
+        state.actions.clear();
+        state.epoch = state.epoch.wrapping_add(1);
+        let scrolled_to = ui
+            .scroll
+            .borrow()
+            .as_ref()
+            .map(|scroll| scroll.contentView().bounds().origin);
+        let mut builder = ViewBuilder {
+            mtm,
+            target: self,
+            actions: Vec::new(),
+            epoch: state.epoch,
+            summary: None,
+            refresh_button: None,
+            scroll: None,
+            scroller_style: NSScroller::preferredScrollerStyle(mtm),
+            row_width: LINE_WIDTH,
+        };
+        let content = builder.content(&state);
+        state.actions = std::mem::take(&mut builder.actions);
+        // Released before AppKit runs anything that may call back into the
+        // controller, which borrows the state again.
+        drop(state);
+        content.layoutSubtreeIfNeeded();
+        let size = content.fittingSize();
+        content.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), size));
+        let previous = ui.container.subviews();
+        for index in 0..previous.count() {
+            previous.objectAtIndex(index).removeFromSuperview();
+        }
+        ui.container.addSubview(&content);
+        ui.container.setFrameSize(size);
+        // At once: an animated resize slides the popover and clips the new
+        // content while it runs.
+        let animates = ui.popover.animates();
+        ui.popover.setAnimates(false);
+        ui.popover.setContentSize(size);
+        ui.popover.setAnimates(animates);
+        if let (Some(scroll), Some(mut origin)) = (builder.scroll.as_ref(), scrolled_to) {
+            // The resize can invalidate the layout the clamp reads; a clean
+            // layout makes this a no-op.
+            content.layoutSubtreeIfNeeded();
+            let clip = scroll.contentView();
+            // Rows that got shorter or went away can't leave a gap below the
+            // last one.
+            let document_height = scroll
+                .documentView()
+                .map_or(0.0, |document| document.frame().size.height);
+            let bottom = (document_height - clip.bounds().size.height).max(0.0);
+            origin.y = origin.y.clamp(0.0, bottom);
+            clip.scrollToPoint(origin);
+            scroll.reflectScrolledClipView(&clip);
+        }
+        *ui.summary.borrow_mut() = builder.summary;
+        *ui.refresh_button.borrow_mut() = builder.refresh_button;
+        *ui.scroll.borrow_mut() = builder.scroll;
+    }
+}
+
+/// Builds the popover's views for one state. Buttons carry the index of
+/// their action in `actions`.
+struct ViewBuilder<'a> {
+    mtm: MainThreadMarker,
+    target: &'a Controller,
+    actions: Vec<RowAction>,
+    epoch: u32,
+    summary: Option<Retained<NSTextField>>,
+    refresh_button: Option<Retained<NSButton>>,
+    scroll: Option<Retained<NSScrollView>>,
+    /// How a scrolling list shows its scroller: an always-shown one takes
+    /// its width from the rows.
+    scroller_style: NSScrollerStyle,
+    /// The width the session rows are built to.
+    row_width: CGFloat,
+}
+
+impl ViewBuilder<'_> {
+    fn content(&mut self, state: &ViewState) -> Retained<NSStackView> {
+        let root = vertical(self.mtm, 10.0);
+        root.setEdgeInsets(objc2_foundation::NSEdgeInsets {
+            top: 14.0,
+            left: 16.0,
+            bottom: 12.0,
+            right: 16.0,
+        });
+        root.setTranslatesAutoresizingMaskIntoConstraints(false);
+        root.widthAnchor()
+            .constraintEqualToConstant(CONTENT_WIDTH)
+            .setActive(true);
+
+        root.addArrangedSubview(&self.header(state));
+        root.addArrangedSubview(&separator(self.mtm, LINE_WIDTH));
+        if let Some(notice) = state.notice.as_deref() {
+            root.addArrangedSubview(&wrapping(self.mtm, notice, Tone::Secondary));
+        }
+        if let Some(error) = state.refresh.error.as_deref() {
+            let text = if state.refresh.snapshot.is_some() {
+                format!("Couldn't refresh; showing the last scan. {error}")
+            } else {
+                format!("Couldn't read the sessions. {error}")
+            };
+            root.addArrangedSubview(&wrapping(self.mtm, &text, Tone::Warning));
+        }
+        match state.refresh.snapshot.as_ref() {
+            None => {
+                root.addArrangedSubview(&label(self.mtm, "Checking sessions…", Tone::Secondary));
+            }
+            Some(snapshot) if snapshot.sessions.is_empty() => {
+                let (headline, hint) = empty_list_text(snapshot.discovery.complete());
+                root.addArrangedSubview(&label(self.mtm, headline, Tone::Primary));
+                if let Some(hint) = hint {
+                    root.addArrangedSubview(&wrapping(self.mtm, hint, Tone::Secondary));
+                }
+            }
+            Some(snapshot) => {
+                let actions_before = self.actions.len();
+                let mut rows = self.rows(snapshot, state);
+                // Narrower rows are only ever taller, so this decides for both.
+                let scrolls = taller_than_the_list(&rows);
+                if scrolls && self.scroller_style == NSScrollerStyle::Legacy {
+                    // Built again narrower, so the scroller fits beside them.
+                    self.actions.truncate(actions_before);
+                    self.row_width = LINE_WIDTH
+                        - NSScroller::scrollerWidthForControlSize_scrollerStyle(
+                            NSControlSize::Regular,
+                            NSScrollerStyle::Legacy,
+                            self.mtm,
+                        );
+                    rows = self.rows(snapshot, state);
+                }
+                root.addArrangedSubview(&self.scrolling(&rows, scrolls));
+            }
+        }
+        if state
+            .refresh
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.discovery.complete())
+        {
+            root.addArrangedSubview(&wrapping(
+                self.mtm,
+                "Some session records could not be checked, so this list may be incomplete. Run lpm sessions list for details.",
+                Tone::Warning,
+            ));
+        }
+        root.addArrangedSubview(&separator(self.mtm, LINE_WIDTH));
+        root.addArrangedSubview(&self.footer(state));
+        root
+    }
+
+    fn header(&mut self, state: &ViewState) -> Retained<NSStackView> {
+        let title = label(self.mtm, "LPM Sessions", Tone::Title);
+        let summary_label = label(self.mtm, &summary_text(state), Tone::Secondary);
+        self.summary = Some(summary_label.clone());
+        let version = label(self.mtm, &format!("v{}", super::VERSION), Tone::Secondary);
+        full_width(horizontal(
+            self.mtm,
+            8.0,
+            &[&title, &summary_label, &spacer(self.mtm), &version],
+        ))
+    }
+
+    fn rows(&mut self, snapshot: &Snapshot, state: &ViewState) -> Retained<NSStackView> {
+        let rows = vertical(self.mtm, 12.0);
+        let cache_badge_rows = snapshot.cache_badge_rows();
+        for (index, (session, shows_cache)) in
+            snapshot.sessions.iter().zip(cache_badge_rows).enumerate()
+        {
+            if index > 0 {
+                rows.addArrangedSubview(&separator(self.mtm, self.row_width));
+            }
+            rows.addArrangedSubview(&self.row(
+                session,
+                shows_cache,
+                snapshot.observed_at_ms,
+                state,
+            ));
+        }
+        rows
+    }
+
+    fn row(
+        &mut self,
+        session: &SessionView,
+        shows_cache: bool,
+        observed_at_ms: u64,
+        state: &ViewState,
+    ) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let mut title = session.title();
+        if let Some(service) = &session.service {
+            title.push_str(" · ");
+            title.push_str(service);
+        }
+        let key = session_key(session);
+        let expanded = state.expanded.contains(&key);
+        let row = vertical(mtm, 4.0);
+
+        let state_text = format!("● {}", session.state.label());
+        let state_label = label(
+            mtm,
+            &state_text,
+            match session.state {
+                SessionState::Ready => Tone::Positive,
+                SessionState::NotListening | SessionState::Unverified => Tone::Warning,
+            },
+        );
+        let mut heading = session.project.name.clone();
+        if let Some(service) = session
+            .service
+            .as_deref()
+            .filter(|service| *service != session.project.name)
+        {
+            heading.push_str(" · ");
+            heading.push_str(service);
+        }
+        // Texts give way to the badges and buttons, the branch first and
+        // the name last, since the folder may be all that tells two rows
+        // apart.
+        let name = label(mtm, &heading, Tone::Strong);
+        gives_way(&name, NAME_GIVES_WAY);
+        let mut first: Vec<Retained<NSView>> = vec![as_view(&name)];
+        if let Some(branch) = &session.project.branch {
+            let branch = label(mtm, &format!("⎇ {}", branch.display()), Tone::Secondary);
+            gives_way(&branch, BRANCH_GIVES_WAY);
+            first.push(as_view(&branch));
+        }
+        if let Some(folder) = session.shown_folder() {
+            let folder = label(mtm, &format!("({folder})"), Tone::Secondary);
+            gives_way(&folder, FOLDER_GIVES_WAY);
+            first.push(as_view(&folder));
+        }
+        let disclosure = self.icon_button(
+            if expanded {
+                "chevron.down"
+            } else {
+                "chevron.right"
+            },
+            &format!(
+                "{} details for {}",
+                if expanded { "Hide" } else { "Show" },
+                title
+            ),
+            RowAction::ToggleDetails(key.clone()),
+        );
+        first.push(as_view(&disclosure));
+        first.push(spacer(mtm));
+        if let Some(tunnel) = &session.tunnel {
+            let domain = tunnel.domain.as_deref().unwrap_or("an unreadable domain");
+            let (text, symbol_name, description) = match tunnel.access {
+                TunnelAccess::Protected => (
+                    "Protected",
+                    "lock.fill",
+                    format!("Tunnel at {domain} that needs its access token"),
+                ),
+                TunnelAccess::Public => (
+                    "Public",
+                    "globe",
+                    format!("Public tunnel at {domain} that anyone can open"),
+                ),
+                TunnelAccess::Unknown => (
+                    "Tunnel",
+                    "network",
+                    format!("Tunnel at {domain}, with access this LPM version can't describe"),
+                ),
+            };
+            let pill = self.pill(text, &description, RowAction::ToggleDetails(key.clone()));
+            if let Some(image) = symbol(symbol_name, text) {
+                image.setTemplate(true);
+                pill.setImage(Some(&image));
+                pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+            }
+            first.push(as_view(&pill));
+        }
+        if session.verified_preview().is_some()
+            && let (Some(id), Some(generation)) = (session.id.clone(), session.generation)
+        {
+            let open = self.icon_button(
+                "arrow.up.forward.square",
+                &format!("Open the preview of {title}"),
+                RowAction::Resolve {
+                    id: id.clone(),
+                    generation,
+                    then: UrlUse::Open,
+                },
+            );
+            let copy = self.icon_button(
+                "doc.on.doc",
+                &format!("Copy the preview URL of {title}"),
+                RowAction::Resolve {
+                    id,
+                    generation,
+                    then: UrlUse::Copy,
+                },
+            );
+            first.push(as_view(&open));
+            first.push(as_view(&copy));
+        }
+        let reveal = self.icon_button(
+            "folder",
+            &format!("Show the checkout folder of {title}"),
+            RowAction::RevealFolder(session.project_dir.clone()),
+        );
+        first.push(as_view(&reveal));
+        let first_refs: Vec<&NSView> = first.iter().map(|view| &**view).collect();
+        let summary = RowSummary::new(mtm, self.register(RowAction::ToggleDetails(key.clone())));
+        summary.addArrangedSubview(&fixed_width(
+            horizontal(mtm, 6.0, &first_refs),
+            self.row_width,
+        ));
+
+        let address = label(mtm, &session.address_line(), Tone::Secondary);
+        gives_way(&address, ADDRESS_GIVES_WAY);
+        holds(&state_label);
+        let mut second: Vec<Retained<NSView>> = vec![as_view(&state_label), as_view(&address)];
+        for badge in row_badges(session, shows_cache).into_iter().take(2) {
+            let pill = self.pill(
+                &badge.text,
+                &badge.description,
+                RowAction::ToggleDetails(key.clone()),
+            );
+            second.push(as_view(&pill));
+        }
+        let second_refs: Vec<&NSView> = second.iter().map(|view| &**view).collect();
+        summary.addArrangedSubview(&fixed_width(
+            horizontal(mtm, 6.0, &second_refs),
+            self.row_width,
+        ));
+        row.addArrangedSubview(&summary);
+
+        if expanded {
+            let details = vertical(mtm, 3.0);
+            for line in detail_lines(session, observed_at_ms) {
+                details.addArrangedSubview(&wrapping_to(
+                    mtm,
+                    &line,
+                    Tone::Secondary,
+                    self.row_width,
+                ));
+            }
+            row.addArrangedSubview(&details);
+        }
+        row
+    }
+
+    fn scrolling(&mut self, rows: &NSStackView, scrolls: bool) -> Retained<NSView> {
+        if !scrolls {
+            return as_view(rows);
+        }
+        let scroll = NSScrollView::new(self.mtm);
+        scroll.setScrollerStyle(self.scroller_style);
+        scroll.setHasVerticalScroller(true);
+        scroll.setDrawsBackground(false);
+        scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let document = FlippedView::new(self.mtm);
+        document.setTranslatesAutoresizingMaskIntoConstraints(false);
+        rows.setTranslatesAutoresizingMaskIntoConstraints(false);
+        document.addSubview(rows);
+        for (row_edge, document_edge) in [
+            (rows.leadingAnchor(), document.leadingAnchor()),
+            (rows.trailingAnchor(), document.trailingAnchor()),
+        ] {
+            row_edge
+                .constraintEqualToAnchor(&document_edge)
+                .setActive(true);
+        }
+        rows.topAnchor()
+            .constraintEqualToAnchor(&document.topAnchor())
+            .setActive(true);
+        rows.bottomAnchor()
+            .constraintEqualToAnchor(&document.bottomAnchor())
+            .setActive(true);
+        scroll.setDocumentView(Some(&document));
+        let clip = scroll.contentView();
+        document
+            .leadingAnchor()
+            .constraintEqualToAnchor(&clip.leadingAnchor())
+            .setActive(true);
+        document
+            .trailingAnchor()
+            .constraintEqualToAnchor(&clip.trailingAnchor())
+            .setActive(true);
+        document
+            .topAnchor()
+            .constraintEqualToAnchor(&clip.topAnchor())
+            .setActive(true);
+        scroll
+            .heightAnchor()
+            .constraintEqualToConstant(MAX_ROWS_HEIGHT)
+            .setActive(true);
+        scroll
+            .widthAnchor()
+            .constraintEqualToConstant(LINE_WIDTH)
+            .setActive(true);
+        let view = as_view(&scroll);
+        self.scroll = Some(scroll);
+        view
+    }
+
+    fn footer(&mut self, state: &ViewState) -> Retained<NSStackView> {
+        let refresh = self.text_button(refresh_title(state), sel!(refreshSessions:), "r");
+        self.refresh_button = Some(refresh.clone());
+        let quit = self.text_button("Quit Sessions", sel!(quitMenu:), "q");
+        full_width(horizontal(
+            self.mtm,
+            8.0,
+            &[&refresh, &spacer(self.mtm), &quit],
+        ))
+    }
+
+    fn register(&mut self, action: RowAction) -> isize {
+        self.actions.push(action);
+        action_tag(self.epoch, self.actions.len() - 1)
+    }
+
+    fn icon_button(
+        &mut self,
+        symbol_name: &str,
+        description: &str,
+        action: RowAction,
+    ) -> Retained<NSButton> {
+        let tag = self.register(action);
+        let button = match symbol(symbol_name, description) {
+            // SAFETY: the target implements rowAction: and outlives the button.
+            Some(image) => unsafe {
+                NSButton::buttonWithImage_target_action(
+                    &image,
+                    Some(self.target),
+                    Some(sel!(rowAction:)),
+                    self.mtm,
+                )
+            },
+            // SAFETY: as above.
+            None => unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str(description),
+                    Some(self.target),
+                    Some(sel!(rowAction:)),
+                    self.mtm,
+                )
+            },
+        };
+        button.setBordered(false);
+        button.setTag(tag);
+        button.setToolTip(Some(&NSString::from_str(description)));
+        button.setAccessibilityLabel(Some(&NSString::from_str(description)));
+        holds(&button);
+        button
+    }
+
+    fn pill(&mut self, text: &str, description: &str, action: RowAction) -> Retained<NSButton> {
+        let tag = self.register(action);
+        // SAFETY: the target implements rowAction: and outlives the button.
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str(text),
+                Some(self.target),
+                Some(sel!(rowAction:)),
+                self.mtm,
+            )
+        };
+        button.setBezelStyle(NSBezelStyle::Badge);
+        button.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        button.setTag(tag);
+        holds(&button);
+        button.setToolTip(Some(&NSString::from_str(description)));
+        button.setAccessibilityLabel(Some(&NSString::from_str(description)));
+        button
+    }
+
+    fn text_button(
+        &self,
+        title: &str,
+        action: objc2::runtime::Sel,
+        key: &str,
+    ) -> Retained<NSButton> {
+        // SAFETY: the target implements the action and outlives the button.
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str(title),
+                Some(self.target),
+                Some(action),
+                self.mtm,
+            )
+        };
+        button.setKeyEquivalent(&NSString::from_str(key));
+        button.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+        button
+    }
+}
+
+struct Badge {
+    text: String,
+    description: String,
+}
+
+/// Up to two labels for the second line: network reach first, then the
+/// cache, with a cache problem never dropped for a routine label.
+fn row_badges(session: &SessionView, shows_cache: bool) -> Vec<Badge> {
+    let mut badges = Vec::with_capacity(2);
+    if let Some(lan) = session.lan {
+        badges.push(Badge {
+            text: "LAN".to_string(),
+            description: match lan {
+                LanAccess::Lpm { port, .. } => {
+                    format!("LPM serves this session to the local network on port {port}")
+                }
+                LanAccess::Server => {
+                    "The server listens on the network, so the local network can reach it"
+                        .to_string()
+                }
+            },
+        });
+    }
+    if let Some(cache) = session.cache.as_ref().filter(|_| shows_cache) {
+        let badge = Badge {
+            text: cache.label().to_string(),
+            description: cache.explanation(),
+        };
+        if cache.needs_attention() {
+            badges.insert(0, badge);
+        } else {
+            badges.push(badge);
+        }
+    }
+    badges
+}
+
+fn detail_lines(session: &SessionView, observed_at_ms: u64) -> Vec<String> {
+    let now = now_ms();
+    let scanned = ago(now, observed_at_ms);
+    let mut lines = Vec::with_capacity(10);
+    lines.push(format!(
+        "Folder: {}",
+        crate::label::sanitize_path_label(&session.project_dir)
+    ));
+    if let Some(service) = &session.service {
+        lines.push(format!("Service: {service}"));
+    }
+    if let Some(environment) = &session.environment {
+        lines.push(format!("Environment: {environment}"));
+    }
+    if let Some(started) = session.started_at_ms {
+        lines.push(format!("Started {}", ago(now, started)));
+    }
+    match (session.state, session.readiness, session.ready_at_ms) {
+        (SessionState::Ready, Some(ReadinessEvidence::ReadinessCheck), Some(at)) => {
+            lines.push(format!(
+                "Ready: its readiness check passed {}; its listener was verified {scanned}",
+                ago(now, at)
+            ));
+        }
+        (SessionState::Ready, Some(ReadinessEvidence::Listener), Some(at)) => {
+            lines.push(format!(
+                "Ready: its server opened its listener {}; verified {scanned}",
+                ago(now, at)
+            ));
+        }
+        (SessionState::Ready, _, Some(at)) => lines.push(format!(
+            "Ready since {}; its listener was verified {scanned}",
+            ago(now, at)
+        )),
+        (SessionState::NotListening, _, _) => lines.push(format!(
+            "Not listening: the dev process runs, but its server exited or closed its port (checked {scanned})"
+        )),
+        (SessionState::Unverified, _, _) => lines.push(format!(
+            "Unverified: the process or listener table could not be checked (checked {scanned})"
+        )),
+        _ => {}
+    }
+    match session.lan {
+        Some(LanAccess::Lpm { scheme, port }) => {
+            lines.push(format!("Local network: LPM serves {scheme} on port {port}"))
+        }
+        Some(LanAccess::Server) => {
+            lines.push("Local network: the server listens on the network".to_string());
+        }
+        None => {}
+    }
+    if let Some(tunnel) = &session.tunnel {
+        let address = tunnel.domain.as_ref().map_or_else(
+            || "a domain this LPM version can't read".to_string(),
+            |domain| format!("https://{domain}"),
+        );
+        lines.push(match tunnel.access {
+            TunnelAccess::Protected => {
+                format!("Internet: {address} needs the tunnel's access token")
+            }
+            TunnelAccess::Public => format!("Internet: anyone can open {address}"),
+            TunnelAccess::Unknown => format!("Internet: a tunnel forwards {address}"),
+        });
+    }
+    for host in &session.proxy_hosts {
+        lines.push(format!("Also routed at {host} by the LPM proxy"));
+    }
+    if let Some(cache) = &session.cache {
+        let mut line = format!("Task cache: {}", cache.explanation());
+        if let Some(checked) = cache_checked(cache) {
+            line.push_str(&format!(" Checked {}.", ago(now, checked)));
+        }
+        lines.push(line);
+    }
+    if let Some(id) = session.short_id() {
+        lines.push(format!(
+            "Session {id} · generation {}",
+            session.generation.unwrap_or_default()
+        ));
+    }
+    lines
+}
+
+fn cache_checked(cache: &CacheBadge) -> Option<u64> {
+    cache.checked_at_ms()
+}
+
+/// The header's count: running sessions, and whether a scan is due.
+fn refresh_title(state: &ViewState) -> &'static str {
+    if state.refresh.running {
+        "Refreshing…"
+    } else {
+        "Refresh"
+    }
+}
+
+fn summary_text(state: &ViewState) -> String {
+    let Some(snapshot) = state.refresh.snapshot.as_ref() else {
+        return String::new();
+    };
+    let mut text = snapshot.summary();
+    if state.refresh.running || state.refresh.stale {
+        text.push_str(" · refreshing");
+    }
+    text
+}
+
+/// What keeps a row expanded across refreshes: its launch with its checkout
+/// and service, so a copied record's row never expands with the original.
+fn session_key(session: &SessionView) -> String {
+    format!(
+        "{}\0{}\0{}",
+        session.id.as_ref().map_or("", |id| id.as_str()),
+        session.project_dir.display(),
+        session.service.as_deref().unwrap_or_default()
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Tone {
+    Title,
+    Strong,
+    Primary,
+    Secondary,
+    Positive,
+    Warning,
+}
+
+fn styled(field: &NSTextField, tone: Tone) {
+    let (font, color) = match tone {
+        Tone::Title => (NSFont::boldSystemFontOfSize(14.0), NSColor::labelColor()),
+        Tone::Strong => (NSFont::boldSystemFontOfSize(13.0), NSColor::labelColor()),
+        Tone::Primary => (NSFont::systemFontOfSize(13.0), NSColor::labelColor()),
+        Tone::Secondary => (
+            NSFont::systemFontOfSize(12.0),
+            NSColor::secondaryLabelColor(),
+        ),
+        Tone::Positive => (NSFont::systemFontOfSize(12.0), NSColor::systemGreenColor()),
+        Tone::Warning => (NSFont::systemFontOfSize(12.0), NSColor::systemOrangeColor()),
+    };
+    field.setFont(Some(&font));
+    field.setTextColor(Some(&color));
+}
+
+fn label(mtm: MainThreadMarker, text: &str, tone: Tone) -> Retained<NSTextField> {
+    let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    styled(&field, tone);
+    field.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+    field
+}
+
+fn wrapping(mtm: MainThreadMarker, text: &str, tone: Tone) -> Retained<NSTextField> {
+    wrapping_to(mtm, text, tone, LINE_WIDTH)
+}
+
+fn wrapping_to(
+    mtm: MainThreadMarker,
+    text: &str,
+    tone: Tone,
+    width: CGFloat,
+) -> Retained<NSTextField> {
+    let field = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
+    styled(&field, tone);
+    field.setSelectable(false);
+    field.setPreferredMaxLayoutWidth(width);
+    field
+}
+
+thread_local! {
+    static SYMBOLS: RefCell<std::collections::HashMap<String, Option<Retained<NSImage>>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// An SF Symbol, looked up once per name. Buttons carry their own
+/// accessibility labels, so the image's description is only a fallback.
+/// The LPM mark, an 18 pt template image the menu bar tints.
+const MENU_ICON_PDF: &[u8] = include_bytes!("../../assets/lpm-menu-icon.pdf");
+
+fn menu_icon() -> Option<Retained<NSImage>> {
+    let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(MENU_ICON_PDF))?;
+    image.setAccessibilityDescription(Some(&NSString::from_str("LPM Sessions")));
+    Some(image)
+}
+
+fn symbol(name: &str, description: &str) -> Option<Retained<NSImage>> {
+    SYMBOLS.with(|symbols| {
+        symbols
+            .borrow_mut()
+            .entry(name.to_owned())
+            .or_insert_with(|| {
+                NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str(name),
+                    Some(&NSString::from_str(description)),
+                )
+            })
+            .clone()
+    })
+}
+
+fn vertical(mtm: MainThreadMarker, spacing: CGFloat) -> Retained<NSStackView> {
+    let stack = NSStackView::new(mtm);
+    stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+    stack.setAlignment(NSLayoutAttribute::Leading);
+    stack.setSpacing(spacing);
+    stack
+}
+
+fn horizontal(mtm: MainThreadMarker, spacing: CGFloat, views: &[&NSView]) -> Retained<NSStackView> {
+    let stack = NSStackView::stackViewWithViews(&NSArray::from_slice(views), mtm);
+    stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+    stack.setAlignment(NSLayoutAttribute::CenterY);
+    stack.setSpacing(spacing);
+    stack
+}
+
+/// Stretches a line across the popover, so its spacer pushes the trailing
+/// controls to the right edge.
+fn full_width(stack: Retained<NSStackView>) -> Retained<NSStackView> {
+    fixed_width(stack, LINE_WIDTH)
+}
+
+/// Gives a line `width`, so its spacer pushes the trailing controls to its
+/// right edge.
+fn fixed_width(stack: Retained<NSStackView>, width: CGFloat) -> Retained<NSStackView> {
+    stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+    stack
+        .widthAnchor()
+        .constraintEqualToConstant(width)
+        .setActive(true);
+    stack
+}
+
+/// Whether `rows` are taller than the list shows without scrolling.
+fn taller_than_the_list(rows: &NSStackView) -> bool {
+    rows.layoutSubtreeIfNeeded();
+    rows.fittingSize().height > MAX_ROWS_HEIGHT
+}
+
+/// How a row text gives way to what [`holds`]: the lowest `resistance`
+/// truncates first, and in a row too narrow for every text's `min_width`
+/// the lowest `min_priority` gives up its minimum first.
+#[derive(Debug, Clone, Copy)]
+struct GivesWay {
+    resistance: f32,
+    min_width: CGFloat,
+    min_priority: f32,
+}
+
+const NAME_GIVES_WAY: GivesWay = GivesWay {
+    resistance: 300.0,
+    min_width: 96.0,
+    min_priority: 998.0,
+};
+/// The folder outlasts the branch: it may be all that tells two rows apart.
+const FOLDER_GIVES_WAY: GivesWay = GivesWay {
+    resistance: 260.0,
+    min_width: 48.0,
+    min_priority: 997.0,
+};
+const BRANCH_GIVES_WAY: GivesWay = GivesWay {
+    resistance: 250.0,
+    min_width: 64.0,
+    min_priority: 996.0,
+};
+const ADDRESS_GIVES_WAY: GivesWay = GivesWay {
+    resistance: 250.0,
+    min_width: 96.0,
+    min_priority: 998.0,
+};
+
+/// What keeps a badge, button or state from being squeezed: above every
+/// text's minimum, so a crowded row truncates texts instead.
+const HOLD_PRIORITY: f32 = 999.0;
+
+/// A text that a crowded row truncates before anything that [`holds`],
+/// keeping its minimum width, or all of it when shorter, while the row has
+/// room for that.
+fn gives_way(field: &NSTextField, way: GivesWay) {
+    field.setContentCompressionResistancePriority_forOrientation(
+        way.resistance,
+        objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
+    );
+    let minimum = field.widthAnchor().constraintGreaterThanOrEqualToConstant(
+        field.intrinsicContentSize().width.min(way.min_width),
+    );
+    minimum.setPriority(way.min_priority);
+    minimum.setActive(true);
+}
+
+/// A badge, button or state that a crowded row never squeezes.
+fn holds(view: &NSView) {
+    view.setContentCompressionResistancePriority_forOrientation(
+        HOLD_PRIORITY,
+        objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
+    );
+}
+
+fn spacer(mtm: MainThreadMarker) -> Retained<NSView> {
+    let view = NSView::new(mtm);
+    view.setContentHuggingPriority_forOrientation(
+        1.0,
+        objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
+    );
+    view
+}
+
+fn separator(mtm: MainThreadMarker, width: CGFloat) -> Retained<NSView> {
+    let line = NSBox::new(mtm);
+    line.setBoxType(NSBoxType::Separator);
+    line.setTranslatesAutoresizingMaskIntoConstraints(false);
+    line.widthAnchor()
+        .constraintEqualToConstant(width)
+        .setActive(true);
+    as_view(&line)
+}
+
+/// Any view as a plain `NSView`, for stacks of mixed controls.
+fn as_view(view: &impl AsRef<NSView>) -> Retained<NSView> {
+    view.as_ref().retain()
+}
+
+fn open_url(url: &str) -> bool {
+    NSURL::URLWithString(&NSString::from_str(url))
+        .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url))
+}
+
+/// Whether the pasteboard took `text`.
+fn copy_text(text: &str) -> bool {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    pasteboard.setString_forType(
+        &NSString::from_str(text),
+        &NSString::from_str(PASTEBOARD_STRING_TYPE),
+    )
+}
+
+fn reveal_in_finder(path: &std::path::Path) {
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    NSWorkspace::sharedWorkspace()
+        .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+}
+
+/// Renders the popover for `snapshot` to a PNG, with the given sessions'
+/// details expanded, for design review.
+#[cfg(feature = "menu-preview")]
+pub(super) fn render_png(
+    mtm: MainThreadMarker,
+    snapshot: Snapshot,
+    expanded: &[usize],
+    dark: bool,
+    legacy_scrollers: bool,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSBitmapImageFileType};
+
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let (worker, _requests) = mpsc::channel();
+    let controller = Controller::new(mtm, worker, ReadySignal::none());
+    let expanded = expanded
+        .iter()
+        .filter_map(|index| snapshot.sessions.get(*index))
+        .map(session_key)
+        .collect();
+    let state = ViewState {
+        refresh: RefreshState::showing(snapshot),
+        expanded,
+        ..ViewState::default()
+    };
+    let mut builder = ViewBuilder {
+        mtm,
+        target: &controller,
+        actions: Vec::new(),
+        epoch: 0,
+        summary: None,
+        refresh_button: None,
+        scroll: None,
+        scroller_style: if legacy_scrollers {
+            NSScrollerStyle::Legacy
+        } else {
+            NSScrollerStyle::Overlay
+        },
+        row_width: LINE_WIDTH,
+    };
+    let content = builder.content(&state);
+    let backdrop = NSBox::new(mtm);
+    backdrop.setBoxType(NSBoxType::Custom);
+    backdrop.setBorderWidth(0.0);
+    backdrop.setFillColor(&NSColor::windowBackgroundColor());
+    backdrop.setContentViewMargins(objc2_foundation::NSSize::new(0.0, 0.0));
+    backdrop.setContentView(Some(&content));
+    let appearance_name = if dark {
+        "NSAppearanceNameDarkAqua"
+    } else {
+        "NSAppearanceNameAqua"
+    };
+    if let Some(appearance) = NSAppearance::appearanceNamed(&NSString::from_str(appearance_name)) {
+        backdrop.setAppearance(Some(&appearance));
+    }
+    content.layoutSubtreeIfNeeded();
+    let size = content.fittingSize();
+    backdrop.setFrameSize(size);
+    backdrop.layoutSubtreeIfNeeded();
+    let bounds = backdrop.bounds();
+    let image = backdrop
+        .bitmapImageRepForCachingDisplayInRect(bounds)
+        .ok_or("no bitmap for the popover")?;
+    backdrop.cacheDisplayInRect_toBitmapImageRep(bounds, &image);
+    // SAFETY: an empty property dictionary is valid for PNG output.
+    let png = unsafe {
+        image.representationUsingType_properties(
+            NSBitmapImageFileType::PNG,
+            &objc2_foundation::NSDictionary::new(),
+        )
+    }
+    .ok_or("PNG encoding failed")?;
+    std::fs::write(path, png.to_vec()).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unchanged_scan_rebuilds_only_while_details_with_ages_are_expanded() {
+        let unchanged = super::super::refresh::Finished {
+            rescan: false,
+            changed: false,
+        };
+        let changed = super::super::refresh::Finished {
+            changed: true,
+            ..unchanged
+        };
+
+        assert!(!rebuilds_after_scan(unchanged, false));
+        assert!(rebuilds_after_scan(unchanged, true));
+        assert!(rebuilds_after_scan(changed, false));
+    }
+
+    #[test]
+    fn the_click_that_closed_the_popover_does_not_open_it_again() {
+        let now = std::time::Instant::now();
+
+        assert!(closed_by_this_click(
+            Some(now),
+            now + std::time::Duration::from_millis(80)
+        ));
+        assert!(!closed_by_this_click(
+            Some(now),
+            now + std::time::Duration::from_secs(1)
+        ));
+        assert!(!closed_by_this_click(None, now));
+    }
+
+    #[test]
+    fn only_a_failed_preview_check_scans_the_list_again() {
+        let url = || Ok("http://localhost:3000/".to_string());
+
+        assert_eq!(after_resolution(url(), UrlUse::Open, true), (None, false));
+        assert_eq!(
+            after_resolution(url(), UrlUse::Copy, true),
+            (Some("Copied http://localhost:3000/".to_string()), false)
+        );
+        assert_eq!(
+            after_resolution(url(), UrlUse::Copy, false),
+            (
+                Some("macOS could not copy http://localhost:3000/.".to_string()),
+                false
+            ),
+            "a copy the pasteboard refused was reported as copied"
+        );
+        assert!(!after_resolution(url(), UrlUse::Open, false).1);
+        assert_eq!(
+            after_resolution(Err("the session changed".to_string()), UrlUse::Copy, false),
+            (Some("the session changed".to_string()), true)
+        );
+    }
+
+    fn plain_row(state: crate::model::SessionState) -> crate::model::SessionView {
+        crate::model::SessionView {
+            id: None,
+            generation: None,
+            project_dir: PathBuf::from("/code/shop"),
+            project: crate::label::ProjectLabel {
+                name: "shop".to_string(),
+                branch: None,
+                folder: "shop".to_string(),
+                worktree: false,
+            },
+            show_folder: false,
+            distinct_folder: None,
+            service: None,
+            state,
+            readiness: None,
+            started_at_ms: None,
+            ready_at_ms: None,
+            preview: None,
+            proxy_hosts: Vec::new(),
+            environment: None,
+            lan: None,
+            tunnel: None,
+            cache: Some(crate::model::CacheBadge::LocalOnly {
+                provider: "LPM.dev".to_string(),
+            }),
+        }
+    }
+
+    #[test]
+    fn the_menu_header_counts_each_state_like_the_list() {
+        use crate::model::SessionState;
+
+        let state = ViewState {
+            refresh: super::super::refresh::RefreshState::showing(Snapshot {
+                sessions: vec![
+                    plain_row(SessionState::NotListening),
+                    plain_row(SessionState::Unverified),
+                    plain_row(SessionState::Unverified),
+                ],
+                discovery: crate::model::Discovery::default(),
+                observed_at_ms: 0,
+            }),
+            ..ViewState::default()
+        };
+
+        assert_eq!(
+            summary_text(&state),
+            "0 running, 1 not listening, 2 not verified"
+        );
+    }
+
+    #[test]
+    fn a_row_leaves_out_a_cache_badge_its_checkout_shows_already() {
+        let row = plain_row(crate::model::SessionState::Ready);
+
+        assert_eq!(row_badges(&row, true).len(), 1);
+        assert!(
+            row_badges(&row, false).is_empty(),
+            "a second launch in one checkout repeated the cache badge"
+        );
+    }
+
+    #[test]
+    fn rows_that_carry_one_id_expand_on_their_own() {
+        let row = |project_dir: &str| crate::model::SessionView {
+            id: lpm_runner::dev_session::DevSessionId::try_from("a".repeat(32)).ok(),
+            generation: Some(1),
+            project_dir: PathBuf::from(project_dir),
+            project: crate::label::ProjectLabel {
+                name: "shop".to_string(),
+                branch: None,
+                folder: "shop".to_string(),
+                worktree: false,
+            },
+            show_folder: true,
+            distinct_folder: None,
+            service: None,
+            state: crate::model::SessionState::Ready,
+            readiness: None,
+            started_at_ms: None,
+            ready_at_ms: None,
+            preview: None,
+            proxy_hosts: Vec::new(),
+            environment: None,
+            lan: None,
+            tunnel: None,
+            cache: None,
+        };
+
+        assert_ne!(
+            session_key(&row("/code/shop")),
+            session_key(&row("/copy/shop"))
+        );
+        assert_eq!(
+            session_key(&row("/code/shop")),
+            session_key(&row("/code/shop"))
+        );
+    }
+
+    #[test]
+    fn a_url_checked_too_long_before_it_is_used_is_not_used() {
+        let url = || Ok("http://localhost:3000/".to_string());
+
+        assert_eq!(
+            still_fresh(url(), std::time::Duration::from_millis(100)),
+            url()
+        );
+        assert!(
+            still_fresh(url(), std::time::Duration::from_secs(5)).is_err(),
+            "a URL checked long ago was still opened"
+        );
+    }
+
+    #[test]
+    fn a_crowded_row_truncates_its_texts_before_it_squeezes_a_control() {
+        let texts = [
+            NAME_GIVES_WAY,
+            FOLDER_GIVES_WAY,
+            BRANCH_GIVES_WAY,
+            ADDRESS_GIVES_WAY,
+        ];
+        for text in texts {
+            assert!(text.min_priority < HOLD_PRIORITY, "{text:?}");
+            assert!(text.resistance < text.min_priority, "{text:?}");
+        }
+        const {
+            assert!(BRANCH_GIVES_WAY.min_priority < FOLDER_GIVES_WAY.min_priority);
+            assert!(FOLDER_GIVES_WAY.min_priority < NAME_GIVES_WAY.min_priority);
+        }
+    }
+
+    #[test]
+    fn a_check_the_mac_slept_through_is_too_old_to_use() {
+        let url = || Ok("http://localhost:3000/".to_string());
+        let second = std::time::Duration::from_secs(1);
+        let checked = CheckedAt {
+            began: Some(10 * second),
+            ran: second,
+        };
+
+        assert_eq!(still_fresh(url(), checked.age(Some(12 * second))), url());
+        assert!(
+            still_fresh(url(), checked.age(Some(3_600 * second))).is_err(),
+            "a URL checked before a sleep was opened after it"
+        );
+        // Asleep for an hour while the check ran: it finished half a second
+        // ago, yet what it saw first is an hour old.
+        let finished_after_the_sleep = 3_611 * second + second / 2;
+        assert!(still_fresh(url(), checked.age(Some(finished_after_the_sleep))).is_err());
+        assert!(still_fresh(url(), checked.age(None)).is_err());
+        let now = continuous_clock().expect("the continuous clock reads");
+        assert!(continuous_clock().unwrap() >= now);
+    }
+
+    #[test]
+    fn a_reveal_the_requester_stopped_waiting_for_is_never_shown() {
+        let held = std::cell::RefCell::new(Vec::new());
+        let stuck = post_and_wait(
+            |ticket| held.borrow_mut().push(ticket),
+            std::time::Duration::from_millis(50),
+        );
+        assert!(stuck.is_err());
+
+        let late = held.borrow_mut().pop().unwrap();
+        assert!(
+            !take_reveal(&late, None, None),
+            "a reveal reported as unanswered was shown later"
+        );
+
+        let second = std::time::Duration::from_secs(1);
+        let held = std::cell::RefCell::new(Vec::new());
+        let _ = post_and_wait(|ticket| held.borrow_mut().push(ticket), second / 1000);
+        let ticket = held.borrow_mut().pop().unwrap();
+        assert!(
+            !take_reveal(
+                &Ticket::new().0,
+                Some(10 * second),
+                Some(10 * second - second / 10)
+            ),
+            "a reveal taken after its client stopped waiting was shown"
+        );
+        let (fresh, _woken) = Ticket::new();
+        assert!(take_reveal(&fresh, Some(10 * second), Some(9 * second)));
+        assert!(!fresh.take(), "one reveal was taken twice");
+        let (older_client, _woken) = Ticket::new();
+        assert!(
+            take_reveal(&older_client, None, None),
+            "an older client's reveal was refused"
+        );
+        assert!(!take_reveal(&ticket, None, None));
+    }
+
+    #[test]
+    fn a_reveal_waits_while_its_client_does_but_never_longer_than_any_client() {
+        let now = std::time::Duration::from_secs(100);
+        let second = std::time::Duration::from_secs(1);
+
+        assert_eq!(reveal_wait(None, Some(now)), REVEAL_WAIT);
+        assert_eq!(reveal_wait(Some(now + second), None), REVEAL_WAIT);
+        assert_eq!(
+            reveal_wait(Some(now + second), Some(now)),
+            second - REPLY_MARGIN
+        );
+        assert_eq!(reveal_wait(Some(now), Some(now)), std::time::Duration::ZERO);
+        assert_eq!(
+            reveal_wait(Some(now + 3_600 * second), Some(now)),
+            crate::control::IO_TIMEOUT,
+            "a far-off deadline held the control thread"
+        );
+    }
+
+    #[test]
+    fn the_worker_tells_the_menu_to_quit_once_its_home_was_replaced() {
+        let temp = tempfile::Builder::new()
+            .prefix("lpm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = crate::control::MenuPaths {
+            lock: temp.path().join("home").join("menu.lock"),
+            socket: temp.path().join("short").join("menu.sock"),
+        };
+        let served = std::sync::Arc::new(
+            crate::control::ControlServer::bind(&paths)
+                .unwrap()
+                .unwrap()
+                .serve(
+                    crate::control::MenuIdentity {
+                        version: "1".to_string(),
+                        build: None,
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap(),
+        );
+        let control = std::sync::Arc::downgrade(&served);
+        assert!(keep_reachable_off_main(&control).is_none());
+
+        std::fs::rename(temp.path().join("home"), temp.path().join("home.old")).unwrap();
+
+        assert!(matches!(
+            keep_reachable_off_main(&control),
+            Some(MainMessage::Orphaned)
+        ));
+        drop(served);
+        assert!(
+            keep_reachable_off_main(&control).is_none(),
+            "a check outlived the menu's control"
+        );
+    }
+
+    #[test]
+    fn an_empty_list_from_a_partial_scan_never_says_nothing_runs() {
+        let (complete, hint) = empty_list_text(true);
+        assert_eq!(complete, "No lpm dev sessions are running.");
+        assert!(hint.is_some());
+
+        let (partial, hint) = empty_list_text(false);
+        assert!(!partial.contains("running"), "{partial}");
+        assert_eq!(hint, None, "the partial-scan warning explains it");
+    }
+
+    #[test]
+    fn a_quit_the_main_thread_never_takes_ends_the_menu_anyway() {
+        let exited = std::cell::Cell::new(false);
+        quit_or_exit(
+            |ticket| {
+                assert!(ticket.take());
+            },
+            std::time::Duration::from_secs(1),
+            || exited.set(true),
+        );
+        assert!(
+            !exited.get(),
+            "a quit the main thread took exited the process"
+        );
+
+        let held = std::cell::RefCell::new(Vec::new());
+        quit_or_exit(
+            |ticket| held.borrow_mut().push(ticket),
+            std::time::Duration::from_millis(50),
+            || exited.set(true),
+        );
+        assert!(exited.get(), "a stuck main thread kept the menu running");
+        assert!(
+            !held.borrow()[0].take(),
+            "the main thread could still act on a quit given up on"
+        );
+    }
+
+    #[test]
+    fn a_click_while_the_popover_closes_opens_it_once_closed_unless_it_closed_it() {
+        let now = std::time::Instant::now();
+        let just_now = now - std::time::Duration::from_millis(50);
+        let a_while_ago = now - std::time::Duration::from_secs(5);
+
+        assert_eq!(toggle_for(PopoverPhase::Shown, None, now), Toggle::Close);
+        assert_eq!(
+            toggle_for(PopoverPhase::Closing, Some(just_now), now),
+            Toggle::Nothing,
+            "the click that closed the popover opened it again"
+        );
+        assert_eq!(
+            toggle_for(PopoverPhase::Closing, Some(a_while_ago), now),
+            Toggle::ShowWhenClosed
+        );
+        assert_eq!(
+            toggle_for(PopoverPhase::Closed, Some(just_now), now),
+            Toggle::Nothing
+        );
+        assert_eq!(
+            toggle_for(PopoverPhase::Closed, Some(a_while_ago), now),
+            Toggle::Show
+        );
+        assert_eq!(toggle_for(PopoverPhase::Closed, None, now), Toggle::Show);
+    }
+
+    #[test]
+    fn only_a_popover_on_screen_has_its_content_rebuilt() {
+        assert!(PopoverPhase::Shown.rebuilds());
+        assert!(
+            !PopoverPhase::Closing.rebuilds(),
+            "content was swapped while the popover closed"
+        );
+        assert!(!PopoverPhase::Closed.rebuilds());
+    }
+
+    #[test]
+    fn the_menu_bar_icon_is_an_18_point_pdf_whose_index_points_at_its_objects() {
+        let pdf = MENU_ICON_PDF;
+        assert!(pdf.starts_with(b"%PDF-1."));
+        let text = String::from_utf8_lossy(pdf);
+        assert!(text.contains("/MediaBox [0 0 18 18]"), "{text}");
+        let xref = text.rfind("startxref").unwrap();
+        let offset: usize = text[xref + "startxref".len()..]
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(text[offset..].starts_with("xref"));
+        for (number, line) in text[offset..].lines().skip(3).take(5).enumerate() {
+            let at: usize = line.split_whitespace().next().unwrap().parse().unwrap();
+            assert!(
+                text[at..].starts_with(&format!("{} 0 obj", number + 1)),
+                "object {} is not where the index says",
+                number + 1
+            );
+        }
+    }
+
+    #[test]
+    fn a_reveal_taken_just_as_the_wait_ends_counts_as_shown() {
+        // Taken before its waiter decides: whichever comes first wins, so
+        // the client never hears "did not respond" for a menu that showed.
+        let taken = post_and_wait(
+            |ticket| {
+                assert!(ticket.take());
+            },
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(taken, Ok(()));
+    }
+
+    #[test]
+    fn a_reveal_succeeds_only_once_the_main_thread_takes_it() {
+        let taken = post_and_wait(
+            |ticket| {
+                let _ = ticket.take();
+            },
+            std::time::Duration::from_secs(1),
+        );
+        assert_eq!(taken, Ok(()));
+
+        let held = std::cell::RefCell::new(Vec::new());
+        let stuck = post_and_wait(
+            |ticket| held.borrow_mut().push(ticket),
+            std::time::Duration::from_millis(100),
+        );
+        assert!(
+            stuck.is_err(),
+            "a stuck main thread passed for a shown menu"
+        );
+    }
+
+    #[test]
+    fn a_worker_that_panics_closes_its_channel_before_it_reports() {
+        let (sender, receiver) = mpsc::channel::<u8>();
+        let closed_first = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = std::sync::Arc::clone(&closed_first);
+
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            run_guarded(
+                receiver,
+                move || {
+                    observed.store(sender.send(1).is_err(), std::sync::atomic::Ordering::SeqCst);
+                },
+                |_| panic!("scan failed"),
+            );
+        }));
+
+        assert!(ended.is_err());
+        assert!(
+            closed_first.load(std::sync::atomic::Ordering::SeqCst),
+            "the menu could still send to the worker it was told had stopped"
+        );
+    }
+
+    #[test]
+    fn a_worker_that_panics_reports_it_and_one_that_returns_does_not() {
+        let reported = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = || {
+            let reported = std::sync::Arc::clone(&reported);
+            move || {
+                reported.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+
+        drop(OnPanic(count()));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = OnPanic(count());
+            panic!("scan failed");
+        }));
+
+        assert!(panicked.is_err());
+        assert_eq!(reported.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_button_tag_carries_the_render_that_made_it() {
+        for (epoch, index) in [
+            (0, 0),
+            (1, 7),
+            (u32::MAX, 4_000),
+            (12, usize::from(u16::MAX)),
+        ] {
+            assert_eq!(split_action_tag(action_tag(epoch, index)), (epoch, index));
+        }
+        assert_ne!(action_tag(1, 3), action_tag(2, 3));
+    }
+}

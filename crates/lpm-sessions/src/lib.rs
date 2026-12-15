@@ -5,6 +5,8 @@ pub mod cache_check;
 #[cfg(target_os = "macos")]
 pub mod control;
 mod label;
+#[cfg(target_os = "macos")]
+pub mod menu;
 pub mod model;
 pub mod open;
 mod private_dir;
@@ -12,5 +14,5 @@ mod private_dir;
 pub use label::{BranchLabel, LabelCache, ProjectLabel, sanitize_label, sanitize_path_label};
 pub use model::{
     Action, CacheBadge, Discovery, LanAccess, Preview, ReadOnlyReason, SessionState, SessionView,
-    Snapshot, Tunnel, UnverifiedReason, snapshot, snapshot_and_prune, snapshot_of,
+    Snapshot, Tunnel, UnverifiedReason, ago, snapshot, snapshot_and_prune, snapshot_of,
 };

@@ -1,0 +1,393 @@
+//! Telling the menu when session records change, without polling: kqueue
+//! vnode watches on the sessions folder and on the LPM home above it.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Changes this close together count as one.
+const COALESCE: Duration = Duration::from_millis(250);
+/// A steady stream of changes still refreshes at least this often.
+const COALESCE_LIMIT: Duration = Duration::from_secs(1);
+/// How long to wait before trying again when no folder can be watched.
+const RETRY: Duration = Duration::from_secs(5);
+
+/// Watches `sessions_dir` on a background thread and calls `changed` after
+/// each burst of changes. Returns `false` when no watch could start, in
+/// which case the menu still refreshes on open, on request and on wake.
+pub(super) fn watch(sessions_dir: PathBuf, changed: impl Fn() + Send + 'static) -> bool {
+    std::thread::Builder::new()
+        .name("lpm-sessions-watch".to_string())
+        .spawn(move || run(&sessions_dir, &changed))
+        .is_ok()
+}
+
+fn run(sessions_dir: &Path, changed: &dyn Fn()) {
+    let Some(home) = sessions_dir.parent() else {
+        return;
+    };
+    // SAFETY: kqueue takes no arguments.
+    let queue = unsafe { libc::kqueue() };
+    if queue < 0 {
+        return;
+    }
+    let queue = Fd(queue);
+    // SAFETY: setting close-on-exec on the descriptor just created; nothing
+    // the menu starts should inherit it.
+    unsafe {
+        libc::fcntl(queue.0, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let mut mismatched = false;
+    // The watch went away and the menu hasn't been told yet: arming again
+    // tells it, and when that fails it is told before the wait, so it can
+    // tell whether it still owns its home.
+    let mut lost = false;
+    loop {
+        // The home is watched too: its sessions folder can appear, or be
+        // replaced along with the whole home, which leaves a watch on the
+        // old folder silent.
+        let Some(home_watch) = open_for_events(home) else {
+            if std::mem::take(&mut lost) {
+                changed();
+            }
+            std::thread::sleep(RETRY);
+            continue;
+        };
+        let records_watch = open_for_events(sessions_dir);
+        let armed = arm(&queue, &home_watch)
+            && records_watch
+                .as_ref()
+                .is_none_or(|records| arm(&queue, records));
+        if !armed {
+            if std::mem::take(&mut lost) {
+                changed();
+            }
+            std::thread::sleep(RETRY);
+            continue;
+        }
+        lost = false;
+        let records_identity = records_watch.as_ref().and_then(Fd::identity);
+        let mismatch = records_identity != path_identity(sessions_dir);
+        // Anything that changed while no watch was armed (before the first
+        // one, or while the folder appeared or went) is only seen by
+        // looking again now; a folder that stays unwatchable shows nothing
+        // new each time.
+        if !(mismatch && mismatched) {
+            changed();
+        }
+        if mismatch {
+            // Once is the folder appearing or going while arming; again, it
+            // is a folder this watch can't open, which only time may change.
+            if std::mem::replace(&mut mismatched, true) {
+                std::thread::sleep(RETRY);
+            }
+            continue;
+        }
+        mismatched = false;
+        loop {
+            let Some(first) = next_change(&queue, None) else {
+                return;
+            };
+            let mut burst = Burst::default();
+            burst.add(first, &home_watch, records_watch.as_ref());
+            let burst_ends = Instant::now() + COALESCE_LIMIT;
+            loop {
+                let left = burst_ends.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match next_change(&queue, Some(COALESCE.min(left))) {
+                    Some(more) => burst.add(more, &home_watch, records_watch.as_ref()),
+                    None => break,
+                }
+            }
+            if burst.watch_went
+                || (burst.home_changed && records_identity != path_identity(sessions_dir))
+            {
+                break;
+            }
+            if burst.records_changed {
+                changed();
+            }
+        }
+        lost = true;
+    }
+}
+
+/// What one burst of events touched.
+#[derive(Default)]
+struct Burst {
+    records_changed: bool,
+    home_changed: bool,
+    watch_went: bool,
+}
+
+impl Burst {
+    fn add(&mut self, (ident, flags): (libc::uintptr_t, u32), home: &Fd, records: Option<&Fd>) {
+        let went = flags & (libc::NOTE_DELETE | libc::NOTE_RENAME) != 0;
+        if ident == home.0 as libc::uintptr_t {
+            self.home_changed = true;
+            self.watch_went |= went;
+        } else if records.is_some_and(|records| ident == records.0 as libc::uintptr_t) {
+            self.records_changed = true;
+            self.watch_went |= went;
+        }
+    }
+}
+
+/// The device and inode at `path`, which tell a replaced folder apart.
+fn path_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_dir)
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+struct Fd(libc::c_int);
+
+impl Fd {
+    /// The device and inode of the folder this descriptor watches.
+    fn identity(&self) -> Option<(u64, u64)> {
+        // SAFETY: an all-zero stat is a valid output buffer.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: the descriptor is open and `stat` is a writable buffer.
+        if unsafe { libc::fstat(self.0, &mut stat) } != 0 {
+            return None;
+        }
+        Some((stat.st_dev as u64, stat.st_ino))
+    }
+}
+
+impl Drop for Fd {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor is owned and closed once.
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+fn open_for_events(path: &Path) -> Option<Fd> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    let descriptor = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_EVTONLY | libc::O_CLOEXEC | libc::O_DIRECTORY,
+        )
+    };
+    (descriptor >= 0).then_some(Fd(descriptor))
+}
+
+/// Registers the vnode watch. A descriptor closing removes its watch, so
+/// each newly opened folder is registered once.
+fn arm(queue: &Fd, watched: &Fd) -> bool {
+    let change = libc::kevent {
+        ident: watched.0 as libc::uintptr_t,
+        filter: libc::EVFILT_VNODE,
+        flags: libc::EV_ADD | libc::EV_CLEAR,
+        fflags: libc::NOTE_WRITE
+            | libc::NOTE_DELETE
+            | libc::NOTE_RENAME
+            | libc::NOTE_EXTEND
+            | libc::NOTE_ATTRIB,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let immediately = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: one valid change, no event buffer, and a live timespec.
+    unsafe { libc::kevent(queue.0, &change, 1, std::ptr::null_mut(), 0, &immediately) >= 0 }
+}
+
+/// The watched descriptor and flags of the next change, waiting at most
+/// `timeout` (forever when `None`). `None` once the timeout passed or the
+/// queue failed.
+fn next_change(queue: &Fd, timeout: Option<Duration>) -> Option<(libc::uintptr_t, u32)> {
+    let timespec = timeout.map(|timeout| libc::timespec {
+        tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
+        tv_nsec: libc::c_long::from(timeout.subsec_nanos() as i32),
+    });
+    let timeout_pointer = timespec
+        .as_ref()
+        .map_or(std::ptr::null(), std::ptr::from_ref);
+    loop {
+        // SAFETY: an all-zero kevent is a valid output buffer of length one.
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        // SAFETY: no changes, one event buffer of length one, and a null or
+        // live timeout for the call.
+        let found =
+            unsafe { libc::kevent(queue.0, std::ptr::null(), 0, &mut event, 1, timeout_pointer) };
+        match found {
+            1 => return Some((event.ident, event.fflags)),
+            0 if timeout.is_some() => return None,
+            0 => continue,
+            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait_for(received: &std::sync::mpsc::Receiver<()>) -> bool {
+        received.recv_timeout(Duration::from_secs(5)).is_ok()
+    }
+
+    #[test]
+    fn the_watch_follows_a_sessions_folder_created_later_and_its_later_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("dev-sessions");
+        let (sender, received) = std::sync::mpsc::channel();
+        assert!(watch(sessions.clone(), move || {
+            let _ = sender.send(());
+        }));
+        assert!(wait_for(&received), "arming the watch did not look once");
+        while received.recv_timeout(Duration::from_millis(400)).is_ok() {}
+
+        std::fs::create_dir(&sessions).unwrap();
+        std::fs::write(sessions.join("1-a.json"), b"{}").unwrap();
+        assert!(wait_for(&received), "the folder's creation went unnoticed");
+        while received.recv_timeout(Duration::from_millis(400)).is_ok() {}
+
+        std::fs::write(sessions.join("2-b.json"), b"{}").unwrap();
+        assert!(wait_for(&received), "a record written later went unnoticed");
+    }
+
+    #[test]
+    fn a_sessions_path_that_is_no_watchable_folder_never_spins_the_watch() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for unusable in ["file", "unreadable"] {
+            let temp = tempfile::tempdir().unwrap();
+            let sessions = temp.path().join("dev-sessions");
+            if unusable == "file" {
+                std::fs::write(&sessions, b"not a folder").unwrap();
+            } else {
+                std::fs::create_dir(&sessions).unwrap();
+                std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+            }
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = std::sync::Arc::clone(&calls);
+            assert!(watch(sessions.clone(), move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }));
+
+            std::thread::sleep(Duration::from_millis(300));
+            let seen = calls.load(std::sync::atomic::Ordering::Relaxed);
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).ok();
+            if unusable == "unreadable" {
+                std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+
+            assert!(
+                seen <= 2,
+                "{unusable}: the watch looked {seen} times in 300 ms"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sessions_folder_created_in_the_home_is_reported_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("lpm");
+        std::fs::create_dir_all(&home).unwrap();
+        let sessions = home.join("dev-sessions");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        assert!(watch(sessions.clone(), move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        std::thread::sleep(Duration::from_millis(500));
+        let armed = calls.load(std::sync::atomic::Ordering::Relaxed);
+
+        std::fs::create_dir(&sessions).unwrap();
+        std::thread::sleep(Duration::from_millis(1_500));
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed) - armed,
+            1,
+            "one new folder asked for more than one scan"
+        );
+    }
+
+    #[test]
+    fn losing_the_home_is_reported_while_it_stays_gone() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("lpm");
+        let sessions = home.join("dev-sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let (sender, received) = std::sync::mpsc::channel();
+        assert!(watch(sessions, move || {
+            let _ = sender.send(());
+        }));
+        assert!(wait_for(&received), "arming the watch did not look once");
+        while received.recv_timeout(Duration::from_millis(400)).is_ok() {}
+
+        std::fs::rename(&home, temp.path().join("lpm.moved")).unwrap();
+
+        assert!(
+            wait_for(&received),
+            "the menu was not told its LPM home went away"
+        );
+    }
+
+    #[test]
+    fn a_sessions_path_that_stays_unwatchable_is_reported_once() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("dev-sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        assert!(watch(sessions.clone(), move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+
+        std::thread::sleep(RETRY + Duration::from_millis(700));
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the menu was asked to look again with nothing changed"
+        );
+    }
+
+    #[test]
+    fn the_watch_follows_a_home_replaced_while_its_sessions_folder_stays() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("lpm");
+        let sessions = home.join("dev-sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let (sender, received) = std::sync::mpsc::channel();
+        assert!(watch(sessions.clone(), move || {
+            let _ = sender.send(());
+        }));
+        assert!(wait_for(&received), "arming the watch did not look once");
+        while received.recv_timeout(Duration::from_millis(400)).is_ok() {}
+
+        std::fs::rename(&home, temp.path().join("lpm.moved")).unwrap();
+        while received.recv_timeout(Duration::from_millis(400)).is_ok() {}
+        std::fs::create_dir_all(&sessions).unwrap();
+        while received.recv_timeout(Duration::from_millis(400)).is_ok() {}
+        std::fs::write(sessions.join("1-a.json"), b"{}").unwrap();
+
+        // The watch retries a home that is briefly missing after RETRY.
+        assert!(
+            received.recv_timeout(RETRY * 2).is_ok(),
+            "a record in the new home's sessions folder went unnoticed"
+        );
+    }
+}
