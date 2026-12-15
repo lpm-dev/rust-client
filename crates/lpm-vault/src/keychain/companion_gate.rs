@@ -255,20 +255,32 @@ pub(super) fn read_values_excluding_overrides_with_protection(
     Ok((text, protection, brokered))
 }
 
+pub(super) fn has_unlisted_protection_or_brokered(
+    storage: &mut impl ProjectStorage,
+    vault_id: &str,
+) -> Result<bool, String> {
+    let prot_account = record_account(
+        crate::companion::protection::PROTECTION_KIND,
+        vault_id,
+        None,
+    );
+    if storage.entry_exists_non_interactive(&prot_account)? {
+        return Ok(true);
+    }
+    let brokered_account =
+        record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
+    storage.entry_exists_non_interactive(&brokered_account)
+}
+
 pub(super) fn read_effective_protection_only(
     storage: &mut impl ProjectStorage,
     vault_id: &str,
 ) -> Result<crate::EffectiveProtection, String> {
     let gate = authorize(storage, vault_id, Operation::ReadExcludingOverrides)?;
     if !crate::companion::protection::is_protected_marker(gate.marker()) {
-        let prot_account = record_account(
-            crate::companion::protection::PROTECTION_KIND,
-            vault_id,
-            None,
-        );
-        return match storage.claimed_access(&prot_account) {
-            Ok(None) => Ok(crate::EffectiveProtection::Unprotected),
-            Ok(Some(_)) => Ok(crate::companion::protection::evaluate(
+        return match has_unlisted_protection_or_brokered(storage, vault_id) {
+            Ok(false) => Ok(crate::EffectiveProtection::Unprotected),
+            Ok(true) => Ok(crate::companion::protection::evaluate(
                 vault_id,
                 &gate,
                 Some(&[]),
@@ -292,14 +304,9 @@ fn read_keychain_effective_protection(
     values_access: Option<ClaimedAccess>,
 ) -> Result<crate::EffectiveProtection, String> {
     if !crate::companion::protection::is_protected_marker(gate.marker()) {
-        let prot_account = record_account(
-            crate::companion::protection::PROTECTION_KIND,
-            vault_id,
-            None,
-        );
-        return match storage.claimed_access(&prot_account) {
-            Ok(None) => Ok(crate::EffectiveProtection::Unprotected),
-            Ok(Some(_)) => Ok(crate::companion::protection::evaluate(
+        return match has_unlisted_protection_or_brokered(storage, vault_id) {
+            Ok(false) => Ok(crate::EffectiveProtection::Unprotected),
+            Ok(true) => Ok(crate::companion::protection::evaluate(
                 vault_id,
                 gate,
                 Some(&[]),
@@ -353,11 +360,17 @@ pub(super) fn read_keychain_brokered(
                     .any(|kind| kind == crate::companion::protection::BROKERED_KIND)
             })
     });
-    if !marker_declares_brokered {
-        return crate::EffectiveBrokered::None;
-    }
     let brokered_account =
         record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
+    if !marker_declares_brokered {
+        return match storage.entry_exists_non_interactive(&brokered_account) {
+            Ok(false) => crate::EffectiveBrokered::None,
+            Ok(true) => crate::EffectiveBrokered::FailClosed {
+                reason: "unlisted brokered record present without a protecting marker".to_owned(),
+            },
+            Err(reason) => crate::EffectiveBrokered::FailClosed { reason },
+        };
+    }
     match storage.read_with_access(&brokered_account) {
         Ok(None) => crate::EffectiveBrokered::None,
         Ok(Some((bytes, access))) => {
@@ -386,7 +399,22 @@ pub(super) fn check_keychain_brokered_write_with_gate(
     environments: &crate::EnvironmentMap,
 ) -> Result<(), String> {
     if !crate::companion::protection::is_protected_marker(gate.marker()) {
-        return Ok(());
+        let brokered_account =
+            record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
+        return match storage.entry_exists_non_interactive(&brokered_account) {
+            Ok(false) => Ok(()),
+            Ok(true) => crate::check_environments_against_brokered(
+                &crate::EffectiveBrokered::FailClosed {
+                    reason: "unlisted brokered record present without a protecting marker"
+                        .to_owned(),
+                },
+                environments,
+            ),
+            Err(reason) => crate::check_environments_against_brokered(
+                &crate::EffectiveBrokered::FailClosed { reason },
+                environments,
+            ),
+        };
     }
     let values_access = match storage.claimed_access(vault_id)? {
         Some(ClaimedAccess::Contradictory) => {

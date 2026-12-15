@@ -255,8 +255,14 @@ pub(super) fn env_list(
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let (resolved_env, _config) = resolve_env_from_flag(env_input, project_dir)?;
-    vars_list(project_dir, resolved_env.as_deref(), reveal, json_output)?;
+    let (resolved_env, config) = resolve_env_from_flag(env_input, project_dir)?;
+    vars_list(
+        project_dir,
+        resolved_env.as_deref(),
+        config.as_ref(),
+        reveal,
+        json_output,
+    )?;
     Ok(())
 }
 
@@ -661,6 +667,7 @@ pub(super) fn resolve_env_from_flag(
 pub(super) fn vars_list(
     project_dir: &std::path::Path,
     env_name: Option<&str>,
+    config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     reveal: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
@@ -670,9 +677,7 @@ pub(super) fn vars_list(
         .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
 
     if stored.protection.is_protected() {
-        let config = lpm_runner::lpm_json::read_lpm_json(project_dir)
-            .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
-        let schema = config.as_ref().and_then(|c| c.env_schema.as_ref());
+        let schema = config.and_then(|c| c.env_schema.as_ref());
         let classifier = super::protection::ProjectEnvClassifier::from_stored(&stored, schema);
         let brokered_entries = classifier
             .brokered_entries(env_label)

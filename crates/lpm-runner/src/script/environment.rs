@@ -331,7 +331,9 @@ fn resolve_and_load_env_inner(
         config.and_then(|config| config.env_schema.as_ref()),
         with_patterns,
     );
-    layers.cache_classification(&classification);
+    if with_patterns {
+        layers.cache_classification(&classification);
+    }
     // Activate masking BEFORE schema validation so `LpmError::EnvValidation`
     // messages (which may quote invalid values for keys lacking `secret: true`)
     // are masked in both human and JSON error printers.

@@ -378,22 +378,22 @@ fn read_file_data_key_readonly(
 /// populates the thread-local `SCOPED_DATA_KEY` cache.
 pub(crate) fn load_data_key_readonly_no_cache(
     directory: &crate::storage_transaction::VaultStorageDirectory,
-) -> Result<Option<[u8; 32]>, String> {
-    let file_key = read_file_data_key_readonly(directory)?;
+) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, String> {
+    let file_key = read_file_data_key_readonly(directory)?.map(zeroize::Zeroizing::new);
     if force_file_data_key() {
         return Ok(file_key);
     }
     match read_native_data_key(&KeyringNativeDataKeyStore) {
         Ok(Some(native)) => {
-            if let Some(file_bytes) = file_key
-                && file_bytes != native.bytes
+            if let Some(ref file_bytes) = file_key
+                && **file_bytes != native.bytes
             {
                 return Err(
                     "native and file-fallback vault data keys conflict; both were preserved"
                         .to_owned(),
                 );
             }
-            Ok(Some(native.bytes))
+            Ok(Some(zeroize::Zeroizing::new(native.bytes)))
         }
         Ok(None) => Ok(file_key),
         Err(err) => {

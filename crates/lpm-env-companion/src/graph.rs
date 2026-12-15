@@ -193,6 +193,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn protected_v1_static_table_stays_dormant_across_feature_configurations() {
+        assert!(
+            PROTECTED.supported_versions.is_empty(),
+            "PROTECTED.supported_versions must stay empty until the final stack PR"
+        );
+    }
+
     #[cfg(not(feature = "internal-test-protected-v1"))]
     #[test]
     fn protected_v1_env_var_is_inert_without_internal_test_feature() {

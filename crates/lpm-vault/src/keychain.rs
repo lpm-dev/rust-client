@@ -296,6 +296,10 @@ pub(crate) trait ProjectStorage {
     ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String>;
     /// The CLI approval an item's attributes claim, without its data.
     fn claimed_access(&mut self, account: &str) -> Result<Option<ClaimedAccess>, String>;
+    /// Strictly non-interactive existence probe (never shows approval UI).
+    fn entry_exists_non_interactive(&mut self, account: &str) -> Result<bool, String> {
+        self.claimed_access(account).map(|claim| claim.is_some())
+    }
     /// Whether an item demands user presence, learned without showing UI.
     fn probe(&mut self, account: &str, open_accounts: &[&str]) -> ProbeOutcome;
     /// Give an existing item CLI approval and confirm it by probing.
@@ -669,6 +673,10 @@ impl ProjectStorage for KeychainProjectStorage {
 
     fn accounts_with_access(&mut self) -> Result<Vec<(String, ClaimedAccess)>, String> {
         crate::macos_keychain::accounts_with_access(&service())
+    }
+
+    fn entry_exists_non_interactive(&mut self, account: &str) -> Result<bool, String> {
+        crate::macos_keychain::item_exists_non_interactive(&service(), account)
     }
 
     fn read_with_access(

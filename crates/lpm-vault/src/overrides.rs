@@ -411,7 +411,7 @@ fn in_overrides_lock<T>(
     }
 }
 
-fn read_all_unlocked(
+pub(crate) fn read_all_unlocked(
     directory: &VaultStorageDirectory,
     vault_id: &str,
 ) -> Result<AllOverrides, String> {

@@ -1795,7 +1795,7 @@ fn file_brokered_detection_uses_protected_feature_kind_and_entry_existence_witho
         assert!(!protected_absent);
 
         // Present (even non-decryptable/raw) brokered file -> FailClosed (is_present() == true)
-        // for protected marker, None for unprotected marker.
+        // for BOTH protected and plain markers (unlisted brokered record fails closed).
         let folder = vaults_path(home).join(companion_folder_name(VAULT));
         std::fs::create_dir_all(&folder).expect("create companion folder");
         let brokered_acct = crate::companion::protection::brokered_account(VAULT);
@@ -1810,7 +1810,10 @@ fn file_brokered_detection_uses_protected_feature_kind_and_entry_existence_witho
             ))
         })
         .expect("check present");
-        assert!(!plain_present);
+        assert!(
+            plain_present,
+            "unlisted brokered companion entry without protecting marker must fail closed"
+        );
         assert!(
             protected_present,
             "protected marker + present brokered companion entry must report is_present() == true"
@@ -1989,5 +1992,73 @@ fn unprotected_copy_environment_succeeds_even_with_damaged_overrides_record() {
             crate::try_get_env(&project, "staging", "APP_NAME").expect("read copied"),
             Some("demo".to_owned())
         );
+    });
+}
+
+#[test]
+fn any_project_protected_readonly_allows_deleted_unprotected_folders_and_orphan_brokered_fails_closed()
+ {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        let project = home.join("deleted-unprotected-proj");
+        std::fs::create_dir_all(&project).expect("create project dir");
+        std::fs::write(
+            project.join("lpm.json"),
+            format!(r#"{{"vault":"{VAULT}"}}"#),
+        )
+        .expect("write lpm.json");
+
+        let source = crate::history::Source::new(crate::history::Action::Set);
+        crate::set_env(&project, "default", &[("TOKEN", "plain")], &source).expect("set env");
+        assert!(!any_project_protected_readonly().expect("unprotected present"));
+
+        // Removing the linked project folder must NOT make an unprotected project look protected.
+        std::fs::remove_dir_all(&project).expect("delete project folder");
+        assert!(
+            !any_project_protected_readonly().expect("unprotected with deleted folder"),
+            "deleted unprotected project folder must not block env pair"
+        );
+
+        // Even with a legacy pre-vaultId `.links` file pointing to a gone folder,
+        // an unprotected folder without `record.protection` / `record.brokered` / `.journal`
+        // must not falsely report hiding enabled.
+        let vault_file = crate::fallback::vault_file_name(VAULT);
+        let digest = vault_file.trim_end_matches(".vault");
+        let links_file = vaults_path(home).join(format!("{digest}.links"));
+        std::fs::write(
+            &links_file,
+            br#"{"schemaVersion":1,"folders":["/nonexistent/deleted-repo"]}"#,
+        )
+        .expect("write legacy links");
+        assert!(
+            !any_project_protected_readonly().expect("legacy links without vaultId"),
+            "legacy .links pointing at a deleted unprotected folder must not block env pair"
+        );
+
+        // Planting ONLY an orphaned `record.brokered` (without marker or `record.protection`)
+        // must fail closed on protection reads, brokered reads, and values writes.
+        let folder = vaults_path(home).join(companion_folder_name(VAULT));
+        std::fs::create_dir_all(&folder).expect("ensure companion folder");
+        let brokered_file = folder.join(BROKERED_ENTRY);
+        std::fs::write(&brokered_file, b"sealed-brokered-orphan").expect("plant orphan brokered");
+        assert!(any_project_protected_readonly().expect("orphan brokered detected"));
+        let prot = with_vault_transaction(|dir| read_effective_protection_unlocked(dir, VAULT))
+            .expect("read effective protection");
+        assert!(
+            matches!(prot, crate::EffectiveProtection::FailClosed { .. }),
+            "orphan brokered record must fail closed on read: {prot:?}"
+        );
+        let write_err = with_vault_transaction(|dir| {
+            check_brokered_write_unlocked(
+                dir,
+                VAULT,
+                &HashMap::from([(
+                    "default".to_owned(),
+                    HashMap::from([("TOKEN".to_owned(), "overwrite".to_owned())]),
+                )]),
+            )
+        })
+        .expect_err("orphan brokered record must refuse writes");
+        assert!(write_err.contains("brokered"), "{write_err}");
     });
 }

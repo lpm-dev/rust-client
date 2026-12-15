@@ -582,7 +582,7 @@ impl VercelClient {
     /// project via `GET /v9/projects/{project}[?teamId=...]`. Used when secret
     /// hiding is enabled so personal-account connections cannot bypass approval
     /// via a shared placeholder account or mutable project name.
-    async fn resolve_canonical_identity(&self) -> Result<(String, String), LpmError> {
+    async fn resolve_canonical_identity(&mut self) -> Result<(String, String), LpmError> {
         #[derive(serde::Deserialize)]
         struct VercelProjectIdentity {
             id: String,
@@ -630,6 +630,9 @@ impl VercelClient {
                     .into(),
             ));
         }
+        // Pin the immutable `prj_...` ID so subsequent list/apply requests
+        // cannot be redirected by a project rename.
+        self.config.project_id = identity.id.clone();
         Ok((identity.account_id, identity.id))
     }
 
@@ -980,7 +983,7 @@ enum PlatformClient {
 
 impl PlatformClient {
     async fn resolve_destination_tuple(
-        &self,
+        &mut self,
         env_name: &str,
         protected: bool,
     ) -> Result<(&'static str, String, String, String), LpmError> {
@@ -2217,7 +2220,7 @@ pub(super) async fn vars_connect(
     .await?;
     let expected_principal_id = platform_context.principal_id;
 
-    let (client, config, target_description) = match platform {
+    let (mut client, config, target_description) = match platform {
         "vercel" => {
             let project_id = parse_flag(args, "--project")
                 .filter(|value| !value.is_empty())
@@ -2361,11 +2364,9 @@ pub(super) async fn vars_connect(
     };
     let pre_connect_protection = lpm_vault::read_effective_protection_for_vault_id(&vault_id)
         .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    let connect_env = client.connect_environment().to_owned();
     let (dest_provider, dest_account, dest_project, dest_env) = client
-        .resolve_destination_tuple(
-            client.connect_environment(),
-            pre_connect_protection.is_protected(),
-        )
+        .resolve_destination_tuple(&connect_env, pre_connect_protection.is_protected())
         .await?;
     super::protection::check_destination_approved(
         &pre_connect_protection,
@@ -2534,14 +2535,23 @@ pub(super) async fn vars_platform_push(
         &dest_project,
         &dest_env,
     )?;
-    let local = std::sync::Arc::new(
-        lpm_runner::dotenv::load_project_env_for_resolved_with_config(
-            project_dir,
-            &resolved_env,
-            config.as_ref(),
-            lpm_runner::dotenv::OverridePolicy::Exclude,
-        )?,
-    );
+    let loaded_child = lpm_runner::dotenv::load_project_env_child_for_resolved_with_config(
+        project_dir,
+        &resolved_env,
+        config.as_ref(),
+        lpm_runner::dotenv::OverridePolicy::Exclude,
+    )?;
+    // Verify the protection policy returned with the loaded values themselves
+    // (closes any local `lpm.json` swap between gate check and value load).
+    super::protection::check_destination_approved(
+        loaded_child.protection(),
+        lpm_vault::DestinationKind::Push,
+        dest_provider,
+        &dest_account,
+        &dest_project,
+        &dest_env,
+    )?;
+    let local = std::sync::Arc::new(loaded_child.into_vars());
     let local = client.prepare_local(
         local,
         config

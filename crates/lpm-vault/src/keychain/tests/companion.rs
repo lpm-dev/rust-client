@@ -1519,17 +1519,35 @@ fn keychain_brokered_mirror_read_respects_protected_feature_and_fails_closed_on_
     .is_present());
     assert_eq!(storage.reads.get(&brokered_account).copied(), Some(1));
 
-    // Corrupt brokered mirror: ignored for unprotected marker (zero reads),
-    // fails closed (is_present() == true) for protected marker.
+    // Unlisted brokered record with plain marker fails closed without reading
+    // item bytes (non-interactive existence check only); corrupt brokered
+    // mirror with protected marker fails closed in one read.
     storage.reads.clear();
     storage
         .values
         .insert(brokered_account.clone(), "{not-valid-json".to_owned());
+    let unlisted =
+        companion_gate::read_keychain_brokered(&mut storage, Some(&plain_marker), VAULT, None);
     assert!(
-        !companion_gate::read_keychain_brokered(&mut storage, Some(&plain_marker), VAULT, None,)
-            .is_present()
+        matches!(unlisted, crate::EffectiveBrokered::FailClosed { .. }),
+        "unlisted brokered record without protecting marker must fail closed: {unlisted:?}"
     );
     assert_eq!(storage.reads.get(&brokered_account).copied(), None);
+    let plain_gate = companion_gate::authorize(&mut storage, VAULT, Operation::Write)
+        .expect("authorize plain write");
+    assert!(
+        companion_gate::check_keychain_brokered_write_with_gate(
+            &mut storage,
+            VAULT,
+            &plain_gate,
+            &HashMap::from([(
+                "default".to_owned(),
+                HashMap::from([("TOKEN".to_owned(), "overwrite".to_owned())]),
+            )]),
+        )
+        .is_err(),
+        "unlisted brokered record must refuse writes even without a protecting marker"
+    );
 
     let corrupt =
         companion_gate::read_keychain_brokered(&mut storage, Some(&protected_marker), VAULT, None);

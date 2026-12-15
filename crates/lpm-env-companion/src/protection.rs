@@ -654,17 +654,19 @@ impl<'de> Visitor<'de> for UniqueBrokeredEnvMap {
         A: MapAccess<'de>,
     {
         let mut keys = BTreeMap::new();
-        while let Some((key, entry)) = access.next_entry::<String, BrokeredKeyEntry>()? {
+        while let Some(key) = access.next_key::<String>()? {
             if keys.len() >= MAX_PUBLIC_KEYS_PER_ENV {
                 return Err(serde::de::Error::custom(
                     "the brokered mirror lists too many keys in an environment",
                 ));
             }
-            if keys.insert(key, entry).is_some() {
+            if keys.contains_key(&key) {
                 return Err(serde::de::Error::custom(
                     "the brokered mirror lists a duplicate variable key",
                 ));
             }
+            let entry = access.next_value::<BrokeredKeyEntry>()?;
+            keys.insert(key, entry);
         }
         Ok(keys)
     }
@@ -700,19 +702,19 @@ impl<'de> Deserialize<'de> for BrokeredMirror {
                 A: MapAccess<'de>,
             {
                 let mut envs = BTreeMap::new();
-                while let Some((env, wrapper)) =
-                    access.next_entry::<String, BrokeredEnvWrapper>()?
-                {
+                while let Some(env) = access.next_key::<String>()? {
                     if envs.len() >= MAX_PUBLIC_ENVIRONMENTS {
                         return Err(serde::de::Error::custom(
                             "the brokered mirror lists too many environments",
                         ));
                     }
-                    if envs.insert(env, wrapper.0).is_some() {
+                    if envs.contains_key(&env) {
                         return Err(serde::de::Error::custom(
                             "the brokered mirror lists a duplicate environment",
                         ));
                     }
+                    let wrapper = access.next_value::<BrokeredEnvWrapper>()?;
+                    envs.insert(env, wrapper.0);
                 }
                 Ok(BrokeredMirror(envs))
             }

@@ -41,12 +41,14 @@ pub(super) fn oidc_provider_for_registry(
 }
 
 /// Project-wide secret classifier built from a single Vault snapshot and
-/// optional `lpm.json` schema. Taint patterns are built lazily on first check
-/// of a statically public value so `FailClosed`, `Unprotected`, and statically
-/// hidden lookups never compile an Aho-Corasick automaton.
+/// optional `lpm.json` schema. Always receives both team values and personal
+/// overrides (empty on unprotected projects) so hidden personal overrides
+/// always participate in taint classification. Taint patterns are built lazily
+/// on first check of a statically public value so `FailClosed`, `Unprotected`,
+/// and statically hidden lookups never compile an Aho-Corasick automaton.
 pub(super) struct ProjectEnvClassifier<'a> {
     values: &'a EnvironmentMap,
-    overrides: Option<&'a HashMap<String, PersonalOverrides>>,
+    overrides: &'a HashMap<String, PersonalOverrides>,
     protection: &'a EffectiveProtection,
     brokered: &'a EffectiveBrokered,
     schema: Option<&'a EnvSchema>,
@@ -57,7 +59,7 @@ impl<'a> ProjectEnvClassifier<'a> {
     pub(super) fn new(all: &'a AllRunEnvironments, schema: Option<&'a EnvSchema>) -> Self {
         Self {
             values: &all.values,
-            overrides: Some(&all.overrides),
+            overrides: &all.overrides,
             protection: &all.protection,
             brokered: &all.brokered,
             schema,
@@ -71,7 +73,7 @@ impl<'a> ProjectEnvClassifier<'a> {
     ) -> Self {
         Self {
             values: &stored.values,
-            overrides: None,
+            overrides: &stored.overrides,
             protection: &stored.protection,
             brokered: &stored.brokered,
             schema,
@@ -97,7 +99,7 @@ impl<'a> ProjectEnvClassifier<'a> {
                 }
                 lpm_runner::dotenv::build_pattern_set_from_environments(
                     self.values,
-                    self.overrides,
+                    Some(self.overrides),
                     self.protection,
                     self.schema,
                 )
@@ -274,12 +276,19 @@ pub(super) fn format_protected_env_output(
     secret_keys: &HashSet<String>,
 ) -> Result<ProtectedPrintOutput, LpmError> {
     if !protection.is_protected() {
-        let mut selected = vars.clone();
-        if let (Some(schema), Some(keep)) = (schema, include_rule) {
-            selected.retain(|key, _| schema.vars.get(key).is_some_and(keep));
-        }
-        let emitted_count = selected.len();
-        let rendered = lpm_env::format_env(&selected, format, secret_keys);
+        let (emitted_count, rendered) = if let (Some(schema), Some(keep)) = (schema, include_rule) {
+            let mut selected: HashMap<String, String> = HashMap::with_capacity(vars.len());
+            for (key, value) in vars {
+                if schema.vars.get(key).is_some_and(keep) {
+                    selected.insert(key.clone(), value.clone());
+                }
+            }
+            let count = selected.len();
+            let rendered = lpm_env::format_env(&selected, format, secret_keys);
+            (count, rendered)
+        } else {
+            (vars.len(), lpm_env::format_env(vars, format, secret_keys))
+        };
         return Ok(ProtectedPrintOutput {
             rendered,
             emitted_count,
@@ -328,7 +337,8 @@ pub(super) fn format_protected_env_output(
                 continue;
             }
             let is_brokered = brokered_entry_for_key(key).is_some();
-            let is_hidden_value = vars.get(key).is_some_and(|value| is_hidden(key, value));
+            let is_hidden_value = lpm_runner::dotenv::env_map_get(vars, key)
+                .is_some_and(|value| is_hidden(key, value));
             if is_brokered || is_hidden_value {
                 return Err(LpmError::env_hidden_required_key_hidden(
                     key.to_owned(),
@@ -524,6 +534,14 @@ pub(super) fn require_destinations_approved_for_vault_id(
 ) -> Result<(), LpmError> {
     let protection = lpm_vault::read_effective_protection_for_vault_id(vault_id)
         .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    if environments.is_empty() {
+        if protection.is_protected() {
+            return Err(LpmError::env_hidden_destination_not_approved(Some(
+                safe_destination_target(provider, account, project, "*"),
+            )));
+        }
+        return Ok(());
+    }
     for environment in environments {
         check_destination_approved(&protection, kind, provider, account, project, environment)?;
     }

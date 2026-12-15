@@ -29,16 +29,11 @@ pub(super) fn read_all_with_storage(
 ) -> Result<crate::overrides::AllOverrides, String> {
     super::validate_vault_id(vault_id)?;
     let gate = authorize(storage, vault_id, Operation::ReadApplyingOverrides)?;
-    let is_protected = if crate::companion::protection::is_protected_marker(gate.marker()) {
-        true
-    } else {
-        let prot_account = record_account(
-            crate::companion::protection::PROTECTION_KIND,
-            vault_id,
-            None,
+    let is_protected = crate::companion::protection::is_protected_marker(gate.marker())
+        || !matches!(
+            super::companion_gate::has_unlisted_protection_or_brokered(storage, vault_id),
+            Ok(false)
         );
-        !matches!(storage.claimed_access(&prot_account), Ok(None))
-    };
     // Overrides live beside values: a project without them has none.
     let Some(protected_values) = values_demand_approval(storage, vault_id)? else {
         return Ok((BTreeMap::new(), None, is_protected));

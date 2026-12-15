@@ -359,13 +359,16 @@ fn list(
         all.retain(|name, _| name == selected);
     }
     let protected_run = if is_protected_vault {
-        let loaded = lpm_vault::try_get_all_run_environments(project_dir).map_err(vault_error)?;
-        if loaded.protection.is_protected() {
-            let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(vault_error)?;
-            Some((loaded, config))
-        } else {
-            None
+        let mut loaded =
+            lpm_vault::try_get_all_run_environments(project_dir).map_err(vault_error)?;
+        if !loaded.protection.is_protected() {
+            loaded.protection = lpm_vault::EffectiveProtection::FailClosed {
+                reason: "protection state changed between override and environment reads"
+                    .to_owned(),
+            };
         }
+        let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(vault_error)?;
+        Some((loaded, config))
     } else {
         None
     };

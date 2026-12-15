@@ -162,6 +162,21 @@ pub fn load_project_env_for_resolved_with_config(
     config: Option<&lpm_json::LpmJsonConfig>,
     policy: OverridePolicy,
 ) -> Result<HashMap<String, String>, LpmError> {
+    Ok(
+        load_project_env_child_for_resolved_with_config(project_dir, resolved, config, policy)?
+            .into_vars(),
+    )
+}
+
+/// Like [`load_project_env_for_resolved_with_config`], returning the composed
+/// [`ChildEnv`] so callers can inspect the protection policy from the exact
+/// same vault read that supplied the values.
+pub fn load_project_env_child_for_resolved_with_config(
+    project_dir: &Path,
+    resolved: &lpm_env::ResolvedEnv,
+    config: Option<&lpm_json::LpmJsonConfig>,
+    policy: OverridePolicy,
+) -> Result<ChildEnv, LpmError> {
     let mut child = load_project_env_layers_for_resolved(project_dir, resolved, config, policy)?
         .compose(None, None)?;
     let validator = config
@@ -175,7 +190,7 @@ pub fn load_project_env_for_resolved_with_config(
             ..Default::default()
         },
     )?;
-    Ok(child.into_vars())
+    Ok(child)
 }
 
 /// Classification of a project's Vault and override values under its active
@@ -461,15 +476,18 @@ impl ChildEnv {
             return true;
         }
         if !self.values_environment.is_empty()
-            && !matches!(self.brokered.entry(&self.values_environment, key), Ok(None))
+            && !matches!(
+                brokered_has_key(&self.brokered, &self.values_environment, key),
+                Ok(false)
+            )
         {
             return true;
         }
         if !self.requested_environment.is_empty()
             && self.requested_environment != self.values_environment
             && !matches!(
-                self.brokered.entry(&self.requested_environment, key),
-                Ok(None)
+                brokered_has_key(&self.brokered, &self.requested_environment, key),
+                Ok(false)
             )
         {
             return true;
@@ -1188,6 +1206,26 @@ pub fn merge_configured_service_env(
     }
     remove_dangerous_env_vars(vars, "service env");
     Ok(())
+}
+
+/// Platform-consistent brokered-key lookup (exact on Unix, ASCII
+/// case-insensitive on Windows).
+#[inline]
+pub fn brokered_has_key<'a>(
+    brokered: &'a lpm_vault::EffectiveBrokered,
+    environment: &str,
+    key: &str,
+) -> Result<bool, &'a str> {
+    if cfg!(windows) {
+        Ok(brokered
+            .environment_entries(environment)?
+            .is_some_and(|map| {
+                map.keys()
+                    .any(|existing| existing.eq_ignore_ascii_case(key))
+            }))
+    } else {
+        Ok(brokered.entry(environment, key)?.is_some())
+    }
 }
 
 /// Platform-consistent env-var name lookup in a `BTreeSet` (O(log N) exact on
@@ -2044,9 +2082,15 @@ fn evaluate_child_env_with_case_policy(
             validator.validate_with_default_policy(vars, context, |key| !is_denied_env_var(key));
         let is_brokered_key = |key: &str| {
             let in_requested = !requested_environment.is_empty()
-                && matches!(brokered.entry(requested_environment, key), Ok(Some(_)));
+                && matches!(
+                    brokered_has_key(brokered, requested_environment, key),
+                    Ok(true)
+                );
             let in_values = !values_environment.is_empty()
-                && matches!(brokered.entry(values_environment, key), Ok(Some(_)));
+                && matches!(
+                    brokered_has_key(brokered, values_environment, key),
+                    Ok(true)
+                );
             in_requested || in_values
         };
         if protection.is_protected() {

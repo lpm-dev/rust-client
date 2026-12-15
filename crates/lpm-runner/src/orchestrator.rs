@@ -1571,6 +1571,13 @@ pub fn run_services_with_config(
         terminal_eprintln!("  {}", lpm_common::color::Painted::dimmed(&notice));
         crate::dotenv::log_personal_override_names(|| loaded.layers.override_names());
     }
+    let env_name = loaded.env_name.clone();
+    // Release `loaded` (`raw_vault_read` containing other environments' secrets)
+    // and `env_scope` before spawning long-lived dev services; `_mask_guard`
+    // keeps the compiled `Arc<PatternSet>` active for the session.
+    drop(loaded);
+    drop(_env_scope_binding);
+    drop(env_scope);
     for name in &service_names {
         let config = &active_services[name];
         let color = color_map[name];
@@ -1931,7 +1938,7 @@ pub fn run_services_with_config(
             service_runtime_hints: &options.service_runtime_hints,
             service_envs: &service_envs,
             env_validator: validator.as_ref(),
-            env_name: loaded.env_name.as_deref().unwrap_or("default"),
+            env_name: env_name.as_deref().unwrap_or("default"),
             validate_env_schema: validate_schema,
             port_map: &port_map,
             color_map: &color_map,

@@ -1117,26 +1117,50 @@ fn try_get_all_environments_excluding_overrides_full(
     })
 }
 
-/// Team values across all environments together with effective protection and
-/// brokered mirror metadata from a single overrides-excluded vault read.
+/// Team values across all environments together with effective protection,
+/// brokered mirror metadata, and (when `protection` is `Protected(_)`)
+/// personal overrides for cross-layer taint classification, all from a single
+/// vault lock. On unprotected projects `overrides` is empty with zero extra reads.
 #[derive(Debug)]
 pub struct StoredEnvironmentsWithProtection {
     pub values: EnvironmentMap,
+    pub overrides: HashMap<String, PersonalOverrides>,
     pub protection: EffectiveProtection,
     pub brokered: EffectiveBrokered,
 }
 
-/// Reads all team environments (excluding personal overrides) together with
-/// `EffectiveProtection` and `EffectiveBrokered` in a single vault lock.
+/// Reads all team environments together with `EffectiveProtection`,
+/// `EffectiveBrokered`, and (when `protection` is `Protected(_)`) personal
+/// overrides for taint classification, in a single vault lock.
 pub fn try_get_all_environments_with_protection(
     project_dir: &Path,
 ) -> Result<StoredEnvironmentsWithProtection, String> {
-    let (values, protection, brokered) =
-        try_get_all_environments_excluding_overrides_full(project_dir)?;
-    Ok(StoredEnvironmentsWithProtection {
-        values,
-        protection,
-        brokered,
+    let Some(vault_id) = vault_id::read_vault_id(project_dir) else {
+        return Ok(StoredEnvironmentsWithProtection {
+            values: EnvironmentMap::new(),
+            overrides: HashMap::new(),
+            protection: EffectiveProtection::Unprotected,
+            brokered: EffectiveBrokered::None,
+        });
+    };
+    validate_explicit_vault_id(&vault_id)?;
+    with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
+        let (envs, protection, brokered) =
+            read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
+        let overrides = if matches!(protection, EffectiveProtection::Protected(_)) {
+            overrides::read_all_unlocked(directory, &vault_id)?
+                .0
+                .into_iter()
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        Ok(StoredEnvironmentsWithProtection {
+            values: envs.unwrap_or_default(),
+            overrides,
+            protection,
+            brokered,
+        })
     })
 }
 
@@ -1152,15 +1176,18 @@ pub fn try_get_all_env_excluding_overrides(
     Ok((run.values, run.protection))
 }
 
-/// Like [`try_get_run_environment`], but excludes personal overrides while
-/// preserving `values_environment`, `other_env_values` (for cross-environment
-/// taint), `protection`, and `brokered`.
+/// Like [`try_get_run_environment`], but excludes personal overrides from
+/// `overrides` while preserving `values_environment`, `other_env_values`,
+/// `other_env_overrides` (for cross-layer taint when `protection` is
+/// `Protected(_)`), `protection`, and `brokered`.
 pub fn try_get_run_environment_excluding_overrides(
     project_dir: &Path,
     env: Option<&str>,
 ) -> Result<RunEnvironment, String> {
-    let (mut envs, protection, brokered) =
-        try_get_all_environments_excluding_overrides_full(project_dir)?;
+    let stored = try_get_all_environments_with_protection(project_dir)?;
+    let mut envs = stored.values;
+    let protection = stored.protection;
+    let brokered = stored.brokered;
     let (values_environment, values) = match env {
         Some(name) => {
             let own = envs.remove(name).unwrap_or_default();
@@ -1185,6 +1212,12 @@ pub fn try_get_run_environment_excluding_overrides(
     } else {
         EnvironmentMap::new()
     };
+    let other_env_overrides: std::collections::BTreeMap<String, PersonalOverrides> =
+        if matches!(protection, EffectiveProtection::Protected(_)) {
+            stored.overrides.into_iter().collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
     let has_brokered_credentials = brokered.is_present();
     Ok(RunEnvironment {
         values,
@@ -1195,7 +1228,7 @@ pub fn try_get_run_environment_excluding_overrides(
         brokered,
         has_brokered_credentials,
         other_env_values,
-        other_env_overrides: std::collections::BTreeMap::new(),
+        other_env_overrides,
     })
 }
 
@@ -2343,9 +2376,10 @@ pub fn copy_environment_with_schema_secrets(
 
             if !public_candidates.is_empty() {
                 // At least one copied key is statically public in both `source`
-                // and `target`; load overrides and run multi-pass fixed-point
-                // taint across all environments and overrides.
-                let overrides = read_all_run_environments_unlocked(directory, &vault_id)?.overrides;
+                // and `target`; load overrides only (reusing `environments` and
+                // `protection` already read above) and run multi-pass
+                // fixed-point taint across all environments and overrides.
+                let (overrides, _, _) = overrides::read_all_unlocked(directory, &vault_id)?;
                 let mut hidden_inputs: Vec<lpm_common::secret_mask::SecretInput> = Vec::new();
                 let mut public_entries: Vec<(&str, &str)> = Vec::new();
                 for (env_name, vals) in &environments {

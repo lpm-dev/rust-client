@@ -1674,8 +1674,10 @@ async fn vercel_connect_enforces_server_canonical_account_and_project_id() {
         })))
         .mount(&vercel_mock)
         .await;
+    // After resolving `my-app` -> `prj_123`, `VercelClient::list()` must use
+    // the pinned canonical `prj_123` ID rather than the mutable project name.
     Mock::given(method("GET"))
-        .and(path("/v10/projects/my-app/env"))
+        .and(path("/v10/projects/prj_123/env"))
         .and(header("authorization", "Bearer tok_alice"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "envs": [] })))
         .mount(&vercel_mock)
@@ -1793,5 +1795,156 @@ fn env_check_redacts_invisible_character_positions_and_runs_for_hidden_keys() {
     assert!(
         public_warn.get("characters").is_some(),
         "public key warning keeps full character details: {public_warn}"
+    );
+}
+
+#[test]
+fn personal_override_secrets_taint_public_keys_across_get_list_export_and_ci_print() {
+    let project = TempProject::empty(r#"{"name":"override-taint-all-surfaces"}"#);
+    let override_secret = "override_only_secret_445566";
+    lpm(&project)
+        .args([
+            "env",
+            "set",
+            "PERSONAL_TOKEN=team_placeholder_value_1",
+            &format!("NEXT_PUBLIC_EMBED=x-{override_secret}"),
+            "NEXT_PUBLIC_CLEAN=clean-public-value",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args([
+            "env",
+            "override",
+            "set",
+            &format!("PERSONAL_TOKEN={override_secret}"),
+        ])
+        .assert()
+        .success();
+    plant_protection(&project, &[], &[], None);
+
+    // `env get --reveal` must refuse.
+    let get_reveal = lpm_protected(&project)
+        .args(["env", "get", "NEXT_PUBLIC_EMBED", "--reveal", "--json"])
+        .output()
+        .unwrap();
+    assert!(!get_reveal.status.success());
+    assert_eq!(
+        parse_error_json(&get_reveal)["error_code"],
+        lpm_common::ENV_HIDDEN_REVEAL_UNAVAILABLE
+    );
+    assert!(!String::from_utf8_lossy(&get_reveal.stdout).contains(override_secret));
+
+    // `env get --json` must return `hidden: true` without the secret.
+    let get_json = parse_json_output(
+        &lpm_protected(&project)
+            .args(["env", "get", "NEXT_PUBLIC_EMBED", "--json"])
+            .output()
+            .unwrap(),
+        "override-tainted env get",
+    );
+    assert_eq!(get_json["hidden"], true);
+    assert!(!get_json.to_string().contains(override_secret));
+
+    // `env list --json` must hide `NEXT_PUBLIC_EMBED`.
+    let list_json = parse_json_output(
+        &lpm_protected(&project)
+            .args(["env", "list", "--json"])
+            .output()
+            .unwrap(),
+        "override-tainted env list",
+    );
+    assert_eq!(
+        list_json["values"]["NEXT_PUBLIC_EMBED"],
+        "[hidden:NEXT_PUBLIC_EMBED]"
+    );
+    assert!(!list_json.to_string().contains(override_secret));
+
+    // `env export` must omit `NEXT_PUBLIC_EMBED` and never write the secret.
+    let export_out = lpm_protected(&project)
+        .args(["env", "export", ".env.override-taint", "--json"])
+        .output()
+        .unwrap();
+    assert!(export_out.status.success());
+    let exported = project.read_file(".env.override-taint");
+    assert!(exported.contains("NEXT_PUBLIC_CLEAN=clean-public-value"));
+    assert!(exported.contains("# NEXT_PUBLIC_EMBED=[hidden:NEXT_PUBLIC_EMBED]"));
+    assert!(!exported.contains(override_secret));
+
+    // `env print --ci` (overrides-excluded) must still taint-omit `NEXT_PUBLIC_EMBED`.
+    let ci_print = lpm_protected(&project)
+        .args(["env", "print", "--ci"])
+        .output()
+        .unwrap();
+    assert!(
+        ci_print.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ci_print.stderr)
+    );
+    let ci_stdout = String::from_utf8_lossy(&ci_print.stdout);
+    assert!(ci_stdout.contains("NEXT_PUBLIC_CLEAN=clean-public-value"));
+    assert!(!ci_stdout.contains(override_secret));
+}
+
+#[test]
+fn env_pair_is_not_blocked_when_unprotected_project_folder_is_deleted() {
+    let project = TempProject::empty(r#"{"name":"unprotected-deleted-pair"}"#);
+    lpm(&project)
+        .args(["env", "set", "API_KEY=plain_value"])
+        .assert()
+        .success();
+
+    let other_dir = project.home().join("other-checkout");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    std::fs::write(other_dir.join("package.json"), r#"{"name":"other"}"#).unwrap();
+
+    // Remove the unprotected project's `lpm.json`.
+    std::fs::remove_file(project.path().join("lpm.json")).unwrap();
+
+    // `env pair` without `--yes` must reach confirmation_required (never `env_hidden.weaken_refused`).
+    let pair_out = lpm(&project)
+        .current_dir(&other_dir)
+        .args(["env", "pair", "ABC123", "--json"])
+        .output()
+        .unwrap();
+    assert!(!pair_out.status.success());
+    let err = parse_error_json(&pair_out);
+    assert_ne!(
+        err["error_code"],
+        lpm_common::ENV_HIDDEN_WEAKEN_REFUSED,
+        "deleted unprotected project must never block env pair: {err}"
+    );
+}
+
+#[tokio::test]
+async fn env_rotate_key_org_enforces_cloud_share_destination_gate() {
+    let project = TempProject::empty(r#"{"name":"protected-rotate-org"}"#);
+    lpm(&project)
+        .args(["env", "set", "API_KEY=secret_rotate_org_val"])
+        .assert()
+        .success();
+    let mock = MockRegistry::start().await;
+    lpm_vault::vault_id::write_org_sync_version_for_principal(
+        project.path(),
+        "acme",
+        1,
+        lpm_vault::vault_id::SyncPrincipal {
+            registry_url: &mock.url(),
+            principal_id: "org-1",
+        },
+    )
+    .expect("bind org sync principal");
+    plant_protection(&project, &[], &[], None);
+
+    let out = lpm_protected(&project)
+        .env("LPM_REGISTRY_URL", mock.url())
+        .args(["env", "rotate-key", "--org", "acme", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = parse_error_json(&out);
+    assert_eq!(
+        err["error_code"],
+        lpm_common::ENV_HIDDEN_DESTINATION_NOT_APPROVED
     );
 }

@@ -302,6 +302,27 @@ async fn env_rotate_org_key(
         .org_sync_principal_for_registry(org_slug, client.base_url())
         .map_err(LpmError::Env)?;
 
+    let pre_provider = super::protection::lpm_provider_for_registry(client.base_url())?;
+    if let Some(org_id) = expected_principal_id.as_deref() {
+        super::protection::require_destination_approved_for_vault_id(
+            &vault_id,
+            lpm_vault::DestinationKind::CloudShare,
+            &pre_provider,
+            org_id,
+            &vault_id,
+            "all",
+        )?;
+    } else {
+        super::protection::require_any_approved_destination_for_vault_id(
+            &vault_id,
+            lpm_vault::DestinationKind::CloudShare,
+            &pre_provider,
+            org_slug,
+            Some(&vault_id),
+            Some("all"),
+        )?;
+    }
+
     let (pulled, pulled_registry_url) = pull_org_with_local_key_first(
         client,
         org_slug,
@@ -317,6 +338,15 @@ async fn env_rotate_org_key(
         principal_id: pulled_principal_id,
         ..
     } = pulled;
+    let pulled_provider = super::protection::lpm_provider_for_registry(&pulled_registry_url)?;
+    super::protection::require_destination_approved_for_vault_id(
+        &vault_id,
+        lpm_vault::DestinationKind::CloudShare,
+        &pulled_provider,
+        &pulled_principal_id,
+        &vault_id,
+        "all",
+    )?;
     let environment_names = validate_rotation_payload(&raw_json).map_err(LpmError::Env)?;
     let raw_json = std::sync::Arc::new(raw_json);
     let expected_content_key_version =
@@ -329,7 +359,9 @@ async fn env_rotate_org_key(
         output::info("rotating organization env encryption key...");
     }
 
-    let (result, registry_url) =
+    let gate_error: std::sync::Arc<std::sync::Mutex<Option<LpmError>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let rotate_outcome =
         super::auth::execute_sync_with_bearer(client, |registry_url, auth_token| {
             let vault_id = vault_id.clone();
             let raw_json = std::sync::Arc::clone(&raw_json);
@@ -337,6 +369,7 @@ async fn env_rotate_org_key(
             let pulled_principal_id = pulled_principal_id.clone();
             let expected_principal_id = expected_principal_id.clone();
             let project_dir = project_dir.clone();
+            let gate_error = std::sync::Arc::clone(&gate_error);
             async move {
                 if registry_url != pulled_registry_url {
                     return Err(lpm_vault::sync::SyncError::from(
@@ -361,6 +394,25 @@ async fn env_rotate_org_key(
                     &registry_url,
                     expected_principal_id.as_deref(),
                 )?;
+                let check = super::protection::lpm_provider_for_registry(&registry_url).and_then(
+                    |send_provider| {
+                        super::protection::require_destination_approved_for_vault_id(
+                            &vault_id,
+                            lpm_vault::DestinationKind::CloudShare,
+                            &send_provider,
+                            &access.organization_id,
+                            &vault_id,
+                            "all",
+                        )
+                    },
+                );
+                if let Err(err) = check {
+                    let msg = err.to_string();
+                    if let Ok(mut slot) = gate_error.lock() {
+                        *slot = Some(err);
+                    }
+                    return Err(lpm_vault::sync::SyncError::from(msg));
+                }
                 let result = lpm_vault::sync::push_org_with_keys_and_access(
                     &registry_url,
                     &auth_token,
@@ -379,7 +431,18 @@ async fn env_rotate_org_key(
                 Ok((result, registry_url))
             }
         })
-        .await?;
+        .await;
+    let (result, registry_url) = match rotate_outcome {
+        Ok(value) => value,
+        Err(err) => {
+            if let Ok(mut slot) = gate_error.lock()
+                && let Some(structured) = slot.take()
+            {
+                return Err(structured);
+            }
+            return Err(err);
+        }
+    };
     let version = result
         .version
         .ok_or_else(|| LpmError::Env("rotation response omitted the new version".into()))?;
