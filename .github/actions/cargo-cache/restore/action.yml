@@ -51,9 +51,17 @@ runs:
         if [ "$SAVES" != true ]; then
           restore_keys+=$'\n'"$family"
         fi
-        paths=$'~/.cargo/registry\n~/.cargo/git'
-        if [ "$TARGET" = true ]; then paths+=$'\ntarget'; fi
+        registry_family="cargo-$RUNNER_OS-$RUNNER_ARCH-registry-registry-"
+        registry_week="$registry_family$(date -u +%G-W%V)-"
+        registry_paths=$'~/.cargo/registry/index\n~/.cargo/registry/cache\n~/.cargo/git/db'
+        paths="$registry_paths"
+        if [ "$TARGET" = true ]; then paths=target; fi
         {
+          echo "registry-key=$registry_week$SOURCES"
+          echo "registry-family=$registry_family"
+          echo "registry-paths<<LPM_REGISTRY_PATHS"
+          echo "$registry_paths"
+          echo "LPM_REGISTRY_PATHS"
           echo "target=$TARGET"
           echo "key=$week$SOURCES"
           echo "restore-keys<<LPM_CARGO_CACHE_KEYS"
@@ -70,6 +78,14 @@ runs:
           echo "$paths"
           echo "LPM_CARGO_CACHE_PATHS"
         } >> "$GITHUB_ENV"
+
+    - name: Restore shared registry
+      if: steps.key.outputs.target == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.key.outputs.registry-paths }}
+        key: ${{ steps.key.outputs.registry-key }}
+        restore-keys: ${{ steps.key.outputs.registry-family }}
 
     - name: Restore
       id: restore

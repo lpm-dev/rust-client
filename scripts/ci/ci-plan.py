@@ -10,7 +10,7 @@ give the one verdict branch protection requires.
            member first waits for the build it follows
 
 Modes:
-  pr      a pull request: the pull request tier
+  pr      a pull request: full tier unless only docs or known crate sources changed
   queue   a merge queue entry: the pull request tier and the platform tier
   follow  a stack member with a higher member being built behind it: the
           queue builds every entry, and the higher build holds this one's
@@ -28,9 +28,11 @@ import json
 import os
 import random
 import re
+import subprocess
 import sys
 import time
 import urllib.parse
+from pathlib import Path
 
 from github_api import github
 
@@ -58,6 +60,9 @@ FIRST_ATTEMPT = {
 
 EXPECTED = {
     'pr': TIER,
+    'pr-cli': TIER - {'wiping-allocator-miri', 'engine-compatibility'},
+    'pr-leaf': frozenset({'lint', 'workspace-tests', 'wiping-allocator-miri', 'engine-compatibility'}),
+    'pr-docs': frozenset({'lint'}),
     'queue': TIER | PLATFORM,
     'follow': frozenset(),
     'mirror': POST_MERGE,
@@ -137,11 +142,71 @@ def mode_for(event, freeze=False, queue_top=None, passed_in_queue=False):
     return 'full'
 
 
+def select_pr(paths, metadata):
+    """Unknown inputs and changes to the graph itself keep the full PR tier."""
+    if not paths:
+        return 'pr', []
+    sources = [path for path in paths if not re.fullmatch(r'(?:README|SECURITY|CONTRIBUTING|docs/[^/]+)\.md', path)]
+    if not sources:
+        return 'pr-docs', []
+    root = Path(metadata['workspace_root'])
+    owners, consumers = {}, {}
+    for package in metadata['packages']:
+        name = package['name']
+        if not re.fullmatch(r'lpm-[a-z0-9-]+', name):
+            return 'pr', []
+        directory = Path(package['manifest_path']).parent.relative_to(root)
+        owners[str(directory)] = name
+        for dependency in package['dependencies']:
+            consumers.setdefault(dependency['name'], set()).add(name)
+
+    affected = set()
+    for source in sources:
+        match = re.fullmatch(r'(crates/lpm-[a-z0-9-]+)/src/.+\.rs', source)
+        if not match or match[1] not in owners:
+            return 'pr', []
+        affected.add(owners[match[1]])
+
+    # Inventory tests read workspace sources, and workflow tests execute lpm-rs
+    # without a Cargo dependency on the CLI.
+    if 'lpm-windows-bindgen' in affected:
+        return 'pr', []
+    affected.add('lpm-integration-tests')
+    consumers.setdefault('lpm-cli', set()).add('lpm-workflows')
+    consumers.setdefault('lpm-workflows', set()).add('lpm-cli')
+    pending = list(affected)
+    while pending:
+        new = consumers.get(pending.pop(), set()) - affected
+        affected.update(new)
+        pending.extend(new)
+    if 'lpm-cli' in affected:
+        if affected & {'lpm-env-ffi', 'lpm-env-companion', 'lpm-env-backup'}:
+            return 'pr', []
+        return 'pr-cli', sorted(affected)
+    return 'pr-leaf', sorted(affected)
+
+
+def pull_request_plan(base):
+    if not re.fullmatch('[0-9a-f]{40}', base):
+        return 'pr', []
+    try:
+        def read(*args):
+            return subprocess.check_output(args, text=True, timeout=45)
+        if read('git', 'rev-parse', 'HEAD^1').strip() != base:
+            return 'pr', []
+        paths = read('git', 'diff', '--name-only', '-z', '--no-renames', base, 'HEAD', '--')
+        metadata = json.loads(read('cargo', 'metadata', '--locked', '--offline', '--no-deps', '--format-version=1'))
+        return select_pr(paths.rstrip('\0').split('\0'), metadata)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        print('::warning::Could not classify the pull request. Running the full PR tier.')
+        return 'pr', []
+
+
 def switches(mode):
     """Which job groups run in `mode`."""
     expected = EXPECTED[mode]
     return {
-        'tier': bool(expected & TIER),
+        'tier': 'release-check' in expected,
         'platform': bool(expected & PLATFORM),
         'post_merge': bool(expected & POST_MERGE),
     }
@@ -361,13 +426,19 @@ def run_plan(arguments):
             except SystemExit as error:
                 print(f'::warning::Could not tell whether the merge queue passed this commit, so every tier runs: {error}')
     mode = mode_for(event, freeze, queue_top, passed)
-    print(f'mode: {mode}')
+    packages = []
+    if mode == 'pr':
+        mode, packages = pull_request_plan(os.environ.get('PR_BASE_SHA', ''))
+    print(f'mode: {mode}, packages: {packages or "all applicable"}')
     if queue_top is not None:
         print(f'#{queue_top["pullRequest"]["number"]}, higher in this stack, is being built behind this entry; '
               f'this entry passes or fails with that build ({queue_top["headCommit"]["oid"]}).')
     if arguments.github_output:
         with open(arguments.github_output, 'a') as output:
             output.write(f'mode={mode}\n')
+            output.write('jobs=' + json.dumps(sorted(EXPECTED[mode])) + '\n')
+            if packages:
+                output.write('packages=' + ' '.join(packages) + '\n')
             for name, value in switches(mode).items():
                 output.write(f'{name}={"true" if value else "false"}\n')
     return 0

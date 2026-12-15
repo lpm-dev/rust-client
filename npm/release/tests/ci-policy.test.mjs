@@ -30,9 +30,9 @@ test("CI runs for pull requests targeting main and native stack branches", () =>
     .split(",")
     .map((branch) => branch.trim().replace(/^["']|["']$/g, ""));
   assert.ok(branches, "missing pull_request base branch policy");
-  for (const base of ["main", "codex/bun-converter-exit-race", "codex/organization-browser-env"]) {
+  for (const base of ["main", "codex/bun-converter-exit-race", "codex/organization-browser-env", "ci/stack"]) {
     assert.ok(
-      branches.some((pattern) => pattern === base || (pattern === "codex/**" && base.startsWith("codex/"))),
+      branches.some((pattern) => pattern === base || (pattern.endsWith("/**") && base.startsWith(pattern.slice(0, -2)))),
       `CI does not run for PRs targeting ${base}`,
     );
   }
@@ -232,7 +232,7 @@ test("the CI workflow token can only read the repository", () => {
 const DRAFT_GATE = "${{ !github.event.pull_request.draft }}";
 const DRAFT_GATE_AFTER_ANY_RESULT = "${{ always() && !github.event.pull_request.draft }}";
 
-test("draft pull requests run no CI jobs, and marking one ready runs them all", () => {
+test("draft pull requests run no CI jobs and marking one ready runs the selected checks", () => {
   const pullRequestWorkflows = fs
     .readdirSync(path.join(repoRoot, ".github/workflows"))
     .filter((name) => /\.ya?ml$/.test(name))
@@ -254,7 +254,7 @@ test("draft pull requests run no CI jobs, and marking one ready runs them all", 
     assert.ok(jobs.length > 0, `${name} has no jobs`);
     const conditionOf = (job) => job?.match(/^    if: (.*)$/m)?.[1];
     const followsPlanIn = (job) =>
-      /^    needs: plan$/m.test(job ?? "") && /^needs\.plan\.outputs\.[a-z_]+ == 'true'$/.test(conditionOf(job) ?? "");
+      /^    needs: plan$/m.test(job ?? "") && /^(?:needs\.plan\.outputs\.[a-z_]+ == 'true'|contains\(fromJSON\(needs\.plan\.outputs\.jobs \|\| '\[\]'\), '[a-z-]+'\))$/.test(conditionOf(job) ?? "");
     for (const [id, job] of jobs) {
       const condition = conditionOf(job);
       const followsPlan = followsPlanIn(job);
@@ -341,7 +341,11 @@ test("every gated job waits for the plan and runs only when its tier is switched
       const job = ciJob(ci, id);
       assert.ok(job, `ci.yml is missing ${id}`);
       assert.match(job, /^    needs: plan$/m, `${id} must wait for the plan`);
-      assert.match(job, new RegExp(`^    if: needs\\.plan\\.outputs\\.${tier} == 'true'$`, "m"), `${id} must run only in the ${tier} tier`);
+      if (["lint", "workspace-tests", "wiping-allocator-miri", "engine-compatibility"].includes(id)) {
+        assert.ok(job.includes(`    if: contains(fromJSON(needs.plan.outputs.jobs || '[]'), '${id}')\n`));
+      } else {
+        assert.match(job, new RegExp(`^    if: needs\\.plan\\.outputs\\.${tier} == 'true'$`, "m"), `${id} must run only in the ${tier} tier`);
+      }
     }
   }
   for (const id of tiers.platform) {
@@ -367,7 +371,7 @@ test("the plan only reads, and only merge queue runs can cancel runs, and nothin
     /api\('(?:POST|PUT|PATCH|DELETE)', f?'repos/,
     "the plan's write access is for cancelling dead merge-group runs and nothing else",
   );
-  for (const output of ["mode", "tier", "platform", "post_merge"]) {
+  for (const output of ["mode", "tier", "platform", "post_merge", "packages", "jobs"]) {
     assert.match(plan, new RegExp(`^      ${output}: \\$\\{\\{ steps\\.plan\\.outputs\\.${output} \\}\\}$`, "m"));
   }
   const step = ciStep(plan, "Choose what this run tests") ?? "";
@@ -624,26 +628,17 @@ test("every test run under the retrying profile annotates its retried tests", ()
   assert.doesNotMatch(gate, /python3 scripts\/ci\/nextest-run\.py/, "Windows runners call Python `python`");
 });
 
-test("every pull request runs the whole workspace test suite on Linux", () => {
+test("only leaf PRs use one partition and the plan pins PR changes to the checked-out merge base", () => {
+  const plan = ciJob(readCiWorkflow(), "plan");
+  assert.match(plan, /PR_BASE_SHA: \$\{\{ github.event.pull_request.base.sha \}\}/);
+  assert.match(plan, /fetch-depth: \$\{\{ github.event_name == 'pull_request' && 2 \|\| 1 \}\}/);
   const job = ciJob(readCiWorkflow(), "workspace-tests");
-  assert.ok(job, "missing Linux workspace tests");
-  assert.ok(planJobs("TIER").includes("workspace-tests"), "the workspace tests must run in the pull request tier");
-  const partitions = job.match(/^        partition: \[([^\]]+)\]$/m)?.[1].split(",").map((n) => Number(n.trim()));
-  assert.ok(partitions?.length > 0, "missing partition matrix");
-  assert.deepEqual(partitions, partitions.map((_, i) => i + 1), "partitions must be numbered from 1");
-  const selection = escapeRegExp("--locked --workspace --features lpm-cli/internal-test-sigstore-mock");
-  assert.match(ciStep(job, "Build workspace tests") ?? "", new RegExp(`^        run: cargo nextest run ${selection} --no-run$`, "m"));
-  const run = ciStep(job, "Workspace tests") ?? "";
-  assert.match(
-    run,
-    new RegExp(`^          PARTITION: hash:\\$\\{\\{ matrix\\.partition \\}\\}/${partitions.length}$`, "m"),
-    "the partitions must cover every test",
-  );
-  assert.match(
-    run,
-    new RegExp(`^        run: scripts/ci/with-hermetic-workflow-cli\\.sh --prebuilt python3 scripts/ci/nextest-run\\.py ${selection} --partition "\\$PARTITION" `, "m"),
-  );
-  assert.doesNotMatch(job, /-E |--exclude|--run-ignored/, "the workspace tests must not leave tests out");
+  assert.match(job, /partition: \$\{\{ fromJSON\(needs.plan.outputs.mode == 'pr-leaf' && '\[1\]' \|\| '\[1,2\]'\) \}\}/);
+  const run = ciStep(job, "Workspace tests");
+  assert.match(run, /MODE: \$\{\{ needs.plan.outputs.mode \}\}/);
+  assert.match(run, /PACKAGES: \$\{\{ needs.plan.outputs.packages \}\}/);
+  assert.match(run, /PARTITION: hash:\$\{\{ matrix.partition \}\}\/2/);
+  assert.match(run, /run: python3 scripts\/ci\/workspace-tests.py/);
 });
 
 test("release verification runs what pull requests leave out", () => {
@@ -757,4 +752,12 @@ test("artifact downloads need no Info-ZIP, and both Windows architectures prove 
     ciStep(ciJob(readWorkflow("windows-filesystem-gate.yml"), "verify"), "Fail-closed artifact downloads") ?? "",
     /^        shell: bash\n        run: bash scripts\/ci\/test-download-verified-artifact\.sh$/m,
   );
+});
+
+test("Cargo build caches store only target and restore dependencies from the shared registry cache", () => {
+  const restore = readRepoFile(".github/actions/cargo-cache/restore/action.yml");
+  assert.match(restore, /if \[ "\$TARGET" = true \]; then paths=target; fi/);
+  assert.match(restore, /name: Restore shared registry\n      if: steps.key.outputs.target == 'true'/);
+  assert.match(restore, /registry_family="cargo-\$RUNNER_OS-\$RUNNER_ARCH-registry-registry-"/);
+  assert.doesNotMatch(restore, /~\/.cargo\/registry\\n/, "avoid storing both unpacked and compressed crates");
 });

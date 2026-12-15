@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, "codex/**", "perf/**"]
+    branches: [main, "codex/**", "perf/**", "ci/**"]
     types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
     types: [checks_requested]
@@ -59,21 +59,26 @@ jobs:
       pull-requests: read
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
+      packages: ${{ steps.plan.outputs.packages }}
+      jobs: ${{ steps.plan.outputs.jobs }}
       tier: ${{ steps.plan.outputs.tier }}
       platform: ${{ steps.plan.outputs.platform }}
       post_merge: ${{ steps.plan.outputs.post_merge }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: scripts/ci
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+          sparse-checkout: ${{ github.event_name != 'pull_request' && 'scripts/ci' || '' }}
+          persist-credentials: false
 
       - name: Choose what this run tests
         id: plan
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.event_name != 'pull_request' && github.token || '' }}
           MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
           MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
           MERGE_FREEZE: ${{ vars.MERGE_FREEZE }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: python3 scripts/ci/ci-plan.py plan --github-output "$GITHUB_OUTPUT"
 
   # The queue rebuilds an entry under a new ref when one ahead of it leaves,
@@ -157,7 +162,7 @@ jobs:
 
   lint:
     needs: plan
-    if: needs.plan.outputs.tier == 'true'
+    if: contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'lint')
     name: Lint
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -437,19 +442,16 @@ jobs:
       - name: Save cargo cache
         uses: ./.github/actions/cargo-cache/save
 
-  # Every workspace test, split across two runners. Each builds the whole
-  # workspace once, with the Sigstore mock feature the workflow tests need, so
-  # one lpm-rs serves every test.
   workspace-tests:
     needs: plan
-    if: needs.plan.outputs.tier == 'true'
-    name: Linux workspace tests (${{ matrix.partition }}/2)
+    if: contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'workspace-tests')
+    name: Linux workspace tests (${{ matrix.partition }}/${{ needs.plan.outputs.mode == 'pr-leaf' && 1 || 2 }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2]
+        partition: ${{ fromJSON(needs.plan.outputs.mode == 'pr-leaf' && '[1]' || '[1,2]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -480,13 +482,12 @@ jobs:
       - name: Prepare Verdaccio
         uses: ./.github/actions/prepare-verdaccio
 
-      - name: Build workspace tests
-        run: cargo nextest run --locked --workspace --features lpm-cli/internal-test-sigstore-mock --no-run
-
       - name: Workspace tests
         env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          PACKAGES: ${{ needs.plan.outputs.packages }}
           PARTITION: hash:${{ matrix.partition }}/2
-        run: scripts/ci/with-hermetic-workflow-cli.sh --prebuilt python3 scripts/ci/nextest-run.py --locked --workspace --features lpm-cli/internal-test-sigstore-mock --partition "$PARTITION" --no-fail-fast --status-level slow --final-status-level fail
+        run: python3 scripts/ci/workspace-tests.py
 
       - name: Upload test timings
         if: ${{ !cancelled() }}
@@ -739,7 +740,7 @@ jobs:
 
   wiping-allocator-miri:
     needs: plan
-    if: needs.plan.outputs.tier == 'true'
+    if: contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'wiping-allocator-miri')
     name: Wiping allocator under Miri
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -770,7 +771,7 @@ jobs:
 
   engine-compatibility:
     needs: plan
-    if: needs.plan.outputs.tier == 'true'
+    if: contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'engine-compatibility')
     name: The shipped engine reads local history
     runs-on: ubuntu-latest
     timeout-minutes: 20
