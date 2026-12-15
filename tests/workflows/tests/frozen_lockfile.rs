@@ -1491,11 +1491,217 @@ fn a_frozen_install_of_an_unreadable_migrated_lockfile_says_how_to_recover_befor
         "lpm.lock",
         "[metadata]\nlockfile-version = 15\nresolved-with = \"migrate\"\n\n[[packages]\nname = \"broken\n",
     );
+    let forms: [(&str, &[&str], bool); 2] = [
+        ("lpm ci", &["ci"], false),
+        (
+            "lpm install --frozen-lockfile --force",
+            &["install", "--frozen-lockfile", "--force"],
+            false,
+        ),
+    ];
     assert_standalone_installs_fail_before_the_hook(
         &project,
-        &[("lpm ci", &["ci"], false)],
+        &forms,
         "was written by `lpm migrate`",
     );
+
+    // Without a hook, the install itself gives the same message first.
+    write_hooked_standalone_manifest(&project, serde_json::json!({ "scripts": {} }));
+    assert_standalone_installs_fail_before_the_hook(
+        &project,
+        &forms,
+        "was written by `lpm migrate`",
+    );
+}
+
+#[test]
+fn a_frozen_install_of_a_publish_directory_checks_its_lockfile_before_the_members_it_links_install()
+{
+    let project = workspace_with_hooked_lib();
+    project.write_file(
+        "packages/pub/package.json",
+        r#"{ "name": "pub", "version": "1.0.0", "publishConfig": { "directory": "dist" } }"#,
+    );
+    project.write_file(
+        "packages/pub/dist/package.json",
+        r#"{ "name": "pub", "version": "1.0.0", "dependencies": { "lib": "workspace:*" } }"#,
+    );
+    install_workspace_once(&project);
+    install_once_in(&project, "packages/pub/dist");
+    // The publish directory's manifest no longer matches its own lockfile.
+    project.write_file(
+        "packages/pub/dist/package.json",
+        r#"{ "name": "pub", "version": "1.0.0", "dependencies": { "lib": "workspace:*", "left-pad": "^1.3.0" } }"#,
+    );
+    let locked = std::fs::read(project.path().join("packages/pub/dist/lpm.lock")).unwrap();
+
+    for (label, args, in_ci) in [
+        ("lpm ci", &["ci"][..], false),
+        (
+            "lpm install --frozen-lockfile",
+            &["install", "--frozen-lockfile"][..],
+            false,
+        ),
+        ("CI=true lpm install", &["install"][..], true),
+    ] {
+        remove_hook_markers(&project);
+        let mut command = lpm(&project);
+        command
+            .current_dir(project.path().join("packages/pub/dist"))
+            .args(args)
+            .args(["--no-skills", "--no-security-summary"]);
+        if in_ci {
+            command.env("CI", "true");
+        }
+        let output = command.output().expect("run the install");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{label}: {stderr}");
+        assert!(
+            stderr.contains("Frozen lockfile mismatch"),
+            "{label}: {stderr}"
+        );
+        for marker in HOOK_MARKERS {
+            assert!(
+                !project.path().join(marker).exists(),
+                "{label} ran lib's hook ({marker}) before it refused the lockfile"
+            );
+        }
+        assert_eq!(
+            std::fs::read(project.path().join("packages/pub/dist/lpm.lock")).unwrap(),
+            locked,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn a_frozen_install_of_a_publish_directory_checks_the_members_it_links_before_its_own_hook() {
+    let project = workspace_with_hooked_lib();
+    project.write_file(
+        "packages/pub/package.json",
+        r#"{ "name": "pub", "version": "1.0.0", "publishConfig": { "directory": "dist" } }"#,
+    );
+    let dist = serde_json::json!({
+        "name": "pub",
+        "version": "1.0.0",
+        "dependencies": { "lib": "workspace:*" },
+        "scripts": {
+            "pnpm:devPreinstall": "node -e \"require('fs').writeFileSync('dist-dev-preinstall.marker', 'ran')\""
+        }
+    });
+    project.write_file("packages/pub/dist/package.json", &dist.to_string());
+    install_workspace_once(&project);
+    install_once_in(&project, "packages/pub/dist");
+    // lib no longer matches its importer in the workspace's lockfile; the
+    // publish directory's own lockfile still matches.
+    let mut lib: serde_json::Value =
+        serde_json::from_str(&project.read_file("packages/lib/package.json")).unwrap();
+    lib["dependencies"] = serde_json::json!({ "left-pad": "^1.3.0" });
+    project.write_file("packages/lib/package.json", &lib.to_string());
+    let dist_marker = project
+        .path()
+        .join("packages/pub/dist/dist-dev-preinstall.marker");
+
+    for (label, args, in_ci) in [
+        ("lpm ci", &["ci"][..], false),
+        ("CI=true lpm install", &["install"][..], true),
+    ] {
+        remove_hook_markers(&project);
+        let _ = std::fs::remove_file(&dist_marker);
+        let mut command = lpm(&project);
+        command
+            .current_dir(project.path().join("packages/pub/dist"))
+            .args(args)
+            .args(["--no-skills", "--no-security-summary"]);
+        if in_ci {
+            command.env("CI", "true");
+        }
+        let output = command.output().expect("run the install");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{label}: {stderr}");
+        assert!(
+            stderr.contains("Frozen lockfile mismatch"),
+            "{label}: {stderr}"
+        );
+        assert!(
+            !dist_marker.exists(),
+            "{label} ran the publish directory's pnpm:devPreinstall before it refused the workspace lockfile"
+        );
+        for marker in HOOK_MARKERS {
+            assert!(
+                !project.path().join(marker).exists(),
+                "{label} ran {marker}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_frozen_workspace_install_with_force_fails_before_any_hook() {
+    let root_hook = "node -e \"require('fs').writeFileSync('root-dev-preinstall.marker', 'ran')\"";
+    for pnpm_workspace in [false, true] {
+        let project = workspace_with_hooked_lib();
+        let mut root = serde_json::json!({
+            "name": "member-frozen-ws",
+            "version": "1.0.0",
+            "private": true,
+            "scripts": { "pnpm:devPreinstall": root_hook }
+        });
+        if pnpm_workspace {
+            project.write_file("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+        } else {
+            root["workspaces"] = serde_json::json!(["packages/*"]);
+        }
+        project.write_file("package.json", &root.to_string());
+        write_app(&project, &[]);
+        install_workspace_once(&project);
+        let locked = std::fs::read(project.path().join("lpm.lock")).unwrap();
+        for (label, args, in_ci) in [
+            (
+                "lpm install --frozen-lockfile --force",
+                &["install", "--frozen-lockfile", "--force"][..],
+                false,
+            ),
+            (
+                "CI=true lpm install --force",
+                &["install", "--force"][..],
+                true,
+            ),
+        ] {
+            remove_hook_markers(&project);
+            let _ = std::fs::remove_file(project.path().join("root-dev-preinstall.marker"));
+            let mut command = lpm(&project);
+            command
+                .args(args)
+                .args(["--no-skills", "--no-security-summary"]);
+            if in_ci {
+                command.env("CI", "true");
+            }
+            let output = command.output().expect("run the workspace install");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let context = format!("{label} (pnpm-workspace.yaml: {pnpm_workspace})");
+            assert!(!output.status.success(), "{context}: {stderr}");
+            assert!(
+                stderr.contains("frozen installs cannot force fresh resolution"),
+                "{context}: {stderr}"
+            );
+            for marker in HOOK_MARKERS
+                .iter()
+                .copied()
+                .chain(["root-dev-preinstall.marker"])
+            {
+                assert!(
+                    !project.path().join(marker).exists(),
+                    "{context} ran a hook ({marker}) before it refused --force"
+                );
+            }
+            assert_eq!(
+                std::fs::read(project.path().join("lpm.lock")).unwrap(),
+                locked,
+                "{context}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -364,6 +364,10 @@ async fn run_selected_workspace_install(
                 && super::install_running_in_ci()
                 && workspace_lockfile::decide_auto_frozen(&workspace.root, has_any_lockfile));
         if workspace_frozen {
+            // Before any target's hooks, as the install would refuse it.
+            if options.force {
+                return Err(super::validation::frozen_force_refusal());
+            }
             workspace_lockfile_coordinator.mark_frozen();
             if targets.is_empty() {
                 if selection.selects_everything() {

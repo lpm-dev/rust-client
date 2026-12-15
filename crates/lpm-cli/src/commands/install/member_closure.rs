@@ -774,23 +774,61 @@ fn workspace_has_lockfile(workspace: &lpm_workspace::Workspace) -> bool {
             .any(|member| member.path.join(lpm_lockfile::LOCKFILE_NAME).is_file())
 }
 
-/// The root of the workspace whose root or declared member is the project
-/// at `project_dir`, decided as an install transaction decides it: from the
-/// root manifest's globs, without reading the members' manifests. A
-/// project inside a workspace's folder that the workspace doesn't declare,
-/// such as a member's publish directory, installs on its own.
-fn workspace_root_of_project(project_dir: &Path) -> Result<Option<PathBuf>, LpmError> {
+/// Where the project at `project_dir` stands to the workspace around it.
+enum ProjectPlace {
+    /// No workspace holds it.
+    Standalone,
+    /// A workspace's folder holds it, but the workspace doesn't declare it,
+    /// as with a member's publish directory. It installs on its own.
+    Undeclared,
+    /// It is the root, or a member the workspace declares.
+    Declared(PathBuf),
+}
+
+/// Where the project at `project_dir` stands, decided as an install
+/// transaction decides it: from the root manifest's globs, without reading
+/// the members' manifests.
+fn place_of_project(project_dir: &Path) -> Result<ProjectPlace, LpmError> {
     let workspace_error = |error: lpm_workspace::WorkspaceError| {
         LpmError::Workspace(format!("workspace discovery failed: {error}"))
     };
     let Some(root) = crate::workspace_discovery_cache::find_workspace_root(project_dir)
         .map_err(workspace_error)?
     else {
-        return Ok(None);
+        return Ok(ProjectPlace::Standalone);
     };
     let declared = lpm_workspace::is_same_directory(&root, project_dir)
         || lpm_workspace::workspace_declares_member(&root, project_dir).map_err(workspace_error)?;
-    Ok(declared.then_some(root))
+    Ok(if declared {
+        ProjectPlace::Declared(root)
+    } else {
+        ProjectPlace::Undeclared
+    })
+}
+
+/// The root of the workspace whose root or declared member is the project
+/// at `project_dir` (see [`place_of_project`]).
+fn workspace_root_of_project(project_dir: &Path) -> Result<Option<PathBuf>, LpmError> {
+    Ok(match place_of_project(project_dir)? {
+        ProjectPlace::Declared(root) => Some(root),
+        ProjectPlace::Standalone | ProjectPlace::Undeclared => None,
+    })
+}
+
+/// The workspace projects that the folder at `project_dir`, which the
+/// workspace doesn't declare, links through its own manifest, with the
+/// projects those link. None of the links of the member whose folder holds
+/// it, which the graph reads a publish directory as.
+fn undeclared_folder_links(graph: &mut WorkspaceLinkGraph<'_>, project_dir: &Path) -> Vec<usize> {
+    let Ok(package) = lpm_workspace::read_package_json(&project_dir.join("package.json")) else {
+        return Vec::new();
+    };
+    let mut projects = graph.manifest_links(project_dir, &package);
+    let reached = graph.closure(&projects);
+    projects.extend(reached);
+    projects.sort_unstable();
+    projects.dedup();
+    projects
 }
 
 /// Whether `Auto` makes an install of the project at `project_dir` frozen
@@ -812,6 +850,20 @@ pub(crate) fn auto_freezes_in_ci(project_dir: &Path) -> Result<bool, LpmError> {
         )),
         None => Ok(lpm_lockfile::Lockfile::read_for_project(project_dir).is_ok()),
     }
+}
+
+/// Whether an install in `frozen_lockfile` mode can be frozen here: always
+/// with `Always`, in CI with `Auto`, and never inside a workspace lockfile
+/// transaction, which decides for itself.
+fn frozen_can_apply(frozen_lockfile: super::FrozenLockfileMode) -> bool {
+    let can_apply = match frozen_lockfile {
+        super::FrozenLockfileMode::Always => true,
+        super::FrozenLockfileMode::Never => false,
+        super::FrozenLockfileMode::Auto => super::install_running_in_ci(),
+    };
+    can_apply
+        && !super::workspace_lockfile::active()
+        && !super::workspace_lockfile::mutation_active()
 }
 
 /// The install a frozen preflight runs before.
@@ -839,9 +891,11 @@ pub(crate) struct FrozenPreflight {
 /// members the project links install and could write the workspace's first
 /// lockfile. Outside CI, `Auto` and `Never` return before any file is read.
 ///
-/// A project no workspace declares runs no other project's hooks, so it is
-/// checked only when its own `pnpm:devPreinstall` follows: its install
-/// makes the same checks first otherwise.
+/// A project no workspace declares is checked here only when its own
+/// `pnpm:devPreinstall` follows: its lockfile, and for a folder inside a
+/// workspace the projects it links. Without that hook, its install makes
+/// the same checks first, and checks its lockfile before the projects it
+/// links install (see [`install_workspace_dependency_members`]).
 pub(crate) async fn validate_frozen_member_install(
     project_dir: &Path,
     preflight: FrozenPreflight,
@@ -852,16 +906,7 @@ pub(crate) async fn validate_frozen_member_install(
         force,
         dev_preinstall_follows,
     } = preflight;
-    let frozen_can_apply = match frozen_lockfile {
-        super::FrozenLockfileMode::Always => true,
-        super::FrozenLockfileMode::Never => false,
-        super::FrozenLockfileMode::Auto => super::install_running_in_ci(),
-    };
-    if !frozen_can_apply
-        || super::workspace::in_recursive_install()
-        || super::workspace_lockfile::active()
-        || super::workspace_lockfile::mutation_active()
-    {
+    if !frozen_can_apply(frozen_lockfile) || super::workspace::in_recursive_install() {
         return Ok(());
     }
     let project = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
@@ -881,12 +926,42 @@ pub(crate) async fn validate_frozen_member_install(
     };
     // A project no workspace declares installs on its own, against its own
     // lockfile.
-    let Some(root) = workspace_root_of_project(project_dir)? else {
-        if dev_preinstall_follows {
-            validate_frozen_project_install(project_dir, frozen_lockfile, force)?;
+    let root = match place_of_project(project_dir)? {
+        ProjectPlace::Declared(root) => root,
+        ProjectPlace::Standalone => {
+            if dev_preinstall_follows {
+                validate_frozen_project_install(project_dir, frozen_lockfile, force, None)?;
+            }
+            passed();
+            return Ok(());
         }
-        passed();
-        return Ok(());
+        ProjectPlace::Undeclared => {
+            if dev_preinstall_follows {
+                // The workspace as the folder's install finds it: for its
+                // overrides and catalogs, and for the projects the folder
+                // links, which install after its hook.
+                let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
+                    .ok()
+                    .flatten();
+                validate_frozen_project_install(
+                    project_dir,
+                    frozen_lockfile,
+                    force,
+                    workspace.as_deref(),
+                )?;
+                if let Some(workspace) = workspace {
+                    validate_frozen_folder_links(
+                        project_dir,
+                        &workspace,
+                        frozen_lockfile,
+                        omit_policy,
+                    )
+                    .await?;
+                }
+            }
+            passed();
+            return Ok(());
+        }
     };
     // The command already decided that `Auto` leaves this workspace's
     // installs mutable.
@@ -954,19 +1029,19 @@ pub(crate) async fn validate_frozen_member_install(
 /// project's `pnpm:devPreinstall` would run before the install refused the
 /// lockfile. `Auto` freezes such a project in CI only when it has a
 /// lockfile.
+/// `workspace` is the workspace the project's install finds, whose root
+/// overrides and catalogs it inherits.
 fn validate_frozen_project_install(
     project_dir: &Path,
     frozen_lockfile: super::FrozenLockfileMode,
     force: bool,
+    workspace: Option<&lpm_workspace::Workspace>,
 ) -> Result<(), LpmError> {
     let lockfile_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
     if frozen_lockfile == super::FrozenLockfileMode::Auto
         && !super::workspace_lockfile::exists(&lockfile_path)
     {
         return Ok(());
-    }
-    if force {
-        return Err(super::validation::frozen_force_refusal());
     }
     // A manifest or global config the install can't read fails the install
     // itself, with its own message.
@@ -976,6 +1051,8 @@ fn validate_frozen_project_install(
     let Ok(global_config) = crate::commands::config::GlobalConfig::load_checked() else {
         return Ok(());
     };
+    // In the install's order: a lockfile it can't read, then `--force`, then
+    // what the lockfile holds.
     let lockfile = match super::workspace_lockfile::read_metadata_shared(&lockfile_path) {
         Ok(lockfile) => lockfile,
         Err(error) => {
@@ -988,19 +1065,60 @@ fn validate_frozen_project_install(
             ));
         }
     };
-    // The install takes overrides and catalogs from the workspace it finds,
-    // as here.
-    let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
-        .ok()
-        .flatten();
+    if force {
+        return Err(super::validation::frozen_force_refusal());
+    }
     super::validation::frozen_install_accepts_lockfile(
         project_dir,
         &lockfile_path,
         &package,
-        workspace.as_deref(),
+        workspace,
         &lockfile,
         super::setup::resolve_auto_install_peers(&package, &global_config),
     )
+}
+
+/// Before the hook of a frozen install of the folder at `project_dir`, which
+/// `workspace` doesn't declare: what the install of the projects the folder
+/// links will check first, against the workspace's lockfile. Under `Auto`,
+/// the workspace's own decision freezes them.
+async fn validate_frozen_folder_links(
+    project_dir: &Path,
+    workspace: &Arc<lpm_workspace::Workspace>,
+    frozen_lockfile: super::FrozenLockfileMode,
+    omit_policy: InstallOmitPolicy,
+) -> Result<(), LpmError> {
+    if frozen_lockfile == super::FrozenLockfileMode::Auto
+        && !super::workspace_lockfile::decide_auto_frozen(
+            &workspace.root,
+            workspace_has_lockfile(workspace),
+        )
+    {
+        return Ok(());
+    }
+    let projects = crate::workspace_discovery_cache::scope_discovery(
+        project_dir,
+        Some(Arc::clone(workspace)),
+        async {
+            let mut graph = WorkspaceLinkGraph::new(workspace, omit_policy)?;
+            Ok::<_, LpmError>(undeclared_folder_links(&mut graph, project_dir))
+        },
+    )
+    .await?;
+    if projects.is_empty() {
+        return Ok(());
+    }
+    let targets: Vec<(&Path, &lpm_workspace::PackageJson)> = projects
+        .into_iter()
+        .map(|id| match id.checked_sub(1) {
+            None => (workspace.root.as_path(), &workspace.root_package),
+            Some(member) => {
+                let member = &workspace.members[member];
+                (member.path.as_path(), &member.package)
+            }
+        })
+        .collect();
+    super::workspace_lockfile::validate_frozen_preflight_for_projects(workspace, &targets)
 }
 
 type MembersInstall<'a> = Pin<Box<dyn Future<Output = Result<(), LpmError>> + Send + 'a>>;
@@ -1024,39 +1142,38 @@ pub(super) async fn install_workspace_dependency_members(
         return Ok(());
     };
     let omit_policy = options.omit_policy;
-    let dirs = crate::workspace_discovery_cache::scope_discovery(
+    let (dirs, declared) = crate::workspace_discovery_cache::scope_discovery(
         project_dir,
         Some(Arc::clone(&workspace)),
         async {
             let mut graph = WorkspaceLinkGraph::new(&workspace, omit_policy)?;
             let project = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
-            let projects = match graph.declared_project_of(&project) {
+            let declared = graph.declared_project_of(&project);
+            let projects = match declared {
                 Some(id) => graph.closure(&[id]),
                 // A folder the workspace doesn't declare, such as a member's
-                // publish directory, installs on its own: with the projects
-                // its own manifest links, not those of the member it's in,
-                // which the graph reads a publish directory as.
-                None => {
-                    let Ok(package) =
-                        lpm_workspace::read_package_json(&project_dir.join("package.json"))
-                    else {
-                        return Ok::<_, LpmError>(Vec::new());
-                    };
-                    let mut projects = graph.manifest_links(project_dir, &package);
-                    let reached = graph.closure(&projects);
-                    projects.extend(reached);
-                    projects.sort_unstable();
-                    projects.dedup();
-                    projects
-                }
+                // publish directory, installs on its own.
+                None => undeclared_folder_links(&mut graph, project_dir),
             };
-            Ok(projects
+            let dirs: Vec<PathBuf> = projects
                 .into_iter()
                 .map(|id| graph.path(id).to_path_buf())
-                .collect())
+                .collect();
+            Ok::<_, LpmError>((dirs, declared.is_some()))
         },
     )
     .await?;
+    // The projects a folder the workspace doesn't declare links run their
+    // hooks as they install: a frozen install that can't keep the folder's
+    // own lockfile refuses it first.
+    if !declared && !dirs.is_empty() && frozen_can_apply(options.frozen_lockfile) {
+        validate_frozen_project_install(
+            project_dir,
+            options.frozen_lockfile,
+            options.force,
+            Some(&workspace),
+        )?;
+    }
     install_projects(client, &workspace.root, dirs, options.recursive_options()).await
 }
 
