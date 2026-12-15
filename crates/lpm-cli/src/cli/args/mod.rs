@@ -570,6 +570,9 @@ pub(crate) enum Commands {
     /// Manage dev service ports and inspect listening processes.
     Ports(network::PortsArgs),
 
+    /// Show running `lpm dev` sessions in the macOS menu bar or the terminal.
+    Sessions(network::SessionsArgs),
+
     /// Manage LPM hosts-file entries.
     Hosts(network::HostsArgs),
 

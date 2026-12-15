@@ -1,5 +1,5 @@
 use super::parsers::parse_workspace_concurrency;
-use clap::Args;
+use clap::{Args, Subcommand};
 
 #[derive(Args)]
 pub(crate) struct EnvArgs {
@@ -219,6 +219,25 @@ pub(crate) struct PortsArgs {
     /// Kill this PID explicitly. Bare numeric kill targets are ports.
     #[arg(long, conflicts_with = "target")]
     pub(crate) pid: Option<u32>,
+}
+
+#[derive(Args)]
+pub(crate) struct SessionsArgs {
+    #[command(subcommand)]
+    pub(crate) action: Option<SessionsAction>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum SessionsAction {
+    /// Print the running sessions. Never opens the menu.
+    List,
+    /// Check a session again and open its local preview in the browser.
+    Open {
+        /// The session's ID, or at least its first 4 characters.
+        id: String,
+    },
+    /// Close the Sessions menu. Dev servers keep running.
+    Quit,
 }
 
 #[derive(Args)]

@@ -71,7 +71,20 @@ async fn read_capped_exchange_body(mut response: reqwest::Response) -> Result<Ve
 /// 3. User authenticates in browser
 /// 4. Browser posts a short-lived exchange code to the loopback callback
 /// 5. Redeem the PKCE-bound code, verify the token, and store the session
+///
+/// A login, even one that fails partway, makes the recorded remote cache
+/// checks stand for no one.
 pub async fn run(
+    client: &RegistryClient,
+    registry_url: &str,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    let result = log_in(client, registry_url, json_output).await;
+    crate::commands::remote_cache::forget_session_checks();
+    result
+}
+
+async fn log_in(
     client: &RegistryClient,
     registry_url: &str,
     json_output: bool,

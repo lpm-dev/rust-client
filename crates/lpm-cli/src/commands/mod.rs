@@ -72,6 +72,7 @@ pub mod schema;
 pub mod search;
 pub mod security;
 pub mod self_update;
+pub mod sessions;
 pub mod setup;
 pub mod skills;
 pub mod stage;

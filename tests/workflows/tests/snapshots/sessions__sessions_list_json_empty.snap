@@ -1,0 +1,18 @@
+---
+source: tests/workflows/tests/sessions.rs
+expression: listed
+---
+{
+  "schema_version": 1,
+  "success": true,
+  "command": "sessions list",
+  "count": 0,
+  "sessions": [],
+  "discovery": {
+    "status": "complete",
+    "listener_scan": "complete",
+    "truncated": false,
+    "skipped_records": 0,
+    "unreadable_entries": 0
+  }
+}

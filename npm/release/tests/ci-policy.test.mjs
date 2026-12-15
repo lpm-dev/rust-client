@@ -132,6 +132,10 @@ test("the focused macOS suite runs the workflow tests with macOS-specific code, 
   for (const name of ["sandbox_filesystem_denial", "sandbox_network_denial", "lifecycle_containment", "env_folder_links"]) {
     assert.ok(names.includes(name), `${name} drives macOS-only product code (Seatbelt or the Keychain) through cfg(unix) and must run on macOS`);
   }
+  assert.ok(
+    names.includes("sessions"),
+    "sessions drives the macOS listener checks (libproc) and the menu's control socket through cfg(unix) and must run on macOS",
+  );
   assert.ok(names.includes("publish"), "publish has non-Linux assertions (cfg(not(target_os = \"linux\"))) and must run on macOS");
   assert.ok(!names.includes("install"), "the focused suite selected workflow tests without macOS-specific code");
   for (const name of names) {
@@ -148,7 +152,7 @@ test("the focused macOS suite runs the workflow tests with macOS-specific code, 
   fs.writeFileSync(path.join(fixture, "nested.rs"), 'mod support;\n#[path = "nested_contract/mod.rs"]\nmod nested_contract;\n');
   fs.writeFileSync(path.join(fixture, "direct.rs"), '#[cfg(target_os = "macos")] #[test] fn t() {}\n');
   fs.writeFileSync(path.join(fixture, "not_linux.rs"), '#[cfg(not(target_os = "linux"))] #[test] fn t() {}\n');
-  const product = ["sandbox_filesystem_denial", "sandbox_network_denial", "lifecycle_containment", "env_folder_links"];
+  const product = ["sandbox_filesystem_denial", "sandbox_network_denial", "lifecycle_containment", "env_folder_links", "sessions"];
   for (const name of product) fs.writeFileSync(path.join(fixture, `${name}.rs`), "#[cfg(unix)] #[test] fn t() {}\n");
   const picked = select(fixture);
   assert.equal(picked.status, 0, picked.stderr);

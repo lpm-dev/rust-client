@@ -236,6 +236,16 @@ impl ListeningPort {
         )
     }
 
+    /// Whether the socket accepts connections on every interface, which the
+    /// listener tables report as a wildcard or unspecified address.
+    pub fn listens_on_all_interfaces(&self) -> bool {
+        self.address.as_deref().is_none_or(|address| {
+            address
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_unspecified())
+        })
+    }
+
     /// Return whether this socket accepts the exact IP family and address.
     pub fn listens_on(&self, address: std::net::IpAddr, port: u16) -> bool {
         if self.port != port {
@@ -351,8 +361,9 @@ fn no_wildcard_listener(port: u16) -> bool {
     bind_probe_available(Ipv4Addr::UNSPECIFIED.into(), port)
         && bind_probe_available(Ipv6Addr::UNSPECIFIED.into(), port)
         && !windows_tcp4_listeners()
+            .unwrap_or_default()
             .into_iter()
-            .chain(windows_tcp6_listeners())
+            .chain(windows_tcp6_listeners().unwrap_or_default())
             .any(|listener| listener.port == port && listener.serves_loopback())
 }
 
@@ -964,6 +975,173 @@ pub fn list_listening_ports() -> Vec<ListeningPort> {
     rows
 }
 
+/// Every listener on `port`, whichever process holds it, read directly for
+/// telling a session's own socket from another process's: no process names,
+/// project lookups, subprocesses or batching. On Linux a listener of a
+/// process other than `owners` carries no PID. `None` when the table could
+/// not be read within `timeout`.
+pub fn list_listening_ports_on_port(
+    port: u16,
+    owners: &[u32],
+    timeout: std::time::Duration,
+) -> Option<Vec<ListeningPort>> {
+    let deadline = std::time::Instant::now() + timeout;
+    #[cfg(target_os = "macos")]
+    let rows = {
+        let scan = query_listening_ports_macos_for_pids_on(
+            &macos_readable_pids()?,
+            deadline,
+            Some(port),
+            owners,
+        );
+        // A process of this user that libproc refused could listen on the
+        // port unseen.
+        if !scan.unread.is_empty() {
+            return None;
+        }
+        scan.rows
+    };
+    #[cfg(target_os = "linux")]
+    let rows = linux_listeners_on_port(port, owners)?;
+    #[cfg(windows)]
+    let rows = {
+        let _ = owners;
+        windows_listeners_where(|socket| socket.port == port)?
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let rows = {
+        let _ = owners;
+        list_listening_ports_platform()
+    };
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    Some(rows.into_iter().filter(|row| row.port == port).collect())
+}
+
+/// Whether a libproc call that failed with `errno` leaves nothing unread:
+/// nothing to report (errno untouched), a process that exited, a
+/// descriptor it closed since it was listed, or, for one descriptor, one
+/// reused for something other than a socket since then.
+#[cfg(target_os = "macos")]
+fn libproc_failure_hides_nothing(errno: Option<i32>, per_descriptor: bool) -> bool {
+    match errno {
+        Some(0 | libc::ESRCH | libc::EBADF) => true,
+        Some(libc::ENOTSOCK) => per_descriptor,
+        _ => false,
+    }
+}
+
+/// The process IDs whose sockets libproc can list for this user: their
+/// own processes, or every process for root. Asking about the others would
+/// only cost a refused call each.
+#[cfg(target_os = "macos")]
+fn macos_readable_pids() -> Option<HashSet<u32>> {
+    /// From `<sys/proc_info.h>`: every process, or those whose effective
+    /// user ID is the one given.
+    const PROC_ALL_PIDS: u32 = 1;
+    const PROC_UID_ONLY: u32 = 4;
+    const PID_BYTES: usize = std::mem::size_of::<libc::c_int>();
+
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let kind = if uid == 0 {
+        PROC_ALL_PIDS
+    } else {
+        PROC_UID_ONLY
+    };
+    // SAFETY: a null buffer asks only for the bytes the list needs.
+    let needed = unsafe { libc::proc_listpids(kind, uid, std::ptr::null_mut(), 0) };
+    let needed = usize::try_from(needed).ok()?;
+    // Room for processes started between the two calls; a full buffer may
+    // still have cut some off, so it is read once more with room to spare.
+    let mut capacity = needed / PID_BYTES + 64;
+    let mut pids = Vec::new();
+    let mut listed = None;
+    for _ in 0..2 {
+        pids.resize(capacity, 0 as libc::c_int);
+        let bytes = libc::c_int::try_from(pids.len() * PID_BYTES).ok()?;
+        // SAFETY: the buffer holds `bytes` bytes of `c_int`s for the call.
+        let filled = unsafe { libc::proc_listpids(kind, uid, pids.as_mut_ptr().cast(), bytes) };
+        let filled = usize::try_from(filled).ok()?;
+        if filled < pids.len() * PID_BYTES {
+            listed = Some(filled / PID_BYTES);
+            break;
+        }
+        capacity = capacity.saturating_mul(2);
+    }
+    let listed = listed?;
+    Some(
+        pids[..listed]
+            .iter()
+            .filter_map(|pid| u32::try_from(*pid).ok())
+            .filter(|pid| *pid > 0)
+            .collect(),
+    )
+}
+
+/// The listeners on `port` from the kernel's tables, which list every
+/// user's sockets; only those of `owners` are matched to a process. `None`
+/// when a table that exists couldn't be read, since a family missing from
+/// the answer could hide another process's listener.
+#[cfg(target_os = "linux")]
+fn linux_listeners_on_port(port: u16, owners: &[u32]) -> Option<Vec<ListeningPort>> {
+    let mut by_inode: HashMap<u64, Vec<ProcTcpEntry>> = HashMap::new();
+    for (path, ipv6) in LINUX_TCP_TABLES {
+        let content = read_proc_net_tcp(path)?;
+        // Only this port's listeners are parsed in full.
+        for socket in content
+            .lines()
+            .filter(|line| proc_net_tcp_listening_port(line) == Some(port))
+            .filter_map(|line| parse_proc_net_tcp_line(line, ipv6))
+        {
+            by_inode.entry(socket.inode).or_default().push(socket);
+        }
+    }
+    if by_inode.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut rows = Vec::with_capacity(by_inode.len());
+    let mut matched = HashSet::with_capacity(by_inode.len());
+    for &owner in owners {
+        let mut proc_dir = PathBuf::with_capacity(16);
+        proc_dir.push("/proc");
+        proc_dir.push(owner.to_string());
+        // An owner whose descriptors can't all be read leaves its sockets
+        // unattributed, as another process's.
+        for socket in linux_socket_matches_for_pid(&proc_dir, &by_inode, &mut matched).0 {
+            rows.push(lean_listener(socket, Some(owner)));
+        }
+    }
+    for (inode, sockets) in by_inode {
+        if !matched.contains(&inode) {
+            rows.extend(
+                sockets
+                    .into_iter()
+                    .map(|socket| lean_listener(socket, None)),
+            );
+        }
+    }
+    Some(rows)
+}
+
+#[cfg(target_os = "linux")]
+fn lean_listener(socket: ProcTcpEntry, pid: Option<u32>) -> ListeningPort {
+    ListeningPort {
+        port: socket.port,
+        address: socket.address,
+        address_family: Some(socket.address_family),
+        pid,
+        process: None,
+        command: None,
+        cwd: None,
+        project_dir: None,
+        project: None,
+        framework: None,
+        uptime: None,
+    }
+}
+
 pub(crate) fn list_listening_ports_until(
     deadline: std::time::Instant,
     should_cancel: &mut dyn FnMut() -> bool,
@@ -1056,7 +1234,7 @@ pub(crate) fn list_listening_ports_for_pids_direct_until(
     };
     #[cfg(windows)]
     let scan = PidListeners {
-        rows: windows_listeners_where(|socket| pids.contains(&socket.pid)),
+        rows: windows_listeners_where(|socket| pids.contains(&socket.pid))?,
         unread: HashSet::new(),
     };
     #[cfg(not(any(unix, windows)))]
@@ -1069,6 +1247,10 @@ pub(crate) fn list_listening_ports_for_pids_direct_until(
     };
     (std::time::Instant::now() < deadline).then_some(scan)
 }
+
+/// Whether [`list_listening_ports_on_port`] lists every user's listeners:
+/// macOS shows only this user's processes to libproc.
+pub const PORT_TABLE_LISTS_EVERY_USER: bool = cfg!(any(target_os = "linux", windows));
 
 /// What a PID-scoped listener scan read: the listeners, and the processes
 /// whose sockets it could not read in full, for which a listener missing
@@ -1158,14 +1340,22 @@ fn address_family_missing(error: &std::io::Error) -> bool {
 
 /// The ports any socket on this system listens on, from a table that lists
 /// every user's listeners: `None` where there is none to read (macOS lists
-/// only this user's processes; this Windows reader can't tell a failed
-/// read from an empty table) or it can't be read.
+/// only this user's processes) or it can't be read.
 pub(crate) fn ports_in_use() -> Option<HashSet<u16>> {
     #[cfg(target_os = "linux")]
     {
         linux_listening_ports_from(&LINUX_TCP_TABLES)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        Some(
+            windows_listeners_where(|_| true)?
+                .into_iter()
+                .map(|row| row.port)
+                .collect(),
+        )
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         None
     }
@@ -3269,10 +3459,29 @@ fn query_listening_ports_macos_for_pids(
     pids: &HashSet<u32>,
     deadline: std::time::Instant,
 ) -> PidListeners {
+    query_listening_ports_macos_for_pids_on(pids, deadline, None, &[])
+}
+
+/// The listening sockets of `pids`, and the processes whose sockets could
+/// not be read. With `only_port`, just that port's, without process names
+/// or the `lsof` fallback for processes this one may not inspect: no
+/// subprocess and nothing beyond the sockets. There one socket several
+/// processes hold, such as a listener a reloader's child inherited, is one
+/// row, of one of `owners` when one of them holds it.
+#[cfg(target_os = "macos")]
+fn query_listening_ports_macos_for_pids_on(
+    pids: &HashSet<u32>,
+    deadline: std::time::Instant,
+    only_port: Option<u16>,
+    owners: &[u32],
+) -> PidListeners {
     const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
     const SOCKINFO_TCP: i32 = 2;
     const TSI_S_LISTEN: i32 = 1;
     const SOCKET_FDINFO_SIZE: usize = 792;
+    /// `soi_so`, the kernel's handle of the socket, the same in every
+    /// process that holds it.
+    const OFF_SOI_SO: usize = 160;
     const OFF_SOI_FAMILY: usize = 184;
     const OFF_SOI_KIND: usize = 256;
     const OFF_INSI_LPORT: usize = 268;
@@ -3280,12 +3489,28 @@ fn query_listening_ports_macos_for_pids(
     const OFF_INSI_LADDR_V4: usize = 324;
     const OFF_TCPSI_STATE: usize = 344;
 
+    /// libproc answers a failure with 0 and an errno, but leaves errno alone
+    /// when there is simply nothing to report, so it is cleared before each
+    /// call.
+    fn clear_errno() {
+        // SAFETY: `__error` returns this thread's errno slot, always valid.
+        unsafe { *libc::__error() = 0 };
+    }
+
+    let hides_nothing = |per_descriptor: bool| {
+        libproc_failure_hides_nothing(
+            std::io::Error::last_os_error().raw_os_error(),
+            per_descriptor,
+        )
+    };
+
     fn read_i32_ne(buf: &[u8; SOCKET_FDINFO_SIZE], offset: usize) -> i32 {
         i32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap())
     }
 
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
+    let mut row_of_socket: HashMap<u64, usize> = HashMap::new();
     let mut fallback_pids = HashSet::new();
     let mut fd_buf: Vec<libc::proc_fdinfo> = Vec::new();
     let mut sock_buf = [0u8; SOCKET_FDINFO_SIZE];
@@ -3298,56 +3523,68 @@ fn query_listening_ports_macos_for_pids(
             continue;
         };
         // Query required buffer size for open FDs.
+        clear_errno();
         // SAFETY: NULL buffer asks Darwin `proc_pidinfo` for the required byte count.
         let required =
             unsafe { libc::proc_pidinfo(c_pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
         if required <= 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EPERM) {
+            if !hides_nothing(false) {
                 fallback_pids.insert(pid);
             }
             continue;
         }
         let fd_size = std::mem::size_of::<libc::proc_fdinfo>();
-        let cap_fds = (required as usize / fd_size).saturating_add(16);
-        fd_buf.resize(
-            cap_fds,
-            libc::proc_fdinfo {
-                proc_fd: 0,
-                proc_fdtype: 0,
-            },
-        );
-        let buf_bytes = match libc::c_int::try_from(fd_buf.len().saturating_mul(fd_size)) {
-            Ok(bytes) => bytes,
-            Err(_) => {
+        let mut cap_fds = (required as usize / fd_size).saturating_add(16);
+        let mut retried = false;
+        // A full buffer may have cut off descriptors opened since sizing it:
+        // read once more with room to spare, then count the process unread.
+        let fd_count = loop {
+            fd_buf.resize(
+                cap_fds,
+                libc::proc_fdinfo {
+                    proc_fd: 0,
+                    proc_fdtype: 0,
+                },
+            );
+            let Ok(buf_bytes) = libc::c_int::try_from(fd_buf.len().saturating_mul(fd_size)) else {
                 fallback_pids.insert(pid);
-                continue;
+                break 0;
+            };
+            clear_errno();
+            // SAFETY: `fd_buf` is allocated with `buf_bytes` writable bytes.
+            let written = unsafe {
+                libc::proc_pidinfo(
+                    c_pid,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    fd_buf.as_mut_ptr().cast(),
+                    buf_bytes,
+                )
+            };
+            if written <= 0 {
+                if !hides_nothing(false) {
+                    fallback_pids.insert(pid);
+                }
+                break 0;
             }
-        };
-        // SAFETY: `fd_buf` is allocated with `buf_bytes` writable bytes.
-        let written = unsafe {
-            libc::proc_pidinfo(
-                c_pid,
-                libc::PROC_PIDLISTFDS,
-                0,
-                fd_buf.as_mut_ptr().cast(),
-                buf_bytes,
-            )
-        };
-        if written < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EPERM) {
+            let count = (written as usize) / fd_size;
+            if count < cap_fds {
+                break count;
+            }
+            if retried {
                 fallback_pids.insert(pid);
+                break count;
             }
-            continue;
-        }
-        let fd_count = (written as usize) / fd_size;
+            retried = true;
+            cap_fds = cap_fds.saturating_mul(2);
+        };
         let mut process_name: Option<Option<String>> = None;
 
         for fd_info in &fd_buf[..fd_count] {
             if fd_info.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
                 continue;
             }
+            clear_errno();
             // SAFETY: `sock_buf` holds exactly `SOCKET_FDINFO_SIZE` bytes matching
             // Darwin's `struct socket_fdinfo`.
             let info_written = unsafe {
@@ -3360,7 +3597,7 @@ fn query_listening_ports_macos_for_pids(
                 )
             };
             if info_written != SOCKET_FDINFO_SIZE as libc::c_int {
-                if info_written > 0 {
+                if info_written > 0 || !hides_nothing(true) {
                     fallback_pids.insert(pid);
                 }
                 continue;
@@ -3373,7 +3610,7 @@ fn query_listening_ports_macos_for_pids(
             }
             let raw_port = read_i32_ne(&sock_buf, OFF_INSI_LPORT);
             let port = u16::from_be((raw_port & 0xffff) as u16);
-            if port == 0 {
+            if port == 0 || only_port.is_some_and(|wanted| wanted != port) {
                 continue;
             }
             let family = read_i32_ne(&sock_buf, OFF_SOI_FAMILY);
@@ -3404,9 +3641,33 @@ fn query_listening_ports_macos_for_pids(
             )) {
                 continue;
             }
-            let process = process_name
-                .get_or_insert_with(|| macos_process_name(pid))
-                .clone();
+            if only_port.is_some() {
+                let socket =
+                    u64::from_ne_bytes(sock_buf[OFF_SOI_SO..OFF_SOI_SO + 8].try_into().unwrap());
+                if socket != 0 {
+                    match row_of_socket.entry(socket) {
+                        std::collections::hash_map::Entry::Occupied(held) => {
+                            let row: &mut ListeningPort = &mut rows[*held.get()];
+                            if !row.pid.is_some_and(|pid| owners.contains(&pid))
+                                && owners.contains(&pid)
+                            {
+                                row.pid = Some(pid);
+                            }
+                            continue;
+                        }
+                        std::collections::hash_map::Entry::Vacant(free) => {
+                            free.insert(rows.len());
+                        }
+                    }
+                }
+            }
+            let process = if only_port.is_some() {
+                None
+            } else {
+                process_name
+                    .get_or_insert_with(|| macos_process_name(pid))
+                    .clone()
+            };
             rows.push(ListeningPort {
                 port,
                 address,
@@ -3425,7 +3686,7 @@ fn query_listening_ports_macos_for_pids(
 
     // Processes libproc couldn't read stay unread unless `lsof` reads them.
     let mut unread = fallback_pids;
-    if !unread.is_empty() && std::time::Instant::now() < deadline {
+    if only_port.is_none() && !unread.is_empty() && std::time::Instant::now() < deadline {
         let (fallback_rows, still_unread) = query_listening_ports_lsof_for_pids(&unread, deadline);
         for row in fallback_rows {
             if seen.insert(row.socket_identity()) {
@@ -4260,8 +4521,8 @@ struct WindowsProcessIdentity {
 
 #[cfg(windows)]
 fn list_listening_ports_windows() -> Vec<ListeningPort> {
-    let mut sockets = windows_tcp4_listeners();
-    sockets.extend(windows_tcp6_listeners());
+    let mut sockets = windows_tcp4_listeners().unwrap_or_default();
+    sockets.extend(windows_tcp6_listeners().unwrap_or_default());
     if sockets.is_empty() {
         return Vec::new();
     }
@@ -4301,47 +4562,50 @@ fn list_listening_ports_windows() -> Vec<ListeningPort> {
 }
 
 /// The listeners `keep` selects from the system's TCP tables, without the
-/// process details `lpm ports` looks up for every one.
+/// process details `lpm ports` looks up for every one; `None` when either
+/// family's table couldn't be read.
 #[cfg(windows)]
-fn windows_listeners_where(keep: impl Fn(&WindowsTcpEntry) -> bool) -> Vec<ListeningPort> {
-    let mut sockets = windows_tcp4_listeners();
-    sockets.extend(windows_tcp6_listeners());
+fn windows_listeners_where(keep: impl Fn(&WindowsTcpEntry) -> bool) -> Option<Vec<ListeningPort>> {
+    let mut sockets = windows_tcp4_listeners()?;
+    sockets.extend(windows_tcp6_listeners()?);
     let mut seen = HashSet::<ListeningSocketIdentity>::new();
-    sockets
-        .into_iter()
-        .filter(|socket| keep(socket))
-        .filter(|socket| {
-            seen.insert(ListeningSocketIdentity::new(
-                socket.port,
-                Some(socket.pid),
-                Some(socket.address_family),
-                socket.address.clone(),
-            ))
-        })
-        .map(|socket| ListeningPort {
-            port: socket.port,
-            address: socket.address,
-            address_family: Some(socket.address_family),
-            pid: Some(socket.pid),
-            process: None,
-            command: None,
-            cwd: None,
-            project_dir: None,
-            project: None,
-            framework: None,
-            uptime: None,
-        })
-        .collect()
+    Some(
+        sockets
+            .into_iter()
+            .filter(|socket| keep(socket))
+            .filter(|socket| {
+                seen.insert(ListeningSocketIdentity::new(
+                    socket.port,
+                    Some(socket.pid),
+                    Some(socket.address_family),
+                    socket.address.clone(),
+                ))
+            })
+            .map(|socket| ListeningPort {
+                port: socket.port,
+                address: socket.address,
+                address_family: Some(socket.address_family),
+                pid: Some(socket.pid),
+                process: None,
+                command: None,
+                cwd: None,
+                project_dir: None,
+                project: None,
+                framework: None,
+                uptime: None,
+            })
+            .collect(),
+    )
 }
 
 #[cfg(windows)]
-fn windows_tcp4_listeners() -> Vec<WindowsTcpEntry> {
+fn windows_tcp4_listeners() -> Option<Vec<WindowsTcpEntry>> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         MIB_TCP_STATE_LISTEN, MIB_TCPROW_OWNER_PID,
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET;
 
-    let buffer = windows_tcp_table_buffer(AF_INET as u32);
+    let buffer = windows_tcp_table_buffer(AF_INET as u32)?;
     let mut rows = Vec::new();
     for row in windows_table_rows::<MIB_TCPROW_OWNER_PID>(&buffer) {
         if row.dwState != MIB_TCP_STATE_LISTEN as u32 {
@@ -4354,17 +4618,17 @@ fn windows_tcp4_listeners() -> Vec<WindowsTcpEntry> {
             pid: row.dwOwningPid,
         });
     }
-    rows
+    Some(rows)
 }
 
 #[cfg(windows)]
-fn windows_tcp6_listeners() -> Vec<WindowsTcpEntry> {
+fn windows_tcp6_listeners() -> Option<Vec<WindowsTcpEntry>> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         MIB_TCP_STATE_LISTEN, MIB_TCP6ROW_OWNER_PID,
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET6;
 
-    let buffer = windows_tcp_table_buffer(AF_INET6 as u32);
+    let buffer = windows_tcp_table_buffer(AF_INET6 as u32)?;
     let mut rows = Vec::new();
     for row in windows_table_rows::<MIB_TCP6ROW_OWNER_PID>(&buffer) {
         if row.dwState != MIB_TCP_STATE_LISTEN as u32 {
@@ -4377,11 +4641,13 @@ fn windows_tcp6_listeners() -> Vec<WindowsTcpEntry> {
             pid: row.dwOwningPid,
         });
     }
-    rows
+    Some(rows)
 }
 
 #[cfg(windows)]
-fn windows_tcp_table_buffer(address_family: u32) -> Vec<u8> {
+/// The listener table of one address family, or `None` when it couldn't
+/// be read: an empty table and a failed read must not look alike.
+fn windows_tcp_table_buffer(address_family: u32) -> Option<Vec<u8>> {
     use std::ptr;
     use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -4403,7 +4669,7 @@ fn windows_tcp_table_buffer(address_family: u32) -> Vec<u8> {
     };
     if size == 0 && status != NO_ERROR {
         tracing::debug!("could not read the Windows TCP listener table: error {status}");
-        return Vec::new();
+        return None;
     }
 
     for _ in 0..3 {
@@ -4421,15 +4687,15 @@ fn windows_tcp_table_buffer(address_family: u32) -> Vec<u8> {
             )
         };
         if status == NO_ERROR {
-            return buffer;
+            return Some(buffer);
         }
         if status != ERROR_INSUFFICIENT_BUFFER || size == 0 {
             tracing::debug!("could not read the Windows TCP listener table: error {status}");
-            return Vec::new();
+            return None;
         }
     }
 
-    Vec::new()
+    None
 }
 
 #[cfg(windows)]
@@ -4510,8 +4776,8 @@ fn read_windows_process_info(pid: u32) -> WindowsProcessInfo {
 
 #[cfg(windows)]
 fn find_windows_port_owner(port: u16) -> Option<WindowsPortOwnerSnapshot> {
-    let mut sockets = windows_tcp4_listeners();
-    sockets.extend(windows_tcp6_listeners());
+    let mut sockets = windows_tcp4_listeners().unwrap_or_default();
+    sockets.extend(windows_tcp6_listeners().unwrap_or_default());
     let socket = sockets.into_iter().find(|socket| socket.port == port)?;
     let info = read_windows_process_info(socket.pid);
     Some(WindowsPortOwnerSnapshot {
@@ -6681,6 +6947,24 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
 
     #[cfg(windows)]
     #[test]
+    fn the_port_query_finds_the_port_s_listener_without_reading_process_details() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let rows =
+            list_listening_ports_on_port(port, &[], std::time::Duration::from_secs(5)).unwrap();
+
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|row| row.port == port && row.process.is_none())
+        );
+        assert!(rows.iter().any(|row| row.pid == Some(std::process::id())));
+        drop(listener);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn the_direct_scan_finds_a_process_s_listener_without_reading_process_details() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -7115,6 +7399,112 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
         assert!(matches!(batch[0], PortStatus::InUse { .. }));
         assert!(matches!(batch[1], PortStatus::Free));
         drop(busy_listener);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_descriptor_reused_for_a_file_since_it_was_listed_hides_no_socket() {
+        assert!(libproc_failure_hides_nothing(Some(libc::ENOTSOCK), true));
+        assert!(
+            !libproc_failure_hides_nothing(Some(libc::ENOTSOCK), false),
+            "a process's descriptor list can't fail as not a socket"
+        );
+        for errno in [0, libc::ESRCH, libc::EBADF] {
+            assert!(libproc_failure_hides_nothing(Some(errno), false));
+        }
+        assert!(!libproc_failure_hides_nothing(Some(libc::EPERM), true));
+        assert!(!libproc_failure_hides_nothing(None, true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_port_query_counts_a_process_it_may_not_read_as_unknown() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let own = HashSet::from([std::process::id()]);
+        let with_launchd = HashSet::from([std::process::id(), 1]);
+
+        let scan = query_listening_ports_macos_for_pids_on(&own, deadline, Some(port), &[]);
+        assert!(scan.unread.is_empty());
+        assert_eq!(scan.rows.len(), 1);
+        let scan =
+            query_listening_ports_macos_for_pids_on(&with_launchd, deadline, Some(port), &[]);
+        assert_eq!(
+            scan.unread,
+            HashSet::from([1]),
+            "a process whose sockets couldn't be read was left out silently"
+        );
+        drop(listener);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_listening_socket_a_child_inherited_is_still_its_owner_s() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fd = listener.as_raw_fd();
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        // SAFETY: only fcntl, which is async-signal-safe, runs in the child.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let pid = std::process::id();
+
+        let rows =
+            list_listening_ports_on_port(port, &[pid], std::time::Duration::from_secs(5)).unwrap();
+
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            rows.iter().map(|row| row.pid).collect::<Vec<_>>(),
+            vec![Some(pid)],
+            "the child holding the server's socket came back as another listener"
+        );
+        drop(listener);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_port_query_finds_every_listener_on_the_port_and_nothing_else() {
+        let wildcard = std::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).unwrap();
+        let port = wildcard.local_addr().unwrap().port();
+        let other = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let pid = std::process::id();
+
+        let rows =
+            list_listening_ports_on_port(port, &[pid], std::time::Duration::from_secs(5)).unwrap();
+
+        assert!(
+            rows.iter().all(|row| row.port == port),
+            "a listener on another port came back: {rows:?}"
+        );
+        let own = rows
+            .iter()
+            .find(|row| row.pid == Some(pid))
+            .expect("the process's own wildcard listener was missed");
+        assert_eq!(own.address_family, Some(ListeningAddressFamily::Ipv6));
+        assert!(own.listens_on_all_interfaces());
+        assert!(
+            rows.iter()
+                .all(|row| row.process.is_none() && row.cwd.is_none()),
+            "the lean query looked up process details: {rows:?}"
+        );
+        drop(other);
     }
 
     #[cfg(target_os = "macos")]

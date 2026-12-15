@@ -4,8 +4,9 @@
 # whose macOS behaviour Linux can't show:
 #   - binaries whose source, or a module directory they load, has code for
 #     macOS or for every Unix but Linux;
-#   - binaries that drive macOS-only product code, Seatbelt or the Keychain,
-#     from tests every Unix shares, which no marker in their source reveals.
+#   - binaries that drive macOS-only product code, such as Seatbelt, the
+#     Keychain or the Sessions listener checks and menu socket, from tests
+#     every Unix shares, which no marker in their source reveals.
 #
 # The shared support module is skipped: nearly every binary loads it, and its
 # macOS-specific code is test plumbing, not a macOS behaviour under test.
@@ -19,6 +20,7 @@ MACOS_PRODUCT_TESTS=(
 	sandbox_network_denial
 	lifecycle_containment
 	env_folder_links
+	sessions
 )
 markers=(-e 'target_os = "macos"' -e 'not(target_os = "linux")')
 

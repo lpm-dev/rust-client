@@ -1267,6 +1267,9 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
             diagnostic_lines("Hosts file error", Some(reason), error)
         }
         lpm_common::LpmError::Ports(reason) => diagnostic_lines("Ports error", Some(reason), error),
+        lpm_common::LpmError::Sessions(reason) => {
+            diagnostic_lines("Sessions error", Some(reason), error)
+        }
         lpm_common::LpmError::Query(reason) => diagnostic_lines("Query error", Some(reason), error),
         lpm_common::LpmError::Ambiguous(reason) => {
             diagnostic_lines("Ambiguous name", Some(reason), error)
@@ -2605,6 +2608,12 @@ mod tests {
                 "Ports error",
                 "ports",
                 "ports error: x",
+            ),
+            (
+                LpmError::Sessions("x".into()),
+                "Sessions error",
+                "sessions",
+                "sessions error: x",
             ),
             (
                 LpmError::Query("x".into()),

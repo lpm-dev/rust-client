@@ -3395,6 +3395,7 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         | LpmError::Config(message)
         | LpmError::Hosts(message)
         | LpmError::Ports(message)
+        | LpmError::Sessions(message)
         | LpmError::Query(message)
         | LpmError::Ambiguous(message)
         | LpmError::ReviewRequired(message)

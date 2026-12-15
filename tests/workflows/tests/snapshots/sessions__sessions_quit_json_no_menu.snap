@@ -1,0 +1,10 @@
+---
+source: tests/workflows/tests/sessions.rs
+expression: reply
+---
+{
+  "schema_version": 1,
+  "success": true,
+  "command": "sessions quit",
+  "was_open": false
+}

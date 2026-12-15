@@ -1,0 +1,102 @@
+---
+source: crates/lpm-cli/src/commands/sessions.rs
+expression: "vec![session_json(&served), session_json(&open)]"
+---
+[
+  {
+    "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "short_id": "aaaaaaaa",
+    "generation": 3,
+    "title": "shop · main",
+    "project": {
+      "name": "shop",
+      "branch": "main",
+      "detached_at": null,
+      "worktree": true,
+      "folder": "shop",
+      "path": "/code/shop"
+    },
+    "service": "web",
+    "state": "ready",
+    "readiness": "readiness_check",
+    "started_at_ms": 1000,
+    "ready_at_ms": 2000,
+    "preview": {
+      "url": "https://localhost:9443/",
+      "listening": true
+    },
+    "proxy_hosts": [
+      "shop.localhost"
+    ],
+    "environment": "development",
+    "exposure": {
+      "lan": {
+        "source": "lpm",
+        "scheme": "https",
+        "port": 9444
+      },
+      "tunnel": {
+        "domain": "shop.lpm.fyi",
+        "access": "protected"
+      }
+    },
+    "task_cache": {
+      "badge": "read_only",
+      "provider": "Vercel",
+      "reason": "configuration",
+      "checked_at_ms": 1500
+    },
+    "actions": [
+      "open_preview",
+      "copy_url",
+      "reveal_folder"
+    ]
+  },
+  {
+    "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "short_id": "bbbbbbbb",
+    "generation": 3,
+    "title": "shop · detached abc1234",
+    "project": {
+      "name": "shop",
+      "branch": null,
+      "detached_at": "abc1234",
+      "worktree": true,
+      "folder": "shop",
+      "path": "/code/shop"
+    },
+    "service": "web",
+    "state": "ready",
+    "readiness": "readiness_check",
+    "started_at_ms": 1000,
+    "ready_at_ms": 2000,
+    "preview": {
+      "url": "https://localhost:9443/",
+      "listening": true
+    },
+    "proxy_hosts": [
+      "shop.localhost"
+    ],
+    "environment": "development",
+    "exposure": {
+      "lan": {
+        "source": "server"
+      },
+      "tunnel": {
+        "domain": null,
+        "access": "public"
+      }
+    },
+    "task_cache": {
+      "badge": "write_only",
+      "provider": "GitHub Actions",
+      "reason": null,
+      "checked_at_ms": 1500
+    },
+    "actions": [
+      "open_preview",
+      "copy_url",
+      "reveal_folder"
+    ]
+  }
+]

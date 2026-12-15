@@ -231,6 +231,10 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "moves a session record aside to a fresh random hidden name in the same directory before comparing it, so a record published meanwhile is never deleted; nothing is written",
     ),
     (
+        "crates/lpm-sessions/src/cache_check.rs::scope_key",
+        "renames a key the shared secure writer just created under a random hidden name over a key file of the wrong length; a missing key is put in place without replacing, so concurrent first uses agree",
+    ),
+    (
         "crates/lpm-runner/src/dev_session.rs::commit_reversible_with_directory_sync",
         "publishes a randomized same-directory staging file installed by the shared secure writer and retains the prior record for rollback",
     ),

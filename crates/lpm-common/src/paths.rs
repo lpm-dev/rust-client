@@ -357,6 +357,11 @@ impl LpmRoot {
         self.home.join("dev-sessions")
     }
 
+    /// State of the Sessions menu and its cached remote cache checks.
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.home.join("sessions")
+    }
+
     /// Machine-global local proxy daemon state at `~/.lpm/proxy.json`.
     pub fn proxy_state(&self) -> PathBuf {
         self.home.join("proxy.json")

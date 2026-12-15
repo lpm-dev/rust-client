@@ -1010,6 +1010,12 @@ pub enum LpmError {
     #[diagnostic(code(lpm::ports))]
     Ports(String),
 
+    /// `lpm sessions` couldn't find, open or show a session, or the menu
+    /// couldn't start.
+    #[error("sessions error: {0}")]
+    #[diagnostic(code(lpm::sessions))]
+    Sessions(String),
+
     /// `lpm query` couldn't analyze every package, so its answer would be
     /// unreliable.
     #[error("query error: {0}")]
@@ -1496,6 +1502,7 @@ impl LpmError {
                 Config,
                 Hosts,
                 Ports,
+                Sessions,
                 Query,
                 Ambiguous,
                 ReviewRequired,
@@ -1758,6 +1765,7 @@ impl LpmError {
             LpmError::Config(_) => "config",
             LpmError::Hosts(_) => "hosts",
             LpmError::Ports(_) => "ports",
+            LpmError::Sessions(_) => "sessions",
             LpmError::Query(_) => "query",
             LpmError::Ambiguous(_) => "ambiguous",
             LpmError::ReviewRequired(_) => "review_required",
@@ -2615,6 +2623,7 @@ mod tests {
             (LpmError::Config("x".into()), "config"),
             (LpmError::Hosts("x".into()), "hosts"),
             (LpmError::Ports("x".into()), "ports"),
+            (LpmError::Sessions("x".into()), "sessions"),
             (LpmError::Query("x".into()), "query"),
             (LpmError::Ambiguous("x".into()), "ambiguous"),
             (LpmError::ReviewRequired("x".into()), "review_required"),

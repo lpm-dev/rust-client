@@ -223,6 +223,39 @@ fn verify_npm_parses_and_leaves_verify_to_the_project_s_script() {
 }
 
 #[test]
+fn sessions_parses_its_actions_and_the_global_json_flag() {
+    let bare = Cli::try_parse_from(["lpm", "sessions", "--json"]).unwrap();
+    assert!(bare.json);
+    assert!(matches!(
+        bare.command,
+        Some(Commands::Sessions(network::SessionsArgs { action: None }))
+    ));
+
+    let open = Cli::try_parse_from(["lpm", "sessions", "open", "a1b2c3d4"]).unwrap();
+    let Some(Commands::Sessions(network::SessionsArgs {
+        action: Some(network::SessionsAction::Open { id }),
+    })) = open.command
+    else {
+        panic!("`lpm sessions open <id>` should select the open action");
+    };
+    assert_eq!(id, "a1b2c3d4");
+
+    for (action, expected) in [("list", "list"), ("quit", "quit")] {
+        let cli = Cli::try_parse_from(["lpm", "sessions", action]).unwrap();
+        let parsed = match cli.command {
+            Some(Commands::Sessions(network::SessionsArgs {
+                action: Some(network::SessionsAction::List),
+            })) => "list",
+            Some(Commands::Sessions(network::SessionsArgs {
+                action: Some(network::SessionsAction::Quit),
+            })) => "quit",
+            _ => "other",
+        };
+        assert_eq!(parsed, expected);
+    }
+}
+
+#[test]
 fn recursive_install_flag_parses_short_or_long_forms() {
     for raw in [["lpm", "install", "-r"], ["lpm", "install", "--recursive"]] {
         let cli = Cli::try_parse_from(raw).expect("recursive install flag should parse");

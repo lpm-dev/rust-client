@@ -1,0 +1,54 @@
+---
+source: tests/workflows/tests/sessions.rs
+expression: listed
+---
+{
+  "schema_version": 1,
+  "success": true,
+  "command": "sessions list",
+  "count": 1,
+  "sessions": [
+    {
+      "id": "[ID]",
+      "short_id": "[SHORT_ID]",
+      "generation": 1,
+      "title": "storefront (shop)",
+      "project": {
+        "name": "storefront",
+        "branch": null,
+        "detached_at": null,
+        "worktree": false,
+        "folder": "shop",
+        "path": "[PATH]"
+      },
+      "service": null,
+      "state": "ready",
+      "readiness": "listener",
+      "started_at_ms": "[TIME]",
+      "ready_at_ms": "[TIME]",
+      "preview": {
+        "url": "[URL]",
+        "listening": true
+      },
+      "proxy_hosts": [],
+      "environment": "default",
+      "exposure": {
+        "lan": null,
+        "tunnel": null
+      },
+      "task_cache": null,
+      "actions": [
+        "open_preview",
+        "copy_url",
+        "reveal_folder"
+      ]
+    }
+  ],
+  "discovery": {
+    "status": "complete",
+    "listener_scan": "complete",
+    "truncated": false,
+    "skipped_records": 0,
+    "unreadable_entries": 0
+  }
+}

@@ -288,6 +288,13 @@ pub struct PreviewUrl {
     pub port: u16,
     #[serde(default = "root_base_path")]
     pub base_path: String,
+    /// The loopback address the frontend listens on, which tells its
+    /// listener from another process's on the same port in the other family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<std::net::IpAddr>,
+    /// Whether the frontend may listen on either loopback family.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_loopback_family: bool,
 }
 
 fn root_base_path() -> String {
@@ -351,11 +358,9 @@ pub enum RemoteTaskCachePolicy {
     /// Tasks read from and, unless `read_only`, write to a remote cache.
     Remote {
         provider: String,
-        /// Scheme, host and port of the cache, when it could be resolved.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        team: Option<String>,
+        /// A digest of the cache server, team and credential source: the key
+        /// `lpm cache status` files its check under. It holds no secret.
+        account: String,
         read_only: bool,
     },
     /// A remote cache is configured, but the project's personal overrides
@@ -888,6 +893,21 @@ fn touch(_path: &Path) -> Result<(), LpmError> {
     Ok(())
 }
 
+/// Whether JSON `bytes` hold a `\uXXXX` escape, the only one that can
+/// stand for a hexadecimal digit. Each escape is a backslash and the byte
+/// after it, so `\\u` is an escaped backslash followed by a plain `u`.
+fn has_unicode_escape(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while let Some(at) = rest.iter().position(|&byte| byte == b'\\') {
+        match rest.get(at + 1) {
+            Some(b'u') => return true,
+            Some(_) => rest = &rest[at + 2..],
+            None => return false,
+        }
+    }
+    false
+}
+
 fn read_existing_record(path: &Path) -> Result<Option<Vec<u8>>, LpmError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
@@ -1001,13 +1021,14 @@ pub fn discover_local_tls_sessions() -> Result<Vec<ActiveDevSession>, LpmError> 
     discover_local_tls_sessions_with(&root, &LiveSystem)
 }
 
-/// Observes the current user's `lpm dev` sessions and removes the records
+/// Observes the `lpm dev` sessions under `root` and removes the records
 /// of exited ones, looking again when that put a set-aside record back, so
 /// a live session that was set aside is listed at once. Returns the
 /// observation and how many stale records it still holds.
-pub fn observe_and_prune_sessions() -> Result<(DevSessionObservation, usize), LpmError> {
-    let root = LpmRoot::from_env()?;
-    observe_and_prune_with(&root, &LiveSystem)
+pub fn observe_and_prune_sessions(
+    root: &LpmRoot,
+) -> Result<(DevSessionObservation, usize), LpmError> {
+    observe_and_prune_with(root, &LiveSystem)
 }
 
 fn observe_and_prune_with(
@@ -1111,6 +1132,9 @@ pub enum SkippedRecordReason {
     /// A record a prune moved aside and has neither put back nor deleted
     /// yet: its session may still run.
     SetAside,
+    /// A scan for one session ID found a record whose launch details it
+    /// couldn't read, so it can't tell whether that session has the ID.
+    UnreadableLaunch,
 }
 
 /// A session record whose LPM process is still running.
@@ -1118,6 +1142,17 @@ pub enum SkippedRecordReason {
 pub struct ObservedDevSession {
     record: PersistedDevSession,
     state: DevSessionState,
+    listeners: SessionListeners,
+}
+
+/// What the listener table showed for an active session beyond its endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SessionListeners {
+    /// The addresses on which the session's own processes hold the preview
+    /// URL's port, an unspecified address standing for every one in its
+    /// family.
+    preview: Vec<std::net::IpAddr>,
+    reachable_from_the_network: bool,
 }
 
 impl ObservedDevSession {
@@ -1155,6 +1190,29 @@ impl ObservedDevSession {
     #[inline]
     pub fn owner_identity(&self) -> Option<&ProcessIdentity> {
         self.record.owner_identity.as_ref()
+    }
+
+    /// Whether one of the session's own processes holds the preview URL's
+    /// port. Only set for an active session with a published preview.
+    #[inline]
+    pub fn preview_listening(&self) -> bool {
+        !self.listeners.preview.is_empty()
+    }
+
+    /// The addresses on which the session's own processes hold the preview
+    /// URL's port. An unspecified address stands for every address in its
+    /// family.
+    #[inline]
+    pub fn preview_addresses(&self) -> &[std::net::IpAddr] {
+        &self.listeners.preview
+    }
+
+    /// Whether the endpoint or preview listener accepts connections beyond
+    /// this computer, on every interface or on a network address, so other
+    /// devices on the network can reach it.
+    #[inline]
+    pub fn reachable_from_the_network(&self) -> bool {
+        self.listeners.reachable_from_the_network
     }
 }
 
@@ -1345,10 +1403,28 @@ fn tombstones_by_name(
     Some(by_name)
 }
 
-/// Snapshot the current user's `lpm dev` sessions without changing any file.
-pub fn observe_sessions() -> Result<DevSessionObservation, LpmError> {
-    let root = LpmRoot::from_env()?;
-    observe_sessions_with(&root, &LiveSystem)
+/// Snapshot the `lpm dev` sessions under `root` without changing any file.
+pub fn observe_sessions(root: &LpmRoot) -> Result<DevSessionObservation, LpmError> {
+    observe_sessions_with(root, &LiveSystem)
+}
+
+/// Like [`observe_sessions`], but checks only the sessions whose launch ID
+/// starts with `id_prefix`, so verifying one session costs no more than that
+/// one. Looking up a whole ID, records without it aren't even parsed; a
+/// shorter prefix parses every record, since one it couldn't read could
+/// share the prefix.
+pub fn observe_sessions_with_id(
+    root: &LpmRoot,
+    id_prefix: &str,
+) -> Result<DevSessionObservation, LpmError> {
+    let whole_id = DevSessionId::try_from(id_prefix.to_owned()).is_ok();
+    let needle = whole_id.then_some(id_prefix.as_bytes());
+    observe_sessions_filtered(root, &LiveSystem, needle, &|record| {
+        record
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.session_id.as_str().starts_with(id_prefix))
+    })
 }
 
 /// Process and listener facts a scan depends on.
@@ -1369,7 +1445,13 @@ trait SystemProbe {
 struct LiveSystem;
 
 const LISTENER_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_500);
-const CONNECT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// A loopback connection is accepted or refused at once; only a dropped
+/// packet waits this long.
+const CONNECT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+/// How long one scan may spend on connect probes in all, so endpoints that
+/// drop packets can't hold up the list. Endpoints left unprobed read as
+/// unverified.
+const CONNECT_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(400);
 
 impl SystemProbe for LiveSystem {
     fn identities(&self, pids: &HashSet<u32>) -> HashMap<u32, ProcessIdentity> {
@@ -1424,6 +1506,15 @@ fn observe_sessions_with(
     root: &LpmRoot,
     system: &dyn SystemProbe,
 ) -> Result<DevSessionObservation, LpmError> {
+    observe_sessions_filtered(root, system, None, &|_| true)
+}
+
+fn observe_sessions_filtered(
+    root: &LpmRoot,
+    system: &dyn SystemProbe,
+    needle: Option<&[u8]>,
+    keep: &dyn Fn(&PersistedDevSession) -> bool,
+) -> Result<DevSessionObservation, LpmError> {
     let directory = root.dev_sessions_dir();
     let entries = match std::fs::read_dir(&directory) {
         Ok(entries) => entries,
@@ -1476,13 +1567,34 @@ fn observe_sessions_with(
         }
         examined += 1;
         let path = entry.path();
-        match read_session_record(&path) {
-            Ok((bytes, record)) => records.push(ReadRecord {
+        let bytes = match read_session_file(&path) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                observation.skipped.push(reason);
+                continue;
+            }
+        };
+        // A record without the ID being looked for can't be its session,
+        // unless JSON escapes spell the ID differently.
+        if let Some(needle) = needle.filter(|needle| !needle.is_empty())
+            && !has_unicode_escape(&bytes)
+            && !bytes.windows(needle.len()).any(|window| window == needle)
+        {
+            continue;
+        }
+        match serde_json::from_slice::<PersistedDevSession>(&bytes) {
+            Ok(record) if keep(&record) => records.push(ReadRecord {
                 path,
                 bytes,
                 record,
             }),
-            Err(reason) => observation.skipped.push(reason),
+            Ok(record) if record.unreadable_launch => {
+                observation
+                    .skipped
+                    .push(SkippedRecordReason::UnreadableLaunch);
+            }
+            Ok(_) => {}
+            Err(_) => observation.skipped.push(SkippedRecordReason::Malformed),
         }
     }
 
@@ -1557,21 +1669,25 @@ fn observe_sessions_with(
         }
     }
 
-    // Only an owner still the process the record names can make a session
-    // active; another process that reused its PID needn't be read at all.
-    let listener_pids: HashSet<u32> = live
-        .iter()
-        .filter(|(_, verified)| *verified)
-        .filter_map(|(record, _)| {
-            let owner_pid = record.session.owner_pid?;
-            let owner = record.owner_identity.as_ref()?;
-            (record.session.target.is_loopback() && identities.get(&owner_pid) == Some(owner))
-                .then_some(owner_pid)
-        })
-        .collect();
+    // Only a session whose owner is still the process its record names can
+    // be active, and only an active session's sockets are read: a process
+    // that reused one of its PIDs needn't be read at all.
+    let mut listener_pids = HashSet::with_capacity(live.len() * 2);
+    for (record, _) in live.iter().filter(|(_, verified)| *verified) {
+        let (Some(owner_pid), Some(owner)) =
+            (record.session.owner_pid, record.owner_identity.as_ref())
+        else {
+            continue;
+        };
+        if record.session.target.is_loopback() && identities.get(&owner_pid) == Some(owner) {
+            listener_pids.insert(record.session.lpm_pid);
+            listener_pids.insert(owner_pid);
+        }
+    }
     let listeners = system.listeners(&listener_pids).map(ListenersByPid::new);
     observation.listener_scan_complete = listeners.is_some();
     let ports_in_use = std::cell::OnceCell::new();
+    let probes_until = std::time::Instant::now() + CONNECT_PROBE_BUDGET;
     observation.sessions = live
         .into_iter()
         .map(|(record, lpm_verified)| {
@@ -1582,11 +1698,20 @@ fn observe_sessions_with(
                     &identities,
                     system,
                     &ports_in_use,
+                    probes_until,
                 )
             } else {
                 DevSessionState::Unverified
             };
-            ObservedDevSession { record, state }
+            let session_listeners = match (state, listeners.as_ref()) {
+                (DevSessionState::Active, Some(listeners)) => session_listeners(&record, listeners),
+                _ => SessionListeners::default(),
+            };
+            ObservedDevSession {
+                record,
+                state,
+                listeners: session_listeners,
+            }
         })
         .collect();
     observation.sessions.sort_by(|left, right| {
@@ -1701,6 +1826,7 @@ fn endpoint_state(
     identities: &HashMap<u32, ProcessIdentity>,
     system: &dyn SystemProbe,
     ports_in_use: &std::cell::OnceCell<Option<HashSet<u16>>>,
+    probes_until: std::time::Instant,
 ) -> DevSessionState {
     let session = &record.session;
     let (Some(owner_pid), Some(owner_identity)) =
@@ -1746,6 +1872,8 @@ fn endpoint_state(
         } else {
             DevSessionState::NotListening
         }
+    } else if std::time::Instant::now() >= probes_until {
+        DevSessionState::Unverified
     } else {
         match system.connection(&session.target) {
             ports::ConnectProbe::Refused => DevSessionState::NotListening,
@@ -1883,6 +2011,100 @@ fn windows_machine_guid() -> Option<String> {
     (!guid.is_empty()).then(|| guid.to_owned())
 }
 
+fn session_listeners(record: &PersistedDevSession, listeners: &ListenersByPid) -> SessionListeners {
+    let session = &record.session;
+    let owner = session
+        .owner_pid
+        .filter(|owner_pid| *owner_pid != session.lpm_pid)
+        .map_or(&[][..], |owner_pid| listeners.of(owner_pid));
+    let preview = record
+        .launch
+        .as_ref()
+        .and_then(|launch| launch.preview.as_ref());
+    let mut found = SessionListeners::default();
+    for listener in listeners.of(session.lpm_pid).iter().chain(owner) {
+        let family = preview.and_then(|preview| preview_family(preview, listener));
+        if let Some(family) = family {
+            let address = match listener.address.as_deref() {
+                None => Some(match family {
+                    crate::ports::ListeningAddressFamily::Ipv4 => {
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+                    }
+                    crate::ports::ListeningAddressFamily::Ipv6 => {
+                        std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                    }
+                }),
+                Some(address) => address.parse().ok(),
+            };
+            if let Some(address) = address
+                && !found.preview.contains(&address)
+            {
+                found.preview.push(address);
+            }
+        }
+        let serves_endpoint = listener.port == session.target.port;
+        let beyond_loopback = listener.listens_on_all_interfaces()
+            || listener
+                .address
+                .as_deref()
+                .and_then(|address| address.parse::<std::net::IpAddr>().ok())
+                .is_some_and(|address| !address.is_loopback());
+        found.reachable_from_the_network |=
+            (family.is_some() || serves_endpoint) && beyond_loopback;
+    }
+    found
+}
+
+/// The family in which `listener` serves the preview, if it does: on the
+/// published address (or its sibling family when either may serve), or on
+/// any loopback or wildcard address for a record without one.
+fn preview_family(
+    preview: &PreviewUrl,
+    listener: &crate::ports::ListeningPort,
+) -> Option<crate::ports::ListeningAddressFamily> {
+    use crate::ports::ListeningAddressFamily;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    if listener.port != preview.port {
+        return None;
+    }
+    let family_of = |address: IpAddr| match address {
+        IpAddr::V4(_) => ListeningAddressFamily::Ipv4,
+        IpAddr::V6(_) => ListeningAddressFamily::Ipv6,
+    };
+    match preview.address {
+        Some(address) => {
+            if listener.listens_on(address, preview.port) {
+                return Some(family_of(address));
+            }
+            let sibling = match address {
+                IpAddr::V4(Ipv4Addr::LOCALHOST) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                _ => return None,
+            };
+            (preview.any_loopback_family && listener.listens_on(sibling, preview.port))
+                .then(|| family_of(sibling))
+        }
+        None => {
+            let loopback = listener
+                .address
+                .as_deref()
+                .and_then(|address| address.parse::<IpAddr>().ok())
+                .is_some_and(|address| address.is_loopback());
+            if !(loopback || listener.listens_on_all_interfaces()) {
+                return None;
+            }
+            listener.address_family.or_else(|| {
+                listener
+                    .address
+                    .as_deref()
+                    .and_then(|address| address.parse::<IpAddr>().ok())
+                    .map(family_of)
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 fn remove_record_if_unchanged(path: &Path, expected: &[u8]) -> bool {
     remove_record_if_unchanged_with(path, expected, || {}, |_| true, put_back)
@@ -1997,17 +2219,22 @@ fn listener_matches_session(
             .is_none_or(|owner_pid| listener.pid == Some(owner_pid))
 }
 
+#[cfg(test)]
 fn read_session_record(path: &Path) -> Result<(Vec<u8>, PersistedDevSession), SkippedRecordReason> {
+    let bytes = read_session_file(path)?;
+    let record = serde_json::from_slice(&bytes).map_err(|_| SkippedRecordReason::Malformed)?;
+    Ok((bytes, record))
+}
+
+fn read_session_file(path: &Path) -> Result<Vec<u8>, SkippedRecordReason> {
     let metadata = std::fs::symlink_metadata(path).map_err(|_| SkippedRecordReason::Unreadable)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(SkippedRecordReason::NotAFile);
     }
-    let bytes = read_record_bytes(path).map_err(|error| match error {
+    read_record_bytes(path).map_err(|error| match error {
         lpm_common::BoundedReadError::TooLarge { .. } => SkippedRecordReason::Oversized,
         _ => SkippedRecordReason::Unreadable,
-    })?;
-    let record = serde_json::from_slice(&bytes).map_err(|_| SkippedRecordReason::Malformed)?;
-    Ok((bytes, record))
+    })
 }
 
 #[cfg(unix)]
@@ -2072,6 +2299,8 @@ mod tests {
                 host: "localhost".to_string(),
                 port: 9443,
                 base_path: "/".to_string(),
+                address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                any_loopback_family: false,
             }),
             proxy_hosts: vec!["shop.localhost".to_string()],
             network: Some(NetworkExposure {
@@ -2087,8 +2316,7 @@ mod tests {
                 cacheable_tasks: true,
                 remote: RemoteTaskCachePolicy::Remote {
                     provider: "lpm".to_string(),
-                    origin: Some("https://lpm.dev".to_string()),
-                    team: None,
+                    account: "0123456789abcdef0123456789abcdef".to_string(),
                     read_only: false,
                 },
             }),
@@ -2866,6 +3094,8 @@ mod tests {
         probed: std::cell::Cell<usize>,
         /// The PIDs each listener query asked about.
         asked: std::cell::RefCell<Vec<HashSet<u32>>>,
+        /// How long each connection attempt takes.
+        probe_delay: std::time::Duration,
     }
 
     impl FakeSystem {
@@ -2884,6 +3114,7 @@ mod tests {
                 port_tables_read: std::cell::Cell::new(0),
                 probed: std::cell::Cell::new(0),
                 asked: std::cell::RefCell::default(),
+                probe_delay: std::time::Duration::ZERO,
             }
         }
     }
@@ -2915,6 +3146,7 @@ mod tests {
 
         fn connection(&self, _target: &LocalTarget) -> ports::ConnectProbe {
             self.probed.set(self.probed.get() + 1);
+            std::thread::sleep(self.probe_delay);
             self.connection
         }
 
@@ -2948,6 +3180,133 @@ mod tests {
         assert_eq!(observation.sessions().len(), 1);
         assert_eq!(observation.sessions()[0].state(), DevSessionState::Active);
         assert!(observation.complete());
+    }
+
+    fn listener(pid: u32, port: u16, address: Option<&str>) -> crate::ports::ListeningPort {
+        crate::ports::ListeningPort {
+            port,
+            address: address.map(str::to_string),
+            address_family: Some(crate::ports::ListeningAddressFamily::Ipv4),
+            pid: Some(pid),
+            ..persisted_session_listener()
+        }
+    }
+
+    fn session_with_preview(port: u16) -> PersistedDevSession {
+        let mut record = persisted_session();
+        let mut launch = sample_launch();
+        launch.preview.as_mut().unwrap().port = port;
+        record.launch = Some(launch);
+        record
+    }
+
+    fn observed_with(listeners: Vec<crate::ports::ListeningPort>) -> ObservedDevSession {
+        let (_temp, root) = temp_root();
+        write_record(&root, "10-a.json", &session_with_preview(9443));
+        let system = FakeSystem {
+            listeners: Some(listeners),
+            ..FakeSystem::healthy()
+        };
+        let mut observation = observe_sessions_with(&root, &system).unwrap();
+        observation.sessions.remove(0)
+    }
+
+    #[test]
+    fn the_preview_listens_only_when_a_session_process_holds_its_port() {
+        let by_lpm = observed_with(vec![
+            persisted_session_listener(),
+            listener(10, 9443, Some("127.0.0.1")),
+        ]);
+        let by_stranger = observed_with(vec![
+            persisted_session_listener(),
+            listener(30, 9443, Some("127.0.0.1")),
+        ]);
+
+        assert!(by_lpm.preview_listening());
+        assert!(!by_lpm.reachable_from_the_network());
+        assert!(!by_stranger.preview_listening());
+    }
+
+    #[test]
+    fn the_preview_counts_only_the_family_of_its_published_address() {
+        let ipv6 = |pid, port| crate::ports::ListeningPort {
+            port,
+            address: Some("::1".to_string()),
+            address_family: Some(crate::ports::ListeningAddressFamily::Ipv6),
+            pid: Some(pid),
+            ..persisted_session_listener()
+        };
+        let ipv4_only = observed_with(vec![
+            persisted_session_listener(),
+            listener(10, 9443, Some("127.0.0.1")),
+        ]);
+        let wrong_family = observed_with(vec![persisted_session_listener(), ipv6(10, 9443)]);
+
+        assert_eq!(
+            ipv4_only.preview_addresses(),
+            [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]
+        );
+        assert!(
+            !wrong_family.preview_listening(),
+            "a listener in another family than the published address counted as the preview"
+        );
+    }
+
+    #[test]
+    fn a_wildcard_listener_of_the_session_is_reachable_from_the_network() {
+        let lpm_frontend =
+            observed_with(vec![persisted_session_listener(), listener(10, 9443, None)]);
+        let server_itself = observed_with(vec![listener(20, 5173, Some("0.0.0.0"))]);
+        let stranger = observed_with(vec![persisted_session_listener(), listener(30, 5173, None)]);
+
+        assert!(lpm_frontend.preview_listening());
+        assert!(lpm_frontend.reachable_from_the_network());
+        assert_eq!(server_itself.state(), DevSessionState::Active);
+        assert!(server_itself.reachable_from_the_network());
+        assert!(!stranger.reachable_from_the_network());
+    }
+
+    #[test]
+    fn a_listener_of_the_session_on_a_network_address_is_reachable_from_the_network() {
+        let on_lan_address = observed_with(vec![
+            persisted_session_listener(),
+            listener(20, 5173, Some("192.168.1.20")),
+        ]);
+        let loopback_only = observed_with(vec![
+            persisted_session_listener(),
+            listener(20, 5173, Some("::1")),
+        ]);
+
+        assert_eq!(on_lan_address.state(), DevSessionState::Active);
+        assert!(on_lan_address.reachable_from_the_network());
+        assert!(!loopback_only.reachable_from_the_network());
+    }
+
+    #[test]
+    fn an_observation_by_id_checks_only_the_matching_sessions() {
+        let (_temp, root) = temp_root();
+        let mut wanted = persisted_session();
+        wanted.launch = Some(sample_launch());
+        let wanted_id = wanted.launch.as_ref().unwrap().session_id.clone();
+        let mut other = persisted_session();
+        other.launch = Some(sample_launch());
+        write_record(&root, "10-a.json", &wanted);
+        write_record(&root, "10-b.json", &other);
+
+        let observation =
+            observe_sessions_filtered(&root, &FakeSystem::healthy(), None, &|record| {
+                record
+                    .launch
+                    .as_ref()
+                    .is_some_and(|launch| launch.session_id == wanted_id)
+            })
+            .unwrap();
+
+        assert_eq!(observation.sessions().len(), 1);
+        assert_eq!(
+            observation.sessions()[0].launch().unwrap().session_id,
+            wanted_id
+        );
     }
 
     #[test]
@@ -4303,6 +4662,182 @@ mod tests {
         assert_eq!(observation.skipped(), &[SkippedRecordReason::Malformed]);
         assert!(!observation.complete());
         assert!(malformed.is_file());
+    }
+
+    #[test]
+    fn endpoints_that_drop_connection_attempts_cannot_hold_up_a_scan_past_its_budget() {
+        let (_temp, root) = temp_root();
+        for index in 0..20 {
+            write_record(&root, &format!("{index}-a.json"), &persisted_session());
+        }
+        let system = FakeSystem {
+            listeners: Some(Vec::new()),
+            probe_delay: std::time::Duration::from_millis(100),
+            ..FakeSystem::healthy()
+        };
+
+        let started = std::time::Instant::now();
+        let observation = observe_sessions_with(&root, &system).unwrap();
+
+        assert!(
+            started.elapsed() < CONNECT_PROBE_BUDGET + std::time::Duration::from_millis(600),
+            "the scan took {:?}",
+            started.elapsed()
+        );
+        let unprobed = observation
+            .sessions()
+            .iter()
+            .filter(|session| session.state() == DevSessionState::Unverified)
+            .count();
+        assert!(
+            unprobed >= 10,
+            "only {unprobed} endpoints were left unprobed"
+        );
+    }
+
+    #[test]
+    fn a_short_prefix_scan_counts_records_it_could_not_read() {
+        let (_temp, root) = temp_root();
+        std::fs::create_dir_all(root.dev_sessions_dir()).unwrap();
+        std::fs::write(root.dev_sessions_dir().join("11-b.json"), b"{not json").unwrap();
+
+        let observation = observe_sessions_with_id(&root, "abcd").unwrap();
+
+        assert_eq!(observation.skipped(), &[SkippedRecordReason::Malformed]);
+    }
+
+    #[test]
+    fn a_whole_id_scan_finds_an_id_spelled_with_json_escapes() {
+        let (_temp, root) = temp_root();
+        let mut record = persisted_session();
+        // Starts with a letter: a digit's escape, `\u0030` to `\u0039`, ends
+        // in the digit itself and would leave the ID readable as is.
+        let id = "abcdef0123456789abcdef0123456789";
+        let mut launch = sample_launch();
+        launch.session_id = DevSessionId::try_from(id.to_owned()).unwrap();
+        record.launch = Some(launch);
+        let json = serde_json::to_string(&record).unwrap().replacen(
+            id,
+            &format!("\\u0061{}", &id[1..]),
+            1,
+        );
+        assert!(!json.contains(id), "{json}");
+        std::fs::create_dir_all(root.dev_sessions_dir()).unwrap();
+        std::fs::write(root.dev_sessions_dir().join("10-a.json"), json).unwrap();
+
+        let observation = observe_sessions_filtered(
+            &root,
+            &FakeSystem::healthy(),
+            Some(id.as_bytes()),
+            &|record| {
+                record
+                    .launch
+                    .as_ref()
+                    .is_some_and(|launch| launch.session_id.as_str() == id)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(observation.sessions().len(), 1, "the escaped ID was missed");
+    }
+
+    #[test]
+    fn a_scan_for_one_id_counts_a_record_whose_launch_it_could_not_read() {
+        let (_temp, root) = temp_root();
+        let mut record = persisted_session();
+        record.launch = Some(sample_launch());
+        let mut value = serde_json::to_value(&record).unwrap();
+        value["launch"]["sessionId"] = serde_json::json!({"v2": "a-future-id"});
+        std::fs::create_dir_all(root.dev_sessions_dir()).unwrap();
+        std::fs::write(
+            root.dev_sessions_dir().join("10-a.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+
+        let observation = observe_sessions_with_id(&root, "abcd").unwrap();
+
+        assert_eq!(
+            observation.skipped(),
+            &[SkippedRecordReason::UnreadableLaunch]
+        );
+    }
+
+    #[test]
+    fn a_scan_for_one_id_parses_only_records_that_contain_it() {
+        let (_temp, root) = temp_root();
+        let mut wanted = persisted_session();
+        wanted.launch = Some(sample_launch());
+        let id = wanted
+            .launch
+            .as_ref()
+            .unwrap()
+            .session_id
+            .as_str()
+            .to_owned();
+        write_record(&root, "10-a.json", &wanted);
+        std::fs::write(root.dev_sessions_dir().join("11-b.json"), b"{not json").unwrap();
+
+        let all =
+            observe_sessions_filtered(&root, &FakeSystem::healthy(), None, &|_| true).unwrap();
+        let one =
+            observe_sessions_filtered(&root, &FakeSystem::healthy(), Some(id.as_bytes()), &|_| {
+                true
+            })
+            .unwrap();
+
+        assert_eq!(all.skipped(), &[SkippedRecordReason::Malformed]);
+        assert!(
+            one.skipped().is_empty(),
+            "a record without the ID was parsed"
+        );
+        assert_eq!(one.sessions().len(), 1);
+    }
+
+    #[test]
+    fn a_scan_for_one_id_skips_a_record_with_windows_paths_that_lacks_it() {
+        let (_temp, root) = temp_root();
+        std::fs::create_dir_all(root.dev_sessions_dir()).unwrap();
+        std::fs::write(
+            root.dev_sessions_dir().join("11-b.json"),
+            br#"{"projectDir":"C:\\code\\shop","#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.dev_sessions_dir().join("12-c.json"),
+            br#"{"projectDir":"D:\\code\\utils","#,
+        )
+        .unwrap();
+
+        let one = observe_sessions_filtered(
+            &root,
+            &FakeSystem::healthy(),
+            Some(b"abcdef0123456789abcdef0123456789"),
+            &|_| true,
+        )
+        .unwrap();
+
+        assert!(
+            one.skipped().is_empty(),
+            "a record whose only escapes are path separators was parsed"
+        );
+    }
+
+    #[test]
+    fn a_scan_for_one_id_still_reads_no_more_records_than_the_limit() {
+        let (_temp, root) = temp_root();
+        for index in 0..=MAX_SESSION_RECORDS {
+            write_record(&root, &format!("{index}-a.json"), &persisted_session());
+        }
+
+        let observation =
+            observe_sessions_filtered(&root, &FakeSystem::healthy(), None, &|_| false).unwrap();
+
+        assert!(
+            observation.truncated(),
+            "records the filter skipped did not count toward the limit"
+        );
+        assert!(observation.sessions().is_empty());
     }
 
     #[test]

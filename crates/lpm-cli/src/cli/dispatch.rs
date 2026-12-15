@@ -408,7 +408,9 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
     }
 
     let sync_eligible = match command {
-        Commands::Schema(_) | Commands::Exec(_) | Commands::External(_) => true,
+        Commands::Schema(_) | Commands::Exec(_) | Commands::External(_) | Commands::Sessions(_) => {
+            true
+        }
         Commands::Env(args) => !commands::env::is_account_action(&args.extra),
         Commands::Run(args) => {
             !args.watch
@@ -433,6 +435,17 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
     let allow_background_update = command_allows_background_update(command);
     let sync_result: Option<std::result::Result<(), lpm_common::LpmError>> = match command {
         Commands::Schema(args) => Some(commands::schema::run(args.kind, args.out.as_deref())),
+        Commands::Sessions(args) => {
+            let request = match &args.action {
+                None => commands::sessions::Request::Default,
+                Some(network_args::SessionsAction::List) => commands::sessions::Request::List,
+                Some(network_args::SessionsAction::Open { id }) => {
+                    commands::sessions::Request::Open(id)
+                }
+                Some(network_args::SessionsAction::Quit) => commands::sessions::Request::Quit,
+            };
+            Some(commands::sessions::run(request, cli.json))
+        }
         Commands::Env(args) => {
             let json = cli.json;
             commands::env::try_run_local_sync(
@@ -1947,24 +1960,17 @@ async fn async_main(cli: Cli) -> Result<()> {
                 .registry
                 .as_deref()
                 .unwrap_or(lpm_common::DEFAULT_REGISTRY_URL);
-            commands::logout::run(
-                &client,
-                &session,
-                registry,
-                revoke,
-                cli.json,
-                commands::logout::LogoutTargets {
-                    clear_lpm: all || !has_specific,
-                    npm: all || npm,
-                    github: all || github,
-                    gitlab: all || gitlab,
-                    socket: all || socket,
-                    vercel: all || vercel,
-                    custom_registry: (!all).then_some(logout_registry.as_deref()).flatten(),
-                    all_custom_registries: all,
-                },
-            )
-            .await
+            let targets = commands::logout::LogoutTargets {
+                clear_lpm: all || !has_specific,
+                npm: all || npm,
+                github: all || github,
+                gitlab: all || gitlab,
+                socket: all || socket,
+                vercel: all || vercel,
+                custom_registry: (!all).then_some(logout_registry.as_deref()).flatten(),
+                all_custom_registries: all,
+            };
+            commands::logout::run(&client, &session, registry, revoke, cli.json, targets).await
         }
         Commands::Setup(args) => match args.action {
             SetupAction::Ci {
@@ -3679,6 +3685,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Commands::Completions(_) => unreachable!("completions returned before startup"),
         Commands::Schema(args) => commands::schema::run(args.kind, args.out.as_deref()),
+        Commands::Sessions(_) => unreachable!("sessions returned before async dispatch"),
         Commands::InternalUpdateCheck => {
             // hidden subcommand — unconditionally refresh the
             // update cache. The parent already checked is_stale() before

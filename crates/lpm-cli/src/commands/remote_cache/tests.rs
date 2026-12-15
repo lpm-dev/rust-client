@@ -1866,6 +1866,41 @@ fn the_vercel_provider_takes_no_cache_url_and_needs_no_signature_key() {
 }
 
 #[test]
+fn a_github_status_shows_the_checkout_s_read_only_setting_but_records_only_the_token_s_limit() {
+    let _env = provider_env(&[
+        ("LPM_REMOTE_CACHE_PROVIDER", "github"),
+        ("ACTIONS_RUNTIME_TOKEN", "runtime-token"),
+        (
+            "ACTIONS_RESULTS_URL",
+            "https://results-receiver.actions.githubusercontent.com/",
+        ),
+    ]);
+    let read_only_checkout = lpm_runner::lpm_json::LpmJsonConfig {
+        remote_cache: Some(lpm_runner::lpm_json::RemoteCacheConfig {
+            enabled: true,
+            read_only: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let client = resolve_client(Some(&read_only_checkout), None)
+        .unwrap()
+        .unwrap();
+    let status = client.fetch_status().unwrap();
+
+    assert!(client.read_only);
+    assert!(
+        status.read_only,
+        "lpm cache status hid the checkout's readOnly setting"
+    );
+    assert!(
+        !status.credential_read_only,
+        "one checkout's readOnly setting was recorded as the repository's token limit"
+    );
+}
+
+#[test]
 fn lpm_remote_cache_provider_overrides_the_project_and_names_only_known_providers() {
     let lpm_project = lpm_runner::lpm_json::LpmJsonConfig {
         remote_cache: Some(lpm_runner::lpm_json::RemoteCacheConfig {
@@ -2037,6 +2072,26 @@ fn vercel_status(body: serde_json::Value) -> wiremock::Mock {
                 .set_body_json(body)
                 .set_delay(Duration::from_millis(300)),
         )
+}
+
+#[test]
+fn a_vercel_status_shows_uploads_off_for_the_run_but_records_only_the_token_s_limit() {
+    let server = REMOTE_RUNTIME.block_on(wiremock::MockServer::start());
+    REMOTE_RUNTIME.block_on(
+        vercel_status(serde_json::json!({ "status": "enabled", "readOnly": false })).mount(&server),
+    );
+    let client = RemoteCacheClient {
+        read_only: true,
+        ..vercel_test_client(&server, None)
+    };
+
+    let status = client.fetch_status().unwrap();
+
+    assert!(
+        status.read_only,
+        "lpm cache status hid uploads the project or environment turned off"
+    );
+    assert!(!status.credential_read_only);
 }
 
 #[test]

@@ -3564,6 +3564,7 @@ dependencies = [
  "lpm-sandbox",
  "lpm-security",
  "lpm-semver",
+ "lpm-sessions",
  "lpm-skill",
  "lpm-source-config",
  "lpm-store",
@@ -4247,6 +4248,22 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "lpm-sessions"
+version = "0.90.0"
+dependencies = [
+ "hex",
+ "libc",
+ "lpm-common",
+ "lpm-runner",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tracing",
 ]
 
 [[package]]

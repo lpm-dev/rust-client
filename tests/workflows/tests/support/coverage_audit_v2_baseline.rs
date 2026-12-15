@@ -3956,6 +3956,55 @@ pub const SURFACES_V2: &[SurfaceV2] = &[
         scenarios_by_file: &[("tests/workflows/tests/firewall_bypass.rs", 14)],
         last_audited_at: "2026-11-25",
     },
+    // ── id 183: lpm sessions / lpm sessions list ──
+    SurfaceV2 {
+        id: 183,
+        scenarios: 7,
+        failure_modes_tested: &[
+            "an empty sessions folder is an explicit empty list",
+            "a running dev session is listed with its verified preview",
+            "two checkouts of one project are listed apart with their own ports",
+            "a configured remote cache reads as unverified until a check runs",
+            "a logout forgets the remote cache checks the badges rely on",
+            "unreadable records make discovery partial and are kept",
+            "a project sessions script runs only through lpm run",
+        ],
+        failure_modes_known: &[
+            "a listener table query that times out under load",
+            "records written by a newer CLI with a different shape",
+        ],
+        json_contract_depth: JsonContractDepth::InstaSnapshot,
+        scenarios_by_file: &[("tests/workflows/tests/sessions.rs", 7)],
+        last_audited_at: "2026-12-15",
+    },
+    // ── id 184: lpm sessions open <id> ──
+    SurfaceV2 {
+        id: 184,
+        scenarios: 4,
+        failure_modes_tested: &[
+            "open opens the verified preview with the configured browser",
+            "a server listening on every address keeps its localhost URL",
+            "an ID no session has fails with a stable error code",
+            "a selector that is not an ID is refused",
+        ],
+        failure_modes_known: &[
+            "another process answering the preview port in the other address family",
+            "a session restarted between the list and the open",
+        ],
+        json_contract_depth: JsonContractDepth::InstaSnapshot,
+        scenarios_by_file: &[("tests/workflows/tests/sessions.rs", 4)],
+        last_audited_at: "2026-12-15",
+    },
+    // ── id 185: lpm sessions quit ──
+    SurfaceV2 {
+        id: 185,
+        scenarios: 1,
+        failure_modes_tested: &["quit succeeds when no menu is open"],
+        failure_modes_known: &["closing a running menu, which needs a graphical macOS session"],
+        json_contract_depth: JsonContractDepth::InstaSnapshot,
+        scenarios_by_file: &[("tests/workflows/tests/sessions.rs", 1)],
+        last_audited_at: "2026-12-15",
+    },
 ];
 
 // ─── Cross-command flow inventory ─────────────────────────────────────
