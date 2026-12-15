@@ -1899,7 +1899,7 @@ fn read_record_bytes(path: &Path) -> Result<Vec<u8>, lpm_common::BoundedReadErro
 /// runs: the hardware UUID on macOS, a usable machine ID, the boot ID and
 /// the PID namespace on Linux, and the machine GUID on Windows. `None`
 /// where none can be read.
-fn host_marker() -> Option<&'static str> {
+pub fn host_marker() -> Option<&'static str> {
     static MARKER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     MARKER
         .get_or_init(|| {

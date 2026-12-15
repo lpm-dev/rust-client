@@ -118,7 +118,7 @@ impl SessionState {
 }
 
 /// One running `lpm dev` session.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionView {
     /// The launch's ID, absent from records of CLIs that predate Sessions.
     pub id: Option<DevSessionId>,
@@ -337,22 +337,22 @@ impl CacheBadge {
             ),
             Self::Unverified { reason, .. } => match reason {
                 UnverifiedReason::NeverChecked => {
-                    "No remote cache check has run yet. Run `lpm cache status` in the project.".to_string()
+                    "No remote cache check has run yet. Run lpm cache status in the project.".to_string()
                 }
                 UnverifiedReason::Expired => {
-                    "The last remote cache check is not from the past day. Run `lpm cache status` in the project.".to_string()
+                    "The last remote cache check is not from the past day. Run lpm cache status in the project.".to_string()
                 }
                 UnverifiedReason::CredentialExpired => {
-                    "The credential that the last remote cache check used has expired. Run `lpm cache status` in the project.".to_string()
+                    "The credential that the last remote cache check used has expired. Run lpm cache status in the project.".to_string()
                 }
                 UnverifiedReason::CheckFailed => {
-                    "The last remote cache check failed. Run `lpm cache status` in the project to see why.".to_string()
+                    "The last remote cache check failed. Run lpm cache status in the project to see why.".to_string()
                 }
                 UnverifiedReason::ServiceDisabled => {
                     "The remote cache service reports caching as off for this account.".to_string()
                 }
                 UnverifiedReason::InvalidConfiguration => {
-                    "The remote cache configuration could not be read. Run `lpm cache status` in the project.".to_string()
+                    "The remote cache configuration could not be read. Run lpm cache status in the project.".to_string()
                 }
             },
         }
@@ -505,6 +505,20 @@ fn recorded_checks(root: &LpmRoot) -> impl FnMut(&str) -> Option<RemoteCacheChec
             .and_then(|generation| cache_check::read_in(root, generation, key));
         checks.insert(key.to_owned(), found.clone());
         found
+    }
+}
+
+/// How long ago `then_ms` was, as a short phrase such as `4 min ago`.
+pub fn ago(now_ms: u64, then_ms: u64) -> String {
+    let seconds = now_ms.saturating_sub(then_ms) / 1000;
+    match seconds {
+        0..=59 => "just now".to_string(),
+        60..=3_599 => format!("{} min ago", seconds / 60),
+        3_600..=86_399 => format!("{} h ago", seconds / 3_600),
+        _ => {
+            let days = seconds / 86_400;
+            format!("{days} day{} ago", if days == 1 { "" } else { "s" })
+        }
     }
 }
 
@@ -1625,6 +1639,15 @@ mod tests {
         assert_eq!(hostname("evil\u{1b}[31m.lpm.fyi"), None);
         assert_eq!(hostname("a b.lpm.fyi"), None);
         assert_eq!(hostname(&format!("{}.lpm.llc", "a".repeat(64))), None);
+    }
+
+    #[test]
+    fn ages_read_as_short_phrases() {
+        assert_eq!(ago(10_000, 9_000), "just now");
+        assert_eq!(ago(10 * 60_000, 6 * 60_000), "4 min ago");
+        assert_eq!(ago(3 * 3_600_000, 0), "3 h ago");
+        assert_eq!(ago(86_400_000, 0), "1 day ago");
+        assert_eq!(ago(0, 5_000), "just now");
     }
 
     #[test]

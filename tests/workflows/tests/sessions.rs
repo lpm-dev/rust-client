@@ -631,3 +631,29 @@ fn sessions_builtin_leaves_a_project_sessions_script_to_lpm_run() {
     assert!(script.status.success());
     assert!(String::from_utf8_lossy(&script.stdout).contains("project sessions script"));
 }
+
+#[test]
+fn sessions_without_a_terminal_lists_instead_of_opening_the_menu() {
+    let project = TempProject::empty(r#"{"name":"no-sessions","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .arg("sessions")
+        .output()
+        .expect("failed to run lpm sessions");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("LPM Sessions"), "{stdout}");
+    assert!(stdout.contains("0 running"), "{stdout}");
+    let menu_files: Vec<_> = std::fs::read_dir(project.home().join(".lpm/sessions"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("menu"))
+        .collect();
+    assert!(
+        menu_files.is_empty(),
+        "lpm sessions with piped output started the menu: {menu_files:?}"
+    );
+}

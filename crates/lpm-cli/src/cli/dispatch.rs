@@ -23,7 +23,8 @@ use super::format::{
     parse_cli_or_exit,
 };
 use super::helpers::{
-    adds_no_secrets_to_the_lpm_home, argv_fast_internal_nested_pm, argv_fast_internal_ts_transform,
+    adds_no_secrets_to_the_lpm_home, argv_fast_internal_nested_pm,
+    argv_fast_internal_sessions_menu, argv_fast_internal_ts_transform,
     argv_requests_top_level_version, build_install_global_overrides_with_excludes,
     cli_script_policy_override, command_allows_background_update, command_may_exchange_for_reads,
     command_needs_global_state, install_omit_policy_from_cli, maybe_emit_network_fs_warning,
@@ -87,6 +88,13 @@ pub(crate) fn run() -> Result<()> {
             std::process::exit(1);
         }
         std::process::exit(0);
+    }
+
+    if argv_fast_internal_sessions_menu(std::env::args_os()) {
+        if let Err(error) = privilege::ensure_user_invocation_allowed() {
+            exit_with_lpm_error(&error, false);
+        }
+        std::process::exit(commands::sessions::run_menu_process());
     }
 
     if let Some((manager, args)) = argv_fast_internal_nested_pm(std::env::args_os()) {
@@ -378,6 +386,10 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
 
     if let Commands::InternalNestedPm(args) = command {
         commands::run::nested_pm::exit_with_shim(&args.manager, args.args.clone());
+    }
+
+    if let Commands::InternalSessionsMenu = command {
+        std::process::exit(commands::sessions::run_menu_process());
     }
 
     if let Commands::InternalProxyService(args) = command {
@@ -3701,6 +3713,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Commands::InternalTsTransform(_)
         | Commands::InternalNestedPm(_)
+        | Commands::InternalSessionsMenu
         | Commands::InternalProxyService(_)
         | Commands::InternalVerifyRelease(_)
         | Commands::InternalPackageSignals(_) => {

@@ -648,6 +648,11 @@ pub(crate) enum Commands {
     #[command(name = "internal-package-signals", hide = true)]
     InternalPackageSignals(security::InternalPackageSignalsArgs),
 
+    /// Hidden entry point of the macOS Sessions menu, which `lpm sessions`
+    /// starts as a detached copy of this executable.
+    #[command(name = "internal-sessions-menu", hide = true)]
+    InternalSessionsMenu,
+
     /// Hidden release-workflow gate: verifies a signed `SHA256SUMS.txt`
     /// from local files with the exact policy `lpm self-update` enforces.
     #[command(name = "internal-verify-release", hide = true)]

@@ -348,6 +348,9 @@ opt-level = "z"
 [profile.release.package.lpm-sandbox]
 opt-level = "z"
 
+[profile.release.package.lpm-sessions]
+opt-level = "z"
+
 [profile.release.package.lpm-skill]
 opt-level = "z"
 
@@ -364,6 +367,12 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.miette]
+opt-level = "z"
+
+[profile.release.package.objc2-app-kit]
+opt-level = "z"
+
+[profile.release.package.objc2-foundation]
 opt-level = "z"
 
 [profile.release.package.oxc_diagnostics]

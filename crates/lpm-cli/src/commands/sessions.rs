@@ -21,10 +21,23 @@ pub enum Request<'a> {
 pub fn run(request: Request<'_>, json: bool) -> Result<(), LpmError> {
     let root = LpmRoot::from_env()?;
     match request {
+        Request::Default if !json && menu::belongs_on_this_desktop() => menu::show(&root),
         Request::Default | Request::List => list(&root, json),
         Request::Open(id) => open(&root, id, json),
         Request::Quit => quit(&root, json),
     }
+}
+
+/// The menu process `lpm sessions` starts. Returns its exit code.
+#[cfg(target_os = "macos")]
+pub fn run_menu_process() -> i32 {
+    lpm_sessions::menu::run_child()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn run_menu_process() -> i32 {
+    eprintln!("The Sessions menu runs only on macOS. Run `lpm sessions list`.");
+    1
 }
 
 fn list(root: &LpmRoot, json: bool) -> Result<(), LpmError> {
@@ -131,18 +144,61 @@ pub(crate) mod desktop {
 pub(crate) mod menu {
     use super::*;
 
+    /// Whether `lpm sessions` should open the menu rather than print the
+    /// list: an interactive terminal in a graphical macOS login, not CI or
+    /// SSH, with output going to the terminal.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn belongs_on_this_desktop() -> bool {
+        use std::io::IsTerminal as _;
+
+        let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+        std::io::stdout().is_terminal()
+            && ![
+                "CI",
+                "GITHUB_ACTIONS",
+                "SSH_CONNECTION",
+                "SSH_CLIENT",
+                "SSH_TTY",
+            ]
+            .into_iter()
+            .any(set)
+            && super::desktop::graphical_login_session()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn belongs_on_this_desktop() -> bool {
+        false
+    }
+
+    /// Shows the running menu, or starts one and waits until its icon is
+    /// in the menu bar.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn show(root: &LpmRoot) -> Result<(), LpmError> {
+        match lpm_sessions::menu::launch_or_reveal(root) {
+            Ok(lpm_sessions::menu::LaunchOutcome::Started) => {
+                install_ui::done("LPM Sessions is in the menu bar.");
+                Ok(())
+            }
+            Ok(lpm_sessions::menu::LaunchOutcome::Revealed) => {
+                install_ui::done("LPM Sessions was already in the menu bar; it is open now.");
+                Ok(())
+            }
+            Err(LpmError::Sessions(reason)) => Err(LpmError::Sessions(format!(
+                "{reason}. Run `lpm sessions list` to see the sessions in the terminal."
+            ))),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn show(root: &LpmRoot) -> Result<(), LpmError> {
+        super::list(root, false)
+    }
+
     /// Asks the menu for `root` to close. `false` when none was open.
     #[cfg(target_os = "macos")]
     pub(crate) fn quit(root: &LpmRoot) -> Result<bool, LpmError> {
-        let paths = lpm_sessions::control::MenuPaths::for_root(root);
-        match lpm_sessions::control::request(&paths, lpm_sessions::control::Operation::Quit)? {
-            None => Ok(false),
-            Some(reply) if reply.ok => Ok(true),
-            Some(reply) => Err(LpmError::Sessions(format!(
-                "the Sessions menu refused to close: {}",
-                reply.error.as_deref().unwrap_or("no reason given")
-            ))),
-        }
+        lpm_sessions::menu::quit(root)
     }
 
     #[cfg(not(target_os = "macos"))]

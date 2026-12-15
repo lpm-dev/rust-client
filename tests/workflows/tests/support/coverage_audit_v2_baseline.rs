@@ -3959,8 +3959,9 @@ pub const SURFACES_V2: &[SurfaceV2] = &[
     // ── id 183: lpm sessions / lpm sessions list ──
     SurfaceV2 {
         id: 183,
-        scenarios: 7,
+        scenarios: 8,
         failure_modes_tested: &[
+            "without a terminal the command lists instead of opening the menu",
             "an empty sessions folder is an explicit empty list",
             "a running dev session is listed with its verified preview",
             "two checkouts of one project are listed apart with their own ports",
@@ -3974,7 +3975,7 @@ pub const SURFACES_V2: &[SurfaceV2] = &[
             "records written by a newer CLI with a different shape",
         ],
         json_contract_depth: JsonContractDepth::InstaSnapshot,
-        scenarios_by_file: &[("tests/workflows/tests/sessions.rs", 7)],
+        scenarios_by_file: &[("tests/workflows/tests/sessions.rs", 8)],
         last_audited_at: "2026-12-15",
     },
     // ── id 184: lpm sessions open <id> ──

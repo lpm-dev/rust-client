@@ -795,6 +795,26 @@ pub struct ExclusiveLockHandle {
     _data: HeldLock,
     _writer_intent: HeldLock,
     _writer_queue: HeldLock,
+    /// The data lock's descriptor, open for as long as `_data` holds it.
+    #[cfg(unix)]
+    data_fd: std::os::fd::RawFd,
+}
+
+impl ExclusiveLockHandle {
+    /// The device and inode of the data file this handle locked, read from
+    /// the locked descriptor, so a file put at the lock's path since is
+    /// never taken for it.
+    #[cfg(unix)]
+    pub fn data_file_identity(&self) -> std::io::Result<(u64, u64)> {
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        // SAFETY: `data_fd` stays open while `self` holds the lock, and the
+        // `ManuallyDrop` view never closes it.
+        let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(self.data_fd) });
+        let metadata = file.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
 }
 
 /// RAII handle for a single-file exclusive advisory lock.
@@ -1262,6 +1282,8 @@ fn acquire_exclusive_from_source(
 
     // data exclusive. Wait for in-body readers to release.
     let data_file = source.open(LockFileComponent::Data)?;
+    #[cfg(unix)]
+    let data_fd = std::os::fd::AsRawFd::as_raw_fd(&data_file);
     let mut data_rw = fd_lock::RwLock::new(data_file);
     poll_until_acquired(
         &mut data_rw,
@@ -1274,6 +1296,8 @@ fn acquire_exclusive_from_source(
         _data: HeldLock::new(data_rw),
         _writer_intent: intent,
         _writer_queue: queue,
+        #[cfg(unix)]
+        data_fd,
     })
 }
 
@@ -1887,6 +1911,8 @@ fn try_acquire_exclusive_from_source(
     let intent = HeldLock::new(intent_rw);
 
     let data_file = source.open(LockFileComponent::Data)?;
+    #[cfg(unix)]
+    let data_fd = std::os::fd::AsRawFd::as_raw_fd(&data_file);
     let mut data_rw = fd_lock::RwLock::new(data_file);
     if !try_acquire(&mut data_rw, LockMode::Exclusive)? {
         if let Some(callback) = test_lock_contention_callback(source.display_path()) {
@@ -1899,6 +1925,8 @@ fn try_acquire_exclusive_from_source(
         _data: HeldLock::new(data_rw),
         _writer_intent: intent,
         _writer_queue: queue,
+        #[cfg(unix)]
+        data_fd,
     }))
 }
 
@@ -2855,6 +2883,30 @@ mod tests {
         assert!(
             try_acquire_exclusive_lock(&lock_path).unwrap().is_some(),
             "dropping the handle must release the exclusive lock"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exclusive_lock_names_the_file_it_locked_after_its_path_is_replaced() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let tmp = TempDir::new().unwrap();
+        let lock_path = tmp.path().join("test.lock");
+        let held = try_acquire_exclusive_lock(&lock_path).unwrap().unwrap();
+        let locked = std::fs::metadata(&lock_path).unwrap();
+        assert_eq!(
+            held.data_file_identity().unwrap(),
+            (locked.dev(), locked.ino())
+        );
+
+        std::fs::rename(&lock_path, tmp.path().join("test.lock.old")).unwrap();
+        std::fs::write(&lock_path, b"").unwrap();
+
+        assert_eq!(
+            held.data_file_identity().unwrap(),
+            (locked.dev(), locked.ino()),
+            "the identity followed the path instead of the locked file"
         );
     }
 

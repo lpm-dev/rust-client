@@ -167,6 +167,23 @@ where
     }
 }
 
+/// Match exactly `lpm internal-sessions-menu`, which runs the macOS menu on
+/// the main thread before clap, tracing or Tokio initializes.
+pub(super) fn argv_fast_internal_sessions_menu<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut args = args.into_iter();
+    let program = args.next();
+    if is_lpx_program(program.as_ref().map(AsRef::as_ref)) {
+        return false;
+    }
+    args.next()
+        .is_some_and(|command| command.as_ref() == std::ffi::OsStr::new("internal-sessions-menu"))
+        && args.next().is_none()
+}
+
 /// Match bare `lpm internal-nested-pm <manager> [-- <args...>]` before clap or
 /// Tokio initializes.
 pub(super) fn argv_fast_internal_nested_pm<I, S>(
@@ -939,6 +956,35 @@ mod tests {
 
     fn argv(args: &[&str]) -> Vec<std::ffi::OsString> {
         args.iter().map(std::ffi::OsString::from).collect()
+    }
+
+    #[test]
+    fn only_the_exact_menu_invocation_takes_the_sessions_menu_fast_path() {
+        assert!(argv_fast_internal_sessions_menu(argv(&[
+            "lpm",
+            "internal-sessions-menu"
+        ])));
+        for args in [
+            &["lpm", "sessions"][..],
+            &["lpm", "internal-sessions-menu", "--extra"],
+            &["lpx", "internal-sessions-menu"],
+            &["lpm", "run", "internal-sessions-menu"],
+            &["lpm"],
+        ] {
+            assert!(!argv_fast_internal_sessions_menu(argv(args)), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_sessions_menu_entry_point_parses_and_stays_out_of_help() {
+        assert!(matches!(
+            parse(&["lpm", "internal-sessions-menu"]),
+            Commands::InternalSessionsMenu
+        ));
+        use clap::CommandFactory as _;
+        let help = Cli::command().render_long_help().to_string();
+        assert!(!help.contains("internal-sessions-menu"), "{help}");
+        assert!(help.contains("sessions"), "{help}");
     }
 
     #[test]
