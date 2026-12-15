@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { pathToFileURL } from "node:url";
+import { validateNightlyVersion } from "./nightly-release-state.mjs";
 
 // GitHub runs short of macOS arm64 runners in the US working day, and a job
 // that finds none fails the nightly; in the UK night that rarely happens.
@@ -30,11 +31,13 @@ function attemptCutoff(now) {
   return Math.min(start, now - 6 * HOUR);
 }
 
-export function latestNightly(releases) {
-  const latest = releases
-    .filter((release) => release.prerelease && !release.draft && /^v\d+\.\d+\.0-nightly\.\d{8}\.\d+\.(?:[0-9a-f]{7}|g0[0-9]{6})$/.test(release.tag_name))
-    .sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at))[0];
-  if (!Number.isFinite(Date.parse(latest?.published_at))) throw new Error("Missing published nightly");
+export async function publishedNightly(repository, version, read = call) {
+  validateNightlyVersion(version);
+  const latest = await read("GET", `repos/${repository}/releases/tags/v${version}`);
+  if (latest.tag_name !== `v${version}` || latest.prerelease !== true || latest.draft !== false ||
+      !Number.isFinite(Date.parse(latest.published_at))) {
+    throw new Error("Missing published nightly");
+  }
   return latest;
 }
 
@@ -138,7 +141,12 @@ async function main() {
     "GET",
     `repos/${repository}/actions/workflows/${RELEASE_WORKFLOW}/runs?branch=main&per_page=30`,
   );
-  const latest = latestNightly(await call("GET", `repos/${repository}/releases?per_page=100`));
+  // GitHub publishes before npm. Only the wrapper tag confirms both shipped.
+  const tags = await fetch("https://registry.npmjs.org/-/package/@lpm-registry%2fcli/dist-tags", {
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!tags.ok) throw new Error(`Could not read the npm nightly tag: ${tags.status}`);
+  const latest = await publishedNightly(repository, (await tags.json()).nightly);
   const publishedAt = new Date(latest.published_at);
   const comparison = await call("GET", `repos/${repository}/compare/${latest.tag_name}...main?per_page=1`);
   if (!["ahead", "identical"].includes(comparison.status)) throw new Error("The previous nightly is not on main");

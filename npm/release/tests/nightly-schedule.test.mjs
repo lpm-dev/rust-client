@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { decide as evaluate, latestNightly, dispatchedRun, nightlyCounts, QUIET_HOURS } from "../nightly-schedule.mjs";
+import { decide as evaluate, publishedNightly, dispatchedRun, nightlyCounts, QUIET_HOURS } from "../nightly-schedule.mjs";
 
 const at = (iso) => new Date(iso);
 
@@ -105,15 +105,17 @@ test("the early check can catch up without starting a second build just after 02
   assert.equal(decide({ ...base, now, runs: [run(1, { created: "2026-12-14T01:56:31Z" })] }).start, false);
 });
 
-test("the latest published nightly ignores drafts, stable tags and creation order", () => {
-  const newest = { prerelease: true, draft: false, tag_name: "v0.91.0-nightly.20261207.301.7208282", published_at: "2026-12-08T02:15:54Z" };
-  const later = { ...newest, published_at: "2026-12-09T02:00:00Z" };
-  assert.equal(latestNightly([
-    { ...later, draft: true },
-    { ...later, prerelease: false },
-    { ...later, tag_name: "v0.91.0-rc.1" },
-    { ...newest, published_at: "2026-12-05T02:00:00Z" },
-    newest,
-  ]), newest);
-  assert.throws(() => latestNightly([]), /Missing published nightly/);
+test("an npm publication failure leaves the scheduler comparing the previous npm nightly", async () => {
+  const version = "0.91.0-nightly.20261207.301.7208282";
+  const release = { prerelease: true, draft: false, tag_name: `v${version}`, published_at: "2026-12-08T02:15:54Z" };
+  const read = async (method, path) => {
+    assert.equal(method, "GET");
+    assert.equal(path, `repos/owner/repo/releases/tags/v${version}`);
+    return release;
+  };
+  assert.equal(await publishedNightly("owner/repo", version, read), release);
+  await assert.rejects(publishedNightly("owner/repo", "invalid", read), /invalid version/);
+  for (const patch of [{ draft: true }, { prerelease: false }, { tag_name: "v0.90.0" }, { published_at: null }]) {
+    await assert.rejects(publishedNightly("owner/repo", version, async () => ({ ...release, ...patch })), /Missing published nightly/);
+  }
 });

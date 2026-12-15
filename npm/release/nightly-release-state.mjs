@@ -116,7 +116,7 @@ function validateNpmVersions(npmVersions) {
   return version;
 }
 
-function validateNightlyVersion(version) {
+export function validateNightlyVersion(version) {
   const match = NIGHTLY_VERSION_PATTERN.exec(version);
   if (!match || !isUtcCalendarDate(match[3]) || /^0\d{6}$/.test(match[5])) {
     throw new Error(`npm nightly dist-tag has an invalid version: ${version}`);

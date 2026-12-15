@@ -130,11 +130,13 @@ artifact=$(jq -n --arg digest "$(digest_of "$fixture/artifact.zip")" '{name:"uns
 resolver="$repo_root/scripts/ci/download-run-artifact.sh"
 export LPM_TEST_PAGES
 LPM_TEST_PAGES="[{\"artifacts\":[]},{\"artifacts\":[$artifact]}]"
-bash "$resolver" unsigned-mac "$fixture/resolved"
+expect_refusal "Expected one immutable artifact" bash "$resolver" unsigned-mac "$fixture/replaced" 43
+expect_absent "$fixture/replaced"
+bash "$resolver" unsigned-mac "$fixture/resolved" 42
 test "$(cat "$fixture/resolved/value.txt")" = verified
 for filter in '.expired = true' '.workflow_run.id = 124' '.workflow_run.head_sha = "def"' '.name = "other"' '., .'; do
   LPM_TEST_PAGES=$(jq -c "[{artifacts:[$filter]}]" <<< "$artifact")
-  expect_refusal "Expected one immutable artifact" bash "$resolver" unsigned-mac "$fixture/rejected"
+  expect_refusal "Expected one immutable artifact" bash "$resolver" unsigned-mac "$fixture/rejected" 42
   expect_absent "$fixture/rejected"
 done
 

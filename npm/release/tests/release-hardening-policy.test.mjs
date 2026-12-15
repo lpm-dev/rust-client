@@ -1086,3 +1086,16 @@ test("every release job that holds a signing secret or an OIDC token runs in a p
   assert.deepEqual(preflightEnvironments, { "macos-signing": "release" });
   assert.doesNotMatch(preflight, /required: true/);
 });
+
+test("signing and notarization require immutable IDs from the jobs that uploaded their inputs", () => {
+  const jobs = new Map(jobsOf(read(".github/workflows/release.yml")));
+  for (const [source, consumer] of [["build", "sign-macos"], ["sign-macos", "notarize-macos"]]) {
+    for (const arch of ["x64", "arm64"]) {
+      assert.ok(jobs.get(source).includes(`lpm-darwin-${arch}: `));
+    }
+    assert.ok(jobs.get(consumer).includes(`needs.${source}.outputs[matrix.binary]`));
+    assert.match(jobs.get(consumer), /download-run-artifact\.sh .* "\$ARTIFACT_ID"/);
+  }
+  assert.match(jobs.get("sign-windows"), /artifact-ids: \$\{\{ needs.build-windows.outputs.x64 \}\},\$\{\{ needs.build-windows.outputs.arm64 \}\}/);
+  assert.doesNotMatch(jobs.get("sign-windows"), /pattern: unsigned/);
+});
