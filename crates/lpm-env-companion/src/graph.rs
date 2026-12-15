@@ -68,7 +68,7 @@ pub const PROTECTED: KnownFeature = KnownFeature {
     kinds: &["protection", "brokered"],
     required: &["protection"],
     minimum: Level::Refuse,
-    supported_versions: &[],
+    supported_versions: &[1],
 };
 
 const KNOWN_FEATURES: [KnownFeature; 6] = [
@@ -85,20 +85,8 @@ pub fn known_feature(name: &str) -> Option<&'static KnownFeature> {
 }
 
 /// Whether this build supports `version` of feature `name`.
-///
-/// `PROTECTED.supported_versions` stays empty in production builds until
-/// end-to-end activation lands; test builds with `internal-test-protected-v1`
-/// may opt into `protected` v1 via `LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1=1`.
 #[inline]
 pub fn is_supported_feature_version(name: &str, version: u16) -> bool {
-    #[cfg(feature = "internal-test-protected-v1")]
-    if name == PROTECTED.name
-        && version == 1
-        && std::env::var_os("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-    {
-        return true;
-    }
     known_feature(name).is_some_and(|known| known.supported_versions.contains(&version))
 }
 
@@ -182,11 +170,11 @@ mod tests {
     }
 
     #[test]
-    fn this_client_supports_overrides_one_and_two_and_history_and_history_off_one() {
+    fn this_client_supports_overrides_one_and_two_and_history_history_off_and_protected_one() {
         for feature in KNOWN_FEATURES {
             let expected: &[u16] = match feature.name {
                 "overrides" => &[1, 2],
-                "history" | "history-off" => &[1],
+                "history" | "history-off" | "protected" => &[1],
                 _ => &[],
             };
             assert_eq!(feature.supported_versions, expected, "{}", feature.name);
@@ -194,31 +182,9 @@ mod tests {
     }
 
     #[test]
-    fn protected_v1_static_table_stays_dormant_across_feature_configurations() {
-        assert!(
-            PROTECTED.supported_versions.is_empty(),
-            "PROTECTED.supported_versions must stay empty until the final stack PR"
-        );
-    }
-
-    #[cfg(not(feature = "internal-test-protected-v1"))]
-    #[test]
-    fn protected_v1_env_var_is_inert_without_internal_test_feature() {
-        let prev = std::env::var_os("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1");
-        // SAFETY: Unit test verifies the compile-time feature gate ignores the env var.
-        unsafe {
-            std::env::set_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1", "1");
-        }
-        let accepted = is_supported_feature_version(PROTECTED.name, 1);
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1", v),
-                None => std::env::remove_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1"),
-            }
-        }
-        assert!(
-            !accepted,
-            "LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1 must have zero effect without internal-test-protected-v1"
-        );
+    fn protected_v1_is_supported_and_future_versions_are_refused() {
+        assert!(is_supported_feature_version(PROTECTED.name, 1));
+        assert!(!is_supported_feature_version(PROTECTED.name, 2));
+        assert!(!is_supported_feature_version(PROTECTED.name, 0));
     }
 }

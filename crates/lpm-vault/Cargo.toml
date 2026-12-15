@@ -77,7 +77,6 @@ wiremock = "0.6"
 
 [features]
 acceptance-test-hooks = ["lpm-broker-client/acceptance-test-hooks"]
-internal-test-protected-v1 = ["lpm-env-companion/internal-test-protected-v1"]
 
 [lints]
 workspace = true

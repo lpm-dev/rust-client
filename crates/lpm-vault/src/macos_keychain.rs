@@ -1286,31 +1286,30 @@ pub(crate) fn read_open_bytes_non_interactive(
     if status == ERR_SEC_ITEM_NOT_FOUND {
         return Ok(None);
     }
-    if status == ERR_SEC_INTERACTION_NOT_ALLOWED {
-        if let Some(scope) = crate::broker::current_operation_scope()
-            && scope.is_protected
-        {
-            match crate::broker::try_forward_typed_op(
-                crate::broker::TypedKeychainOp::ReadData {
-                    account: account.to_owned(),
-                    include_access: false,
-                    environments: scope.environments,
-                },
-                crate::broker::RequestMode::LockedScreenCacheOnly,
-                |res| match res {
-                    crate::broker::TypedKeychainResult::Data { data, .. } => Ok(data),
-                    _ => Err(crate::broker::BrokerError::new(
-                        crate::broker::BrokerErrorCode::HelperIncompatible,
-                        "unexpected broker reply for locked-screen open read",
-                    )),
-                },
-            ) {
-                crate::broker::ForwardOutcome::Served(data) => return Ok(data),
-                crate::broker::ForwardOutcome::TerminalError(err) => {
-                    return Err(crate::broker::format_env_broker_error(&err));
-                }
-                crate::broker::ForwardOutcome::FallbackDirect => {}
+    if status == ERR_SEC_INTERACTION_NOT_ALLOWED
+        && let Some(scope) = crate::broker::current_operation_scope()
+        && scope.is_protected
+    {
+        match crate::broker::try_forward_typed_op(
+            crate::broker::TypedKeychainOp::ReadData {
+                account: account.to_owned(),
+                include_access: false,
+                environments: scope.environments,
+            },
+            crate::broker::RequestMode::LockedScreenCacheOnly,
+            |res| match res {
+                crate::broker::TypedKeychainResult::Data { data, .. } => Ok(data),
+                _ => Err(crate::broker::BrokerError::new(
+                    crate::broker::BrokerErrorCode::HelperIncompatible,
+                    "unexpected broker reply for locked-screen open read",
+                )),
+            },
+        ) {
+            crate::broker::ForwardOutcome::Served(data) => return Ok(data),
+            crate::broker::ForwardOutcome::TerminalError(err) => {
+                return Err(crate::broker::format_env_broker_error(&err));
             }
+            crate::broker::ForwardOutcome::FallbackDirect => {}
         }
     }
     if status != 0 {

@@ -21,9 +21,7 @@ use support::{TempProject, lpm};
 static VAULT_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn lpm_protected(project: &TempProject) -> assert_cmd::Command {
-    let mut cmd = lpm(project);
-    cmd.env("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1", "1");
-    cmd
+    lpm(project)
 }
 
 /// Runs `f` with `HOME`, `LPM_HOME`, and `LPM_FORCE_FILE_VAULT` pointing at
@@ -117,13 +115,6 @@ fn parse_json_output(output: &std::process::Output, context: &str) -> serde_json
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if (stdout.contains("secret protection") || stderr.contains("secret protection"))
-            && (stdout.contains("v1") || stderr.contains("v1"))
-        {
-            panic!(
-                "{context} failed because the workflow CLI binary was built without `internal-test-sigstore-mock` (which enables `internal-test-protected-v1`). Run via `scripts/ci/with-hermetic-workflow-cli.sh` or build `lpm-cli` with `--features internal-test-sigstore-mock`.\nstdout: {stdout}\nstderr: {stderr}"
-            );
-        }
         panic!("{context} failed:\nstdout: {stdout}\nstderr: {stderr}");
     }
     support::assertions::parse_json_output(&output.stdout)
@@ -149,34 +140,33 @@ fn redact_vault_id(value: serde_json::Value, vault_id: &str) -> serde_json::Valu
 }
 
 #[test]
-fn protected_v1_marker_is_refused_without_internal_test_opt_in() {
-    let project = TempProject::empty(r#"{"name":"dormant-protected-check"}"#);
+fn protected_v1_marker_is_supported_natively_without_opt_in() {
+    let project = TempProject::empty(r#"{"name":"active-protected-check"}"#);
     lpm(&project)
         .args(["env", "set", "API_KEY=secret_value_12345"])
         .assert()
         .success();
     plant_protection(&project, &[], &[], None);
 
-    for args in [
-        &["env", "get", "API_KEY"][..],
-        &["env", "list"][..],
-        &["env", "set", "OTHER=val"][..],
-    ] {
-        let output = lpm(&project).args(args).output().expect("run dormant cmd");
-        assert!(
-            !output.status.success(),
-            "protected v1 must be refused by default for {args:?}"
-        );
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            combined.contains("secret protection") && combined.contains("v1"),
-            "expected unsupported protected v1 refusal for {args:?}, got: {combined}"
-        );
-    }
+    let get_out = lpm(&project)
+        .args(["env", "get", "API_KEY"])
+        .output()
+        .expect("run env get");
+    assert!(
+        get_out.status.success(),
+        "protected v1 must work natively without any opt-in env var"
+    );
+    let get_stdout = String::from_utf8_lossy(&get_out.stdout);
+    assert!(
+        !get_stdout.contains("secret_value_12345"),
+        "protected v1 must hide secret value: {get_stdout}"
+    );
+    assert!(get_stdout.contains("[hidden"), "got: {get_stdout}");
+
+    lpm(&project)
+        .args(["env", "set", "OTHER=val"])
+        .assert()
+        .success();
 }
 
 #[test]
