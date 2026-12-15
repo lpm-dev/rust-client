@@ -1444,14 +1444,20 @@ async fn run_locked(
         }
         if emit_output {
             swift_traversal.preview.ensure_unchanged()?;
-            let warnings = swift_traversal.warnings().to_vec();
+            // The terminal already showed them; only the JSON document
+            // carries them.
+            let warnings = if json_output {
+                swift_traversal.take_warnings()
+            } else {
+                Vec::new()
+            };
             display::print_dry_run(
                 &mut swift_traversal.preview.packages,
                 json_output,
                 firewall_json,
                 socket_firewall_json,
                 firewall_bypass_report.take().security_json(),
-                &warnings,
+                warnings,
             )?;
         }
         return Ok(crate::commands::install::InstallCompletion::confirmed());

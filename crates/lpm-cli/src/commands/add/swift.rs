@@ -80,6 +80,11 @@ impl SwiftTraversal {
     pub(super) fn warnings(&self) -> &[String] {
         &self.warnings
     }
+
+    /// The warnings given so far, leaving none.
+    pub(super) fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
 }
 
 /// For Swift packages: recursively install LPM dependencies.

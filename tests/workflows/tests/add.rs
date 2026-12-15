@@ -1144,6 +1144,34 @@ async fn a_saved_answer_the_new_version_rejects_falls_back_to_the_default_with_a
         .assert()
         .success();
 
+    // A dry run's JSON document carries the warning too, and changes nothing.
+    let preview = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@2.0.0"),
+            "--path",
+            "vendor",
+            "--dry-run",
+            "--yes",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&preview.stdout);
+    assert!(preview.status.success(), "{stdout}");
+    let document: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
+    assert!(
+        document["warnings"]
+            .as_array()
+            .expect(&stdout)
+            .iter()
+            .any(|warning| warning.as_str().is_some_and(
+                |text| text.contains("no longer accepts the answer saved for 'variant'")
+            )),
+        "{stdout}"
+    );
+
     let output = lpm_with_registry(&project, &mock.url())
         .args([
             "add",

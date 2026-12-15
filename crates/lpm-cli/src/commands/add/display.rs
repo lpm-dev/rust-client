@@ -14,15 +14,15 @@ struct DryRunDocument<'a> {
 }
 
 /// Prints the dry run of the packages in `packages`. `warnings` are the
-/// warnings the add gave, which the terminal already shows and the JSON
-/// document carries.
+/// warnings the add gave, which the terminal already showed, for the JSON
+/// document.
 pub(super) fn print_dry_run(
     packages: &mut Vec<super::preview::PackagePreview>,
     json_output: bool,
     firewall: Option<serde_json::Value>,
     socket_firewall: Option<serde_json::Value>,
     security: Option<serde_json::Value>,
-    warnings: &[String],
+    mut warnings: Vec<String>,
 ) -> Result<(), LpmError> {
     let mut previews = std::mem::take(packages).into_iter();
     let Some(mut root) = previews.next() else {
@@ -36,7 +36,6 @@ pub(super) fn print_dry_run(
         let failed = |error| {
             crate::output::json_output_error(error, "failed to serialize add dry-run output")
         };
-        let mut warnings = warnings.to_vec();
         warnings.extend(crate::oidc::take_spent_by_the_firewall_warning_for_document());
         let document = DryRunDocument {
             root: &root,
