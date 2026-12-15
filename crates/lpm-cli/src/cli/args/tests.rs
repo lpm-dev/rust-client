@@ -92,8 +92,8 @@ fn socket_and_vercel_logout_help_say_what_logout_removes_and_revokes() {
     let vercel = subcommand_argument_help("logout", "vercel");
     assert!(vercel.contains("stored Vercel login"), "{vercel}");
     assert!(
-        vercel.contains("browser login is revoked"),
-        "logout still revokes a stored browser login at Vercel: {vercel}"
+        vercel.contains("trying to revoke a browser login"),
+        "logout tries to revoke a stored browser login at Vercel, then removes it either way: {vercel}"
     );
 }
 

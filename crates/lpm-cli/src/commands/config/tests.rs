@@ -1577,8 +1577,8 @@ fn unknown_action_error_names_every_action_the_dispatcher_accepts() {
 }
 
 #[test]
-fn every_set_setting_and_interactive_editor_is_an_accepted_action() {
-    for action in SET_ACTIONS.iter().chain(INTERACTIVE_ACTIONS) {
+fn every_set_setting_is_an_accepted_action() {
+    for action in SET_ACTIONS {
         assert!(
             ACTIONS.contains(action),
             "`{action}` is missing from ACTIONS"
@@ -1633,4 +1633,22 @@ fn unknown_action_error_names_each_alias_with_its_action() {
     let message = unknown_action_error("nope").to_string();
     assert!(message.contains("delete (alias: unset)"), "{message}");
     assert!(message.contains("list (alias: ls)"), "{message}");
+}
+
+#[test]
+fn every_alias_takes_the_arguments_its_action_takes() {
+    for (alias, action) in ACTION_ALIASES {
+        assert_eq!(
+            ConfigAction::parse(alias),
+            ConfigAction::parse(action),
+            "{alias}"
+        );
+        for (key, value) in [(None, None), (Some("k"), None), (Some("k"), Some("v"))] {
+            assert_eq!(
+                validate_action_arguments(Some(alias), key, value, None).is_ok(),
+                validate_action_arguments(Some(action), key, value, None).is_ok(),
+                "{alias} with {key:?} {value:?}"
+            );
+        }
+    }
 }

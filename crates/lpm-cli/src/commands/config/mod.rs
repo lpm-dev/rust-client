@@ -168,9 +168,6 @@ pub(crate) const SET_ACTIONS: &[&str] = &[
     "lpm-insights",
 ];
 
-/// The focused editors that run only in a terminal and refuse `--set`.
-pub(crate) const INTERACTIVE_ACTIONS: &[&str] = &["skills", "lpm-dev", "socket", "vercel"];
-
 /// Other names `lpm config` accepts for an action, as (alias, action).
 const ACTION_ALIASES: &[(&str, &str)] = &[("unset", "delete"), ("ls", "list")];
 
@@ -363,8 +360,8 @@ pub async fn run(
         ConfigAction::Get | ConfigAction::Set | ConfigAction::Delete | ConfigAction::List => {}
     }
 
-    match action {
-        "get" => {
+    match parsed {
+        ConfigAction::Get => {
             let key = key.ok_or_else(|| LpmError::Config("missing key".into()))?;
             let config = read_config(&config_path)?;
             let value = config
@@ -392,7 +389,7 @@ pub async fn run(
                 install_ui::warn_untrusted(&format!("{key} is not set"));
             }
         }
-        "set" => {
+        ConfigAction::Set => {
             let key = key.ok_or_else(|| LpmError::Config("missing key".into()))?;
             let value = value.ok_or_else(|| LpmError::Config("missing value".into()))?;
             match generic_set_target(key) {
@@ -642,7 +639,7 @@ pub async fn run(
             }
             announce_generic_set(key, value, json_value, json_output);
         }
-        "delete" | "unset" => {
+        ConfigAction::Delete => {
             let key = key.ok_or_else(|| LpmError::Config("missing key".into()))?;
             let (existed, floor_weakened) =
                 if matches!(key, AUTO_INSTALL_LPM_SKILLS_KEY | LPM_DEV_PACKAGES_SETTING) {
@@ -757,7 +754,7 @@ pub async fn run(
                 }
             }
         }
-        "list" | "ls" => {
+        ConfigAction::List => {
             let current_dir = std::env::current_dir()?;
             let config = EffectiveConfig::load(&current_dir)?;
             if json_output {
@@ -766,7 +763,7 @@ pub async fn run(
                 config.print_human();
             }
         }
-        _ => return Err(unknown_action_error(action)),
+        _ => unreachable!("run returns for every other action before this match"),
     }
 
     Ok(())
@@ -824,16 +821,18 @@ fn validate_action_arguments(
     value: Option<&str>,
     set: Option<&str>,
 ) -> Result<(), LpmError> {
-    let invalid = match action {
+    let invalid = match action.map(ConfigAction::parse) {
         None => key.is_some() || value.is_some() || set.is_some(),
-        Some("get" | "delete" | "unset") => key.is_none() || value.is_some() || set.is_some(),
-        Some("set") => key.is_none() || value.is_none() || set.is_some(),
-        Some("list" | "ls") => key.is_some() || value.is_some() || set.is_some(),
-        Some("release-age-exclude") => false,
-        Some(action) if SET_ACTIONS.contains(&action) || INTERACTIVE_ACTIONS.contains(&action) => {
-            key.is_some() || value.is_some()
+        Some(Some(ConfigAction::Get | ConfigAction::Delete)) => {
+            key.is_none() || value.is_some() || set.is_some()
         }
-        Some(_) => false,
+        Some(Some(ConfigAction::Set)) => key.is_none() || value.is_none() || set.is_some(),
+        Some(Some(ConfigAction::List)) => key.is_some() || value.is_some() || set.is_some(),
+        Some(Some(ConfigAction::ReleaseAgeExclude)) => false,
+        // A focused setting or editor: `--set` at most.
+        Some(Some(_)) => key.is_some() || value.is_some(),
+        // An unknown action is refused by name.
+        Some(None) => false,
     };
     if invalid {
         let action = action.unwrap_or("guided editor");
