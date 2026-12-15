@@ -34,7 +34,7 @@ fn cache_hmac_scope_key() -> Option<String> {
 }
 
 #[cfg(test)]
-fn invalidate_cached_hmac_key_for_scope() {
+pub(crate) fn invalidate_cached_hmac_key_for_scope() {
     if let Some(scope) = cache_hmac_scope_key() {
         PROCESS_CACHE_HMAC
             .lock()
@@ -115,6 +115,42 @@ pub fn get_or_create_cache_hmac_key() -> Result<Zeroizing<[u8; CACHE_HMAC_LEN]>,
         return Ok(cached.clone());
     }
     let key = get_or_create_cache_hmac_key_uncached()?;
+    if let Some(scope_key) = scope {
+        PROCESS_CACHE_HMAC
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(scope_key, key.clone());
+    }
+    Ok(key)
+}
+
+/// Reads or creates the Mac-level cache HMAC key using an already-held
+/// [`crate::storage_transaction::VaultStorageDirectory`] lock, avoiding nested
+/// `vault.lock` acquisition when called inside an active vault transaction.
+pub(crate) fn get_or_create_cache_hmac_key_unlocked(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+) -> Result<Zeroizing<[u8; CACHE_HMAC_LEN]>, String> {
+    let scope = cache_hmac_scope_key();
+    if let Some(ref scope_key) = scope
+        && let Some(cached) = PROCESS_CACHE_HMAC
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(scope_key)
+    {
+        return Ok(cached.clone());
+    }
+    let key = get_or_create_cache_hmac_key_with(
+        || read_open_record_unlocked(directory, CACHE_HMAC_ACCOUNT, CACHE_HMAC_FALLBACK_FILE, 64),
+        |candidate| {
+            add_open_record_if_absent_unlocked(
+                directory,
+                CACHE_HMAC_ACCOUNT,
+                CACHE_HMAC_FALLBACK_FILE,
+                candidate,
+                "cache HMAC key",
+            )
+        },
+    )?;
     if let Some(scope_key) = scope {
         PROCESS_CACHE_HMAC
             .lock()

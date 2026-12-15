@@ -2053,6 +2053,17 @@ fn any_project_protected_readonly_allows_deleted_unprotected_folders_and_orphan_
             any_project_protected_readonly().expect("corrupt links fails closed"),
             "corrupt .links file must fail closed on any_project_protected_readonly"
         );
+        // A `.links` file whose explicit `vaultId` does not hash to the
+        // companion folder's digest must also fail closed.
+        std::fs::write(
+            &links_file,
+            br#"{"schemaVersion":1,"vaultId":"mismatched-other-vault","folders":[]}"#,
+        )
+        .expect("write mismatched vaultId links");
+        assert!(
+            any_project_protected_readonly().expect("mismatched vaultId fails closed"),
+            "mismatched vaultId in .links must fail closed on any_project_protected_readonly"
+        );
         std::fs::write(
             &links_file,
             br#"{"schemaVersion":1,"folders":["/nonexistent/deleted-repo"]}"#,
@@ -2187,4 +2198,225 @@ fn try_get_all_environments_with_protection_reports_override_access_when_protect
             );
         }
     });
+}
+
+#[cfg(feature = "internal-test-protected-v1")]
+#[test]
+fn copy_environment_with_schema_secrets_reports_override_access_without_deadlocking_on_cold_hmac_key()
+ {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        struct AcceptProtectedGuard(Option<std::ffi::OsString>);
+        impl Drop for AcceptProtectedGuard {
+            fn drop(&mut self) {
+                // SAFETY: guarded by `with_temp_vault_home` global test lock.
+                unsafe {
+                    match &self.0 {
+                        Some(prev) => {
+                            std::env::set_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1", prev)
+                        }
+                        None => std::env::remove_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1"),
+                    }
+                }
+            }
+        }
+        let _accept_guard =
+            AcceptProtectedGuard(std::env::var_os("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1"));
+        // SAFETY: guarded by `with_temp_vault_home` global test lock.
+        unsafe {
+            std::env::set_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1", "1");
+        }
+
+        let project = home.join("copy-deadlock-proj");
+        std::fs::create_dir_all(&project).expect("create project dir");
+        std::fs::write(
+            project.join("lpm.json"),
+            format!(r#"{{"vault":"{VAULT}"}}"#),
+        )
+        .expect("write lpm.json");
+
+        let source = crate::history::Source::new(crate::history::Action::Set);
+        crate::set_env(&project, "default", &[("PUB", "public-val")], &source)
+            .expect("seed default");
+
+        let mut protected_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+        protected_marker.features.insert(
+            crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+            crate::companion::protection::protected_feature_entry(),
+        );
+        let mut protection_record = crate::ProtectionRecord::empty(VAULT);
+        protection_record
+            .public
+            .entry("default".to_owned())
+            .or_default()
+            .insert("PUB".to_owned());
+        protection_record
+            .public
+            .entry("staging".to_owned())
+            .or_default()
+            .insert("PUB".to_owned());
+        let marker_bytes = protected_marker.encode().expect("encode marker");
+        let prot_bytes = protection_record.encode().expect("encode protection");
+        with_vault_transaction(|dir| {
+            commit_unchecked(
+                dir,
+                VAULT,
+                vec![
+                    write(marker_account(), marker_bytes),
+                    write(
+                        crate::companion::protection::protection_account(VAULT),
+                        prot_bytes,
+                    ),
+                ],
+            )
+        })
+        .expect("seed protection");
+
+        // Clear the process cache so reporting must read/create the cache HMAC
+        // key from storage inside the same vault transaction.
+        crate::protection_records::invalidate_cached_hmac_key_for_scope();
+
+        let marker_dir = tempfile::tempdir().expect("marker dir");
+        let marker_path = marker_dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let result = crate::override_marker::reporting_to(vec![marker_path], || {
+                crate::copy_environment_with_schema_secrets(
+                    &project,
+                    "default",
+                    "staging",
+                    true,
+                    &std::collections::HashSet::new(),
+                    &crate::history::Source::new(crate::history::Action::Set),
+                )
+            });
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("copy_environment_with_schema_secrets deadlocked on cold HMAC key")
+            .expect("copy succeeded");
+        handle.join().expect("worker thread joined");
+        let copied = result.expect("copied environment");
+        assert_eq!(copied.copied, 1);
+        assert_eq!(
+            std::fs::read_dir(marker_dir.path())
+                .expect("read marker dir")
+                .count(),
+            1,
+            "protected env copy must record override access in the marker directory"
+        );
+    });
+}
+
+#[test]
+fn stored_environments_run_environment_excluding_overrides_preserves_brokered_and_taint_overrides()
+{
+    let mut mirror = crate::BrokeredMirror::default();
+    mirror.0.entry("default".to_owned()).or_default().insert(
+        "STRIPE_KEY".to_owned(),
+        crate::BrokeredKeyEntry {
+            binding_id: "bind_1".to_owned(),
+            generation: 1,
+            kind: "http".to_owned(),
+            label: "api.stripe.com".to_owned(),
+            hidden_form: "hidden_form".to_owned(),
+            placeholder_shape: "lpm_http_placeholder".to_owned(),
+        },
+    );
+    let mut values = crate::EnvironmentMap::new();
+    values.insert(
+        "default".to_owned(),
+        HashMap::from([("APP_URL".to_owned(), "https://example.com".to_owned())]),
+    );
+    values.insert(
+        "staging".to_owned(),
+        HashMap::from([("STAGING_ONLY".to_owned(), "1".to_owned())]),
+    );
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(
+        "default".to_owned(),
+        crate::PersonalOverrides {
+            set: HashMap::from([(
+                "OVERRIDE_SECRET".to_owned(),
+                "super_secret_override_val".to_owned(),
+            )]),
+            unset: Vec::new(),
+        },
+    );
+    let stored = crate::StoredEnvironmentsWithProtection {
+        values,
+        overrides,
+        protection: crate::EffectiveProtection::Protected(crate::ProtectionRecord::empty(VAULT)),
+        brokered: crate::EffectiveBrokered::Mirror(mirror),
+    };
+
+    assert_eq!(stored.environment_names(), vec!["default", "staging"]);
+    // Missing env falls back to default values, excludes overrides from active
+    // overrides, and retains brokered + all overrides in `other_env_overrides`.
+    let run = stored.run_environment_excluding_overrides(Some("production"));
+    assert_eq!(run.values_environment, "default");
+    assert_eq!(
+        run.values.get("APP_URL").map(String::as_str),
+        Some("https://example.com")
+    );
+    assert!(run.overrides.set.is_empty());
+    assert!(run.has_brokered_credentials);
+    assert!(
+        run.brokered
+            .entry("default", "STRIPE_KEY")
+            .expect("valid mirror")
+            .is_some()
+    );
+    assert_eq!(
+        run.other_env_overrides
+            .get("default")
+            .and_then(|ov| ov.set.get("OVERRIDE_SECRET"))
+            .map(String::as_str),
+        Some("super_secret_override_val")
+    );
+    assert!(run.other_env_values.contains_key("staging"));
+}
+
+#[test]
+fn brokered_write_refusal_respects_platform_case_rules() {
+    let mut mirror = crate::BrokeredMirror::default();
+    mirror.0.entry("default".to_owned()).or_default().insert(
+        "API_KEY".to_owned(),
+        crate::BrokeredKeyEntry {
+            binding_id: "bind_api".to_owned(),
+            generation: 1,
+            kind: "http".to_owned(),
+            label: "api.example.com".to_owned(),
+            hidden_form: "hidden_form".to_owned(),
+            placeholder_shape: "lpm_http_placeholder".to_owned(),
+        },
+    );
+    let brokered = crate::EffectiveBrokered::Mirror(mirror);
+
+    let exact_envs = HashMap::from([(
+        "default".to_owned(),
+        HashMap::from([("API_KEY".to_owned(), "val".to_owned())]),
+    )]);
+    assert!(crate::check_environments_against_brokered(&brokered, &exact_envs).is_err());
+
+    let lower_envs = HashMap::from([(
+        "default".to_owned(),
+        HashMap::from([("api_key".to_owned(), "val".to_owned())]),
+    )]);
+    let lower_edits = vec![crate::overrides::Edit::Set {
+        environment: "default".to_owned(),
+        key: "api_key".to_owned(),
+        value: zeroize::Zeroizing::new("val".to_owned()),
+    }];
+    if cfg!(windows) {
+        assert!(crate::check_environments_against_brokered(&brokered, &lower_envs).is_err());
+        assert!(crate::check_override_edits_against_brokered(&brokered, &lower_edits).is_err());
+    } else {
+        assert!(crate::check_environments_against_brokered(&brokered, &lower_envs).is_ok());
+        assert!(crate::check_override_edits_against_brokered(&brokered, &lower_edits).is_ok());
+    }
 }

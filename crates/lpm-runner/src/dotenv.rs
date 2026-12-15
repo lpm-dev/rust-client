@@ -3707,4 +3707,34 @@ mod tests {
             "ChildEnv::is_value_hidden must hide converted brokered keys even when shadowed by .env"
         );
     }
+
+    #[test]
+    fn brokered_entry_lookup_respects_platform_case_rules() {
+        let mut mirror = lpm_vault::BrokeredMirror::default();
+        mirror.0.entry("default".to_owned()).or_default().insert(
+            "API_KEY".to_owned(),
+            lpm_vault::BrokeredKeyEntry {
+                binding_id: "bind_api".to_owned(),
+                generation: 1,
+                kind: "http".to_owned(),
+                label: "api.example.com".to_owned(),
+                hidden_form: "hidden_form".to_owned(),
+                placeholder_shape: "lpm_http_placeholder".to_owned(),
+            },
+        );
+        let brokered = lpm_vault::EffectiveBrokered::Mirror(mirror);
+
+        assert!(
+            brokered_entry_for_platform(&brokered, "default", "API_KEY")
+                .expect("valid mirror")
+                .is_some()
+        );
+        let lower =
+            brokered_entry_for_platform(&brokered, "default", "api_key").expect("valid mirror");
+        if cfg!(windows) {
+            assert!(lower.is_some());
+        } else {
+            assert!(lower.is_none());
+        }
+    }
 }

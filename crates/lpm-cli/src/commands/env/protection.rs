@@ -399,6 +399,13 @@ pub(super) fn format_protected_env_output(
     let mut public_vars: HashMap<String, String> = HashMap::with_capacity(vars.len());
     let mut omitted: Vec<(String, String)> = Vec::new();
     let mut omitted_set: HashSet<String> = HashSet::new();
+    let omitted_key = |key: &str| -> String {
+        if cfg!(windows) {
+            key.to_ascii_uppercase()
+        } else {
+            key.to_owned()
+        }
+    };
     for (key, value) in vars {
         if let (Some(schema), Some(keep)) = (schema, include_rule)
             && !schema.vars.get(key).is_some_and(keep)
@@ -413,7 +420,7 @@ pub(super) fn format_protected_env_output(
                 let safe_hidden = lpm_common::sanitize_terminal_inline(&entry.hidden_form);
                 format!("{safe_hidden} {context}")
             };
-            if omitted_set.insert(key.clone()) {
+            if omitted_set.insert(omitted_key(key)) {
                 omitted.push((key.clone(), display));
             }
         } else if is_hidden(key, value) {
@@ -422,7 +429,7 @@ pub(super) fn format_protected_env_output(
             } else {
                 format_hidden_display(key, value)
             };
-            if omitted_set.insert(key.clone()) {
+            if omitted_set.insert(omitted_key(key)) {
                 omitted.push((key.clone(), display));
             }
         } else {
@@ -440,7 +447,7 @@ pub(super) fn format_protected_env_output(
             {
                 continue;
             }
-            if omitted_set.insert(key.clone()) {
+            if omitted_set.insert(omitted_key(key)) {
                 let context = format_brokered_context(&entry.label);
                 let safe_hidden = lpm_common::sanitize_terminal_inline(&entry.hidden_form);
                 omitted.push((key.clone(), format!("{safe_hidden} {context}")));
@@ -767,5 +774,24 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn history_entry_fails_closed_when_protection_is_fail_closed_without_taint_patterns() {
+        let fail_closed = EffectiveProtection::FailClosed {
+            reason: "protection state changed during history reveal".to_owned(),
+        };
+        assert!(is_history_entry_hidden(
+            &fail_closed,
+            &EffectiveBrokered::None,
+            None,
+            None,
+            "default",
+            None,
+            "NEXT_PUBLIC_APP_NAME",
+            None,
+            Some("before"),
+            Some("after"),
+        ));
     }
 }

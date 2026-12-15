@@ -1975,3 +1975,38 @@ async fn env_rotate_key_org_enforces_cloud_share_destination_gate() {
         lpm_common::ENV_HIDDEN_DESTINATION_NOT_APPROVED
     );
 }
+
+#[test]
+fn env_copy_under_override_marker_completes_without_deadlock_on_cold_hmac_key() {
+    let project = TempProject::empty(r#"{"name":"protected-copy-marker"}"#);
+    lpm(&project)
+        .args(["env", "set", "NEXT_PUBLIC_SITE=https://example.com"])
+        .assert()
+        .success();
+    plant_protection(
+        &project,
+        &[
+            ("default", &["NEXT_PUBLIC_SITE"]),
+            ("staging", &["NEXT_PUBLIC_SITE"]),
+        ],
+        &[],
+        None,
+    );
+
+    let marker_dir = tempfile::tempdir().unwrap();
+    let out = lpm_protected(&project)
+        .env(
+            lpm_vault::override_marker::MARKER_ENV,
+            marker_dir.path().as_os_str(),
+        )
+        .args(["env", "copy", "default", "staging", "--json"])
+        .output()
+        .unwrap();
+    let body = parse_json_output(&out, "env copy default staging with override marker");
+    assert_eq!(body["success"], true);
+    assert_eq!(
+        std::fs::read_dir(marker_dir.path()).unwrap().count(),
+        1,
+        "env copy must record override access in the inherited marker directory"
+    );
+}

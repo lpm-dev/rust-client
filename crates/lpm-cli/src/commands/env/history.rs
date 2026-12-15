@@ -585,7 +585,7 @@ fn canonical_environment(
 struct LazyHistoryClassifier {
     protection: lpm_vault::EffectiveProtection,
     config: Option<lpm_runner::lpm_json::LpmJsonConfig>,
-    loaded: Option<lpm_vault::AllRunEnvironments>,
+    loaded: Option<(lpm_vault::EffectiveProtection, lpm_vault::EffectiveBrokered)>,
     taint_patterns: Option<Option<std::sync::Arc<lpm_common::secret_mask::PatternSet>>>,
 }
 
@@ -730,19 +730,26 @@ impl LazyHistoryClassifier {
                         }
                         let schema = self.config.as_ref().and_then(|c| c.env_schema.as_ref());
                         self.taint_patterns = Some(
-                            lpm_runner::dotenv::build_all_environments_pattern_set(&all, schema),
+                            if matches!(
+                                all.protection,
+                                lpm_vault::EffectiveProtection::Protected(_)
+                            ) {
+                                lpm_runner::dotenv::build_all_environments_pattern_set(&all, schema)
+                            } else {
+                                None
+                            },
                         );
-                        self.loaded = Some(all);
+                        self.loaded = Some((all.protection, all.brokered));
                     }
-                    let all = self.loaded.as_ref().expect("loaded above");
+                    let (protection, brokered) = self.loaded.as_ref().expect("loaded above");
                     let schema = self.config.as_ref().and_then(|c| c.env_schema.as_ref());
                     let taint_patterns = self
                         .taint_patterns
                         .as_ref()
                         .and_then(|cached| cached.as_deref());
                     super::protection::is_history_entry_hidden(
-                        &all.protection,
-                        &all.brokered,
+                        protection,
+                        brokered,
                         schema,
                         taint_patterns,
                         &environment.name,

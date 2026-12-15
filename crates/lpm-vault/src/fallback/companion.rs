@@ -1155,10 +1155,12 @@ pub(crate) fn any_project_protected_readonly() -> Result<bool, String> {
         let mut recovered_vault_id: Option<String> = None;
         match crate::links::read_link_info_for_digest_readonly(&vaults, digest) {
             Ok(Some(link_info)) => {
-                if let Some(candidate) = link_info.vault_id
-                    && vault_digest(&candidate) == digest
-                {
-                    recovered_vault_id = Some(candidate);
+                if let Some(candidate) = link_info.vault_id {
+                    if vault_digest(&candidate) == digest {
+                        recovered_vault_id = Some(candidate);
+                    } else {
+                        return Ok(true);
+                    }
                 }
                 if recovered_vault_id.is_none() {
                     for linked_folder in link_info.folders {

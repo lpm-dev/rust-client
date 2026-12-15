@@ -79,6 +79,25 @@ pub(crate) fn report_protected_overrides_access(
     })
 }
 
+/// Like [`report_protected_overrides_access`], using an already-held
+/// [`VaultStorageDirectory`] lock so callers inside a vault transaction never
+/// re-enter `vault.lock`.
+pub(crate) fn report_protected_overrides_access_unlocked(
+    directory: &VaultStorageDirectory,
+    vault_id: &str,
+    identity: Option<crate::OverridesIdentity>,
+) -> Result<(), String> {
+    crate::override_marker::report_access_with(|| {
+        match crate::protection_records::get_or_create_cache_hmac_key_unlocked(directory) {
+            Ok(hmac_key) => crate::override_marker::Access::Overrides {
+                vault_id,
+                overrides: identity.map(|id| id.keyed(&hmac_key)),
+            },
+            Err(_) => crate::override_marker::Access::Uncertain,
+        }
+    })
+}
+
 /// The overrides of the env project `vault_id`, once every `lpm` above this
 /// one knows they were read.
 fn reported(

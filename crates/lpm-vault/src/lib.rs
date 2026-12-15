@@ -305,6 +305,15 @@ pub fn parse_env_hidden_weaken_refused(message: &str) -> Option<EnvHiddenRefusal
     None
 }
 
+#[inline]
+fn brokered_contains_key(
+    entries: &std::collections::BTreeMap<String, BrokeredKeyEntry>,
+    key: &str,
+) -> bool {
+    entries.contains_key(key)
+        || (cfg!(windows) && entries.keys().any(|k| k.eq_ignore_ascii_case(key)))
+}
+
 pub(crate) fn check_environments_against_brokered(
     brokered: &EffectiveBrokered,
     environments: &EnvironmentMap,
@@ -323,9 +332,15 @@ pub(crate) fn check_environments_against_brokered(
         }
         let mut keys: Vec<&str> = vars.keys().map(String::as_str).collect();
         keys.sort_unstable();
-        match brokered.first_converted_key(env, keys) {
+        match brokered.environment_entries(env) {
             Ok(None) => {}
-            Ok(Some(key)) => return Err(format_converted_key_refusal(env, key)),
+            Ok(Some(entries)) => {
+                for key in keys {
+                    if brokered_contains_key(entries, key) {
+                        return Err(format_converted_key_refusal(env, key));
+                    }
+                }
+            }
             Err(_) => return Err(format_unreadable_brokered_refusal(env)),
         }
     }
@@ -344,9 +359,13 @@ pub(crate) fn check_override_edits_against_brokered(
             environment, key, ..
         } = edit
         {
-            match brokered.entry(environment, key) {
+            match brokered.environment_entries(environment) {
                 Ok(None) => {}
-                Ok(Some(_)) => return Err(format_converted_key_refusal(environment, key)),
+                Ok(Some(entries)) => {
+                    if brokered_contains_key(entries, key) {
+                        return Err(format_converted_key_refusal(environment, key));
+                    }
+                }
                 Err(_) => return Err(format_unreadable_brokered_refusal(environment)),
             }
         }
@@ -1201,35 +1220,26 @@ pub fn try_get_all_environments_with_protection(
         });
     };
     validate_explicit_vault_id(&vault_id)?;
-    let (stored, overrides_identity) =
-        with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
-            let read = read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
-            let (overrides, overrides_identity) =
-                if matches!(read.protection, EffectiveProtection::Protected(_)) {
-                    let (all_overrides, identity, _) =
-                        read_all_overrides_for_effective_store_unlocked(
-                            directory,
-                            &vault_id,
-                            read.used_file_fallback,
-                        )?;
-                    (all_overrides, Some(identity))
-                } else {
-                    (std::collections::BTreeMap::new(), None)
-                };
-            Ok((
-                StoredEnvironmentsWithProtection {
-                    values: read.values.unwrap_or_default(),
-                    overrides,
-                    protection: read.protection,
-                    brokered: read.brokered,
-                },
-                overrides_identity,
-            ))
-        })?;
-    if let Some(identity) = overrides_identity {
-        overrides::report_protected_overrides_access(&vault_id, identity)?;
-    }
-    Ok(stored)
+    with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
+        let read = read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
+        let overrides = if matches!(read.protection, EffectiveProtection::Protected(_)) {
+            let (all_overrides, identity, _) = read_all_overrides_for_effective_store_unlocked(
+                directory,
+                &vault_id,
+                read.used_file_fallback,
+            )?;
+            overrides::report_protected_overrides_access_unlocked(directory, &vault_id, identity)?;
+            all_overrides
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        Ok(StoredEnvironmentsWithProtection {
+            values: read.values.unwrap_or_default(),
+            overrides,
+            protection: read.protection,
+            brokered: read.brokered,
+        })
+    })
 }
 
 /// Get a single environment's secrets (with `default` fallback when `env` is
@@ -2453,7 +2463,11 @@ pub fn copy_environment_with_schema_secrets(
                         &vault_id,
                         used_file_fallback,
                     )?;
-                overrides::report_protected_overrides_access(&vault_id, overrides_identity)?;
+                overrides::report_protected_overrides_access_unlocked(
+                    directory,
+                    &vault_id,
+                    overrides_identity,
+                )?;
                 let mut hidden_inputs: Vec<lpm_common::secret_mask::SecretInput> = Vec::new();
                 let mut public_entries: Vec<(&str, &str)> = Vec::new();
                 for (env_name, vals) in &environments {
