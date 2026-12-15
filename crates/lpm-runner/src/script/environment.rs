@@ -110,6 +110,20 @@ impl LoadedEnv {
     }
 }
 
+/// Machine-readable reason why [`ProjectMaskingState::FailClosed`] was
+/// returned so callers can display accurate remediation guidance without
+/// string-matching internal diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectMaskingFailClosedKind {
+    /// `lpm.json` could not be parsed.
+    InvalidConfig,
+    /// A partial approval window omitted one or more environment classes, so
+    /// full-project secret masking patterns could not be assembled.
+    PartialApprovalWindow,
+    /// Vault protection state is unavailable, damaged, or changed mid-read.
+    VaultUnavailableOrDamaged,
+}
+
 /// Result of probing and loading output-masking patterns for a standalone
 /// consumer (`lpm dev` inspector, `lpm tunnel`, `lpm mcp serve`, `lpm inspect`).
 #[derive(Clone)]
@@ -124,7 +138,10 @@ pub enum ProjectMaskingState {
     /// The project is protected or its companion marker is damaged, and
     /// patterns could not be loaded; callers must fail closed and redact
     /// output.
-    FailClosed(String),
+    FailClosed {
+        kind: ProjectMaskingFailClosedKind,
+        reason: String,
+    },
 }
 
 impl std::fmt::Debug for ProjectMaskingState {
@@ -135,9 +152,10 @@ impl std::fmt::Debug for ProjectMaskingState {
                 .debug_tuple("ProjectMaskingState::Protected")
                 .field(&patterns.is_some())
                 .finish(),
-            Self::FailClosed(reason) => formatter
-                .debug_tuple("ProjectMaskingState::FailClosed")
-                .field(reason)
+            Self::FailClosed { kind, reason } => formatter
+                .debug_struct("ProjectMaskingState::FailClosed")
+                .field("kind", kind)
+                .field("reason", reason)
                 .finish(),
         }
     }
@@ -162,14 +180,22 @@ pub fn load_project_mask_patterns(
     match lpm_vault::project_protection_marker_state(project_dir) {
         lpm_vault::ProjectMarkerProtection::Unprotected => return ProjectMaskingState::Unprotected,
         lpm_vault::ProjectMarkerProtection::Damaged(reason) => {
-            return ProjectMaskingState::FailClosed(reason);
+            return ProjectMaskingState::FailClosed {
+                kind: ProjectMaskingFailClosedKind::VaultUnavailableOrDamaged,
+                reason,
+            };
         }
         lpm_vault::ProjectMarkerProtection::Protected => {}
     }
 
     let config = match lpm_json::read_lpm_json(project_dir) {
         Ok(config) => config,
-        Err(error) => return ProjectMaskingState::FailClosed(error),
+        Err(error) => {
+            return ProjectMaskingState::FailClosed {
+                kind: ProjectMaskingFailClosedKind::InvalidConfig,
+                reason: error,
+            };
+        }
     };
 
     if all_environments {
@@ -178,7 +204,10 @@ pub fn load_project_mask_patterns(
                 &all,
                 config.as_ref().and_then(|c| c.env_schema.as_ref()),
             ),
-            Err(error) => ProjectMaskingState::FailClosed(error),
+            Err(error) => ProjectMaskingState::FailClosed {
+                kind: ProjectMaskingFailClosedKind::VaultUnavailableOrDamaged,
+                reason: error,
+            },
         };
     }
 
@@ -192,8 +221,25 @@ pub fn load_project_mask_patterns(
         true,
         false,
     ) {
-        Ok(loaded) => ProjectMaskingState::Protected(loaded.classification.pattern_set),
-        Err(error) => ProjectMaskingState::FailClosed(error.to_string()),
+        Ok(loaded) => match loaded.layers.protection() {
+            lpm_vault::EffectiveProtection::Protected(_) => {
+                ProjectMaskingState::Protected(loaded.classification.pattern_set)
+            }
+            lpm_vault::EffectiveProtection::FailClosed { reason } => {
+                ProjectMaskingState::FailClosed {
+                    kind: ProjectMaskingFailClosedKind::VaultUnavailableOrDamaged,
+                    reason: reason.clone(),
+                }
+            }
+            lpm_vault::EffectiveProtection::Unprotected => ProjectMaskingState::FailClosed {
+                kind: ProjectMaskingFailClosedKind::VaultUnavailableOrDamaged,
+                reason: "protection state changed while loading secret masking patterns".to_owned(),
+            },
+        },
+        Err(error) => ProjectMaskingState::FailClosed {
+            kind: ProjectMaskingFailClosedKind::VaultUnavailableOrDamaged,
+            reason: error.to_string(),
+        },
     }
 }
 
@@ -203,21 +249,27 @@ fn masking_state_for_all_environments(
 ) -> ProjectMaskingState {
     match &all.protection {
         lpm_vault::EffectiveProtection::FailClosed { reason } => {
-            return ProjectMaskingState::FailClosed(reason.clone());
+            return ProjectMaskingState::FailClosed {
+                kind: ProjectMaskingFailClosedKind::VaultUnavailableOrDamaged,
+                reason: reason.clone(),
+            };
         }
         lpm_vault::EffectiveProtection::Unprotected => {
-            return ProjectMaskingState::FailClosed(
-                "protection state changed while loading full-project secret masking patterns"
-                    .to_owned(),
-            );
+            return ProjectMaskingState::FailClosed {
+                kind: ProjectMaskingFailClosedKind::VaultUnavailableOrDamaged,
+                reason:
+                    "protection state changed while loading full-project secret masking patterns"
+                        .to_owned(),
+            };
         }
         lpm_vault::EffectiveProtection::Protected(_) => {}
     }
     if all.values_projected {
-        return ProjectMaskingState::FailClosed(
-            "partial approval window omitted one or more environment classes; approve all environment classes in LPM Vault to load full-project secret masking patterns"
+        return ProjectMaskingState::FailClosed {
+            kind: ProjectMaskingFailClosedKind::PartialApprovalWindow,
+            reason: "partial approval window omitted one or more environment classes; approve all environment classes in LPM Vault to load full-project secret masking patterns"
                 .to_owned(),
-        );
+        };
     }
     ProjectMaskingState::Protected(dotenv::build_all_environments_pattern_set(all, schema))
 }
@@ -653,9 +705,12 @@ mod tests {
         assert!(
             matches!(
                 masking_state_for_all_environments(&projected, None),
-                ProjectMaskingState::FailClosed(_)
+                ProjectMaskingState::FailClosed {
+                    kind: ProjectMaskingFailClosedKind::PartialApprovalWindow,
+                    ..
+                }
             ),
-            "projected all-environments read must fail closed rather than returning partial or empty patterns"
+            "projected all-environments read must fail closed with PartialApprovalWindow rather than returning partial or empty patterns"
         );
 
         let unprojected = lpm_vault::AllRunEnvironments {
@@ -690,7 +745,10 @@ mod tests {
         };
         assert!(matches!(
             masking_state_for_all_environments(&fail_closed, None),
-            ProjectMaskingState::FailClosed(ref reason) if reason == "damaged policy"
+            ProjectMaskingState::FailClosed {
+                kind: ProjectMaskingFailClosedKind::VaultUnavailableOrDamaged,
+                ref reason,
+            } if reason == "damaged policy"
         ));
 
         let unprotected = lpm_vault::AllRunEnvironments {
@@ -705,7 +763,10 @@ mod tests {
         };
         assert!(matches!(
             masking_state_for_all_environments(&unprotected, None),
-            ProjectMaskingState::FailClosed(_)
+            ProjectMaskingState::FailClosed {
+                kind: ProjectMaskingFailClosedKind::VaultUnavailableOrDamaged,
+                ..
+            }
         ));
     }
 }

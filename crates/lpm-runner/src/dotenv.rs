@@ -1316,15 +1316,13 @@ fn classify_run_environment(
     let mut other_inputs: Vec<lpm_common::secret_mask::SecretInput> = Vec::new();
     let mut public_candidates: Vec<(&str, &str)> = Vec::new();
 
-    let cross_class_tainted_index: std::collections::HashSet<(&str, &str)> =
-        if raw.cross_class_tainted_keys.is_empty() {
-            std::collections::HashSet::new()
-        } else {
+    let cross_class_tainted_index: Option<std::collections::HashSet<(&str, &str)>> =
+        (!raw.cross_class_tainted_keys.is_empty()).then(|| {
             raw.cross_class_tainted_keys
                 .iter()
                 .map(|(env_name, tainted_key)| (env_name.as_str(), tainted_key.as_str()))
                 .collect()
-        };
+        });
 
     // Classify current environment's Vault values against the environment they
     // actually came from (`default` on fallback). Keys reported as tainted by
@@ -1332,11 +1330,11 @@ fn classify_run_environment(
     // when marked public in the protection record.
     for (key, value) in &raw.values {
         let forced = is_forced_secret(key);
-        let cross_class_tainted =
-            cross_class_tainted_index.contains(&(raw.values_environment.as_str(), key.as_str()));
         if forced
-            || cross_class_tainted
             || !raw.protection.is_key_public(&raw.values_environment, key)
+            || cross_class_tainted_index
+                .as_ref()
+                .is_some_and(|idx| idx.contains(&(raw.values_environment.as_str(), key.as_str())))
         {
             hidden_keys.insert(key.clone());
             current_inputs.push(if forced {
@@ -1352,11 +1350,11 @@ fn classify_run_environment(
     // Personal overrides always belong to the requested environment.
     for (key, value) in &raw.overrides.set {
         let forced = is_forced_secret(key);
-        let cross_class_tainted =
-            cross_class_tainted_index.contains(&(requested_environment, key.as_str()));
         if forced
-            || cross_class_tainted
             || !raw.protection.is_key_public(requested_environment, key)
+            || cross_class_tainted_index
+                .as_ref()
+                .is_some_and(|idx| idx.contains(&(requested_environment, key.as_str())))
         {
             hidden_keys.insert(key.clone());
             current_inputs.push(if forced {
@@ -1374,9 +1372,12 @@ fn classify_run_environment(
     for (other_env, values) in &raw.other_env_values {
         for (key, value) in values {
             let forced = is_forced_secret(key);
-            let cross_class_tainted =
-                cross_class_tainted_index.contains(&(other_env.as_str(), key.as_str()));
-            if forced || cross_class_tainted || !raw.protection.is_key_public(other_env, key) {
+            if forced
+                || !raw.protection.is_key_public(other_env, key)
+                || cross_class_tainted_index
+                    .as_ref()
+                    .is_some_and(|idx| idx.contains(&(other_env.as_str(), key.as_str())))
+            {
                 other_inputs.push(if forced {
                     lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
                 } else {
@@ -1388,9 +1389,12 @@ fn classify_run_environment(
     for (other_env, overrides) in &raw.other_env_overrides {
         for (key, value) in &overrides.set {
             let forced = is_forced_secret(key);
-            let cross_class_tainted =
-                cross_class_tainted_index.contains(&(other_env.as_str(), key.as_str()));
-            if forced || cross_class_tainted || !raw.protection.is_key_public(other_env, key) {
+            if forced
+                || !raw.protection.is_key_public(other_env, key)
+                || cross_class_tainted_index
+                    .as_ref()
+                    .is_some_and(|idx| idx.contains(&(other_env.as_str(), key.as_str())))
+            {
                 other_inputs.push(if forced {
                     lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
                 } else {
@@ -1517,10 +1521,12 @@ where
     for (env_name, env_values) in values {
         for (key, value) in env_values {
             let forced = is_forced_secret(key);
-            let cross_class_tainted = cross_class_tainted_index
-                .as_ref()
-                .is_some_and(|idx| idx.contains(&(env_name.as_str(), key.as_str())));
-            if forced || cross_class_tainted || !protection.is_key_public(env_name, key) {
+            if forced
+                || !protection.is_key_public(env_name, key)
+                || cross_class_tainted_index
+                    .as_ref()
+                    .is_some_and(|idx| idx.contains(&(env_name.as_str(), key.as_str())))
+            {
                 inputs.push(if forced {
                     lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
                 } else {
@@ -1534,10 +1540,12 @@ where
     for (env_name, env_overrides) in overrides {
         for (key, value) in &env_overrides.set {
             let forced = is_forced_secret(key);
-            let cross_class_tainted = cross_class_tainted_index
-                .as_ref()
-                .is_some_and(|idx| idx.contains(&(env_name.as_str(), key.as_str())));
-            if forced || cross_class_tainted || !protection.is_key_public(env_name, key) {
+            if forced
+                || !protection.is_key_public(env_name, key)
+                || cross_class_tainted_index
+                    .as_ref()
+                    .is_some_and(|idx| idx.contains(&(env_name.as_str(), key.as_str())))
+            {
                 inputs.push(if forced {
                     lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
                 } else {
@@ -4007,6 +4015,96 @@ mod tests {
         assert_eq!(
             lpm_common::secret_mask::mask_str(&ps, "https://clean.example.com"),
             "https://clean.example.com"
+        );
+    }
+
+    #[test]
+    fn classify_run_environment_propagates_cross_class_taint_from_other_environments() {
+        let mut record = lpm_vault::ProtectionRecord::empty("proj-other-env-taint");
+        record.public.insert(
+            "development".into(),
+            std::collections::BTreeSet::from([
+                "DERIVED_FROM_TEAM".into(),
+                "DERIVED_FROM_OVERRIDE".into(),
+                "CLEAN_DEV".into(),
+            ]),
+        );
+        record.public.insert(
+            "local".into(),
+            std::collections::BTreeSet::from([
+                "TAINTED_LOCAL_TEAM".into(),
+                "TAINTED_LOCAL_OVERRIDE".into(),
+            ]),
+        );
+
+        let values = HashMap::from([
+            (
+                "DERIVED_FROM_TEAM".to_owned(),
+                "endpoint=https://other-team-secret-112233.example.com/api".to_owned(),
+            ),
+            (
+                "DERIVED_FROM_OVERRIDE".to_owned(),
+                "endpoint=https://other-override-secret-445566.example.com/api".to_owned(),
+            ),
+            (
+                "CLEAN_DEV".to_owned(),
+                "https://clean.example.com".to_owned(),
+            ),
+        ]);
+
+        let other_env_values = lpm_vault::EnvironmentMap::from([(
+            "local".to_owned(),
+            HashMap::from([(
+                "TAINTED_LOCAL_TEAM".to_owned(),
+                "https://other-team-secret-112233.example.com".to_owned(),
+            )]),
+        )]);
+        let mut local_overrides = lpm_vault::PersonalOverrides::default();
+        local_overrides.set.insert(
+            "TAINTED_LOCAL_OVERRIDE".to_owned(),
+            "https://other-override-secret-445566.example.com".to_owned(),
+        );
+        let other_env_overrides =
+            std::collections::BTreeMap::from([("local".to_owned(), local_overrides)]);
+
+        let raw = lpm_vault::RunEnvironment {
+            values,
+            values_environment: "development".to_owned(),
+            overrides: lpm_vault::PersonalOverrides::default(),
+            overrides_identity: None,
+            protection: lpm_vault::EffectiveProtection::Protected(record),
+            brokered: lpm_vault::EffectiveBrokered::None,
+            has_brokered_credentials: false,
+            other_env_values,
+            other_env_overrides,
+            values_projected: true,
+            cross_class_tainted_keys: std::collections::BTreeSet::from([
+                ("local".to_owned(), "TAINTED_LOCAL_TEAM".to_owned()),
+                ("local".to_owned(), "TAINTED_LOCAL_OVERRIDE".to_owned()),
+            ]),
+        };
+
+        let classified = classify_run_environment("development", &raw, None, true);
+        assert!(classified.hidden_keys.contains("DERIVED_FROM_TEAM"));
+        assert!(classified.hidden_keys.contains("DERIVED_FROM_OVERRIDE"));
+        assert!(!classified.hidden_keys.contains("CLEAN_DEV"));
+
+        let ps = classified
+            .pattern_set
+            .expect("derived cross-class tainted keys must produce patterns");
+        assert_eq!(
+            lpm_common::secret_mask::mask_str(
+                &ps,
+                "endpoint=https://other-team-secret-112233.example.com/api"
+            ),
+            "[hidden:DERIVED_FROM_TEAM]"
+        );
+        assert_eq!(
+            lpm_common::secret_mask::mask_str(
+                &ps,
+                "endpoint=https://other-override-secret-445566.example.com/api"
+            ),
+            "[hidden:DERIVED_FROM_OVERRIDE]"
         );
     }
 }

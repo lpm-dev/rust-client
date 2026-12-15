@@ -299,7 +299,10 @@ impl LocalTools {
                 })
                 .await
                 .unwrap_or_else(|error| {
-                    lpm_runner::script::ProjectMaskingState::FailClosed(error.to_string())
+                    lpm_runner::script::ProjectMaskingState::FailClosed {
+                        kind: lpm_runner::script::ProjectMaskingFailClosedKind::VaultUnavailableOrDamaged,
+                        reason: error.to_string(),
+                    }
                 });
                 result_of_with_masking_state(tool, &command, &output, &masking_state)
             }
@@ -716,7 +719,7 @@ fn result_of_with_masking_state(
         lpm_runner::script::ProjectMaskingState::Protected(patterns) => {
             result_of(tool, command, output, patterns.as_ref())
         }
-        lpm_runner::script::ProjectMaskingState::FailClosed(reason) => {
+        lpm_runner::script::ProjectMaskingState::FailClosed { kind, reason } => {
             tracing::warn!(
                 "could not load secret-masking patterns for MCP tool `{command}` ({reason}); failing closed"
             );
@@ -724,10 +727,16 @@ fn result_of_with_masking_state(
                 .status
                 .code()
                 .map_or_else(|| "a signal".to_owned(), |code| format!("status {code}"));
-            let category = if reason.contains("lpm.json") {
-                "project lpm.json could not be parsed"
-            } else {
-                "project secret-protection vault state is unavailable or damaged"
+            let category = match kind {
+                lpm_runner::script::ProjectMaskingFailClosedKind::InvalidConfig => {
+                    "project lpm.json could not be parsed"
+                }
+                lpm_runner::script::ProjectMaskingFailClosedKind::PartialApprovalWindow => {
+                    "the active LPM Vault approval window excludes one or more environment classes; approve all environment classes in LPM Vault to allow full-project secret masking"
+                }
+                lpm_runner::script::ProjectMaskingFailClosedKind::VaultUnavailableOrDamaged => {
+                    "project secret-protection vault state is unavailable or damaged"
+                }
             };
             tool_error(format!(
                 "`{command}` finished ({status}), but output was redacted because {category}."
@@ -1421,7 +1430,10 @@ mod tests {
             LocalTool::Audit,
             "lpm audit",
             &output(0, &ok_json, &format!("leak={secret}")),
-            &lpm_runner::script::ProjectMaskingState::FailClosed("marker damaged".into()),
+            &lpm_runner::script::ProjectMaskingState::FailClosed {
+                kind: lpm_runner::script::ProjectMaskingFailClosedKind::VaultUnavailableOrDamaged,
+                reason: "marker damaged".into(),
+            },
         );
         assert_eq!(fail_closed.is_error, Some(true));
         let fc_text = fail_closed.content[0]
@@ -1431,5 +1443,47 @@ mod tests {
             .as_str();
         assert!(!fc_text.contains(secret), "{fc_text}");
         assert!(fc_text.contains("redacted"), "{fc_text}");
+        assert!(fc_text.contains("unavailable or damaged"), "{fc_text}");
+
+        let partial_window = result_of_with_masking_state(
+            LocalTool::Audit,
+            "lpm audit",
+            &output(0, &ok_json, &format!("leak={secret}")),
+            &lpm_runner::script::ProjectMaskingState::FailClosed {
+                kind: lpm_runner::script::ProjectMaskingFailClosedKind::PartialApprovalWindow,
+                reason: "partial approval window".into(),
+            },
+        );
+        assert_eq!(partial_window.is_error, Some(true));
+        let pw_text = partial_window.content[0]
+            .as_text()
+            .expect("expected text content")
+            .text
+            .as_str();
+        assert!(!pw_text.contains(secret), "{pw_text}");
+        assert!(
+            pw_text.contains("approve all environment classes in LPM Vault"),
+            "{pw_text}"
+        );
+        assert!(!pw_text.contains("damaged"), "{pw_text}");
+
+        let bad_config = result_of_with_masking_state(
+            LocalTool::Audit,
+            "lpm audit",
+            &output(0, &ok_json, &format!("leak={secret}")),
+            &lpm_runner::script::ProjectMaskingState::FailClosed {
+                kind: lpm_runner::script::ProjectMaskingFailClosedKind::InvalidConfig,
+                reason: "invalid json".into(),
+            },
+        );
+        let bc_text = bad_config.content[0]
+            .as_text()
+            .expect("expected text content")
+            .text
+            .as_str();
+        assert!(
+            bc_text.contains("lpm.json could not be parsed"),
+            "{bc_text}"
+        );
     }
 }
