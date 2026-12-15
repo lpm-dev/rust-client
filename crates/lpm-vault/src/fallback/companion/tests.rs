@@ -2306,6 +2306,8 @@ fn stored_environments_run_environment_excluding_overrides_preserves_brokered_an
         overrides,
         protection: crate::EffectiveProtection::Protected(crate::ProtectionRecord::empty(VAULT)),
         brokered: crate::EffectiveBrokered::Mirror(mirror),
+        values_projected: false,
+        cross_class_tainted_keys: std::collections::BTreeSet::new(),
     };
 
     assert_eq!(stored.environment_names(), vec!["default", "staging"]);

@@ -6,16 +6,17 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use lpm_broker_protocol::{
-    BrokerError, BrokerErrorCode, BrokerWireRequest, BrokerWireResponse, NoticeRequest,
-    decode_frame, encode_frame,
+    BrokerError, BrokerErrorCode, BrokerWireRequestRef, BrokerWireResponse, HelloRequest,
+    NoticeRequest, decode_frame, encode_frame,
 };
 
-use crate::{BrokerTransport, TransportError};
+use crate::{BrokerTransport, TransportError, validate_hello_reply};
 
 /// Synchronous Unix-socket transport talking to [`crate::fake_agent::FakeBrokerAgent`].
 pub struct UnixSocketTransport {
     socket_path: PathBuf,
     stream: Option<UnixStream>,
+    hello_verified: bool,
 }
 
 impl UnixSocketTransport {
@@ -23,6 +24,7 @@ impl UnixSocketTransport {
         Self {
             socket_path,
             stream: None,
+            hello_verified: false,
         }
     }
 
@@ -42,6 +44,7 @@ impl UnixSocketTransport {
                 }
             })?;
             self.stream = Some(stream);
+            self.hello_verified = false;
         }
         Ok(self.stream.as_mut().expect("connected above"))
     }
@@ -50,15 +53,22 @@ impl UnixSocketTransport {
 impl BrokerTransport for UnixSocketTransport {
     fn round_trip(
         &mut self,
-        request: &BrokerWireRequest,
+        request: BrokerWireRequestRef<'_>,
         timeout: Duration,
     ) -> Result<BrokerWireResponse, TransportError> {
+        if !request.is_hello() && !self.hello_verified {
+            return Err(TransportError::Broker(BrokerError::default_for(
+                BrokerErrorCode::HelperOff,
+            )));
+        }
+
         let stream = self.connect().map_err(TransportError::Broker)?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
 
-        if let Err(err) = encode_frame(stream, request) {
+        if let Err(err) = encode_frame(stream, &request) {
             self.stream = None;
+            self.hello_verified = false;
             if err.contains("Broken pipe") || err.contains("Connection reset") {
                 return Err(TransportError::Interrupted);
             }
@@ -69,9 +79,25 @@ impl BrokerTransport for UnixSocketTransport {
         }
 
         match decode_frame::<BrokerWireResponse>(stream) {
-            Ok(resp) => Ok(resp),
+            Ok(resp) => {
+                if request.is_hello() {
+                    match &resp {
+                        BrokerWireResponse::Hello(hello_resp)
+                            if validate_hello_reply(hello_resp.clone()).is_ok() =>
+                        {
+                            self.hello_verified = true;
+                        }
+                        _ => {
+                            self.stream = None;
+                            self.hello_verified = false;
+                        }
+                    }
+                }
+                Ok(resp)
+            }
             Err(err) => {
                 self.stream = None;
+                self.hello_verified = false;
                 if err.contains("failed to fill whole buffer")
                     || err.contains("Connection reset")
                     || err.contains("UnexpectedEof")
@@ -94,19 +120,37 @@ impl BrokerTransport for UnixSocketTransport {
         }
     }
 
-    fn send_notice_nonblocking(&mut self, notice: &NoticeRequest) {
+    fn is_connection_hello_verified(&self) -> bool {
+        self.stream.is_some() && self.hello_verified
+    }
+
+    fn send_notice_nonblocking(&mut self, notice: &NoticeRequest, hello: &HelloRequest) {
+        // Use a dedicated short-timeout connection and verify `hello` before
+        // sending `notice`, never stalling longer than 50 ms on a slow peer.
         let Ok(mut stream) = UnixStream::connect(&self.socket_path) else {
             return;
         };
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-        let wire = BrokerWireRequest::Notice(notice.clone());
-        if encode_frame(&mut stream, &wire).is_ok() {
+        let short_timeout = Duration::from_millis(50);
+        let _ = stream.set_write_timeout(Some(short_timeout));
+        let _ = stream.set_read_timeout(Some(short_timeout));
+        if encode_frame(&mut stream, &BrokerWireRequestRef::Hello(hello)).is_err() {
+            return;
+        }
+        let Ok(BrokerWireResponse::Hello(hello_resp)) =
+            decode_frame::<BrokerWireResponse>(&mut stream)
+        else {
+            return;
+        };
+        if validate_hello_reply(hello_resp).is_err() {
+            return;
+        }
+        if encode_frame(&mut stream, &BrokerWireRequestRef::Notice(notice)).is_ok() {
             let _ = decode_frame::<BrokerWireResponse>(&mut stream);
         }
     }
 
     fn reset(&mut self) {
         self.stream = None;
+        self.hello_verified = false;
     }
 }

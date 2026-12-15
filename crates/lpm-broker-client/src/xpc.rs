@@ -7,28 +7,35 @@
 //!    `HelperImpostor` / `SessionRefused` / `HelperIncompatible` /
 //!    `HelperUnresponsive`.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use lpm_broker_protocol::{
-    AGENT_MACH_SERVICE, BrokerError, BrokerErrorCode, BrokerWireRequest, BrokerWireResponse,
-    NoticeRequest, cli_agent_peer_requirement, decode_payload, encode_payload,
+    AGENT_MACH_SERVICE, BrokerError, BrokerErrorCode, BrokerWireRequestRef, BrokerWireResponse,
+    HelloRequest, NoticeRequest, cli_agent_peer_requirement, decode_payload, encode_payload,
 };
 
-use crate::{BrokerTransport, TransportError, sandbox_detected_message};
+use crate::{BrokerTransport, TransportError, sandbox_detected_message, validate_hello_reply};
 
 const BOOTSTRAP_UNKNOWN_SERVICE: c_int = 1102;
-const XPC_CONNECTION_MACH_SERVICE_PRIVILEGED: u64 = 0;
+const XPC_CONNECTION_MACH_SERVICE_USER_SESSION: u64 = 0;
 const PAYLOAD_KEY: &CStr = c"payload";
+const AGENT_MACH_SERVICE_CSTR: &CStr = c"dev.lpm.vault.agent";
+
+#[cfg(debug_assertions)]
+const CLI_AGENT_PEER_REQUIREMENT_CSTR: &CStr = c"anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"823S8YKMRW\" and identifier \"dev.lpm.vault.agent\"";
+
+#[cfg(not(debug_assertions))]
+const CLI_AGENT_PEER_REQUIREMENT_CSTR: &CStr = c"anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"823S8YKMRW\" and identifier \"dev.lpm.vault.agent\" and notarized";
 
 type XpcObject = *mut c_void;
 type XpcConnection = *mut c_void;
 type XpcType = *const c_void;
 type DispatchQueue = *mut c_void;
-type DispatchSemaphore = *mut c_void;
 type MachPort = u32;
 
 const DISPATCH_QUEUE_SERIAL: *const c_void = ptr::null();
@@ -42,10 +49,6 @@ unsafe extern "C" {
 
     fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> DispatchQueue;
     fn dispatch_release(object: *mut c_void);
-    fn dispatch_semaphore_create(value: isize) -> DispatchSemaphore;
-    fn dispatch_semaphore_signal(dsema: DispatchSemaphore) -> isize;
-    fn dispatch_semaphore_wait(dsema: DispatchSemaphore, timeout: u64) -> isize;
-    fn dispatch_time(when: u64, delta: i64) -> u64;
 
     static _xpc_type_dictionary: c_void;
     static _xpc_type_error: c_void;
@@ -92,40 +95,48 @@ unsafe extern "C" {
 
 type SetPeerRequirementFn = unsafe extern "C" fn(XpcConnection, *const c_char) -> c_int;
 
+static SET_PEER_REQUIREMENT: OnceLock<Option<SetPeerRequirementFn>> = OnceLock::new();
+
 fn resolve_set_peer_requirement() -> Option<SetPeerRequirementFn> {
-    // Dynamically resolve `xpc_connection_set_peer_code_signing_requirement`
-    // (macOS 12+) so we fail closed cleanly on unsupported OS versions without
-    // weak-symbol linker noise at older deployment targets.
-    let sym = unsafe {
-        libc::dlsym(
-            libc::RTLD_DEFAULT,
-            c"xpc_connection_set_peer_code_signing_requirement".as_ptr(),
-        )
-    };
-    if sym.is_null() {
-        None
-    } else {
-        // SAFETY: symbol signature matches Apple's `<xpc/connection.h>`.
-        Some(unsafe { std::mem::transmute::<*mut c_void, SetPeerRequirementFn>(sym) })
-    }
+    *SET_PEER_REQUIREMENT.get_or_init(|| {
+        // Dynamically resolve `xpc_connection_set_peer_code_signing_requirement`
+        // (macOS 12+) so we fail closed cleanly on unsupported OS versions without
+        // weak-symbol linker noise at older deployment targets.
+        let sym = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"xpc_connection_set_peer_code_signing_requirement".as_ptr(),
+            )
+        };
+        if sym.is_null() {
+            None
+        } else {
+            // SAFETY: symbol signature matches Apple's `<xpc/connection.h>`.
+            Some(unsafe { std::mem::transmute::<*mut c_void, SetPeerRequirementFn>(sym) })
+        }
+    })
 }
 
 /// Checks step 1 (`sandbox_check`) and step 2 (`bootstrap_look_up`) before
-/// opening an XPC connection.
+/// opening an XPC connection or allocating a dispatch queue.
 fn preflight_mach_service() -> Result<(), BrokerError> {
-    let service_c = CString::new(AGENT_MACH_SERVICE).expect("static mach service name");
+    debug_assert_eq!(
+        AGENT_MACH_SERVICE_CSTR.to_str().ok(),
+        Some(AGENT_MACH_SERVICE)
+    );
     // SAFETY: `getpid` has no preconditions and cannot fail.
     let pid = unsafe { libc::getpid() };
-    if lpm_common::platform::macos_mach_lookup_denied(pid, &service_c) == Some(true) {
+    if lpm_common::platform::macos_mach_lookup_denied(pid, AGENT_MACH_SERVICE_CSTR) == Some(true) {
         return Err(BrokerError::new(
             BrokerErrorCode::SandboxDetected,
             sandbox_detected_message(),
         ));
     }
     let mut port: MachPort = 0;
-    // SAFETY: `bootstrap_port` is the process's bootstrap port and `service_c`
-    // is a NUL-terminated C string.
-    let kr = unsafe { bootstrap_look_up(bootstrap_port, service_c.as_ptr(), &mut port) };
+    // SAFETY: `bootstrap_port` is the process's bootstrap port and
+    // `AGENT_MACH_SERVICE_CSTR` is a static NUL-terminated C string.
+    let kr =
+        unsafe { bootstrap_look_up(bootstrap_port, AGENT_MACH_SERVICE_CSTR.as_ptr(), &mut port) };
     if kr == 0 {
         if port != 0 {
             // SAFETY: `port` is a valid send right returned by `bootstrap_look_up`.
@@ -144,10 +155,20 @@ fn preflight_mach_service() -> Result<(), BrokerError> {
     ))
 }
 
+type ReplyOutcome = Result<BrokerWireResponse, TransportError>;
+type ReplyWaiter = Arc<(Mutex<Option<ReplyOutcome>>, Condvar)>;
+#[derive(Default)]
+struct ConnState {
+    interrupted: AtomicBool,
+    invalidated: AtomicBool,
+}
+
 /// Sends a message over a raw `libxpc` connection to `dev.lpm.vault.agent`.
 pub(crate) struct MacosXpcTransport {
-    queue: DispatchQueue,
+    queue: Option<DispatchQueue>,
     conn: Option<XpcConnection>,
+    conn_state: Option<Arc<ConnState>>,
+    hello_verified: bool,
 }
 
 // SAFETY: `MacosXpcTransport` synchronizes access through `&mut self`, and both
@@ -156,40 +177,57 @@ unsafe impl Send for MacosXpcTransport {}
 
 impl MacosXpcTransport {
     pub(crate) fn new() -> Self {
-        let queue =
-            unsafe { dispatch_queue_create(c"dev.lpm.cli.broker".as_ptr(), DISPATCH_QUEUE_SERIAL) };
-        Self { queue, conn: None }
+        debug_assert_eq!(
+            CLI_AGENT_PEER_REQUIREMENT_CSTR.to_str().ok(),
+            Some(cli_agent_peer_requirement())
+        );
+        Self {
+            queue: None,
+            conn: None,
+            conn_state: None,
+            hello_verified: false,
+        }
     }
 
-    fn ensure_connection(&mut self) -> Result<XpcConnection, BrokerError> {
-        if let Some(conn) = self.conn {
-            return Ok(conn);
+    fn ensure_queue(&mut self) -> Result<DispatchQueue, BrokerError> {
+        if let Some(q) = self.queue {
+            return Ok(q);
         }
-        preflight_mach_service()?;
+        let q =
+            unsafe { dispatch_queue_create(c"dev.lpm.cli.broker".as_ptr(), DISPATCH_QUEUE_SERIAL) };
+        if q.is_null() {
+            return Err(BrokerError::new(
+                BrokerErrorCode::HelperUnresponsive,
+                "failed to create XPC dispatch queue",
+            ));
+        }
+        self.queue = Some(q);
+        Ok(q)
+    }
 
+    fn create_verified_connection(
+        queue: DispatchQueue,
+    ) -> Result<(XpcConnection, Arc<ConnState>), BrokerError> {
         let set_req = resolve_set_peer_requirement().ok_or_else(|| {
             BrokerError::new(
                 BrokerErrorCode::HelperIncompatible,
                 "macOS 12 or later is required for verified XPC connections to LPM Vault Agent",
             )
         })?;
-        let service_c = CString::new(AGENT_MACH_SERVICE).expect("static mach service name");
-        let req_c =
-            CString::new(cli_agent_peer_requirement()).expect("static peer requirement string");
 
-        // SAFETY: valid C strings and serial dispatch queue owned by `self`.
+        // SAFETY: static C string and live serial dispatch queue.
         let conn = unsafe {
             xpc_connection_create_mach_service(
-                service_c.as_ptr(),
-                self.queue,
-                XPC_CONNECTION_MACH_SERVICE_PRIVILEGED,
+                AGENT_MACH_SERVICE_CSTR.as_ptr(),
+                queue,
+                XPC_CONNECTION_MACH_SERVICE_USER_SESSION,
             )
         };
         if conn.is_null() {
             return Err(BrokerError::default_for(BrokerErrorCode::HelperOff));
         }
 
-        let rc = unsafe { set_req(conn, req_c.as_ptr()) };
+        let rc = unsafe { set_req(conn, CLI_AGENT_PEER_REQUIREMENT_CSTR.as_ptr()) };
         if rc != 0 {
             unsafe {
                 xpc_connection_cancel(conn);
@@ -201,14 +239,22 @@ impl MacosXpcTransport {
             ));
         }
 
-        // Cancel on any connection-level error so peers rejected by peer
-        // requirements never hang.
+        let state = Arc::new(ConnState::default());
+        let state_for_handler = Arc::clone(&state);
         let conn_addr = conn as usize;
         let handler: RcBlock<dyn Fn(XpcObject)> = RcBlock::new(move |event: XpcObject| {
             // SAFETY: event is a live XPC object passed by libxpc.
             unsafe {
                 if !event.is_null() && xpc_get_type(event) == ptr::addr_of!(_xpc_type_error) {
-                    xpc_connection_cancel(conn_addr as XpcConnection);
+                    if event.cast_const() == ptr::addr_of!(_xpc_error_connection_interrupted) {
+                        // Do NOT cancel on CONNECTION_INTERRUPTED so in-flight
+                        // replies still surface `Interrupted` (triggering the
+                        // 12 s re-hello retry) instead of `CONNECTION_INVALID`.
+                        state_for_handler.interrupted.store(true, Ordering::Release);
+                    } else {
+                        state_for_handler.invalidated.store(true, Ordering::Release);
+                        xpc_connection_cancel(conn_addr as XpcConnection);
+                    }
                 }
             }
         });
@@ -217,11 +263,27 @@ impl MacosXpcTransport {
             xpc_connection_resume(conn);
         }
 
+        Ok((conn, state))
+    }
+
+    fn ensure_connection(&mut self) -> Result<(XpcConnection, DispatchQueue), BrokerError> {
+        if let Some(conn) = self.conn
+            && let Some(queue) = self.queue
+        {
+            return Ok((conn, queue));
+        }
+        preflight_mach_service()?;
+        let queue = self.ensure_queue()?;
+        let (conn, state) = Self::create_verified_connection(queue)?;
         self.conn = Some(conn);
-        Ok(conn)
+        self.conn_state = Some(state);
+        self.hello_verified = false;
+        Ok((conn, queue))
     }
 
     fn drop_connection(&mut self) {
+        self.hello_verified = false;
+        self.conn_state = None;
         if let Some(conn) = self.conn.take() {
             unsafe {
                 xpc_connection_cancel(conn);
@@ -234,9 +296,9 @@ impl MacosXpcTransport {
 impl Drop for MacosXpcTransport {
     fn drop(&mut self) {
         self.drop_connection();
-        if !self.queue.is_null() {
+        if let Some(queue) = self.queue.take() {
             unsafe {
-                dispatch_release(self.queue);
+                dispatch_release(queue);
             }
         }
     }
@@ -245,11 +307,29 @@ impl Drop for MacosXpcTransport {
 impl BrokerTransport for MacosXpcTransport {
     fn round_trip(
         &mut self,
-        request: &BrokerWireRequest,
+        request: BrokerWireRequestRef<'_>,
         timeout: Duration,
     ) -> Result<BrokerWireResponse, TransportError> {
-        let conn = self.ensure_connection().map_err(TransportError::Broker)?;
-        let payload = encode_payload(request).map_err(|msg| {
+        // Observe any idle interruption or invalidation before sending.
+        if let Some(state) = self.conn_state.as_ref() {
+            if state.interrupted.load(Ordering::Acquire) {
+                self.drop_connection();
+                if !request.is_hello() {
+                    return Err(TransportError::Interrupted);
+                }
+            } else if state.invalidated.load(Ordering::Acquire) {
+                self.drop_connection();
+            }
+        }
+
+        if !request.is_hello() && !self.hello_verified {
+            return Err(TransportError::Broker(BrokerError::default_for(
+                BrokerErrorCode::HelperOff,
+            )));
+        }
+
+        let (conn, queue) = self.ensure_connection().map_err(TransportError::Broker)?;
+        let payload = encode_payload(&request).map_err(|msg| {
             TransportError::Broker(BrokerError::new(BrokerErrorCode::HelperIncompatible, msg))
         })?;
 
@@ -269,19 +349,15 @@ impl BrokerTransport for MacosXpcTransport {
             );
         }
 
-        let sem = unsafe { dispatch_semaphore_create(0) };
-        let result_slot: Arc<Mutex<Option<Result<BrokerWireResponse, TransportError>>>> =
-            Arc::new(Mutex::new(None));
-        let slot_for_block = Arc::clone(&result_slot);
-        let sem_addr = sem as usize;
+        let waiter: ReplyWaiter = Arc::new((Mutex::new(None), Condvar::new()));
+        let waiter_for_block = Arc::clone(&waiter);
 
         let reply_block: RcBlock<dyn Fn(XpcObject)> = RcBlock::new(move |reply: XpcObject| {
             let outcome = unsafe { parse_xpc_reply(reply) };
-            if let Ok(mut guard) = slot_for_block.lock() {
+            let (lock, cvar) = &*waiter_for_block;
+            if let Ok(mut guard) = lock.lock() {
                 *guard = Some(outcome);
-            }
-            unsafe {
-                dispatch_semaphore_signal(sem_addr as DispatchSemaphore);
+                cvar.notify_one();
             }
         });
 
@@ -289,84 +365,202 @@ impl BrokerTransport for MacosXpcTransport {
             xpc_connection_send_message_with_reply(
                 conn,
                 msg,
-                self.queue,
+                queue,
                 &*reply_block as *const _ as *const c_void,
             );
             xpc_release(msg);
         }
 
-        let delta_ns = i64::try_from(timeout.as_nanos()).unwrap_or(i64::MAX);
-        let deadline = unsafe { dispatch_time(0, delta_ns) };
-        let timed_out = unsafe { dispatch_semaphore_wait(sem, deadline) } != 0;
-
-        if timed_out {
-            // Cancel the connection so any late reply fires before `sem` is released.
-            self.drop_connection();
-            // Drain the cancellation reply so `reply_block` never touches a freed semaphore.
-            let drain_deadline = unsafe { dispatch_time(0, 500_000_000) };
-            let _ = unsafe { dispatch_semaphore_wait(sem, drain_deadline) };
-            unsafe {
-                dispatch_release(sem);
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &*waiter;
+        let outcome = {
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    self.drop_connection();
+                    return Err(TransportError::Broker(BrokerError::default_for(
+                        BrokerErrorCode::HelperUnresponsive,
+                    )));
+                }
+            };
+            while guard.is_none() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next_guard, wait_res) = match cvar.wait_timeout(guard, remaining) {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        self.drop_connection();
+                        return Err(TransportError::Broker(BrokerError::default_for(
+                            BrokerErrorCode::HelperUnresponsive,
+                        )));
+                    }
+                };
+                guard = next_guard;
+                if wait_res.timed_out() {
+                    break;
+                }
             }
+            guard.take()
+        };
+
+        let Some(outcome) = outcome else {
+            // Drop/cancel the connection immediately; `waiter` is Arc-owned so
+            // any late cancellation reply safely writes and drops with zero stall.
+            self.drop_connection();
             return Err(TransportError::Broker(BrokerError::default_for(
                 BrokerErrorCode::HelperUnresponsive,
             )));
-        }
+        };
 
-        unsafe {
-            dispatch_release(sem);
-        }
-
-        let outcome = result_slot
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
-            .unwrap_or_else(|| {
-                Err(TransportError::Broker(BrokerError::default_for(
-                    BrokerErrorCode::HelperUnresponsive,
-                )))
-            });
-        if matches!(
-            outcome,
+        match &outcome {
+            Ok(BrokerWireResponse::Hello(resp))
+                if request.is_hello() && validate_hello_reply(resp.clone()).is_ok() =>
+            {
+                self.hello_verified = true;
+            }
+            Ok(_) if request.is_hello() => {
+                self.drop_connection();
+            }
             Err(TransportError::Interrupted)
-                | Err(TransportError::Broker(BrokerError {
-                    code: BrokerErrorCode::HelperImpostor
-                        | BrokerErrorCode::HelperOff
-                        | BrokerErrorCode::HelperUnresponsive,
-                    ..
-                }))
-        ) {
-            self.drop_connection();
+            | Err(TransportError::Broker(BrokerError {
+                code:
+                    BrokerErrorCode::HelperImpostor
+                    | BrokerErrorCode::HelperOff
+                    | BrokerErrorCode::HelperUnresponsive,
+                ..
+            })) => {
+                self.drop_connection();
+            }
+            _ => {}
         }
+
         outcome
     }
 
-    fn send_notice_nonblocking(&mut self, notice: &NoticeRequest) {
-        // Never block for a missing Agent on fire-and-forget notices.
-        let Ok(conn) = self.ensure_connection() else {
+    fn is_connection_hello_verified(&self) -> bool {
+        if !self.hello_verified || self.conn.is_none() {
+            return false;
+        }
+        self.conn_state.as_ref().is_none_or(|state| {
+            !state.interrupted.load(Ordering::Acquire) && !state.invalidated.load(Ordering::Acquire)
+        })
+    }
+
+    fn send_notice_nonblocking(&mut self, notice: &NoticeRequest, hello: &HelloRequest) {
+        let Ok(notice_payload) = encode_payload(&BrokerWireRequestRef::Notice(notice)) else {
             return;
         };
-        let wire = BrokerWireRequest::Notice(notice.clone());
-        let Ok(payload) = encode_payload(&wire) else {
-            return;
-        };
-        unsafe {
-            let msg = xpc_dictionary_create(ptr::null(), ptr::null(), 0);
-            if !msg.is_null() {
-                xpc_dictionary_set_data(
-                    msg,
-                    PAYLOAD_KEY.as_ptr(),
-                    payload.as_ptr().cast::<c_void>(),
-                    payload.len(),
-                );
-                xpc_connection_send_message(conn, msg);
-                xpc_release(msg);
+
+        // Fast path: reuse an already hello-verified connection.
+        if self.is_connection_hello_verified()
+            && let Some(conn) = self.conn
+        {
+            unsafe {
+                send_xpc_payload_no_reply(conn, &notice_payload);
             }
+            return;
+        }
+
+        // Cold path: verify Agent via secret-free `hello` asynchronously first,
+        // and send `notice` only from the verified reply callback so a squatter
+        // never receives vault_id / home_digest on an unverified connection.
+        if preflight_mach_service().is_err() {
+            return;
+        }
+        let Ok(queue) = self.ensure_queue() else {
+            return;
+        };
+        let Ok(hello_payload) = encode_payload(&BrokerWireRequestRef::Hello(hello)) else {
+            return;
+        };
+        let Ok((conn, _state)) = Self::create_verified_connection(queue) else {
+            return;
+        };
+        let hello_msg = unsafe { make_xpc_message(&hello_payload) };
+        if hello_msg.is_null() {
+            unsafe {
+                xpc_connection_cancel(conn);
+                xpc_release(conn);
+            }
+            return;
+        }
+
+        let conn_addr = conn as usize;
+        let queue_addr = queue as usize;
+        let reply_block: RcBlock<dyn Fn(XpcObject)> = RcBlock::new(move |reply: XpcObject| {
+            let conn = conn_addr as XpcConnection;
+            let queue = queue_addr as DispatchQueue;
+            let verified = matches!(
+                unsafe { parse_xpc_reply(reply) },
+                Ok(BrokerWireResponse::Hello(ref resp)) if validate_hello_reply(resp.clone()).is_ok()
+            );
+            if verified {
+                let notice_msg = unsafe { make_xpc_message(&notice_payload) };
+                if !notice_msg.is_null() {
+                    let cleanup_conn_addr = conn as usize;
+                    let ack_block: RcBlock<dyn Fn(XpcObject)> = RcBlock::new(move |_| unsafe {
+                        let c = cleanup_conn_addr as XpcConnection;
+                        xpc_connection_cancel(c);
+                        xpc_release(c);
+                    });
+                    unsafe {
+                        xpc_connection_send_message_with_reply(
+                            conn,
+                            notice_msg,
+                            queue,
+                            &*ack_block as *const _ as *const c_void,
+                        );
+                        xpc_release(notice_msg);
+                    }
+                    return;
+                }
+            }
+            unsafe {
+                xpc_connection_cancel(conn);
+                xpc_release(conn);
+            }
+        });
+
+        unsafe {
+            xpc_connection_send_message_with_reply(
+                conn,
+                hello_msg,
+                queue,
+                &*reply_block as *const _ as *const c_void,
+            );
+            xpc_release(hello_msg);
         }
     }
 
     fn reset(&mut self) {
         self.drop_connection();
+    }
+}
+
+unsafe fn make_xpc_message(payload: &[u8]) -> XpcObject {
+    let msg = unsafe { xpc_dictionary_create(ptr::null(), ptr::null(), 0) };
+    if !msg.is_null() {
+        unsafe {
+            xpc_dictionary_set_data(
+                msg,
+                PAYLOAD_KEY.as_ptr(),
+                payload.as_ptr().cast::<c_void>(),
+                payload.len(),
+            );
+        }
+    }
+    msg
+}
+
+unsafe fn send_xpc_payload_no_reply(conn: XpcConnection, payload: &[u8]) {
+    let msg = unsafe { make_xpc_message(payload) };
+    if !msg.is_null() {
+        unsafe {
+            xpc_connection_send_message(conn, msg);
+            xpc_release(msg);
+        }
     }
 }
 

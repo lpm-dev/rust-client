@@ -64,6 +64,7 @@ struct VaultScopeVisitor {
     scope_depth: usize,
     violations: Vec<String>,
     write_all_uses_all_envs: bool,
+    write_all_following_uses_all_envs: bool,
 }
 
 impl<'ast> Visit<'ast> for VaultScopeVisitor {
@@ -89,11 +90,14 @@ impl<'ast> Visit<'ast> for VaultScopeVisitor {
             if callee == "broker::with_operation_scope"
                 || callee.ends_with("::with_operation_scope")
             {
-                if self.in_fn == "write_all_environments_unlocked"
-                    && let Some(Expr::Path(scope_path)) = node.args.iter().nth(1)
+                if let Some(Expr::Path(scope_path)) = node.args.iter().nth(1)
                     && path_tail(&scope_path.path).ends_with("AllProjectEnvironments")
                 {
-                    self.write_all_uses_all_envs = true;
+                    if self.in_fn == "write_all_environments_unlocked" {
+                        self.write_all_uses_all_envs = true;
+                    } else if self.in_fn == "write_all_environments_following_unlocked" {
+                        self.write_all_following_uses_all_envs = true;
+                    }
                 }
                 self.scope_depth += 1;
                 for arg in &node.args {
@@ -103,14 +107,21 @@ impl<'ast> Visit<'ast> for VaultScopeVisitor {
                 return;
             }
 
-            let guarded_backend_call = matches!(
+            let is_non_data_home_helper = matches!(
                 callee.as_str(),
-                "read_run_environment_unlocked"
-                    | "read_all_run_environments_unlocked"
-                    | "keychain::try_read_all_environments_excluding_overrides_unlocked"
-                    | "keychain::try_read_all_environments_with_digest_unlocked"
-                    | "keychain::write_all_environments_unlocked"
+                "keychain::recover_project_transaction_unlocked"
+                    | "keychain::any_project_protected"
+                    | "keychain::has_pending_transaction_affecting_marker"
+                    | "keychain::review_companion_data"
+                    | "keychain::repair_companion_data"
+                    | "keychain::plant_debug_companion_state"
             );
+            let guarded_backend_call = (callee.starts_with("keychain::")
+                && !is_non_data_home_helper)
+                || matches!(
+                    callee.as_str(),
+                    "read_run_environment_unlocked" | "read_all_run_environments_unlocked"
+                );
             if guarded_backend_call && self.scope_depth == 0 {
                 self.violations.push(format!(
                     "unscoped Keychain backend call `{callee}` inside `lpm-vault/src/lib.rs::{}`",
@@ -130,6 +141,7 @@ fn lpm_vault_keychain_reads_and_writes_require_explicit_environment_scope() {
         scope_depth: 0,
         violations: Vec::new(),
         write_all_uses_all_envs: false,
+        write_all_following_uses_all_envs: false,
     };
     visitor.visit_file(&ast);
 
@@ -141,6 +153,10 @@ fn lpm_vault_keychain_reads_and_writes_require_explicit_environment_scope() {
     assert!(
         visitor.write_all_uses_all_envs,
         "`write_all_environments_unlocked` must declare `EnvironmentScope::AllProjectEnvironments`"
+    );
+    assert!(
+        visitor.write_all_following_uses_all_envs,
+        "`write_all_environments_following_unlocked` must declare `EnvironmentScope::AllProjectEnvironments`"
     );
 }
 
@@ -195,6 +211,7 @@ fn macos_keychain_releases_vault_lock_around_blocking_approval_prompts() {
         in_fn: String,
         saw_run_approving_release: bool,
         saw_forward_release: bool,
+        saw_batch_read_release: bool,
     }
     impl<'ast> Visit<'ast> for PromptLockVisitor {
         fn visit_item_fn(&mut self, node: &'ast ItemFn) {
@@ -205,6 +222,14 @@ fn macos_keychain_releases_vault_lock_around_blocking_approval_prompts() {
             visit::visit_item_fn(self, node);
             self.in_fn = prev;
         }
+        fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+            if is_cfg_test_attr(&node.attrs) {
+                return;
+            }
+            let prev = std::mem::replace(&mut self.in_fn, node.sig.ident.to_string());
+            visit::visit_impl_item_fn(self, node);
+            self.in_fn = prev;
+        }
         fn visit_expr_call(&mut self, node: &'ast ExprCall) {
             if let Expr::Path(expr_path) = &*node.func {
                 let callee = path_tail(&expr_path.path);
@@ -213,6 +238,8 @@ fn macos_keychain_releases_vault_lock_around_blocking_approval_prompts() {
                         self.saw_run_approving_release = true;
                     } else if self.in_fn == "run_approving_or_forward" {
                         self.saw_forward_release = true;
+                    } else if self.in_fn == "read_batch_with_access" {
+                        self.saw_batch_read_release = true;
                     }
                 }
             }
@@ -224,6 +251,7 @@ fn macos_keychain_releases_vault_lock_around_blocking_approval_prompts() {
         in_fn: String::new(),
         saw_run_approving_release: false,
         saw_forward_release: false,
+        saw_batch_read_release: false,
     };
     visitor.visit_file(&ast);
     assert!(
@@ -233,6 +261,10 @@ fn macos_keychain_releases_vault_lock_around_blocking_approval_prompts() {
     assert!(
         visitor.saw_forward_release,
         "macos_keychain::run_approving_or_forward must release `.vault-keychain.lock` around fallback `approve_run`"
+    );
+    assert!(
+        visitor.saw_batch_read_release,
+        "macos_keychain::read_batch_with_access must release `.vault-keychain.lock` around fallback `approve_run`"
     );
 }
 

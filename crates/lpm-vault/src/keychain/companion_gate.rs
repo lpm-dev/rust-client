@@ -97,11 +97,23 @@ pub(super) fn authorize(
     vault_id: &str,
     operation: Operation,
 ) -> Result<ProjectGate, String> {
-    crate::companion::authorize(
+    let gate = crate::companion::authorize(
         &mut KeychainCompanion(&mut super::ListedStorage::new(storage)),
         vault_id,
         operation,
-    )
+    )?;
+    let marker_state = match gate.marker() {
+        Some(marker) => match marker.encode() {
+            Ok(bytes) => crate::broker::ExistingMarkerState::Present(bytes),
+            Err(_) => crate::broker::ExistingMarkerState::Unknown,
+        },
+        None => crate::broker::ExistingMarkerState::Absent,
+    };
+    crate::broker::note_current_scope_marker(vault_id, marker_state);
+    if crate::companion::protection::is_protected_marker(gate.marker()) {
+        crate::broker::mark_current_scope_protected();
+    }
+    Ok(gate)
 }
 
 /// The values item's bytes and the personal overrides record, read in one
@@ -113,6 +125,8 @@ pub(super) struct RunRead {
     pub(super) overrides_record: Option<zeroize::Zeroizing<Vec<u8>>>,
     pub(super) protection: crate::EffectiveProtection,
     pub(super) brokered: crate::EffectiveBrokered,
+    pub(super) values_projected: bool,
+    pub(super) cross_class_tainted_keys: std::collections::BTreeSet<(String, String)>,
 }
 
 impl RunRead {
@@ -230,6 +244,91 @@ pub(super) fn read_values_excluding_overrides(
         .transpose()
 }
 
+fn marker_declares_brokered(marker: Option<&crate::companion::marker::Marker>) -> bool {
+    marker.is_some_and(|marker| {
+        marker
+            .feature(crate::companion::protection::PROTECTION_FEATURE)
+            .is_some_and(|entry| {
+                entry
+                    .kinds
+                    .iter()
+                    .any(|kind| kind == crate::companion::protection::BROKERED_KIND)
+            })
+    })
+}
+
+fn evaluate_batched_protection_and_brokered(
+    storage: &mut impl ProjectStorage,
+    vault_id: &str,
+    gate: &ProjectGate,
+    values_access: Option<ClaimedAccess>,
+    prot_read: Option<(Vec<u8>, ClaimedAccess)>,
+    brokered_read: Option<Option<(Vec<u8>, ClaimedAccess)>>,
+) -> Result<(crate::EffectiveProtection, crate::EffectiveBrokered), String> {
+    let prot_account = record_account(
+        crate::companion::protection::PROTECTION_KIND,
+        vault_id,
+        None,
+    );
+    let prot_record = match prot_read {
+        None => None,
+        Some((bytes, access)) => {
+            let bytes = zeroize::Zeroizing::new(bytes);
+            match access {
+                ClaimedAccess::Contradictory => {
+                    return Err(damaged(Damage::Access(CONTRADICTORY_PROTECTION.to_owned())));
+                }
+                ClaimedAccess::Automatic
+                    if values_access == Some(ClaimedAccess::RequireApproval) =>
+                {
+                    match_values_approval(storage, vault_id, &prot_account)?;
+                }
+                ClaimedAccess::Automatic | ClaimedAccess::RequireApproval => {}
+            }
+            Some(bytes)
+        }
+    };
+    let protection = crate::companion::protection::evaluate(
+        vault_id,
+        gate,
+        prot_record.as_ref().map(|bytes| bytes.as_slice()),
+    );
+
+    let brokered_account =
+        record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
+    let brokered = match brokered_read {
+        None => {
+            // Marker did not declare brokered: check non-interactively that no
+            // unlisted brokered record exists.
+            match storage.entry_exists_non_interactive(&brokered_account) {
+                Ok(false) => crate::EffectiveBrokered::None,
+                Ok(true) => crate::EffectiveBrokered::FailClosed {
+                    reason: "unlisted brokered record present without a protecting marker"
+                        .to_owned(),
+                },
+                Err(reason) => crate::EffectiveBrokered::FailClosed { reason },
+            }
+        }
+        Some(None) => crate::EffectiveBrokered::None,
+        Some(Some((bytes, access))) => {
+            let bytes = zeroize::Zeroizing::new(bytes);
+            if access == ClaimedAccess::Contradictory {
+                crate::EffectiveBrokered::FailClosed {
+                    reason: "brokered mirror approval attributes contradict each other".to_owned(),
+                }
+            } else if access == ClaimedAccess::Automatic
+                && values_access == Some(ClaimedAccess::RequireApproval)
+                && let Err(reason) = match_values_approval(storage, vault_id, &brokered_account)
+            {
+                crate::EffectiveBrokered::FailClosed { reason }
+            } else {
+                crate::companion::protection::evaluate_brokered(Some(bytes.as_slice()))
+            }
+        }
+    };
+    Ok((protection, brokered))
+}
+
 pub(super) fn read_values_excluding_overrides_with_protection(
     storage: &mut impl ProjectStorage,
     vault_id: &str,
@@ -242,13 +341,76 @@ pub(super) fn read_values_excluding_overrides_with_protection(
     String,
 > {
     let gate = authorize(storage, vault_id, Operation::ReadExcludingOverrides)?;
-    if crate::companion::protection::is_protected_marker(gate.marker()) {
-        crate::broker::mark_current_scope_protected();
+    let is_protected = crate::companion::protection::is_protected_marker(gate.marker());
+    if !is_protected {
+        let values = read_values(storage, vault_id)?;
+        let values_access = values.as_ref().map(|(_, access)| *access);
+        if let Some(access) = values_access {
+            crate::broker::note_current_scope_values_approval(
+                vault_id,
+                access == ClaimedAccess::RequireApproval,
+            );
+        }
+        let (protection, brokered) =
+            read_keychain_protection_and_brokered(storage, vault_id, &gate, values_access)?;
+        let text = values
+            .map(|(mut bytes, _)| {
+                crate::zeroizing_text(std::mem::take(&mut *bytes))
+                    .map_err(|_| "vault keychain data is not UTF-8".to_owned())
+            })
+            .transpose()?;
+        return Ok((text, protection, brokered));
     }
-    let values = read_values(storage, vault_id)?;
+
+    // Protected project: read values, protection, and (if declared) brokered
+    // in a single batched call so approval-On and locked-screen reads cost one
+    // broker round trip.
+    let prot_account = record_account(
+        crate::companion::protection::PROTECTION_KIND,
+        vault_id,
+        None,
+    );
+    let declares_brokered = marker_declares_brokered(gate.marker());
+    let brokered_account =
+        record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
+    let mut accounts: Vec<&str> = Vec::with_capacity(3);
+    accounts.push(vault_id);
+    accounts.push(&prot_account);
+    if declares_brokered {
+        accounts.push(&brokered_account);
+    }
+    let mut results = storage.read_batch_with_access(&accounts)?.into_iter();
+    let values_raw = results.next().unwrap_or(None);
+    let prot_raw = results.next().unwrap_or(None);
+    let brokered_raw = if declares_brokered {
+        Some(results.next().unwrap_or(None))
+    } else {
+        None
+    };
+
+    let values = match values_raw {
+        None => None,
+        Some((bytes, access)) => {
+            let bytes = zeroize::Zeroizing::new(bytes);
+            if access == ClaimedAccess::Contradictory {
+                return Err(damaged(Damage::Access(CONTRADICTORY_VALUES.to_owned())));
+            }
+            crate::broker::note_current_scope_values_approval(
+                vault_id,
+                access == ClaimedAccess::RequireApproval,
+            );
+            Some((bytes, access))
+        }
+    };
     let values_access = values.as_ref().map(|(_, access)| *access);
-    let (protection, brokered) =
-        read_keychain_protection_and_brokered(storage, vault_id, &gate, values_access)?;
+    let (protection, brokered) = evaluate_batched_protection_and_brokered(
+        storage,
+        vault_id,
+        &gate,
+        values_access,
+        prot_raw,
+        brokered_raw,
+    )?;
     let text = values
         .map(|(mut bytes, _)| {
             crate::zeroizing_text(std::mem::take(&mut *bytes))
@@ -473,22 +635,85 @@ pub(super) fn read_for_run(
     vault_id: &str,
 ) -> Result<RunRead, String> {
     let gate = authorize(storage, vault_id, Operation::ReadApplyingOverrides)?;
-    if crate::companion::protection::is_protected_marker(gate.marker()) {
-        crate::broker::mark_current_scope_protected();
+    let is_protected = crate::companion::protection::is_protected_marker(gate.marker());
+    let overrides_account = record_account(OVERRIDES_KIND, vault_id, None);
+    let prot_account = record_account(
+        crate::companion::protection::PROTECTION_KIND,
+        vault_id,
+        None,
+    );
+    let declares_brokered = is_protected && marker_declares_brokered(gate.marker());
+    let brokered_account =
+        record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
+
+    // Batch values + overrides (+ protection + brokered when protected) into
+    // one broker round trip when approval is On or the screen is locked.
+    let mut accounts: Vec<&str> = Vec::with_capacity(4);
+    accounts.push(vault_id);
+    accounts.push(&overrides_account);
+    if is_protected {
+        accounts.push(&prot_account);
+        if declares_brokered {
+            accounts.push(&brokered_account);
+        }
     }
-    let Some((values, values_access)) = read_values(storage, vault_id)? else {
-        let (protection, brokered) =
-            read_keychain_protection_and_brokered(storage, vault_id, &gate, None)?;
+
+    let mut results = storage.read_batch_with_access(&accounts)?.into_iter();
+    let values_raw = results.next().unwrap_or(None);
+    let overrides_raw = results.next().unwrap_or(None);
+    let prot_raw = if is_protected {
+        results.next().unwrap_or(None)
+    } else {
+        None
+    };
+    let brokered_raw = if declares_brokered {
+        Some(results.next().unwrap_or(None))
+    } else {
+        None
+    };
+    let (values_projected, cross_class_tainted_keys) =
+        crate::broker::take_current_scope_values_projection();
+
+    let values = match values_raw {
+        None => None,
+        Some((bytes, access)) => {
+            let bytes = zeroize::Zeroizing::new(bytes);
+            if access == ClaimedAccess::Contradictory {
+                return Err(damaged(Damage::Access(CONTRADICTORY_VALUES.to_owned())));
+            }
+            crate::broker::note_current_scope_values_approval(
+                vault_id,
+                access == ClaimedAccess::RequireApproval,
+            );
+            Some((bytes, access))
+        }
+    };
+
+    let Some((values, values_access)) = values else {
+        let (protection, brokered) = if is_protected {
+            evaluate_batched_protection_and_brokered(
+                storage,
+                vault_id,
+                &gate,
+                None,
+                prot_raw,
+                brokered_raw,
+            )?
+        } else {
+            read_keychain_protection_and_brokered(storage, vault_id, &gate, None)?
+        };
         return Ok(RunRead {
             values: None,
             gate,
             overrides_record: None,
             protection,
             brokered,
+            values_projected,
+            cross_class_tainted_keys,
         });
     };
-    let account = record_account(OVERRIDES_KIND, vault_id, None);
-    let record = match storage.read_with_access(&account)? {
+
+    let record = match overrides_raw {
         None => None,
         Some((bytes, access)) => {
             let bytes = zeroize::Zeroizing::new(bytes);
@@ -499,21 +724,33 @@ pub(super) fn read_for_run(
                 // expose nothing more; it's strengthened before they're used,
                 // and a failure returns none of them.
                 ClaimedAccess::Automatic if values_access == ClaimedAccess::RequireApproval => {
-                    match_values_approval(storage, vault_id, &account)?;
+                    match_values_approval(storage, vault_id, &overrides_account)?;
                 }
                 ClaimedAccess::Automatic | ClaimedAccess::RequireApproval => {}
             }
             Some(bytes)
         }
     };
-    let (protection, brokered) =
-        read_keychain_protection_and_brokered(storage, vault_id, &gate, Some(values_access))?;
+    let (protection, brokered) = if is_protected {
+        evaluate_batched_protection_and_brokered(
+            storage,
+            vault_id,
+            &gate,
+            Some(values_access),
+            prot_raw,
+            brokered_raw,
+        )?
+    } else {
+        read_keychain_protection_and_brokered(storage, vault_id, &gate, Some(values_access))?
+    };
     Ok(RunRead {
         values: Some(values),
         gate,
         overrides_record: record,
         protection,
         brokered,
+        values_projected,
+        cross_class_tainted_keys,
     })
 }
 

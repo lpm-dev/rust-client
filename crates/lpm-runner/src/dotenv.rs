@@ -1317,10 +1317,21 @@ fn classify_run_environment(
     let mut public_candidates: Vec<(&str, &str)> = Vec::new();
 
     // Classify current environment's Vault values against the environment they
-    // actually came from (`default` on fallback).
+    // actually came from (`default` on fallback). Keys reported as tainted by
+    // an excluded environment class during broker projection stay hidden even
+    // when marked public in the protection record.
     for (key, value) in &raw.values {
         let forced = is_forced_secret(key);
-        if forced || !raw.protection.is_key_public(&raw.values_environment, key) {
+        let cross_class_tainted =
+            raw.cross_class_tainted_keys
+                .iter()
+                .any(|(env_name, tainted_key)| {
+                    env_name == &raw.values_environment && tainted_key == key
+                });
+        if forced
+            || cross_class_tainted
+            || !raw.protection.is_key_public(&raw.values_environment, key)
+        {
             hidden_keys.insert(key.clone());
             current_inputs.push(if forced {
                 lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
@@ -1549,6 +1560,8 @@ pub fn classify_protected_env(
         has_brokered_credentials: false,
         other_env_values: HashMap::new(),
         other_env_overrides: std::collections::BTreeMap::new(),
+        values_projected: false,
+        cross_class_tainted_keys: std::collections::BTreeSet::new(),
     };
     classify_run_environment(environment, &raw, schema, true)
 }
@@ -3534,6 +3547,8 @@ mod tests {
                 HashMap::from([("PROD_API_KEY".into(), "prod-only-secret-7766".into())]),
             )]),
             other_env_overrides: std::collections::BTreeMap::new(),
+            values_projected: false,
+            cross_class_tainted_keys: std::collections::BTreeSet::new(),
         };
 
         let classified = classify_run_environment("staging", &raw, None, true);
@@ -3588,6 +3603,8 @@ mod tests {
             has_brokered_credentials: false,
             other_env_values: HashMap::new(),
             other_env_overrides: std::collections::BTreeMap::new(),
+            values_projected: false,
+            cross_class_tainted_keys: std::collections::BTreeSet::new(),
         };
 
         let classified = classify_run_environment("default", &raw, None, true);
@@ -3595,6 +3612,42 @@ mod tests {
         assert!(
             !classified.hidden_keys.contains("NEXT_PUBLIC_API_URL"),
             "public URL sharing only a prefix with a hidden URL must not be tainted"
+        );
+    }
+
+    #[test]
+    fn classify_run_environment_masks_public_key_flagged_by_broker_cross_class_taint() {
+        let mut record = lpm_vault::ProtectionRecord::empty("proj");
+        record.public.insert(
+            "default".into(),
+            std::collections::BTreeSet::from(["PUBLIC_MIRROR".into()]),
+        );
+        let raw = lpm_vault::RunEnvironment {
+            values: HashMap::from([("PUBLIC_MIRROR".into(), "leaked_prod_secret_445566".into())]),
+            values_environment: "default".into(),
+            overrides: PersonalOverrides::default(),
+            overrides_identity: None,
+            protection: lpm_vault::EffectiveProtection::Protected(record),
+            brokered: lpm_vault::EffectiveBrokered::None,
+            has_brokered_credentials: false,
+            other_env_values: HashMap::new(),
+            other_env_overrides: std::collections::BTreeMap::new(),
+            values_projected: true,
+            cross_class_tainted_keys: std::collections::BTreeSet::from([(
+                "default".into(),
+                "PUBLIC_MIRROR".into(),
+            )]),
+        };
+
+        let classified = classify_run_environment("default", &raw, None, true);
+        assert!(
+            classified.hidden_keys.contains("PUBLIC_MIRROR"),
+            "broker cross-class taint must hide public dev key even when production values were omitted by projection"
+        );
+        let patterns = classified.pattern_set.expect("pattern set");
+        assert_eq!(
+            lpm_common::secret_mask::mask_str(&patterns, "val=leaked_prod_secret_445566"),
+            "val=[hidden:PUBLIC_MIRROR]"
         );
     }
 
@@ -3634,6 +3687,8 @@ mod tests {
             has_brokered_credentials: true,
             other_env_values: HashMap::new(),
             other_env_overrides: std::collections::BTreeMap::new(),
+            values_projected: false,
+            cross_class_tainted_keys: std::collections::BTreeSet::new(),
         };
         let mut config: crate::lpm_json::LpmJsonConfig =
             serde_json::from_value(serde_json::json!({

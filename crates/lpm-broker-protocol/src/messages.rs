@@ -443,6 +443,17 @@ pub enum TypedKeychainResult {
         data: Option<Zeroizing<Vec<u8>>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         access: Option<KeychainAccessClass>,
+        /// True when the values blob was projected to a subset of the project's
+        /// stored environments (for example, production omitted under a
+        /// development-only approval window). Callers MUST NOT merge and write
+        /// back a projected values blob.
+        #[serde(default, skip_serializing_if = "is_false")]
+        projected: bool,
+        /// `(environment, key)` pairs present in the returned projected blob
+        /// whose values contain a hidden secret from an environment excluded by
+        /// projection. Carries names only — never any excluded secret bytes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cross_class_tainted_keys: Vec<(String, String)>,
     },
     Attributes {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -459,13 +470,25 @@ pub enum TypedKeychainResult {
     },
 }
 
+#[inline]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl fmt::Debug for TypedKeychainResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Data { data, access } => f
+            Self::Data {
+                data,
+                access,
+                projected,
+                cross_class_tainted_keys,
+            } => f
                 .debug_struct("Data")
                 .field("data_len", &data.as_ref().map(|d| d.len()))
                 .field("access", access)
+                .field("projected", projected)
+                .field("cross_class_tainted_count", &cross_class_tainted_keys.len())
                 .finish(),
             Self::Attributes { access } => f
                 .debug_struct("Attributes")
@@ -547,6 +570,40 @@ pub enum BrokerWireRequest {
     Hello(HelloRequest),
     KeychainBatch(KeychainBatchRequest),
     Notice(NoticeRequest),
+}
+
+/// Borrowed view of [`BrokerWireRequest`] for zero-clone serialization.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BrokerWireRequestRef<'a> {
+    Hello(&'a HelloRequest),
+    KeychainBatch(&'a KeychainBatchRequest),
+    Notice(&'a NoticeRequest),
+}
+
+impl BrokerWireRequestRef<'_> {
+    #[inline]
+    pub const fn is_hello(self) -> bool {
+        matches!(self, Self::Hello(_))
+    }
+
+    pub fn to_owned_request(self) -> BrokerWireRequest {
+        match self {
+            Self::Hello(h) => BrokerWireRequest::Hello(h.clone()),
+            Self::KeychainBatch(b) => BrokerWireRequest::KeychainBatch(b.clone()),
+            Self::Notice(n) => BrokerWireRequest::Notice(n.clone()),
+        }
+    }
+}
+
+impl<'a> From<&'a BrokerWireRequest> for BrokerWireRequestRef<'a> {
+    fn from(value: &'a BrokerWireRequest) -> Self {
+        match value {
+            BrokerWireRequest::Hello(h) => Self::Hello(h),
+            BrokerWireRequest::KeychainBatch(b) => Self::KeychainBatch(b),
+            BrokerWireRequest::Notice(n) => Self::Notice(n),
+        }
+    }
 }
 
 /// Top-level wire response returned by the Agent.
@@ -677,6 +734,11 @@ pub struct BrokerError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_secs: Option<u64>,
+    /// True when a mutating request may already have been applied by the Agent
+    /// before a transport timeout or disconnect; prevents falling back to a
+    /// duplicate direct write without replay protection.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub outcome_unknown: bool,
 }
 
 impl BrokerError {
@@ -685,6 +747,7 @@ impl BrokerError {
             code,
             message: message.into(),
             retry_after_secs: None,
+            outcome_unknown: false,
         }
     }
 
@@ -692,25 +755,71 @@ impl BrokerError {
         Self::new(code, code.default_message())
     }
 
+    pub fn mutation_outcome_unknown(message: impl Into<String>) -> Self {
+        Self {
+            code: BrokerErrorCode::HelperUnresponsive,
+            message: message.into(),
+            retry_after_secs: None,
+            outcome_unknown: true,
+        }
+    }
+
     pub fn with_retry_after(mut self, secs: u64) -> Self {
         self.retry_after_secs = Some(secs);
         self
     }
+
+    #[inline]
+    pub const fn allows_direct_fallback(&self) -> bool {
+        !self.outcome_unknown && self.code.allows_direct_fallback()
+    }
 }
 
-/// Encodes a serializable broker message into a bounded JSON byte buffer.
-pub fn encode_payload<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, String> {
-    let bytes = Zeroizing::new(
-        serde_json::to_vec(value)
-            .map_err(|err| format!("failed to encode broker message: {err}"))?,
-    );
-    if bytes.len() > MAX_MESSAGE_BYTES {
-        return Err(format!(
-            "encoded broker message ({} bytes) exceeds limit ({MAX_MESSAGE_BYTES} bytes)",
-            bytes.len()
-        ));
+struct BoundedZeroizingWriter {
+    buf: Zeroizing<Vec<u8>>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedZeroizingWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Zeroizing::new(Vec::with_capacity(512.min(limit))),
+            limit,
+            exceeded: false,
+        }
     }
-    Ok(bytes)
+}
+
+impl Write for BoundedZeroizingWriter {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(chunk.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "broker message exceeds limit",
+            ));
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Encodes a serializable broker message into a bounded, zeroizing JSON byte
+/// buffer without ever growing past [`MAX_MESSAGE_BYTES`].
+pub fn encode_payload<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut writer = BoundedZeroizingWriter::new(MAX_MESSAGE_BYTES);
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => Ok(writer.buf),
+        Err(_) if writer.exceeded => Err(format!(
+            "encoded broker message exceeds limit ({MAX_MESSAGE_BYTES} bytes)"
+        )),
+        Err(err) => Err(format!("failed to encode broker message: {err}")),
+    }
 }
 
 /// Decodes a bounded JSON byte buffer into a broker message.
@@ -742,7 +851,7 @@ pub fn encode_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<
 }
 
 /// Reads a 4-byte big-endian length-prefixed frame from `reader` with strict
-/// [`MAX_MESSAGE_BYTES`] enforcement before allocation.
+/// [`MAX_MESSAGE_BYTES`] enforcement and bounded initial allocation.
 pub fn decode_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> Result<T, String> {
     let mut header = [0u8; 4];
     reader
@@ -754,14 +863,22 @@ pub fn decode_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> Res
             "broker frame length {len} outside 1..={MAX_MESSAGE_BYTES}"
         ));
     }
-    let mut payload = Zeroizing::new(vec![0u8; len]);
-    reader
-        .read_exact(&mut payload)
+    let mut payload = Zeroizing::new(Vec::with_capacity(len.min(64 * 1024)));
+    let read = reader
+        .take(len as u64)
+        .read_to_end(&mut payload)
         .map_err(|err| format!("failed to read broker frame payload: {err}"))?;
+    if read != len {
+        return Err(format!(
+            "failed to fill whole buffer: expected {len} bytes, got {read}"
+        ));
+    }
     decode_payload(&payload)
 }
 
 mod zeroizing_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
     use serde::{Deserialize, Deserializer, Serializer};
     use zeroize::Zeroizing;
 
@@ -769,18 +886,28 @@ mod zeroizing_bytes {
         value: &Zeroizing<Vec<u8>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(value.as_slice())
+        let mut encoded = Zeroizing::new(String::with_capacity(value.len().div_ceil(3) * 4));
+        STANDARD.encode_string(value.as_slice(), &mut encoded);
+        serializer.serialize_str(&encoded)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Zeroizing<Vec<u8>>, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
-        Ok(Zeroizing::new(bytes))
+        let encoded = Zeroizing::new(String::deserialize(deserializer)?);
+        let mut out = Zeroizing::new(Vec::with_capacity(base64::decoded_len_estimate(
+            encoded.len(),
+        )));
+        STANDARD
+            .decode_vec(encoded.as_bytes(), &mut out)
+            .map_err(serde::de::Error::custom)?;
+        Ok(out)
     }
 }
 
 mod opt_zeroizing_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
     use serde::{Deserialize, Deserializer, Serializer};
     use zeroize::Zeroizing;
 
@@ -789,7 +916,12 @@ mod opt_zeroizing_bytes {
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         match value {
-            Some(bytes) => serializer.serialize_some(bytes.as_slice()),
+            Some(bytes) => {
+                let mut encoded =
+                    Zeroizing::new(String::with_capacity(bytes.len().div_ceil(3) * 4));
+                STANDARD.encode_string(bytes.as_slice(), &mut encoded);
+                serializer.serialize_some(encoded.as_str())
+            }
             None => serializer.serialize_none(),
         }
     }
@@ -797,8 +929,16 @@ mod opt_zeroizing_bytes {
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, D::Error> {
-        let opt = Option::<Vec<u8>>::deserialize(deserializer)?;
-        Ok(opt.map(Zeroizing::new))
+        let Some(encoded) = Option::<String>::deserialize(deserializer)?.map(Zeroizing::new) else {
+            return Ok(None);
+        };
+        let mut out = Zeroizing::new(Vec::with_capacity(base64::decoded_len_estimate(
+            encoded.len(),
+        )));
+        STANDARD
+            .decode_vec(encoded.as_bytes(), &mut out)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Some(out))
     }
 }
 
@@ -822,10 +962,43 @@ mod tests {
         let res = TypedKeychainResult::Data {
             data: Some(Zeroizing::new(b"ANOTHER_SECRET_999".to_vec())),
             access: Some(KeychainAccessClass::RequireApproval),
+            projected: true,
+            cross_class_tainted_keys: vec![("default".to_owned(), "LEAKED".to_owned())],
         };
         let rendered_res = format!("{res:?}");
         assert!(!rendered_res.contains("ANOTHER_SECRET_999"));
         assert!(rendered_res.contains("data_len: Some(18)"));
+        assert!(rendered_res.contains("projected: true"));
+    }
+
+    #[test]
+    fn base64_wire_encoding_stays_compact_and_enforces_max_message_bytes() {
+        let blob = vec![b'a'; 12_000];
+        let op = TypedKeychainOp::Update {
+            operation_id: OperationId::new("op-compact").unwrap(),
+            account: "proj-1".to_owned(),
+            data: Zeroizing::new(blob),
+            access: WriteAccessIntent::RequireApproval,
+            environments: EnvironmentScope::AllProjectEnvironments,
+        };
+        let encoded = encode_payload(&op).expect("encode");
+        assert!(
+            encoded.len() < 17_000,
+            "base64 payload should be ~1.33x, got {} bytes",
+            encoded.len()
+        );
+        let decoded: TypedKeychainOp = decode_payload(&encoded).expect("decode");
+        assert_eq!(decoded, op);
+
+        let oversized = TypedKeychainOp::Update {
+            operation_id: OperationId::new("op-huge").unwrap(),
+            account: "proj-1".to_owned(),
+            data: Zeroizing::new(vec![b'x'; MAX_MESSAGE_BYTES]),
+            access: WriteAccessIntent::RequireApproval,
+            environments: EnvironmentScope::AllProjectEnvironments,
+        };
+        let err = encode_payload(&oversized).expect_err("oversized payload must abort");
+        assert!(err.contains("exceeds limit"));
     }
 
     #[test]

@@ -11,10 +11,10 @@
 use std::time::Duration;
 
 use lpm_broker_protocol::{
-    AccountScopeContext, BrokerError, BrokerErrorCode, BrokerWireRequest, BrokerWireResponse,
+    AccountScopeContext, BrokerError, BrokerErrorCode, BrokerWireRequestRef, BrokerWireResponse,
     HELLO_AFTER_INTERRUPT_TIMEOUT_MS, HELLO_INITIAL_TIMEOUT_MS, HelloRequest, HelloResponse,
     KeychainBatchRequest, KeychainBatchResponse, MIN_SUPPORTED_AGENT_PROTOCOL, NoticeRequest,
-    OperationPolicyViolation, PROTOCOL_VERSION, validate_batch_request,
+    OperationPolicyViolation, PROTOCOL_VERSION, TypedKeychainOp, validate_batch_request,
 };
 
 #[cfg(target_os = "macos")]
@@ -45,15 +45,24 @@ pub enum TransportError {
 /// Synchronous transport backing [`BrokerClient`].
 pub trait BrokerTransport: Send {
     /// Sends `request` and waits up to `timeout` for a single reply.
+    ///
+    /// Implementations MUST bind `hello` verification to each individual
+    /// underlying connection and refuse any non-`Hello` request until that
+    /// exact connection has completed a verified `Hello`.
     fn round_trip(
         &mut self,
-        request: &BrokerWireRequest,
+        request: BrokerWireRequestRef<'_>,
         timeout: Duration,
     ) -> Result<BrokerWireResponse, TransportError>;
 
+    /// Returns whether the transport currently holds a live connection that
+    /// has already completed a verified `Hello` handshake.
+    fn is_connection_hello_verified(&self) -> bool;
+
     /// Sends a fire-and-forget secret-free notice without waiting for a reply.
-    /// Must never block for longer than a non-blocking IPC enqueue.
-    fn send_notice_nonblocking(&mut self, notice: &NoticeRequest);
+    /// Must verify `hello` on any new connection before sending `notice`, and
+    /// must never block a CLI run.
+    fn send_notice_nonblocking(&mut self, notice: &NoticeRequest, hello: &HelloRequest);
 
     /// Tears down and resets the underlying connection after an interruption.
     fn reset(&mut self);
@@ -67,7 +76,7 @@ struct DormantTransport;
 impl BrokerTransport for DormantTransport {
     fn round_trip(
         &mut self,
-        _request: &BrokerWireRequest,
+        _request: BrokerWireRequestRef<'_>,
         _timeout: Duration,
     ) -> Result<BrokerWireResponse, TransportError> {
         Err(TransportError::Broker(BrokerError::default_for(
@@ -75,7 +84,11 @@ impl BrokerTransport for DormantTransport {
         )))
     }
 
-    fn send_notice_nonblocking(&mut self, _notice: &NoticeRequest) {}
+    fn is_connection_hello_verified(&self) -> bool {
+        false
+    }
+
+    fn send_notice_nonblocking(&mut self, _notice: &NoticeRequest, _hello: &HelloRequest) {}
 
     fn reset(&mut self) {}
 }
@@ -179,17 +192,33 @@ impl BrokerClient {
         self
     }
 
-    /// Returns the cached verified [`HelloResponse`] if `hello` already succeeded.
-    #[inline]
-    pub fn cached_hello(&self) -> Option<&HelloResponse> {
-        self.hello.as_ref()
+    /// Overrides the batch request timeout (useful in tests).
+    #[cfg(any(test, feature = "acceptance-test-hooks"))]
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
     }
 
-    /// Sends a secret-free `hello` handshake and validates version floors.
+    /// Returns the cached verified [`HelloResponse`] if the active connection
+    /// is still verified.
+    #[inline]
+    pub fn cached_hello(&self) -> Option<&HelloResponse> {
+        if self.transport.is_connection_hello_verified() {
+            self.hello.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Sends a secret-free `hello` handshake on the current connection and
+    /// validates version floors.
     ///
     /// Retries once with the 12 s post-interrupt deadline if the Agent was
     /// interrupted mid-handshake.
     pub fn ensure_hello(&mut self) -> Result<&HelloResponse, BrokerError> {
+        if !self.transport.is_connection_hello_verified() {
+            self.hello = None;
+        }
         if self.hello.is_none() {
             let response = self.send_hello(self.initial_hello_timeout)?;
             self.hello = Some(response);
@@ -198,24 +227,34 @@ impl BrokerClient {
     }
 
     fn send_hello(&mut self, timeout: Duration) -> Result<HelloResponse, BrokerError> {
-        let req = BrokerWireRequest::Hello(HelloRequest::current(self.client_version.clone()));
-        match self.transport.round_trip(&req, timeout) {
+        let hello_req = HelloRequest::current(self.client_version.clone());
+        let req = BrokerWireRequestRef::Hello(&hello_req);
+        match self.transport.round_trip(req, timeout) {
             Ok(BrokerWireResponse::Hello(resp)) => validate_hello_reply(resp),
-            Ok(_) => Err(BrokerError::new(
-                BrokerErrorCode::HelperIncompatible,
-                "LPM Vault helper returned an unexpected reply to hello",
-            )),
+            Ok(_) => {
+                self.transport.reset();
+                Err(BrokerError::new(
+                    BrokerErrorCode::HelperIncompatible,
+                    "LPM Vault helper returned an unexpected reply to hello",
+                ))
+            }
             Err(TransportError::Interrupted) => {
                 self.transport.reset();
-                match self.transport.round_trip(&req, self.retry_hello_timeout) {
+                match self.transport.round_trip(req, self.retry_hello_timeout) {
                     Ok(BrokerWireResponse::Hello(resp)) => validate_hello_reply(resp),
-                    Ok(_) => Err(BrokerError::new(
-                        BrokerErrorCode::HelperIncompatible,
-                        "LPM Vault helper returned an unexpected reply to hello",
-                    )),
-                    Err(TransportError::Interrupted) => Err(BrokerError::default_for(
-                        BrokerErrorCode::HelperUnresponsive,
-                    )),
+                    Ok(_) => {
+                        self.transport.reset();
+                        Err(BrokerError::new(
+                            BrokerErrorCode::HelperIncompatible,
+                            "LPM Vault helper returned an unexpected reply to hello",
+                        ))
+                    }
+                    Err(TransportError::Interrupted) => {
+                        self.transport.reset();
+                        Err(BrokerError::default_for(
+                            BrokerErrorCode::HelperUnresponsive,
+                        ))
+                    }
                     Err(TransportError::Broker(err)) => Err(err),
                 }
             }
@@ -223,18 +262,27 @@ impl BrokerClient {
         }
     }
 
-    /// Executes a batched typed Keychain request after enforcing `hello` and
-    /// pre-flight allowlist / vault-scope validation.
+    /// Executes a batched typed Keychain request after enforcing a verified
+    /// `hello` on the active connection and pre-flight allowlist / vault-scope
+    /// validation.
+    ///
+    /// `hello` runs BEFORE local policy validation so absent or inactive
+    /// helpers remain dormant (`HelperOff` -> direct fallback) instead of
+    /// producing terminal broker errors.
     ///
     /// If the connection is interrupted mid-batch, re-runs `hello` once (12 s
     /// deadline) and replays the exact same batch with identical `OperationId`s.
+    /// If a mutating batch has an unknown outcome (timeout or second
+    /// interruption after send), returns a terminal `outcome_unknown` error
+    /// that never falls back to an unguarded direct retry.
     pub fn execute_batch(
         &mut self,
         request: &KeychainBatchRequest,
         scope_ctx: &AccountScopeContext,
     ) -> Result<KeychainBatchResponse, BrokerError> {
-        validate_batch_request(request, scope_ctx).map_err(map_policy_violation)?;
         let hello = self.ensure_hello()?.clone();
+        validate_batch_request(request, scope_ctx).map_err(map_policy_violation)?;
+
         if !hello.capabilities.keychain_proxy {
             return Err(BrokerError::new(
                 BrokerErrorCode::HelperIncompatible,
@@ -247,19 +295,41 @@ impl BrokerClient {
             return Err(BrokerError::default_for(BrokerErrorCode::MacLocked));
         }
 
-        let wire = BrokerWireRequest::KeychainBatch(request.clone());
-        match self.transport.round_trip(&wire, self.request_timeout) {
+        let has_mutation = request.operations.iter().any(TypedKeychainOp::is_mutating);
+        let wire = BrokerWireRequestRef::KeychainBatch(request);
+        match self.transport.round_trip(wire, self.request_timeout) {
             Ok(BrokerWireResponse::KeychainBatch(resp)) => finish_batch_response(resp, request),
-            Ok(_) => Err(BrokerError::new(
-                BrokerErrorCode::HelperIncompatible,
-                "LPM Vault helper returned an unexpected reply to keychain batch",
-            )),
+            Ok(_) => {
+                self.hello = None;
+                self.transport.reset();
+                Err(if has_mutation {
+                    BrokerError::mutation_outcome_unknown(
+                        "LPM Vault helper returned an unexpected reply after a write was sent; verify project state before retrying",
+                    )
+                } else {
+                    BrokerError::new(
+                        BrokerErrorCode::HelperIncompatible,
+                        "LPM Vault helper returned an unexpected reply to keychain batch",
+                    )
+                })
+            }
             Err(TransportError::Interrupted) => {
                 // Re-establish via secret-free hello (12 s deadline) and retry
                 // once with the exact same OperationIds for replay safety.
                 self.hello = None;
                 self.transport.reset();
-                let resp = self.send_hello_strict(self.retry_hello_timeout)?;
+                let resp = match self.send_hello_strict(self.retry_hello_timeout) {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        return Err(if has_mutation && err.allows_direct_fallback() {
+                            BrokerError::mutation_outcome_unknown(format!(
+                                "LPM Vault helper disconnected while a write was in flight and could not be reached to confirm completion ({err}); verify project state before retrying"
+                            ))
+                        } else {
+                            err
+                        });
+                    }
+                };
                 if !resp.capabilities.keychain_proxy {
                     return Err(BrokerError::new(
                         BrokerErrorCode::HelperIncompatible,
@@ -267,47 +337,93 @@ impl BrokerClient {
                     ));
                 }
                 self.hello = Some(resp);
-                match self.transport.round_trip(&wire, self.request_timeout) {
+                match self.transport.round_trip(wire, self.request_timeout) {
                     Ok(BrokerWireResponse::KeychainBatch(batch_resp)) => {
                         finish_batch_response(batch_resp, request)
                     }
-                    Ok(_) => Err(BrokerError::new(
-                        BrokerErrorCode::HelperIncompatible,
-                        "LPM Vault helper returned an unexpected reply to keychain batch",
-                    )),
-                    Err(TransportError::Interrupted) => Err(BrokerError::default_for(
-                        BrokerErrorCode::HelperUnresponsive,
-                    )),
-                    Err(TransportError::Broker(err)) => Err(err),
+                    Ok(_) => {
+                        self.hello = None;
+                        self.transport.reset();
+                        Err(if has_mutation {
+                            BrokerError::mutation_outcome_unknown(
+                                "LPM Vault helper returned an unexpected reply while confirming a write; verify project state before retrying",
+                            )
+                        } else {
+                            BrokerError::new(
+                                BrokerErrorCode::HelperIncompatible,
+                                "LPM Vault helper returned an unexpected reply to keychain batch",
+                            )
+                        })
+                    }
+                    Err(TransportError::Interrupted) => {
+                        self.hello = None;
+                        self.transport.reset();
+                        Err(if has_mutation {
+                            BrokerError::mutation_outcome_unknown(
+                                "LPM Vault helper disconnected again while confirming an in-flight write; verify project state before retrying",
+                            )
+                        } else {
+                            BrokerError::default_for(BrokerErrorCode::HelperUnresponsive)
+                        })
+                    }
+                    Err(TransportError::Broker(err)) => {
+                        if !self.transport.is_connection_hello_verified() {
+                            self.hello = None;
+                        }
+                        Err(map_post_send_error(err, has_mutation))
+                    }
                 }
             }
-            Err(TransportError::Broker(err)) => Err(err),
+            Err(TransportError::Broker(err)) => {
+                if !self.transport.is_connection_hello_verified() {
+                    self.hello = None;
+                }
+                Err(map_post_send_error(err, has_mutation))
+            }
         }
     }
 
     /// Sends a secret-free fire-and-forget notice (`ProjectInUse` /
     /// `ProjectChanged`) without blocking the CLI run.
     pub fn send_notice_nonblocking(&mut self, notice: &NoticeRequest) {
-        self.transport.send_notice_nonblocking(notice);
+        let hello = HelloRequest::current(self.client_version.clone());
+        self.transport.send_notice_nonblocking(notice, &hello);
     }
 
     fn send_hello_strict(&mut self, timeout: Duration) -> Result<HelloResponse, BrokerError> {
-        let req = BrokerWireRequest::Hello(HelloRequest::current(self.client_version.clone()));
-        match self.transport.round_trip(&req, timeout) {
+        let hello_req = HelloRequest::current(self.client_version.clone());
+        let req = BrokerWireRequestRef::Hello(&hello_req);
+        match self.transport.round_trip(req, timeout) {
             Ok(BrokerWireResponse::Hello(resp)) => validate_hello_reply(resp),
-            Ok(_) => Err(BrokerError::new(
-                BrokerErrorCode::HelperIncompatible,
-                "LPM Vault helper returned an unexpected reply to hello",
-            )),
-            Err(TransportError::Interrupted) => Err(BrokerError::default_for(
-                BrokerErrorCode::HelperUnresponsive,
-            )),
+            Ok(_) => {
+                self.transport.reset();
+                Err(BrokerError::new(
+                    BrokerErrorCode::HelperIncompatible,
+                    "LPM Vault helper returned an unexpected reply to hello",
+                ))
+            }
+            Err(TransportError::Interrupted) => {
+                self.transport.reset();
+                Err(BrokerError::default_for(
+                    BrokerErrorCode::HelperUnresponsive,
+                ))
+            }
             Err(TransportError::Broker(err)) => Err(err),
         }
     }
 }
 
-fn validate_hello_reply(resp: HelloResponse) -> Result<HelloResponse, BrokerError> {
+fn map_post_send_error(err: BrokerError, has_mutation: bool) -> BrokerError {
+    if has_mutation && err.code == BrokerErrorCode::HelperUnresponsive {
+        BrokerError::mutation_outcome_unknown(
+            "LPM Vault helper timed out after a write was sent; the write may have completed — verify project state before retrying",
+        )
+    } else {
+        err
+    }
+}
+
+pub(crate) fn validate_hello_reply(resp: HelloResponse) -> Result<HelloResponse, BrokerError> {
     if !resp.ok && resp.error == Some(BrokerErrorCode::SessionRefused) {
         return Err(BrokerError::new(
             BrokerErrorCode::SessionRefused,
@@ -354,8 +470,317 @@ fn map_policy_violation(violation: OperationPolicyViolation) -> BrokerError {
         | OperationPolicyViolation::ForbiddenCacheHmacMutation
         | OperationPolicyViolation::ForbiddenMarkerDowngrade
         | OperationPolicyViolation::WeakenedRecordApproval { .. }
+        | OperationPolicyViolation::InvalidAddAccessIntent { .. }
         | OperationPolicyViolation::BatchSizeInvalid { .. }
         | OperationPolicyViolation::DuplicateOperationId(_) => BrokerErrorCode::OperationForbidden,
     };
     BrokerError::new(code, violation.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use lpm_broker_protocol::{
+        AgentCapabilities, BrokerWireRequest, EnvironmentScope, HomeScope, OperationId,
+        RequestMode, TypedKeychainResult, WriteAccessIntent,
+    };
+    use zeroize::Zeroizing;
+
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum LogEntry {
+        Connect,
+        Hello,
+        Batch,
+        Notice,
+    }
+
+    struct ScriptedTransport {
+        connected: bool,
+        hello_verified: bool,
+        log: Arc<Mutex<Vec<LogEntry>>>,
+        next_batch_error: Arc<Mutex<Option<TransportError>>>,
+        always_helper_off: bool,
+    }
+
+    impl ScriptedTransport {
+        fn new(log: Arc<Mutex<Vec<LogEntry>>>) -> Self {
+            Self {
+                connected: false,
+                hello_verified: false,
+                log,
+                next_batch_error: Arc::new(Mutex::new(None)),
+                always_helper_off: false,
+            }
+        }
+    }
+
+    impl BrokerTransport for ScriptedTransport {
+        fn round_trip(
+            &mut self,
+            request: BrokerWireRequestRef<'_>,
+            _timeout: Duration,
+        ) -> Result<BrokerWireResponse, TransportError> {
+            if self.always_helper_off {
+                self.connected = false;
+                self.hello_verified = false;
+                return Err(TransportError::Broker(BrokerError::default_for(
+                    BrokerErrorCode::HelperOff,
+                )));
+            }
+            if !self.connected {
+                self.connected = true;
+                self.hello_verified = false;
+                self.log.lock().unwrap().push(LogEntry::Connect);
+            }
+            match request {
+                BrokerWireRequestRef::Hello(_) => {
+                    self.log.lock().unwrap().push(LogEntry::Hello);
+                    self.hello_verified = true;
+                    Ok(BrokerWireResponse::Hello(HelloResponse {
+                        ok: true,
+                        protocol_version: PROTOCOL_VERSION,
+                        agent_version: "1.4.0".to_owned(),
+                        min_cli_protocol: 1,
+                        capabilities: AgentCapabilities {
+                            keychain_proxy: true,
+                            locked_screen_cache: true,
+                            level3_sessions: false,
+                        },
+                        error: None,
+                        detail: None,
+                    }))
+                }
+                BrokerWireRequestRef::KeychainBatch(batch) => {
+                    assert!(
+                        self.hello_verified,
+                        "KeychainBatch must never be sent on an unverified connection"
+                    );
+                    self.log.lock().unwrap().push(LogEntry::Batch);
+                    if let Some(err) = self.next_batch_error.lock().unwrap().take() {
+                        // Simulate the transport dropping its connection on failure.
+                        self.connected = false;
+                        self.hello_verified = false;
+                        return Err(err);
+                    }
+                    Ok(BrokerWireResponse::KeychainBatch(KeychainBatchResponse {
+                        ok: true,
+                        results: vec![
+                            TypedKeychainResult::Written { applied: true };
+                            batch.operations.len()
+                        ],
+                        error: None,
+                    }))
+                }
+                BrokerWireRequestRef::Notice(_) => {
+                    assert!(
+                        self.hello_verified,
+                        "Notice must never be sent on an unverified connection"
+                    );
+                    self.log.lock().unwrap().push(LogEntry::Notice);
+                    Ok(BrokerWireResponse::NoticeAck)
+                }
+            }
+        }
+
+        fn is_connection_hello_verified(&self) -> bool {
+            self.connected && self.hello_verified
+        }
+
+        fn send_notice_nonblocking(&mut self, notice: &NoticeRequest, hello: &HelloRequest) {
+            if !self.is_connection_hello_verified()
+                && self
+                    .round_trip(BrokerWireRequestRef::Hello(hello), Duration::from_secs(1))
+                    .is_err()
+            {
+                return;
+            }
+            let _ = self.round_trip(BrokerWireRequestRef::Notice(notice), Duration::from_secs(1));
+        }
+
+        fn reset(&mut self) {
+            self.connected = false;
+            self.hello_verified = false;
+        }
+    }
+
+    fn sample_home() -> HomeScope {
+        HomeScope {
+            home_digest: "a".repeat(64),
+            credential_scope: None,
+        }
+    }
+
+    fn sample_read_batch(vault_id: &str, account: &str) -> KeychainBatchRequest {
+        KeychainBatchRequest {
+            home: sample_home(),
+            vault_id: vault_id.to_owned(),
+            mode: RequestMode::Normal,
+            allowed_stage_accounts: Vec::new(),
+            operations: vec![TypedKeychainOp::ReadData {
+                account: account.to_owned(),
+                include_access: false,
+                environments: EnvironmentScope::single("default"),
+            }],
+        }
+    }
+
+    #[test]
+    fn re_verifies_hello_on_every_new_connection_after_transport_drop() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport::new(Arc::clone(&log));
+        let next_err = Arc::clone(&transport.next_batch_error);
+        let mut client = BrokerClient::with_transport(Box::new(transport), "0.90.0");
+
+        let req = sample_read_batch("proj-1", "proj-1");
+        let ctx = AccountScopeContext {
+            vault_id: "proj-1".to_owned(),
+            ..Default::default()
+        };
+
+        client.execute_batch(&req, &ctx).expect("first batch");
+
+        for err_code in [
+            BrokerErrorCode::HelperUnresponsive,
+            BrokerErrorCode::HelperOff,
+            BrokerErrorCode::HelperImpostor,
+        ] {
+            *next_err.lock().unwrap() =
+                Some(TransportError::Broker(BrokerError::default_for(err_code)));
+            let err = client
+                .execute_batch(&req, &ctx)
+                .expect_err("simulated drop");
+            assert_eq!(err.code, err_code);
+            // Next batch MUST re-establish with Connect -> Hello before Batch.
+            client
+                .execute_batch(&req, &ctx)
+                .expect("post-drop batch re-verifies hello");
+        }
+
+        let entries = log.lock().unwrap().clone();
+        // Verify that every Connect is immediately followed by Hello before any Batch.
+        for pair in entries.windows(2) {
+            if pair[0] == LogEntry::Connect {
+                assert_eq!(
+                    pair[1],
+                    LogEntry::Hello,
+                    "new connection must send Hello first, log: {entries:?}"
+                );
+            }
+        }
+        assert_eq!(entries.iter().filter(|e| **e == LogEntry::Hello).count(), 4);
+    }
+
+    #[test]
+    fn dormant_helper_off_returns_helper_off_before_policy_validation() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut transport = ScriptedTransport::new(log);
+        transport.always_helper_off = true;
+        let mut client = BrokerClient::with_transport(Box::new(transport), "0.90.0");
+
+        // Deliberately pass an out-of-scope account (e.g. home-wide index).
+        let req = sample_read_batch("proj-1", "__vault_project_index_marker__");
+        let ctx = AccountScopeContext {
+            vault_id: "proj-1".to_owned(),
+            ..Default::default()
+        };
+        let err = client
+            .execute_batch(&req, &ctx)
+            .expect_err("helper off must short-circuit before policy");
+        assert_eq!(err.code, BrokerErrorCode::HelperOff);
+        assert!(err.allows_direct_fallback());
+    }
+
+    #[test]
+    fn mutation_timeout_returns_terminal_unknown_outcome_without_fallback() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport::new(log);
+        let next_err = Arc::clone(&transport.next_batch_error);
+        let mut client = BrokerClient::with_transport(Box::new(transport), "0.90.0");
+
+        *next_err.lock().unwrap() = Some(TransportError::Broker(BrokerError::default_for(
+            BrokerErrorCode::HelperUnresponsive,
+        )));
+        let write_req = KeychainBatchRequest {
+            home: sample_home(),
+            vault_id: "proj-1".to_owned(),
+            mode: RequestMode::Normal,
+            allowed_stage_accounts: Vec::new(),
+            operations: vec![TypedKeychainOp::Update {
+                operation_id: OperationId::new("op-write-1").unwrap(),
+                account: "proj-1".to_owned(),
+                data: Zeroizing::new(b"{}".to_vec()),
+                access: WriteAccessIntent::KeepExisting,
+                environments: EnvironmentScope::AllProjectEnvironments,
+            }],
+        };
+        let ctx = AccountScopeContext {
+            vault_id: "proj-1".to_owned(),
+            ..Default::default()
+        };
+        let err = client
+            .execute_batch(&write_req, &ctx)
+            .expect_err("mutation timeout");
+        assert_eq!(err.code, BrokerErrorCode::HelperUnresponsive);
+        assert!(err.outcome_unknown);
+        assert!(
+            !err.allows_direct_fallback(),
+            "in-flight mutation timeout must not fall back to duplicate direct write"
+        );
+    }
+
+    #[test]
+    fn notice_verifies_hello_before_sending_notice_payload() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport::new(Arc::clone(&log));
+        let mut client = BrokerClient::with_transport(Box::new(transport), "0.90.0");
+        client.send_notice_nonblocking(&NoticeRequest::ProjectInUse {
+            home: sample_home(),
+            vault_id: "proj-1".to_owned(),
+            environments: EnvironmentScope::single("default"),
+        });
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![LogEntry::Connect, LogEntry::Hello, LogEntry::Notice]
+        );
+        // Ensure owned conversion stays intact.
+        let _ = BrokerWireRequest::Hello(HelloRequest::current("0.90.0"));
+    }
+
+    #[test]
+    fn idle_interruption_between_calls_re_runs_hello_and_retries_instead_of_helper_off() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport::new(Arc::clone(&log));
+        let next_err = Arc::clone(&transport.next_batch_error);
+        let mut client = BrokerClient::with_transport(Box::new(transport), "0.90.0");
+
+        let req = sample_read_batch("proj-1", "proj-1");
+        let ctx = AccountScopeContext {
+            vault_id: "proj-1".to_owned(),
+            ..Default::default()
+        };
+        client.execute_batch(&req, &ctx).expect("initial batch");
+
+        // Simulate idle interruption surfacing on the next batch call.
+        *next_err.lock().unwrap() = Some(TransportError::Interrupted);
+        client
+            .execute_batch(&req, &ctx)
+            .expect("idle interruption must re-hello and retry cleanly");
+
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(
+            entries,
+            vec![
+                LogEntry::Connect,
+                LogEntry::Hello,
+                LogEntry::Batch,
+                LogEntry::Batch,
+                LogEntry::Connect,
+                LogEntry::Hello,
+                LogEntry::Batch,
+            ]
+        );
+    }
 }

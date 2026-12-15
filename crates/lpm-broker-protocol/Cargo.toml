@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Versioned CLI-to-Agent protocol messages, typed Keychain operation allowlists, window error codes, and frozen port block"
 
 [dependencies]
+base64 = { workspace = true }
 lpm-env = { workspace = true }
 lpm-env-companion = { workspace = true }
 serde = { workspace = true }

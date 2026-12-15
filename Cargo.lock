@@ -3498,6 +3498,7 @@ dependencies = [
 name = "lpm-broker-protocol"
 version = "0.90.0"
 dependencies = [
+ "base64 0.23.1",
  "lpm-env",
  "lpm-env-companion",
  "serde",

@@ -1047,7 +1047,11 @@ pub(crate) fn authorize_unlocked(
     vault_id: &str,
     operation: Operation,
 ) -> Result<ProjectGate, String> {
-    authorize_with(&mut FileCompanion::open(directory)?, vault_id, operation)
+    let gate = authorize_with(&mut FileCompanion::open(directory)?, vault_id, operation)?;
+    if crate::companion::protection::is_protected_marker(gate.marker()) {
+        crate::broker::note_vault_protected(vault_id);
+    }
+    Ok(gate)
 }
 
 fn authorize_with(

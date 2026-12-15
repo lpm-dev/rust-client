@@ -685,6 +685,22 @@ jobs:
           MATRIX_TARGET: ${{ matrix.target }}
         run: cp "target/${MATRIX_TARGET}/release/lpm-rs" "$RUNNER_TEMP/lpm-rs-app-bundle"
 
+      - name: Verify macOS broker release hardening
+        if: runner.os == 'macOS'
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="target/${MATRIX_TARGET}/release/lpm-rs"
+          if ! strings "$BIN" | grep -Fq 'and identifier "dev.lpm.vault.agent" and notarized'; then
+            echo "ERROR: release macOS binary is missing notarized broker peer requirement" >&2
+            exit 1
+          fi
+          if strings "$BIN" | grep -Fq 'LPM_ACCEPTANCE_BROKER_SOCKET'; then
+            echo "ERROR: release macOS binary must not include acceptance-test broker socket hook" >&2
+            exit 1
+          fi
+
       - name: Build portable GNU Linux binary
         if: matrix.portable_glibc == true
         env:

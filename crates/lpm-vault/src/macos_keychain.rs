@@ -352,7 +352,7 @@ fn run_approving<T>(
         || {
             let reason_text = reason();
             crate::storage_transaction::with_vault_lock_released(|| approve_run(&reason_text))
-                .map_err(|_| KeychainStorageError::ApprovalFailed)??;
+                .map_err(KeychainStorageError::Lock)??;
             RUN_APPROVED.set(true);
             Ok(())
         },
@@ -387,8 +387,10 @@ fn run_approving_or_forward<T>(
     RAN_THROUGH_APPROVAL.with_borrow_mut(|ran| ran.push(Ui::Never));
     match call(non_interactive_context()) {
         Err(KeychainStorageError::InteractionNotAllowed) => {
-            if let Some(scope) = crate::broker::current_operation_scope() {
-                let op = build_op(scope.environments);
+            if let Some(environments) =
+                crate::broker::with_current_operation_scope(|scope| scope.environments.clone())
+            {
+                let op = build_op(environments);
                 match crate::broker::try_forward_typed_op(
                     op,
                     crate::broker::RequestMode::Normal,
@@ -400,12 +402,15 @@ fn run_approving_or_forward<T>(
                             crate::broker::format_env_broker_error(&err),
                         ));
                     }
+                    crate::broker::ForwardOutcome::LockError(err) => {
+                        return Err(KeychainStorageError::Lock(err));
+                    }
                     crate::broker::ForwardOutcome::FallbackDirect => {}
                 }
             }
             let reason_text = reason();
             crate::storage_transaction::with_vault_lock_released(|| approve_run(&reason_text))
-                .map_err(|_| KeychainStorageError::ApprovalFailed)??;
+                .map_err(KeychainStorageError::Lock)??;
             RUN_APPROVED.set(true);
             #[cfg(test)]
             RAN_THROUGH_APPROVAL.with_borrow_mut(|ran| ran.push(Ui::Approved));
@@ -505,6 +510,8 @@ const ERR_SEC_MISSING_ENTITLEMENT: i32 = -34018;
 enum KeychainStorageError {
     #[error("{0}")]
     Broker(String),
+    #[error("{0}")]
+    Lock(String),
     #[error(
         "this LPM binary is not signed for the shared macOS Keychain access group; install an official signed build or use scripts/build-signed-macos.sh"
     )]
@@ -534,6 +541,9 @@ enum KeychainStorageError {
     #[error("macOS Keychain verification failed")]
     VerificationFailed,
 }
+
+/// Result of reading a single Keychain item together with its claimed access.
+pub(crate) type KeychainItemWithAccess = Option<(Vec<u8>, ClaimedAccess)>;
 
 struct SecurityFrameworkBackend;
 
@@ -790,8 +800,21 @@ impl SecurityFrameworkBackend {
                 environments,
             },
             |res| match res {
-                crate::broker::TypedKeychainResult::Data { data, .. } => {
-                    Ok(data.map(|bytes| bytes.to_vec()))
+                crate::broker::TypedKeychainResult::Data {
+                    data,
+                    projected,
+                    cross_class_tainted_keys,
+                    ..
+                } => {
+                    if crate::broker::with_current_operation_scope(|s| s.vault_id == account)
+                        .unwrap_or(false)
+                    {
+                        crate::broker::note_current_scope_values_projection(
+                            projected,
+                            cross_class_tainted_keys,
+                        );
+                    }
+                    Ok(data.map(|mut bytes| std::mem::take(&mut *bytes)))
                 }
                 _ => Err(crate::broker::BrokerError::new(
                     crate::broker::BrokerErrorCode::HelperIncompatible,
@@ -816,13 +839,28 @@ impl SecurityFrameworkBackend {
                 environments,
             },
             |res| match res {
-                crate::broker::TypedKeychainResult::Data { data, access } => match data {
-                    None => Ok(None),
-                    Some(bytes) => Ok(Some((
-                        bytes.to_vec(),
-                        access.map_or(ClaimedAccess::Contradictory, map_broker_access),
-                    ))),
-                },
+                crate::broker::TypedKeychainResult::Data {
+                    data,
+                    access,
+                    projected,
+                    cross_class_tainted_keys,
+                } => {
+                    if crate::broker::with_current_operation_scope(|s| s.vault_id == account)
+                        .unwrap_or(false)
+                    {
+                        crate::broker::note_current_scope_values_projection(
+                            projected,
+                            cross_class_tainted_keys,
+                        );
+                    }
+                    match data {
+                        None => Ok(None),
+                        Some(mut bytes) => Ok(Some((
+                            std::mem::take(&mut *bytes),
+                            access.map_or(ClaimedAccess::Contradictory, map_broker_access),
+                        ))),
+                    }
+                }
                 _ => Err(crate::broker::BrokerError::new(
                     crate::broker::BrokerErrorCode::HelperIncompatible,
                     "unexpected broker reply for ReadData(with_access)",
@@ -830,6 +868,139 @@ impl SecurityFrameworkBackend {
             },
             |context| Self::read_with_access_through(service, account, context),
         )
+    }
+
+    /// Reads multiple accounts with their claimed access classes, collapsing
+    /// approval-On and locked-screen reads into a single batched broker round
+    /// trip instead of N sequential calls.
+    fn read_batch_with_access(
+        service: &str,
+        accounts: &[&str],
+    ) -> Result<Vec<KeychainItemWithAccess>, KeychainStorageError> {
+        if accounts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if RUN_APPROVED.get() {
+            let ctx = authentication_context();
+            let mut out = Vec::with_capacity(accounts.len());
+            for account in accounts {
+                out.push(Self::read_with_access_through(
+                    service,
+                    account,
+                    ctx.clone(),
+                )?);
+            }
+            return Ok(out);
+        }
+
+        // If the active scope already observed a locked screen, route the
+        // entire batch directly to the Agent's locked-screen cache in one trip.
+        let already_locked =
+            crate::broker::with_current_operation_scope(|s| s.locked_screen_active)
+                .unwrap_or(false);
+        let first_direct = if already_locked {
+            Err(KeychainStorageError::InteractionNotAllowed)
+        } else {
+            Self::read_with_access_through(service, accounts[0], non_interactive_context())
+        };
+
+        match first_direct {
+            Ok(first_val) => {
+                // Approval Off & screen unlocked: read the remaining items
+                // directly without touching the broker.
+                let mut out = Vec::with_capacity(accounts.len());
+                out.push(first_val);
+                for account in &accounts[1..] {
+                    out.push(Self::read_with_access(service, account)?);
+                }
+                Ok(out)
+            }
+            Err(KeychainStorageError::InteractionNotAllowed) => {
+                if let Some((vault_id, environments)) =
+                    crate::broker::with_current_operation_scope(|scope| {
+                        (scope.vault_id.clone(), scope.environments.clone())
+                    })
+                {
+                    let ops: Vec<crate::broker::TypedKeychainOp> = accounts
+                        .iter()
+                        .map(|account| crate::broker::TypedKeychainOp::ReadData {
+                            account: (*account).to_owned(),
+                            include_access: true,
+                            environments: environments.clone(),
+                        })
+                        .collect();
+                    match crate::broker::try_forward_typed_batch(
+                        ops,
+                        crate::broker::RequestMode::Normal,
+                    ) {
+                        crate::broker::ForwardOutcome::Served(results) => {
+                            let mut out = Vec::with_capacity(results.len());
+                            for (account, res) in accounts.iter().zip(results) {
+                                match res {
+                                    crate::broker::TypedKeychainResult::Data {
+                                        data,
+                                        access,
+                                        projected,
+                                        cross_class_tainted_keys,
+                                    } => {
+                                        if *account == vault_id {
+                                            crate::broker::note_current_scope_values_projection(
+                                                projected,
+                                                cross_class_tainted_keys,
+                                            );
+                                        }
+                                        out.push(data.map(|mut bytes| {
+                                            (
+                                                std::mem::take(&mut *bytes),
+                                                access.map_or(
+                                                    ClaimedAccess::Contradictory,
+                                                    map_broker_access,
+                                                ),
+                                            )
+                                        }));
+                                    }
+                                    _ => {
+                                        return Err(KeychainStorageError::Broker(
+                                            crate::broker::format_env_broker_error(
+                                                &crate::broker::BrokerError::new(
+                                                    crate::broker::BrokerErrorCode::HelperIncompatible,
+                                                    "unexpected broker reply in ReadData batch",
+                                                ),
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                            return Ok(out);
+                        }
+                        crate::broker::ForwardOutcome::TerminalError(err) => {
+                            return Err(KeychainStorageError::Broker(
+                                crate::broker::format_env_broker_error(&err),
+                            ));
+                        }
+                        crate::broker::ForwardOutcome::LockError(err) => {
+                            return Err(KeychainStorageError::Lock(err));
+                        }
+                        crate::broker::ForwardOutcome::FallbackDirect => {}
+                    }
+                }
+                let reason_text = approval_reason(accounts[0]);
+                crate::storage_transaction::with_vault_lock_released(|| approve_run(&reason_text))
+                    .map_err(KeychainStorageError::Lock)??;
+                RUN_APPROVED.set(true);
+                let ctx = authentication_context();
+                let mut out = Vec::with_capacity(accounts.len());
+                for account in accounts {
+                    out.push(Self::read_with_access_through(
+                        service,
+                        account,
+                        ctx.clone(),
+                    )?);
+                }
+                Ok(out)
+            }
+            Err(other) => Err(other),
+        }
     }
 
     fn read_with_access_through(
@@ -984,7 +1155,7 @@ impl SecurityFrameworkBackend {
 
     fn probe(service: &str, account: &str, open_accounts: &[&str]) -> ProbeOutcome {
         let context = non_interactive_context();
-        probe_outcome(
+        let outcome = probe_outcome(
             Self::read_with_context(service, account, context.clone()),
             || {
                 open_accounts.iter().any(|open| {
@@ -994,7 +1165,36 @@ impl SecurityFrameworkBackend {
                     )
                 })
             },
-        )
+        );
+        if outcome == ProbeOutcome::Inconclusive
+            && let Some(environments) =
+                crate::broker::with_current_operation_scope(|s| s.environments.clone())
+            && let crate::broker::ForwardOutcome::Served(access) =
+                crate::broker::try_forward_typed_op(
+                    crate::broker::TypedKeychainOp::ReadAttributes {
+                        account: account.to_owned(),
+                        environments,
+                    },
+                    crate::broker::RequestMode::LockedScreenCacheOnly,
+                    |res| match res {
+                        crate::broker::TypedKeychainResult::Attributes { access } => Ok(access),
+                        _ => Err(crate::broker::BrokerError::new(
+                            crate::broker::BrokerErrorCode::HelperIncompatible,
+                            "unexpected broker reply for probe ReadAttributes",
+                        )),
+                    },
+                )
+        {
+            return match access {
+                None => ProbeOutcome::Absent,
+                Some(crate::broker::KeychainAccessClass::Automatic) => ProbeOutcome::Automatic,
+                Some(
+                    crate::broker::KeychainAccessClass::RequireApproval
+                    | crate::broker::KeychainAccessClass::Contradictory,
+                ) => ProbeOutcome::Protected,
+            };
+        }
+        outcome
     }
 
     /// Give an existing item CLI approval, keeping its data.
@@ -1071,6 +1271,8 @@ impl SecurityFrameworkBackend {
     }
 
     fn add(service: &str, account: &str, value: &[u8]) -> Result<(), KeychainStorageError> {
+        crate::storage_transaction::ensure_vault_lock_healthy()
+            .map_err(KeychainStorageError::Lock)?;
         let mut pairs = Self::identity_pairs(service, account);
         pairs.extend(Self::access_pairs(CliAccess::Automatic)?);
         pairs.extend(Self::attribute_pairs(Some(value)));
@@ -1084,6 +1286,8 @@ impl SecurityFrameworkBackend {
     }
 
     fn update(service: &str, account: &str, value: &[u8]) -> Result<(), KeychainStorageError> {
+        crate::storage_transaction::ensure_vault_lock_healthy()
+            .map_err(KeychainStorageError::Lock)?;
         let attributes = CFDictionary::from_CFType_pairs(&Self::attribute_pairs(Some(value)));
         run_approving_or_forward(
             || approval_reason(account),
@@ -1135,6 +1339,8 @@ impl SecurityFrameworkBackend {
         access: CliAccess,
         update_first: bool,
     ) -> Result<(), KeychainStorageError> {
+        crate::storage_transaction::ensure_vault_lock_healthy()
+            .map_err(KeychainStorageError::Lock)?;
         if access == CliAccess::Automatic {
             return Self::write(service, account, value, update_first);
         }
@@ -1287,14 +1493,14 @@ pub(crate) fn read_open_bytes_non_interactive(
         return Ok(None);
     }
     if status == ERR_SEC_INTERACTION_NOT_ALLOWED
-        && let Some(scope) = crate::broker::current_operation_scope()
-        && scope.is_protected
+        && let Some(environments) =
+            crate::broker::with_current_operation_scope(|s| s.environments.clone())
     {
         match crate::broker::try_forward_typed_op(
             crate::broker::TypedKeychainOp::ReadData {
                 account: account.to_owned(),
                 include_access: false,
-                environments: scope.environments,
+                environments,
             },
             crate::broker::RequestMode::LockedScreenCacheOnly,
             |res| match res {
@@ -1309,6 +1515,7 @@ pub(crate) fn read_open_bytes_non_interactive(
             crate::broker::ForwardOutcome::TerminalError(err) => {
                 return Err(crate::broker::format_env_broker_error(&err));
             }
+            crate::broker::ForwardOutcome::LockError(err) => return Err(err),
             crate::broker::ForwardOutcome::FallbackDirect => {}
         }
     }
@@ -1425,6 +1632,7 @@ pub(crate) fn item_exists_non_interactive(service: &str, account: &str) -> Resul
 
 /// Delete an open (no-ACL) Keychain item strictly non-interactively.
 pub(crate) fn delete_open_non_interactive(service: &str, account: &str) -> Result<(), String> {
+    crate::storage_transaction::ensure_vault_lock_healthy()?;
     let mut pairs = SecurityFrameworkBackend::identity_pairs(service, account);
     pairs.push((
         unsafe { CFString::wrap_under_get_rule(kSecUseAuthenticationContext) },
@@ -1442,6 +1650,14 @@ pub(crate) fn read_bytes_with_access(
     account: &str,
 ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String> {
     SecurityFrameworkBackend::read_with_access(service, account).map_err(|error| error.to_string())
+}
+
+pub(crate) fn read_bytes_batch_with_access(
+    service: &str,
+    accounts: &[&str],
+) -> Result<Vec<KeychainItemWithAccess>, String> {
+    SecurityFrameworkBackend::read_batch_with_access(service, accounts)
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn claimed_access(
@@ -1642,6 +1858,7 @@ pub(crate) fn plant_approval_claim(
 }
 
 pub(crate) fn delete(service: &str, account: &str) -> Result<KeychainDeleteOutcome, String> {
+    crate::storage_transaction::ensure_vault_lock_healthy()?;
     run_approving_or_forward(
         || approval_reason(account),
         |environments| crate::broker::TypedKeychainOp::Delete {

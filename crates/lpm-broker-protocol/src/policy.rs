@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lpm_env_companion::account::CompanionAccount;
 use lpm_env_companion::graph::{AccessClass, record_access_class};
-use lpm_env_companion::marker::Marker;
+use lpm_env_companion::marker::{FeatureState, Level, Marker};
 use lpm_env_companion::protection::{BROKERED_KIND, PROTECTION_FEATURE, PROTECTION_KIND};
 use zeroize::Zeroizing;
 
@@ -105,13 +106,27 @@ pub enum AccountKind {
     CacheHmacKey,
 }
 
+/// Three-state representation of the project's existing feature marker so
+/// missing caller context never silently masquerades as "no marker exists".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ExistingMarkerState {
+    /// Confirmed absent in Keychain.
+    Absent,
+    /// Confirmed present with these raw bytes.
+    Present(Vec<u8>),
+    /// Caller did not supply the existing marker state; marker mutations fail
+    /// closed.
+    #[default]
+    Unknown,
+}
+
 /// Validation context describing the vault and state an operation runs against.
 #[derive(Debug, Clone, Default)]
 pub struct AccountScopeContext {
     pub vault_id: String,
     pub values_require_approval: bool,
     pub allowed_stage_accounts: Vec<String>,
-    pub existing_marker_bytes: Option<Vec<u8>>,
+    pub existing_marker: ExistingMarkerState,
 }
 
 /// Reason a typed Keychain operation or batch is rejected before execution.
@@ -135,12 +150,33 @@ pub enum OperationPolicyViolation {
     ForbiddenMarkerDowngrade,
     #[error("writing `{account}` without approval while values require approval is forbidden")]
     WeakenedRecordApproval { account: String },
+    #[error("Add operation for `{account}` cannot use KeepExisting access intent")]
+    InvalidAddAccessIntent { account: String },
     #[error("writes are refused while the Mac is locked")]
     WriteWhileLocked,
-    #[error("values write requires AllProjectEnvironments scope")]
+    #[error("values write or delete requires AllProjectEnvironments scope")]
     ValuesWriteRequiresAllEnvironments,
     #[error("duplicate operation_id `{0}` in the same batch")]
     DuplicateOperationId(String),
+}
+
+/// Maximum byte length of a vault identifier accepted by the broker policy.
+const MAX_VAULT_ID_BYTES: usize = 128;
+
+/// Validates that `vault_id` is a canonical project vault identifier and not a
+/// reserved Keychain account (such as `__lpm_cache_hmac__`,
+/// `__vault_transaction_v3__`, or a `lpm:` companion account).
+#[inline]
+pub fn is_valid_vault_id(vault_id: &str) -> bool {
+    !vault_id.is_empty()
+        && vault_id.len() <= MAX_VAULT_ID_BYTES
+        && !vault_id.starts_with("__")
+        && !vault_id.starts_with('~')
+        && vault_id != "."
+        && !vault_id.contains("..")
+        && !vault_id
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
 }
 
 /// Validates that `account` belongs to `vault_id` (or an open journal's
@@ -150,7 +186,7 @@ pub fn validate_account_for_vault(
     account: &str,
     allowed_stage_accounts: &[String],
 ) -> Result<AccountKind, OperationPolicyViolation> {
-    if vault_id.is_empty() || account.is_empty() {
+    if !is_valid_vault_id(vault_id) || account.is_empty() {
         return Err(OperationPolicyViolation::InvalidVaultId);
     }
     if account == vault_id {
@@ -207,15 +243,20 @@ pub fn validate_account_for_vault(
     })
 }
 
-/// Checks that a marker update never removes `protected` or its `protection` /
-/// `brokered` kinds through the broker proxy.
+/// Checks that a marker update never removes or weakens `protected` (its
+/// version, `ifUnsupported` floor, `Active` state, or `protection`/`brokered`
+/// kinds) through the broker proxy.
 pub fn validate_marker_update_preserves_protection(
     vault_id: &str,
-    existing_marker_bytes: Option<&[u8]>,
+    existing_marker: &ExistingMarkerState,
     new_marker_bytes: &[u8],
 ) -> Result<(), OperationPolicyViolation> {
-    let Some(existing_bytes) = existing_marker_bytes else {
-        return Ok(());
+    let existing_bytes = match existing_marker {
+        ExistingMarkerState::Absent => return Ok(()),
+        ExistingMarkerState::Unknown => {
+            return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
+        }
+        ExistingMarkerState::Present(bytes) => bytes.as_slice(),
     };
     let Ok(existing) = Marker::parse(vault_id, existing_bytes) else {
         return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
@@ -229,7 +270,12 @@ pub fn validate_marker_update_preserves_protection(
     let Some(updated_prot) = updated.feature(PROTECTION_FEATURE) else {
         return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
     };
-    if updated_prot.version < existing_prot.version {
+    if updated_prot.version < existing_prot.version
+        || updated_prot.if_unsupported < existing_prot.if_unsupported
+        || updated_prot.if_unsupported < Level::Refuse
+        || (existing_prot.state == FeatureState::Active
+            && updated_prot.state != FeatureState::Active)
+    {
         return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
     }
     for required_kind in &existing_prot.kinds {
@@ -238,6 +284,32 @@ pub fn validate_marker_update_preserves_protection(
         {
             return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
         }
+    }
+    Ok(())
+}
+
+/// Checks whether an operation attempts to create or overwrite a protected
+/// record without approval while values require approval.
+fn check_approval_parity(
+    op: &TypedKeychainOp,
+    account: &str,
+    values_require_approval: bool,
+) -> Result<(), OperationPolicyViolation> {
+    if values_require_approval
+        && matches!(
+            op,
+            TypedKeychainOp::Add {
+                access: WriteAccessIntent::Automatic,
+                ..
+            } | TypedKeychainOp::Update {
+                access: WriteAccessIntent::Automatic,
+                ..
+            }
+        )
+    {
+        return Err(OperationPolicyViolation::WeakenedRecordApproval {
+            account: account.to_owned(),
+        });
     }
     Ok(())
 }
@@ -266,6 +338,18 @@ pub fn validate_operation(
         return Ok(Some(kind));
     }
 
+    if matches!(
+        op,
+        TypedKeychainOp::Add {
+            access: WriteAccessIntent::KeepExisting,
+            ..
+        }
+    ) {
+        return Err(OperationPolicyViolation::InvalidAddAccessIntent {
+            account: account.to_owned(),
+        });
+    }
+
     match &kind {
         AccountKind::CacheHmacKey => {
             return Err(OperationPolicyViolation::ForbiddenCacheHmacMutation);
@@ -280,60 +364,46 @@ pub fn validate_operation(
             );
         }
         AccountKind::Marker => match op {
-            TypedKeychainOp::Delete { .. } => {
-                if let Some(existing) = ctx.existing_marker_bytes.as_deref()
-                    && Marker::parse(&ctx.vault_id, existing)
-                        .ok()
-                        .and_then(|m| m.feature(PROTECTION_FEATURE).cloned())
-                        .is_some()
-                {
+            TypedKeychainOp::Delete { .. } => match &ctx.existing_marker {
+                ExistingMarkerState::Absent => {}
+                ExistingMarkerState::Unknown => {
                     return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
                 }
-            }
+                ExistingMarkerState::Present(existing) => {
+                    let Ok(parsed) = Marker::parse(&ctx.vault_id, existing) else {
+                        return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
+                    };
+                    if parsed.feature(PROTECTION_FEATURE).is_some() {
+                        return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
+                    }
+                }
+            },
             TypedKeychainOp::Update { data, .. } | TypedKeychainOp::Add { data, .. } => {
                 validate_marker_update_preserves_protection(
                     &ctx.vault_id,
-                    ctx.existing_marker_bytes.as_deref(),
+                    &ctx.existing_marker,
                     data.as_slice(),
                 )?;
             }
             _ => {}
         },
         AccountKind::Values => {
-            if matches!(
-                op,
-                TypedKeychainOp::Update { .. } | TypedKeychainOp::Add { .. }
-            ) && *op.environments() != EnvironmentScope::AllProjectEnvironments
-            {
+            if *op.environments() != EnvironmentScope::AllProjectEnvironments {
                 return Err(OperationPolicyViolation::ValuesWriteRequiresAllEnvironments);
             }
+            check_approval_parity(op, account, ctx.values_require_approval)?;
         }
         AccountKind::CompanionRecord {
             follows_values: true,
             ..
-        } => {
-            if ctx.values_require_approval
-                && matches!(
-                    op,
-                    TypedKeychainOp::Add {
-                        access: WriteAccessIntent::Automatic,
-                        ..
-                    } | TypedKeychainOp::Update {
-                        access: WriteAccessIntent::Automatic,
-                        ..
-                    }
-                )
-            {
-                return Err(OperationPolicyViolation::WeakenedRecordApproval {
-                    account: account.to_owned(),
-                });
-            }
+        }
+        | AccountKind::TransactionStage => {
+            check_approval_parity(op, account, ctx.values_require_approval)?;
         }
         AccountKind::CompanionRecord {
             follows_values: false,
             ..
         }
-        | AccountKind::TransactionStage
         | AccountKind::TransactionJournal => {}
     }
 
@@ -349,7 +419,7 @@ pub fn validate_batch_request(
         .home
         .validate()
         .map_err(OperationPolicyViolation::InvalidHomeScope)?;
-    if request.vault_id.is_empty() || request.vault_id != ctx.vault_id {
+    if !is_valid_vault_id(&request.vault_id) || request.vault_id != ctx.vault_id {
         return Err(OperationPolicyViolation::InvalidVaultId);
     }
     if request.operations.is_empty() || request.operations.len() > MAX_BATCH_OPS {
@@ -372,46 +442,68 @@ pub fn validate_batch_request(
     Ok(kinds)
 }
 
-/// Parses a JSON values blob (`{ env_name: { key: value } }`) and returns only
-/// the environments whose [`EnvironmentClass`] is in `allowed_classes` (and
-/// optionally restricted to `scope`).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ValuesBlobEnvelope<'a> {
+    #[serde(borrow)]
+    environments: BTreeMap<Cow<'a, str>, &'a serde_json::value::RawValue>,
+}
+
+#[derive(serde::Serialize)]
+struct ProjectedValuesEnvelope<'a> {
+    environments: BTreeMap<&'a str, &'a serde_json::value::RawValue>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ValuesBlobClassesEnvelope<'a> {
+    #[serde(borrow)]
+    environments: BTreeMap<Cow<'a, str>, serde::de::IgnoredAny>,
+}
+
+/// Parses a stored JSON values blob (`{"environments": { env_name: { key: value } }}`)
+/// and returns only the environments whose [`EnvironmentClass`] is in
+/// `allowed_classes`, plus a `projected` flag that is `true` iff one or more
+/// environments were omitted.
+///
+/// Uses borrowed [`serde_json::value::RawValue`] slices so excluded environment
+/// secrets are never decoded into heap-allocated strings.
 pub fn project_values_blob_for_classes(
     raw_json: &[u8],
     sensitive_environments: &BTreeSet<String>,
     allowed_classes: &BTreeSet<EnvironmentClass>,
-    scope: &EnvironmentScope,
-) -> Result<Zeroizing<Vec<u8>>, String> {
-    let all: BTreeMap<String, HashMap<String, String>> = serde_json::from_slice(raw_json)
+) -> Result<(Zeroizing<Vec<u8>>, bool), String> {
+    let envelope: ValuesBlobEnvelope<'_> = serde_json::from_slice(raw_json)
         .map_err(|err| format!("invalid values blob JSON for projection: {err}"))?;
-    let mut projected: BTreeMap<String, HashMap<String, String>> = BTreeMap::new();
-    for (env_name, vars) in all {
-        let class = classify_environment(&env_name, sensitive_environments);
-        if !allowed_classes.contains(&class) {
-            continue;
-        }
-        let in_scope = match scope {
-            EnvironmentScope::AllProjectEnvironments => true,
-            EnvironmentScope::Named(names) => {
-                names.iter().any(|n| n == &env_name) || env_name == lpm_env::DEFAULT_ENVIRONMENT
-            }
-        };
-        if in_scope {
-            projected.insert(env_name, vars);
+    let mut projected_map: BTreeMap<&str, &serde_json::value::RawValue> = BTreeMap::new();
+    let mut omitted_any = false;
+    for (env_name, raw_vars) in &envelope.environments {
+        let class = classify_environment(env_name, sensitive_environments);
+        if allowed_classes.contains(&class) {
+            projected_map.insert(env_name.as_ref(), *raw_vars);
+        } else {
+            omitted_any = true;
         }
     }
-    serde_json::to_vec(&projected)
+    let out = ProjectedValuesEnvelope {
+        environments: projected_map,
+    };
+    let encoded = serde_json::to_vec(&out)
         .map(Zeroizing::new)
-        .map_err(|err| format!("failed to encode projected values blob: {err}"))
+        .map_err(|err| format!("failed to encode projected values blob: {err}"))?;
+    Ok((encoded, omitted_any))
 }
 
-/// Returns every [`EnvironmentClass`] present in a stored JSON values blob.
+/// Returns every [`EnvironmentClass`] present in a stored JSON values blob
+/// (`{"environments": { ... }}`) without decoding or allocating any secret values.
 pub fn classes_present_in_values_blob(
     raw_json: &[u8],
     sensitive_environments: &BTreeSet<String>,
 ) -> Result<BTreeSet<EnvironmentClass>, String> {
-    let all: BTreeMap<String, serde_json::Value> = serde_json::from_slice(raw_json)
+    let envelope: ValuesBlobClassesEnvelope<'_> = serde_json::from_slice(raw_json)
         .map_err(|err| format!("invalid values blob JSON: {err}"))?;
-    Ok(all
+    Ok(envelope
+        .environments
         .keys()
         .map(|env_name| classify_environment(env_name, sensitive_environments))
         .collect())
@@ -419,6 +511,8 @@ pub fn classes_present_in_values_blob(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use lpm_env_companion::account::{marker_account, record_account};
     use lpm_env_companion::marker::ProjectState;
     use lpm_env_companion::protection::protected_feature_entry;
@@ -448,7 +542,7 @@ mod tests {
             vault_id: vault_id.to_owned(),
             values_require_approval: true,
             allowed_stage_accounts: vec![format!("{TRANSACTION_STAGE_PREFIX}tx1:0")],
-            existing_marker_bytes: Some(protected_marker_bytes(vault_id)),
+            existing_marker: ExistingMarkerState::Present(protected_marker_bytes(vault_id)),
         };
 
         for forbidden_kind in [PROTECTION_KIND, BROKERED_KIND] {
@@ -481,12 +575,85 @@ mod tests {
         let downgrade = TypedKeychainOp::Update {
             operation_id: OperationId::new("op-3").unwrap(),
             account: marker_account(vault_id),
-            data: Zeroizing::new(plain_marker),
+            data: Zeroizing::new(plain_marker.clone()),
             access: WriteAccessIntent::KeepExisting,
             environments: EnvironmentScope::AllProjectEnvironments,
         };
         assert_eq!(
             validate_operation(&downgrade, &ctx, RequestMode::Normal),
+            Err(OperationPolicyViolation::ForbiddenMarkerDowngrade)
+        );
+
+        // Weakening ifUnsupported or state on `protected` is refused.
+        let mut weakened_level = Marker::empty(vault_id, ProjectState::Active);
+        let mut entry = protected_feature_entry();
+        entry.if_unsupported = Level::ReadOnly;
+        weakened_level
+            .features
+            .insert(PROTECTION_FEATURE.to_owned(), entry);
+        let weaken_level_op = TypedKeychainOp::Update {
+            operation_id: OperationId::new("op-4").unwrap(),
+            account: marker_account(vault_id),
+            data: Zeroizing::new(weakened_level.encode().unwrap()),
+            access: WriteAccessIntent::KeepExisting,
+            environments: EnvironmentScope::AllProjectEnvironments,
+        };
+        assert_eq!(
+            validate_operation(&weaken_level_op, &ctx, RequestMode::Normal),
+            Err(OperationPolicyViolation::ForbiddenMarkerDowngrade)
+        );
+
+        let mut removing_state = Marker::empty(vault_id, ProjectState::Active);
+        let mut rem_entry = protected_feature_entry();
+        rem_entry.state = FeatureState::Removing;
+        removing_state
+            .features
+            .insert(PROTECTION_FEATURE.to_owned(), rem_entry);
+        let weaken_state_op = TypedKeychainOp::Update {
+            operation_id: OperationId::new("op-5").unwrap(),
+            account: marker_account(vault_id),
+            data: Zeroizing::new(removing_state.encode().unwrap()),
+            access: WriteAccessIntent::KeepExisting,
+            environments: EnvironmentScope::AllProjectEnvironments,
+        };
+        assert_eq!(
+            validate_operation(&weaken_state_op, &ctx, RequestMode::Normal),
+            Err(OperationPolicyViolation::ForbiddenMarkerDowngrade)
+        );
+
+        // Unparseable existing marker fails closed on both Delete and Update.
+        let damaged_ctx = AccountScopeContext {
+            existing_marker: ExistingMarkerState::Present(b"{not valid marker json".to_vec()),
+            ..ctx.clone()
+        };
+        let del_marker = TypedKeychainOp::Delete {
+            operation_id: OperationId::new("op-6").unwrap(),
+            account: marker_account(vault_id),
+            environments: EnvironmentScope::AllProjectEnvironments,
+        };
+        assert_eq!(
+            validate_operation(&del_marker, &damaged_ctx, RequestMode::Normal),
+            Err(OperationPolicyViolation::ForbiddenMarkerDowngrade)
+        );
+
+        // Unknown existing marker fails closed on both Delete and Update.
+        let unknown_ctx = AccountScopeContext {
+            existing_marker: ExistingMarkerState::Unknown,
+            ..ctx
+        };
+        assert_eq!(
+            validate_operation(&del_marker, &unknown_ctx, RequestMode::Normal),
+            Err(OperationPolicyViolation::ForbiddenMarkerDowngrade)
+        );
+        let upd_unknown = TypedKeychainOp::Update {
+            operation_id: OperationId::new("op-7").unwrap(),
+            account: marker_account(vault_id),
+            data: Zeroizing::new(plain_marker),
+            access: WriteAccessIntent::KeepExisting,
+            environments: EnvironmentScope::AllProjectEnvironments,
+        };
+        assert_eq!(
+            validate_operation(&upd_unknown, &unknown_ctx, RequestMode::Normal),
             Err(OperationPolicyViolation::ForbiddenMarkerDowngrade)
         );
     }
@@ -498,8 +665,22 @@ mod tests {
             vault_id: vault_id.to_owned(),
             values_require_approval: true,
             allowed_stage_accounts: vec![format!("{TRANSACTION_STAGE_PREFIX}tx1:0")],
-            existing_marker_bytes: None,
+            existing_marker: ExistingMarkerState::Absent,
         };
+
+        // Reserved vault_id cannot bypass CacheHmacKey / TransactionJournal guards.
+        for bad_vault_id in [
+            CACHE_HMAC_ACCOUNT,
+            TRANSACTION_MARKER_ACCOUNT,
+            "lpm:m:other",
+            "../escape",
+            "",
+        ] {
+            assert_eq!(
+                validate_account_for_vault(bad_vault_id, bad_vault_id, &[]),
+                Err(OperationPolicyViolation::InvalidVaultId)
+            );
+        }
 
         // Other vault's account is refused.
         let cross_vault = TypedKeychainOp::ReadData {
@@ -529,59 +710,113 @@ mod tests {
         };
         assert!(validate_operation(&listed_stage, &ctx, RequestMode::Normal).is_ok());
 
-        // Writing overrides as Automatic while values require approval is refused.
-        let weakened = TypedKeychainOp::Add {
-            operation_id: OperationId::new("op-weak").unwrap(),
+        // Writing values, stages, or follows-values records as Automatic while
+        // values require approval is refused.
+        for acct in [
+            vault_id.to_owned(),
+            record_account("overrides", vault_id, None),
+            format!("{TRANSACTION_STAGE_PREFIX}tx1:0"),
+        ] {
+            for op in [
+                TypedKeychainOp::Add {
+                    operation_id: OperationId::new("op-weak-add").unwrap(),
+                    account: acct.clone(),
+                    data: Zeroizing::new(b"{}".to_vec()),
+                    access: WriteAccessIntent::Automatic,
+                    environments: EnvironmentScope::AllProjectEnvironments,
+                },
+                TypedKeychainOp::Update {
+                    operation_id: OperationId::new("op-weak-upd").unwrap(),
+                    account: acct.clone(),
+                    data: Zeroizing::new(b"{}".to_vec()),
+                    access: WriteAccessIntent::Automatic,
+                    environments: EnvironmentScope::AllProjectEnvironments,
+                },
+            ] {
+                assert!(
+                    matches!(
+                        validate_operation(&op, &ctx, RequestMode::Normal),
+                        Err(OperationPolicyViolation::WeakenedRecordApproval { .. })
+                    ),
+                    "expected WeakenedRecordApproval for {acct}"
+                );
+            }
+        }
+
+        // Add with KeepExisting is refused.
+        let bad_add = TypedKeychainOp::Add {
+            operation_id: OperationId::new("op-add-keep").unwrap(),
             account: record_account("overrides", vault_id, None),
             data: Zeroizing::new(b"{}".to_vec()),
-            access: WriteAccessIntent::Automatic,
-            environments: EnvironmentScope::single("default"),
+            access: WriteAccessIntent::KeepExisting,
+            environments: EnvironmentScope::AllProjectEnvironments,
         };
         assert!(matches!(
-            validate_operation(&weakened, &ctx, RequestMode::Normal),
-            Err(OperationPolicyViolation::WeakenedRecordApproval { .. })
+            validate_operation(&bad_add, &ctx, RequestMode::Normal),
+            Err(OperationPolicyViolation::InvalidAddAccessIntent { .. })
         ));
 
-        // Values write with single-env scope is refused (must be AllProjectEnvironments).
-        let narrow_values_write = TypedKeychainOp::Update {
-            operation_id: OperationId::new("op-narrow").unwrap(),
-            account: vault_id.to_owned(),
-            data: Zeroizing::new(b"{}".to_vec()),
-            access: WriteAccessIntent::KeepExisting,
-            environments: EnvironmentScope::single("default"),
-        };
-        assert_eq!(
-            validate_operation(&narrow_values_write, &ctx, RequestMode::Normal),
-            Err(OperationPolicyViolation::ValuesWriteRequiresAllEnvironments)
-        );
+        // Values write OR delete with single-env scope is refused.
+        for op in [
+            TypedKeychainOp::Update {
+                operation_id: OperationId::new("op-narrow-upd").unwrap(),
+                account: vault_id.to_owned(),
+                data: Zeroizing::new(b"{}".to_vec()),
+                access: WriteAccessIntent::KeepExisting,
+                environments: EnvironmentScope::single("default"),
+            },
+            TypedKeychainOp::Delete {
+                operation_id: OperationId::new("op-narrow-del").unwrap(),
+                account: vault_id.to_owned(),
+                environments: EnvironmentScope::single("default"),
+            },
+        ] {
+            assert_eq!(
+                validate_operation(&op, &ctx, RequestMode::Normal),
+                Err(OperationPolicyViolation::ValuesWriteRequiresAllEnvironments)
+            );
+        }
     }
 
     #[test]
     fn projects_values_blob_strictly_to_allowed_classes() {
         let blob = br#"{
-            "default": {"DEV_KEY": "1"},
-            "staging": {"STAGING_KEY": "2"},
-            "production": {"PROD_KEY": "secret-prod"}
+            "environments": {
+                "default": {"DEV_KEY": "1"},
+                "staging": {"STAGING_KEY": "2"},
+                "production": {"PROD_KEY": "secret-prod"}
+            }
         }"#;
         let sensitive = BTreeSet::new();
         let dev_only = BTreeSet::from([EnvironmentClass::Development]);
-        let projected = project_values_blob_for_classes(
-            blob,
-            &sensitive,
-            &dev_only,
-            &EnvironmentScope::AllProjectEnvironments,
-        )
-        .expect("project");
-        let parsed: BTreeMap<String, HashMap<String, String>> =
-            serde_json::from_slice(&projected).expect("parse projected");
-        assert!(parsed.contains_key("default"));
-        assert!(parsed.contains_key("staging"));
-        assert!(!parsed.contains_key("production"));
+        let (projected, was_projected) =
+            project_values_blob_for_classes(blob, &sensitive, &dev_only).expect("project");
+        assert!(was_projected);
+        #[derive(serde::Deserialize)]
+        struct Parsed {
+            environments: BTreeMap<String, HashMap<String, String>>,
+        }
+        let parsed: Parsed = serde_json::from_slice(&projected).expect("parse projected");
+        assert!(parsed.environments.contains_key("default"));
+        assert!(parsed.environments.contains_key("staging"));
+        assert!(!parsed.environments.contains_key("production"));
+
+        let both = BTreeSet::from([EnvironmentClass::Development, EnvironmentClass::Production]);
+        let (_, was_projected_both) =
+            project_values_blob_for_classes(blob, &sensitive, &both).expect("project both");
+        assert!(!was_projected_both);
 
         let classes = classes_present_in_values_blob(blob, &sensitive).expect("classes");
-        assert_eq!(
-            classes,
-            BTreeSet::from([EnvironmentClass::Development, EnvironmentClass::Production])
+        assert_eq!(classes, both);
+
+        // Bare un-enveloped JSON must fail closed (never misclassify `environments`).
+        assert!(
+            project_values_blob_for_classes(
+                br#"{"default":{"DEV":"1"},"production":{"PROD":"s"}}"#,
+                &sensitive,
+                &dev_only
+            )
+            .is_err()
         );
     }
 
@@ -592,7 +827,7 @@ mod tests {
             vault_id: vault_id.to_owned(),
             values_require_approval: false,
             allowed_stage_accounts: Vec::new(),
-            existing_marker_bytes: None,
+            existing_marker: ExistingMarkerState::Absent,
         };
         let req = KeychainBatchRequest {
             home: test_home(),

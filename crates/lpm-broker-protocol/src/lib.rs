@@ -6,17 +6,17 @@ pub mod messages;
 pub mod policy;
 
 pub use messages::{
-    AgentCapabilities, BrokerError, BrokerErrorCode, BrokerWireRequest, BrokerWireResponse,
-    EnvironmentClass, EnvironmentScope, HelloRequest, HelloResponse, HomeScope,
+    AgentCapabilities, BrokerError, BrokerErrorCode, BrokerWireRequest, BrokerWireRequestRef,
+    BrokerWireResponse, EnvironmentClass, EnvironmentScope, HelloRequest, HelloResponse, HomeScope,
     KeychainAccessClass, KeychainBatchRequest, KeychainBatchResponse, NoticeRequest, OperationId,
     RequestMode, TypedKeychainOp, TypedKeychainResult, WriteAccessIntent, classify_environment,
     decode_frame, decode_payload, encode_frame, encode_payload,
 };
 pub use policy::{
-    AccountKind, AccountScopeContext, AllowedWriteFields, OperationFieldAllowlist,
-    OperationPolicyViolation, classes_present_in_values_blob, project_values_blob_for_classes,
-    validate_account_for_vault, validate_batch_request,
-    validate_marker_update_preserves_protection, validate_operation,
+    AccountKind, AccountScopeContext, AllowedWriteFields, ExistingMarkerState,
+    OperationFieldAllowlist, OperationPolicyViolation, classes_present_in_values_blob,
+    is_valid_vault_id, project_values_blob_for_classes, validate_account_for_vault,
+    validate_batch_request, validate_marker_update_preserves_protection, validate_operation,
 };
 
 /// Current CLI-to-Agent wire protocol version.

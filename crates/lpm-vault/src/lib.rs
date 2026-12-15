@@ -377,7 +377,7 @@ pub(crate) fn check_override_edits_against_brokered(
 
 /// Workflow-test helpers for seeding protected companion state in file-vault
 /// homes without exposing any production CLI mutation surface.
-#[cfg(feature = "acceptance-test-hooks")]
+#[cfg(any(test, feature = "acceptance-test-hooks"))]
 pub mod test_protection {
     use std::path::Path;
 
@@ -534,6 +534,13 @@ pub struct RunEnvironment {
     /// Personal overrides from other environments of the same project,
     /// populated only when `protection.is_protected()`.
     pub other_env_overrides: std::collections::BTreeMap<String, PersonalOverrides>,
+    /// True when the values blob was projected by LPM Vault Agent to a subset
+    /// of environment classes (e.g. production omitted under a development
+    /// approval window).
+    pub values_projected: bool,
+    /// `(environment, key)` pairs in the returned projected environments whose
+    /// values contain a hidden secret from an excluded environment class.
+    pub cross_class_tainted_keys: std::collections::BTreeSet<(String, String)>,
 }
 
 impl Default for RunEnvironment {
@@ -548,6 +555,8 @@ impl Default for RunEnvironment {
             has_brokered_credentials: false,
             other_env_values: EnvironmentMap::new(),
             other_env_overrides: std::collections::BTreeMap::new(),
+            values_projected: false,
+            cross_class_tainted_keys: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -653,6 +662,8 @@ pub(crate) struct StoredRunEnvironment {
     pub(crate) has_brokered_credentials: bool,
     pub(crate) other_env_values: EnvironmentMap,
     pub(crate) other_env_overrides: std::collections::BTreeMap<String, PersonalOverrides>,
+    pub(crate) values_projected: bool,
+    pub(crate) cross_class_tainted_keys: std::collections::BTreeSet<(String, String)>,
 }
 
 /// Authorize `operation` on `vault_id` against the feature marker of the
@@ -664,18 +675,25 @@ pub(crate) fn authorize_companion(
     vault_id: &str,
     operation: companion::gate::Operation,
 ) -> Result<(), String> {
-    if force_file_vault_backend() {
-        return fallback::companion::authorize_unlocked(directory, vault_id, operation).map(|_| ());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = directory;
-        keychain::authorize_unlocked(vault_id, operation)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        fallback::companion::authorize_unlocked(directory, vault_id, operation).map(|_| ())
-    }
+    broker::with_operation_scope(
+        vault_id,
+        broker::EnvironmentScope::AllProjectEnvironments,
+        || {
+            if force_file_vault_backend() {
+                return fallback::companion::authorize_unlocked(directory, vault_id, operation)
+                    .map(|_| ());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = directory;
+                keychain::authorize_unlocked(vault_id, operation)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                fallback::companion::authorize_unlocked(directory, vault_id, operation).map(|_| ())
+            }
+        },
+    )
 }
 
 /// The env project a values write was checked for: the one `project_dir`
@@ -1151,6 +1169,8 @@ pub struct StoredEnvironmentsWithProtection {
     pub overrides: std::collections::BTreeMap<String, PersonalOverrides>,
     pub protection: EffectiveProtection,
     pub brokered: EffectiveBrokered,
+    pub values_projected: bool,
+    pub cross_class_tainted_keys: std::collections::BTreeSet<(String, String)>,
 }
 
 impl StoredEnvironmentsWithProtection {
@@ -1203,6 +1223,8 @@ impl StoredEnvironmentsWithProtection {
             has_brokered_credentials,
             other_env_values,
             other_env_overrides,
+            values_projected: self.values_projected,
+            cross_class_tainted_keys: self.cross_class_tainted_keys.clone(),
         }
     }
 }
@@ -1219,6 +1241,8 @@ pub fn try_get_all_environments_with_protection(
             overrides: std::collections::BTreeMap::new(),
             protection: EffectiveProtection::Unprotected,
             brokered: EffectiveBrokered::None,
+            values_projected: false,
+            cross_class_tainted_keys: std::collections::BTreeSet::new(),
         });
     };
     validate_explicit_vault_id(&vault_id)?;
@@ -1240,6 +1264,8 @@ pub fn try_get_all_environments_with_protection(
             overrides,
             protection: read.protection,
             brokered: read.brokered,
+            values_projected: read.values_projected,
+            cross_class_tainted_keys: read.cross_class_tainted_keys,
         })
     })
 }
@@ -1308,6 +1334,8 @@ pub fn try_get_run_environment_excluding_overrides(
         has_brokered_credentials,
         other_env_values,
         other_env_overrides,
+        values_projected: stored.values_projected,
+        cross_class_tainted_keys: stored.cross_class_tainted_keys,
     })
 }
 
@@ -1338,21 +1366,29 @@ fn read_effective_protection_unlocked(
     directory: &storage_transaction::VaultStorageDirectory,
     vault_id: &str,
 ) -> Result<EffectiveProtection, String> {
-    if force_file_vault_backend() {
-        return fallback::companion::read_effective_protection_unlocked(directory, vault_id);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let keychain_prot = keychain::read_effective_protection_unlocked(vault_id)?;
-        if keychain_prot.is_protected() {
-            return Ok(keychain_prot);
-        }
-        fallback::companion::read_effective_protection_unlocked(directory, vault_id)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        fallback::companion::read_effective_protection_unlocked(directory, vault_id)
-    }
+    broker::with_operation_scope(
+        vault_id,
+        broker::EnvironmentScope::AllProjectEnvironments,
+        || {
+            if force_file_vault_backend() {
+                return fallback::companion::read_effective_protection_unlocked(
+                    directory, vault_id,
+                );
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let keychain_prot = keychain::read_effective_protection_unlocked(vault_id)?;
+                if keychain_prot.is_protected() {
+                    return Ok(keychain_prot);
+                }
+                fallback::companion::read_effective_protection_unlocked(directory, vault_id)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                fallback::companion::read_effective_protection_unlocked(directory, vault_id)
+            }
+        },
+    )
 }
 
 /// Returns `true` if ANY project in the current LPM home has secret hiding
@@ -1455,6 +1491,8 @@ pub fn try_get_run_environment_for_project_vault(
                     has_brokered_credentials: stored.has_brokered_credentials,
                     other_env_values: stored.other_env_values,
                     other_env_overrides: stored.other_env_overrides,
+                    values_projected: stored.values_projected,
+                    cross_class_tainted_keys: stored.cross_class_tainted_keys,
                 })
             },
         )
@@ -1499,6 +1537,8 @@ pub fn try_get_run_environment_for_vault_id(
                     has_brokered_credentials: stored.has_brokered_credentials,
                     other_env_values: stored.other_env_values,
                     other_env_overrides: stored.other_env_overrides,
+                    values_projected: stored.values_projected,
+                    cross_class_tainted_keys: stored.cross_class_tainted_keys,
                 })
             },
         )
@@ -1664,6 +1704,10 @@ pub struct AllRunEnvironments {
     pub brokered: EffectiveBrokered,
     /// Whether the project has level-3 brokered credentials enabled.
     pub has_brokered_credentials: bool,
+    /// See [`RunEnvironment::values_projected`].
+    pub values_projected: bool,
+    /// See [`RunEnvironment::cross_class_tainted_keys`].
+    pub cross_class_tainted_keys: std::collections::BTreeSet<(String, String)>,
 }
 
 impl Default for AllRunEnvironments {
@@ -1675,6 +1719,8 @@ impl Default for AllRunEnvironments {
             protection: EffectiveProtection::Unprotected,
             brokered: EffectiveBrokered::None,
             has_brokered_credentials: false,
+            values_projected: false,
+            cross_class_tainted_keys: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -1723,6 +1769,8 @@ impl AllRunEnvironments {
             has_brokered_credentials: self.has_brokered_credentials,
             other_env_values,
             other_env_overrides,
+            values_projected: self.values_projected,
+            cross_class_tainted_keys: self.cross_class_tainted_keys.clone(),
         }
     }
 
@@ -1779,6 +1827,8 @@ pub fn try_get_all_run_environments(project_dir: &Path) -> Result<AllRunEnvironm
         protection: stored.protection,
         brokered: stored.brokered,
         has_brokered_credentials: stored.has_brokered_credentials,
+        values_projected: stored.values_projected,
+        cross_class_tainted_keys: stored.cross_class_tainted_keys,
     })
 }
 
@@ -1811,6 +1861,8 @@ pub fn try_get_all_run_environments_for_vault_id(
         protection: stored.protection,
         brokered: stored.brokered,
         has_brokered_credentials: stored.has_brokered_credentials,
+        values_projected: stored.values_projected,
+        cross_class_tainted_keys: stored.cross_class_tainted_keys,
     })
 }
 
@@ -1821,41 +1873,50 @@ pub(crate) struct StoredRunEnvironments {
     pub(crate) protection: EffectiveProtection,
     pub(crate) brokered: EffectiveBrokered,
     pub(crate) has_brokered_credentials: bool,
+    pub(crate) values_projected: bool,
+    pub(crate) cross_class_tainted_keys: std::collections::BTreeSet<(String, String)>,
 }
 
 fn read_all_run_environments_unlocked(
     directory: &storage_transaction::VaultStorageDirectory,
     vault_id: &str,
 ) -> Result<StoredRunEnvironments, String> {
-    if force_file_vault_backend() {
-        return fallback::read_all_run_environments_unlocked(directory, vault_id);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut stored = keychain::read_all_for_run_unlocked(vault_id)?;
-        if stored.values.is_none() {
-            let file_stored = fallback::read_all_run_environments_unlocked(directory, vault_id)?;
-            if file_stored.values.is_some() || file_stored.protection.is_protected() {
-                stored.values = file_stored.values;
-                if stored.overrides.is_empty() && !file_stored.overrides.is_empty() {
-                    stored.overrides = file_stored.overrides;
-                    stored.overrides_identity = file_stored.overrides_identity;
-                }
-                if !stored.protection.is_protected() {
-                    stored.protection = file_stored.protection;
-                }
-                if !stored.brokered.is_present() {
-                    stored.brokered = file_stored.brokered;
-                }
-                stored.has_brokered_credentials |= file_stored.has_brokered_credentials;
+    broker::with_operation_scope(
+        vault_id,
+        broker::EnvironmentScope::AllProjectEnvironments,
+        || {
+            if force_file_vault_backend() {
+                return fallback::read_all_run_environments_unlocked(directory, vault_id);
             }
-        }
-        Ok(stored)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        fallback::read_all_run_environments_unlocked(directory, vault_id)
-    }
+            #[cfg(target_os = "macos")]
+            {
+                let mut stored = keychain::read_all_for_run_unlocked(vault_id)?;
+                if stored.values.is_none() {
+                    let file_stored =
+                        fallback::read_all_run_environments_unlocked(directory, vault_id)?;
+                    if file_stored.values.is_some() || file_stored.protection.is_protected() {
+                        stored.values = file_stored.values;
+                        if stored.overrides.is_empty() && !file_stored.overrides.is_empty() {
+                            stored.overrides = file_stored.overrides;
+                            stored.overrides_identity = file_stored.overrides_identity;
+                        }
+                        if !stored.protection.is_protected() {
+                            stored.protection = file_stored.protection;
+                        }
+                        if !stored.brokered.is_present() {
+                            stored.brokered = file_stored.brokered;
+                        }
+                        stored.has_brokered_credentials |= file_stored.has_brokered_credentials;
+                    }
+                }
+                Ok(stored)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                fallback::read_all_run_environments_unlocked(directory, vault_id)
+            }
+        },
+    )
 }
 
 fn read_run_environment_unlocked(
@@ -1864,48 +1925,60 @@ fn read_run_environment_unlocked(
     environment: &str,
     default_fallback: bool,
 ) -> Result<StoredRunEnvironment, String> {
-    if force_file_vault_backend() {
-        return fallback::read_run_environment_unlocked(
-            directory,
-            vault_id,
-            environment,
-            default_fallback,
-        );
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut stored = keychain::read_for_run_unlocked(vault_id, environment, default_fallback)?;
-        if stored.values.is_none() {
-            let file_stored = fallback::read_run_environment_unlocked(
-                directory,
-                vault_id,
-                environment,
-                default_fallback,
-            )?;
-            if file_stored.values.is_some() || file_stored.protection.is_protected() {
-                stored.values = file_stored.values;
-                stored.values_environment = file_stored.values_environment;
-                if stored.overrides.is_empty() && !file_stored.overrides.is_empty() {
-                    stored.overrides = file_stored.overrides;
-                    stored.overrides_identity = file_stored.overrides_identity;
-                }
-                if !stored.protection.is_protected() {
-                    stored.protection = file_stored.protection;
-                }
-                if !stored.brokered.is_present() {
-                    stored.brokered = file_stored.brokered;
-                }
-                stored.has_brokered_credentials |= file_stored.has_brokered_credentials;
-                stored.other_env_values = file_stored.other_env_values;
-                stored.other_env_overrides = file_stored.other_env_overrides;
+    broker::with_operation_scope(
+        vault_id,
+        broker::EnvironmentScope::single(environment),
+        || {
+            if force_file_vault_backend() {
+                return fallback::read_run_environment_unlocked(
+                    directory,
+                    vault_id,
+                    environment,
+                    default_fallback,
+                );
             }
-        }
-        Ok(stored)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        fallback::read_run_environment_unlocked(directory, vault_id, environment, default_fallback)
-    }
+            #[cfg(target_os = "macos")]
+            {
+                let mut stored =
+                    keychain::read_for_run_unlocked(vault_id, environment, default_fallback)?;
+                if stored.values.is_none() {
+                    let file_stored = fallback::read_run_environment_unlocked(
+                        directory,
+                        vault_id,
+                        environment,
+                        default_fallback,
+                    )?;
+                    if file_stored.values.is_some() || file_stored.protection.is_protected() {
+                        stored.values = file_stored.values;
+                        stored.values_environment = file_stored.values_environment;
+                        if stored.overrides.is_empty() && !file_stored.overrides.is_empty() {
+                            stored.overrides = file_stored.overrides;
+                            stored.overrides_identity = file_stored.overrides_identity;
+                        }
+                        if !stored.protection.is_protected() {
+                            stored.protection = file_stored.protection;
+                        }
+                        if !stored.brokered.is_present() {
+                            stored.brokered = file_stored.brokered;
+                        }
+                        stored.has_brokered_credentials |= file_stored.has_brokered_credentials;
+                        stored.other_env_values = file_stored.other_env_values;
+                        stored.other_env_overrides = file_stored.other_env_overrides;
+                    }
+                }
+                Ok(stored)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                fallback::read_run_environment_unlocked(
+                    directory,
+                    vault_id,
+                    environment,
+                    default_fallback,
+                )
+            }
+        },
+    )
 }
 
 /// Get all vault secrets for a specific environment.
@@ -2896,6 +2969,8 @@ struct StoredEnvironmentsRead {
     protection: EffectiveProtection,
     brokered: EffectiveBrokered,
     used_file_fallback: bool,
+    values_projected: bool,
+    cross_class_tainted_keys: std::collections::BTreeSet<(String, String)>,
 }
 
 fn read_all_overrides_for_effective_store_unlocked(
@@ -2932,12 +3007,16 @@ fn read_all_environments_excluding_overrides_unlocked(
                     protection,
                     brokered,
                     used_file_fallback: true,
+                    values_projected: false,
+                    cross_class_tainted_keys: std::collections::BTreeSet::new(),
                 });
             }
             #[cfg(target_os = "macos")]
             {
                 let (envs, keychain_protection, keychain_brokered) =
                     keychain::try_read_all_environments_excluding_overrides_unlocked(vault_id)?;
+                let (values_projected, cross_class_tainted_keys) =
+                    broker::take_current_scope_values_projection();
                 if envs.is_some() {
                     broker::notify_project_in_use(
                         vault_id,
@@ -2949,6 +3028,8 @@ fn read_all_environments_excluding_overrides_unlocked(
                         protection: keychain_protection,
                         brokered: keychain_brokered,
                         used_file_fallback: false,
+                        values_projected,
+                        cross_class_tainted_keys,
                     });
                 }
                 let (file_envs, file_protection, file_brokered) =
@@ -2975,6 +3056,8 @@ fn read_all_environments_excluding_overrides_unlocked(
                     protection,
                     brokered,
                     used_file_fallback: true,
+                    values_projected: false,
+                    cross_class_tainted_keys: std::collections::BTreeSet::new(),
                 })
             }
             #[cfg(not(target_os = "macos"))]
@@ -2993,6 +3076,8 @@ fn read_all_environments_excluding_overrides_unlocked(
                     protection,
                     brokered,
                     used_file_fallback: true,
+                    values_projected: false,
+                    cross_class_tainted_keys: std::collections::BTreeSet::new(),
                 })
             }
         },
@@ -3023,7 +3108,25 @@ fn read_all_environments_with_digest_unlocked(
             }
             #[cfg(target_os = "macos")]
             {
-                keychain::try_read_all_environments_with_digest_unlocked(vault_id)
+                let gen_before = storage_transaction::vault_lock_release_generation();
+                let mut read = keychain::try_read_all_environments_with_digest_unlocked(vault_id)?;
+                // If `.vault-keychain.lock` was temporarily released while
+                // waiting for approval during this read, another process may
+                // have committed a change. Re-read once with the lock pinned so
+                // read-modify-write callers always merge from fresh base state.
+                if storage_transaction::vault_lock_release_generation() != gen_before {
+                    read = storage_transaction::with_vault_lock_pinned(|| {
+                        keychain::try_read_all_environments_with_digest_unlocked(vault_id)
+                    })?;
+                }
+                let (projected, _) = broker::take_current_scope_values_projection();
+                if projected {
+                    return Err(broker::format_env_broker_error(&broker::BrokerError::new(
+                        broker::BrokerErrorCode::ScopeDenied,
+                        "refusing to read-modify-write from a projected partial environment view; approve all environment classes in LPM Vault",
+                    )));
+                }
+                Ok(read)
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -3037,17 +3140,23 @@ fn vault_payload_digest_unlocked(
     directory: &storage_transaction::VaultStorageDirectory,
     vault_id: &str,
 ) -> Result<Option<[u8; 32]>, String> {
-    if force_file_vault_backend() {
-        return fallback::vault_payload_digest_unlocked(directory, vault_id);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        keychain::vault_payload_digest_unlocked(vault_id)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        fallback::vault_payload_digest_unlocked(directory, vault_id)
-    }
+    broker::with_operation_scope(
+        vault_id,
+        broker::EnvironmentScope::AllProjectEnvironments,
+        || {
+            if force_file_vault_backend() {
+                return fallback::vault_payload_digest_unlocked(directory, vault_id);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                keychain::vault_payload_digest_unlocked(vault_id)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                fallback::vault_payload_digest_unlocked(directory, vault_id)
+            }
+        },
+    )
 }
 
 fn write_all_environments_unlocked(
@@ -3092,8 +3201,10 @@ fn write_all_environments_unlocked(
                 }
             };
             if result.is_ok() {
-                let is_protected = companion::known_gate(vault_id)
-                    .is_some_and(|gate| companion::protection::is_protected_marker(gate.marker()));
+                let is_protected = broker::was_vault_protected_in_scope(vault_id)
+                    || companion::known_gate(vault_id).is_some_and(|gate| {
+                        companion::protection::is_protected_marker(gate.marker())
+                    });
                 broker::notify_project_changed(
                     vault_id,
                     broker::EnvironmentScope::AllProjectEnvironments,
@@ -3137,37 +3248,56 @@ fn write_all_environments_following_unlocked(
     // The overrides of an environment it renames or removes move or go.
     override_marker::report_access(override_marker::Access::Change { vault_id })?;
     let edits = [companion::overrides::change::Edit::EnvironmentsChanged { renamed, removed }];
-    if force_file_vault_backend() {
-        return fallback::companion::write_values_following_unlocked(
-            directory,
-            vault_id,
-            environments,
-            recording,
-            &edits,
-        );
-    }
-    #[cfg(target_os = "macos")]
-    {
-        keychain::write_all_environments_following_unlocked(
-            vault_id,
-            project_name,
-            project_path,
-            environments,
-            recording,
-            &edits,
-        )
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (project_name, project_path);
-        fallback::companion::write_values_following_unlocked(
-            directory,
-            vault_id,
-            environments,
-            recording,
-            &edits,
-        )
-    }
+    broker::with_operation_scope(
+        vault_id,
+        broker::EnvironmentScope::AllProjectEnvironments,
+        || {
+            let result = if force_file_vault_backend() {
+                fallback::companion::write_values_following_unlocked(
+                    directory,
+                    vault_id,
+                    environments,
+                    recording,
+                    &edits,
+                )
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    keychain::write_all_environments_following_unlocked(
+                        vault_id,
+                        project_name,
+                        project_path,
+                        environments,
+                        recording,
+                        &edits,
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (project_name, project_path);
+                    fallback::companion::write_values_following_unlocked(
+                        directory,
+                        vault_id,
+                        environments,
+                        recording,
+                        &edits,
+                    )
+                }
+            };
+            if result.is_ok() {
+                let is_protected = broker::was_vault_protected_in_scope(vault_id)
+                    || companion::known_gate(vault_id).is_some_and(|gate| {
+                        companion::protection::is_protected_marker(gate.marker())
+                    });
+                broker::notify_project_changed(
+                    vault_id,
+                    broker::EnvironmentScope::AllProjectEnvironments,
+                    is_protected,
+                );
+            }
+            result
+        },
+    )
 }
 
 /// Delete one or more secrets from the vault.
@@ -3445,19 +3575,21 @@ pub fn export_env_content_from_env(
 // ─── Platform dispatch ─────────────────────────────────────────────
 
 fn read_secrets_env(vault_id: &str, env: &str) -> Result<Option<HashMap<String, String>>, String> {
-    if force_file_vault_backend() {
-        return fallback::read_vault_file_env(vault_id, env);
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(secrets) = keychain::try_read_vault_env(vault_id, env)? {
-            return Ok(Some(secrets));
+    broker::with_operation_scope(vault_id, broker::EnvironmentScope::single(env), || {
+        if force_file_vault_backend() {
+            return fallback::read_vault_file_env(vault_id, env);
         }
-    }
 
-    // Fallback now supports environments
-    fallback::read_vault_file_env(vault_id, env)
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(secrets) = keychain::try_read_vault_env(vault_id, env)? {
+                return Ok(Some(secrets));
+            }
+        }
+
+        // Fallback now supports environments
+        fallback::read_vault_file_env(vault_id, env)
+    })
 }
 
 fn read_secrets_env_with_default_fallback(
@@ -3467,18 +3599,22 @@ fn read_secrets_env_with_default_fallback(
     #[cfg(test)]
     ENVIRONMENT_TARGETED_DECODE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-    if force_file_vault_backend() {
-        return fallback::read_vault_file_env_with_default_fallback(vault_id, env);
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(secrets) = keychain::try_read_vault_env_with_default_fallback(vault_id, env)? {
-            return Ok(Some(secrets));
+    broker::with_operation_scope(vault_id, broker::EnvironmentScope::single(env), || {
+        if force_file_vault_backend() {
+            return fallback::read_vault_file_env_with_default_fallback(vault_id, env);
         }
-    }
 
-    fallback::read_vault_file_env_with_default_fallback(vault_id, env)
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(secrets) =
+                keychain::try_read_vault_env_with_default_fallback(vault_id, env)?
+            {
+                return Ok(Some(secrets));
+            }
+        }
+
+        fallback::read_vault_file_env_with_default_fallback(vault_id, env)
+    })
 }
 
 fn mutate_secrets_env<T>(
@@ -3489,20 +3625,45 @@ fn mutate_secrets_env<T>(
     operation: impl FnOnce(&mut HashMap<String, String>) -> T,
     source: &history::Source,
 ) -> Result<T, String> {
-    if force_file_vault_backend() {
-        return fallback::mutate_vault_file_env(vault_id, env, operation, source);
-    }
+    broker::with_operation_scope(
+        vault_id,
+        broker::EnvironmentScope::AllProjectEnvironments,
+        || {
+            let result = if force_file_vault_backend() {
+                fallback::mutate_vault_file_env(vault_id, env, operation, source)
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    keychain::mutate_vault_env(
+                        vault_id,
+                        project_name,
+                        project_path,
+                        env,
+                        operation,
+                        source,
+                    )
+                }
 
-    #[cfg(target_os = "macos")]
-    {
-        keychain::mutate_vault_env(vault_id, project_name, project_path, env, operation, source)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (project_name, project_path);
-        fallback::mutate_vault_file_env(vault_id, env, operation, source)
-    }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (project_name, project_path);
+                    fallback::mutate_vault_file_env(vault_id, env, operation, source)
+                }
+            };
+            if result.is_ok() {
+                let is_protected = broker::was_vault_protected_in_scope(vault_id)
+                    || companion::known_gate(vault_id).is_some_and(|gate| {
+                        companion::protection::is_protected_marker(gate.marker())
+                    });
+                broker::notify_project_changed(
+                    vault_id,
+                    broker::EnvironmentScope::AllProjectEnvironments,
+                    is_protected,
+                );
+            }
+            result
+        },
+    )
 }
 
 fn mutate_existing_secrets_env<T>(
@@ -3513,27 +3674,45 @@ fn mutate_existing_secrets_env<T>(
     operation: impl FnOnce(&mut HashMap<String, String>) -> (T, bool),
     source: &history::Source,
 ) -> Result<Option<T>, String> {
-    if force_file_vault_backend() {
-        return fallback::mutate_existing_vault_file_env(vault_id, env, operation, source);
-    }
+    broker::with_operation_scope(
+        vault_id,
+        broker::EnvironmentScope::AllProjectEnvironments,
+        || {
+            let result = if force_file_vault_backend() {
+                fallback::mutate_existing_vault_file_env(vault_id, env, operation, source)
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    keychain::mutate_existing_vault_env(
+                        vault_id,
+                        project_name,
+                        project_path,
+                        env,
+                        operation,
+                        source,
+                    )
+                }
 
-    #[cfg(target_os = "macos")]
-    {
-        keychain::mutate_existing_vault_env(
-            vault_id,
-            project_name,
-            project_path,
-            env,
-            operation,
-            source,
-        )
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (project_name, project_path);
-        fallback::mutate_existing_vault_file_env(vault_id, env, operation, source)
-    }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (project_name, project_path);
+                    fallback::mutate_existing_vault_file_env(vault_id, env, operation, source)
+                }
+            };
+            if matches!(result, Ok(Some(_))) {
+                let is_protected = broker::was_vault_protected_in_scope(vault_id)
+                    || companion::known_gate(vault_id).is_some_and(|gate| {
+                        companion::protection::is_protected_marker(gate.marker())
+                    });
+                broker::notify_project_changed(
+                    vault_id,
+                    broker::EnvironmentScope::AllProjectEnvironments,
+                    is_protected,
+                );
+            }
+            result
+        },
+    )
 }
 
 fn write_all_environments(
@@ -3543,20 +3722,44 @@ fn write_all_environments(
     environments: &HashMap<String, HashMap<String, String>>,
     source: &history::Source,
 ) -> Result<(), String> {
-    if force_file_vault_backend() {
-        return fallback::write_all_environments(vault_id, environments, source);
-    }
+    broker::with_operation_scope(
+        vault_id,
+        broker::EnvironmentScope::AllProjectEnvironments,
+        || {
+            let result = if force_file_vault_backend() {
+                fallback::write_all_environments(vault_id, environments, source)
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    keychain::write_all_environments(
+                        vault_id,
+                        project_name,
+                        project_path,
+                        environments,
+                        source,
+                    )
+                }
 
-    #[cfg(target_os = "macos")]
-    {
-        keychain::write_all_environments(vault_id, project_name, project_path, environments, source)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (project_name, project_path);
-        fallback::write_all_environments(vault_id, environments, source)
-    }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (project_name, project_path);
+                    fallback::write_all_environments(vault_id, environments, source)
+                }
+            };
+            if result.is_ok() {
+                let is_protected = broker::was_vault_protected_in_scope(vault_id)
+                    || companion::known_gate(vault_id).is_some_and(|gate| {
+                        companion::protection::is_protected_marker(gate.marker())
+                    });
+                broker::notify_project_changed(
+                    vault_id,
+                    broker::EnvironmentScope::AllProjectEnvironments,
+                    is_protected,
+                );
+            }
+            result
+        },
+    )
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────
