@@ -786,8 +786,11 @@ fn workspace_root_of_project(project_dir: &Path) -> Result<Option<PathBuf>, LpmE
 /// in CI: for a workspace project, whether the workspace has a lockfile, as
 /// a recursive install decides it; otherwise whether the project has one.
 pub(crate) fn auto_freezes_in_ci(project_dir: &Path) -> Result<bool, LpmError> {
-    if workspace_root_of_project(project_dir)?.is_none() {
+    let Some(root) = workspace_root_of_project(project_dir)? else {
         return Ok(lpm_lockfile::Lockfile::read_for_project(project_dir).is_ok());
+    };
+    if let Some(decided) = super::workspace_lockfile::recorded_auto_frozen(&root) {
+        return Ok(decided);
     }
     match crate::workspace_discovery_cache::discover_workspace(project_dir)
         .map_err(|error| LpmError::Workspace(error.to_string()))?
@@ -838,9 +841,23 @@ pub(crate) async fn validate_frozen_member_install(
     {
         return Ok(());
     }
+    let passed = || {
+        FROZEN_PREFLIGHT_PASSED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((project.clone(), omit_policy));
+    };
     // A project the workspace doesn't declare installs on its own, and its
     // own install checks its lockfile.
-    if workspace_root_of_project(project_dir)?.is_none() {
+    let Some(root) = workspace_root_of_project(project_dir)? else {
+        passed();
+        return Ok(());
+    };
+    // The command already decided that `Auto` leaves this workspace's
+    // installs mutable.
+    if frozen_lockfile == super::FrozenLockfileMode::Auto
+        && super::workspace_lockfile::recorded_auto_frozen(&root) == Some(false)
+    {
         return Ok(());
     }
     // A workspace that fails discovery fails its member's install later too;
@@ -1069,6 +1086,68 @@ mod frozen_preflight_tests {
             crate::workspace_discovery_cache::unscoped_discoveries(),
             before,
             "an install that can't be frozen discovers no workspace"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ci_install_of_an_unlocked_workspace_discovers_it_once() {
+        let _env = crate::test_env::ScopedEnv::update(
+            ["GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "CIRCLECI"]
+                .map(|key| (key, None))
+                .into_iter()
+                .chain([("CI", Some(std::ffi::OsString::from("true")))]),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{ "name": "ws", "private": true, "workspaces": ["packages/*"] }"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("packages/app")).unwrap();
+        std::fs::write(
+            dir.path().join("packages/app/package.json"),
+            r#"{ "name": "app", "version": "1.0.0" }"#,
+        )
+        .unwrap();
+        let standalone = tempfile::tempdir().unwrap();
+        std::fs::write(
+            standalone.path().join("package.json"),
+            r#"{ "name": "alone", "version": "1.0.0" }"#,
+        )
+        .unwrap();
+        let before = crate::workspace_discovery_cache::unscoped_discoveries();
+
+        // The dispatcher checks first, then the install itself.
+        for _ in 0..2 {
+            for project in [
+                dir.path().join("packages/app"),
+                standalone.path().to_path_buf(),
+            ] {
+                validate_frozen_member_install(
+                    &project,
+                    super::super::FrozenLockfileMode::Auto,
+                    InstallOmitPolicy::default(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+
+        assert_eq!(
+            crate::workspace_discovery_cache::unscoped_discoveries(),
+            before + 1,
+            "the second check reuses the decision that the workspace stays mutable"
+        );
+        assert!(
+            FROZEN_PREFLIGHT_PASSED
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(passed, _)| *passed
+                    == crate::workspace_discovery_cache::canonicalize_or_original(
+                        standalone.path()
+                    )),
+            "a project outside any workspace is checked once"
         );
     }
 }

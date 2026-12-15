@@ -1842,6 +1842,18 @@ pub(super) fn decide_auto_frozen(root: &Path, has_lockfile: bool) -> bool {
         .or_insert(has_lockfile)
 }
 
+/// The decision [`decide_auto_frozen`] recorded for the workspace at
+/// `root`, if this command made one.
+pub(super) fn recorded_auto_frozen(root: &Path) -> Option<bool> {
+    AUTO_FROZEN_DECISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&crate::workspace_discovery_cache::canonicalize_or_original(
+            root,
+        ))
+        .copied()
+}
+
 /// Whether `Auto` freezes the member install running here in CI: the
 /// command's decision for its workspace, or else whether the workspace had
 /// a lockfile when its transaction began, as a recursive install decides.
