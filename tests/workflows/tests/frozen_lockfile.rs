@@ -1637,6 +1637,52 @@ fn a_frozen_install_of_a_publish_directory_checks_the_members_it_links_before_it
 }
 
 #[test]
+fn a_ci_install_with_force_of_a_publish_directory_that_links_a_locked_workspace_fails_before_its_hook()
+ {
+    let project = workspace_with_hooked_lib();
+    project.write_file(
+        "packages/pub/package.json",
+        r#"{ "name": "pub", "version": "1.0.0", "publishConfig": { "directory": "dist" } }"#,
+    );
+    let dist = serde_json::json!({
+        "name": "pub",
+        "version": "1.0.0",
+        "dependencies": { "lib": "workspace:*" },
+        "scripts": {
+            "pnpm:devPreinstall": "node -e \"require('fs').writeFileSync('dist-dev-preinstall.marker', 'ran')\""
+        }
+    });
+    project.write_file("packages/pub/dist/package.json", &dist.to_string());
+    // Only the workspace is locked; the publish directory has no lockfile.
+    install_workspace_once(&project);
+    assert!(!project.path().join("packages/pub/dist/lpm.lock").exists());
+    remove_hook_markers(&project);
+
+    let output = lpm(&project)
+        .current_dir(project.path().join("packages/pub/dist"))
+        .env("CI", "true")
+        .args(["install", "--force", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the install");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("frozen installs cannot force fresh resolution"),
+        "{stderr}"
+    );
+    assert!(
+        !project
+            .path()
+            .join("packages/pub/dist/dist-dev-preinstall.marker")
+            .exists(),
+        "the publish directory's hook ran before the linked install refused --force"
+    );
+    for marker in HOOK_MARKERS {
+        assert!(!project.path().join(marker).exists(), "ran {marker}");
+    }
+}
+
+#[test]
 fn a_frozen_workspace_install_with_force_fails_before_any_hook() {
     let root_hook = "node -e \"require('fs').writeFileSync('root-dev-preinstall.marker', 'ran')\"";
     for pnpm_workspace in [false, true] {

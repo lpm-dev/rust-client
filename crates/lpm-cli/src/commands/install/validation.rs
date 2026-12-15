@@ -226,6 +226,29 @@ pub(super) fn frozen_install_accepts_lockfile(
     lockfile: &lpm_lockfile::Lockfile,
     auto_install_peers: bool,
 ) -> Result<(), LpmError> {
+    frozen_install_accepts_lockfile_and_force(
+        project_dir,
+        lockfile_path,
+        package,
+        workspace,
+        lockfile,
+        auto_install_peers,
+        false,
+    )
+}
+
+/// [`frozen_install_accepts_lockfile`] for an install given `force`, which
+/// it refuses where the install does: after the patch records, before the
+/// importer snapshot.
+pub(super) fn frozen_install_accepts_lockfile_and_force(
+    project_dir: &Path,
+    lockfile_path: &Path,
+    package: &lpm_workspace::PackageJson,
+    workspace: Option<&lpm_workspace::Workspace>,
+    lockfile: &lpm_lockfile::Lockfile,
+    auto_install_peers: bool,
+    force: bool,
+) -> Result<(), LpmError> {
     let mut catalog_resolutions = Vec::new();
     let overrides = prepare_override_resolution_state(OverrideResolutionInput {
         package,
@@ -243,6 +266,9 @@ pub(super) fn frozen_install_accepts_lockfile(
     )?
     .with_locked_root_providers(project_dir, Some(lockfile));
     validate_lockfile_patch_records(lockfile_path, lockfile, &current.lockfile_patches)?;
+    if force {
+        return Err(frozen_force_refusal());
+    }
     validate_frozen_importer_snapshot(lockfile_path, lockfile, &current.importer_snapshot)
 }
 

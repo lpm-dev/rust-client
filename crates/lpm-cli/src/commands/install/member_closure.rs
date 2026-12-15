@@ -955,6 +955,7 @@ pub(crate) async fn validate_frozen_member_install(
                         &workspace,
                         frozen_lockfile,
                         omit_policy,
+                        force,
                     )
                     .await?;
                 }
@@ -1051,8 +1052,8 @@ fn validate_frozen_project_install(
     let Ok(global_config) = crate::commands::config::GlobalConfig::load_checked() else {
         return Ok(());
     };
-    // In the install's order: a lockfile it can't read, then `--force`, then
-    // what the lockfile holds.
+    // In the install's order: a lockfile it can't read, the patch records,
+    // `--force`, then the manifest the lockfile holds.
     let lockfile = match super::workspace_lockfile::read_metadata_shared(&lockfile_path) {
         Ok(lockfile) => lockfile,
         Err(error) => {
@@ -1065,16 +1066,14 @@ fn validate_frozen_project_install(
             ));
         }
     };
-    if force {
-        return Err(super::validation::frozen_force_refusal());
-    }
-    super::validation::frozen_install_accepts_lockfile(
+    super::validation::frozen_install_accepts_lockfile_and_force(
         project_dir,
         &lockfile_path,
         &package,
         workspace,
         &lockfile,
         super::setup::resolve_auto_install_peers(&package, &global_config),
+        force,
     )
 }
 
@@ -1087,6 +1086,7 @@ async fn validate_frozen_folder_links(
     workspace: &Arc<lpm_workspace::Workspace>,
     frozen_lockfile: super::FrozenLockfileMode,
     omit_policy: InstallOmitPolicy,
+    force: bool,
 ) -> Result<(), LpmError> {
     if frozen_lockfile == super::FrozenLockfileMode::Auto
         && !super::workspace_lockfile::decide_auto_frozen(
@@ -1107,6 +1107,10 @@ async fn validate_frozen_folder_links(
     .await?;
     if projects.is_empty() {
         return Ok(());
+    }
+    // Their frozen install refuses `--force`.
+    if force {
+        return Err(super::validation::frozen_force_refusal());
     }
     let targets: Vec<(&Path, &lpm_workspace::PackageJson)> = projects
         .into_iter()
