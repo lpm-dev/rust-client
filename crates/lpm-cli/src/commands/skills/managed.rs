@@ -3428,6 +3428,7 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         | LpmError::History { message, .. }
         | LpmError::Usage { message, .. } => message.clone(),
         LpmError::EnvHidden(context) => context.message.clone(),
+        LpmError::EnvBroker(context) => context.message.clone(),
         LpmError::Io(error) => error.to_string(),
         LpmError::Json(error) => error.to_string(),
         error @ (LpmError::InvalidPackageName(_)

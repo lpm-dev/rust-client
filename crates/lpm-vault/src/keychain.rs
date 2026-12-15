@@ -782,6 +782,12 @@ fn apply_project_transaction_after_recovery(
             }
         }
     }
+    let stage_accounts: Vec<String> = operations
+        .iter()
+        .filter_map(|op| op.staged_account.clone())
+        .collect();
+    let _stage_guard = crate::broker::enter_allowed_stage_accounts(stage_accounts);
+
     let companion_changes: Vec<(&str, Option<&[u8]>)> = mutations
         .iter()
         .filter(|mutation| crate::companion::account::is_in_companion_namespace(mutation.account()))

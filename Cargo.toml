@@ -39,6 +39,8 @@ members = [
     "crates/lpm-env-backup",
     "crates/lpm-env-companion",
     "crates/lpm-env-wasm",
+    "crates/lpm-broker-protocol",
+    "crates/lpm-broker-client",
     "crates/lpm-global",
     "crates/lpm-audit-corpus",
     "crates/lpm-triage-advisor",
@@ -97,6 +99,8 @@ lpm-env-codegen = { path = "crates/lpm-env-codegen" }
 lpm-env-source = { path = "crates/lpm-env-source" }
 lpm-env-backup = { path = "crates/lpm-env-backup" }
 lpm-env-companion = { path = "crates/lpm-env-companion" }
+lpm-broker-protocol = { path = "crates/lpm-broker-protocol" }
+lpm-broker-client = { path = "crates/lpm-broker-client" }
 lpm-global = { path = "crates/lpm-global" }
 
 # Async runtime

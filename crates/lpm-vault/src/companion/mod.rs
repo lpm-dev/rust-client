@@ -137,6 +137,16 @@ pub(crate) fn forget(vault_id: &str) {
     });
 }
 
+/// Clears every cached marker gate in the active lock scope after the vault
+/// transaction lock was temporarily released around an interactive prompt.
+pub(crate) fn forget_all() {
+    LOCK_SCOPE.with_borrow_mut(|scope| {
+        if let Some(gates) = scope.as_mut() {
+            gates.clear();
+        }
+    });
+}
+
 /// Replace what this lock scope knows about `vault_id`, after a change to its
 /// marker or records.
 /// The marker state this lock already read for `vault_id`, if it has.

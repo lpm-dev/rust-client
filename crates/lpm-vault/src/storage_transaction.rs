@@ -58,6 +58,7 @@ struct HomePrivacyCheck {
     unprotected: OnceLock<Option<Arc<str>>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct VaultStorageDirectory {
     directory: Arc<Dir>,
     display: PathBuf,
@@ -1071,6 +1072,103 @@ fn with_vault_transaction_before_lock<T>(
     )
 }
 
+struct ActiveTransactionLock {
+    directory: VaultStorageDirectory,
+    lock: Option<lpm_common::SingleFileExclusiveLockHandle>,
+}
+
+thread_local! {
+    static ACTIVE_TRANSACTION_LOCK: std::cell::RefCell<Option<ActiveTransactionLock>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ActiveTransactionLockGuard {
+    previous: Option<ActiveTransactionLock>,
+}
+
+impl Drop for ActiveTransactionLockGuard {
+    fn drop(&mut self) {
+        ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
+            *slot = self.previous.take();
+        });
+    }
+}
+
+/// Temporarily releases the home-wide `.vault-keychain.lock` around a blocking
+/// approval prompt or broker round trip so other projects and LPM Vault are
+/// never stalled while waiting for the user.
+///
+/// Reacquires and revalidates the lock and directory path before returning, and
+/// clears cached companion marker gates so subsequent operations observe any
+/// changes committed while the lock was released.
+pub(crate) fn with_vault_lock_released<T>(prompt: impl FnOnce() -> T) -> Result<T, String> {
+    let taken_dir = ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
+        let active = slot.as_mut()?;
+        // Drop the exclusive lock handle immediately before waiting.
+        let _released = active.lock.take()?;
+        Some(active.directory.clone())
+    });
+
+    let Some(directory) = taken_dir else {
+        return Ok(prompt());
+    };
+
+    struct ReacquireGuard {
+        directory: VaultStorageDirectory,
+        reacquired: bool,
+    }
+    impl Drop for ReacquireGuard {
+        fn drop(&mut self) {
+            if !self.reacquired
+                && let Ok(lock_file) = self
+                    .directory
+                    .open_lock(TRANSACTION_LOCK_NAME, "vault transaction lock")
+                && let Ok(lock) =
+                    lpm_common::acquire_single_file_exclusive_lock_from_file(lock_file)
+            {
+                ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
+                    if let Some(active) = slot.as_mut() {
+                        active.lock = Some(lock);
+                    }
+                });
+                crate::companion::forget_all();
+                crate::fallback::forget_scoped_data_key();
+            }
+        }
+    }
+
+    let mut guard = ReacquireGuard {
+        directory: directory.clone(),
+        reacquired: false,
+    };
+
+    let output = prompt();
+
+    let lock_file = directory.open_lock(TRANSACTION_LOCK_NAME, "vault transaction lock")?;
+    let verification_file = lock_file
+        .try_clone()
+        .map_err(|error| format!("failed to duplicate vault transaction lock: {error}"))?;
+    let lock =
+        lpm_common::acquire_single_file_exclusive_lock_from_file(lock_file).map_err(|error| {
+            format!("failed to reacquire vault transaction lock after prompt: {error}")
+        })?;
+    directory.validate_directory_path()?;
+    directory.validate_lock_path(
+        &verification_file,
+        OsStr::new(TRANSACTION_LOCK_NAME),
+        "vault transaction lock",
+    )?;
+    ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
+        if let Some(active) = slot.as_mut() {
+            active.lock = Some(lock);
+        }
+    });
+    guard.reacquired = true;
+    crate::companion::forget_all();
+    crate::fallback::forget_scoped_data_key();
+    Ok(output)
+}
+
 fn with_directory_transaction<T>(
     directory: VaultStorageDirectory,
     before_lock: Option<impl FnOnce() -> Result<(), String>>,
@@ -1091,7 +1189,7 @@ fn with_directory_transaction<T>(
             "vault transaction lock",
         )?;
     }
-    let _lock = lpm_common::acquire_single_file_exclusive_lock_from_file(lock_file)
+    let lock = lpm_common::acquire_single_file_exclusive_lock_from_file(lock_file)
         .map_err(|error| format!("failed to acquire vault transaction lock: {error}"))?;
     directory.validate_directory_path()?;
     directory.validate_lock_path(
@@ -1099,6 +1197,13 @@ fn with_directory_transaction<T>(
         OsStr::new(TRANSACTION_LOCK_NAME),
         "vault transaction lock",
     )?;
+    let previous = ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
+        slot.replace(ActiveTransactionLock {
+            directory: directory.clone(),
+            lock: Some(lock),
+        })
+    });
+    let _lock_guard = ActiveTransactionLockGuard { previous };
     let scope = LockScope::enter();
     let result = operation(&directory);
     if scope.companion.is_outermost() {
@@ -1141,6 +1246,18 @@ pub(crate) fn try_acquire_named_lock(
     label: &str,
 ) -> Result<Option<lpm_common::SingleFileExclusiveLockHandle>, String> {
     let directory = VaultStorageDirectory::open_lpm()?;
+    let lock_file = directory.open_lock(name, label)?;
+    lpm_common::try_acquire_single_file_exclusive_lock_from_file(lock_file)
+        .map_err(|error| format!("failed to acquire {label}: {error}"))
+}
+
+#[cfg(test)]
+pub(crate) fn try_acquire_named_lock_at(
+    root: &Path,
+    name: &str,
+    label: &str,
+) -> Result<Option<lpm_common::SingleFileExclusiveLockHandle>, String> {
+    let directory = VaultStorageDirectory::open_root(root)?;
     let lock_file = directory.open_lock(name, label)?;
     lpm_common::try_acquire_single_file_exclusive_lock_from_file(lock_file)
         .map_err(|error| format!("failed to acquire {label}: {error}"))

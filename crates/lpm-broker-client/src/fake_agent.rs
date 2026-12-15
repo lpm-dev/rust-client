@@ -1,0 +1,814 @@
+//! In-process fake LPM Vault Agent served over a Unix domain socket for
+//! hermetic tests (`test` / `acceptance-test-hooks` only).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use lpm_broker_protocol::{
+    AccountKind, AccountScopeContext, AgentCapabilities, BrokerError, BrokerErrorCode,
+    BrokerWireRequest, BrokerWireResponse, EnvironmentClass, HelloResponse, KeychainAccessClass,
+    KeychainBatchRequest, KeychainBatchResponse, NoticeRequest, PROTOCOL_VERSION, RequestMode,
+    TypedKeychainOp, TypedKeychainResult, WriteAccessIntent, classes_present_in_values_blob,
+    decode_frame, encode_frame, project_values_blob_for_classes, validate_account_for_vault,
+    validate_batch_request,
+};
+use lpm_env_companion::account::marker_account;
+use zeroize::Zeroizing;
+
+/// Fault mode injected by [`FakeBrokerAgent`] for protocol/error testing.
+#[derive(Debug, Clone, Default)]
+pub enum FakeAgentFault {
+    #[default]
+    None,
+    /// Reply to `hello` with `ok = false, error = SessionRefused`.
+    SessionRefused(String),
+    /// Reply to `hello` with an older protocol version.
+    IncompatibleProtocol(u16),
+    /// Reply to `hello` requiring a newer CLI protocol version.
+    RequireNewerCli(u16),
+    /// Sleep longer than the client's hello deadline without replying.
+    HangHello(Duration),
+    /// Drop the connection once on the first batch request (testing retry with
+    /// preserved `OperationId`s).
+    InterruptBatchOnce,
+    /// Refuse approval windows with `ApprovalDeclined` (60 s retry-after).
+    DeclineApproval,
+    /// Refuse approval windows with `ApprovalCancelled`.
+    CancelApproval,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredItem {
+    pub data: Vec<u8>,
+    pub access: KeychainAccessClass,
+}
+
+#[derive(Debug, Default)]
+pub struct FakeAgentState {
+    pub items: BTreeMap<String, StoredItem>,
+    pub sensitive_environments: BTreeMap<String, BTreeSet<String>>,
+    /// Approved classes per `vault_id`. If absent or missing a required class,
+    /// normal requests either auto-approve (default in tests) or follow
+    /// `require_explicit_window` / `fault`.
+    pub approved_classes: BTreeMap<String, BTreeSet<EnvironmentClass>>,
+    /// When true, the fake Agent refuses requests whose required classes are
+    /// not already in `approved_classes` with `ScopeDenied`.
+    pub require_explicit_window: bool,
+    pub screen_locked: bool,
+    pub locked_screen_cache: BTreeMap<String, StoredItem>,
+    pub applied_operation_ids: BTreeSet<String>,
+    pub notices: Vec<NoticeRequest>,
+    pub hello_count: usize,
+    pub batch_count: usize,
+    pub prompt_delay: Duration,
+    pub fault: FakeAgentFault,
+    interrupted_once: bool,
+}
+
+impl FakeAgentState {
+    pub fn insert_item(
+        &mut self,
+        account: impl Into<String>,
+        data: impl Into<Vec<u8>>,
+        access: KeychainAccessClass,
+    ) {
+        self.items.insert(
+            account.into(),
+            StoredItem {
+                data: data.into(),
+                access,
+            },
+        );
+    }
+
+    pub fn cache_for_locked_screen(
+        &mut self,
+        account: impl Into<String>,
+        data: impl Into<Vec<u8>>,
+        access: KeychainAccessClass,
+    ) {
+        self.locked_screen_cache.insert(
+            account.into(),
+            StoredItem {
+                data: data.into(),
+                access,
+            },
+        );
+    }
+}
+
+/// Running in-process fake LPM Vault Agent listening on a Unix domain socket.
+pub struct FakeBrokerAgent {
+    socket_path: PathBuf,
+    state: Arc<Mutex<FakeAgentState>>,
+    shutdown: Arc<AtomicBool>,
+    connections: Arc<AtomicUsize>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FakeBrokerAgent {
+    pub fn start(socket_path: PathBuf, state: FakeAgentState) -> std::io::Result<Self> {
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path)?;
+        listener.set_nonblocking(true)?;
+        let state = Arc::new(Mutex::new(state));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let connections = Arc::new(AtomicUsize::new(0));
+
+        let state_bg = Arc::clone(&state);
+        let shutdown_bg = Arc::clone(&shutdown);
+        let conns_bg = Arc::clone(&connections);
+        let thread = thread::spawn(move || {
+            while !shutdown_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        conns_bg.fetch_add(1, Ordering::Relaxed);
+                        let _ = stream.set_nonblocking(false);
+                        let state_conn = Arc::clone(&state_bg);
+                        let shutdown_conn = Arc::clone(&shutdown_bg);
+                        thread::spawn(move || handle_connection(stream, state_conn, shutdown_conn));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            socket_path,
+            state,
+            shutdown,
+            connections,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn state(&self) -> Arc<Mutex<FakeAgentState>> {
+        Arc::clone(&self.state)
+    }
+
+    pub fn connection_count(&self) -> usize {
+        self.connections.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for FakeBrokerAgent {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        let _ = UnixStream::connect(&self.socket_path);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+fn handle_connection(
+    mut stream: UnixStream,
+    state: Arc<Mutex<FakeAgentState>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut saw_hello = false;
+    while !shutdown.load(Ordering::Relaxed) {
+        let req = match decode_frame::<BrokerWireRequest>(&mut stream) {
+            Ok(req) => req,
+            Err(err) => {
+                if err.contains("timed out") || err.contains("WouldBlock") {
+                    continue;
+                }
+                break;
+            }
+        };
+        match req {
+            BrokerWireRequest::Hello(_hello) => {
+                let (hang, reply) = {
+                    let mut st = state.lock().unwrap();
+                    st.hello_count += 1;
+                    match &st.fault {
+                        FakeAgentFault::HangHello(dur) => (Some(*dur), None),
+                        FakeAgentFault::SessionRefused(detail) => (
+                            None,
+                            Some(HelloResponse {
+                                ok: false,
+                                protocol_version: PROTOCOL_VERSION,
+                                agent_version: "1.4.0-test".to_owned(),
+                                min_cli_protocol: 1,
+                                capabilities: AgentCapabilities::default(),
+                                error: Some(BrokerErrorCode::SessionRefused),
+                                detail: Some(detail.clone()),
+                            }),
+                        ),
+                        FakeAgentFault::IncompatibleProtocol(ver) => (
+                            None,
+                            Some(HelloResponse {
+                                ok: true,
+                                protocol_version: *ver,
+                                agent_version: "1.0.0-old".to_owned(),
+                                min_cli_protocol: 1,
+                                capabilities: AgentCapabilities::default(),
+                                error: None,
+                                detail: None,
+                            }),
+                        ),
+                        FakeAgentFault::RequireNewerCli(min_cli) => (
+                            None,
+                            Some(HelloResponse {
+                                ok: true,
+                                protocol_version: PROTOCOL_VERSION,
+                                agent_version: "2.0.0-future".to_owned(),
+                                min_cli_protocol: *min_cli,
+                                capabilities: AgentCapabilities {
+                                    keychain_proxy: true,
+                                    locked_screen_cache: true,
+                                    level3_sessions: false,
+                                },
+                                error: None,
+                                detail: None,
+                            }),
+                        ),
+                        _ => (
+                            None,
+                            Some(HelloResponse {
+                                ok: true,
+                                protocol_version: PROTOCOL_VERSION,
+                                agent_version: "1.4.0-test".to_owned(),
+                                min_cli_protocol: 1,
+                                capabilities: AgentCapabilities {
+                                    keychain_proxy: true,
+                                    locked_screen_cache: true,
+                                    level3_sessions: false,
+                                },
+                                error: None,
+                                detail: None,
+                            }),
+                        ),
+                    }
+                };
+                if let Some(dur) = hang {
+                    thread::sleep(dur);
+                    break;
+                }
+                if let Some(reply) = reply {
+                    saw_hello = reply.ok;
+                    if encode_frame(&mut stream, &BrokerWireResponse::Hello(reply)).is_err() {
+                        break;
+                    }
+                }
+            }
+            BrokerWireRequest::Notice(notice) => {
+                let mut st = state.lock().unwrap();
+                st.notices.push(notice);
+                let _ = encode_frame(&mut stream, &BrokerWireResponse::NoticeAck);
+            }
+            BrokerWireRequest::KeychainBatch(batch) => {
+                if !saw_hello {
+                    let resp = KeychainBatchResponse {
+                        ok: false,
+                        results: Vec::new(),
+                        error: Some(BrokerError::new(
+                            BrokerErrorCode::OperationForbidden,
+                            "hello handshake required before keychain batch",
+                        )),
+                    };
+                    let _ = encode_frame(&mut stream, &BrokerWireResponse::KeychainBatch(resp));
+                    break;
+                }
+
+                // Check for simulated disconnect-once or prompt delay without
+                // holding the mutex across sleep.
+                let (interrupt_now, delay) = {
+                    let mut st = state.lock().unwrap();
+                    let interrupt = matches!(st.fault, FakeAgentFault::InterruptBatchOnce)
+                        && !st.interrupted_once;
+                    if interrupt {
+                        st.interrupted_once = true;
+                    }
+                    (interrupt, st.prompt_delay)
+                };
+                if interrupt_now {
+                    break;
+                }
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+
+                let resp = {
+                    let mut st = state.lock().unwrap();
+                    execute_batch_in_fake(&mut st, &batch)
+                };
+                if encode_frame(&mut stream, &BrokerWireResponse::KeychainBatch(resp)).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn execute_batch_in_fake(
+    st: &mut FakeAgentState,
+    batch: &KeychainBatchRequest,
+) -> KeychainBatchResponse {
+    st.batch_count += 1;
+
+    if st.screen_locked && batch.mode == RequestMode::Normal {
+        return batch_err(BrokerError::default_for(BrokerErrorCode::MacLocked));
+    }
+
+    let values_require_approval = st
+        .items
+        .get(&batch.vault_id)
+        .is_some_and(|item| item.access == KeychainAccessClass::RequireApproval);
+    let existing_marker_bytes = st
+        .items
+        .get(&marker_account(&batch.vault_id))
+        .map(|item| item.data.clone());
+    let ctx = AccountScopeContext {
+        vault_id: batch.vault_id.clone(),
+        values_require_approval,
+        allowed_stage_accounts: batch.allowed_stage_accounts.clone(),
+        existing_marker_bytes,
+    };
+
+    let kinds = match validate_batch_request(batch, &ctx) {
+        Ok(kinds) => kinds,
+        Err(violation) => {
+            let code = match violation {
+                lpm_broker_protocol::OperationPolicyViolation::WriteWhileLocked => {
+                    BrokerErrorCode::MacLocked
+                }
+                lpm_broker_protocol::OperationPolicyViolation::AccountOutOfScope { .. }
+                | lpm_broker_protocol::OperationPolicyViolation::ValuesWriteRequiresAllEnvironments => {
+                    BrokerErrorCode::ScopeDenied
+                }
+                _ => BrokerErrorCode::OperationForbidden,
+            };
+            return batch_err(BrokerError::new(code, violation.to_string()));
+        }
+    };
+
+    match &st.fault {
+        FakeAgentFault::DeclineApproval => {
+            return batch_err(
+                BrokerError::default_for(BrokerErrorCode::ApprovalDeclined).with_retry_after(60),
+            );
+        }
+        FakeAgentFault::CancelApproval => {
+            return batch_err(BrokerError::default_for(BrokerErrorCode::ApprovalCancelled));
+        }
+        _ => {}
+    }
+
+    let sensitive = st
+        .sensitive_environments
+        .get(&batch.vault_id)
+        .cloned()
+        .unwrap_or_default();
+
+    // Determine window classes available for this vault.
+    let window_classes: BTreeSet<EnvironmentClass> =
+        if let Some(explicit) = st.approved_classes.get(&batch.vault_id) {
+            explicit.clone()
+        } else if st.require_explicit_window {
+            BTreeSet::new()
+        } else {
+            // Default test window approves all required classes of the batch.
+            let mut all = BTreeSet::new();
+            for op in &batch.operations {
+                all.extend(op.environments().required_classes(&sensitive));
+            }
+            all
+        };
+
+    let mut results = Vec::with_capacity(batch.operations.len());
+    for (op, kind) in batch.operations.iter().zip(kinds.iter()) {
+        // Verify values writes cover every class present in the stored blob.
+        if matches!(kind, Some(AccountKind::Values))
+            && op.is_mutating()
+            && let Some(existing) = st.items.get(&batch.vault_id)
+            && let Ok(existing_classes) = classes_present_in_values_blob(&existing.data, &sensitive)
+            && !existing_classes.is_subset(&window_classes)
+        {
+            return batch_err(BrokerError::new(
+                BrokerErrorCode::ScopeDenied,
+                "writing values requires an approval window covering every environment class present in the vault",
+            ));
+        }
+
+        let res = match op {
+            TypedKeychainOp::ReadData {
+                account,
+                include_access,
+                environments,
+            } => {
+                let source_map = if batch.mode == RequestMode::LockedScreenCacheOnly {
+                    &st.locked_screen_cache
+                } else {
+                    &st.items
+                };
+                match source_map.get(account) {
+                    None => TypedKeychainResult::Data {
+                        data: None,
+                        access: None,
+                    },
+                    Some(item) => {
+                        let data = if matches!(kind, Some(AccountKind::Values)) {
+                            match project_values_blob_for_classes(
+                                &item.data,
+                                &sensitive,
+                                &window_classes,
+                                environments,
+                            ) {
+                                Ok(projected) => projected,
+                                Err(_) => Zeroizing::new(item.data.clone()),
+                            }
+                        } else {
+                            Zeroizing::new(item.data.clone())
+                        };
+                        TypedKeychainResult::Data {
+                            data: Some(data),
+                            access: include_access.then_some(item.access),
+                        }
+                    }
+                }
+            }
+            TypedKeychainOp::ReadAttributes { account, .. } => {
+                let source_map = if batch.mode == RequestMode::LockedScreenCacheOnly {
+                    &st.locked_screen_cache
+                } else {
+                    &st.items
+                };
+                TypedKeychainResult::Attributes {
+                    access: source_map.get(account).map(|item| item.access),
+                }
+            }
+            TypedKeychainOp::ScopedList { .. } => {
+                let source_map = if batch.mode == RequestMode::LockedScreenCacheOnly {
+                    &st.locked_screen_cache
+                } else {
+                    &st.items
+                };
+                let accounts = source_map
+                    .iter()
+                    .filter(|(acct, _)| {
+                        validate_account_for_vault(
+                            &batch.vault_id,
+                            acct,
+                            &batch.allowed_stage_accounts,
+                        )
+                        .is_ok()
+                    })
+                    .map(|(acct, item)| (acct.clone(), item.access))
+                    .collect();
+                TypedKeychainResult::Accounts { accounts }
+            }
+            TypedKeychainOp::Update {
+                operation_id,
+                account,
+                data,
+                access,
+                ..
+            } => {
+                if !st
+                    .applied_operation_ids
+                    .insert(operation_id.as_str().to_owned())
+                {
+                    TypedKeychainResult::Written { applied: false }
+                } else {
+                    let prev_access = st
+                        .items
+                        .get(account)
+                        .map_or(KeychainAccessClass::Automatic, |i| i.access);
+                    let next_access = match access {
+                        WriteAccessIntent::KeepExisting => prev_access,
+                        WriteAccessIntent::Automatic => KeychainAccessClass::Automatic,
+                        WriteAccessIntent::RequireApproval => KeychainAccessClass::RequireApproval,
+                    };
+                    st.items.insert(
+                        account.clone(),
+                        StoredItem {
+                            data: data.to_vec(),
+                            access: next_access,
+                        },
+                    );
+                    TypedKeychainResult::Written { applied: true }
+                }
+            }
+            TypedKeychainOp::Add {
+                operation_id,
+                account,
+                data,
+                access,
+                ..
+            } => {
+                if !st
+                    .applied_operation_ids
+                    .insert(operation_id.as_str().to_owned())
+                {
+                    TypedKeychainResult::Written { applied: false }
+                } else {
+                    let next_access = match access {
+                        WriteAccessIntent::RequireApproval => KeychainAccessClass::RequireApproval,
+                        WriteAccessIntent::Automatic | WriteAccessIntent::KeepExisting => {
+                            KeychainAccessClass::Automatic
+                        }
+                    };
+                    st.items.insert(
+                        account.clone(),
+                        StoredItem {
+                            data: data.to_vec(),
+                            access: next_access,
+                        },
+                    );
+                    TypedKeychainResult::Written { applied: true }
+                }
+            }
+            TypedKeychainOp::Delete {
+                operation_id,
+                account,
+                ..
+            } => {
+                if !st
+                    .applied_operation_ids
+                    .insert(operation_id.as_str().to_owned())
+                {
+                    TypedKeychainResult::Deleted { existed: false }
+                } else {
+                    let existed = st.items.remove(account).is_some();
+                    TypedKeychainResult::Deleted { existed }
+                }
+            }
+        };
+        results.push(res);
+    }
+
+    KeychainBatchResponse {
+        ok: true,
+        results,
+        error: None,
+    }
+}
+
+fn batch_err(error: BrokerError) -> KeychainBatchResponse {
+    KeychainBatchResponse {
+        ok: false,
+        results: Vec::new(),
+        error: Some(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BrokerClient;
+    use crate::unix_socket::UnixSocketTransport;
+    use lpm_broker_protocol::{EnvironmentScope, HomeScope, OperationId};
+    use lpm_env_companion::account::record_account;
+    use lpm_env_companion::protection::PROTECTION_KIND;
+
+    fn test_home() -> HomeScope {
+        HomeScope {
+            home_digest: "b".repeat(64),
+            credential_scope: None,
+        }
+    }
+
+    fn test_client(agent: &FakeBrokerAgent) -> BrokerClient {
+        BrokerClient::with_transport(
+            Box::new(UnixSocketTransport::new(agent.socket_path().to_path_buf())),
+            "0.90.0",
+        )
+        .with_hello_timeouts(Duration::from_millis(250), Duration::from_millis(500))
+    }
+
+    #[test]
+    fn batched_reads_project_values_to_window_class_in_one_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = FakeAgentState::default();
+        state.insert_item(
+            "proj-1",
+            br#"{"default":{"DEV":"1"},"production":{"PROD":"secret"}}"#.to_vec(),
+            KeychainAccessClass::RequireApproval,
+        );
+        state.insert_item(
+            record_account("overrides", "proj-1", None),
+            b"ov-bytes".to_vec(),
+            KeychainAccessClass::RequireApproval,
+        );
+        state.approved_classes.insert(
+            "proj-1".to_owned(),
+            BTreeSet::from([EnvironmentClass::Development]),
+        );
+
+        let agent = FakeBrokerAgent::start(dir.path().join("broker.sock"), state).unwrap();
+        let mut client = test_client(&agent);
+
+        let req = KeychainBatchRequest {
+            home: test_home(),
+            vault_id: "proj-1".to_owned(),
+            mode: RequestMode::Normal,
+            allowed_stage_accounts: Vec::new(),
+            operations: vec![
+                TypedKeychainOp::ReadData {
+                    account: "proj-1".to_owned(),
+                    include_access: true,
+                    environments: EnvironmentScope::single("default"),
+                },
+                TypedKeychainOp::ReadData {
+                    account: record_account("overrides", "proj-1", None),
+                    include_access: true,
+                    environments: EnvironmentScope::single("default"),
+                },
+            ],
+        };
+        let ctx = AccountScopeContext {
+            vault_id: "proj-1".to_owned(),
+            values_require_approval: true,
+            ..Default::default()
+        };
+        let resp = client.execute_batch(&req, &ctx).expect("batch succeeded");
+        assert_eq!(resp.results.len(), 2);
+        let TypedKeychainResult::Data {
+            data: Some(values_bytes),
+            access: Some(KeychainAccessClass::RequireApproval),
+        } = &resp.results[0]
+        else {
+            panic!("expected projected values data");
+        };
+        let values_str = std::str::from_utf8(values_bytes).unwrap();
+        assert!(values_str.contains("DEV"));
+        assert!(
+            !values_str.contains("secret"),
+            "production secrets must not leak into a development window"
+        );
+        assert_eq!(agent.state().lock().unwrap().batch_count, 1);
+    }
+
+    #[test]
+    fn connection_interrupt_retries_once_with_same_operation_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = FakeAgentState {
+            fault: FakeAgentFault::InterruptBatchOnce,
+            ..Default::default()
+        };
+        state.insert_item("proj-1", b"{}".to_vec(), KeychainAccessClass::Automatic);
+        let agent = FakeBrokerAgent::start(dir.path().join("broker.sock"), state).unwrap();
+        let mut client = test_client(&agent);
+
+        let req = KeychainBatchRequest {
+            home: test_home(),
+            vault_id: "proj-1".to_owned(),
+            mode: RequestMode::Normal,
+            allowed_stage_accounts: Vec::new(),
+            operations: vec![TypedKeychainOp::Update {
+                operation_id: OperationId::new("op-retry-1").unwrap(),
+                account: "proj-1".to_owned(),
+                data: Zeroizing::new(br#"{"default":{"K":"V"}}"#.to_vec()),
+                access: WriteAccessIntent::KeepExisting,
+                environments: EnvironmentScope::AllProjectEnvironments,
+            }],
+        };
+        let ctx = AccountScopeContext {
+            vault_id: "proj-1".to_owned(),
+            ..Default::default()
+        };
+        let resp = client
+            .execute_batch(&req, &ctx)
+            .expect("retry after interrupt succeeds");
+        assert_eq!(
+            resp.results[0],
+            TypedKeychainResult::Written { applied: true }
+        );
+        let state_arc = agent.state();
+        let st = state_arc.lock().unwrap();
+        assert_eq!(st.hello_count, 2, "must re-verify hello after interrupt");
+        assert!(st.applied_operation_ids.contains("op-retry-1"));
+    }
+
+    #[test]
+    fn locked_screen_mode_serves_cached_reads_and_refuses_writes_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = FakeAgentState {
+            screen_locked: true,
+            ..Default::default()
+        };
+        state.cache_for_locked_screen(
+            "proj-1",
+            br#"{"default":{"DEV":"cached"}}"#.to_vec(),
+            KeychainAccessClass::Automatic,
+        );
+        let agent = FakeBrokerAgent::start(dir.path().join("broker.sock"), state).unwrap();
+        let mut client = test_client(&agent);
+
+        let ctx = AccountScopeContext {
+            vault_id: "proj-1".to_owned(),
+            ..Default::default()
+        };
+        let read_req = KeychainBatchRequest {
+            home: test_home(),
+            vault_id: "proj-1".to_owned(),
+            mode: RequestMode::LockedScreenCacheOnly,
+            allowed_stage_accounts: Vec::new(),
+            operations: vec![TypedKeychainOp::ReadData {
+                account: "proj-1".to_owned(),
+                include_access: true,
+                environments: EnvironmentScope::single("default"),
+            }],
+        };
+        let resp = client
+            .execute_batch(&read_req, &ctx)
+            .expect("locked-screen cache serves read");
+        assert!(matches!(
+            &resp.results[0],
+            TypedKeychainResult::Data { data: Some(d), .. } if std::str::from_utf8(d).unwrap().contains("cached")
+        ));
+
+        let write_req = KeychainBatchRequest {
+            mode: RequestMode::LockedScreenCacheOnly,
+            operations: vec![TypedKeychainOp::Update {
+                operation_id: OperationId::new("op-locked-write").unwrap(),
+                account: "proj-1".to_owned(),
+                data: Zeroizing::new(b"{}".to_vec()),
+                access: WriteAccessIntent::KeepExisting,
+                environments: EnvironmentScope::AllProjectEnvironments,
+            }],
+            ..read_req
+        };
+        let err = client
+            .execute_batch(&write_req, &ctx)
+            .expect_err("write while locked must fail fast");
+        assert_eq!(err.code, BrokerErrorCode::MacLocked);
+    }
+
+    #[test]
+    fn hello_failures_and_notices_are_classified_and_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = FakeAgentState {
+            fault: FakeAgentFault::HangHello(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let agent = FakeBrokerAgent::start(dir.path().join("hang.sock"), state).unwrap();
+        let mut client = test_client(&agent);
+        let err = client.ensure_hello().expect_err("timeout");
+        assert_eq!(err.code, BrokerErrorCode::HelperUnresponsive);
+
+        let state_refused = FakeAgentState {
+            fault: FakeAgentFault::SessionRefused("SSH session refused".to_owned()),
+            ..Default::default()
+        };
+        let agent2 = FakeBrokerAgent::start(dir.path().join("ssh.sock"), state_refused).unwrap();
+        let mut client2 = test_client(&agent2);
+        let err2 = client2.ensure_hello().expect_err("session refused");
+        assert_eq!(err2.code, BrokerErrorCode::SessionRefused);
+        assert!(err2.message.contains("SSH"));
+
+        // Notices and pre-flight forbidden op refusal.
+        let agent3 =
+            FakeBrokerAgent::start(dir.path().join("ok.sock"), FakeAgentState::default()).unwrap();
+        let mut client3 = test_client(&agent3);
+        client3.send_notice_nonblocking(&NoticeRequest::ProjectInUse {
+            home: test_home(),
+            vault_id: "proj-1".to_owned(),
+            environments: EnvironmentScope::single("default"),
+        });
+        assert_eq!(agent3.state().lock().unwrap().notices.len(), 1);
+
+        let forbidden = KeychainBatchRequest {
+            home: test_home(),
+            vault_id: "proj-1".to_owned(),
+            mode: RequestMode::Normal,
+            allowed_stage_accounts: Vec::new(),
+            operations: vec![TypedKeychainOp::Delete {
+                operation_id: OperationId::new("op-del-prot").unwrap(),
+                account: record_account(PROTECTION_KIND, "proj-1", None),
+                environments: EnvironmentScope::AllProjectEnvironments,
+            }],
+        };
+        let err3 = client3
+            .execute_batch(
+                &forbidden,
+                &AccountScopeContext {
+                    vault_id: "proj-1".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .expect_err("forbidden delete rejected pre-flight");
+        assert_eq!(err3.code, BrokerErrorCode::OperationForbidden);
+        assert_eq!(
+            agent3.state().lock().unwrap().batch_count,
+            0,
+            "pre-flight policy violation must never hit the wire"
+        );
+    }
+}

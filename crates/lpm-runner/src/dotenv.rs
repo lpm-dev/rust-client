@@ -26,6 +26,15 @@ pub fn vault_error(other: fn(String) -> LpmError) -> impl Fn(String) -> LpmError
     move |message| {
         if let Some(hidden) = lpm_vault::parse_env_hidden_weaken_refused(&message) {
             LpmError::env_hidden_weaken_refused(hidden.message, hidden.key, hidden.target)
+        } else if let Some(broker) = lpm_vault::parse_env_broker_error(&message) {
+            LpmError::env_broker(
+                broker.code,
+                broker.message,
+                None,
+                None,
+                None,
+                broker.retry_after_secs,
+            )
         } else if lpm_vault::is_env_project_refusal(&message) {
             LpmError::EnvProjectRefused(message)
         } else if lpm_vault::override_marker::describes(&message) {

@@ -679,6 +679,27 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
             }
             json
         }
+        lpm_common::LpmError::EnvBroker(context) => {
+            let mut json = serde_json::json!({
+                "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+                "success": false,
+                "error": context.message,
+                "error_code": context.code,
+            });
+            if let Some(key) = &context.key {
+                json["key"] = serde_json::json!(key);
+            }
+            if let Some(stage) = &context.stage {
+                json["stage"] = serde_json::json!(stage);
+            }
+            if let Some(target) = &context.target {
+                json["target"] = serde_json::json!(target);
+            }
+            if let Some(retry_after_secs) = context.retry_after_secs {
+                json["retry_after_secs"] = serde_json::json!(retry_after_secs);
+            }
+            json
+        }
         _ => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
@@ -1368,6 +1389,19 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
                 lpm_common::ENV_HIDDEN_REQUIRED_KEY_HIDDEN => "Required key hidden by LPM Vault",
                 lpm_common::ENV_HIDDEN_WEAKEN_REFUSED => "Blocked by LPM Vault",
                 _ => "Hidden by LPM Vault",
+            };
+            diagnostic_lines(heading, Some(&context.message), error)
+        }
+        lpm_common::LpmError::EnvBroker(context) => {
+            let heading = match context.code {
+                lpm_common::ENV_BROKER_MAC_LOCKED => "Your Mac is locked",
+                lpm_common::ENV_BROKER_HELPER_OFF => "LPM Vault helper is off",
+                lpm_common::ENV_BROKER_HELPER_IMPOSTOR => "LPM Vault helper verification failed",
+                lpm_common::ENV_BROKER_SANDBOX_DETECTED => "Blocked by process sandbox",
+                lpm_common::ENV_BROKER_SESSION_REFUSED => "Desktop session required",
+                lpm_common::ENV_BROKER_APPROVAL_DECLINED
+                | lpm_common::ENV_BROKER_APPROVAL_CANCELLED => "Env access approval required",
+                _ => "LPM Vault helper error",
             };
             diagnostic_lines(heading, Some(&context.message), error)
         }

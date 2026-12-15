@@ -242,6 +242,9 @@ pub(super) fn read_values_excluding_overrides_with_protection(
     String,
 > {
     let gate = authorize(storage, vault_id, Operation::ReadExcludingOverrides)?;
+    if crate::companion::protection::is_protected_marker(gate.marker()) {
+        crate::broker::mark_current_scope_protected();
+    }
     let values = read_values(storage, vault_id)?;
     let values_access = values.as_ref().map(|(_, access)| *access);
     let (protection, brokered) =
@@ -470,6 +473,9 @@ pub(super) fn read_for_run(
     vault_id: &str,
 ) -> Result<RunRead, String> {
     let gate = authorize(storage, vault_id, Operation::ReadApplyingOverrides)?;
+    if crate::companion::protection::is_protected_marker(gate.marker()) {
+        crate::broker::mark_current_scope_protected();
+    }
     let Some((values, values_access)) = read_values(storage, vault_id)? else {
         let (protection, brokered) =
             read_keychain_protection_and_brokered(storage, vault_id, &gate, None)?;
