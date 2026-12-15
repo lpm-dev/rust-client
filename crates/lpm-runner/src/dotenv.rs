@@ -1995,41 +1995,53 @@ pub fn read_vault_environments_for_run(
         OverridePolicy::Apply => {
             let all = lpm_vault::try_get_all_run_environments(project_dir)?;
             let resolved = environments(&all.environment_names());
-            let values = resolved
-                .iter()
-                .map(|environment| {
-                    let mode = resolved_load_mode(environment);
-                    let run = all.run_environment(mode);
-                    (
-                        crate::env_access::VaultReadKey {
-                            project_dir: project_dir.to_path_buf(),
-                            env_name: mode.map(ToOwned::to_owned),
-                            with_overrides: true,
-                        },
-                        Arc::new(run),
-                    )
-                })
-                .collect();
+            let mut values = Vec::with_capacity(resolved.len());
+            for environment in &resolved {
+                let mode = resolved_load_mode(environment);
+                let name = mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT);
+                let missing_or_empty = all.values.get(name).is_none_or(HashMap::is_empty);
+                // When a partial approval window projected the multi-env read,
+                // re-read any missing/empty resolved environment with its own
+                // single-env scope so out-of-window envs get ScopeDenied while
+                // in-window absent envs (e.g. `preview`) fall back to `default`.
+                let run = if all.values_projected && missing_or_empty {
+                    lpm_vault::try_get_run_environment(project_dir, mode)?
+                } else {
+                    all.run_environment(mode)
+                };
+                values.push((
+                    crate::env_access::VaultReadKey {
+                        project_dir: project_dir.to_path_buf(),
+                        env_name: mode.map(ToOwned::to_owned),
+                        with_overrides: true,
+                    },
+                    Arc::new(run),
+                ));
+            }
             Ok((resolved, values))
         }
         OverridePolicy::Exclude => {
             let stored = lpm_vault::try_get_all_environments_with_protection(project_dir)?;
             let resolved = environments(&stored.environment_names());
-            let values = resolved
-                .iter()
-                .map(|environment| {
-                    let mode = resolved_load_mode(environment);
-                    let run = stored.run_environment_excluding_overrides(mode);
-                    (
-                        crate::env_access::VaultReadKey {
-                            project_dir: project_dir.to_path_buf(),
-                            env_name: mode.map(ToOwned::to_owned),
-                            with_overrides: false,
-                        },
-                        Arc::new(run),
-                    )
-                })
-                .collect();
+            let mut values = Vec::with_capacity(resolved.len());
+            for environment in &resolved {
+                let mode = resolved_load_mode(environment);
+                let name = mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT);
+                let missing_or_empty = stored.values.get(name).is_none_or(HashMap::is_empty);
+                let run = if stored.values_projected && missing_or_empty {
+                    lpm_vault::try_get_run_environment_excluding_overrides(project_dir, mode)?
+                } else {
+                    stored.run_environment_excluding_overrides(mode)
+                };
+                values.push((
+                    crate::env_access::VaultReadKey {
+                        project_dir: project_dir.to_path_buf(),
+                        env_name: mode.map(ToOwned::to_owned),
+                        with_overrides: false,
+                    },
+                    Arc::new(run),
+                ));
+            }
             Ok((resolved, values))
         }
     })

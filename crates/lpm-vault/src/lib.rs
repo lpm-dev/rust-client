@@ -1194,8 +1194,7 @@ impl StoredEnvironmentsWithProtection {
     pub fn run_environment_excluding_overrides(&self, environment: Option<&str>) -> RunEnvironment {
         let name = environment.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT);
         let own = self.values.get(name);
-        let fell_back = !self.values_projected
-            && environment.is_some()
+        let fell_back = environment.is_some()
             && lpm_env::reads_default_environment(name, own.is_some_and(|own| !own.is_empty()));
         let (values_environment, selected) = if fell_back {
             (
@@ -1249,25 +1248,17 @@ pub fn try_get_all_environments_with_protection(
 }
 
 /// Like [`try_get_all_environments_with_protection`], but declares
-/// `EnvironmentScope::single(env)` to the broker Agent and fails closed with
-/// `env_broker.scope_denied` if a partial approval window omitted `env`.
+/// `EnvironmentScope::single(env)` to the broker Agent so out-of-window
+/// environments are refused by the Agent while in-window absent environments
+/// report empty cleanly.
 pub fn try_get_all_environments_with_protection_for_env(
     project_dir: &Path,
     env: &str,
 ) -> Result<StoredEnvironmentsWithProtection, String> {
-    let stored = try_get_all_environments_with_protection_scoped(
+    try_get_all_environments_with_protection_scoped(
         project_dir,
         broker::EnvironmentScope::single(env),
-    )?;
-    if stored.values_projected && !stored.values.contains_key(env) {
-        return Err(broker::format_env_broker_error(&broker::BrokerError::new(
-            broker::BrokerErrorCode::ScopeDenied,
-            format!(
-                "environment `{env}` is not available in the current approval window; approve it in LPM Vault before continuing"
-            ),
-        )));
-    }
-    Ok(stored)
+    )
 }
 
 fn try_get_all_environments_with_protection_scoped(
@@ -1353,26 +1344,25 @@ pub fn try_get_run_environment_excluding_overrides(
     select_run_environment_excluding_overrides(stored, env)
 }
 
-fn select_run_environment_excluding_overrides(
+pub(crate) fn select_run_environment_excluding_overrides(
     stored: StoredEnvironmentsWithProtection,
     env: Option<&str>,
 ) -> Result<RunEnvironment, String> {
-    let target_env = env.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT);
     let mut envs = stored.values;
-    if stored.values_projected && !envs.contains_key(target_env) {
-        return Err(broker::format_env_broker_error(&broker::BrokerError::new(
-            broker::BrokerErrorCode::ScopeDenied,
-            format!(
-                "environment `{target_env}` is not available in the current approval window; approve it in LPM Vault before continuing"
-            ),
-        )));
-    }
     let protection = stored.protection;
     let brokered = stored.brokered;
     let (values_environment, values) = match env {
         Some(name) => {
             let own = envs.remove(name).unwrap_or_default();
             if lpm_env::reads_default_environment(name, !own.is_empty()) {
+                if stored.values_projected && !envs.contains_key(lpm_env::DEFAULT_ENVIRONMENT) {
+                    return Err(broker::format_env_broker_error(&broker::BrokerError::new(
+                        broker::BrokerErrorCode::ScopeDenied,
+                        format!(
+                            "environment `{name}` has no values of its own and falling back to `default` requires Development approval in LPM Vault"
+                        ),
+                    )));
+                }
                 (
                     lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
                     envs.remove(lpm_env::DEFAULT_ENVIRONMENT)
@@ -1807,8 +1797,7 @@ impl AllRunEnvironments {
     pub fn run_environment(&self, environment: Option<&str>) -> RunEnvironment {
         let name = environment.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT);
         let own = self.values.get(name);
-        let fell_back = !self.values_projected
-            && environment.is_some()
+        let fell_back = environment.is_some()
             && lpm_env::reads_default_environment(name, own.is_some_and(|own| !own.is_empty()));
         let (values_environment, selected) = if fell_back {
             (
@@ -6365,29 +6354,45 @@ KEY3=no-quotes"#;
     }
 
     #[test]
-    fn select_run_environment_excluding_overrides_refuses_projected_missing_env_instead_of_default_fallback()
+    fn select_run_environment_excluding_overrides_refuses_omitted_default_fallback_and_allows_in_window_fallback()
      {
-        let stored = StoredEnvironmentsWithProtection {
-            values: HashMap::from([(
-                "default".to_owned(),
-                HashMap::from([("DB_URL".to_owned(), "postgres://dev".to_owned())]),
-            )]),
+        // Case 1: Production-only window kept an empty `production` map while
+        // projecting out `default`. Fallback to `default` must fail closed.
+        let prod_only_empty = StoredEnvironmentsWithProtection {
+            values: HashMap::from([("production".to_owned(), HashMap::new())]),
             overrides: std::collections::BTreeMap::new(),
             protection: EffectiveProtection::Unprotected,
             brokered: EffectiveBrokered::None,
             values_projected: true,
             cross_class_tainted_keys: std::collections::BTreeSet::new(),
         };
-
-        // Outbound single-env callers must fail closed with ScopeDenied rather
-        // than silently substituting `default` for an omitted `production` env.
-        let err = select_run_environment_excluding_overrides(stored, Some("production"))
-            .expect_err("projected view missing production must refuse with ScopeDenied");
+        let err = select_run_environment_excluding_overrides(prod_only_empty, Some("production"))
+            .expect_err("empty production with omitted default must refuse with ScopeDenied");
         let parsed = broker::parse_env_broker_error(&err).expect("structured broker error");
         assert_eq!(parsed.code, lpm_common::ENV_BROKER_SCOPE_DENIED);
 
-        // Infallible helper also refuses silent default fallback on a projected map.
-        let stored2 = StoredEnvironmentsWithProtection {
+        // Case 2: Production-only window projected the whole blob to `{}`
+        // (parsed with `parse_all_exact`, so `default` is absent). Fallback
+        // must fail closed.
+        let prod_only_absent = StoredEnvironmentsWithProtection {
+            values: HashMap::new(),
+            overrides: std::collections::BTreeMap::new(),
+            protection: EffectiveProtection::Unprotected,
+            brokered: EffectiveBrokered::None,
+            values_projected: true,
+            cross_class_tainted_keys: std::collections::BTreeSet::new(),
+        };
+        let err2 = select_run_environment_excluding_overrides(prod_only_absent, Some("production"))
+            .expect_err("absent production with omitted default must refuse with ScopeDenied");
+        assert_eq!(
+            broker::parse_env_broker_error(&err2).unwrap().code,
+            lpm_common::ENV_BROKER_SCOPE_DENIED
+        );
+
+        // Case 3: Development-only window projected out `production`, leaving
+        // `default` intact. An absent dev env (`preview`) must fall back cleanly
+        // to `default`.
+        let dev_only_with_default = StoredEnvironmentsWithProtection {
             values: HashMap::from([(
                 "default".to_owned(),
                 HashMap::from([("DB_URL".to_owned(), "postgres://dev".to_owned())]),
@@ -6398,8 +6403,29 @@ KEY3=no-quotes"#;
             values_projected: true,
             cross_class_tainted_keys: std::collections::BTreeSet::new(),
         };
-        let run = stored2.run_environment_excluding_overrides(Some("production"));
-        assert_eq!(run.values_environment, "production");
-        assert!(run.values.is_empty());
+        let preview =
+            select_run_environment_excluding_overrides(dev_only_with_default, Some("preview"))
+                .expect("in-window absent dev env must fall back to present default");
+        assert_eq!(preview.values_environment, "default");
+        assert_eq!(
+            preview.values.get("DB_URL").map(String::as_str),
+            Some("postgres://dev")
+        );
+
+        // Case 4: Production-only project with no `default` key at all: reading
+        // `None` (`default` without fallback) under a dev-only window succeeds
+        // with empty values rather than a false ScopeDenied.
+        let no_default_project = StoredEnvironmentsWithProtection {
+            values: HashMap::new(),
+            overrides: std::collections::BTreeMap::new(),
+            protection: EffectiveProtection::Unprotected,
+            brokered: EffectiveBrokered::None,
+            values_projected: true,
+            cross_class_tainted_keys: std::collections::BTreeSet::new(),
+        };
+        let empty_default = select_run_environment_excluding_overrides(no_default_project, None)
+            .expect("explicit default read without fallback must not false-deny");
+        assert_eq!(empty_default.values_environment, "default");
+        assert!(empty_default.values.is_empty());
     }
 }

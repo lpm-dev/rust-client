@@ -215,20 +215,97 @@ fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
         std::fs::read_to_string(workspace_root().join("crates/lpm-cli/src/commands/env/local.rs"))
             .unwrap();
     assert!(
-        local_src.contains("try_get_all_environments_with_protection_for_env"),
+        local_src.contains("try_get_all_environments_with_protection_for_env(")
+            && !local_src.contains("try_get_all_environments_with_protection("),
         "single-env CLI views (env get / export / list) must declare single-env scope via `try_get_all_environments_with_protection_for_env`"
     );
 
-    let vault_lib_src =
-        std::fs::read_to_string(workspace_root().join("crates/lpm-vault/src/lib.rs")).unwrap();
-    let excl_fn_start = vault_lib_src
-        .find("pub fn try_get_run_environment_excluding_overrides(")
-        .expect("try_get_run_environment_excluding_overrides exists");
-    let excl_fn_slice = &vault_lib_src[excl_fn_start..excl_fn_start + 1200];
+    let dotenv_src =
+        std::fs::read_to_string(workspace_root().join("crates/lpm-runner/src/dotenv.rs")).unwrap();
     assert!(
-        excl_fn_slice.contains("broker::EnvironmentScope::single(target_env)")
-            && excl_fn_slice.contains("stored.values_projected && !envs.contains_key(target_env)"),
-        "`try_get_run_environment_excluding_overrides` must scope reads to `EnvironmentScope::single` and fail closed with ScopeDenied when a projected view omits the requested environment"
+        dotenv_src.contains("try_get_all_environments_with_protection(")
+            && dotenv_src.contains("try_get_run_environment_excluding_overrides(")
+            && dotenv_src.contains("values_projected"),
+        "multi-env runner check must use `try_get_all_environments_with_protection` and re-read missing/empty projected environments via single-env scope"
+    );
+
+    struct FnPathCollector {
+        paths: Vec<String>,
+        fields: Vec<String>,
+    }
+
+    impl<'ast> Visit<'ast> for FnPathCollector {
+        fn visit_path(&mut self, node: &'ast SynPath) {
+            self.paths.push(path_tail(node));
+            visit::visit_path(self, node);
+        }
+
+        fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
+            if let syn::Member::Named(ident) = &node.member {
+                self.fields.push(ident.to_string());
+            }
+            visit::visit_expr_field(self, node);
+        }
+    }
+
+    fn collect_fn_ast(rel: &str, name: &str) -> FnPathCollector {
+        let ast = parse_file(rel);
+        for item in &ast.items {
+            if let syn::Item::Fn(func) = item
+                && func.sig.ident == name
+            {
+                let mut collector = FnPathCollector {
+                    paths: Vec::new(),
+                    fields: Vec::new(),
+                };
+                collector.visit_item_fn(func);
+                return collector;
+            }
+        }
+        panic!("expected `fn {name}` in {rel}");
+    }
+
+    let excl_ast = collect_fn_ast(
+        "crates/lpm-vault/src/lib.rs",
+        "try_get_run_environment_excluding_overrides",
+    );
+    assert!(
+        excl_ast
+            .paths
+            .iter()
+            .any(|p| p.ends_with("EnvironmentScope::single")),
+        "`try_get_run_environment_excluding_overrides` must declare `EnvironmentScope::single`"
+    );
+
+    let select_ast = collect_fn_ast(
+        "crates/lpm-vault/src/lib.rs",
+        "select_run_environment_excluding_overrides",
+    );
+    assert!(
+        select_ast.fields.iter().any(|f| f == "values_projected")
+            && select_ast
+                .paths
+                .iter()
+                .any(|p| p.ends_with("DEFAULT_ENVIRONMENT"))
+            && select_ast
+                .paths
+                .iter()
+                .any(|p| p.ends_with("BrokerErrorCode::ScopeDenied")),
+        "`select_run_environment_excluding_overrides` must refuse fallback to an omitted `default` under a projected view with `ScopeDenied`"
+    );
+
+    let run_ast = collect_fn_ast("crates/lpm-vault/src/keychain.rs", "read_for_run_from");
+    assert!(
+        run_ast.paths.iter().any(|p| p == "values_projected")
+            && run_ast
+                .paths
+                .iter()
+                .any(|p| p.ends_with("DEFAULT_ENVIRONMENT"))
+            && run_ast
+                .paths
+                .iter()
+                .any(|p| p.ends_with("BrokerErrorCode::ScopeDenied")),
+        "`keychain::read_for_run_from` must refuse fallback to an omitted `default` under a projected view with `ScopeDenied`"
     );
 
     for rel in [

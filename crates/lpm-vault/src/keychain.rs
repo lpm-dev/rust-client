@@ -1971,15 +1971,32 @@ pub(crate) fn try_read_all_environments_excluding_overrides_unlocked(
     ),
     String,
 > {
+    try_read_all_environments_excluding_overrides_from(&mut KeychainProjectStorage, vault_id)
+}
+
+fn try_read_all_environments_excluding_overrides_from(
+    storage: &mut impl ProjectStorage,
+    vault_id: &str,
+) -> Result<
+    (
+        Option<EnvironmentMap>,
+        crate::EffectiveProtection,
+        crate::EffectiveBrokered,
+    ),
+    String,
+> {
     let (json, protection, brokered) =
-        companion_gate::read_values_excluding_overrides_with_protection(
-            &mut KeychainProjectStorage,
-            vault_id,
-        )?;
+        companion_gate::read_values_excluding_overrides_with_protection(storage, vault_id)?;
+    let projected =
+        crate::broker::with_current_operation_scope(|s| s.last_values_projected).unwrap_or(false);
     let environments = json
         .map(|json| {
-            crate::selected_environment::parse_all(&json)
-                .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))
+            if projected {
+                crate::selected_environment::parse_all_exact(&json)
+            } else {
+                crate::selected_environment::parse_all(&json)
+            }
+            .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))
         })
         .transpose()?;
     crate::history::scope::observe_read(vault_id, environments.as_ref());
@@ -2778,6 +2795,21 @@ fn read_for_run_from(
             protection.is_protected(),
         )
         .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
+    if values_projected
+        && default_fallback
+        && env != lpm_env::DEFAULT_ENVIRONMENT
+        && values_environment == lpm_env::DEFAULT_ENVIRONMENT
+        && values.is_none()
+    {
+        return Err(crate::broker::format_env_broker_error(
+            &crate::broker::BrokerError::new(
+                crate::broker::BrokerErrorCode::ScopeDenied,
+                format!(
+                    "environment `{env}` has no values of its own and falling back to `default` requires Development approval in LPM Vault"
+                ),
+            ),
+        ));
+    }
     Ok(crate::StoredRunEnvironment {
         values,
         values_environment,
@@ -2819,8 +2851,12 @@ fn read_all_for_run_from(
     let values = read
         .into_values_text()?
         .map(|json| {
-            crate::selected_environment::parse_all(&json)
-                .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))
+            if values_projected {
+                crate::selected_environment::parse_all_exact(&json)
+            } else {
+                crate::selected_environment::parse_all(&json)
+            }
+            .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))
         })
         .transpose()?;
     Ok(crate::StoredRunEnvironments {
@@ -5264,6 +5300,139 @@ mod tests {
         );
     }
 
+    struct BrokerBackedTestStorage {
+        local_open_items: HashMap<String, Vec<u8>>,
+        vault_id: String,
+    }
+
+    impl ProjectStorage for BrokerBackedTestStorage {
+        fn read(&mut self, account: &str) -> Result<Option<Vec<u8>>, String> {
+            if let Some(bytes) = self.local_open_items.get(account) {
+                return Ok(Some(bytes.clone()));
+            }
+            let env_scope = crate::broker::with_current_operation_scope(|s| s.environments.clone())
+                .unwrap_or(crate::broker::EnvironmentScope::AllProjectEnvironments);
+            match crate::broker::try_forward_typed_op(
+                crate::broker::TypedKeychainOp::ReadData {
+                    account: account.to_owned(),
+                    include_access: false,
+                    environments: env_scope,
+                },
+                crate::broker::RequestMode::Normal,
+                |res| match res {
+                    crate::broker::TypedKeychainResult::Data { data, .. } => {
+                        Ok(data.map(|mut b| std::mem::take(&mut *b)))
+                    }
+                    _ => Err(crate::broker::BrokerError::default_for(
+                        crate::broker::BrokerErrorCode::HelperIncompatible,
+                    )),
+                },
+            ) {
+                crate::broker::ForwardOutcome::Served(val) => Ok(val),
+                crate::broker::ForwardOutcome::TerminalError(err) => {
+                    Err(crate::broker::format_env_broker_error(&err))
+                }
+                other => Err(format!("unexpected forward outcome: {other:?}")),
+            }
+        }
+
+        fn write(&mut self, _account: &str, _value: &[u8]) -> Result<(), String> {
+            unimplemented!("read-only test storage")
+        }
+
+        fn delete(&mut self, _account: &str) -> Result<bool, String> {
+            unimplemented!("read-only test storage")
+        }
+
+        fn accounts_with_access(&mut self) -> Result<Vec<(String, ClaimedAccess)>, String> {
+            Ok(Vec::new())
+        }
+
+        fn read_with_access(
+            &mut self,
+            account: &str,
+        ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String> {
+            Ok(self
+                .read_batch_with_access(&[account])?
+                .pop()
+                .flatten()
+                .map(|(mut bytes, access)| (std::mem::take(&mut *bytes), access)))
+        }
+
+        fn read_batch_with_access(
+            &mut self,
+            accounts: &[&str],
+        ) -> Result<Vec<crate::macos_keychain::KeychainItemWithAccess>, String> {
+            let env_scope = crate::broker::with_current_operation_scope(|s| s.environments.clone())
+                .unwrap_or(crate::broker::EnvironmentScope::AllProjectEnvironments);
+            let ops: Vec<crate::broker::TypedKeychainOp> = accounts
+                .iter()
+                .map(|acct| crate::broker::TypedKeychainOp::ReadData {
+                    account: (*acct).to_owned(),
+                    include_access: true,
+                    environments: env_scope.clone(),
+                })
+                .collect();
+            match crate::broker::try_forward_typed_batch(ops, crate::broker::RequestMode::Normal) {
+                crate::broker::ForwardOutcome::Served(results) => {
+                    let mut out = Vec::with_capacity(results.len());
+                    for (acct, res) in accounts.iter().zip(results) {
+                        let crate::broker::TypedKeychainResult::Data {
+                            data,
+                            access,
+                            projected,
+                            cross_class_tainted_keys,
+                        } = res
+                        else {
+                            return Err("expected Data result".to_owned());
+                        };
+                        if *acct == self.vault_id {
+                            crate::broker::note_current_scope_values_projection(
+                                projected,
+                                cross_class_tainted_keys,
+                            );
+                        }
+                        out.push(data.map(|b| {
+                            (
+                                b,
+                                match access {
+                                    Some(crate::broker::KeychainAccessClass::Automatic) => {
+                                        ClaimedAccess::Automatic
+                                    }
+                                    Some(crate::broker::KeychainAccessClass::RequireApproval) => {
+                                        ClaimedAccess::RequireApproval
+                                    }
+                                    _ => ClaimedAccess::Contradictory,
+                                },
+                            )
+                        }));
+                    }
+                    Ok(out)
+                }
+                crate::broker::ForwardOutcome::TerminalError(err) => {
+                    Err(crate::broker::format_env_broker_error(&err))
+                }
+                other => Err(format!("unexpected batch outcome: {other:?}")),
+            }
+        }
+
+        fn claimed_access(&mut self, _account: &str) -> Result<Option<ClaimedAccess>, String> {
+            Ok(None)
+        }
+
+        fn probe(&mut self, _account: &str, _open_accounts: &[&str]) -> ProbeOutcome {
+            ProbeOutcome::Automatic
+        }
+
+        fn require_approval(
+            &mut self,
+            _account: &str,
+            _open_accounts: &[&str],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn read_for_run_batches_approval_on_items_in_one_round_trip_and_routes_locked_screen_end_to_end()
      {
@@ -5275,144 +5444,6 @@ mod tests {
             BROKERED_KIND, BrokeredMirror, PROTECTION_FEATURE, PROTECTION_KIND, ProtectionRecord,
             protected_feature_entry,
         };
-
-        struct BrokerBackedTestStorage {
-            local_open_items: HashMap<String, Vec<u8>>,
-            vault_id: String,
-        }
-
-        impl ProjectStorage for BrokerBackedTestStorage {
-            fn read(&mut self, account: &str) -> Result<Option<Vec<u8>>, String> {
-                if let Some(bytes) = self.local_open_items.get(account) {
-                    return Ok(Some(bytes.clone()));
-                }
-                let env_scope =
-                    crate::broker::with_current_operation_scope(|s| s.environments.clone())
-                        .unwrap_or(crate::broker::EnvironmentScope::AllProjectEnvironments);
-                match crate::broker::try_forward_typed_op(
-                    crate::broker::TypedKeychainOp::ReadData {
-                        account: account.to_owned(),
-                        include_access: false,
-                        environments: env_scope,
-                    },
-                    crate::broker::RequestMode::Normal,
-                    |res| match res {
-                        crate::broker::TypedKeychainResult::Data { data, .. } => {
-                            Ok(data.map(|mut b| std::mem::take(&mut *b)))
-                        }
-                        _ => Err(crate::broker::BrokerError::default_for(
-                            crate::broker::BrokerErrorCode::HelperIncompatible,
-                        )),
-                    },
-                ) {
-                    crate::broker::ForwardOutcome::Served(val) => Ok(val),
-                    crate::broker::ForwardOutcome::TerminalError(err) => {
-                        Err(crate::broker::format_env_broker_error(&err))
-                    }
-                    other => Err(format!("unexpected forward outcome: {other:?}")),
-                }
-            }
-
-            fn write(&mut self, _account: &str, _value: &[u8]) -> Result<(), String> {
-                unimplemented!("read-only test storage")
-            }
-
-            fn delete(&mut self, _account: &str) -> Result<bool, String> {
-                unimplemented!("read-only test storage")
-            }
-
-            fn accounts_with_access(&mut self) -> Result<Vec<(String, ClaimedAccess)>, String> {
-                Ok(Vec::new())
-            }
-
-            fn read_with_access(
-                &mut self,
-                account: &str,
-            ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String> {
-                Ok(self
-                    .read_batch_with_access(&[account])?
-                    .pop()
-                    .flatten()
-                    .map(|(mut bytes, access)| (std::mem::take(&mut *bytes), access)))
-            }
-
-            fn read_batch_with_access(
-                &mut self,
-                accounts: &[&str],
-            ) -> Result<Vec<crate::macos_keychain::KeychainItemWithAccess>, String> {
-                let env_scope =
-                    crate::broker::with_current_operation_scope(|s| s.environments.clone())
-                        .unwrap_or(crate::broker::EnvironmentScope::AllProjectEnvironments);
-                let ops: Vec<crate::broker::TypedKeychainOp> = accounts
-                    .iter()
-                    .map(|acct| crate::broker::TypedKeychainOp::ReadData {
-                        account: (*acct).to_owned(),
-                        include_access: true,
-                        environments: env_scope.clone(),
-                    })
-                    .collect();
-                match crate::broker::try_forward_typed_batch(
-                    ops,
-                    crate::broker::RequestMode::Normal,
-                ) {
-                    crate::broker::ForwardOutcome::Served(results) => {
-                        let mut out = Vec::with_capacity(results.len());
-                        for (acct, res) in accounts.iter().zip(results) {
-                            let crate::broker::TypedKeychainResult::Data {
-                                data,
-                                access,
-                                projected,
-                                cross_class_tainted_keys,
-                            } = res
-                            else {
-                                return Err("expected Data result".to_owned());
-                            };
-                            if *acct == self.vault_id {
-                                crate::broker::note_current_scope_values_projection(
-                                    projected,
-                                    cross_class_tainted_keys,
-                                );
-                            }
-                            out.push(data.map(|b| {
-                                (
-                                    b,
-                                    match access {
-                                        Some(crate::broker::KeychainAccessClass::Automatic) => {
-                                            ClaimedAccess::Automatic
-                                        }
-                                        Some(
-                                            crate::broker::KeychainAccessClass::RequireApproval,
-                                        ) => ClaimedAccess::RequireApproval,
-                                        _ => ClaimedAccess::Contradictory,
-                                    },
-                                )
-                            }));
-                        }
-                        Ok(out)
-                    }
-                    crate::broker::ForwardOutcome::TerminalError(err) => {
-                        Err(crate::broker::format_env_broker_error(&err))
-                    }
-                    other => Err(format!("unexpected batch outcome: {other:?}")),
-                }
-            }
-
-            fn claimed_access(&mut self, _account: &str) -> Result<Option<ClaimedAccess>, String> {
-                Ok(None)
-            }
-
-            fn probe(&mut self, _account: &str, _open_accounts: &[&str]) -> ProbeOutcome {
-                ProbeOutcome::Automatic
-            }
-
-            fn require_approval(
-                &mut self,
-                _account: &str,
-                _open_accounts: &[&str],
-            ) -> Result<(), String> {
-                Ok(())
-            }
-        }
 
         crate::fallback::tests::with_temp_vault_home(|home| {
             let vault_id = "proj-batch-test";
@@ -5624,5 +5655,189 @@ mod tests {
             },
         );
         crate::broker::clear_protected_vaults_in_scope();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_env_run_and_excluding_overrides_enforce_scope_and_default_fallback_through_fake_agent()
+     {
+        use lpm_broker_client::ACCEPTANCE_BROKER_SOCKET_ENV;
+        use lpm_broker_client::fake_agent::{FakeAgentState, FakeBrokerAgent};
+
+        crate::fallback::tests::with_temp_vault_home(|home| {
+            let vault_id = "proj-single-e2e";
+            let prev = std::env::var_os(ACCEPTANCE_BROKER_SOCKET_ENV);
+
+            // Scenario A: Dev-only window over `{default, production}`.
+            let sock_dev = home.join("single-dev.sock");
+            let mut state_dev = FakeAgentState::default();
+            state_dev.insert_item(
+                vault_id,
+                br#"{"environments":{"default":{"DEV":"from-default"},"production":{"PROD":"secret"}}}"#
+                    .to_vec(),
+                crate::broker::KeychainAccessClass::RequireApproval,
+            );
+            state_dev.approved_classes.insert(
+                vault_id.to_owned(),
+                std::collections::BTreeSet::from([crate::broker::EnvironmentClass::Development]),
+            );
+            let agent_dev = FakeBrokerAgent::start(sock_dev.clone(), state_dev).unwrap();
+            unsafe { std::env::set_var(ACCEPTANCE_BROKER_SOCKET_ENV, sock_dev.as_os_str()) };
+            crate::broker::reset_broker_client_for_tests();
+            crate::companion::forget_all();
+
+            // 1) Requesting `production` under a dev-only window gets ScopeDenied from FakeBrokerAgent.
+            let mut storage = BrokerBackedTestStorage {
+                local_open_items: HashMap::new(),
+                vault_id: vault_id.to_owned(),
+            };
+            let err_run_prod = crate::broker::with_operation_scope(
+                vault_id,
+                crate::broker::EnvironmentScope::single("production"),
+                || read_for_run_from(&mut storage, vault_id, "production", true),
+            )
+            .err()
+            .expect("dev-only window must refuse single(production) run read");
+            assert_eq!(
+                crate::broker::parse_env_broker_error(&err_run_prod)
+                    .unwrap()
+                    .code,
+                lpm_common::ENV_BROKER_SCOPE_DENIED
+            );
+
+            let err_excl_prod = crate::broker::with_operation_scope(
+                vault_id,
+                crate::broker::EnvironmentScope::single("production"),
+                || try_read_all_environments_excluding_overrides_from(&mut storage, vault_id),
+            )
+            .expect_err("dev-only window must refuse single(production) excluding-overrides read");
+            assert_eq!(
+                crate::broker::parse_env_broker_error(&err_excl_prod)
+                    .unwrap()
+                    .code,
+                lpm_common::ENV_BROKER_SCOPE_DENIED
+            );
+
+            // 2) Requesting absent dev env `preview` under a dev-only window falls back cleanly to `default`.
+            let preview_run = crate::broker::with_operation_scope(
+                vault_id,
+                crate::broker::EnvironmentScope::single("preview"),
+                || read_for_run_from(&mut storage, vault_id, "preview", true),
+            )
+            .expect("absent in-window dev env must fall back to default on run path");
+            assert_eq!(preview_run.values_environment, "default");
+            assert_eq!(
+                preview_run
+                    .values
+                    .as_ref()
+                    .and_then(|v| v.get("DEV"))
+                    .map(String::as_str),
+                Some("from-default")
+            );
+
+            let preview_excl = crate::broker::with_operation_scope(
+                vault_id,
+                crate::broker::EnvironmentScope::single("preview"),
+                || {
+                    let (envs, protection, brokered) =
+                        try_read_all_environments_excluding_overrides_from(&mut storage, vault_id)?;
+                    let (values_projected, cross_class_tainted_keys) =
+                        crate::broker::take_current_scope_values_projection();
+                    crate::select_run_environment_excluding_overrides(
+                        crate::StoredEnvironmentsWithProtection {
+                            values: envs.unwrap_or_default(),
+                            overrides: std::collections::BTreeMap::new(),
+                            protection,
+                            brokered,
+                            values_projected,
+                            cross_class_tainted_keys,
+                        },
+                        Some("preview"),
+                    )
+                },
+            )
+            .expect(
+                "absent in-window dev env must fall back to default on excluding-overrides path",
+            );
+            assert_eq!(preview_excl.values_environment, "default");
+            assert_eq!(
+                preview_excl.values.get("DEV").map(String::as_str),
+                Some("from-default")
+            );
+
+            // Scenario B: Production-only window over `{default, production: {}}`
+            // (empty production + omitted default) refuses silent empty fallback
+            // on BOTH Run (Apply) and Outbound (Exclude) paths.
+            let sock_prod = home.join("single-prod.sock");
+            let mut state_prod = FakeAgentState::default();
+            state_prod.insert_item(
+                vault_id,
+                br#"{"environments":{"default":{"DEV":"from-default"},"production":{}}}"#.to_vec(),
+                crate::broker::KeychainAccessClass::RequireApproval,
+            );
+            state_prod.approved_classes.insert(
+                vault_id.to_owned(),
+                std::collections::BTreeSet::from([crate::broker::EnvironmentClass::Production]),
+            );
+            let agent_prod = FakeBrokerAgent::start(sock_prod.clone(), state_prod).unwrap();
+            unsafe { std::env::set_var(ACCEPTANCE_BROKER_SOCKET_ENV, sock_prod.as_os_str()) };
+            crate::broker::reset_broker_client_for_tests();
+            crate::companion::forget_all();
+
+            let err_prod_run_fallback = crate::broker::with_operation_scope(
+                vault_id,
+                crate::broker::EnvironmentScope::single("production"),
+                || read_for_run_from(&mut storage, vault_id, "production", true),
+            )
+            .err()
+            .expect("empty production with omitted default must fail closed on run path");
+            assert_eq!(
+                crate::broker::parse_env_broker_error(&err_prod_run_fallback)
+                    .unwrap()
+                    .code,
+                lpm_common::ENV_BROKER_SCOPE_DENIED
+            );
+
+            let err_prod_excl_fallback = crate::broker::with_operation_scope(
+                vault_id,
+                crate::broker::EnvironmentScope::single("production"),
+                || {
+                    let (envs, protection, brokered) =
+                        try_read_all_environments_excluding_overrides_from(&mut storage, vault_id)?;
+                    let (values_projected, cross_class_tainted_keys) =
+                        crate::broker::take_current_scope_values_projection();
+                    crate::select_run_environment_excluding_overrides(
+                        crate::StoredEnvironmentsWithProtection {
+                            values: envs.unwrap_or_default(),
+                            overrides: std::collections::BTreeMap::new(),
+                            protection,
+                            brokered,
+                            values_projected,
+                            cross_class_tainted_keys,
+                        },
+                        Some("production"),
+                    )
+                },
+            )
+            .expect_err(
+                "empty production with omitted default must fail closed on excluding-overrides path",
+            );
+            assert_eq!(
+                crate::broker::parse_env_broker_error(&err_prod_excl_fallback)
+                    .unwrap()
+                    .code,
+                lpm_common::ENV_BROKER_SCOPE_DENIED
+            );
+
+            unsafe {
+                match prev {
+                    Some(v) => std::env::set_var(ACCEPTANCE_BROKER_SOCKET_ENV, v),
+                    None => std::env::remove_var(ACCEPTANCE_BROKER_SOCKET_ENV),
+                }
+            }
+            crate::broker::reset_broker_client_for_tests();
+            drop(agent_dev);
+            drop(agent_prod);
+        });
     }
 }

@@ -589,6 +589,10 @@ pub fn commit_rollback(
                 let ((values, _), _pin) =
                     crate::read_all_environments_for_write_unlocked(directory, &vault_id)?;
                 if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+                    #[cfg(target_os = "macos")]
+                    if !crate::force_file_vault_backend() {
+                        crate::keychain::recover_project_transaction_unlocked()?;
+                    }
                     crate::authorize_companion(directory, &vault_id, Operation::Write)?;
                 }
                 roll_back(
@@ -768,6 +772,10 @@ pub fn forget(
                 let ((values, _), _pin) =
                     crate::read_all_environments_for_write_unlocked(directory, &vault_id)?;
                 if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+                    #[cfg(target_os = "macos")]
+                    if !crate::force_file_vault_backend() {
+                        crate::keychain::recover_project_transaction_unlocked()?;
+                    }
                     crate::authorize_companion(directory, &vault_id, Operation::Write)?;
                 }
                 let values = ZeroizingValues::from(values.unwrap_or_default());
