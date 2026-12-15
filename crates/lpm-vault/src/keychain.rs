@@ -2763,6 +2763,7 @@ fn read_for_run_from(
     let protection = read.effective_protection(vault_id);
     let brokered = read.brokered().clone();
     let has_brokered_credentials = brokered.is_present();
+    let values_blob_projected = read.values_blob_projected;
     let values_projected = read.values_projected;
     let cross_class_tainted_keys = read.cross_class_tainted_keys.clone();
     let other_env_overrides = if protection.is_protected() && read.values.is_some() {
@@ -2795,7 +2796,7 @@ fn read_for_run_from(
             protection.is_protected(),
         )
         .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
-    if values_projected
+    if values_blob_projected
         && default_fallback
         && env != lpm_env::DEFAULT_ENVIRONMENT
         && values_environment == lpm_env::DEFAULT_ENVIRONMENT
@@ -2805,7 +2806,7 @@ fn read_for_run_from(
             &crate::broker::BrokerError::new(
                 crate::broker::BrokerErrorCode::ScopeDenied,
                 format!(
-                    "environment `{env}` has no values of its own and falling back to `default` requires Development approval in LPM Vault"
+                    "environment `{env}` has no values of its own and `default` is absent from this partial approval view; approve all environment classes in LPM Vault or add values for `{env}`"
                 ),
             ),
         ));
@@ -2846,12 +2847,13 @@ fn read_all_for_run_from(
     let protection = read.effective_protection(vault_id);
     let brokered = read.brokered().clone();
     let has_brokered_credentials = brokered.is_present();
+    let values_blob_projected = read.values_blob_projected;
     let values_projected = read.values_projected;
     let cross_class_tainted_keys = read.cross_class_tainted_keys.clone();
     let values = read
         .into_values_text()?
         .map(|json| {
-            if values_projected {
+            if values_blob_projected {
                 crate::selected_environment::parse_all_exact(&json)
             } else {
                 crate::selected_environment::parse_all(&json)
@@ -5752,6 +5754,7 @@ mod tests {
                             values_projected,
                             cross_class_tainted_keys,
                         },
+                        values_projected,
                         Some("preview"),
                     )
                 },
@@ -5815,6 +5818,7 @@ mod tests {
                             values_projected,
                             cross_class_tainted_keys,
                         },
+                        values_projected,
                         Some("production"),
                     )
                 },

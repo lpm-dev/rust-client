@@ -1194,7 +1194,8 @@ impl StoredEnvironmentsWithProtection {
     pub fn run_environment_excluding_overrides(&self, environment: Option<&str>) -> RunEnvironment {
         let name = environment.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT);
         let own = self.values.get(name);
-        let fell_back = environment.is_some()
+        let fell_back = !self.values_projected
+            && environment.is_some()
             && lpm_env::reads_default_environment(name, own.is_some_and(|own| !own.is_empty()));
         let (values_environment, selected) = if fell_back {
             (
@@ -1235,6 +1236,15 @@ impl StoredEnvironmentsWithProtection {
     }
 }
 
+/// Formats a structured `env_broker.scope_denied` error string so `lpm-runner`
+/// and `lpm-cli` surface it through `LpmError::EnvBroker`.
+pub fn format_scope_denied_error(message: impl Into<String>) -> String {
+    broker::format_env_broker_error(&broker::BrokerError::new(
+        broker::BrokerErrorCode::ScopeDenied,
+        message.into(),
+    ))
+}
+
 /// Reads all team environments together with `EffectiveProtection`,
 /// `EffectiveBrokered`, and (when `protection` is `Protected(_)`) personal
 /// overrides for taint classification, in a single vault lock.
@@ -1245,6 +1255,7 @@ pub fn try_get_all_environments_with_protection(
         project_dir,
         broker::EnvironmentScope::AllProjectEnvironments,
     )
+    .map(|(stored, _)| stored)
 }
 
 /// Like [`try_get_all_environments_with_protection`], but declares
@@ -1259,21 +1270,25 @@ pub fn try_get_all_environments_with_protection_for_env(
         project_dir,
         broker::EnvironmentScope::single(env),
     )
+    .map(|(stored, _)| stored)
 }
 
 fn try_get_all_environments_with_protection_scoped(
     project_dir: &Path,
     scope: broker::EnvironmentScope,
-) -> Result<StoredEnvironmentsWithProtection, String> {
+) -> Result<(StoredEnvironmentsWithProtection, bool), String> {
     let Some(vault_id) = vault_id::read_vault_id(project_dir) else {
-        return Ok(StoredEnvironmentsWithProtection {
-            values: EnvironmentMap::new(),
-            overrides: std::collections::BTreeMap::new(),
-            protection: EffectiveProtection::Unprotected,
-            brokered: EffectiveBrokered::None,
-            values_projected: false,
-            cross_class_tainted_keys: std::collections::BTreeSet::new(),
-        });
+        return Ok((
+            StoredEnvironmentsWithProtection {
+                values: EnvironmentMap::new(),
+                overrides: std::collections::BTreeMap::new(),
+                protection: EffectiveProtection::Unprotected,
+                brokered: EffectiveBrokered::None,
+                values_projected: false,
+                cross_class_tainted_keys: std::collections::BTreeSet::new(),
+            },
+            false,
+        ));
     };
     validate_explicit_vault_id(&vault_id)?;
     with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
@@ -1283,7 +1298,8 @@ fn try_get_all_environments_with_protection_scoped(
                 &vault_id,
                 scope.clone(),
             )?;
-            let mut values_projected = read.values_projected;
+            let values_blob_projected = read.values_projected;
+            let mut values_projected = values_blob_projected;
             let mut cross_class_tainted_keys = read.cross_class_tainted_keys;
             let overrides = if matches!(read.protection, EffectiveProtection::Protected(_)) {
                 let (all_overrides, identity, _) =
@@ -1304,14 +1320,17 @@ fn try_get_all_environments_with_protection_scoped(
             } else {
                 std::collections::BTreeMap::new()
             };
-            Ok(StoredEnvironmentsWithProtection {
-                values: read.values.unwrap_or_default(),
-                overrides,
-                protection: read.protection,
-                brokered: read.brokered,
-                values_projected,
-                cross_class_tainted_keys,
-            })
+            Ok((
+                StoredEnvironmentsWithProtection {
+                    values: read.values.unwrap_or_default(),
+                    overrides,
+                    protection: read.protection,
+                    brokered: read.brokered,
+                    values_projected,
+                    cross_class_tainted_keys,
+                },
+                values_blob_projected,
+            ))
         })
     })
 }
@@ -1337,15 +1356,16 @@ pub fn try_get_run_environment_excluding_overrides(
     env: Option<&str>,
 ) -> Result<RunEnvironment, String> {
     let target_env = env.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT);
-    let stored = try_get_all_environments_with_protection_scoped(
+    let (stored, values_blob_projected) = try_get_all_environments_with_protection_scoped(
         project_dir,
         broker::EnvironmentScope::single(target_env),
     )?;
-    select_run_environment_excluding_overrides(stored, env)
+    select_run_environment_excluding_overrides(stored, values_blob_projected, env)
 }
 
 pub(crate) fn select_run_environment_excluding_overrides(
     stored: StoredEnvironmentsWithProtection,
+    values_blob_projected: bool,
     env: Option<&str>,
 ) -> Result<RunEnvironment, String> {
     let mut envs = stored.values;
@@ -1355,11 +1375,11 @@ pub(crate) fn select_run_environment_excluding_overrides(
         Some(name) => {
             let own = envs.remove(name).unwrap_or_default();
             if lpm_env::reads_default_environment(name, !own.is_empty()) {
-                if stored.values_projected && !envs.contains_key(lpm_env::DEFAULT_ENVIRONMENT) {
+                if values_blob_projected && !envs.contains_key(lpm_env::DEFAULT_ENVIRONMENT) {
                     return Err(broker::format_env_broker_error(&broker::BrokerError::new(
                         broker::BrokerErrorCode::ScopeDenied,
                         format!(
-                            "environment `{name}` has no values of its own and falling back to `default` requires Development approval in LPM Vault"
+                            "environment `{name}` has no values of its own and `default` is absent from this partial approval view; approve all environment classes in LPM Vault or add values for `{name}`"
                         ),
                     )));
                 }
@@ -1797,7 +1817,8 @@ impl AllRunEnvironments {
     pub fn run_environment(&self, environment: Option<&str>) -> RunEnvironment {
         let name = environment.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT);
         let own = self.values.get(name);
-        let fell_back = environment.is_some()
+        let fell_back = !self.values_projected
+            && environment.is_some()
             && lpm_env::reads_default_environment(name, own.is_some_and(|own| !own.is_empty()));
         let (values_environment, selected) = if fell_back {
             (
@@ -6366,8 +6387,9 @@ KEY3=no-quotes"#;
             values_projected: true,
             cross_class_tainted_keys: std::collections::BTreeSet::new(),
         };
-        let err = select_run_environment_excluding_overrides(prod_only_empty, Some("production"))
-            .expect_err("empty production with omitted default must refuse with ScopeDenied");
+        let err =
+            select_run_environment_excluding_overrides(prod_only_empty, true, Some("production"))
+                .expect_err("empty production with omitted default must refuse with ScopeDenied");
         let parsed = broker::parse_env_broker_error(&err).expect("structured broker error");
         assert_eq!(parsed.code, lpm_common::ENV_BROKER_SCOPE_DENIED);
 
@@ -6382,8 +6404,9 @@ KEY3=no-quotes"#;
             values_projected: true,
             cross_class_tainted_keys: std::collections::BTreeSet::new(),
         };
-        let err2 = select_run_environment_excluding_overrides(prod_only_absent, Some("production"))
-            .expect_err("absent production with omitted default must refuse with ScopeDenied");
+        let err2 =
+            select_run_environment_excluding_overrides(prod_only_absent, true, Some("production"))
+                .expect_err("absent production with omitted default must refuse with ScopeDenied");
         assert_eq!(
             broker::parse_env_broker_error(&err2).unwrap().code,
             lpm_common::ENV_BROKER_SCOPE_DENIED
@@ -6403,9 +6426,12 @@ KEY3=no-quotes"#;
             values_projected: true,
             cross_class_tainted_keys: std::collections::BTreeSet::new(),
         };
-        let preview =
-            select_run_environment_excluding_overrides(dev_only_with_default, Some("preview"))
-                .expect("in-window absent dev env must fall back to present default");
+        let preview = select_run_environment_excluding_overrides(
+            dev_only_with_default,
+            true,
+            Some("preview"),
+        )
+        .expect("in-window absent dev env must fall back to present default");
         assert_eq!(preview.values_environment, "default");
         assert_eq!(
             preview.values.get("DB_URL").map(String::as_str),
@@ -6423,9 +6449,30 @@ KEY3=no-quotes"#;
             values_projected: true,
             cross_class_tainted_keys: std::collections::BTreeSet::new(),
         };
-        let empty_default = select_run_environment_excluding_overrides(no_default_project, None)
-            .expect("explicit default read without fallback must not false-deny");
+        let empty_default =
+            select_run_environment_excluding_overrides(no_default_project, true, None)
+                .expect("explicit default read without fallback must not false-deny");
         assert_eq!(empty_default.values_environment, "default");
         assert!(empty_default.values.is_empty());
+
+        // Case 5: Overrides-only projection (`values_projected: true`,
+        // `values_blob_projected: false`) does not falsely deny fallback when
+        // the values blob itself was complete.
+        let overrides_only_projected = StoredEnvironmentsWithProtection {
+            values: HashMap::new(),
+            overrides: std::collections::BTreeMap::new(),
+            protection: EffectiveProtection::Unprotected,
+            brokered: EffectiveBrokered::None,
+            values_projected: true,
+            cross_class_tainted_keys: std::collections::BTreeSet::new(),
+        };
+        let allowed = select_run_environment_excluding_overrides(
+            overrides_only_projected,
+            false,
+            Some("preview"),
+        )
+        .expect("overrides-only projection must not false-deny when values blob was unprojected");
+        assert_eq!(allowed.values_environment, "default");
+        assert!(allowed.values.is_empty());
     }
 }

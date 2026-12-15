@@ -131,6 +131,7 @@ pub(super) struct RunRead {
     pub(super) overrides_record: Option<zeroize::Zeroizing<Vec<u8>>>,
     pub(super) protection: crate::EffectiveProtection,
     pub(super) brokered: crate::EffectiveBrokered,
+    pub(super) values_blob_projected: bool,
     pub(super) values_projected: bool,
     pub(super) cross_class_tainted_keys: std::collections::BTreeSet<(String, String)>,
 }
@@ -701,10 +702,10 @@ pub(super) fn read_for_run(
     } else {
         None
     };
-    let (values_projected, cross_class_tainted_keys) =
+    let (values_blob_projected, cross_class_tainted_keys) =
         crate::broker::take_current_scope_values_projection();
     let values_projected =
-        values_projected || crate::broker::take_current_scope_overrides_projection();
+        values_blob_projected || crate::broker::take_current_scope_overrides_projection();
 
     let values = match values_raw {
         None => None,
@@ -743,6 +744,7 @@ pub(super) fn read_for_run(
             overrides_record: None,
             protection,
             brokered,
+            values_blob_projected,
             values_projected,
             cross_class_tainted_keys,
         });
@@ -787,6 +789,7 @@ pub(super) fn read_for_run(
         overrides_record: record,
         protection,
         brokered,
+        values_blob_projected,
         values_projected,
         cross_class_tainted_keys,
     })

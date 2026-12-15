@@ -28,7 +28,6 @@ pub(crate) fn parse_all(json: &str) -> Result<EnvironmentMap, PayloadError> {
 /// Every environment literally present in the stored payload, without
 /// synthesizing an empty `default` map when the payload has no environments
 /// (used for broker-projected blobs where `default` may have been omitted).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn parse_all_exact(json: &str) -> Result<EnvironmentMap, PayloadError> {
     let mut environments = crate::history::ZeroizingValues::default();
     let _any = parse_payload(json, |reader, environment| {

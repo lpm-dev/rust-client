@@ -278,6 +278,7 @@ pub(super) fn open_maintained(
     vault_id: &str,
     random: &mut impl Random,
 ) -> Result<Maintained, NotRecorded> {
+    #[cfg(target_os = "macos")]
     let gen_before = crate::storage_transaction::vault_lock_release_generation();
     let (head, key) = read_head_and_key(store, vault_id)?;
     let opened = Opened::open(vault_id, &head, &key).map_err(|_| NotRecorded::Damaged)?;
@@ -294,11 +295,11 @@ pub(super) fn open_maintained(
     // prompt; recover any journal committed while unlocked, then `maintain_key`
     // re-reads fresh head/key state under the pin.
     let _pin = crate::storage_transaction::enter_vault_lock_pin();
-    if crate::storage_transaction::vault_lock_release_generation() != gen_before {
-        #[cfg(target_os = "macos")]
-        if !crate::force_file_vault_backend() {
-            crate::keychain::recover_project_transaction_unlocked().map_err(NotRecorded::Failed)?;
-        }
+    #[cfg(target_os = "macos")]
+    if crate::storage_transaction::vault_lock_release_generation() != gen_before
+        && !crate::force_file_vault_backend()
+    {
+        crate::keychain::recover_project_transaction_unlocked().map_err(NotRecorded::Failed)?;
     }
     maintain_key(store, vault_id, random)?;
     let (head, key) = read_head_and_key(store, vault_id)?;

@@ -220,31 +220,14 @@ fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
         "single-env CLI views (env get / export / list) must declare single-env scope via `try_get_all_environments_with_protection_for_env`"
     );
 
-    let dotenv_src =
-        std::fs::read_to_string(workspace_root().join("crates/lpm-runner/src/dotenv.rs")).unwrap();
-    assert!(
-        dotenv_src.contains("try_get_all_environments_with_protection(")
-            && dotenv_src.contains("try_get_run_environment_excluding_overrides(")
-            && dotenv_src.contains("values_projected"),
-        "multi-env runner check must use `try_get_all_environments_with_protection` and re-read missing/empty projected environments via single-env scope"
-    );
-
     struct FnPathCollector {
         paths: Vec<String>,
-        fields: Vec<String>,
     }
 
     impl<'ast> Visit<'ast> for FnPathCollector {
         fn visit_path(&mut self, node: &'ast SynPath) {
             self.paths.push(path_tail(node));
             visit::visit_path(self, node);
-        }
-
-        fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
-            if let syn::Member::Named(ident) = &node.member {
-                self.fields.push(ident.to_string());
-            }
-            visit::visit_expr_field(self, node);
         }
     }
 
@@ -254,16 +237,35 @@ fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
             if let syn::Item::Fn(func) = item
                 && func.sig.ident == name
             {
-                let mut collector = FnPathCollector {
-                    paths: Vec::new(),
-                    fields: Vec::new(),
-                };
+                let mut collector = FnPathCollector { paths: Vec::new() };
                 collector.visit_item_fn(func);
                 return collector;
             }
         }
         panic!("expected `fn {name}` in {rel}");
     }
+
+    let runner_multi_ast = collect_fn_ast(
+        "crates/lpm-runner/src/dotenv.rs",
+        "read_vault_environments_for_run",
+    );
+    let projected_refusal_calls = runner_multi_ast
+        .paths
+        .iter()
+        .filter(|p| p.ends_with("refuse_projected_all_environments_check"))
+        .count();
+    assert!(
+        projected_refusal_calls >= 2
+            && runner_multi_ast
+                .paths
+                .iter()
+                .any(|p| p.ends_with("try_get_all_run_environments"))
+            && runner_multi_ast
+                .paths
+                .iter()
+                .any(|p| p.ends_with("try_get_all_environments_with_protection")),
+        "`read_vault_environments_for_run` must refuse projected multi-env views in BOTH Apply and Exclude branches"
+    );
 
     let excl_ast = collect_fn_ast(
         "crates/lpm-vault/src/lib.rs",
@@ -282,7 +284,10 @@ fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
         "select_run_environment_excluding_overrides",
     );
     assert!(
-        select_ast.fields.iter().any(|f| f == "values_projected")
+        select_ast
+            .paths
+            .iter()
+            .any(|p| p == "values_blob_projected")
             && select_ast
                 .paths
                 .iter()
@@ -291,12 +296,12 @@ fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
                 .paths
                 .iter()
                 .any(|p| p.ends_with("BrokerErrorCode::ScopeDenied")),
-        "`select_run_environment_excluding_overrides` must refuse fallback to an omitted `default` under a projected view with `ScopeDenied`"
+        "`select_run_environment_excluding_overrides` must refuse fallback to an omitted `default` under a projected values blob with `ScopeDenied`"
     );
 
     let run_ast = collect_fn_ast("crates/lpm-vault/src/keychain.rs", "read_for_run_from");
     assert!(
-        run_ast.paths.iter().any(|p| p == "values_projected")
+        run_ast.paths.iter().any(|p| p == "values_blob_projected")
             && run_ast
                 .paths
                 .iter()
@@ -305,7 +310,7 @@ fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
                 .paths
                 .iter()
                 .any(|p| p.ends_with("BrokerErrorCode::ScopeDenied")),
-        "`keychain::read_for_run_from` must refuse fallback to an omitted `default` under a projected view with `ScopeDenied`"
+        "`keychain::read_for_run_from` must refuse fallback to an omitted `default` under a projected values blob with `ScopeDenied`"
     );
 
     for rel in [
