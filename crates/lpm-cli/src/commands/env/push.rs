@@ -79,11 +79,12 @@ pub(super) async fn vars_push(
         .map_err(LpmError::Env)?;
 
     // Enforce destination approval before any confirmation prompt or outbound write.
+    let pre_provider = super::protection::lpm_provider_for_registry(client.base_url())?;
     let gate_principal_id = if let Some(principal_id) = expected_principal_id.as_deref() {
         super::protection::require_destination_approved_for_vault_id(
             &vault_id,
             lpm_vault::DestinationKind::CloudPush,
-            "lpm",
+            &pre_provider,
             principal_id,
             &vault_id,
             "all",
@@ -93,26 +94,29 @@ pub(super) async fn vars_push(
         let protection = super::protection::require_any_approved_destination_for_vault_id(
             &vault_id,
             lpm_vault::DestinationKind::CloudPush,
-            "lpm",
+            &pre_provider,
             "personal",
             Some(&vault_id),
             Some("all"),
         )?;
         if protection.is_protected() {
-            let resolved_principal = super::auth::execute_sync_with_bearer(
-                client,
-                |registry_url, auth_token| async move {
-                    let state =
-                        lpm_vault::sync::get_my_public_key_state(&registry_url, &auth_token)
-                            .await?;
-                    Ok(state.principal_id)
-                },
-            )
-            .await?;
+            let (resolved_principal, resolved_registry_url) =
+                super::auth::execute_sync_with_bearer(
+                    client,
+                    |registry_url, auth_token| async move {
+                        let state =
+                            lpm_vault::sync::get_my_public_key_state(&registry_url, &auth_token)
+                                .await?;
+                        Ok((state.principal_id, registry_url))
+                    },
+                )
+                .await?;
+            let resolved_provider =
+                super::protection::lpm_provider_for_registry(&resolved_registry_url)?;
             super::protection::require_destination_approved_for_vault_id(
                 &vault_id,
                 lpm_vault::DestinationKind::CloudPush,
-                "lpm",
+                &resolved_provider,
                 &resolved_principal,
                 &vault_id,
                 "all",
@@ -208,29 +212,34 @@ pub(super) async fn vars_push(
                         expected_principal_id.as_deref(),
                         &schema_snapshot,
                     )?;
-                    let check = if let Some(principal_id) = effective_expected_principal {
-                        super::protection::require_destination_approved_for_vault_id(
-                            &vault_id,
-                            lpm_vault::DestinationKind::CloudPush,
-                            "lpm",
-                            principal_id,
-                            &vault_id,
-                            "all",
-                        )
-                    } else {
-                        match lpm_vault::read_effective_protection_for_vault_id(&vault_id) {
-                            Ok(protection) if !protection.is_protected() => Ok(()),
-                            Ok(_) => Err(LpmError::env_hidden_destination_not_approved(Some(
-                                super::protection::safe_destination_target(
-                                    "lpm",
-                                    "personal",
+                    let check = super::protection::lpm_provider_for_registry(&registry_url)
+                        .and_then(|send_provider| {
+                            if let Some(principal_id) = effective_expected_principal {
+                                super::protection::require_destination_approved_for_vault_id(
+                                    &vault_id,
+                                    lpm_vault::DestinationKind::CloudPush,
+                                    &send_provider,
+                                    principal_id,
                                     &vault_id,
                                     "all",
-                                ),
-                            ))),
-                            Err(err) => Err(lpm_runner::dotenv::vault_error(LpmError::Env)(err)),
-                        }
-                    };
+                                )
+                            } else {
+                                match lpm_vault::read_effective_protection_for_vault_id(&vault_id) {
+                                    Ok(protection) if !protection.is_protected() => Ok(()),
+                                    Ok(_) => Err(LpmError::env_hidden_destination_not_approved(
+                                        Some(super::protection::safe_destination_target(
+                                            &send_provider,
+                                            "personal",
+                                            &vault_id,
+                                            "all",
+                                        )),
+                                    )),
+                                    Err(err) => {
+                                        Err(lpm_runner::dotenv::vault_error(LpmError::Env)(err))
+                                    }
+                                }
+                            }
+                        });
                     if let Err(err) = check {
                         let msg = err.to_string();
                         if let Ok(mut slot) = gate_error.lock() {

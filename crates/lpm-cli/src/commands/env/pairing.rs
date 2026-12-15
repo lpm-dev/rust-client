@@ -305,12 +305,22 @@ fn pairing_blocked_error() -> LpmError {
     )
 }
 
-fn check_pairing_allowance_peek(
+fn pairing_verification_error(err: String) -> LpmError {
+    LpmError::env_hidden_weaken_refused(
+        format!(
+            "couldn't verify whether secret hiding is on across this computer's env projects ({err}); refusing browser pairing"
+        ),
+        None,
+        Some("browser-pairing".to_owned()),
+    )
+}
+
+fn check_pairing_allowance_peek_with_state(
+    hiding_enabled: bool,
     code: &str,
     principal: Option<&str>,
     origin: Option<&str>,
 ) -> Result<(), LpmError> {
-    let hiding_enabled = lpm_vault::any_project_has_hiding_enabled().unwrap_or(true);
     if !hiding_enabled {
         return Ok(());
     }
@@ -328,7 +338,8 @@ fn consume_pairing_allowance_if_hiding(
     principal: &str,
     origin: &str,
 ) -> Result<(), LpmError> {
-    let hiding_enabled = lpm_vault::any_project_has_hiding_enabled().unwrap_or(true);
+    let hiding_enabled =
+        lpm_vault::any_project_has_hiding_enabled().map_err(pairing_verification_error)?;
     if !hiding_enabled {
         return Ok(());
     }
@@ -347,7 +358,9 @@ pub(super) async fn env_pair(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let parsed = parse_pair_args(args)?;
-    check_pairing_allowance_peek(&parsed.code, None, None)?;
+    let hiding_enabled =
+        lpm_vault::any_project_has_hiding_enabled().map_err(pairing_verification_error)?;
+    check_pairing_allowance_peek_with_state(hiding_enabled, &parsed.code, None, None)?;
 
     // Refuse a pair that can't ask before reading the login or sending the
     // social-engineered pairing code to the registry.
@@ -376,7 +389,8 @@ pub(super) async fn env_pair(
             Ok((state.principal_id, origin))
         })
         .await?;
-    check_pairing_allowance_peek(
+    check_pairing_allowance_peek_with_state(
+        hiding_enabled,
         &parsed.code,
         Some(&expected_principal_id),
         Some(&expected_origin),

@@ -1507,8 +1507,8 @@ fn keychain_brokered_mirror_read_respects_protected_feature_and_fails_closed_on_
         crate::companion::marker::ProjectState::Active,
     );
 
-    // Level 1-2 protected project with no brokered record: returns None and
-    // never reads brokered bytes.
+    // Level 1-2 protected project with no brokered record: returns None in a
+    // single read (no redundant pre-check).
     let mut storage = storage_with_values();
     assert!(!companion_gate::read_keychain_brokered(
         &mut storage,
@@ -1517,10 +1517,11 @@ fn keychain_brokered_mirror_read_respects_protected_feature_and_fails_closed_on_
         None,
     )
     .is_present());
-    assert_eq!(storage.reads.get(&brokered_account).copied(), None);
+    assert_eq!(storage.reads.get(&brokered_account).copied(), Some(1));
 
     // Corrupt brokered mirror: ignored for unprotected marker (zero reads),
     // fails closed (is_present() == true) for protected marker.
+    storage.reads.clear();
     storage
         .values
         .insert(brokered_account.clone(), "{not-valid-json".to_owned());
@@ -1537,8 +1538,10 @@ fn keychain_brokered_mirror_read_respects_protected_feature_and_fails_closed_on_
         crate::EffectiveBrokered::FailClosed { .. }
     ));
     assert!(corrupt.is_present());
+    assert_eq!(storage.reads.get(&brokered_account).copied(), Some(1));
 
-    // Valid brokered mirror parses into EffectiveBrokered::Mirror.
+    // Valid brokered mirror parses into EffectiveBrokered::Mirror in one read.
+    storage.reads.clear();
     let mut mirror = crate::BrokeredMirror::default();
     mirror.0.entry("default".to_owned()).or_default().insert(
         "STRIPE_SECRET_KEY".to_owned(),
@@ -1552,17 +1555,51 @@ fn keychain_brokered_mirror_read_respects_protected_feature_and_fails_closed_on_
         },
     );
     storage.values.insert(
-        brokered_account,
+        brokered_account.clone(),
         String::from_utf8(mirror.encode().expect("encode brokered mirror"))
             .expect("brokered mirror utf-8"),
     );
     let valid =
         companion_gate::read_keychain_brokered(&mut storage, Some(&protected_marker), VAULT, None);
     assert!(valid.is_present());
+    assert_eq!(storage.reads.get(&brokered_account).copied(), Some(1));
     assert!(
         valid
             .entry("default", "STRIPE_SECRET_KEY")
             .expect("valid mirror")
             .is_some()
     );
+}
+
+#[test]
+fn unprotected_write_authorizes_marker_only_once_with_zero_protection_or_brokered_reads() {
+    let mut storage = storage_with_values();
+    storage.reads.clear();
+
+    let updated = HashMap::from([(
+        "default".to_owned(),
+        HashMap::from([("TOKEN".to_owned(), "updated".to_owned())]),
+    )]);
+    let source = crate::history::Source::new(crate::history::Action::Set);
+    let recording = crate::history::scope::begin(VAULT, &source);
+    write_all_environments_with_storage_after_recovery(
+        &mut storage,
+        VAULT,
+        "demo",
+        "/tmp/demo",
+        std::borrow::Cow::Borrowed(&updated),
+        &recording,
+        Vec::new(),
+    )
+    .expect("unprotected write succeeds");
+
+    let prot_account = record_account(crate::companion::protection::PROTECTION_KIND, VAULT, None);
+    let brokered_account = record_account(crate::companion::protection::BROKERED_KIND, VAULT, None);
+    assert_eq!(
+        storage.reads.get(&marker_account(VAULT)).copied(),
+        Some(1),
+        "unprotected write must authorize the marker only once"
+    );
+    assert_eq!(storage.reads.get(&prot_account).copied(), None);
+    assert_eq!(storage.reads.get(&brokered_account).copied(), None);
 }

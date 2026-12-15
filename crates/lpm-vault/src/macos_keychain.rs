@@ -1182,6 +1182,38 @@ pub(crate) fn write_open_bytes_non_interactive(
     }
 }
 
+/// Checks whether `account` exists in `service` using an attributes-only
+/// strictly non-interactive query (never reads data, never prompts).
+/// Returns `Ok(true)` if the item exists (including when protected by an
+/// approval ACL), `Ok(false)` if absent, or `Err` on storage error.
+pub(crate) fn item_exists_non_interactive(service: &str, account: &str) -> Result<bool, String> {
+    let mut pairs = SecurityFrameworkBackend::identity_pairs(service, account);
+    pairs.push((
+        unsafe { CFString::wrap_under_get_rule(kSecUseAuthenticationContext) },
+        non_interactive_context(),
+    ));
+    pairs.push((
+        unsafe { CFString::wrap_under_get_rule(kSecReturnAttributes) },
+        CFBoolean::from(true).into_CFType(),
+    ));
+    let query = CFDictionary::from_CFType_pairs(&pairs);
+    let mut result: CFTypeRef = std::ptr::null();
+    let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
+    if !result.is_null() {
+        let _ = unsafe { CFType::wrap_under_create_rule(result) };
+    }
+    if status == 0 {
+        return Ok(true);
+    }
+    if status == ERR_SEC_ITEM_NOT_FOUND {
+        return Ok(false);
+    }
+    match SecurityFrameworkBackend::map_status("read", status) {
+        KeychainStorageError::InteractionNotAllowed => Ok(true),
+        error => Err(error.to_string()),
+    }
+}
+
 /// Delete an open (no-ACL) Keychain item strictly non-interactively.
 pub(crate) fn delete_open_non_interactive(service: &str, account: &str) -> Result<(), String> {
     let mut pairs = SecurityFrameworkBackend::identity_pairs(service, account);

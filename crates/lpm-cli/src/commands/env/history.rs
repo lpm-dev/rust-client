@@ -582,12 +582,79 @@ fn canonical_environment(
     super::local::resolve_env_from_flag(environment, project_dir).map(|(resolved, _)| resolved)
 }
 
+fn load_history_reveal_context(
+    project_dir: &std::path::Path,
+) -> Result<
+    Option<(
+        lpm_vault::AllRunEnvironments,
+        Option<lpm_runner::lpm_json::LpmJsonConfig>,
+    )>,
+    LpmError,
+> {
+    let all = lpm_vault::try_get_all_run_environments(project_dir)
+        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    if !all.protection.is_protected() {
+        return Ok(None);
+    }
+    let config = lpm_runner::lpm_json::read_lpm_json(project_dir)
+        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    Ok(Some((all, config)))
+}
+
+fn precheck_history_reveal(
+    all: &lpm_vault::AllRunEnvironments,
+    schema: Option<&lpm_env::EnvSchema>,
+    environment: Option<&str>,
+    requested_key: Option<&str>,
+) -> Result<(), LpmError> {
+    if matches!(
+        all.protection,
+        lpm_vault::EffectiveProtection::FailClosed { .. }
+    ) {
+        return Err(LpmError::env_hidden_reveal_unavailable(
+            requested_key.map(str::to_owned),
+        ));
+    }
+    let Some(key) = requested_key else {
+        return Ok(());
+    };
+    let classifier = super::protection::ProjectEnvClassifier::new(all, schema);
+    if let Some(env_name) = environment {
+        if classifier.is_statically_hidden(env_name, key) {
+            return Err(LpmError::env_hidden_reveal_unavailable(Some(
+                key.to_owned(),
+            )));
+        }
+    } else if schema.is_some_and(|s| s.is_secret(key))
+        || matches!(
+            &all.protection,
+            lpm_vault::EffectiveProtection::Protected(record)
+                if record.public.values().all(|keys| !keys.contains(key))
+        )
+    {
+        return Err(LpmError::env_hidden_reveal_unavailable(Some(
+            key.to_owned(),
+        )));
+    }
+    Ok(())
+}
+
 fn history_list(
     list: &ListArgs<'_>,
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
     let environment = canonical_environment(list.environment, project_dir)?;
+    let reveal_context = if list.reveal {
+        let ctx = load_history_reveal_context(project_dir)?;
+        if let Some((all, config)) = &ctx {
+            let schema = config.as_ref().and_then(|c| c.env_schema.as_ref());
+            precheck_history_reveal(all, schema, environment.as_deref(), list.key)?;
+        }
+        ctx
+    } else {
+        None
+    };
     let filter = Filter {
         environment: environment.as_deref(),
         key: list.key.map(KeyMatch::Exact),
@@ -596,7 +663,7 @@ fn history_list(
     };
     let timeline = lpm_vault::history::timeline(project_dir, &filter, list.reveal)
         .map_err(|error| fail(&error))?;
-    let Some(timeline) = timeline else {
+    let Some(mut timeline) = timeline else {
         if json_output {
             println!(
                 "{}",
@@ -618,9 +685,17 @@ fn history_list(
         }
         return Ok(());
     };
-    let mut timeline = timeline;
-    if list.reveal {
-        check_history_timeline_reveal_allowed(project_dir, &mut timeline, list.key)?;
+    if let Some((all, config)) = reveal_context {
+        let schema = config.as_ref().and_then(|c| c.env_schema.as_ref());
+        let classifier = super::protection::ProjectEnvClassifier::new(&all, schema);
+        for row in &timeline.rows {
+            let TimelineRow::Entry(info) = row else {
+                continue;
+            };
+            if let Some(values) = timeline.values.get_mut(&info.id) {
+                check_history_entry_reveal_allowed(&classifier, info, values, list.key)?;
+            }
+        }
     }
     if json_output {
         print_timeline_json(&timeline, project_dir)?;
@@ -676,37 +751,6 @@ fn check_history_entry_reveal_allowed(
                 vals.before = None;
                 vals.after = None;
             }
-        }
-    }
-    Ok(())
-}
-
-fn check_history_timeline_reveal_allowed(
-    project_dir: &std::path::Path,
-    timeline: &mut Timeline,
-    requested_key: Option<&str>,
-) -> Result<(), LpmError> {
-    if matches!(
-        lpm_vault::project_protection_marker_state(project_dir),
-        lpm_vault::ProjectMarkerProtection::Unprotected
-    ) {
-        return Ok(());
-    }
-    let all = lpm_vault::try_get_all_run_environments(project_dir)
-        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
-    if !all.protection.is_protected() {
-        return Ok(());
-    }
-    let config = lpm_runner::lpm_json::read_lpm_json(project_dir)
-        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
-    let schema = config.as_ref().and_then(|c| c.env_schema.as_ref());
-    let classifier = super::protection::ProjectEnvClassifier::new(&all, schema);
-    for row in &timeline.rows {
-        let TimelineRow::Entry(info) = row else {
-            continue;
-        };
-        if let Some(values) = timeline.values.get_mut(&info.id) {
-            check_history_entry_reveal_allowed(&classifier, info, values, requested_key)?;
         }
     }
     Ok(())
@@ -952,29 +996,22 @@ fn history_show(
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    let reveal_context = if reveal {
+        let ctx = load_history_reveal_context(project_dir)?;
+        if let Some((all, config)) = &ctx {
+            let schema = config.as_ref().and_then(|c| c.env_schema.as_ref());
+            precheck_history_reveal(all, schema, None, None)?;
+        }
+        ctx
+    } else {
+        None
+    };
     let mut shown =
         lpm_vault::history::show(project_dir, prefix, reveal).map_err(|error| fail(&error))?;
-    if reveal
-        && let Some(revealed) = &mut shown.revealed
-        && !matches!(
-            lpm_vault::project_protection_marker_state(project_dir),
-            lpm_vault::ProjectMarkerProtection::Unprotected
-        )
-    {
-        let all = lpm_vault::try_get_all_run_environments(project_dir)
-            .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
-        if all.protection.is_protected() {
-            let config = lpm_runner::lpm_json::read_lpm_json(project_dir)
-                .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
-            let schema = config.as_ref().and_then(|c| c.env_schema.as_ref());
-            let classifier = super::protection::ProjectEnvClassifier::new(&all, schema);
-            check_history_entry_reveal_allowed(
-                &classifier,
-                &shown.info,
-                &mut revealed.values,
-                None,
-            )?;
-        }
+    if let (Some(revealed), Some((all, config))) = (&mut shown.revealed, reveal_context) {
+        let schema = config.as_ref().and_then(|c| c.env_schema.as_ref());
+        let classifier = super::protection::ProjectEnvClassifier::new(&all, schema);
+        check_history_entry_reveal_allowed(&classifier, &shown.info, &mut revealed.values, None)?;
     }
     let info = &shown.info;
     if json_output {

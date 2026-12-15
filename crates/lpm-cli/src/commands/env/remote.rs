@@ -169,11 +169,12 @@ pub(super) async fn env_share(
         ));
     }
 
+    let pre_provider = super::protection::lpm_provider_for_registry(client.base_url())?;
     if let Some(org_id) = expected_principal_id.as_deref() {
         super::protection::require_destination_approved_for_vault_id(
             &vault_id,
             lpm_vault::DestinationKind::CloudShare,
-            "lpm",
+            &pre_provider,
             org_id,
             &vault_id,
             "all",
@@ -182,7 +183,7 @@ pub(super) async fn env_share(
         super::protection::require_any_approved_destination_for_vault_id(
             &vault_id,
             lpm_vault::DestinationKind::CloudShare,
-            "lpm",
+            &pre_provider,
             org_slug,
             Some(&vault_id),
             Some("all"),
@@ -204,7 +205,7 @@ pub(super) async fn env_share(
     super::protection::require_destination_approved_for_vault_id(
         &vault_id,
         lpm_vault::DestinationKind::CloudShare,
-        "lpm",
+        &pre_provider,
         &member_access.organization_id,
         &vault_id,
         "all",
@@ -291,14 +292,18 @@ pub(super) async fn env_share(
                         expected_principal_id.as_deref(),
                         &schema_snapshot,
                     )?;
-                    if let Err(err) = super::protection::require_destination_approved_for_vault_id(
-                        &vault_id,
-                        lpm_vault::DestinationKind::CloudShare,
-                        "lpm",
-                        &access.organization_id,
-                        &vault_id,
-                        "all",
-                    ) {
+                    let check = super::protection::lpm_provider_for_registry(&registry_url)
+                        .and_then(|send_provider| {
+                            super::protection::require_destination_approved_for_vault_id(
+                                &vault_id,
+                                lpm_vault::DestinationKind::CloudShare,
+                                &send_provider,
+                                &access.organization_id,
+                                &vault_id,
+                                "all",
+                            )
+                        });
+                    if let Err(err) = check {
                         let msg = err.to_string();
                         if let Ok(mut slot) = gate_error.lock() {
                             *slot = Some(err);

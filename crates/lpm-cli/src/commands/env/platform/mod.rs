@@ -578,6 +578,61 @@ impl VercelClient {
         url
     }
 
+    /// Resolves the server-canonical `(accountId, project_id)` for this Vercel
+    /// project via `GET /v9/projects/{project}[?teamId=...]`. Used when secret
+    /// hiding is enabled so personal-account connections cannot bypass approval
+    /// via a shared placeholder account or mutable project name.
+    async fn resolve_canonical_identity(&self) -> Result<(String, String), LpmError> {
+        #[derive(serde::Deserialize)]
+        struct VercelProjectIdentity {
+            id: String,
+            #[serde(rename = "accountId")]
+            account_id: String,
+        }
+
+        let project = urlencoding::encode(&self.config.project_id);
+        let mut url = format!("{}/v9/projects/{project}", self.api_url);
+        if let Some(team_id) = &self.config.team_id {
+            url.push_str("?teamId=");
+            url.push_str(&urlencoding::encode(team_id));
+        }
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|error| {
+                LpmError::Network(format!(
+                    "Vercel project lookup failed: {}",
+                    lpm_http::display_error(&error)
+                ))
+            })?;
+        let mut response_budget = super::response::PlatformResponseBudget::new();
+        let (status, body) =
+            read_platform_response_with_budget(response, &mut response_budget).await?;
+        if !status.is_success() {
+            return Err(vercel_api_error("project lookup", status, &body));
+        }
+        let identity: VercelProjectIdentity = serde_json::from_slice(&body)
+            .map_err(|error| LpmError::Env(format!("invalid Vercel project response: {error}")))?;
+        let valid_project_id = identity.id.strip_prefix("prj_").is_some_and(|rest| {
+            (1..=64).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+        let valid_account_id = (1..=128).contains(&identity.account_id.len())
+            && identity
+                .account_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        if !valid_project_id || !valid_account_id {
+            return Err(LpmError::Env(
+                "Vercel returned an invalid canonical project or account ID; refusing to proceed"
+                    .into(),
+            ));
+        }
+        Ok((identity.account_id, identity.id))
+    }
+
     fn selected_targets(&self) -> Vec<String> {
         self.config
             .target
@@ -924,6 +979,18 @@ enum PlatformClient {
 }
 
 impl PlatformClient {
+    async fn resolve_destination_tuple(
+        &self,
+        env_name: &str,
+        protected: bool,
+    ) -> Result<(&'static str, String, String, String), LpmError> {
+        if protected && let Self::Vercel(client) = self {
+            let (account_id, project_id) = client.resolve_canonical_identity().await?;
+            return Ok(("vercel", account_id, project_id, env_name.to_owned()));
+        }
+        Ok(self.destination_tuple(env_name))
+    }
+
     fn destination_tuple(&self, env_name: &str) -> (&'static str, String, String, String) {
         match self {
             Self::Vercel(client) => (
@@ -2035,26 +2102,22 @@ pub(super) async fn vars_connect(
         );
         match platform {
             "vercel" => {
-                if let Some(project_id) = parse_flag(args, "--project").filter(|v| !v.is_empty()) {
-                    let account = parse_flag(args, "--team").unwrap_or("personal");
-                    super::protection::require_destination_approved_for_vault_id(
-                        &vault_id,
-                        lpm_vault::DestinationKind::Connect,
-                        "vercel",
-                        account,
-                        project_id,
-                        connect_env,
-                    )?;
-                } else {
-                    super::protection::require_any_approved_destination_for_vault_id(
-                        &vault_id,
-                        lpm_vault::DestinationKind::Connect,
-                        "vercel",
-                        "*",
-                        None,
-                        None,
-                    )?;
-                }
+                // Before reading the Vercel API token we cannot resolve a
+                // project name to its immutable `prj_...` ID or look up the
+                // owning personal `accountId`; fail fast on any matching
+                // approved Vercel Connect destination and enforce the exact
+                // server-canonical `(accountId, prj_...)` tuple once the token
+                // is available.
+                let canonical_project_hint =
+                    parse_flag(args, "--project").filter(|v| v.starts_with("prj_"));
+                super::protection::require_any_approved_destination_for_vault_id(
+                    &vault_id,
+                    lpm_vault::DestinationKind::Connect,
+                    "vercel",
+                    "*",
+                    canonical_project_hint,
+                    Some(connect_env),
+                )?;
             }
             "coolify" => {
                 if let (Some(url), Some(application_id)) = (
@@ -2296,10 +2359,16 @@ pub(super) async fn vars_connect(
         }
         _ => unreachable!("supported platform validated above"),
     };
-    let (dest_provider, dest_account, dest_project, dest_env) =
-        client.destination_tuple(client.connect_environment());
-    super::protection::require_destination_approved_for_vault_id(
-        &vault_id,
+    let pre_connect_protection = lpm_vault::read_effective_protection_for_vault_id(&vault_id)
+        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    let (dest_provider, dest_account, dest_project, dest_env) = client
+        .resolve_destination_tuple(
+            client.connect_environment(),
+            pre_connect_protection.is_protected(),
+        )
+        .await?;
+    super::protection::check_destination_approved(
+        &pre_connect_protection,
         lpm_vault::DestinationKind::Connect,
         dest_provider,
         &dest_account,
@@ -2452,10 +2521,13 @@ pub(super) async fn vars_platform_push(
         parse_flag(args, "--env"),
         client.linked_env(),
     )?;
-    let (dest_provider, dest_account, dest_project, dest_env) =
-        client.destination_tuple(&resolved_env.canonical);
-    super::protection::require_destination_approved_for_vault_id(
-        &vault_id,
+    let pre_push_protection = lpm_vault::read_effective_protection_for_vault_id(&vault_id)
+        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    let (dest_provider, dest_account, dest_project, dest_env) = client
+        .resolve_destination_tuple(&resolved_env.canonical, pre_push_protection.is_protected())
+        .await?;
+    super::protection::check_destination_approved(
+        &pre_push_protection,
         lpm_vault::DestinationKind::Push,
         dest_provider,
         &dest_account,
@@ -2642,14 +2714,6 @@ pub(super) async fn vars_platform_push(
         }
     }
 
-    super::protection::require_destination_approved_for_vault_id(
-        &vault_id,
-        lpm_vault::DestinationKind::Push,
-        dest_provider,
-        &dest_account,
-        &dest_project,
-        &dest_env,
-    )?;
     let env_name = resolved_env.canonical.as_str();
     let result = match client.apply(&diff, &local, &remote, clean).await {
         Ok(result) => result,

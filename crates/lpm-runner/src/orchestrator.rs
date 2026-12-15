@@ -1494,6 +1494,8 @@ pub fn run_services_with_config(
     let cross_env =
         ports::build_cross_service_env(active_services.keys(), &port_map, options.https);
 
+    let env_scope = crate::env_access::EnvAccessScope::current_or_new();
+    let _env_scope_binding = env_scope.bind();
     let loaded = crate::script::resolve_and_load_env_with_schema_validation(
         project_dir,
         "dev",

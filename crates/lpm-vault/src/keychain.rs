@@ -1785,7 +1785,7 @@ pub(crate) fn has_pending_transaction_affecting_marker(vault_id: &str) -> Result
 pub(crate) fn try_read_all_environments_with_digest_unlocked(
     vault_id: &str,
 ) -> Result<(Option<EnvironmentMap>, Option<[u8; 32]>), String> {
-    let (environments, digest, _, _) =
+    let (environments, digest) =
         read_environments_with_digest(&mut KeychainProjectStorage, vault_id)?;
     crate::history::scope::observe_read(vault_id, environments.as_ref());
     Ok((environments, digest))
@@ -1801,8 +1801,17 @@ pub(crate) fn try_read_all_environments_excluding_overrides_unlocked(
     ),
     String,
 > {
-    let (environments, _, protection, brokered) =
-        read_environments_with_digest(&mut KeychainProjectStorage, vault_id)?;
+    let (json, protection, brokered) =
+        companion_gate::read_values_excluding_overrides_with_protection(
+            &mut KeychainProjectStorage,
+            vault_id,
+        )?;
+    let environments = json
+        .map(|json| {
+            crate::selected_environment::parse_all(&json)
+                .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))
+        })
+        .transpose()?;
     crate::history::scope::observe_read(vault_id, environments.as_ref());
     Ok((environments, protection, brokered))
 }
@@ -1816,8 +1825,8 @@ pub(crate) fn read_effective_protection_unlocked(
 /// Checks whether ANY project in the macOS Keychain service for this LPM home
 /// has secret hiding enabled (or a damaged marker / pending journal).
 ///
-/// Prefers strictly non-interactive queries so Approval Off (and Approval On
-/// when an indexed project is already protected) never prompts for Touch ID.
+/// Strictly non-interactive: never triggers Touch ID prompts even when an
+/// unrelated project in the same LPM home has Approval On.
 pub(crate) fn any_project_protected() -> Result<bool, String> {
     let service = service();
     if let Some(bytes) = crate::macos_keychain::read_open_bytes_non_interactive(
@@ -1827,112 +1836,129 @@ pub(crate) fn any_project_protected() -> Result<bool, String> {
         if bytes.len() > MAX_TRANSACTION_MARKER_BYTES {
             return Ok(true);
         }
-        if let Ok(journal) = serde_json::from_slice::<TransactionJournal>(&bytes)
-            && journal.state == TransactionState::Committed
-        {
-            return Ok(true);
+        match serde_json::from_slice::<TransactionJournal>(&bytes) {
+            Ok(journal) if journal.state == TransactionState::Committed => return Ok(true),
+            Ok(_) => {}
+            Err(_) => return Ok(true),
         }
     }
-    let accounts = match crate::macos_keychain::accounts_with_access_non_interactive(&service)? {
-        Some(accounts) => accounts,
-        None => {
-            // At least one item requires approval, so listing the whole service
-            // non-interactively failed. Check open markers of indexed projects
-            // via the open sharded discovery index first so a protected project
-            // is detected with zero prompts.
-            if let Ok(Some(marker_bytes)) = crate::macos_keychain::read_open_bytes_non_interactive(
-                &service,
-                PROJECT_INDEX_MARKER_ACCOUNT,
-            ) && let Ok(marker_text) = String::from_utf8(marker_bytes.to_vec())
-                && let Ok(index_state) = decode_project_index_marker(marker_text)
-            {
-                for shard_id in index_state.marker.active_shards {
-                    let shard_acct =
-                        project_discovery_account(&index_state.marker.storage_id, shard_id);
-                    let Ok(Some(shard_bytes)) =
-                        crate::macos_keychain::read_open_bytes_non_interactive(
-                            &service,
-                            &shard_acct,
-                        )
-                    else {
-                        continue;
-                    };
-                    let Ok(shard) = serde_json::from_slice::<ProjectDiscoveryShard>(&shard_bytes)
-                    else {
-                        continue;
-                    };
-                    for vault_id in shard.ids {
-                        if !matches!(
-                            crate::project_protection_marker_state_for_vault_id(&vault_id),
-                            crate::ProjectMarkerProtection::Unprotected
-                        ) {
-                            return Ok(true);
+    if let Some(accounts) = crate::macos_keychain::accounts_with_access_non_interactive(&service)? {
+        for (account, _) in accounts {
+            let Some(parsed) = lpm_env_companion::account::CompanionAccount::parse(&account) else {
+                continue;
+            };
+            match parsed {
+                lpm_env_companion::account::CompanionAccount::Record { kind, .. }
+                    if kind == crate::companion::protection::PROTECTION_KIND
+                        || kind == crate::companion::protection::BROKERED_KIND =>
+                {
+                    return Ok(true);
+                }
+                lpm_env_companion::account::CompanionAccount::Marker { vault_id } => {
+                    match crate::macos_keychain::read_open_bytes_non_interactive(&service, &account)
+                    {
+                        Ok(Some(bytes)) => {
+                            match crate::companion::marker::Marker::parse(&vault_id, &bytes) {
+                                Ok(marker) => {
+                                    if crate::companion::protection::is_protected_marker(Some(
+                                        &marker,
+                                    )) {
+                                        return Ok(true);
+                                    }
+                                }
+                                Err(_) => return Ok(true),
+                            }
                         }
+                        Ok(None) => {}
+                        Err(_) => return Ok(true),
                     }
                 }
+                _ => {}
             }
-            // Fall back to an approved listing only when no indexed project is
-            // protected, so an unindexed protected project cannot be missed.
-            crate::macos_keychain::accounts_with_access(&service)?
         }
+        return Ok(false);
+    }
+
+    // At least one item in `service` requires approval, so a whole-service
+    // non-interactive listing returned InteractionNotAllowed. Inspect every
+    // indexed project's open marker and protection-record attributes strictly
+    // non-interactively, failing closed if the index or any shard is missing
+    // or corrupt.
+    let Some(marker_bytes) = crate::macos_keychain::read_open_bytes_non_interactive(
+        &service,
+        PROJECT_INDEX_MARKER_ACCOUNT,
+    )?
+    else {
+        return Ok(true);
     };
-    for (account, _) in accounts {
-        let Some(parsed) = lpm_env_companion::account::CompanionAccount::parse(&account) else {
-            continue;
+    let Ok(marker_text) = String::from_utf8(marker_bytes.to_vec()) else {
+        return Ok(true);
+    };
+    let Ok(index_state) = decode_project_index_marker(marker_text) else {
+        return Ok(true);
+    };
+    for shard_id in index_state.marker.active_shards {
+        let shard_acct = project_discovery_account(&index_state.marker.storage_id, shard_id);
+        let Some(shard_bytes) =
+            crate::macos_keychain::read_open_bytes_non_interactive(&service, &shard_acct)?
+        else {
+            return Ok(true);
         };
-        match parsed {
-            lpm_env_companion::account::CompanionAccount::Record { kind, .. }
-                if kind == crate::companion::protection::PROTECTION_KIND =>
-            {
+        let Ok(shard) = serde_json::from_slice::<ProjectDiscoveryShard>(&shard_bytes) else {
+            return Ok(true);
+        };
+        for vault_id in shard.ids {
+            let marker_acct = lpm_env_companion::account::marker_account(&vault_id);
+            match crate::macos_keychain::read_open_bytes_non_interactive(&service, &marker_acct) {
+                Ok(Some(bytes)) => {
+                    match crate::companion::marker::Marker::parse(&vault_id, &bytes) {
+                        Ok(marker) => {
+                            if crate::companion::protection::is_protected_marker(Some(&marker)) {
+                                return Ok(true);
+                            }
+                        }
+                        Err(_) => return Ok(true),
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return Ok(true),
+            }
+            let prot_acct = lpm_env_companion::account::record_account(
+                crate::companion::protection::PROTECTION_KIND,
+                &vault_id,
+                None,
+            );
+            if crate::macos_keychain::item_exists_non_interactive(&service, &prot_acct)? {
                 return Ok(true);
             }
-            lpm_env_companion::account::CompanionAccount::Marker { vault_id } => {
-                match crate::macos_keychain::read_open_bytes_non_interactive(&service, &account) {
-                    Ok(Some(bytes)) => {
-                        match crate::companion::marker::Marker::parse(&vault_id, &bytes) {
-                            Ok(marker) => {
-                                if crate::companion::protection::is_protected_marker(Some(&marker))
-                                {
-                                    return Ok(true);
-                                }
-                            }
-                            Err(_) => return Ok(true),
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_) => return Ok(true),
-                }
+            let brokered_acct = lpm_env_companion::account::record_account(
+                crate::companion::protection::BROKERED_KIND,
+                &vault_id,
+                None,
+            );
+            if crate::macos_keychain::item_exists_non_interactive(&service, &brokered_acct)? {
+                return Ok(true);
             }
-            _ => {}
         }
     }
     Ok(false)
 }
-
-type EnvironmentsRead = (
-    Option<EnvironmentMap>,
-    Option<[u8; 32]>,
-    crate::EffectiveProtection,
-    crate::EffectiveBrokered,
-);
 
 /// A project's values and their payload digest, which history doesn't see:
 /// the caller says what its operation read.
 fn read_environments_with_digest(
     storage: &mut impl ProjectStorage,
     vault_id: &str,
-) -> Result<EnvironmentsRead, String> {
+) -> Result<(Option<EnvironmentMap>, Option<[u8; 32]>), String> {
     use sha2::Digest as _;
 
-    let (json, protection, brokered) =
-        companion_gate::read_values_excluding_overrides_with_protection(storage, vault_id)?;
-    let Some(json) = json else {
-        return Ok((None, None, protection, brokered));
+    let Some(json) = companion_gate::read_values_excluding_overrides(storage, vault_id)? else {
+        return Ok((None, None));
     };
     let digest = sha2::Sha256::digest(json.as_bytes()).into();
     let environments = crate::selected_environment::parse_all(&json)
         .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
-    Ok((Some(environments), Some(digest), protection, brokered))
+    Ok((Some(environments), Some(digest)))
 }
 
 /// The values a one-environment change starts from: the Keychain's, or,
@@ -2151,13 +2177,19 @@ fn write_all_environments_with_storage_after_recovery(
     recording: &crate::history::scope::Recording,
     following: Vec<ProjectStorageMutation>,
 ) -> Result<(), String> {
-    companion_gate::check_keychain_brokered_write(storage, vault_id, &environments)?;
+    let gate = companion_gate::authorize(storage, vault_id, Operation::Write)?;
+    companion_gate::check_keychain_brokered_write_with_gate(
+        storage,
+        vault_id,
+        &gate,
+        &environments,
+    )?;
     let encoded = crate::selected_environment::serialize(&environments)?;
     warn_if_large(encoded.len());
     let payload =
         ValidatedVaultPayload::from_serialized_environments(vault_id, encoded, &environments)?;
     crate::history::scope::observe_before(recording, || read_before(storage, vault_id));
-    save_validated_vault_data_with_storage_after_recovery(
+    save_validated_vault_data_with_storage_authorized(
         storage,
         project_name,
         project_path,
@@ -2204,7 +2236,8 @@ fn save_vault_data_with_storage_after_recovery(
     data: &str,
 ) -> Result<(), String> {
     let payload = ValidatedVaultPayload::parse(vault_id, data)?;
-    save_validated_vault_data_with_storage_after_recovery(
+    companion_gate::authorize(storage, vault_id, Operation::Write)?;
+    save_validated_vault_data_with_storage_authorized(
         storage,
         project_name,
         project_path,
@@ -2213,10 +2246,7 @@ fn save_vault_data_with_storage_after_recovery(
     )
 }
 
-/// Write `payload`, and the project's records when it has none yet, with
-/// `following`, the companion changes that follow this write, in one journal
-/// transaction.
-fn save_validated_vault_data_with_storage_after_recovery(
+fn save_validated_vault_data_with_storage_authorized(
     storage: &mut impl ProjectStorage,
     project_name: &str,
     project_path: &str,
@@ -2224,7 +2254,6 @@ fn save_validated_vault_data_with_storage_after_recovery(
     following: Vec<ProjectStorageMutation>,
 ) -> Result<(), String> {
     let vault_id = payload.vault_id().to_owned();
-    companion_gate::authorize(storage, &vault_id, Operation::Write)?;
     let state = ensure_project_index_after_recovery(storage)?;
     if let Some(mut metadata) = read_project_metadata(storage, &vault_id, &state)? {
         if metadata.record.environment_summaries == payload.environment_summaries() {

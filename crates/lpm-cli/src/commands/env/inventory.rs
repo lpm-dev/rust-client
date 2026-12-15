@@ -494,11 +494,14 @@ pub(super) fn vars_ls(project_dir: &std::path::Path, json_output: bool) -> Resul
                 let hidden_keys = classifier.hidden_keys_for_environment(
                     values_env,
                     effective_vars.unwrap_or(&HashMap::new()),
+                    env.canonical.as_str(),
                     overrides,
                 );
                 child = child.with_protection(
                     all_run.protection.clone(),
                     all_run.brokered.clone(),
+                    values_env.to_owned(),
+                    env.canonical.clone(),
                     hidden_keys,
                     classifier.taint_patterns(),
                 );

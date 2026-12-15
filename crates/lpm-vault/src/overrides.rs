@@ -35,13 +35,22 @@ pub struct Change {
 /// Every environment's personal overrides of the env project at
 /// `project_dir`, by environment; empty when it has none or no env project.
 pub fn read_all(project_dir: &Path) -> Result<BTreeMap<String, PersonalOverrides>, String> {
+    read_all_with_protection_flag(project_dir).map(|(overrides, _)| overrides)
+}
+
+/// Like [`read_all`], also returning whether secret protection is active (or
+/// fail-closed due to marker loss) from the same single vault lock.
+pub fn read_all_with_protection_flag(
+    project_dir: &Path,
+) -> Result<(BTreeMap<String, PersonalOverrides>, bool), String> {
     let Some(vault_id) = crate::checked_linked_vault_id(project_dir)? else {
         crate::override_marker::report_no_project(project_dir)?;
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), false));
     };
     let (overrides, identity, is_protected) =
         in_overrides_lock(|directory| read_all_unlocked(directory, &vault_id))?;
-    reported(&vault_id, overrides, identity, is_protected)
+    let overrides = reported(&vault_id, overrides, identity, is_protected)?;
+    Ok((overrides, is_protected))
 }
 
 /// Every environment's personal overrides of a project, with what

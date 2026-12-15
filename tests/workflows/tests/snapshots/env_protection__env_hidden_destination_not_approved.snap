@@ -7,5 +7,5 @@ expression: connect_err
   "success": false,
   "error": "Approve this destination in LPM Vault.",
   "error_code": "env_hidden.destination_not_approved",
-  "target": "vercel/personal/prj_123/default"
+  "target": "vercel/*/prj_123/default"
 }

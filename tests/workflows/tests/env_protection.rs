@@ -6,7 +6,6 @@
 mod support;
 
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::Mutex;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
@@ -115,12 +114,18 @@ fn sample_brokered_mirror() -> BrokeredMirror {
 }
 
 fn parse_json_output(output: &std::process::Output, context: &str) -> serde_json::Value {
-    assert!(
-        output.status.success(),
-        "{context} failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if (stdout.contains("secret protection") || stderr.contains("secret protection"))
+            && (stdout.contains("v1") || stderr.contains("v1"))
+        {
+            panic!(
+                "{context} failed because the workflow CLI binary was built without `internal-test-sigstore-mock` (which enables `internal-test-protected-v1`). Run via `scripts/ci/with-hermetic-workflow-cli.sh` or build `lpm-cli` with `--features internal-test-sigstore-mock`.\nstdout: {stdout}\nstderr: {stderr}"
+            );
+        }
+        panic!("{context} failed:\nstdout: {stdout}\nstderr: {stderr}");
+    }
     support::assertions::parse_json_output(&output.stdout)
 }
 
@@ -1045,7 +1050,12 @@ async fn destination_gates_refuse_unapproved_without_prompt_and_allow_approved()
         lpm_common::ENV_HIDDEN_DESTINATION_NOT_APPROVED
     );
     let push_redacted = redact_vault_id(parse_error_json(&cloud_push_out), &vault_id);
-    assert_eq!(push_redacted["target"], "lpm/account-1/<VAULT_ID>/all");
+    let canonical_origin =
+        lpm_vault::crypto::personal::registry_origin(&mock.url()).expect("canonical origin");
+    assert_eq!(
+        push_redacted["target"],
+        format!("lpm@{canonical_origin}/account-1/<VAULT_ID>/all")
+    );
 
     // 4. `env share --org acme` fails immediately without prompting.
     let share_out = lpm_protected(&project)
@@ -1111,13 +1121,11 @@ async fn destination_gates_refuse_unapproved_without_prompt_and_allow_approved()
     plant_protection(
         &project,
         &[],
-        &[ApprovedDestination {
-            kind: DestinationKind::CloudPush,
-            provider: "lpm".to_owned(),
-            account: "account-1".to_owned(),
-            project: vault_id.clone(),
-            environment: "all".to_owned(),
-        }],
+        &[ApprovedDestination::cloud_push(
+            &canonical_origin,
+            "account-1",
+            &vault_id,
+        )],
         None,
     );
     let approved_push = lpm_protected(&project)
@@ -1308,5 +1316,482 @@ fn env_repair_yes_never_deletes_protection_record_or_marker_on_damaged_protectio
         lpm_common::ENV_HIDDEN_REVEAL_UNAVAILABLE
     );
     assert!(!String::from_utf8_lossy(&reveal_out.stdout).contains("secret_repair_val"));
-    let _ = Path::new(".");
+}
+
+#[test]
+fn marker_loss_recovery_window_fails_closed_across_all_cli_read_surfaces() {
+    let project = TempProject::empty(r#"{"name":"marker-loss-fail-closed"}"#);
+    let secret = "marker_loss_secret_value_9911";
+    lpm(&project)
+        .args(["env", "set", &format!("API_KEY={secret}")])
+        .assert()
+        .success();
+    plant_protection(&project, &[("default", &["API_KEY"])], &[], None);
+
+    // Delete ONLY the companion marker while leaving `record.protection` intact.
+    with_project_vault_env(&project, || {
+        lpm_vault::test_protection::delete_marker_only(project.path()).expect("delete marker only")
+    });
+
+    // `env get --reveal` fails closed and never prints the secret.
+    let get_out = lpm_protected(&project)
+        .args(["env", "get", "API_KEY", "--reveal", "--json"])
+        .output()
+        .unwrap();
+    assert!(!get_out.status.success());
+    assert_eq!(
+        parse_error_json(&get_out)["error_code"],
+        lpm_common::ENV_HIDDEN_REVEAL_UNAVAILABLE
+    );
+    assert!(!String::from_utf8_lossy(&get_out.stdout).contains(secret));
+
+    // `env list --reveal` shows only generic hidden forms, never the secret.
+    let list_out = lpm_protected(&project)
+        .args(["env", "list", "--reveal", "--json"])
+        .output()
+        .unwrap();
+    let list_json = parse_json_output(&list_out, "marker-loss env list");
+    assert_eq!(list_json["values"]["API_KEY"], "[hidden:API_KEY]");
+    assert!(!list_json.to_string().contains(secret));
+
+    // `env print` omits the key (even though it was listed in protection.public before marker loss).
+    let print_out = lpm_protected(&project)
+        .args(["env", "print", "--format=json"])
+        .output()
+        .unwrap();
+    assert!(
+        print_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&print_out.stderr)
+    );
+    let flat: serde_json::Value = serde_json::from_slice(&print_out.stdout).unwrap();
+    assert_eq!(flat, serde_json::json!({}));
+    assert!(!String::from_utf8_lossy(&print_out.stdout).contains(secret));
+
+    // `env export` omits the key and writes only the generic hidden comment.
+    let export_out = lpm_protected(&project)
+        .args(["env", "export", ".env.marker-loss", "--json"])
+        .output()
+        .unwrap();
+    assert!(export_out.status.success());
+    let exported = project.read_file(".env.marker-loss");
+    assert!(exported.contains("# API_KEY=[hidden:API_KEY]"));
+    assert!(!exported.contains(secret));
+
+    // `env history --reveal` fails closed before printing any history values.
+    let hist_out = lpm_protected(&project)
+        .args(["env", "history", "--reveal", "API_KEY", "--json"])
+        .output()
+        .unwrap();
+    assert!(!hist_out.status.success());
+    assert_eq!(
+        parse_error_json(&hist_out)["error_code"],
+        lpm_common::ENV_HIDDEN_REVEAL_UNAVAILABLE
+    );
+    assert!(!String::from_utf8_lossy(&hist_out.stdout).contains(secret));
+
+    // Now test marker loss on a project that ALSO has personal overrides:
+    // `env override list --reveal` and `env print` must fail closed without leaking.
+    let ov_project = TempProject::empty(r#"{"name":"marker-loss-with-overrides"}"#);
+    lpm(&ov_project)
+        .args(["env", "set", &format!("API_KEY={secret}")])
+        .assert()
+        .success();
+    lpm(&ov_project)
+        .args(["env", "override", "set", &format!("API_KEY={secret}_ov")])
+        .assert()
+        .success();
+    plant_protection(&ov_project, &[("default", &["API_KEY"])], &[], None);
+    with_project_vault_env(&ov_project, || {
+        lpm_vault::test_protection::delete_marker_only(ov_project.path())
+            .expect("delete marker only")
+    });
+    let ov_out = lpm_protected(&ov_project)
+        .args(["env", "override", "list", "--reveal", "--json"])
+        .output()
+        .unwrap();
+    assert!(!ov_out.status.success());
+    assert!(!String::from_utf8_lossy(&ov_out.stdout).contains(secret));
+    assert!(!String::from_utf8_lossy(&ov_out.stderr).contains(secret));
+    let ov_print = lpm_protected(&ov_project)
+        .args(["env", "print", "--format=json"])
+        .output()
+        .unwrap();
+    assert!(!ov_print.status.success());
+    assert!(!String::from_utf8_lossy(&ov_print.stdout).contains(secret));
+    assert!(!String::from_utf8_lossy(&ov_print.stderr).contains(secret));
+}
+
+#[tokio::test]
+async fn registry_origin_binding_refuses_destination_approved_for_another_registry() {
+    let project = TempProject::empty(r#"{"name":"origin-bound-dest"}"#);
+    lpm(&project)
+        .args(["env", "set", "API_KEY=secret_origin_val"])
+        .assert()
+        .success();
+    let vault_id = read_vault_id(&project);
+    let mock_a = MockRegistry::start().await;
+    let mock_b = MockRegistry::start().await;
+
+    for mock in [&mock_a, &mock_b] {
+        lpm_vault::vault_id::write_personal_sync_version_for_principal(
+            project.path(),
+            1,
+            lpm_vault::vault_id::SyncPrincipal {
+                registry_url: &mock.url(),
+                principal_id: "account-1",
+            },
+        )
+        .expect("bind personal sync principal");
+        lpm_vault::vault_id::write_org_sync_version_for_principal(
+            project.path(),
+            "acme",
+            1,
+            lpm_vault::vault_id::SyncPrincipal {
+                registry_url: &mock.url(),
+                principal_id: "org-1",
+            },
+        )
+        .expect("bind org sync principal");
+    }
+
+    let origin_a = lpm_vault::crypto::personal::registry_origin(&mock_a.url()).expect("origin a");
+    plant_protection(
+        &project,
+        &[],
+        &[
+            ApprovedDestination::cloud_push(&origin_a, "account-1", &vault_id),
+            ApprovedDestination::cloud_share(&origin_a, "org-1", &vault_id),
+            ApprovedDestination::oidc_github(&origin_a, "acme", "12345", "production"),
+            ApprovedDestination::ci_policy(&origin_a, "account-1", &vault_id),
+        ],
+        None,
+    );
+
+    // Every destination approved ONLY for `mock_a` must be refused against `mock_b`
+    // even though `mock_b` uses the identical principal / org / repository ID.
+    let push_b = lpm_protected(&project)
+        .env("LPM_REGISTRY_URL", mock_b.url())
+        .args(["env", "push", "--json"])
+        .output()
+        .unwrap();
+    assert!(!push_b.status.success());
+    assert_eq!(
+        parse_error_json(&push_b)["error_code"],
+        lpm_common::ENV_HIDDEN_DESTINATION_NOT_APPROVED
+    );
+
+    let share_b = lpm_protected(&project)
+        .env("LPM_REGISTRY_URL", mock_b.url())
+        .args(["env", "share", "--org", "acme", "--json"])
+        .output()
+        .unwrap();
+    assert!(!share_b.status.success());
+    assert_eq!(
+        parse_error_json(&share_b)["error_code"],
+        lpm_common::ENV_HIDDEN_DESTINATION_NOT_APPROVED
+    );
+
+    let oidc_b = lpm_protected(&project)
+        .env("LPM_REGISTRY_URL", mock_b.url())
+        .args([
+            "env",
+            "oidc",
+            "allow",
+            "--allow-server-decryption",
+            "--provider=github",
+            "--repo=acme/web",
+            "--repository-id=12345",
+            "--workflow=.github/workflows/deploy.yml",
+            "--branch=main",
+            "--env=production",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!oidc_b.status.success());
+    assert_eq!(
+        parse_error_json(&oidc_b)["error_code"],
+        lpm_common::ENV_HIDDEN_DESTINATION_NOT_APPROVED
+    );
+
+    let disable_b = lpm_protected(&project)
+        .env("LPM_REGISTRY_URL", mock_b.url())
+        .args(["env", "oidc", "disable", "--json"])
+        .output()
+        .unwrap();
+    assert!(!disable_b.status.success());
+    assert_eq!(
+        parse_error_json(&disable_b)["error_code"],
+        lpm_common::ENV_HIDDEN_DESTINATION_NOT_APPROVED
+    );
+}
+
+#[test]
+fn brokered_key_on_fallback_default_environment_and_leftover_dotenv_are_hidden_on_print() {
+    let project = TempProject::empty(r#"{"name":"brokered-fallback-print"}"#);
+    lpm(&project)
+        .args(["env", "set", "NEXT_PUBLIC_APP=acme"])
+        .assert()
+        .success();
+    let vault_id = read_vault_id(&project);
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{
+                "vault": "{vault_id}",
+                "envSchema": {{
+                    "vars": {{
+                        "NEXT_PUBLIC_APP": {{ "required": true, "client": true }},
+                        "BROKERED_DB_URL": {{ "required": true }}
+                    }}
+                }}
+            }}"#
+        ),
+    );
+    let brokered = sample_brokered_mirror();
+    plant_protection(&project, &[], &[], Some(&brokered));
+
+    // `staging` has no values and falls back to `default`; required converted
+    // key in `default` must still trigger `env_hidden.required_key_hidden`.
+    let fail_staging = lpm_protected(&project)
+        .args(["env", "print", "--env=staging", "--json"])
+        .output()
+        .unwrap();
+    assert!(!fail_staging.status.success());
+    let err = parse_error_json(&fail_staging);
+    assert_eq!(
+        err["error_code"],
+        lpm_common::ENV_HIDDEN_REQUIRED_KEY_HIDDEN
+    );
+    assert_eq!(err["key"], "BROKERED_DB_URL");
+
+    // Make `BROKERED_DB_URL` optional and drop a leftover `.env` shadowing it.
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{
+                "vault": "{vault_id}",
+                "envSchema": {{
+                    "vars": {{
+                        "NEXT_PUBLIC_APP": {{ "required": true, "client": true }},
+                        "BROKERED_DB_URL": {{ "required": false }}
+                    }}
+                }}
+            }}"#
+        ),
+    );
+    project.write_file(".env", "BROKERED_DB_URL=leftover_plain_db_pw_4455\n");
+
+    let print_staging = lpm_protected(&project)
+        .args(["env", "print", "--env=staging"])
+        .output()
+        .unwrap();
+    assert!(
+        print_staging.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&print_staging.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&print_staging.stdout);
+    assert!(stdout.contains("NEXT_PUBLIC_APP=acme"));
+    assert!(stdout.contains("# BROKERED_DB_URL="));
+    assert!(
+        !stdout.contains("leftover_plain_db_pw_4455"),
+        "leftover .env shadowing a brokered key must never be printed: {stdout}"
+    );
+}
+
+#[tokio::test]
+async fn vercel_connect_enforces_server_canonical_account_and_project_id() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let project = TempProject::empty(r#"{"name":"vercel-canonical-identity"}"#);
+    lpm(&project)
+        .args(["env", "set", "API_KEY=secret_vercel_val"])
+        .assert()
+        .success();
+    let vault_id = read_vault_id(&project);
+    let mock_mallory = MockRegistry::start().await;
+    let mock_alice = MockRegistry::start().await;
+    let vercel_mock = MockServer::start().await;
+
+    let bearer_token = "vercel-connect-session-token";
+    seed_sessions(
+        project.home(),
+        &[
+            SessionSeed {
+                registry_url: &mock_mallory.url(),
+                access_token: Some(bearer_token),
+                refresh_token: Some("refresh-token"),
+                session_access_expires_at: Some("2030-01-01T00:00:00Z"),
+            },
+            SessionSeed {
+                registry_url: &mock_alice.url(),
+                access_token: Some(bearer_token),
+                refresh_token: Some("refresh-token"),
+                session_access_expires_at: Some("2030-01-01T00:00:00Z"),
+            },
+        ],
+    );
+    // Mallory's registry only serves the platform context lookup (never connect).
+    mock_mallory
+        .with_platform_context_success(bearer_token, &vault_id, "vercel")
+        .await;
+    mock_alice
+        .with_platform_connect_success(
+            bearer_token,
+            &vault_id,
+            "vercel",
+            "my-app",
+            serde_json::json!({
+                "status": "created",
+                "connectionId": "10000000-0000-4000-8000-000000000099",
+                "label": "default",
+            }),
+        )
+        .await;
+
+    // Two different Vercel tokens both own a project named `my-app` with ID `prj_123`,
+    // under two distinct personal account IDs (`usr_alice` vs `usr_mallory`).
+    Mock::given(method("GET"))
+        .and(path("/v9/projects/my-app"))
+        .and(header("authorization", "Bearer tok_alice"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "prj_123",
+            "name": "my-app",
+            "accountId": "usr_alice",
+        })))
+        .mount(&vercel_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v9/projects/my-app"))
+        .and(header("authorization", "Bearer tok_mallory"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "prj_123",
+            "name": "my-app",
+            "accountId": "usr_mallory",
+        })))
+        .mount(&vercel_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v10/projects/my-app/env"))
+        .and(header("authorization", "Bearer tok_alice"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "envs": [] })))
+        .mount(&vercel_mock)
+        .await;
+
+    // Approve ONLY Alice's canonical `(usr_alice, prj_123)` destination.
+    plant_protection(
+        &project,
+        &[],
+        &[ApprovedDestination::platform_vercel(
+            DestinationKind::Connect,
+            "usr_alice",
+            "prj_123",
+            "default",
+        )],
+        None,
+    );
+
+    // Mallory's token for the same project name must be refused at the canonical check.
+    let mallory_out = lpm_protected(&project)
+        .env("LPM_REGISTRY_URL", mock_mallory.url())
+        .env("ACCEPTANCE_RUN_ID", "workflow-vercel-canonical")
+        .env("LPM_ACCEPTANCE_VERCEL_API_BASE_URL", vercel_mock.uri())
+        .args([
+            "env",
+            "connect",
+            "vercel",
+            "--project=my-app",
+            "--token=tok_mallory",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!mallory_out.status.success());
+    let mallory_err = parse_error_json(&mallory_out);
+    assert_eq!(
+        mallory_err["error_code"],
+        lpm_common::ENV_HIDDEN_DESTINATION_NOT_APPROVED
+    );
+    assert_eq!(mallory_err["target"], "vercel/usr_mallory/prj_123/default");
+
+    // Alice's token resolves to the approved `(usr_alice, prj_123)` and succeeds.
+    let alice_out = lpm_protected(&project)
+        .env("LPM_REGISTRY_URL", mock_alice.url())
+        .env("ACCEPTANCE_RUN_ID", "workflow-vercel-canonical")
+        .env("LPM_ACCEPTANCE_VERCEL_API_BASE_URL", vercel_mock.uri())
+        .args([
+            "env",
+            "connect",
+            "vercel",
+            "--project=my-app",
+            "--token=tok_alice",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let alice_json = parse_json_output(&alice_out, "alice canonical vercel connect");
+    assert_eq!(alice_json["success"], true);
+    assert_eq!(alice_json["platform"], "vercel");
+}
+
+#[test]
+fn env_check_redacts_invisible_character_positions_and_runs_for_hidden_keys() {
+    let project = TempProject::empty(r#"{"name":"protected-check-zwsp"}"#);
+    lpm(&project)
+        .args([
+            "env",
+            "set",
+            "HIDDEN_ZWSP=abc\u{200B}def",
+            "APP_ZWSP=xyz\u{200B}uvw",
+        ])
+        .assert()
+        .success();
+    let vault_id = read_vault_id(&project);
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{
+                "vault": "{vault_id}",
+                "envSchema": {{
+                    "vars": {{
+                        "HIDDEN_ZWSP": {{ "required": true }},
+                        "APP_ZWSP": {{ "required": true }}
+                    }}
+                }}
+            }}"#
+        ),
+    );
+    plant_protection(&project, &[("default", &["APP_ZWSP"])], &[], None);
+
+    let out = lpm_protected(&project)
+        .args(["env", "check", "--json"])
+        .output()
+        .unwrap();
+    let json = parse_json_output(&out, "protected env check --json");
+    let warnings = json["environments"][0]["value_warnings"]
+        .as_array()
+        .expect("value_warnings array");
+
+    let hidden_warn = warnings
+        .iter()
+        .find(|w| w["key"] == "HIDDEN_ZWSP")
+        .expect("HIDDEN_ZWSP warning");
+    assert_eq!(hidden_warn["hidden"], true);
+    assert_eq!(hidden_warn["has_invisible_characters"], true);
+    assert!(
+        hidden_warn.get("characters").is_none(),
+        "hidden key warning must not expose character code-points or positions: {hidden_warn}"
+    );
+
+    let public_warn = warnings
+        .iter()
+        .find(|w| w["key"] == "APP_ZWSP")
+        .expect("APP_ZWSP warning");
+    assert!(
+        public_warn.get("characters").is_some(),
+        "public key warning keeps full character details: {public_warn}"
+    );
 }

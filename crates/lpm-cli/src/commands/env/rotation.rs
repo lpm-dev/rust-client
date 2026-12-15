@@ -40,11 +40,12 @@ pub(super) async fn rotate_personal_key(
         .personal_expected_principal_for_registry(client.base_url())
         .map_err(LpmError::Env)?;
     if revoke_ci {
+        let pre_provider = super::protection::lpm_provider_for_registry(client.base_url())?;
         if let Some(principal_id) = expected_principal_id.as_deref() {
             super::protection::require_destination_approved_for_vault_id(
                 &vault_id,
                 lpm_vault::DestinationKind::CiPolicy,
-                "lpm",
+                &pre_provider,
                 principal_id,
                 &vault_id,
                 "all",
@@ -53,7 +54,7 @@ pub(super) async fn rotate_personal_key(
             super::protection::require_any_approved_destination_for_vault_id(
                 &vault_id,
                 lpm_vault::DestinationKind::CiPolicy,
-                "lpm",
+                &pre_provider,
                 "personal",
                 Some(&vault_id),
                 Some("all"),
@@ -81,10 +82,11 @@ pub(super) async fn rotate_personal_key(
     let pulled = std::sync::Arc::new(pulled);
     let pulled_principal_id = pulled.principal_id.clone();
     if revoke_ci {
+        let pulled_provider = super::protection::lpm_provider_for_registry(&pulled_registry_url)?;
         super::protection::require_destination_approved_for_vault_id(
             &vault_id,
             lpm_vault::DestinationKind::CiPolicy,
-            "lpm",
+            &pulled_provider,
             &pulled_principal_id,
             &vault_id,
             "all",
@@ -118,21 +120,25 @@ pub(super) async fn rotate_personal_key(
                     &registry_url,
                     expected_principal_id.as_deref(),
                 )?;
-                if revoke_ci
-                    && let Err(err) = super::protection::require_destination_approved_for_vault_id(
-                        &vault_id,
-                        lpm_vault::DestinationKind::CiPolicy,
-                        "lpm",
-                        &pulled.principal_id,
-                        &vault_id,
-                        "all",
-                    )
-                {
-                    let msg = err.to_string();
-                    if let Ok(mut slot) = gate_error.lock() {
-                        *slot = Some(err);
+                if revoke_ci {
+                    let check = super::protection::lpm_provider_for_registry(&registry_url)
+                        .and_then(|send_provider| {
+                            super::protection::require_destination_approved_for_vault_id(
+                                &vault_id,
+                                lpm_vault::DestinationKind::CiPolicy,
+                                &send_provider,
+                                &pulled.principal_id,
+                                &vault_id,
+                                "all",
+                            )
+                        });
+                    if let Err(err) = check {
+                        let msg = err.to_string();
+                        if let Ok(mut slot) = gate_error.lock() {
+                            *slot = Some(err);
+                        }
+                        return Err(lpm_vault::sync::SyncError::from(msg));
                     }
-                    return Err(lpm_vault::sync::SyncError::from(msg));
                 }
                 let result = lpm_vault::sync::push_rotated_project_key(
                     &registry_url,

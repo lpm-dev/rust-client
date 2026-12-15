@@ -1363,7 +1363,13 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
             diagnostic_lines("Local history error", Some(message), error)
         }
         lpm_common::LpmError::EnvHidden(context) => {
-            diagnostic_lines("Hidden by LPM Vault", Some(&context.message), error)
+            let heading = match context.code {
+                lpm_common::ENV_HIDDEN_DESTINATION_NOT_APPROVED => "Destination not approved",
+                lpm_common::ENV_HIDDEN_REQUIRED_KEY_HIDDEN => "Required key hidden by LPM Vault",
+                lpm_common::ENV_HIDDEN_WEAKEN_REFUSED => "Blocked by LPM Vault",
+                _ => "Hidden by LPM Vault",
+            };
+            diagnostic_lines(heading, Some(&context.message), error)
         }
         lpm_common::LpmError::EnvProjectRefused(reason) => {
             diagnostic_lines("This env project needs attention", Some(reason), error)

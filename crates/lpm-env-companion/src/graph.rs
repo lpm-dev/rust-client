@@ -192,4 +192,25 @@ mod tests {
             assert_eq!(feature.supported_versions, expected, "{}", feature.name);
         }
     }
+
+    #[cfg(not(feature = "internal-test-protected-v1"))]
+    #[test]
+    fn protected_v1_env_var_is_inert_without_internal_test_feature() {
+        let prev = std::env::var_os("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1");
+        // SAFETY: Unit test verifies the compile-time feature gate ignores the env var.
+        unsafe {
+            std::env::set_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1", "1");
+        }
+        let accepted = is_supported_feature_version(PROTECTED.name, 1);
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1", v),
+                None => std::env::remove_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1"),
+            }
+        }
+        assert!(
+            !accepted,
+            "LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1 must have zero effect without internal-test-protected-v1"
+        );
+    }
 }

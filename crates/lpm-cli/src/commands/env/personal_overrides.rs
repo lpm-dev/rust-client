@@ -353,14 +353,12 @@ fn list(
         .map(|_| environment(env_input, project_dir))
         .transpose()?;
     super::links::ensure_folder_linked(project_dir, json_output)?;
-    let mut all = lpm_vault::overrides::read_all(project_dir).map_err(vault_error)?;
+    let (mut all, is_protected_vault) =
+        lpm_vault::overrides::read_all_with_protection_flag(project_dir).map_err(vault_error)?;
     if let Some(selected) = &selected {
         all.retain(|name, _| name == selected);
     }
-    let protected_run = if !matches!(
-        lpm_vault::project_protection_marker_state(project_dir),
-        lpm_vault::ProjectMarkerProtection::Unprotected
-    ) {
+    let protected_run = if is_protected_vault {
         let loaded = lpm_vault::try_get_all_run_environments(project_dir).map_err(vault_error)?;
         if loaded.protection.is_protected() {
             let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(vault_error)?;

@@ -482,11 +482,15 @@ pub(super) async fn vars_oidc_allow(
         .ok_or_else(|| LpmError::Env("no env project configured".into()))?
         .to_owned();
     // Fail fast before Vercel API discovery when hiding is active and no OIDC
-    // destination for this provider is approved.
+    // destination for this provider on this registry is approved.
+    let pre_provider = super::protection::oidc_provider_for_registry(
+        provider.as_str(),
+        registry_client.base_url(),
+    )?;
     super::protection::require_any_approved_destination_for_vault_id(
         &vault_id,
         lpm_vault::DestinationKind::Oidc,
-        provider.as_str(),
+        &pre_provider,
         "*",
         None,
         None,
@@ -506,10 +510,12 @@ pub(super) async fn vars_oidc_allow(
         }
     };
     let (dest_provider, dest_account, dest_project) = identity.destination_parts();
+    let exact_pre_provider =
+        super::protection::oidc_provider_for_registry(dest_provider, registry_client.base_url())?;
     super::protection::require_destinations_approved_for_vault_id(
         &vault_id,
         lpm_vault::DestinationKind::Oidc,
-        dest_provider,
+        &exact_pre_provider,
         &dest_account,
         &dest_project,
         &envs,
@@ -547,10 +553,12 @@ pub(super) async fn vars_oidc_allow(
             let dest_project = dest_project.clone();
             let envs = envs.clone();
             async move {
+                let send_provider =
+                    super::protection::oidc_provider_for_registry(dest_provider, &registry_url)?;
                 super::protection::require_destinations_approved_for_vault_id(
                     &vault_id,
                     lpm_vault::DestinationKind::Oidc,
-                    dest_provider,
+                    &send_provider,
                     &dest_account,
                     &dest_project,
                     &envs,

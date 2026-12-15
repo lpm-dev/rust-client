@@ -64,16 +64,21 @@ pub(super) async fn enable(
                 &registry_url,
                 Some(principal_id),
             )?;
-            if let Err(err) =
+            let check = crate::commands::env::protection::oidc_provider_for_registry(
+                dest_provider,
+                &registry_url,
+            )
+            .and_then(|send_provider| {
                 crate::commands::env::protection::require_destinations_approved_for_vault_id(
                     vault_id,
                     lpm_vault::DestinationKind::Oidc,
-                    dest_provider,
+                    &send_provider,
                     dest_account,
                     dest_project,
                     dest_envs,
                 )
-            {
+            });
+            if let Err(err) = check {
                 let msg = err.to_string();
                 if let Ok(mut slot) = gate_error.lock() {
                     *slot = Some(err);
@@ -124,10 +129,12 @@ pub(super) async fn disable(
         .ok_or_else(|| LpmError::Env("no env project configured".into()))?;
     let principal = manifest.vault.org_sync_principal_for_registry(org, client.base_url()).map_err(LpmError::Env)?
         .ok_or_else(|| LpmError::Env("this checkout has no authenticated organization binding; pull the env project before disabling CI access".into()))?;
+    let pre_provider =
+        crate::commands::env::protection::lpm_provider_for_registry(client.base_url())?;
     crate::commands::env::protection::require_destination_approved_for_vault_id(
         vault_id,
         lpm_vault::DestinationKind::CiPolicy,
-        "lpm",
+        &pre_provider,
         &principal,
         vault_id,
         "all",
@@ -145,16 +152,18 @@ pub(super) async fn disable(
                 &registry_url,
                 Some(principal),
             )?;
-            if let Err(err) =
-                crate::commands::env::protection::require_destination_approved_for_vault_id(
-                    vault_id,
-                    lpm_vault::DestinationKind::CiPolicy,
-                    "lpm",
-                    principal,
-                    vault_id,
-                    "all",
-                )
-            {
+            let check = crate::commands::env::protection::lpm_provider_for_registry(&registry_url)
+                .and_then(|send_provider| {
+                    crate::commands::env::protection::require_destination_approved_for_vault_id(
+                        vault_id,
+                        lpm_vault::DestinationKind::CiPolicy,
+                        &send_provider,
+                        principal,
+                        vault_id,
+                        "all",
+                    )
+                });
+            if let Err(err) = check {
                 let msg = err.to_string();
                 if let Ok(mut slot) = gate_error.lock() {
                     *slot = Some(err);

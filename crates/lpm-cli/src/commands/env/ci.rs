@@ -43,10 +43,12 @@ pub(super) fn emit_project_env_for_ci(
         })
         .unwrap_or_default();
     let (output, emitted_count, omitted_hidden_count) = if composed.protection().is_protected() {
+        let brokered_env = composed.values_environment().unwrap_or(env_label);
         let out = super::protection::format_protected_env_output(
             composed.vars(),
             composed.protection(),
             composed.brokered(),
+            brokered_env,
             |key, value| composed.is_value_hidden(key, value),
             schema,
             lpm_env::EvalContext {

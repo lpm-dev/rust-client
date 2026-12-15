@@ -859,7 +859,7 @@ pub(crate) fn read_all_environments_with_digest_unlocked(
     directory: &crate::storage_transaction::VaultStorageDirectory,
     vault_id: &str,
 ) -> Result<(Option<EnvironmentMap>, Option<[u8; 32]>), String> {
-    let (environments, digest, _, _) = read_environments_with_digest(directory, vault_id)?;
+    let (environments, digest) = read_environments_with_digest(directory, vault_id)?;
     crate::history::scope::observe_read(vault_id, environments.as_ref());
     Ok((environments, digest))
 }
@@ -875,41 +875,36 @@ pub(crate) fn read_all_environments_excluding_overrides_unlocked(
     ),
     String,
 > {
-    let (environments, _, protection, brokered) =
-        read_environments_with_digest(directory, vault_id)?;
+    let (protection, brokered) =
+        companion::read_protection_and_brokered_unlocked(directory, vault_id)?;
+    let vaults = directory.open_or_create_directory("vaults")?;
+    let environments = match read_vault_content(&vaults, vault_id)? {
+        Some((name, content)) => {
+            let json = decrypt_vault_content(directory, vault_id, &vaults, &name, &content)?;
+            Some(parse_environments(&json)?)
+        }
+        None => None,
+    };
     crate::history::scope::observe_read(vault_id, environments.as_ref());
     Ok((environments, protection, brokered))
 }
-
-type EnvironmentsRead = (
-    Option<EnvironmentMap>,
-    Option<[u8; 32]>,
-    crate::EffectiveProtection,
-    crate::EffectiveBrokered,
-);
 
 /// A project's values and their payload digest, which history doesn't see:
 /// the caller says what its operation read.
 fn read_environments_with_digest(
     directory: &crate::storage_transaction::VaultStorageDirectory,
     vault_id: &str,
-) -> Result<EnvironmentsRead, String> {
+) -> Result<(Option<EnvironmentMap>, Option<[u8; 32]>), String> {
     use sha2::Digest as _;
 
-    let (protection, brokered) =
-        companion::read_protection_and_brokered_unlocked(directory, vault_id)?;
+    crate::authorize_companion(directory, vault_id, Operation::ReadExcludingOverrides)?;
     let vaults = directory.open_or_create_directory("vaults")?;
     let Some((name, content)) = read_vault_content(&vaults, vault_id)? else {
-        return Ok((None, None, protection, brokered));
+        return Ok((None, None));
     };
     let digest = sha2::Sha256::digest(&content).into();
     let json = decrypt_vault_content(directory, vault_id, &vaults, &name, &content)?;
-    Ok((
-        Some(parse_environments(&json)?),
-        Some(digest),
-        protection,
-        brokered,
-    ))
+    Ok((Some(parse_environments(&json)?), Some(digest)))
 }
 
 pub(crate) fn vault_payload_digest_unlocked(
@@ -972,7 +967,7 @@ fn commit_environments(
 ) -> Result<(), String> {
     companion::check_brokered_write_unlocked(directory, vault_id, &environments)?;
     crate::history::scope::observe_before(recording, || {
-        read_environments_with_digest(directory, vault_id).map(|(before, _, _, _)| before)
+        read_environments_with_digest(directory, vault_id).map(|(before, _)| before)
     });
     let json = crate::selected_environment::serialize(&environments)?;
     let encrypted =
