@@ -82,9 +82,9 @@ pub(crate) enum ReplayStop {
 
 /// A refresh's replay of one consumer's install.
 pub(crate) struct RefreshReplay {
-    /// The name of the member whose script ran.
-    pub(crate) member_name: String,
-    /// Its canonical folders (package and publish): only copies of these
+    /// The names of the members whose scripts ran.
+    pub(crate) member_names: Vec<String>,
+    /// Their canonical folders (package and publish): only copies of these
     /// are made again.
     pub(crate) member_folders: Vec<PathBuf>,
     /// The install record the replay repeats, and its text as read.
@@ -95,13 +95,13 @@ pub(crate) struct RefreshReplay {
 
 impl RefreshReplay {
     pub(super) fn new(
-        member_name: String,
+        member_names: Vec<String>,
         member_folders: Vec<PathBuf>,
         planned: RecordedInstall,
         planned_text: String,
     ) -> Self {
         Self {
-            member_name,
+            member_names,
             member_folders,
             planned,
             planned_text,

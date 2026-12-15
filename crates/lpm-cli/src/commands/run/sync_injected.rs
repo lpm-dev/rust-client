@@ -3,6 +3,7 @@
 //! workspace dependency) gets that copy refreshed from the member's files,
 //! as pnpm's setting of the same name does.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -164,6 +165,9 @@ impl Skip {
     }
 }
 
+/// Refreshes run one at a time: each replays installs, which share the store.
+static ONE_REFRESH_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl InjectedCopyRefresh {
     /// The refresh due once the tasks `succeeded` ran in the project at
     /// `project_dir`: `None` when its workspace lists none of them or no
@@ -181,17 +185,29 @@ impl InjectedCopyRefresh {
     }
 
     fn for_member_dir(project_dir: &Path, script: String) -> Option<Self> {
-        let workspace = Arc::new(
-            lpm_workspace::discover_workspace(project_dir)
-                .ok()
-                .flatten()?,
-        );
+        Self::for_member_dirs(project_dir, vec![(project_dir.to_path_buf(), script)])
+            .into_iter()
+            .next()
+    }
+
+    /// The refreshes the members at `members` call for, as (member
+    /// directory, script), in that order, from one discovery of the
+    /// workspace of `start_dir`: none when the workspace injects nothing,
+    /// and none for a member no installed project copies.
+    fn for_member_dirs(start_dir: &Path, members: Vec<(PathBuf, String)>) -> Vec<Self> {
+        if members.is_empty() {
+            return Vec::new();
+        }
+        let Some(workspace) = lpm_workspace::discover_workspace(start_dir).ok().flatten() else {
+            return Vec::new();
+        };
+        let workspace = Arc::new(workspace);
         let anything_injected = workspace.root_package.inject_workspace_packages()
             || std::iter::once(&workspace.root_package)
                 .chain(workspace.members.iter().map(|member| &member.package))
                 .any(|package| package.dependencies_meta.values().any(|meta| meta.injected));
         if !anything_injected {
-            return None;
+            return Vec::new();
         }
         let projects: Vec<(PathBuf, Option<String>)> =
             std::iter::once((workspace.root.clone(), workspace.root_package.name.clone()))
@@ -205,48 +221,94 @@ impl InjectedCopyRefresh {
         crate::workspace_discovery_cache::with_discovery(
             Arc::clone(&workspace),
             Arc::new(crate::workspace_discovery_cache::WorkspaceFreshnessCache::default()),
-            || Self::for_member(project_dir, script, &projects),
+            || Self::for_members(start_dir, members, &projects),
         )
     }
 
-    fn for_member(
-        project_dir: &Path,
-        script: String,
+    /// The refreshes of `members` in the workspace whose projects are
+    /// `projects`: each project's folders, and the copies each installed
+    /// project makes, are read once for all the members. A project this
+    /// command installed made its copies itself and is left out.
+    fn for_members(
+        start_dir: &Path,
+        members: Vec<(PathBuf, String)>,
         projects: &[(PathBuf, Option<String>)],
-    ) -> Option<Self> {
+    ) -> Vec<Self> {
         let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
-        let member = canonicalize(project_dir);
-        let member_name = projects
+        let folders = crate::commands::install::workspace_project_folders(start_dir);
+        let candidates: Vec<(PathBuf, Consumer, Vec<PathBuf>)> = projects
             .iter()
-            .find(|(dir, _)| canonicalize(dir) == member)?
-            .1
-            .clone()?;
-        let member_folders: Vec<PathBuf> =
-            crate::commands::install::workspace_project_folders(project_dir)
-                .into_iter()
-                .filter(|(_, package_dir)| *package_dir == member)
-                .map(|(folder, _)| folder)
-                .collect();
-        let consumers: Vec<Consumer> = projects
-            .iter()
-            .filter(|(dir, _)| canonicalize(dir) != member && dir.join("node_modules").is_dir())
             .filter(|(dir, _)| {
-                crate::commands::install::member_copy_folders(dir)
-                    .sources
-                    .iter()
-                    .any(|source| member_folders.contains(source))
+                dir.join("node_modules").is_dir()
+                    && !crate::commands::install::installed_by_this_command(dir)
             })
-            .map(|(dir, name)| Consumer {
-                dir: dir.clone(),
-                name: name.clone().unwrap_or_else(|| dir.display().to_string()),
+            .map(|(dir, name)| {
+                (
+                    canonicalize(dir),
+                    Consumer {
+                        dir: dir.clone(),
+                        name: name.clone().unwrap_or_else(|| dir.display().to_string()),
+                    },
+                    crate::commands::install::member_copy_folders(dir)
+                        .sources
+                        .clone(),
+                )
             })
+            .filter(|(_, _, sources)| !sources.is_empty())
             .collect();
-        (!consumers.is_empty()).then_some(Self {
-            script,
-            member_name,
-            member_folders,
-            consumers,
-        })
+        // Indexes, so each member costs its own folders and copies, not a
+        // scan of the workspace.
+        let mut name_of: HashMap<PathBuf, Option<&String>> = HashMap::with_capacity(projects.len());
+        for (dir, name) in projects {
+            name_of.entry(canonicalize(dir)).or_insert(name.as_ref());
+        }
+        let mut folders_of: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
+        for (folder, package_dir) in &folders {
+            folders_of
+                .entry(package_dir.as_path())
+                .or_default()
+                .push(folder.clone());
+        }
+        let mut consumers_of: HashMap<&Path, Vec<usize>> = HashMap::new();
+        for (index, (_, _, sources)) in candidates.iter().enumerate() {
+            for source in sources {
+                consumers_of
+                    .entry(source.as_path())
+                    .or_default()
+                    .push(index);
+            }
+        }
+        members
+            .into_iter()
+            .filter_map(|(member_dir, script)| {
+                let member = canonicalize(&member_dir);
+                let member_name = (*name_of.get(&member)?)?.clone();
+                let member_folders = folders_of
+                    .get(member.as_path())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut copying: Vec<usize> = member_folders
+                    .iter()
+                    .filter_map(|folder| consumers_of.get(folder.as_path()))
+                    .flatten()
+                    .copied()
+                    .filter(|&index| candidates[index].0 != member)
+                    .collect();
+                // In the order the workspace lists the consumers, each once.
+                copying.sort_unstable();
+                copying.dedup();
+                let consumers: Vec<Consumer> = copying
+                    .into_iter()
+                    .map(|index| candidates[index].1.clone())
+                    .collect();
+                (!consumers.is_empty()).then_some(Self {
+                    script,
+                    member_name,
+                    member_folders,
+                    consumers,
+                })
+            })
+            .collect()
     }
 
     /// Refreshes each consumer's copies of the member by linking its
@@ -260,55 +322,165 @@ impl InjectedCopyRefresh {
         json_output: bool,
         keep_going: bool,
     ) -> RefreshOutcome {
-        static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _turn = ONE_AT_A_TIME.lock().await;
+        let _turn = ONE_REFRESH_AT_A_TIME.lock().await;
         let mut outcome = RefreshOutcome {
             report: RefreshReport::default(),
             failures: Vec::new(),
         };
         for consumer in &self.consumers {
-            let relinked = crate::commands::install::relink_local_copies(
+            let failed = self
+                .refresh_consumer(&client, consumer, json_output, &mut outcome)
+                .await;
+            if failed && !keep_going {
+                break;
+            }
+        }
+        outcome
+    }
+
+    /// Refreshes `refreshes` with one replay of each consumer for all the
+    /// members it copies, consumers in the order they first appear. When
+    /// the consumer's lockfile links one of the members, or the replay
+    /// fails, each member is replayed alone, so the warning or the error
+    /// names the member it is about. Any other skip is about the consumer,
+    /// so it is reported for each member without another replay. A failure
+    /// doesn't stop the other consumers.
+    async fn run_by_consumer(
+        refreshes: &[Self],
+        client: Arc<RegistryClient>,
+        json_output: bool,
+    ) -> RefreshOutcome {
+        let _turn = ONE_REFRESH_AT_A_TIME.lock().await;
+        let mut outcome = RefreshOutcome {
+            report: RefreshReport::default(),
+            failures: Vec::new(),
+        };
+        let mut batches: Vec<(&Consumer, Vec<&Self>)> = Vec::new();
+        let mut batch_of: std::collections::HashMap<&Path, usize> =
+            std::collections::HashMap::new();
+        for refresh in refreshes {
+            for consumer in &refresh.consumers {
+                let index = *batch_of.entry(consumer.dir.as_path()).or_insert_with(|| {
+                    batches.push((consumer, Vec::new()));
+                    batches.len() - 1
+                });
+                batches[index].1.push(refresh);
+            }
+        }
+        for (consumer, members) in batches {
+            if let [member] = members.as_slice() {
+                member
+                    .refresh_consumer(&client, consumer, json_output, &mut outcome)
+                    .await;
+                continue;
+            }
+            let names: Vec<&str> = members
+                .iter()
+                .map(|member| member.member_name.as_str())
+                .collect();
+            let folders: Vec<PathBuf> = members
+                .iter()
+                .flat_map(|member| member.member_folders.iter().cloned())
+                .collect();
+            match crate::commands::install::relink_local_copies(
                 &client,
                 &consumer.dir,
-                &self.member_name,
-                &self.member_folders,
+                &names,
+                &folders,
             )
-            .await;
-            match relinked {
+            .await
+            {
                 Ok(Relinked::Refreshed) => {
-                    if !json_output {
-                        crate::output::info_line(install_ui::terminal_line!(
-                            "Refreshed the injected copy of {} in {}",
-                            install_ui::bold(&self.member_name),
-                            install_ui::bold(&consumer.name)
-                        ));
+                    for member in members {
+                        member.report_refreshed(consumer, json_output, &mut outcome);
                     }
-                    outcome
-                        .report
-                        .refreshed
-                        .push((self.member_name.clone(), consumer.name.clone()));
                 }
                 Ok(Relinked::Linked) => {}
-                Ok(Relinked::Skipped(skip)) => {
-                    let skip = Skip::from_relink(skip);
-                    install_ui::warn_untrusted(&skip.warning(consumer, &self.member_name));
-                    outcome.report.skipped.push((
-                        self.member_name.clone(),
-                        consumer.name.clone(),
-                        skip,
-                    ));
+                // The lockfile links one of the members, perhaps not all: each
+                // member alone says which. An error names the member too.
+                Ok(Relinked::Skipped(RelinkSkip::Stopped(
+                    crate::commands::install::ReplayStop::LockfileLinksMember,
+                )))
+                | Err(_) => {
+                    for member in members {
+                        member
+                            .refresh_consumer(&client, consumer, json_output, &mut outcome)
+                            .await;
+                    }
                 }
-                Err(error) => {
-                    outcome
-                        .failures
-                        .push((consumer.dir.clone(), self.failure(consumer, &error)));
-                    if !keep_going {
-                        break;
+                // Every other skip is about the consumer, so it holds for each
+                // member alike: replaying each would say nothing more.
+                Ok(Relinked::Skipped(skip)) => {
+                    for member in members {
+                        member.report_skipped(consumer, skip, &mut outcome);
                     }
                 }
             }
         }
         outcome
+    }
+
+    /// Refreshes `consumer`'s copies of this member alone, and records the
+    /// result in `outcome`. Returns whether the refresh failed.
+    async fn refresh_consumer(
+        &self,
+        client: &RegistryClient,
+        consumer: &Consumer,
+        json_output: bool,
+        outcome: &mut RefreshOutcome,
+    ) -> bool {
+        let relinked = crate::commands::install::relink_local_copies(
+            client,
+            &consumer.dir,
+            &[self.member_name.as_str()],
+            &self.member_folders,
+        )
+        .await;
+        match relinked {
+            Ok(Relinked::Refreshed) => {
+                self.report_refreshed(consumer, json_output, outcome);
+                false
+            }
+            Ok(Relinked::Linked) => false,
+            Ok(Relinked::Skipped(skip)) => {
+                self.report_skipped(consumer, skip, outcome);
+                false
+            }
+            Err(error) => {
+                outcome
+                    .failures
+                    .push((consumer.dir.clone(), self.failure(consumer, &error)));
+                true
+            }
+        }
+    }
+
+    fn report_skipped(&self, consumer: &Consumer, skip: RelinkSkip, outcome: &mut RefreshOutcome) {
+        let skip = Skip::from_relink(skip);
+        install_ui::warn_untrusted(&skip.warning(consumer, &self.member_name));
+        outcome
+            .report
+            .skipped
+            .push((self.member_name.clone(), consumer.name.clone(), skip));
+    }
+
+    fn report_refreshed(
+        &self,
+        consumer: &Consumer,
+        json_output: bool,
+        outcome: &mut RefreshOutcome,
+    ) {
+        if !json_output {
+            crate::output::info_line(install_ui::terminal_line!(
+                "Refreshed the injected copy of {} in {}",
+                install_ui::bold(&self.member_name),
+                install_ui::bold(&consumer.name)
+            ));
+        }
+        outcome
+            .report
+            .refreshed
+            .push((self.member_name.clone(), consumer.name.clone()));
     }
 
     fn failure(&self, consumer: &Consumer, error: &LpmError) -> LpmError {
@@ -408,25 +580,30 @@ pub(crate) async fn refresh_left_by_installs(
     start_dir: &Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let client = Arc::new(client.clone_with_config());
-    let mut first_failure = None;
+    // A member's copies are made again once, whichever of its listed
+    // scripts ran; the first one names it in a failure.
+    let mut members: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (member_dir, script) in pending::take(start_dir) {
-        let Some(mut refresh) = InjectedCopyRefresh::for_member_dir(&member_dir, script) else {
-            continue;
-        };
-        refresh
-            .consumers
-            .retain(|consumer| !crate::commands::install::installed_by_this_command(&consumer.dir));
-        if refresh.consumers.is_empty() {
-            continue;
+        if seen.insert(member_dir.clone()) {
+            members.push((member_dir, script));
         }
-        let outcome = refresh.run(Arc::clone(&client), json_output, true).await;
-        for (_, error) in outcome.failures {
-            if first_failure.is_none() {
-                first_failure = Some(error);
-            } else {
-                crate::cli::render_lpm_error(&error);
-            }
+    }
+    if members.is_empty() {
+        return Ok(());
+    }
+    let refreshes = InjectedCopyRefresh::for_member_dirs(start_dir, members);
+    if refreshes.is_empty() {
+        return Ok(());
+    }
+    let client = Arc::new(client.clone_with_config());
+    let outcome = InjectedCopyRefresh::run_by_consumer(&refreshes, client, json_output).await;
+    let mut first_failure = None;
+    for (_, error) in outcome.failures {
+        if first_failure.is_none() {
+            first_failure = Some(error);
+        } else {
+            crate::cli::render_lpm_error(&error);
         }
     }
     match first_failure {
@@ -463,12 +640,10 @@ mod pending {
             "member": crate::workspace_discovery_cache::canonicalize_or_original(member_dir),
             "script": script,
         });
-        let name = format!(
-            "{}-{}.json",
-            std::process::id(),
+        let name = name_left_at(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_nanos())
+                .map_or(0, |elapsed| elapsed.as_nanos()),
         );
         let written = std::fs::create_dir_all(&dir)
             .and_then(|()| lpm_common::write_file_atomic(&dir.join(name), entry.to_string()));
@@ -477,6 +652,20 @@ mod pending {
                 "failed to leave an injected copy refresh to the running install: {error}"
             );
         }
+    }
+
+    /// The file name of a refresh left at `nanos` since the epoch: the time
+    /// comes first, padded, then a count this process keeps, so the names
+    /// sort in the order the refreshes were left, in timestamp order across
+    /// processes, and two left in one clock tick by one process never share
+    /// a name. The process ID keeps processes apart.
+    pub(super) fn name_left_at(nanos: u128) -> String {
+        static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        format!(
+            "{nanos:020}-{:010}-{}.json",
+            LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::process::id(),
+        )
     }
 
     /// The refreshes left in the workspace of `start_dir`, as (member
@@ -488,9 +677,13 @@ mod pending {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             return Vec::new();
         };
+        // Sorted by name, refreshes run in the order they were left, by
+        // timestamp, on every file system.
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        paths.sort();
         let mut pending: Vec<(PathBuf, String)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
+        let mut seen = std::collections::HashSet::new();
+        for path in paths {
             let read =
                 lpm_common::read_text_file_capped(&path, lpm_common::STATE_FILE_SIZE_CAP_BYTES);
             let _ = std::fs::remove_file(&path);
@@ -505,7 +698,7 @@ mod pending {
                 (value["member"].as_str(), value["script"].as_str())
             {
                 let entry = (PathBuf::from(member), script.to_owned());
-                if !pending.contains(&entry) {
+                if seen.insert(entry.clone()) {
                     pending.push(entry);
                 }
             }
@@ -557,6 +750,40 @@ mod tests {
     }
 
     const LISTED: &str = r#""syncInjectedDepsAfterScripts": ["build", "compile"]"#;
+
+    #[test]
+    fn two_refreshes_left_in_one_clock_tick_get_names_that_sort_in_the_order_they_were_left() {
+        let first = pending::name_left_at(1_700_000_000_000_000_000);
+        let second = pending::name_left_at(1_700_000_000_000_000_000);
+        let later = pending::name_left_at(1_700_000_000_000_000_001);
+
+        assert_ne!(first, second, "one tick, two names");
+        assert!(first < second, "{first} sorts before {second}");
+        assert!(second < later, "{second} sorts before {later}");
+    }
+
+    #[test]
+    fn refreshes_left_in_one_clock_tick_all_come_back_in_the_order_they_were_left() {
+        let dir = workspace(LISTED);
+        let lib = dir.path().join("packages/lib");
+        let app = dir.path().join("packages/app");
+        for (member, script) in [(&lib, "build"), (&app, "build"), (&lib, "compile")] {
+            pending::record(member, script);
+        }
+
+        let taken: Vec<(PathBuf, String)> = pending::take(dir.path());
+
+        let canonical = crate::workspace_discovery_cache::canonicalize_or_original;
+        assert_eq!(
+            taken,
+            [
+                (canonical(&lib), "build".to_owned()),
+                (canonical(&app), "build".to_owned()),
+                (canonical(&lib), "compile".to_owned()),
+            ]
+        );
+        assert!(pending::take(dir.path()).is_empty(), "take removes them");
+    }
 
     #[test]
     fn only_a_listed_task_can_call_for_a_refresh() {
