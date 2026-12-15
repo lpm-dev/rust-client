@@ -315,10 +315,12 @@ impl InjectedCopyRefresh {
     }
 
     /// Refreshes `refreshes` with one replay of each consumer for all the
-    /// members it copies, consumers in the order they first appear. When a
-    /// replay of several members is skipped or fails, each member is
-    /// replayed alone, so the warning or the error names the member it is
-    /// about. A failure doesn't stop the other consumers.
+    /// members it copies, consumers in the order they first appear. When
+    /// the consumer's lockfile links one of the members, or the replay
+    /// fails, each member is replayed alone, so the warning or the error
+    /// names the member it is about. Any other skip is about the consumer,
+    /// so it is reported for each member without another replay. A failure
+    /// doesn't stop the other consumers.
     async fn run_by_consumer(
         refreshes: &[Self],
         client: Arc<RegistryClient>,

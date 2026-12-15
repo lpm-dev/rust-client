@@ -967,6 +967,82 @@ fn a_filtered_install_refreshes_every_member_a_consumer_injects_after_their_list
     }
 }
 
+#[test]
+fn a_consumer_whose_install_a_refresh_cannot_repeat_is_reported_once_for_each_member_it_copies() {
+    let project = workspace_with(SYNC_BUILD);
+    let lpm_binary = support::lpm_binary();
+    for name in ["lib", "other-lib"] {
+        let manifest = serde_json::json!({
+            "name": format!("@fixture/{name}"),
+            "version": "1.0.0",
+            "main": "index.js",
+            "scripts": {
+                "build": "node build.js",
+                "postinstall": format!("\"{}\" run build", lpm_binary.display()),
+            },
+        });
+        project.write_file(
+            &format!("packages/{name}/package.json"),
+            &manifest.to_string(),
+        );
+    }
+    project.write_file(
+        "packages/other-lib/build.js",
+        "const fs = require('fs');\nfs.writeFileSync('index.js', `module.exports = ${JSON.stringify(fs.readFileSync('src.txt', 'utf8'))};\\n`);\n",
+    );
+    project.write_file("packages/other-lib/src.txt", "first");
+    project.write_file("packages/other-lib/index.js", "module.exports = 'first';\n");
+    project.write_file(
+        "packages/devtool/package.json",
+        r#"{ "name": "@fixture/devtool", "version": "1.0.0" }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/lib": "workspace:*", "@fixture/other-lib": "workspace:*" }, "devDependencies": { "@fixture/devtool": "workspace:*" }, "dependenciesMeta": { "@fixture/lib": { "injected": true }, "@fixture/other-lib": { "injected": true } } }"#,
+    );
+    install(&project, "", "v2");
+    install_with(&project, "packages/app", &["--prod"]);
+    project.write_file("packages/lib/src.txt", "built");
+    project.write_file("packages/other-lib/src.txt", "built too");
+
+    let output = lpm_with_registry(&project, UNREACHABLE_REGISTRY)
+        .env("LPM_STORE_VERSION", "v2")
+        .current_dir(project.path())
+        .args([
+            "install",
+            "--recursive",
+            "--filter",
+            "@fixture/lib",
+            "--filter",
+            "@fixture/other-lib",
+        ])
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run install");
+    assert_success(&output, "filtered install of both libs");
+
+    let text = output_text(&output);
+    for member in ["@fixture/lib", "@fixture/other-lib"] {
+        assert_eq!(
+            text.matches(&format!(
+                "install it again with the same options to copy {member} again"
+            ))
+            .count(),
+            1,
+            "app's skip is reported once for {member}: {text}"
+        );
+        assert_eq!(
+            app_sees_package(&project, member),
+            "first",
+            "app keeps its copy of {member}"
+        );
+    }
+    assert!(
+        !text.contains("Refreshed the injected copy"),
+        "nothing is refreshed: {text}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_listed_build_that_lost_its_install_marker_never_waits_for_the_install_running_it() {
