@@ -11,6 +11,19 @@ const PRUNE_RECOVERY_AGE: std::time::Duration = std::time::Duration::from_secs(6
 /// Held across every prune of one folder, so two scans never interleave
 /// their moves and put-backs of one record.
 const PRUNE_LOCK_NAME: &str = ".prune.lock";
+/// A running launch refreshes its record's modification time every 15
+/// seconds. One from another machine or PID namespace left unrefreshed this
+/// long ran in a container or on a machine that is gone; a live one that
+/// was wrongly pruned is written again by its own launch.
+const FOREIGN_RECORD_EXPIRY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How long a record an older CLI of another platform wrote stands here:
+/// such a CLI never refreshes it, so its age is its launch's, and nothing
+/// else would retire a dead one.
+const OLDER_FOREIGN_RECORD_EXPIRY: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
+/// A staged record still unpublished after this long was left by a launch
+/// that stopped between staging and publishing.
+const STAGED_RECORD_EXPIRY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,8 +42,30 @@ pub struct ActiveDevSession {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "RawPersistedDevSession")]
 struct PersistedDevSession {
+    #[serde(flatten)]
+    session: ActiveDevSession,
+    lpm_identity: Option<ProcessIdentity>,
+    owner_identity: Option<ProcessIdentity>,
+    https_active: bool,
+    /// The machine and process namespace that published the record. Absent
+    /// from records of older CLIs and where it can't be determined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+    /// Absent from records of older CLIs. A newer CLI's launch details that
+    /// this one can't read leave the endpoint itself readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    launch: Option<DevSessionLaunch>,
+    /// Launch details were there but this CLI couldn't read them, so the
+    /// record is a newer CLI's, never one from before launch details.
+    #[serde(skip)]
+    unreadable_launch: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPersistedDevSession {
     #[serde(flatten)]
     session: ActiveDevSession,
     #[serde(default)]
@@ -39,10 +74,421 @@ struct PersistedDevSession {
     owner_identity: Option<ProcessIdentity>,
     #[serde(default)]
     https_active: bool,
-    /// The machine and process namespace that published the record. Absent
-    /// from records of older CLIs and where it can't be determined.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     host: Option<String>,
+    #[serde(default)]
+    launch: Option<serde_json::Value>,
+}
+
+impl From<RawPersistedDevSession> for PersistedDevSession {
+    fn from(raw: RawPersistedDevSession) -> Self {
+        let present = raw.launch.as_ref().is_some_and(|launch| !launch.is_null());
+        let launch = raw
+            .launch
+            .and_then(|launch| serde_json::from_value::<DevSessionLaunch>(launch).ok());
+        Self {
+            session: raw.session,
+            lpm_identity: raw.lpm_identity,
+            owner_identity: raw.owner_identity,
+            https_active: raw.https_active,
+            host: raw.host,
+            unreadable_launch: present && launch.is_none(),
+            launch,
+        }
+    }
+}
+
+fn deserialize_lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// A tunnel in a shape this CLI can't read is still a tunnel, of unknown
+/// domain and access: only `null` or no value means none, so a viewer
+/// never hides that a session is reachable from outside.
+fn deserialize_tunnel<'de, D>(deserializer: D) -> Result<Option<TunnelExposure>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_value(value).unwrap_or(
+        TunnelExposure {
+            domain: None,
+            access: TunnelAccess::Unknown,
+        },
+    )))
+}
+
+fn deserialize_lenient_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    Ok(deserialize_lenient(deserializer)?.unwrap_or_default())
+}
+
+/// Random identifier of one `lpm dev` launch, shared by every record it publishes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct DevSessionId(String);
+
+impl DevSessionId {
+    const LEN: usize = 32;
+
+    /// A fresh identifier from 128 random bits.
+    pub fn generate() -> Self {
+        Self(format!("{:032x}", rand::random::<u128>()))
+    }
+
+    /// The identifier as 32 lowercase hexadecimal digits.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for DevSessionId {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.len() == Self::LEN
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            Ok(Self(value))
+        } else {
+            Err("a dev session ID is 32 lowercase hexadecimal digits".to_string())
+        }
+    }
+}
+
+impl From<DevSessionId> for String {
+    fn from(id: DevSessionId) -> Self {
+        id.0
+    }
+}
+
+impl std::fmt::Display for DevSessionId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// What one `lpm dev` launch publishes about itself beside its endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevSessionLaunch {
+    /// The launch this record belongs to.
+    pub session_id: DevSessionId,
+    /// Increases each time the launch publishes its record, so a viewer can
+    /// tell a republished endpoint from the one it showed.
+    pub generation: u64,
+    // Each detail below reads on its own: one that a newer CLI shaped
+    // differently drops only itself, never the ID or the other details.
+    /// When the launch started, in milliseconds since the Unix epoch.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient"
+    )]
+    pub started_at_ms: Option<u64>,
+    /// When the launch last confirmed the server ready, in milliseconds
+    /// since the Unix epoch.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient"
+    )]
+    pub ready_at_ms: Option<u64>,
+    /// What the readiness confirmation was based on.
+    #[serde(default, deserialize_with = "deserialize_lenient_or_default")]
+    pub readiness: ReadinessEvidence,
+    /// The browser-facing local URL, which differs from the endpoint when
+    /// LPM terminates HTTPS or serves the network itself.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient"
+    )]
+    pub preview: Option<PreviewUrl>,
+    /// `*.localhost` names the LPM proxy routes to this endpoint.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_lenient_list"
+    )]
+    pub proxy_hosts: Vec<String>,
+    /// Local network access LPM serves for the launch (`--network`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient"
+    )]
+    pub network: Option<NetworkExposure>,
+    /// The relay tunnel that forwards to the endpoint, once the relay
+    /// confirmed it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_tunnel"
+    )]
+    pub tunnel: Option<TunnelExposure>,
+    /// The environment the launch loaded, such as `development`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient"
+    )]
+    pub environment: Option<String>,
+    /// The checkout's task cache policy as the launch resolved it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient"
+    )]
+    pub task_cache: Option<TaskCachePolicy>,
+}
+
+fn deserialize_lenient_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(deserialize_lenient(deserializer)?.unwrap_or_default())
+}
+
+/// What a launch's readiness confirmation was based on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadinessEvidence {
+    /// The server's own process opened its listener.
+    Listener,
+    /// A configured `readyUrl` or `readyPort` check passed.
+    ReadinessCheck,
+    /// Evidence a newer CLI recorded that this one doesn't know.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// A browser-facing local URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewUrl {
+    pub scheme: lpm_common::LocalScheme,
+    /// The host the launch shows, `localhost` unless `--host` named another.
+    pub host: String,
+    pub port: u16,
+    #[serde(default = "root_base_path")]
+    pub base_path: String,
+}
+
+fn root_base_path() -> String {
+    "/".to_string()
+}
+
+/// Local network access a launch serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkExposure {
+    pub scheme: lpm_common::LocalScheme,
+    pub port: u16,
+}
+
+/// A relay tunnel that forwards to a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelExposure {
+    /// The public domain, without scheme or credentials. `None` when a
+    /// newer CLI recorded one this CLI can't read: the tunnel still forwards.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient"
+    )]
+    pub domain: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lenient_or_default")]
+    pub access: TunnelAccess,
+}
+
+/// Who can reach a tunnel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelAccess {
+    /// Requests must carry the tunnel's access token.
+    Protected,
+    /// Anyone with the URL.
+    Public,
+    /// An access mode a newer CLI recorded. The tunnel still forwards, so
+    /// viewers must keep showing it.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// A checkout's task cache policy, without credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCachePolicy {
+    /// Whether any `lpm.json` task caches its outputs.
+    pub cacheable_tasks: bool,
+    pub remote: RemoteTaskCachePolicy,
+}
+
+/// Whether and how `lpm run` would use a remote task cache in the checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum RemoteTaskCachePolicy {
+    /// No remote cache is configured.
+    Off,
+    /// Tasks read from and, unless `read_only`, write to a remote cache.
+    Remote {
+        provider: String,
+        /// Scheme, host and port of the cache, when it could be resolved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        team: Option<String>,
+        read_only: bool,
+    },
+    /// A remote cache is configured, but the project's personal overrides
+    /// keep its task output on this computer.
+    LocalOnly { provider: String },
+    /// The remote cache configuration could not be resolved.
+    Invalid,
+    /// A mode a newer CLI recorded that this one doesn't know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One `lpm dev` launch: the identity every record it publishes carries.
+#[derive(Debug)]
+pub struct DevLaunchIdentity {
+    id: DevSessionId,
+    started_at_ms: u64,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl DevLaunchIdentity {
+    /// Start identifying a new launch.
+    pub fn new() -> Self {
+        Self {
+            id: DevSessionId::generate(),
+            started_at_ms: unix_time_ms(),
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The launch's identifier.
+    #[inline]
+    pub fn id(&self) -> &DevSessionId {
+        &self.id
+    }
+
+    /// When the launch started, in milliseconds since the Unix epoch.
+    #[inline]
+    pub fn started_at_ms(&self) -> u64 {
+        self.started_at_ms
+    }
+
+    /// Launch details for the next publication, confirmed ready now.
+    pub fn next(&self, details: DevLaunchDetails) -> DevSessionLaunch {
+        let generation = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        DevSessionLaunch {
+            session_id: self.id.clone(),
+            generation,
+            started_at_ms: Some(self.started_at_ms),
+            ready_at_ms: Some(
+                details
+                    .ready_at
+                    .map_or_else(unix_time_ms, |at| ms_since_epoch(at).min(unix_time_ms())),
+            ),
+            readiness: details.readiness,
+            preview: details.preview,
+            proxy_hosts: details.proxy_hosts,
+            network: details.network,
+            tunnel: details.tunnel,
+            environment: details.environment,
+            task_cache: details.task_cache,
+        }
+    }
+}
+
+impl DevLaunchIdentity {
+    /// `previous` with another tunnel, as the next publication. The server
+    /// did not become ready again, so its readiness time stays.
+    pub fn with_tunnel(
+        &self,
+        previous: &DevSessionLaunch,
+        tunnel: Option<TunnelExposure>,
+    ) -> DevSessionLaunch {
+        let generation = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        DevSessionLaunch {
+            generation,
+            tunnel,
+            ..previous.clone()
+        }
+    }
+}
+
+impl Default for DevLaunchIdentity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What a launch publishes beside its identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevLaunchDetails {
+    pub readiness: ReadinessEvidence,
+    /// When readiness was confirmed, if earlier than the publication.
+    pub ready_at: Option<std::time::SystemTime>,
+    pub preview: Option<PreviewUrl>,
+    pub proxy_hosts: Vec<String>,
+    pub network: Option<NetworkExposure>,
+    pub tunnel: Option<TunnelExposure>,
+    pub environment: Option<String>,
+    pub task_cache: Option<TaskCachePolicy>,
+}
+
+impl DevLaunchDetails {
+    /// Details with only the readiness evidence set.
+    pub fn new(readiness: ReadinessEvidence) -> Self {
+        Self {
+            readiness,
+            ready_at: None,
+            preview: None,
+            proxy_hosts: Vec::new(),
+            network: None,
+            tunnel: None,
+            environment: None,
+            task_cache: None,
+        }
+    }
+}
+
+/// The endpoint a session record publishes.
+#[derive(Debug, Clone)]
+pub struct DevSessionEndpoint<'a> {
+    pub project_dir: &'a Path,
+    pub target: LocalTarget,
+    pub owner_pid: Option<u32>,
+    pub owner_identity: Option<ProcessIdentity>,
+    pub service: Option<String>,
+    pub https_active: bool,
 }
 
 /// Where a record was published, as far as this process can tell.
@@ -84,6 +530,7 @@ impl PersistedDevSession {
 /// RAII lease that removes its active-session record when dropped.
 pub struct DevSessionLease {
     path: PathBuf,
+    record: PersistedDevSession,
     record_bytes: Vec<u8>,
 }
 
@@ -91,6 +538,7 @@ pub struct DevSessionLease {
 pub struct PreparedDevSession {
     path: PathBuf,
     staged_path: PathBuf,
+    record: PersistedDevSession,
     record_bytes: Vec<u8>,
     previous_record_bytes: Option<Vec<u8>>,
 }
@@ -105,23 +553,84 @@ pub struct PublishedDevSession {
 impl DevSessionLease {
     /// Persist an active endpoint under the current LPM data root.
     pub fn register(
-        project_dir: &Path,
-        target: LocalTarget,
-        owner_pid: Option<u32>,
-        owner_identity: Option<ProcessIdentity>,
-        service: Option<String>,
-        https_active: bool,
+        endpoint: DevSessionEndpoint<'_>,
+        launch: Option<DevSessionLaunch>,
     ) -> Result<Self, LpmError> {
-        PreparedDevSession::prepare(
-            project_dir,
-            target,
-            owner_pid,
-            owner_identity,
-            service,
-            https_active,
-        )?
-        .commit()
+        PreparedDevSession::prepare(endpoint, launch)?.commit()
     }
+
+    /// The launch details the record currently publishes.
+    #[inline]
+    pub fn launch(&self) -> Option<&DevSessionLaunch> {
+        self.record.launch.as_ref()
+    }
+
+    /// Keeps the record current: writes it again if it is gone or holds
+    /// other bytes (an older CLI's discovery can delete a live record, and a
+    /// prune that raced a republish can put back an earlier one), and
+    /// otherwise refreshes its modification time, which tells scans on
+    /// other hosts sharing this LPM home that the launch still runs.
+    /// Returns whether it rewrote the record.
+    pub fn refresh(&self) -> Result<bool, LpmError> {
+        match read_record_bytes(&self.path) {
+            Ok(current) if current == self.record_bytes => {
+                touch(&self.path)?;
+                Ok(false)
+            }
+            Err(lpm_common::BoundedReadError::Io { source, .. }) => Err(LpmError::Io(source)),
+            Ok(_) | Err(_) => {
+                restore_session_record(&self.path, Some(&self.record_bytes))?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Atomically replace the record's launch details, keeping its endpoint.
+    /// On failure the previously published record is in place again.
+    pub fn republish(&mut self, launch: DevSessionLaunch) -> Result<(), LpmError> {
+        self.republish_with_directory_sync(launch, sync_directory)
+    }
+
+    fn republish_with_directory_sync(
+        &mut self,
+        launch: DevSessionLaunch,
+        sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<(), LpmError> {
+        let mut record = self.record.clone();
+        record.launch = Some(launch);
+        let bytes = serde_json::to_vec(&record)?;
+        let directory = self
+            .path
+            .parent()
+            .ok_or_else(|| LpmError::Internal("dev session record has no directory".into()))?;
+        write_private_record(&self.path, &bytes)?;
+        if let Err(error) = sync_directory(directory) {
+            return Err(
+                match restore_session_record(&self.path, Some(&self.record_bytes)) {
+                    Ok(()) => LpmError::Io(error),
+                    Err(restore_error) => LpmError::Io(std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "republish dev session: {error}; restoring the previous record also failed: {restore_error}"
+                        ),
+                    )),
+                },
+            );
+        }
+        self.record = record;
+        self.record_bytes = bytes;
+        Ok(())
+    }
+}
+
+fn staged_record_path(directory: &Path, path: &Path) -> PathBuf {
+    directory.join(format!(
+        ".{}-{:032x}.next",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("session"),
+        rand::random::<u128>()
+    ))
 }
 
 /// The LPM home a launch publishes into for as long as it runs: the folder
@@ -142,36 +651,28 @@ pub fn resolved_home(root: &LpmRoot) -> LpmRoot {
 impl PreparedDevSession {
     /// Serialize and durably stage a session record without publishing it.
     pub fn prepare(
-        project_dir: &Path,
-        target: LocalTarget,
-        owner_pid: Option<u32>,
-        owner_identity: Option<ProcessIdentity>,
-        service: Option<String>,
-        https_active: bool,
+        endpoint: DevSessionEndpoint<'_>,
+        launch: Option<DevSessionLaunch>,
     ) -> Result<Self, LpmError> {
         let root = resolved_home(&LpmRoot::from_env()?);
-        Self::prepare_in(
-            &root,
-            project_dir,
-            target,
-            owner_pid,
-            owner_identity,
-            service,
-            https_active,
-        )
+        Self::prepare_in(&root, endpoint, launch)
     }
 
     /// Like [`prepare`](Self::prepare), in `root`, which a launch resolves
     /// once with [`resolved_home`] for all its publications.
     pub fn prepare_in(
         root: &LpmRoot,
-        project_dir: &Path,
-        target: LocalTarget,
-        owner_pid: Option<u32>,
-        owner_identity: Option<ProcessIdentity>,
-        service: Option<String>,
-        https_active: bool,
+        endpoint: DevSessionEndpoint<'_>,
+        launch: Option<DevSessionLaunch>,
     ) -> Result<Self, LpmError> {
+        let DevSessionEndpoint {
+            project_dir,
+            target,
+            owner_pid,
+            owner_identity,
+            service,
+            https_active,
+        } = endpoint;
         let directory = root.dev_sessions_dir();
         std::fs::create_dir_all(&directory)?;
         set_private_directory_permissions(&directory)?;
@@ -208,31 +709,31 @@ impl PreparedDevSession {
                 ));
             }
         };
+        let path = directory.join(format!(
+            "{lpm_pid}-{}.json",
+            session_key(
+                &record.project_dir,
+                record.service.as_deref(),
+                host_marker()
+            )
+        ));
         let persisted = PersistedDevSession {
-            session: record.clone(),
+            session: record,
             lpm_identity,
             owner_identity,
             https_active,
             host: host_marker().map(str::to_owned),
+            launch,
+            unreadable_launch: false,
         };
-        let path = directory.join(format!(
-            "{lpm_pid}-{}.json",
-            session_key(&record.project_dir, record.service.as_deref())
-        ));
         let bytes = serde_json::to_vec(&persisted)?;
-        let staged_path = directory.join(format!(
-            ".{}-{:032x}.next",
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("session"),
-            rand::random::<u128>()
-        ));
-        lpm_common::write_file_atomic(&staged_path, &bytes)?;
-        set_private_file_permissions(&staged_path)?;
+        let staged_path = staged_record_path(&directory, &path);
+        write_private_record(&staged_path, &bytes)?;
         let previous_record_bytes = read_existing_record(&path)?;
         Ok(Self {
             path,
             staged_path,
+            record: persisted,
             record_bytes: bytes,
             previous_record_bytes,
         })
@@ -256,8 +757,7 @@ impl PreparedDevSession {
             // An older CLI's discovery deletes files it can't verify, a
             // staged record too: stage it again, once.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                lpm_common::write_file_atomic(&self.staged_path, &self.record_bytes)?;
-                set_private_file_permissions(&self.staged_path)?;
+                write_private_record(&self.staged_path, &self.record_bytes)?;
                 std::fs::rename(&self.staged_path, &self.path)?;
             }
             result => result?,
@@ -280,6 +780,7 @@ impl PreparedDevSession {
         Ok(PublishedDevSession {
             lease: Some(DevSessionLease {
                 path: self.path.clone(),
+                record: self.record.clone(),
                 record_bytes: self.record_bytes.clone(),
             }),
             previous_record_bytes: self.previous_record_bytes.clone(),
@@ -339,6 +840,54 @@ impl Drop for DevSessionLease {
     }
 }
 
+/// Sets the file's modification time to now.
+#[cfg(unix)]
+fn touch(path: &Path) -> Result<(), LpmError> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|error| LpmError::Io(std::io::Error::other(error)))?;
+    // SAFETY: `path` is NUL-terminated and outlives the call; a null times
+    // pointer sets both times to now.
+    let touched = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            std::ptr::null(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if touched == 0 {
+        Ok(())
+    } else {
+        Err(LpmError::Io(std::io::Error::last_os_error()))
+    }
+}
+
+/// Sets the file's modification time to now, through a handle opened only
+/// to write its attributes, never its contents.
+#[cfg(windows)]
+fn touch(path: &Path) -> Result<(), LpmError> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    // FILE_WRITE_ATTRIBUTES from the Windows SDK.
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .open(path)?
+        .set_modified(std::time::SystemTime::now())?;
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the Unix implementation, which can fail"
+)]
+fn touch(_path: &Path) -> Result<(), LpmError> {
+    Ok(())
+}
+
 fn read_existing_record(path: &Path) -> Result<Option<Vec<u8>>, LpmError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
@@ -359,8 +908,10 @@ fn read_existing_record(path: &Path) -> Result<Option<Vec<u8>>, LpmError> {
 fn restore_session_record(path: &Path, previous: Option<&[u8]>) -> Result<(), LpmError> {
     match previous {
         Some(bytes) => {
-            lpm_common::write_file_atomic(path, bytes)?;
-            set_private_file_permissions(path)?;
+            if let Some(directory) = path.parent() {
+                recreate_records_directory(directory)?;
+            }
+            write_private_record(path, bytes)?;
         }
         None => match std::fs::remove_file(path) {
             Ok(()) => {}
@@ -372,6 +923,22 @@ fn restore_session_record(path: &Path, previous: Option<&[u8]>) -> Result<(), Lp
         sync_directory(directory)?;
     }
     Ok(())
+}
+
+/// Creates the records folder again if it went away, owner-only as when the
+/// launch registered, but never the LPM home around it: a home that was
+/// moved or deleted stays so.
+fn recreate_records_directory(directory: &Path) -> Result<(), LpmError> {
+    match std::fs::symlink_metadata(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::create_dir(directory) {
+                Ok(()) => set_private_directory_permissions(directory),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(error) => Err(LpmError::Io(error)),
+            }
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(unix)]
@@ -390,7 +957,10 @@ fn sync_directory(_directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn session_key(project_dir: &Path, service: Option<&str>) -> String {
+/// Names a record by checkout, service and host, so two containers sharing
+/// an LPM home, each running `lpm dev` as the same PID in the same path,
+/// never publish to one file.
+fn session_key(project_dir: &Path, service: Option<&str>, host: Option<&str>) -> String {
     use sha2::Digest as _;
 
     let mut digest = sha2::Sha256::new();
@@ -398,6 +968,10 @@ fn session_key(project_dir: &Path, service: Option<&str>) -> String {
     digest.update([0]);
     if let Some(service) = service {
         digest.update(service.as_bytes());
+    }
+    digest.update([0]);
+    if let Some(host) = host {
+        digest.update(host.as_bytes());
     }
     hex::encode(&digest.finalize()[..12])
 }
@@ -564,6 +1138,24 @@ impl ObservedDevSession {
     pub fn https_active(&self) -> bool {
         self.record.https_active
     }
+
+    /// The launch details, absent from records of older CLIs.
+    #[inline]
+    pub fn launch(&self) -> Option<&DevSessionLaunch> {
+        self.record.launch.as_ref()
+    }
+
+    /// The process identity the LPM owner had when it published the record.
+    #[inline]
+    pub fn lpm_identity(&self) -> Option<&ProcessIdentity> {
+        self.record.lpm_identity.as_ref()
+    }
+
+    /// The process identity the server had when it was published.
+    #[inline]
+    pub fn owner_identity(&self) -> Option<&ProcessIdentity> {
+        self.record.owner_identity.as_ref()
+    }
 }
 
 /// A read-only snapshot of the sessions directory.
@@ -581,6 +1173,8 @@ pub struct DevSessionObservation {
     left_aside: Vec<(PathBuf, Vec<PathBuf>)>,
     /// Copies an interrupted prune left of names published since.
     superseded: Vec<PathBuf>,
+    /// Staged records no launch is going to publish.
+    abandoned: Vec<PathBuf>,
     skipped: Vec<SkippedRecordReason>,
     truncated: bool,
     unreadable_entries: usize,
@@ -591,6 +1185,9 @@ pub struct DevSessionObservation {
 struct StaleRecord {
     path: PathBuf,
     bytes: Vec<u8>,
+    /// For another host's record, how long it has to stand unrefreshed to
+    /// be stale: its launch may have refreshed it since the scan.
+    expiry: Option<std::time::Duration>,
 }
 
 impl DevSessionObservation {
@@ -645,7 +1242,11 @@ impl DevSessionObservation {
         let Some(directory) = self.directory.as_ref() else {
             return 0;
         };
-        if self.stale.is_empty() && self.left_aside.is_empty() && self.superseded.is_empty() {
+        if self.stale.is_empty()
+            && self.left_aside.is_empty()
+            && self.superseded.is_empty()
+            && self.abandoned.is_empty()
+        {
             return 0;
         }
         // Opened without creating folders, so a home moved since the scan
@@ -666,9 +1267,24 @@ impl DevSessionObservation {
         if !self.left_aside.is_empty() {
             self.recover_left_aside(directory);
         }
+        for staged in &self.abandoned {
+            let _ = std::fs::remove_file(staged);
+        }
         self.stale
             .iter()
-            .filter(|stale| remove_record_if_unchanged(&stale.path, &stale.bytes))
+            .filter(|stale| {
+                remove_record_if_unchanged_with(
+                    &stale.path,
+                    &stale.bytes,
+                    || {},
+                    |aside| {
+                        stale
+                            .expiry
+                            .is_none_or(|expiry| unrefreshed_for(aside, expiry))
+                    },
+                    put_back,
+                )
+            })
             .count()
     }
 }
@@ -799,6 +1415,8 @@ struct ReadRecord {
 enum OwnerLiveness {
     Alive,
     Exited,
+    /// Another host's record left unrefreshed for longer than this.
+    Expired(std::time::Duration),
     Unknown,
 }
 
@@ -839,6 +1457,15 @@ fn observe_sessions_with(
                     moved_at_ms,
                     entry.path(),
                 ));
+            } else if is_staged_record_name(&name)
+                && entry
+                    .metadata()
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok())
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age >= STAGED_RECORD_EXPIRY)
+            {
+                observation.abandoned.push(entry.path());
             }
             continue;
         }
@@ -914,10 +1541,16 @@ fn observe_sessions_with(
 
     let mut live = Vec::with_capacity(records.len());
     for read in records {
-        match lpm_process_liveness(&read.record, &identities, system) {
+        match lpm_process_liveness(&read.record, &read.path, &identities, system) {
             OwnerLiveness::Exited => observation.stale.push(StaleRecord {
                 path: read.path,
                 bytes: read.bytes,
+                expiry: None,
+            }),
+            OwnerLiveness::Expired(expiry) => observation.stale.push(StaleRecord {
+                path: read.path,
+                bytes: read.bytes,
+                expiry: Some(expiry),
             }),
             OwnerLiveness::Alive => live.push((read.record, true)),
             OwnerLiveness::Unknown => live.push((read.record, false)),
@@ -968,24 +1601,61 @@ fn observe_sessions_with(
 
 /// Staging and atomic-write temporaries start with a dot; published records
 /// are visible `.json` files.
+/// `.<record>-<random>.next`, a record staged before its publication.
+fn is_staged_record_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    name.starts_with(b".") && name.ends_with(b".next")
+}
+
 fn is_published_record_name(name: &std::ffi::OsStr) -> bool {
     let name = name.as_encoded_bytes();
     !name.starts_with(b".") && name.ends_with(b".json")
 }
 
+fn expired_after(path: &Path, expiry: std::time::Duration) -> OwnerLiveness {
+    if unrefreshed_for(path, expiry) {
+        OwnerLiveness::Expired(expiry)
+    } else {
+        OwnerLiveness::Unknown
+    }
+}
+
 fn lpm_process_liveness(
     record: &PersistedDevSession,
+    path: &Path,
     identities: &HashMap<u32, ProcessIdentity>,
     system: &dyn SystemProbe,
 ) -> OwnerLiveness {
     let pid = record.session.lpm_pid;
-    if record.origin() != RecordOrigin::Here {
-        // Its process IDs mean nothing here, or may not.
-        return OwnerLiveness::Unknown;
+    match record.origin() {
+        RecordOrigin::Here => {}
+        // Another machine, or another PID namespace sharing this LPM home:
+        // its process IDs mean nothing here, only whether its launch still
+        // refreshes the record.
+        RecordOrigin::Elsewhere if record.host.is_some() => {
+            return expired_after(path, FOREIGN_RECORD_EXPIRY);
+        }
+        // An older CLI on another platform never refreshes its record, so
+        // only a long age retires a dead one.
+        RecordOrigin::Elsewhere => {
+            return expired_after(path, OLDER_FOREIGN_RECORD_EXPIRY);
+        }
+        // Without its own marker this process can't place a marked record.
+        RecordOrigin::Unknown => return OwnerLiveness::Unknown,
     }
     match (record.lpm_identity.as_ref(), identities.get(&pid)) {
         (Some(recorded), Some(current)) if recorded == current => OwnerLiveness::Alive,
         (Some(_), Some(_)) => OwnerLiveness::Exited,
+        // A record with no identity and no launch details comes from a CLI
+        // from before process identities, which every CLI since prunes: its
+        // PID may long since name an unrelated process.
+        (None, _)
+            if record.owner_identity.is_none()
+                && record.launch.is_none()
+                && !record.unreadable_launch =>
+        {
+            OwnerLiveness::Exited
+        }
         _ if system.liveness(pid) == Some(false) => OwnerLiveness::Exited,
         _ => OwnerLiveness::Unknown,
     }
@@ -1213,8 +1883,18 @@ fn windows_machine_guid() -> Option<String> {
     (!guid.is_empty()).then(|| guid.to_owned())
 }
 
+#[cfg(test)]
 fn remove_record_if_unchanged(path: &Path, expected: &[u8]) -> bool {
-    remove_record_if_unchanged_with(path, expected, || {}, put_back)
+    remove_record_if_unchanged_with(path, expected, || {}, |_| true, put_back)
+}
+
+/// Whether the file at `path` went unmodified for at least `age`.
+fn unrefreshed_for(path: &Path, age: std::time::Duration) -> bool {
+    std::fs::symlink_metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|elapsed| elapsed >= age)
 }
 
 /// Moves the record aside atomically before comparing it, so a record
@@ -1226,6 +1906,7 @@ fn remove_record_if_unchanged_with(
     path: &Path,
     expected: &[u8],
     racing: impl FnOnce(),
+    still_stale: impl FnOnce(&Path) -> bool,
     restore: impl FnOnce(&Path, &Path) -> bool,
 ) -> bool {
     let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
@@ -1236,7 +1917,8 @@ fn remove_record_if_unchanged_with(
         return false;
     }
     racing();
-    let unchanged = read_record_bytes(&aside).is_ok_and(|moved| moved == expected);
+    let unchanged =
+        read_record_bytes(&aside).is_ok_and(|moved| moved == expected) && still_stale(&aside);
     if unchanged || restore(&aside, path) {
         let _ = std::fs::remove_file(&aside);
     }
@@ -1295,8 +1977,11 @@ fn put_back_with(
 }
 
 fn unix_time_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    ms_since_epoch(std::time::SystemTime::now())
+}
+
+fn ms_since_epoch(at: std::time::SystemTime) -> u64 {
+    at.duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         })
@@ -1341,19 +2026,14 @@ fn set_private_directory_permissions(_path: &Path) -> Result<(), LpmError> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn set_private_file_permissions(path: &Path) -> Result<(), LpmError> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches the Unix implementation, which sets the file mode"
-)]
-fn set_private_file_permissions(_path: &Path) -> Result<(), LpmError> {
+/// Replaces `path` with a record only its owner can open from the moment
+/// the file exists.
+fn write_private_record(path: &Path, bytes: &[u8]) -> Result<(), LpmError> {
+    lpm_common::write_file_atomic_with_options(
+        path,
+        bytes,
+        lpm_common::AtomicWriteOptions::new().owner_only(),
+    )?;
     Ok(())
 }
 
@@ -1379,7 +2059,428 @@ mod tests {
             owner_identity: Some(process_identity("owner-20")),
             https_active: true,
             host: None,
+            launch: None,
+            unreadable_launch: false,
         }
+    }
+
+    fn sample_launch() -> DevSessionLaunch {
+        let identity = DevLaunchIdentity::new();
+        identity.next(DevLaunchDetails {
+            preview: Some(PreviewUrl {
+                scheme: LocalScheme::Https,
+                host: "localhost".to_string(),
+                port: 9443,
+                base_path: "/".to_string(),
+            }),
+            proxy_hosts: vec!["shop.localhost".to_string()],
+            network: Some(NetworkExposure {
+                scheme: LocalScheme::Https,
+                port: 9443,
+            }),
+            tunnel: Some(TunnelExposure {
+                domain: Some("shop.lpm.fyi".to_string()),
+                access: TunnelAccess::Protected,
+            }),
+            environment: Some("development".to_string()),
+            task_cache: Some(TaskCachePolicy {
+                cacheable_tasks: true,
+                remote: RemoteTaskCachePolicy::Remote {
+                    provider: "lpm".to_string(),
+                    origin: Some("https://lpm.dev".to_string()),
+                    team: None,
+                    read_only: false,
+                },
+            }),
+            ..DevLaunchDetails::new(ReadinessEvidence::ReadinessCheck)
+        })
+    }
+
+    #[test]
+    fn launch_details_round_trip_with_the_record() {
+        let mut record = persisted_session();
+        record.launch = Some(sample_launch());
+
+        let decoded: PersistedDevSession =
+            serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
+
+        assert_eq!(decoded, record);
+    }
+
+    #[test]
+    fn a_record_without_launch_details_reads_as_an_older_cli_wrote_it() {
+        let mut value = serde_json::to_value(persisted_session()).unwrap();
+        assert!(value.get("launch").is_none());
+        value.as_object_mut().unwrap().remove("launch");
+
+        let decoded: PersistedDevSession = serde_json::from_value(value).unwrap();
+
+        assert_eq!(decoded.launch, None);
+    }
+
+    #[test]
+    fn launch_details_without_a_readable_id_leave_the_endpoint_readable() {
+        let mut record = persisted_session();
+        record.launch = Some(sample_launch());
+        let mut value = serde_json::to_value(&record).unwrap();
+        value["launch"]["sessionId"] = serde_json::json!("not-a-session-id");
+
+        let decoded: PersistedDevSession = serde_json::from_value(value).unwrap();
+
+        assert_eq!(decoded.launch, None);
+        assert_eq!(decoded.session, record.session);
+    }
+
+    #[test]
+    fn one_detail_a_newer_cli_shaped_differently_drops_only_itself() {
+        let mut record = persisted_session();
+        record.launch = Some(sample_launch());
+        let mut value = serde_json::to_value(&record).unwrap();
+        value["launch"]["readiness"] = serde_json::json!("probe_from_the_future");
+        value["launch"]["tunnel"]["access"] = serde_json::json!("expiring");
+        value["launch"]["network"] = serde_json::json!({"interfaces": ["en0"]});
+        value["launch"]["taskCache"]["remote"] = serde_json::json!({"mode": "tiered"});
+
+        let decoded: PersistedDevSession = serde_json::from_value(value).unwrap();
+        let launch = decoded.launch.expect("the launch was dropped whole");
+        let expected = sample_launch();
+
+        assert_eq!(launch.readiness, ReadinessEvidence::Unknown);
+        assert_eq!(launch.tunnel.unwrap().access, TunnelAccess::Unknown);
+        assert_eq!(launch.network, None);
+        assert_eq!(
+            launch.task_cache.unwrap().remote,
+            RemoteTaskCachePolicy::Unknown
+        );
+        assert_eq!(launch.preview, expected.preview);
+        assert_eq!(launch.environment, expected.environment);
+    }
+
+    #[test]
+    fn readiness_and_times_a_newer_cli_shaped_differently_drop_only_themselves() {
+        let mut record = persisted_session();
+        let written = sample_launch();
+        record.launch = Some(written.clone());
+        let mut value = serde_json::to_value(&record).unwrap();
+        value["launch"]["readiness"] = serde_json::json!({"kind": "listener", "port": 5173});
+        value["launch"]["startedAtMs"] = serde_json::json!("2026-12-15T10:00:00Z");
+        value["launch"].as_object_mut().unwrap().remove("readyAtMs");
+
+        let decoded: PersistedDevSession = serde_json::from_value(value).unwrap();
+        let launch = decoded.launch.expect("the launch was dropped whole");
+
+        assert_eq!(launch.session_id, written.session_id);
+        assert_eq!(launch.readiness, ReadinessEvidence::Unknown);
+        assert_eq!(launch.started_at_ms, None);
+        assert_eq!(
+            launch.ready_at_ms, None,
+            "a missing readiness time read as the start of the epoch"
+        );
+    }
+
+    #[test]
+    fn a_tunnel_whose_domain_or_access_this_cli_cannot_read_is_still_a_tunnel() {
+        let mut record = persisted_session();
+        record.launch = Some(sample_launch());
+        let mut value = serde_json::to_value(&record).unwrap();
+        value["launch"]["tunnel"] = serde_json::json!({"domain": null, "access": "public"});
+
+        let decoded: PersistedDevSession = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            decoded.launch.unwrap().tunnel,
+            Some(TunnelExposure {
+                domain: None,
+                access: TunnelAccess::Public,
+            })
+        );
+
+        value["launch"]["tunnel"] =
+            serde_json::json!({"domain": "docs.lpm.fyi", "access": {"mode": "sso"}});
+        let decoded: PersistedDevSession = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            decoded.launch.unwrap().tunnel,
+            Some(TunnelExposure {
+                domain: Some("docs.lpm.fyi".to_string()),
+                access: TunnelAccess::Unknown,
+            })
+        );
+    }
+
+    #[test]
+    fn a_tunnel_a_newer_cli_wrote_in_another_shape_is_still_a_tunnel() {
+        let mut record = persisted_session();
+        record.launch = Some(sample_launch());
+        let mut value = serde_json::to_value(&record).unwrap();
+        let unknown = Some(TunnelExposure {
+            domain: None,
+            access: TunnelAccess::Unknown,
+        });
+
+        for tunnel in [
+            serde_json::json!([{"domain": "docs.lpm.fyi"}, {"domain": "api.lpm.fyi"}]),
+            serde_json::json!("docs.lpm.fyi"),
+            serde_json::json!(true),
+        ] {
+            value["launch"]["tunnel"] = tunnel.clone();
+            let decoded: PersistedDevSession = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(decoded.launch.unwrap().tunnel, unknown, "{tunnel}");
+        }
+
+        value["launch"]["tunnel"] = serde_json::Value::Null;
+        let decoded: PersistedDevSession = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.launch.unwrap().tunnel, None);
+    }
+
+    #[test]
+    fn a_lease_restores_its_record_after_an_older_copy_took_its_place() {
+        let (temp, root) = temp_root();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut lease = PreparedDevSession::prepare_in(
+            &root,
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: Some(42),
+                owner_identity: None,
+                service: None,
+                https_active: false,
+            },
+            Some(sample_launch()),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+        let older = std::fs::read(&lease.path).unwrap();
+        let mut next = sample_launch();
+        next.generation += 1;
+        lease.republish(next).unwrap();
+        let current = std::fs::read(&lease.path).unwrap();
+        std::fs::write(&lease.path, &older).unwrap();
+
+        assert!(lease.refresh().unwrap());
+
+        assert_eq!(std::fs::read(&lease.path).unwrap(), current);
+    }
+
+    #[test]
+    fn a_lease_restores_its_record_after_another_cli_deleted_it() {
+        let (temp, root) = temp_root();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let lease = PreparedDevSession::prepare_in(
+            &root,
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: Some(42),
+                owner_identity: None,
+                service: None,
+                https_active: false,
+            },
+            Some(sample_launch()),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+        let published = std::fs::read(&lease.path).unwrap();
+
+        assert!(!lease.refresh().unwrap());
+        std::fs::remove_file(&lease.path).unwrap();
+        assert!(lease.refresh().unwrap());
+
+        assert_eq!(std::fs::read(&lease.path).unwrap(), published);
+        let path = lease.path.clone();
+        drop(lease);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_older_cli_reads_the_endpoint_of_a_record_with_launch_details() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OlderPersistedDevSession {
+            #[serde(flatten)]
+            session: ActiveDevSession,
+            #[serde(default)]
+            https_active: bool,
+        }
+        let mut record = persisted_session();
+        record.launch = Some(sample_launch());
+
+        let older: OlderPersistedDevSession =
+            serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
+
+        assert_eq!(older.session, record.session);
+        assert!(older.https_active);
+    }
+
+    #[test]
+    fn a_launch_is_ready_from_when_readiness_was_seen_not_when_it_was_published() {
+        let identity = DevLaunchIdentity::new();
+        let seen = std::time::SystemTime::now() - std::time::Duration::from_secs(90);
+        let launch = identity.next(DevLaunchDetails {
+            ready_at: Some(seen),
+            ..DevLaunchDetails::new(ReadinessEvidence::Listener)
+        });
+        let seen_ms = seen
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert_eq!(launch.ready_at_ms, Some(seen_ms));
+
+        let later = identity.next(DevLaunchDetails {
+            ready_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
+            ..DevLaunchDetails::new(ReadinessEvidence::Listener)
+        });
+        assert!(
+            later
+                .ready_at_ms
+                .is_some_and(|ready| ready <= unix_time_ms()),
+            "a readiness time in the future was published"
+        );
+    }
+
+    #[test]
+    fn launch_generations_increase_under_one_session_id() {
+        let identity = DevLaunchIdentity::new();
+
+        let first = identity.next(DevLaunchDetails::new(ReadinessEvidence::Listener));
+        let second = identity.next(DevLaunchDetails::new(ReadinessEvidence::Listener));
+
+        assert_eq!(first.session_id, second.session_id);
+        assert_eq!((first.generation, second.generation), (1, 2));
+        assert_eq!(first.started_at_ms, second.started_at_ms);
+        assert_ne!(DevLaunchIdentity::new().id(), identity.id());
+    }
+
+    #[test]
+    fn a_tunnel_update_keeps_when_the_server_became_ready() {
+        let identity = DevLaunchIdentity::new();
+        let ready = identity.next(DevLaunchDetails::new(ReadinessEvidence::Listener));
+        let tunnel = TunnelExposure {
+            domain: Some("demo.lpm.fyi".to_string()),
+            access: TunnelAccess::Public,
+        };
+
+        let updated = identity.with_tunnel(&ready, Some(tunnel.clone()));
+
+        assert_eq!(updated.ready_at_ms, ready.ready_at_ms);
+        assert_eq!(updated.generation, ready.generation + 1);
+        assert_eq!(updated.tunnel, Some(tunnel));
+        assert_eq!(updated.preview, ready.preview);
+    }
+
+    #[test]
+    fn a_republish_whose_directory_sync_fails_restores_the_previous_record() {
+        let (temp, root) = temp_root();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let identity = DevLaunchIdentity::new();
+        let first = identity.next(DevLaunchDetails::new(ReadinessEvidence::Listener));
+        let mut lease = PreparedDevSession::prepare_in(
+            &root,
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: Some(42),
+                owner_identity: None,
+                service: None,
+                https_active: false,
+            },
+            Some(first.clone()),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+        let before = std::fs::read(&lease.path).unwrap();
+        let tunnel = TunnelExposure {
+            domain: Some("demo.lpm.fyi".to_string()),
+            access: TunnelAccess::Public,
+        };
+
+        let result = lease
+            .republish_with_directory_sync(identity.with_tunnel(&first, Some(tunnel)), |_| {
+                Err(std::io::Error::other("injected sync failure"))
+            });
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&lease.path).unwrap(), before);
+        assert_eq!(lease.launch(), Some(&first));
+        let path = lease.path.clone();
+        drop(lease);
+        assert!(
+            !path.exists(),
+            "the lease lost track of its record after a failed republish"
+        );
+    }
+
+    #[test]
+    fn a_session_id_is_32_lowercase_hex_digits() {
+        let id = DevSessionId::generate();
+        assert_eq!(id.as_str().len(), 32);
+        assert!(DevSessionId::try_from(id.as_str().to_string()).is_ok());
+        assert!(DevSessionId::try_from("ABCDEF0123456789abcdef0123456789".to_string()).is_err());
+        assert!(DevSessionId::try_from("../../etc/passwd".to_string()).is_err());
+        assert!(DevSessionId::try_from(String::new()).is_err());
+    }
+
+    #[test]
+    fn republishing_replaces_the_launch_details_and_keeps_the_endpoint() {
+        let (temp, root) = temp_root();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let identity = DevLaunchIdentity::new();
+        let mut lease = PreparedDevSession::prepare_in(
+            &root,
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: Some(42),
+                owner_identity: None,
+                service: None,
+                https_active: false,
+            },
+            Some(identity.next(DevLaunchDetails::new(ReadinessEvidence::Listener))),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+        let mut details = DevLaunchDetails::new(ReadinessEvidence::Listener);
+        details.tunnel = Some(TunnelExposure {
+            domain: Some("demo.lpm.fyi".to_string()),
+            access: TunnelAccess::Public,
+        });
+
+        lease.republish(identity.next(details)).unwrap();
+
+        let (_, record) = read_session_record(&lease.path).unwrap();
+        let launch = record.launch.unwrap();
+        assert_eq!(launch.generation, 2);
+        assert_eq!(launch.tunnel.unwrap().access, TunnelAccess::Public);
+        assert_eq!(record.session.target.port, 5173);
+        let staged: Vec<_> = std::fs::read_dir(root.dev_sessions_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| !is_published_record_name(&entry.file_name()))
+            .collect();
+        assert!(staged.is_empty(), "republishing left a staged file behind");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&lease.path).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "a republished record is not its owner's alone"
+            );
+        }
+        let path = lease.path.clone();
+        drop(lease);
+        assert!(
+            !path.exists(),
+            "the lease kept a republished record on drop"
+        );
     }
 
     fn persisted_session_listener() -> crate::ports::ListeningPort {
@@ -1399,24 +2500,77 @@ mod tests {
     }
 
     #[test]
-    fn legacy_session_without_process_identities_is_unverified_and_kept() {
+    fn a_record_from_before_process_identities_is_pruned() {
         let (_temp, root) = temp_root();
         let mut record = persisted_session();
         record.lpm_identity = None;
         record.owner_identity = None;
         let path = write_record(&root, "10-a.json", &record);
 
-        let active = discover_active_sessions_with(&root, &FakeSystem::healthy())
-            .unwrap()
-            .sessions;
+        let active = discover_active_sessions_with(&root, &FakeSystem::healthy()).unwrap();
+
+        assert!(active.sessions.is_empty());
+        assert!(
+            !path.exists(),
+            "a record no CLI since process identities keeps was kept"
+        );
+    }
+
+    #[test]
+    fn an_older_cli_s_record_that_names_only_its_server_is_kept_while_it_runs() {
+        let (_temp, root) = temp_root();
+        let mut record = persisted_session();
+        record.lpm_identity = None;
+        let path = write_record(&root, "10-a.json", &record);
+
+        let observation = observe_sessions_with(&root, &FakeSystem::healthy()).unwrap();
+        observation.prune_stale_records();
+
+        assert_eq!(observation.stale_records(), 0);
+        assert!(
+            path.is_file(),
+            "a live session whose CLI couldn't read its own identity was taken for one from before identities"
+        );
+    }
+
+    #[test]
+    fn a_current_record_whose_identity_could_not_be_read_is_unverified_and_kept() {
+        let (_temp, root) = temp_root();
+        let mut record = persisted_session();
+        record.lpm_identity = None;
+        record.launch = Some(sample_launch());
+        let path = write_record(&root, "10-a.json", &record);
+
         let observation = observe_sessions_with(&root, &FakeSystem::healthy()).unwrap();
 
-        assert!(active.is_empty());
-        assert!(path.is_file());
         assert_eq!(
             observation.sessions()[0].state(),
             DevSessionState::Unverified
         );
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn a_record_with_launch_details_this_cli_cannot_read_is_never_taken_for_a_legacy_one() {
+        let (_temp, root) = temp_root();
+        let mut record = persisted_session();
+        record.lpm_identity = None;
+        record.launch = Some(sample_launch());
+        let mut value = serde_json::to_value(&record).unwrap();
+        value["launch"]["sessionId"] = serde_json::json!({"v2": "a-future-id"});
+        let path = root.dev_sessions_dir().join("10-a.json");
+        std::fs::create_dir_all(root.dev_sessions_dir()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+        let observation = observe_sessions_with(&root, &FakeSystem::healthy()).unwrap();
+        observation.prune_stale_records();
+
+        assert_eq!(observation.stale_records(), 0);
+        assert_eq!(
+            observation.sessions()[0].state(),
+            DevSessionState::Unverified
+        );
+        assert!(path.is_file(), "a live newer session's record was pruned");
     }
 
     #[test]
@@ -1475,12 +2629,15 @@ mod tests {
 
         let lease = PreparedDevSession::prepare_in(
             &root,
-            &project,
-            LocalTarget::loopback(LocalScheme::Http, 5173),
-            Some(42),
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: Some(42),
+                owner_identity: None,
+                service: None,
+                https_active: false,
+            },
             None,
-            None,
-            false,
         )
         .unwrap()
         .commit()
@@ -1501,12 +2658,15 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let old = PreparedDevSession::prepare_in(
             &root,
-            &project,
-            LocalTarget::loopback(LocalScheme::Http, 5173),
-            Some(42),
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: Some(42),
+                owner_identity: None,
+                service: Some("web".into()),
+                https_active: false,
+            },
             None,
-            Some("web".into()),
-            false,
         )
         .unwrap()
         .commit()
@@ -1514,12 +2674,15 @@ mod tests {
 
         let new = PreparedDevSession::prepare_in(
             &root,
-            &project,
-            LocalTarget::loopback(LocalScheme::Http, 6173),
-            Some(43),
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 6173),
+                owner_pid: Some(43),
+                owner_identity: None,
+                service: Some("web".into()),
+                https_active: false,
+            },
             None,
-            Some("web".into()),
-            false,
         )
         .unwrap()
         .commit()
@@ -1555,12 +2718,15 @@ mod tests {
         let pid = std::process::id();
         let prepared = PreparedDevSession::prepare_in(
             root,
-            project,
-            LocalTarget::loopback(LocalScheme::Http, port),
-            Some(pid),
-            ports::process_identity_for_pid(pid),
+            DevSessionEndpoint {
+                project_dir: project,
+                target: LocalTarget::loopback(LocalScheme::Http, port),
+                owner_pid: Some(pid),
+                owner_identity: ports::process_identity_for_pid(pid),
+                service: None,
+                https_active,
+            },
             None,
-            https_active,
         )
         .unwrap();
         (listener, prepared)
@@ -2200,7 +3366,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_another_machine_published_is_never_pruned_here() {
+    fn a_record_another_machine_keeps_refreshing_is_never_pruned_here() {
         let (_temp, root) = temp_root();
         let mut record = persisted_session();
         record.host = Some("macos:another-machine".to_string());
@@ -2222,6 +3388,193 @@ mod tests {
         assert!(path.is_file(), "a record from another machine was pruned");
     }
 
+    fn set_age(path: &Path, age: std::time::Duration) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_record_another_host_stopped_refreshing_long_ago_is_pruned() {
+        let (_temp, root) = temp_root();
+        let mut record = persisted_session();
+        record.host = Some("linux:machine:pid:[4026532999]".to_string());
+        let path = write_record(&root, "10-a.json", &record);
+        set_age(
+            &path,
+            FOREIGN_RECORD_EXPIRY + std::time::Duration::from_secs(60),
+        );
+        let system = FakeSystem {
+            identities: HashMap::new(),
+            running: HashSet::new(),
+            ..FakeSystem::healthy()
+        };
+
+        let discovered = discover_active_sessions_with(&root, &system).unwrap();
+
+        assert!(
+            discovered.complete,
+            "a container gone for good kept discovery incomplete"
+        );
+        assert!(
+            !path.exists(),
+            "the record of a container gone for good stayed"
+        );
+    }
+
+    #[test]
+    fn another_host_s_record_refreshed_after_the_scan_is_not_pruned() {
+        let (_temp, root) = temp_root();
+        let mut record = persisted_session();
+        record.host = Some("linux:machine:pid:[4026532999]".to_string());
+        let path = write_record(&root, "10-a.json", &record);
+        set_age(
+            &path,
+            FOREIGN_RECORD_EXPIRY + std::time::Duration::from_secs(60),
+        );
+        let system = FakeSystem {
+            identities: HashMap::new(),
+            running: HashSet::new(),
+            ..FakeSystem::healthy()
+        };
+        let observation = observe_sessions_with(&root, &system).unwrap();
+        assert_eq!(observation.stale_records(), 1);
+
+        set_age(&path, std::time::Duration::ZERO);
+
+        assert_eq!(observation.prune_stale_records(), 0);
+        assert!(
+            path.is_file(),
+            "a record its launch had just refreshed was pruned"
+        );
+    }
+
+    #[test]
+    fn refreshing_puts_the_record_back_in_a_records_folder_that_went_away() {
+        let (temp, root) = temp_root();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let lease = PreparedDevSession::prepare_in(
+            &root,
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: Some(42),
+                owner_identity: None,
+                service: None,
+                https_active: false,
+            },
+            Some(sample_launch()),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+        let published = std::fs::read(&lease.path).unwrap();
+        std::fs::rename(root.dev_sessions_dir(), temp.path().join("moved")).unwrap();
+
+        assert!(lease.refresh().unwrap());
+
+        assert_eq!(std::fs::read(&lease.path).unwrap(), published);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(root.dev_sessions_dir())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn refreshing_never_recreates_an_lpm_home_that_went_away() {
+        let (temp, root) = temp_root();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let lease = PreparedDevSession::prepare_in(
+            &root,
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: Some(42),
+                owner_identity: None,
+                service: None,
+                https_active: false,
+            },
+            Some(sample_launch()),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+        let home = root.dev_sessions_dir().parent().unwrap().to_path_buf();
+        std::fs::rename(&home, temp.path().join("moved-home")).unwrap();
+
+        assert!(lease.refresh().is_err());
+
+        assert!(!home.exists(), "a refresh rebuilt part of a moved LPM home");
+    }
+
+    #[test]
+    fn refreshing_an_unchanged_record_renews_its_time_without_rewriting_it() {
+        let (temp, root) = temp_root();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let lease = PreparedDevSession::prepare_in(
+            &root,
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: Some(42),
+                owner_identity: None,
+                service: None,
+                https_active: false,
+            },
+            Some(sample_launch()),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+        set_age(&lease.path, std::time::Duration::from_secs(3600));
+
+        assert!(!lease.refresh().unwrap());
+
+        let age = std::fs::metadata(&lease.path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap_or_default();
+        assert!(age < std::time::Duration::from_secs(60), "{age:?}");
+    }
+
+    #[test]
+    fn a_record_staged_long_ago_and_never_published_is_swept() {
+        let (_temp, root) = temp_root();
+        let directory = root.dev_sessions_dir();
+        std::fs::create_dir_all(&directory).unwrap();
+        let abandoned = directory.join(".10-a.json-1.next");
+        let in_flight = directory.join(".11-b.json-2.next");
+        std::fs::write(&abandoned, b"{}").unwrap();
+        std::fs::write(&in_flight, b"{}").unwrap();
+        set_age(
+            &abandoned,
+            STAGED_RECORD_EXPIRY + std::time::Duration::from_secs(60),
+        );
+
+        observe_sessions_with(&root, &FakeSystem::healthy())
+            .unwrap()
+            .prune_stale_records();
+
+        assert!(!abandoned.exists());
+        assert!(
+            in_flight.exists(),
+            "a record still being published was swept"
+        );
+    }
+
     /// An identity only another platform's CLI writes.
     fn another_platform_identity() -> ProcessIdentity {
         process_identity(if cfg!(target_os = "linux") {
@@ -2232,12 +3585,17 @@ mod tests {
     }
 
     #[test]
-    fn a_record_an_older_cli_wrote_on_another_platform_is_never_pruned_here() {
+    fn a_record_an_older_cli_wrote_on_another_platform_is_kept_for_a_day() {
         let (_temp, root) = temp_root();
         let mut record = persisted_session();
         record.lpm_identity = Some(another_platform_identity());
         record.owner_identity = Some(another_platform_identity());
         let path = write_record(&root, "10-a.json", &record);
+        // An older CLI never refreshes its record.
+        set_age(
+            &path,
+            FOREIGN_RECORD_EXPIRY + std::time::Duration::from_secs(60),
+        );
         let system = FakeSystem {
             identities: HashMap::new(),
             running: HashSet::new(),
@@ -2256,6 +3614,47 @@ mod tests {
         assert!(
             discovered.complete,
             "another platform's session made the choice here uncertain"
+        );
+
+        // It never refreshes its record, so after a day a dead one can't
+        // keep blocking `lpm cert` here.
+        set_age(
+            &path,
+            OLDER_FOREIGN_RECORD_EXPIRY + std::time::Duration::from_secs(60),
+        );
+        discover_active_sessions_with(&root, &system).unwrap();
+        assert!(
+            !path.exists(),
+            "a day-old record no system refreshes stayed"
+        );
+    }
+
+    #[test]
+    fn a_day_old_record_written_again_before_the_prune_is_judged_by_its_own_expiry() {
+        let (_temp, root) = temp_root();
+        let mut record = persisted_session();
+        record.lpm_identity = Some(another_platform_identity());
+        let path = write_record(&root, "10-a.json", &record);
+        set_age(
+            &path,
+            OLDER_FOREIGN_RECORD_EXPIRY + std::time::Duration::from_secs(60),
+        );
+        let system = FakeSystem {
+            identities: HashMap::new(),
+            running: HashSet::new(),
+            ..FakeSystem::healthy()
+        };
+        let observation = observe_sessions_with(&root, &system).unwrap();
+        assert_eq!(observation.stale_records(), 1);
+
+        // Younger than a day, though older than another host's refresh
+        // window: the record still stands.
+        set_age(&path, std::time::Duration::from_secs(60 * 60));
+
+        assert_eq!(observation.prune_stale_records(), 0);
+        assert!(
+            path.is_file(),
+            "a record younger than its expiry was pruned by a shorter one"
         );
     }
 
@@ -2313,12 +3712,15 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let lease = PreparedDevSession::prepare_in(
             &root,
-            &project,
-            LocalTarget::loopback(LocalScheme::Http, 5173),
-            Some(42),
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: Some(42),
+                owner_identity: None,
+                service: None,
+                https_active: false,
+            },
             None,
-            None,
-            false,
         )
         .unwrap()
         .commit()
@@ -2438,6 +3840,7 @@ mod tests {
             &path,
             &stale_bytes,
             || std::fs::write(&path, &replacement_bytes).unwrap(),
+            |_| true,
             put_back,
         );
 
@@ -2546,7 +3949,8 @@ mod tests {
         let replacement_bytes = serde_json::to_vec(&replacement).unwrap();
         std::fs::write(&path, &replacement_bytes).unwrap();
 
-        let removed = remove_record_if_unchanged_with(&path, &stale_bytes, || {}, |_, _| false);
+        let removed =
+            remove_record_if_unchanged_with(&path, &stale_bytes, || {}, |_| true, |_, _| false);
 
         assert!(!removed);
         let aside: Vec<_> = std::fs::read_dir(root.dev_sessions_dir())
@@ -2933,12 +4337,15 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let prepared = PreparedDevSession::prepare_in(
             &root,
-            &project,
-            LocalTarget::loopback(LocalScheme::Http, 5173),
-            Some(42),
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: Some(42),
+                owner_identity: None,
+                service: Some("web".into()),
+                https_active: false,
+            },
             None,
-            Some("web".into()),
-            false,
         )
         .unwrap();
 
@@ -2957,12 +4364,15 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let old = PreparedDevSession::prepare_in(
             &root,
-            &project,
-            LocalTarget::loopback(LocalScheme::Http, 5173),
-            Some(42),
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: Some(42),
+                owner_identity: None,
+                service: Some("web".into()),
+                https_active: false,
+            },
             None,
-            Some("web".into()),
-            false,
         )
         .unwrap()
         .commit()
@@ -2970,12 +4380,15 @@ mod tests {
         let old_bytes = old.record_bytes.clone();
         let new = PreparedDevSession::prepare_in(
             &root,
-            &project,
-            LocalTarget::loopback(LocalScheme::Http, 6173),
-            Some(43),
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 6173),
+                owner_pid: Some(43),
+                owner_identity: None,
+                service: Some("web".into()),
+                https_active: false,
+            },
             None,
-            Some("web".into()),
-            false,
         )
         .unwrap();
 
@@ -2998,12 +4411,15 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let old = PreparedDevSession::prepare_in(
             &root,
-            &project,
-            LocalTarget::loopback(LocalScheme::Http, 5173),
-            Some(42),
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: Some(42),
+                owner_identity: None,
+                service: Some("web".into()),
+                https_active: false,
+            },
             None,
-            Some("web".into()),
-            false,
         )
         .unwrap()
         .commit()
@@ -3011,12 +4427,15 @@ mod tests {
         let old_bytes = old.record_bytes.clone();
         let new = PreparedDevSession::prepare_in(
             &root,
-            &project,
-            LocalTarget::loopback(LocalScheme::Http, 6173),
-            Some(43),
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 6173),
+                owner_pid: Some(43),
+                owner_identity: None,
+                service: Some("web".into()),
+                https_active: false,
+            },
             None,
-            Some("web".into()),
-            false,
         )
         .unwrap();
 

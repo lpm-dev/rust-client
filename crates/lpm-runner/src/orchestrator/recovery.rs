@@ -47,6 +47,9 @@ struct ServiceRuntimeState {
 struct EndpointPublication<'a> {
     initial_complete: bool,
     initial_endpoints: ServiceEndpointMap,
+    /// When each service passed its readiness check, until the initial
+    /// publication.
+    ready_at: HashMap<String, std::time::SystemTime>,
     on_all_ready: Option<AllReadyCallback>,
     on_endpoint_changed: Option<&'a EndpointChangedCallback>,
 }
@@ -57,10 +60,15 @@ impl EndpointPublication<'_> {
         states: &HashMap<String, ServiceRuntimeState>,
         name: &str,
         endpoint: Option<DevEndpoint>,
+        ready_at: Instant,
     ) -> Result<(), LpmError> {
         if self.initial_complete {
             if let (Some(callback), Some(endpoint)) = (self.on_endpoint_changed, endpoint) {
-                invoke_endpoint_changed_callback(callback, endpoint)?;
+                invoke_endpoint_changed_callback(
+                    callback,
+                    endpoint,
+                    super::wall_time_of(ready_at),
+                )?;
             }
             return Ok(());
         }
@@ -70,6 +78,8 @@ impl EndpointPublication<'_> {
         } else {
             self.initial_endpoints.remove(name);
         }
+        self.ready_at
+            .insert(name.to_string(), super::wall_time_of(ready_at));
 
         if states
             .values()
@@ -82,7 +92,11 @@ impl EndpointPublication<'_> {
             });
             self.initial_complete = true;
             if let Some(callback) = self.on_all_ready.take() {
-                invoke_all_ready_callback(callback, std::mem::take(&mut self.initial_endpoints))?;
+                invoke_all_ready_callback(
+                    callback,
+                    std::mem::take(&mut self.initial_endpoints),
+                    std::mem::take(&mut self.ready_at),
+                )?;
             } else {
                 self.initial_endpoints.clear();
             }
@@ -95,9 +109,10 @@ impl EndpointPublication<'_> {
 fn invoke_endpoint_changed_callback(
     callback: &EndpointChangedCallback,
     endpoint: DevEndpoint,
+    ready_at: std::time::SystemTime,
 ) -> Result<(), LpmError> {
     std::thread::scope(
-        |scope| match scope.spawn(move || callback(endpoint)).join() {
+        |scope| match scope.spawn(move || callback(endpoint, ready_at)).join() {
             Ok(result) => result,
             Err(_) => Err(LpmError::Internal(
                 "endpoint-changed callback panicked".to_string(),
@@ -171,6 +186,11 @@ pub(super) fn supervise_services(mut context: RecoveryContext<'_>) -> Result<(),
     let mut publication = EndpointPublication {
         initial_complete: context.initial_publication_complete,
         initial_endpoints: std::mem::take(&mut context.initial_endpoints),
+        ready_at: context
+            .initial_ready
+            .iter()
+            .map(|(name, ready_at)| (name.clone(), super::wall_time_of(*ready_at)))
+            .collect(),
         on_all_ready: context.on_all_ready.take(),
         on_endpoint_changed: context.on_endpoint_changed,
     };
@@ -1017,7 +1037,7 @@ fn settle_restart_job(
                 &name,
                 ServiceStatus::Ready,
             );
-            publication.service_ready(states, &name, readiness.endpoint)?;
+            publication.service_ready(states, &name, readiness.endpoint, readiness.ready_at)?;
         }
         Err(error) => {
             if context.shutdown_state.load(Ordering::Relaxed) > 0
@@ -1190,13 +1210,14 @@ mod tests {
     #[test]
     fn restarted_endpoint_callback_runs_outside_the_orchestrator_thread() {
         let orchestrator_thread = std::thread::current().id();
-        let callback: EndpointChangedCallback = Box::new(move |_| {
+        let callback: EndpointChangedCallback = Box::new(move |_, _| {
             assert_ne!(std::thread::current().id(), orchestrator_thread);
             Ok(())
         });
         let mut publication = EndpointPublication {
             initial_complete: true,
             initial_endpoints: ServiceEndpointMap::new(),
+            ready_at: HashMap::new(),
             on_all_ready: None,
             on_endpoint_changed: Some(&callback),
         };
@@ -1208,17 +1229,58 @@ mod tests {
         };
 
         publication
-            .service_ready(&HashMap::new(), "web", Some(endpoint))
+            .service_ready(&HashMap::new(), "web", Some(endpoint), Instant::now())
             .unwrap();
+    }
+
+    #[test]
+    fn a_restarted_endpoint_reports_when_it_became_ready_not_when_it_was_published() {
+        let reported = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let callback: EndpointChangedCallback = {
+            let reported = std::sync::Arc::clone(&reported);
+            Box::new(move |_, ready_at| {
+                *reported.lock().unwrap() = Some(ready_at);
+                Ok(())
+            })
+        };
+        let mut publication = EndpointPublication {
+            initial_complete: true,
+            initial_endpoints: ServiceEndpointMap::new(),
+            ready_at: HashMap::new(),
+            on_all_ready: None,
+            on_endpoint_changed: Some(&callback),
+        };
+        let endpoint = DevEndpoint {
+            target: lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, 3000),
+            owner_pid: None,
+            owner_identity: None,
+            service: Some("web".to_string()),
+        };
+        // Ready a while before a sibling's publication let this one run.
+        let ready = Instant::now() - std::time::Duration::from_secs(5);
+
+        publication
+            .service_ready(&HashMap::new(), "web", Some(endpoint), ready)
+            .unwrap();
+
+        let reported = reported.lock().unwrap().expect("the callback did not run");
+        let age = std::time::SystemTime::now()
+            .duration_since(reported)
+            .unwrap();
+        assert!(
+            age >= std::time::Duration::from_secs(4),
+            "the endpoint reported its publication time, {age:?} ago"
+        );
     }
 
     #[test]
     fn restarted_endpoint_callback_panic_is_reported_as_an_error() {
         let callback: EndpointChangedCallback =
-            Box::new(|_| panic!("injected endpoint callback panic"));
+            Box::new(|_, _| panic!("injected endpoint callback panic"));
         let mut publication = EndpointPublication {
             initial_complete: true,
             initial_endpoints: ServiceEndpointMap::new(),
+            ready_at: HashMap::new(),
             on_all_ready: None,
             on_endpoint_changed: Some(&callback),
         };
@@ -1230,7 +1292,7 @@ mod tests {
         };
 
         let error = publication
-            .service_ready(&HashMap::new(), "web", Some(endpoint))
+            .service_ready(&HashMap::new(), "web", Some(endpoint), Instant::now())
             .unwrap_err();
 
         assert!(
@@ -1456,6 +1518,7 @@ mod tests {
         let mut publication = EndpointPublication {
             initial_complete: true,
             initial_endpoints: ServiceEndpointMap::new(),
+            ready_at: HashMap::new(),
             on_all_ready: None,
             on_endpoint_changed: None,
         };
@@ -1548,6 +1611,7 @@ mod tests {
             let mut publication = EndpointPublication {
                 initial_complete: true,
                 initial_endpoints: ServiceEndpointMap::new(),
+                ready_at: HashMap::new(),
                 on_all_ready: None,
                 on_endpoint_changed: None,
             };

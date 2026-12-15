@@ -9,8 +9,8 @@ mod upload;
 mod vercel;
 
 use answers::*;
-pub(crate) use config::remote_cache_requested;
 use config::*;
+pub(crate) use config::{remote_cache_requested, session_task_cache_policy};
 use env_policy::*;
 use github::*;
 use integrity::*;
