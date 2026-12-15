@@ -220,55 +220,71 @@ impl InjectedCopyRefresh {
         crate::workspace_discovery_cache::with_discovery(
             Arc::clone(&workspace),
             Arc::new(crate::workspace_discovery_cache::WorkspaceFreshnessCache::default()),
-            || {
-                members
-                    .into_iter()
-                    .filter_map(|(member_dir, script)| {
-                        Self::for_member(&member_dir, script, &projects)
-                    })
-                    .collect()
-            },
+            || Self::for_members(start_dir, members, &projects),
         )
     }
 
-    fn for_member(
-        project_dir: &Path,
-        script: String,
+    /// The refreshes of `members` in the workspace whose projects are
+    /// `projects`: each project's folders, and the copies each installed
+    /// project makes, are read once for all the members. A project this
+    /// command installed made its copies itself and is left out.
+    fn for_members(
+        start_dir: &Path,
+        members: Vec<(PathBuf, String)>,
         projects: &[(PathBuf, Option<String>)],
-    ) -> Option<Self> {
+    ) -> Vec<Self> {
         let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
-        let member = canonicalize(project_dir);
-        let member_name = projects
+        let folders = crate::commands::install::workspace_project_folders(start_dir);
+        let candidates: Vec<(PathBuf, Consumer, Vec<PathBuf>)> = projects
             .iter()
-            .find(|(dir, _)| canonicalize(dir) == member)?
-            .1
-            .clone()?;
-        let member_folders: Vec<PathBuf> =
-            crate::commands::install::workspace_project_folders(project_dir)
-                .into_iter()
-                .filter(|(_, package_dir)| *package_dir == member)
-                .map(|(folder, _)| folder)
-                .collect();
-        let consumers: Vec<Consumer> = projects
-            .iter()
-            .filter(|(dir, _)| canonicalize(dir) != member && dir.join("node_modules").is_dir())
             .filter(|(dir, _)| {
-                crate::commands::install::member_copy_folders(dir)
-                    .sources
-                    .iter()
-                    .any(|source| member_folders.contains(source))
+                dir.join("node_modules").is_dir()
+                    && !crate::commands::install::installed_by_this_command(dir)
             })
-            .map(|(dir, name)| Consumer {
-                dir: dir.clone(),
-                name: name.clone().unwrap_or_else(|| dir.display().to_string()),
+            .map(|(dir, name)| {
+                (
+                    canonicalize(dir),
+                    Consumer {
+                        dir: dir.clone(),
+                        name: name.clone().unwrap_or_else(|| dir.display().to_string()),
+                    },
+                    crate::commands::install::member_copy_folders(dir)
+                        .sources
+                        .clone(),
+                )
             })
+            .filter(|(_, _, sources)| !sources.is_empty())
             .collect();
-        (!consumers.is_empty()).then_some(Self {
-            script,
-            member_name,
-            member_folders,
-            consumers,
-        })
+        members
+            .into_iter()
+            .filter_map(|(member_dir, script)| {
+                let member = canonicalize(&member_dir);
+                let member_name = projects
+                    .iter()
+                    .find(|(dir, _)| canonicalize(dir) == member)?
+                    .1
+                    .clone()?;
+                let member_folders: Vec<PathBuf> = folders
+                    .iter()
+                    .filter(|(_, package_dir)| **package_dir == member)
+                    .map(|(folder, _)| folder.clone())
+                    .collect();
+                let consumers: Vec<Consumer> = candidates
+                    .iter()
+                    .filter(|(dir, _, sources)| {
+                        *dir != member
+                            && sources.iter().any(|source| member_folders.contains(source))
+                    })
+                    .map(|(_, consumer, _)| consumer.clone())
+                    .collect();
+                (!consumers.is_empty()).then_some(Self {
+                    script,
+                    member_name,
+                    member_folders,
+                    consumers,
+                })
+            })
+            .collect()
     }
 
     /// Refreshes each consumer's copies of the member by linking its
@@ -314,15 +330,15 @@ impl InjectedCopyRefresh {
             failures: Vec::new(),
         };
         let mut batches: Vec<(&Consumer, Vec<&Self>)> = Vec::new();
+        let mut batch_of: std::collections::HashMap<&Path, usize> =
+            std::collections::HashMap::new();
         for refresh in refreshes {
             for consumer in &refresh.consumers {
-                match batches
-                    .iter_mut()
-                    .find(|(batch, _)| batch.dir == consumer.dir)
-                {
-                    Some((_, members)) => members.push(refresh),
-                    None => batches.push((consumer, vec![refresh])),
-                }
+                let index = *batch_of.entry(consumer.dir.as_path()).or_insert_with(|| {
+                    batches.push((consumer, Vec::new()));
+                    batches.len() - 1
+                });
+                batches[index].1.push(refresh);
             }
         }
         for (consumer, members) in batches {
@@ -354,11 +370,23 @@ impl InjectedCopyRefresh {
                     }
                 }
                 Ok(Relinked::Linked) => {}
-                Ok(Relinked::Skipped(_)) | Err(_) => {
+                // The lockfile links one of the members, perhaps not all: each
+                // member alone says which. An error names the member too.
+                Ok(Relinked::Skipped(RelinkSkip::Stopped(
+                    crate::commands::install::ReplayStop::LockfileLinksMember,
+                )))
+                | Err(_) => {
                     for member in members {
                         member
                             .refresh_consumer(&client, consumer, json_output, &mut outcome)
                             .await;
+                    }
+                }
+                // Every other skip is about the consumer, so it holds for each
+                // member alike: replaying each would say nothing more.
+                Ok(Relinked::Skipped(skip)) => {
+                    for member in members {
+                        member.report_skipped(consumer, skip, &mut outcome);
                     }
                 }
             }
@@ -389,13 +417,7 @@ impl InjectedCopyRefresh {
             }
             Ok(Relinked::Linked) => false,
             Ok(Relinked::Skipped(skip)) => {
-                let skip = Skip::from_relink(skip);
-                install_ui::warn_untrusted(&skip.warning(consumer, &self.member_name));
-                outcome.report.skipped.push((
-                    self.member_name.clone(),
-                    consumer.name.clone(),
-                    skip,
-                ));
+                self.report_skipped(consumer, skip, outcome);
                 false
             }
             Err(error) => {
@@ -405,6 +427,15 @@ impl InjectedCopyRefresh {
                 true
             }
         }
+    }
+
+    fn report_skipped(&self, consumer: &Consumer, skip: RelinkSkip, outcome: &mut RefreshOutcome) {
+        let skip = Skip::from_relink(skip);
+        install_ui::warn_untrusted(&skip.warning(consumer, &self.member_name));
+        outcome
+            .report
+            .skipped
+            .push((self.member_name.clone(), consumer.name.clone(), skip));
     }
 
     fn report_refreshed(
@@ -523,22 +554,23 @@ pub(crate) async fn refresh_left_by_installs(
     start_dir: &Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let client = Arc::new(client.clone_with_config());
     // A member's copies are made again once, whichever of its listed
     // scripts ran; the first one names it in a failure.
     let mut members: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (member_dir, script) in pending::take(start_dir) {
-        if !members.iter().any(|(dir, _)| *dir == member_dir) {
+        if seen.insert(member_dir.clone()) {
             members.push((member_dir, script));
         }
     }
-    let mut refreshes = InjectedCopyRefresh::for_member_dirs(start_dir, members);
-    for refresh in &mut refreshes {
-        refresh
-            .consumers
-            .retain(|consumer| !crate::commands::install::installed_by_this_command(&consumer.dir));
+    if members.is_empty() {
+        return Ok(());
     }
-    refreshes.retain(|refresh| !refresh.consumers.is_empty());
+    let refreshes = InjectedCopyRefresh::for_member_dirs(start_dir, members);
+    if refreshes.is_empty() {
+        return Ok(());
+    }
+    let client = Arc::new(client.clone_with_config());
     let outcome = InjectedCopyRefresh::run_by_consumer(&refreshes, client, json_output).await;
     let mut first_failure = None;
     for (_, error) in outcome.failures {
@@ -582,18 +614,10 @@ mod pending {
             "member": crate::workspace_discovery_cache::canonicalize_or_original(member_dir),
             "script": script,
         });
-        // The time comes first, padded, then a count this process keeps, so
-        // the names sort in the order the refreshes were left, in timestamp
-        // order across processes, and two left in one clock tick by one
-        // process never share a name. The process ID keeps processes apart.
-        static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let name = format!(
-            "{:020}-{:010}-{}.json",
+        let name = name_left_at(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_nanos()),
-            LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            std::process::id(),
         );
         let written = std::fs::create_dir_all(&dir)
             .and_then(|()| lpm_common::write_file_atomic(&dir.join(name), entry.to_string()));
@@ -602,6 +626,20 @@ mod pending {
                 "failed to leave an injected copy refresh to the running install: {error}"
             );
         }
+    }
+
+    /// The file name of a refresh left at `nanos` since the epoch: the time
+    /// comes first, padded, then a count this process keeps, so the names
+    /// sort in the order the refreshes were left, in timestamp order across
+    /// processes, and two left in one clock tick by one process never share
+    /// a name. The process ID keeps processes apart.
+    pub(super) fn name_left_at(nanos: u128) -> String {
+        static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        format!(
+            "{nanos:020}-{:010}-{}.json",
+            LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::process::id(),
+        )
     }
 
     /// The refreshes left in the workspace of `start_dir`, as (member
@@ -618,6 +656,7 @@ mod pending {
         let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
         paths.sort();
         let mut pending: Vec<(PathBuf, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for path in paths {
             let read =
                 lpm_common::read_text_file_capped(&path, lpm_common::STATE_FILE_SIZE_CAP_BYTES);
@@ -633,7 +672,7 @@ mod pending {
                 (value["member"].as_str(), value["script"].as_str())
             {
                 let entry = (PathBuf::from(member), script.to_owned());
-                if !pending.contains(&entry) {
+                if seen.insert(entry.clone()) {
                     pending.push(entry);
                 }
             }
@@ -685,6 +724,17 @@ mod tests {
     }
 
     const LISTED: &str = r#""syncInjectedDepsAfterScripts": ["build", "compile"]"#;
+
+    #[test]
+    fn two_refreshes_left_in_one_clock_tick_get_names_that_sort_in_the_order_they_were_left() {
+        let first = pending::name_left_at(1_700_000_000_000_000_000);
+        let second = pending::name_left_at(1_700_000_000_000_000_000);
+        let later = pending::name_left_at(1_700_000_000_000_000_001);
+
+        assert_ne!(first, second, "one tick, two names");
+        assert!(first < second, "{first} sorts before {second}");
+        assert!(second < later, "{second} sorts before {later}");
+    }
 
     #[test]
     fn refreshes_left_in_one_clock_tick_all_come_back_in_the_order_they_were_left() {
