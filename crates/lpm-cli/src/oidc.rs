@@ -656,13 +656,19 @@ fn no_read_oidc_signal() -> LpmError {
 /// Fixed OIDC tokens one command's reads have exchanged, by variable.
 /// LPM.dev takes each once, so asking again only gets a refusal.
 #[derive(Default)]
-struct SpentAssertions(std::sync::Mutex<Vec<&'static str>>);
+struct SpentAssertions {
+    /// Every token sent for an exchange.
+    sent: std::sync::Mutex<Vec<&'static str>>,
+    /// The ones LPM.dev took: the exchange answered, or it failed in
+    /// transport after the token left. A refusal doesn't spend the token.
+    taken: std::sync::Mutex<Vec<&'static str>>,
+}
 
 impl SpentAssertions {
     /// Records that `variable`'s token is being exchanged, unless it was.
     fn spend(&self, variable: &'static str) -> Result<(), LpmError> {
         let mut spent = self
-            .0
+            .sent
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if spent.contains(&variable) {
@@ -675,6 +681,55 @@ impl SpentAssertions {
         }
         spent.push(variable);
         Ok(())
+    }
+
+    /// Records that LPM.dev took `variable`'s token.
+    fn taken(&self, variable: &'static str) {
+        let mut taken = self
+            .taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !taken.contains(&variable) {
+            taken.push(variable);
+        }
+    }
+
+    /// The job's own fixed token, `LPM_OIDC_TOKEN` or the legacy
+    /// `LPM_GITLAB_OIDC_TOKEN`, if LPM.dev took it for a read.
+    fn took_own_token(&self) -> Option<&'static str> {
+        Self::own_token_in(&self.taken)
+    }
+
+    /// The job's own fixed token, if it was sent for an exchange.
+    fn sent_own_token(&self) -> Option<&'static str> {
+        Self::own_token_in(&self.sent)
+    }
+
+    fn own_token_in(variables: &std::sync::Mutex<Vec<&'static str>>) -> Option<&'static str> {
+        variables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .find(|variable| *variable != READ_TOKEN_ENV)
+    }
+}
+
+/// While the npm firewall's up-front exchange runs: if the command drops it
+/// before it ends, as when another part of the install fails first, a job's
+/// own token that was sent counts as spent, since LPM.dev may have taken it.
+struct SpendIfDropped<'a> {
+    spent: &'a SpentAssertions,
+    armed: bool,
+}
+
+impl Drop for SpendIfDropped<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(variable) = self.spent.sent_own_token()
+        {
+            record_spent_by_the_firewall(variable);
+        }
     }
 }
 
@@ -732,6 +787,112 @@ fn spent_up_front(variable: &str) -> String {
          takes each OIDC token once, so the read token it gave can't be renewed. {}",
         own_read_token_advice(variable)
     )
+}
+
+/// Whether this command's npm firewall check spent the job's own fixed
+/// token, and whether the command said so.
+enum FirewallSpend {
+    Unspent,
+    /// Spent `LPM_OIDC_TOKEN` or the legacy `LPM_GITLAB_OIDC_TOKEN`; not
+    /// reported yet.
+    Pending(&'static str),
+    Reported,
+}
+
+static SPENT_BY_THE_FIREWALL: std::sync::Mutex<FirewallSpend> =
+    std::sync::Mutex::new(FirewallSpend::Unspent);
+
+#[cfg(test)]
+fn reset_spent_by_the_firewall() {
+    *SPENT_BY_THE_FIREWALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = FirewallSpend::Unspent;
+}
+
+/// Records that the npm firewall check spent `variable`, the job's own
+/// token, unless the command already did.
+fn record_spent_by_the_firewall(variable: &'static str) {
+    let mut state = SPENT_BY_THE_FIREWALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if matches!(*state, FirewallSpend::Unspent) {
+        *state = FirewallSpend::Pending(variable);
+    }
+}
+
+/// Why a later publish in the job can't use `variable`, the job's own token,
+/// which the npm firewall check exchanged.
+fn spent_by_the_firewall(variable: &str) -> String {
+    format!(
+        "the npm firewall check exchanged {variable}, this job's own OIDC token, for a read \
+         token. LPM.dev takes each OIDC token once, so a later `lpm publish` or `lpm release` in \
+         this job can't use {variable}. {}",
+        own_read_token_advice(variable)
+    )
+}
+
+/// The warning for an npm firewall check of this command that exchanged the
+/// job's own OIDC token, once per command: a later call returns `None`.
+pub(crate) fn take_spent_by_the_firewall_warning() -> Option<String> {
+    let mut state = SPENT_BY_THE_FIREWALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match *state {
+        FirewallSpend::Pending(variable) => {
+            *state = FirewallSpend::Reported;
+            Some(spent_by_the_firewall(variable))
+        }
+        FirewallSpend::Unspent | FirewallSpend::Reported => None,
+    }
+}
+
+/// Whether this command has a firewall spend warning still to give.
+pub(crate) fn spent_by_the_firewall_warning_pending() -> bool {
+    matches!(
+        *SPENT_BY_THE_FIREWALL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        FirewallSpend::Pending(_)
+    )
+}
+
+/// The firewall spend warning for a firewall report to print now. None with
+/// `--json`, whose document carries it, and none while a caller such as
+/// `lpm dev` mutes stderr, so the caller prints it once stderr is back.
+pub(crate) fn take_spent_by_the_firewall_warning_to_print(json_output: bool) -> Option<String> {
+    if json_output || crate::output::stderr_suppressed() {
+        return None;
+    }
+    take_spent_by_the_firewall_warning()
+}
+
+/// Adds the firewall spend warning, if this command has one to give, to the
+/// `warnings` of `report`, the command's own JSON document.
+pub(crate) fn attach_spent_by_the_firewall_warning(report: &mut serde_json::Value) {
+    // A document printed while stdout is suppressed, as a global install's
+    // nested install prints it, never reaches the reader: the warning stays
+    // for the command, or for stderr at exit.
+    if crate::output::stdout_suppressed() {
+        return;
+    }
+    let Some(warning) = take_spent_by_the_firewall_warning() else {
+        return;
+    };
+    match report
+        .get_mut("warnings")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        Some(warnings) => warnings.push(serde_json::Value::String(warning)),
+        None => report["warnings"] = serde_json::json!([warning]),
+    }
+}
+
+/// Prints the firewall spend warning on stderr, if no report carried it, as
+/// when the command failed or prints a JSON document of its own.
+pub(crate) fn warn_spent_by_the_firewall_if_unreported() {
+    if let Some(warning) = take_spent_by_the_firewall_warning() {
+        crate::output::warn(&warning);
+    }
 }
 
 /// What a refusal of an already-exchanged `variable` adds for a read.
@@ -1061,8 +1222,21 @@ pub fn package_read_exchange() -> lpm_registry::CiReadExchange {
                 lpm_registry::CiReadPurpose::Upfront => ReadSources::Any,
             };
             let registry_url = client.base_url().to_owned();
+            let mut dropped = SpendIfDropped {
+                spent: &spent,
+                armed: sources == ReadSources::Any,
+            };
             let exchanged =
-                exchange_read_oidc_token_from(&client, &registry_url, sources, &spent).await?;
+                exchange_read_oidc_token_from(&client, &registry_url, sources, &spent).await;
+            dropped.armed = false;
+            // Without a token minted for reads, the up-front exchange, the
+            // npm firewall's, takes the job's own: the one a publish needs.
+            if sources == ReadSources::Any
+                && let Some(variable) = spent.took_own_token()
+            {
+                record_spent_by_the_firewall(variable);
+            }
+            let exchanged = exchanged?;
             Ok(lpm_registry::CiReadToken {
                 token: exchanged.token,
                 expires_at: exchanged.expires_at.map(Into::into),
@@ -1154,7 +1328,7 @@ async fn exchange_read_oidc_token_from(
     if let Some(variable) = jwt.fixed {
         spent.spend(variable)?;
     }
-    send_registry_oidc_exchange(
+    let exchanged = send_classified_registry_oidc_exchange(
         &client,
         &url,
         ExchangeRequest {
@@ -1165,7 +1339,15 @@ async fn exchange_read_oidc_token_from(
         },
         &jwt.token,
     )
-    .await
+    .await;
+    if let Some(variable) = jwt.fixed
+        && exchanged
+            .as_ref()
+            .map_or_else(|failure| !failure.unspent, |_| true)
+    {
+        spent.taken(variable);
+    }
+    exchanged.map_err(|failure| failure.error)
 }
 
 pub async fn exchange_publish_oidc_token(
@@ -1315,6 +1497,34 @@ async fn send_registry_oidc_exchange(
     request: ExchangeRequest<'_>,
     provider_jwt: &str,
 ) -> Result<OidcToken, LpmError> {
+    send_classified_registry_oidc_exchange(client, url, request, provider_jwt)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+/// Why an exchange failed, and whether LPM.dev left the token unspent: it
+/// refused the exchange, which it answers before it records the token, or
+/// the request never reached it.
+struct ExchangeFailure {
+    error: LpmError,
+    unspent: bool,
+}
+
+impl From<LpmError> for ExchangeFailure {
+    fn from(error: LpmError) -> Self {
+        Self {
+            error,
+            unspent: false,
+        }
+    }
+}
+
+async fn send_classified_registry_oidc_exchange(
+    client: &reqwest::Client,
+    url: &str,
+    request: ExchangeRequest<'_>,
+    provider_jwt: &str,
+) -> Result<OidcToken, ExchangeFailure> {
     let mut body = serde_json::json!({ "token": provider_jwt });
     if let Some(pkg) = request.package_name {
         body["package"] = serde_json::json!(pkg);
@@ -1328,12 +1538,19 @@ async fn send_registry_oidc_exchange(
 
     let mut waits = 0;
     let response = loop {
-        let response = client.post(url).json(&body).send().await.map_err(|error| {
-            LpmError::Network(format!(
-                "OIDC exchange failed: {}",
-                lpm_http::display_error(&error)
-            ))
-        })?;
+        let response =
+            client
+                .post(url)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|error| ExchangeFailure {
+                    unspent: error.is_connect(),
+                    error: LpmError::Network(format!(
+                        "OIDC exchange failed: {}",
+                        lpm_http::display_error(&error)
+                    )),
+                })?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
             && waits < RATE_LIMITED_EXCHANGE_WAITS
             && let Some(wait) = rate_limited_exchange_wait(response.headers())
@@ -1351,16 +1568,25 @@ async fn send_registry_oidc_exchange(
     };
 
     let status = response.status();
+    // LPM.dev answers a refusal (4xx) before it records the token. A server
+    // error can come from a gateway after it did, so it counts as spent.
+    let unspent = status.is_client_error();
     let body = lpm_http::read_body_capped(response, REGISTRY_OIDC_RESPONSE_MAX_BYTES)
         .await
-        .map_err(|error| crate::outbound_http::body_error("OIDC exchange response ", &error))?;
+        .map_err(|error| ExchangeFailure {
+            error: crate::outbound_http::body_error("OIDC exchange response ", &error),
+            unspent,
+        })?;
     if !status.is_success() {
-        return Err(LpmError::Registry(exchange_refusal(
-            status,
-            &body,
-            provider_jwt,
-            request.reuse_hint.as_deref(),
-        )));
+        return Err(ExchangeFailure {
+            error: LpmError::Registry(exchange_refusal(
+                status,
+                &body,
+                provider_jwt,
+                request.reuse_hint.as_deref(),
+            )),
+            unspent,
+        });
     }
 
     let result: serde_json::Value = serde_json::from_slice(&body)
@@ -1389,7 +1615,8 @@ async fn send_registry_oidc_exchange(
             return Err(LpmError::Registry(
                 "OIDC response must include both publicationStatusToken and publicationStatusExpiresAt"
                     .into(),
-            ));
+            )
+            .into());
         }
     };
 
@@ -2931,6 +3158,169 @@ mod tests {
 
         assert_eq!(sent_bodies(&registry).await.len(), 2);
         runtime.verify().await;
+    }
+
+    #[tokio::test]
+    async fn an_answered_up_front_exchange_of_the_jobs_own_token_is_reported_once() {
+        let registry = registry_exchange_answering(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "token": "t" })),
+        )
+        .await;
+        let _env = scoped(&[("LPM_OIDC_TOKEN", "job-jwt")]);
+        reset_spent_by_the_firewall();
+        let exchange = package_read_exchange();
+        let client = lpm_registry::RegistryClient::new().with_base_url(registry.uri());
+
+        exchange(client, lpm_registry::CiReadPurpose::Upfront)
+            .await
+            .unwrap();
+
+        let warning = take_spent_by_the_firewall_warning().expect("the job's own token was spent");
+        assert!(warning.contains("exchanged LPM_OIDC_TOKEN"), "{warning}");
+        assert!(!warning.contains("job-jwt"), "{warning}");
+        assert!(
+            take_spent_by_the_firewall_warning().is_none(),
+            "reported once"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_up_front_exchange_dropped_after_sending_the_jobs_own_token_counts_as_spent() {
+        let registry = registry_exchange_answering(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "token": "t" }))
+                .set_delay(std::time::Duration::from_secs(30)),
+        )
+        .await;
+        let _env = scoped(&[("LPM_OIDC_TOKEN", "job-jwt")]);
+        reset_spent_by_the_firewall();
+        let exchange = package_read_exchange();
+        let client = lpm_registry::RegistryClient::new().with_base_url(registry.uri());
+        let mut running = exchange(client, lpm_registry::CiReadPurpose::Upfront);
+
+        // The command drops the exchange once LPM.dev has the request.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while registry
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the exchange was sent"
+            );
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), &mut running).await;
+        }
+        drop(running);
+
+        let warning =
+            take_spent_by_the_firewall_warning().expect("a token that left may have been taken");
+        assert!(warning.contains("exchanged LPM_OIDC_TOKEN"), "{warning}");
+    }
+
+    #[test]
+    fn a_firewall_report_leaves_the_warning_while_stderr_is_muted() {
+        let _env = scoped(&[("LPM_OIDC_TOKEN", "job-jwt")]);
+        reset_spent_by_the_firewall();
+        record_spent_by_the_firewall("LPM_OIDC_TOKEN");
+
+        assert!(
+            take_spent_by_the_firewall_warning_to_print(true).is_none(),
+            "the JSON document carries it"
+        );
+        {
+            let _mute = crate::output::suppress_stderr(true).unwrap();
+            assert!(
+                take_spent_by_the_firewall_warning_to_print(false).is_none(),
+                "kept while stderr is muted"
+            );
+        }
+        let warning = take_spent_by_the_firewall_warning_to_print(false)
+            .expect("printed once stderr is back");
+        assert!(warning.contains("exchanged LPM_OIDC_TOKEN"), "{warning}");
+        assert!(take_spent_by_the_firewall_warning_to_print(false).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_up_front_exchange_a_gateway_fails_counts_as_spent() {
+        let registry = registry_exchange_answering(ResponseTemplate::new(504)).await;
+        let _env = scoped(&[("LPM_OIDC_TOKEN", "job-jwt")]);
+        reset_spent_by_the_firewall();
+        let exchange = package_read_exchange();
+        let client = lpm_registry::RegistryClient::new().with_base_url(registry.uri());
+
+        let _ = exchange(client, lpm_registry::CiReadPurpose::Upfront).await;
+
+        assert!(
+            take_spent_by_the_firewall_warning().is_some(),
+            "LPM.dev can record the token before a gateway answers 504"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_whose_body_is_too_long_to_read_leaves_the_token_unspent() {
+        let registry =
+            registry_exchange_answering(ResponseTemplate::new(403).set_body_bytes(vec![
+                b'x';
+                REGISTRY_OIDC_RESPONSE_MAX_BYTES
+                    + 1
+            ]))
+            .await;
+        let _env = scoped(&[("LPM_OIDC_TOKEN", "job-jwt")]);
+        reset_spent_by_the_firewall();
+        let exchange = package_read_exchange();
+        let client = lpm_registry::RegistryClient::new().with_base_url(registry.uri());
+
+        let _ = exchange(client, lpm_registry::CiReadPurpose::Upfront).await;
+
+        assert!(take_spent_by_the_firewall_warning().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_up_front_exchange_that_never_spends_the_jobs_own_token_reports_nothing() {
+        let refusing = registry_exchange_answering(
+            ResponseTemplate::new(403).set_body_json(serde_json::json!({ "error": "no access" })),
+        )
+        .await;
+        let answering = registry_exchange_answering(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "token": "t" })),
+        )
+        .await;
+        let refusing_url = refusing.uri();
+        let answering_url = answering.uri();
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let cases: [(&str, &[(&'static str, &str)]); 3] = [
+            // LPM.dev refuses before it records the token.
+            (refusing_url.as_str(), &[("LPM_OIDC_TOKEN", "job-jwt")]),
+            // The request never reached LPM.dev.
+            (closed.as_str(), &[("LPM_OIDC_TOKEN", "job-jwt")]),
+            // Reads have a token of their own.
+            (
+                answering_url.as_str(),
+                &[
+                    ("LPM_OIDC_TOKEN", "job-jwt"),
+                    (READ_TOKEN_ENV, "read-jwt"),
+                    (READ_TOKEN_TEST_LOOPBACK_ENV, "1"),
+                ],
+            ),
+        ];
+        for (registry_url, env) in cases {
+            let _env = scoped(env);
+            reset_spent_by_the_firewall();
+            let exchange = package_read_exchange();
+            let client = lpm_registry::RegistryClient::new().with_base_url(registry_url);
+
+            let _ = exchange(client, lpm_registry::CiReadPurpose::Upfront).await;
+
+            assert!(
+                take_spent_by_the_firewall_warning().is_none(),
+                "{registry_url} with {env:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -147,6 +147,7 @@ pub(super) fn run_async_main() -> Result<()> {
                 .build()
                 .expect("failed to create tokio runtime");
             let result = runtime.block_on(async_main(cli));
+            crate::oidc::warn_spent_by_the_firewall_if_unreported();
             finish_session_refreshes_at_exit();
             keep_state_ignored_at_exit();
             shut_down(runtime);

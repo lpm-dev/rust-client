@@ -3927,6 +3927,9 @@ async fn auto_install_if_stale(
 
     // A failed install can have let a version through before it failed.
     firewall_bypass_report.take().print();
+    // Its firewall check can have spent the job's publish token while stderr
+    // was muted.
+    crate::oidc::warn_spent_by_the_firewall_if_unreported();
     match nested_install_result {
         // The install finished; only its Pool attribution can still fail
         // the command, with its own error.

@@ -184,6 +184,9 @@ pub(super) fn exit_with_lpm_error(error: &lpm_common::LpmError, json_output: boo
     // task, so what it let through is reported here, before the error.
     let firewall_bypassed =
         crate::commands::install::settle_firewall_bypasses_before_exit(json_output, error);
+    // The process exits here, before the warning at the end of the command,
+    // so a firewall check that spent the job's publish token says so now.
+    crate::oidc::warn_spent_by_the_firewall_if_unreported();
     // Normal command failures freeze the timeline as `"error"` before calling
     // here; only startup failures before command execution still leave it open,
     // matching `ExportGuard::drop`'s `"incomplete"` outcome.

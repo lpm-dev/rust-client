@@ -2893,6 +2893,7 @@ fn emit_workspace_install_report(
             report["warnings"] = serde_json::json!(dependency_skills.warnings);
         }
         super::lockfile_libc::attach_to_report(&mut report);
+        crate::oidc::attach_spent_by_the_firewall_warning(&mut report);
         attach_aggregate_telemetry(
             &mut report,
             duration_ms,
