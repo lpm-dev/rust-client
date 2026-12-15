@@ -30,5 +30,6 @@ expression: body
       ],
       "dependencies_count": 0
     }
-  ]
+  ],
+  "warnings": []
 }

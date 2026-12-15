@@ -350,6 +350,57 @@ async fn a_source_package_file_whose_name_holds_a_backslash_is_skipped_with_a_wa
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_dry_run_json_document_carries_the_warnings_the_add_gives() {
+    let mock = MockRegistry::start().await;
+    let package = "backslash-name-preview";
+    let tarball = make_tarball_from_pkg_json(
+        json!({"name": package, "version": "1.0.0"}),
+        &[
+            ("lib/kept.ts", b"export const kept = 1;"),
+            ("lib/a\\b.ts", b"x"),
+        ],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    let warning = "has 1 file or folder name with `\\`. `lpm add` reads `\\` as a folder \
+                   separator, so it skipped that entry";
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            package,
+            "--path",
+            "vendor",
+            "--dry-run",
+            "--yes",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .expect("run lpm add --dry-run --json");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    let document: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
+    assert_eq!(document["dry_run"], true, "{stdout}");
+    let warnings = document["warnings"].as_array().expect(&stdout);
+    assert!(
+        warnings
+            .iter()
+            .any(|entry| entry.as_str().is_some_and(|text| text.contains(warning))),
+        "{stdout}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains(warning),
+        "JSON mode keeps the warning in the document"
+    );
+    assert!(
+        !project.file_exists("vendor/lib/kept.ts"),
+        "a dry run writes nothing"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_rule_over_a_folder_skips_an_entry_whose_name_holds_a_backslash() {
     let mock = MockRegistry::start().await;
     let package = "backslash-entry-rule";
