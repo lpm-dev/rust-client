@@ -237,7 +237,7 @@ pub(crate) struct LogoutArgs {
     #[arg(long)]
     pub(crate) socket: bool,
 
-    /// Remove the stored Vercel access token.
+    /// Remove the stored Vercel login. A browser login is revoked at Vercel first.
     #[arg(long)]
     pub(crate) vercel: bool,
 

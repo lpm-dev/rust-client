@@ -171,6 +171,80 @@ pub(crate) const SET_ACTIONS: &[&str] = &[
 /// The focused editors that run only in a terminal and refuse `--set`.
 pub(crate) const INTERACTIVE_ACTIONS: &[&str] = &["skills", "lpm-dev", "socket", "vercel"];
 
+/// Other names `lpm config` accepts for an action, as (alias, action).
+const ACTION_ALIASES: &[(&str, &str)] = &[("unset", "delete"), ("ls", "list")];
+
+/// What `lpm config <action>` runs. [`ConfigAction::parse`] accepts exactly
+/// the names in [`ACTIONS`], and `run` matches every variant, so the help,
+/// the errors and the dispatcher can't disagree on which actions exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigAction {
+    Get,
+    Set,
+    Delete,
+    List,
+    Scripts,
+    Triage,
+    Sandbox,
+    Sigstore,
+    Signatures,
+    TrustPolicy,
+    Typosquat,
+    Firewall,
+    Integrity,
+    ReleaseAge,
+    ReleaseAgePolicy,
+    ReleaseAgeExclude,
+    SourceAnalysis,
+    Skills,
+    LpmSkills,
+    NpmSkills,
+    LpmDev,
+    LpmInsights,
+    Socket,
+    Vercel,
+}
+
+impl ConfigAction {
+    /// The action `name` names, or `None` for a name outside [`ACTIONS`].
+    fn parse(name: &str) -> Option<Self> {
+        if !ACTIONS.contains(&name) {
+            return None;
+        }
+        let name = ACTION_ALIASES
+            .iter()
+            .find_map(|(alias, action)| (*alias == name).then_some(*action))
+            .unwrap_or(name);
+        Some(match name {
+            "get" => Self::Get,
+            "set" => Self::Set,
+            "delete" => Self::Delete,
+            "list" => Self::List,
+            "scripts" => Self::Scripts,
+            "triage" => Self::Triage,
+            "sandbox" => Self::Sandbox,
+            "sigstore" => Self::Sigstore,
+            "signatures" => Self::Signatures,
+            "trust-policy" => Self::TrustPolicy,
+            "typosquat" => Self::Typosquat,
+            "firewall" => Self::Firewall,
+            "integrity" => Self::Integrity,
+            "release-age" => Self::ReleaseAge,
+            "release-age-policy" => Self::ReleaseAgePolicy,
+            "release-age-exclude" => Self::ReleaseAgeExclude,
+            "source-analysis" => Self::SourceAnalysis,
+            "skills" => Self::Skills,
+            "lpm-skills" => Self::LpmSkills,
+            "npm-skills" => Self::NpmSkills,
+            "lpm-dev" => Self::LpmDev,
+            "lpm-insights" => Self::LpmInsights,
+            "socket" => Self::Socket,
+            "vercel" => Self::Vercel,
+            other => unreachable!("ACTIONS lists `{other}`, which no ConfigAction runs"),
+        })
+    }
+}
+
 /// CLI configuration management.
 ///
 /// Stores config in ~/.lpm/config.toml (user/machine config).
@@ -233,72 +307,60 @@ pub async fn run(
         return run_guided_config_menu(&config_path, key, value, set, json_output).await;
     };
 
-    if action == "scripts" {
-        return run_scripts_wizard(&config_path, set, json_output).await;
-    }
-    if action == "triage" {
-        return run_triage_wizard(&config_path, set, json_output).await;
-    }
-    if action == "sandbox" {
-        return run_sandbox_wizard(&config_path, set, json_output).await;
-    }
-    if action == "sigstore" {
-        return run_sigstore_wizard(&config_path, set, json_output).await;
-    }
-    if action == "signatures" {
-        return run_signatures_wizard(&config_path, set, json_output).await;
-    }
-    if action == "trust-policy" {
-        return run_trust_policy_wizard(&config_path, set, json_output).await;
-    }
-    if action == "typosquat" {
-        return run_typosquat_wizard(&config_path, set, json_output).await;
-    }
-    if action == "firewall" {
-        return run_firewall_wizard(&config_path, set, json_output).await;
-    }
-    if action == "integrity" {
-        return run_integrity_wizard(&config_path, set, json_output).await;
-    }
-    if action == "release-age" {
-        return run_release_age_wizard(&config_path, set, json_output).await;
-    }
-    if action == "release-age-policy" {
-        return run_release_age_policy_wizard(&config_path, set, json_output).await;
-    }
-    if action == "release-age-exclude" {
-        let operation =
-            crate::commands::release_age_exclude::parse_config_operation(key, value, set)?;
-        return crate::commands::release_age_exclude::run_user(
-            &config_path,
-            operation,
-            json_output,
-        )
-        .await;
-    }
-    if action == "lpm-skills" {
-        return run_lpm_skills_wizard(&config_path, set, json_output).await;
-    }
-    if action == "npm-skills" {
-        return run_npm_skills_wizard(&config_path, set, json_output).await;
-    }
-    if action == "skills" {
-        return run_skills_wizard(&config_path, set, json_output).await;
-    }
-    if action == "lpm-dev" {
-        return run_lpm_dev_wizard(&config_path, set, json_output).await;
-    }
-    if action == "lpm-insights" {
-        return run_lpm_insights_wizard(&config_path, set, json_output).await;
-    }
-    if action == "source-analysis" {
-        return run_source_analysis_wizard(&config_path, set, json_output).await;
-    }
-    if action == "socket" {
-        return run_socket_wizard(&config_path, set, json_output).await;
-    }
-    if action == "vercel" {
-        return run_vercel_wizard(set, json_output).await;
+    let Some(parsed) = ConfigAction::parse(action) else {
+        return Err(unknown_action_error(action));
+    };
+    match parsed {
+        ConfigAction::Scripts => return run_scripts_wizard(&config_path, set, json_output).await,
+        ConfigAction::Triage => return run_triage_wizard(&config_path, set, json_output).await,
+        ConfigAction::Sandbox => return run_sandbox_wizard(&config_path, set, json_output).await,
+        ConfigAction::Sigstore => return run_sigstore_wizard(&config_path, set, json_output).await,
+        ConfigAction::Signatures => {
+            return run_signatures_wizard(&config_path, set, json_output).await;
+        }
+        ConfigAction::TrustPolicy => {
+            return run_trust_policy_wizard(&config_path, set, json_output).await;
+        }
+        ConfigAction::Typosquat => {
+            return run_typosquat_wizard(&config_path, set, json_output).await;
+        }
+        ConfigAction::Firewall => return run_firewall_wizard(&config_path, set, json_output).await,
+        ConfigAction::Integrity => {
+            return run_integrity_wizard(&config_path, set, json_output).await;
+        }
+        ConfigAction::ReleaseAge => {
+            return run_release_age_wizard(&config_path, set, json_output).await;
+        }
+        ConfigAction::ReleaseAgePolicy => {
+            return run_release_age_policy_wizard(&config_path, set, json_output).await;
+        }
+        ConfigAction::ReleaseAgeExclude => {
+            let operation =
+                crate::commands::release_age_exclude::parse_config_operation(key, value, set)?;
+            return crate::commands::release_age_exclude::run_user(
+                &config_path,
+                operation,
+                json_output,
+            )
+            .await;
+        }
+        ConfigAction::LpmSkills => {
+            return run_lpm_skills_wizard(&config_path, set, json_output).await;
+        }
+        ConfigAction::NpmSkills => {
+            return run_npm_skills_wizard(&config_path, set, json_output).await;
+        }
+        ConfigAction::Skills => return run_skills_wizard(&config_path, set, json_output).await,
+        ConfigAction::LpmDev => return run_lpm_dev_wizard(&config_path, set, json_output).await,
+        ConfigAction::LpmInsights => {
+            return run_lpm_insights_wizard(&config_path, set, json_output).await;
+        }
+        ConfigAction::SourceAnalysis => {
+            return run_source_analysis_wizard(&config_path, set, json_output).await;
+        }
+        ConfigAction::Socket => return run_socket_wizard(&config_path, set, json_output).await,
+        ConfigAction::Vercel => return run_vercel_wizard(set, json_output).await,
+        ConfigAction::Get | ConfigAction::Set | ConfigAction::Delete | ConfigAction::List => {}
     }
 
     match action {
@@ -714,12 +776,13 @@ pub async fn run(
 fn unknown_action_error(action: &str) -> LpmError {
     let accepted = ACTIONS
         .iter()
-        .map(|accepted| match *accepted {
-            "unset" => "delete (alias: unset)",
-            "ls" => "list (alias: ls)",
-            other => other,
-        })
-        .filter(|accepted| !matches!(*accepted, "delete" | "list"))
+        .filter(|name| !ACTION_ALIASES.iter().any(|(alias, _)| alias == *name))
+        .map(
+            |name| match ACTION_ALIASES.iter().find(|(_, action)| action == name) {
+                Some((alias, _)) => format!("{name} (alias: {alias})"),
+                None => (*name).to_owned(),
+            },
+        )
         .collect::<Vec<_>>()
         .join(", ");
     LpmError::Config(format!("unknown config action: {action}. Use: {accepted}"))

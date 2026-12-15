@@ -1585,3 +1585,52 @@ fn every_set_setting_and_interactive_editor_is_an_accepted_action() {
         );
     }
 }
+
+#[test]
+fn every_listed_action_runs_and_every_action_is_listed() {
+    let parsed: Vec<ConfigAction> = ACTIONS
+        .iter()
+        .map(|name| ConfigAction::parse(name).unwrap_or_else(|| panic!("`{name}` runs nothing")))
+        .collect();
+    for action in [
+        ConfigAction::Get,
+        ConfigAction::Set,
+        ConfigAction::Delete,
+        ConfigAction::List,
+        ConfigAction::Scripts,
+        ConfigAction::Triage,
+        ConfigAction::Sandbox,
+        ConfigAction::Sigstore,
+        ConfigAction::Signatures,
+        ConfigAction::TrustPolicy,
+        ConfigAction::Typosquat,
+        ConfigAction::Firewall,
+        ConfigAction::Integrity,
+        ConfigAction::ReleaseAge,
+        ConfigAction::ReleaseAgePolicy,
+        ConfigAction::ReleaseAgeExclude,
+        ConfigAction::SourceAnalysis,
+        ConfigAction::Skills,
+        ConfigAction::LpmSkills,
+        ConfigAction::NpmSkills,
+        ConfigAction::LpmDev,
+        ConfigAction::LpmInsights,
+        ConfigAction::Socket,
+        ConfigAction::Vercel,
+    ] {
+        assert!(
+            parsed.contains(&action),
+            "{action:?} has no name in ACTIONS"
+        );
+    }
+    assert_eq!(ConfigAction::parse("unset"), Some(ConfigAction::Delete));
+    assert_eq!(ConfigAction::parse("ls"), Some(ConfigAction::List));
+    assert_eq!(ConfigAction::parse("nope"), None);
+}
+
+#[test]
+fn unknown_action_error_names_each_alias_with_its_action() {
+    let message = unknown_action_error("nope").to_string();
+    assert!(message.contains("delete (alias: unset)"), "{message}");
+    assert!(message.contains("list (alias: ls)"), "{message}");
+}

@@ -85,13 +85,16 @@ fn socket_login_help_leaves_turning_checks_on_to_lpm_config_socket() {
 }
 
 #[test]
-fn socket_and_vercel_logout_help_promise_only_to_remove_the_stored_token() {
+fn socket_and_vercel_logout_help_say_what_logout_removes_and_revokes() {
     let socket = subcommand_argument_help("logout", "socket");
     assert!(socket.contains("token"), "{socket}");
     assert!(!socket.contains("stop"), "{socket}");
     let vercel = subcommand_argument_help("logout", "vercel");
-    assert!(vercel.contains("token"), "{vercel}");
-    assert!(!vercel.contains("browser"), "{vercel}");
+    assert!(vercel.contains("stored Vercel login"), "{vercel}");
+    assert!(
+        vercel.contains("browser login is revoked"),
+        "logout still revokes a stored browser login at Vercel: {vercel}"
+    );
 }
 
 #[test]
