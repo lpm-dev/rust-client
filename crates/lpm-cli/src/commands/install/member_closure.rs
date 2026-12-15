@@ -924,6 +924,13 @@ pub(super) async fn install_workspace_dependency_members(
     if super::workspace::in_recursive_install() || super::experimental_resolver::benchmark_only() {
         return Ok(());
     }
+    // A project the workspace doesn't declare, such as a member's publish
+    // directory, installs on its own. The link graph still reads a publish
+    // directory as its member, for the links other projects make to it, so
+    // it would hand this project the member's links.
+    if !matches!(workspace_root_of_project(project_dir), Ok(Some(_))) {
+        return Ok(());
+    }
     let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
         .ok()
         .flatten()

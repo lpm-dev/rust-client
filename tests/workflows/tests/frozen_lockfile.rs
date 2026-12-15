@@ -1454,3 +1454,39 @@ fn a_members_publish_directory_with_its_own_lockfile_installs_frozen_on_its_own(
 
     assert_frozen_installs_succeed(&project, "packages/lib/dist", "a publish directory");
 }
+
+#[test]
+fn a_publish_directory_installs_without_the_workspace_projects_its_owner_links() {
+    let project = workspace_with_hooked_lib();
+    project.write_file(
+        "packages/pub/package.json",
+        r#"{ "name": "pub", "version": "1.0.0", "dependencies": { "lib": "workspace:*" }, "publishConfig": { "directory": "dist" } }"#,
+    );
+    project.write_file(
+        "packages/pub/dist/package.json",
+        r#"{ "name": "pub", "version": "1.0.0" }"#,
+    );
+
+    install_once_in(&project, "packages/pub/dist");
+    let installed_lib = HOOK_MARKERS
+        .iter()
+        .filter(|marker| project.path().join(marker).exists())
+        .collect::<Vec<_>>();
+    assert!(
+        installed_lib.is_empty(),
+        "the publish directory's install ran lib's hooks: {installed_lib:?}"
+    );
+    assert!(
+        !project.path().join("lpm.lock").exists(),
+        "the publish directory's install wrote the workspace's lockfile"
+    );
+
+    assert_frozen_installs_succeed(&project, "packages/pub/dist", "a publish directory");
+    for marker in HOOK_MARKERS {
+        assert!(
+            !project.path().join(marker).exists(),
+            "a frozen install of the publish directory ran {marker}"
+        );
+    }
+    assert!(!project.path().join("lpm.lock").exists());
+}
