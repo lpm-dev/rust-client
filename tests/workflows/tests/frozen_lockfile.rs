@@ -1802,6 +1802,112 @@ fn a_ci_install_of_a_package_in_a_new_member_is_refused_as_frozen() {
     );
 }
 
+/// A workspace with a declared member `lib`, and a folder inside `lib` with
+/// a package.json of its own that the workspace doesn't declare.
+fn workspace_with_a_folder_inside_a_member() -> TempProject {
+    let project = TempProject::empty(
+        r#"{ "name": "nested-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{ "name": "lib", "version": "1.0.0" }"#,
+    );
+    project.write_file(
+        "packages/lib/dist/package.json",
+        r#"{ "name": "lib-dist", "version": "1.0.0" }"#,
+    );
+    project
+}
+
+const NESTED_FOLDER: &str = "packages/lib/dist";
+
+/// The manifests and lockfiles of [`workspace_with_a_folder_inside_a_member`].
+fn nested_workspace_files(project: &TempProject) -> Vec<(&'static str, Option<Vec<u8>>)> {
+    [
+        "package.json",
+        "lpm.lock",
+        "packages/lib/package.json",
+        "packages/lib/dist/package.json",
+        "packages/lib/dist/lpm.lock",
+    ]
+    .into_iter()
+    .map(|path| (path, std::fs::read(project.path().join(path)).ok()))
+    .collect()
+}
+
+#[tokio::test]
+async fn a_ci_install_of_a_package_from_a_folder_inside_a_member_is_refused_when_its_target_is_locked()
+ {
+    let project = workspace_with_a_folder_inside_a_member();
+    install_workspace_once(&project);
+    assert!(project.path().join("lpm.lock").exists());
+    let before = nested_workspace_files(&project);
+
+    let forms: [(&str, &[&str]); 3] = [
+        ("-w", &["install", "left-pad", "-w"]),
+        ("--filter lib", &["install", "left-pad", "--filter", "lib"]),
+        ("the member the folder is in", &["install", "left-pad"]),
+    ];
+    for (label, args) in forms {
+        let output = lpm(&project)
+            .current_dir(project.path().join(NESTED_FOLDER))
+            .env("CI", "true")
+            .args(args)
+            .args(["--no-skills", "--no-security-summary"])
+            .output()
+            .expect("run the install");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{label}: {stderr}");
+        assert!(
+            stderr.contains("frozen installs do not accept package specs"),
+            "{label}: {stderr}"
+        );
+        assert_eq!(nested_workspace_files(&project), before, "{label}");
+    }
+
+    // --no-frozen-lockfile still changes the locked workspace.
+    let mock = MockRegistry::start().await;
+    mount_ms(&mock).await;
+    let output = lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join(NESTED_FOLDER))
+        .env("CI", "true")
+        .args(["install", "ms", "-w", "--no-frozen-lockfile"])
+        .args(["--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the install");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(project.read_file("package.json").contains("\"ms\""));
+}
+
+#[tokio::test]
+async fn a_ci_install_of_a_package_from_a_locked_folder_inside_a_member_follows_its_unlocked_target()
+ {
+    let mock = MockRegistry::start().await;
+    mount_ms(&mock).await;
+    let project = workspace_with_a_folder_inside_a_member();
+    install_once_in(&project, NESTED_FOLDER);
+    assert!(project.path().join(NESTED_FOLDER).join("lpm.lock").exists());
+    assert!(!project.path().join("lpm.lock").exists());
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join(NESTED_FOLDER))
+        .env("CI", "true")
+        .args(["install", "ms", "-w"])
+        .args(["--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the install");
+    assert!(
+        output.status.success(),
+        "the workspace has no lockfile, so the install is mutable: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(project.read_file("package.json").contains("\"ms\""));
+}
+
 /// Runs `lpm ci`, `lpm install --frozen-lockfile` and `CI=true lpm install`
 /// in `dir` and asserts each succeeds.
 fn assert_frozen_installs_succeed(project: &TempProject, dir: &str, context: &str) {

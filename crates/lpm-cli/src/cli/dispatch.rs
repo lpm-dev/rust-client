@@ -1022,16 +1022,6 @@ async fn async_main(cli: Cli) -> Result<()> {
                 packages.is_empty() || !frozen_lockfile,
                 "the parser rejects `--frozen-lockfile` with package specs"
             );
-            if !packages.is_empty()
-                && frozen_lockfile_mode == commands::install::FrozenLockfileMode::Auto
-                && commands::install::install_running_in_ci()
-                && commands::install::auto_freezes_in_ci(&cwd)?
-            {
-                return Err(lpm_common::LpmError::Lockfile(
-                    "frozen installs do not accept package specs. Run `lpm install` locally to update package.json and lpm.lock, or pass --no-frozen-lockfile for a mutable install."
-                        .into(),
-                ));
-            }
             let cfg = commands::config::GlobalConfig::load_checked()?;
             let eff_allow_new = allow_new || cfg.get_bool("allowNew").unwrap_or(false);
             let lpm_skills_preference =
@@ -1181,6 +1171,9 @@ async fn async_main(cli: Cli) -> Result<()> {
                 no_security_summary: no_security_summary
                     || cfg.get_bool("noSecuritySummary").unwrap_or(false),
                 auto_build: auto_build || cfg.get_bool("autoBuild").unwrap_or(false),
+                // The install paths refuse package specs once they know
+                // which projects the specs go to.
+                frozen_lockfile: frozen_lockfile_mode,
             };
 
             let installed = if packages.is_empty() {

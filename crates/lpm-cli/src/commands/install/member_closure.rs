@@ -831,10 +831,33 @@ fn undeclared_folder_links(graph: &mut WorkspaceLinkGraph<'_>, project_dir: &Pat
     projects
 }
 
+/// Refuses the package specs of an install that adds them to the projects
+/// at `target_dirs` when `Auto` freezes the install of any of them in CI.
+/// The caller checks the projects it changes, not the folder the command
+/// runs in: from a folder inside a member, `-w` targets the workspace root
+/// and no flag targets the member.
+pub(crate) fn refuse_package_specs_when_frozen<'a>(
+    target_dirs: impl IntoIterator<Item = &'a Path>,
+    frozen_lockfile: super::FrozenLockfileMode,
+) -> Result<(), LpmError> {
+    if frozen_lockfile != super::FrozenLockfileMode::Auto || !super::install_running_in_ci() {
+        return Ok(());
+    }
+    for dir in target_dirs {
+        if auto_freezes_in_ci(dir)? {
+            return Err(LpmError::Lockfile(
+                "frozen installs do not accept package specs. Run `lpm install` locally to update package.json and lpm.lock, or pass --no-frozen-lockfile for a mutable install."
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Whether `Auto` makes an install of the project at `project_dir` frozen
 /// in CI: for a workspace project, whether the workspace has a lockfile, as
 /// a recursive install decides it; otherwise whether the project has one.
-pub(crate) fn auto_freezes_in_ci(project_dir: &Path) -> Result<bool, LpmError> {
+fn auto_freezes_in_ci(project_dir: &Path) -> Result<bool, LpmError> {
     let Some(root) = workspace_root_of_project(project_dir)? else {
         return Ok(lpm_lockfile::Lockfile::read_for_project(project_dir).is_ok());
     };
