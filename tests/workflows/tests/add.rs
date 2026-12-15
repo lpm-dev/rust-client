@@ -1145,6 +1145,8 @@ async fn a_saved_answer_the_new_version_rejects_falls_back_to_the_default_with_a
         .success();
 
     // A dry run's JSON document carries the warning too, and changes nothing.
+    let record_before = project.read_file("lpm-sources.json");
+    let manifest_before = project.read_file("package.json");
     let preview = lpm_with_registry(&project, &mock.url())
         .args([
             "add",
@@ -1171,6 +1173,10 @@ async fn a_saved_answer_the_new_version_rejects_falls_back_to_the_default_with_a
             )),
         "{stdout}"
     );
+    assert_eq!(project.read_file("lpm-sources.json"), record_before);
+    assert_eq!(project.read_file("package.json"), manifest_before);
+    assert!(project.file_exists("vendor/b.txt"));
+    assert!(!project.file_exists("vendor/a.txt"));
 
     let output = lpm_with_registry(&project, &mock.url())
         .args([
