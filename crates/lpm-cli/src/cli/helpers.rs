@@ -729,10 +729,14 @@ pub(super) fn npmrc_project_dir(cwd: &std::path::Path, json_output: bool) -> std
 ///    `cwd` and return `cwd`. Otherwise return `cwd` unchanged and let
 ///    the bare-install path emit its existing "no package.json found"
 ///    error downstream.
+///
+/// `before_creating_manifest` runs with `cwd` before a missing manifest is
+/// created there, and its error leaves `cwd` as it was.
 pub(super) fn resolve_install_project_dir(
     cwd: &std::path::Path,
     adding_packages: bool,
     json_output: bool,
+    before_creating_manifest: impl FnOnce(&std::path::Path) -> Result<(), lpm_common::LpmError>,
 ) -> Result<std::path::PathBuf, lpm_common::LpmError> {
     if cwd.join("package.json").is_file()
         || cwd.join("Package.swift").is_file()
@@ -753,6 +757,7 @@ pub(super) fn resolve_install_project_dir(
     if !adding_packages {
         return Ok(cwd.to_path_buf());
     }
+    before_creating_manifest(cwd)?;
     // Auto-create a minimal manifest so `lpm i <pkg>` mirrors
     // `npm i <pkg>` in a fresh directory. `create_new` guards against
     // a TOCTOU race with a parallel writer — if someone else won the

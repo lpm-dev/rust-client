@@ -831,48 +831,55 @@ fn undeclared_folder_links(graph: &mut WorkspaceLinkGraph<'_>, project_dir: &Pat
     projects
 }
 
-/// Refuses the package specs of an install that adds them to the projects
-/// at `target_dirs` when `Auto` freezes the install of any of them in CI.
-/// The caller checks the projects it changes, not the folder the command
-/// runs in: from a folder inside a member, `-w` targets the workspace root
-/// and no flag targets the member.
-pub(crate) fn refuse_package_specs_when_frozen<'a>(
-    target_dirs: impl IntoIterator<Item = &'a Path>,
-    frozen_lockfile: super::FrozenLockfileMode,
+/// Refuses package specs in CI when `Auto` freezes the install they would
+/// change. Through target selection (`in_workspace`), the specs change the
+/// workspace whose root is the nearest above `project_dir`, as the install
+/// transaction picks it, whichever of its projects `-w`, `--filter` or the
+/// folder selects. Its installs are frozen when it has a lockfile, as a
+/// recursive install decides. Otherwise they change the project at
+/// `project_dir`, frozen when it has a lockfile, as its install decides.
+pub(crate) fn refuse_package_specs_when_frozen(
+    project_dir: &Path,
+    in_workspace: bool,
 ) -> Result<(), LpmError> {
-    if frozen_lockfile != super::FrozenLockfileMode::Auto || !super::install_running_in_ci() {
-        return Ok(());
-    }
-    for dir in target_dirs {
-        if auto_freezes_in_ci(dir)? {
-            return Err(LpmError::Lockfile(
-                "frozen installs do not accept package specs. Run `lpm install` locally to update package.json and lpm.lock, or pass --no-frozen-lockfile for a mutable install."
-                    .into(),
-            ));
-        }
+    let frozen = if in_workspace {
+        workspace_freezes_package_specs(project_dir)?
+    } else {
+        super::workspace_lockfile::exists(&project_dir.join(lpm_lockfile::LOCKFILE_NAME))
+    };
+    if frozen {
+        return Err(LpmError::Lockfile(
+            "frozen installs do not accept package specs. Run `lpm install` locally to update package.json and lpm.lock, or pass --no-frozen-lockfile for a mutable install."
+                .into(),
+        ));
     }
     Ok(())
 }
 
-/// Whether `Auto` makes an install of the project at `project_dir` frozen
-/// in CI: for a workspace project, whether the workspace has a lockfile, as
-/// a recursive install decides it; otherwise whether the project has one.
-fn auto_freezes_in_ci(project_dir: &Path) -> Result<bool, LpmError> {
-    let Some(root) = workspace_root_of_project(project_dir)? else {
-        return Ok(lpm_lockfile::Lockfile::read_for_project(project_dir).is_ok());
+/// Whether `Auto` freezes, in CI, the workspace that package specs added
+/// from `project_dir` change.
+fn workspace_freezes_package_specs(project_dir: &Path) -> Result<bool, LpmError> {
+    let Some(root) = crate::workspace_discovery_cache::find_workspace_root(project_dir)
+        .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?
+    else {
+        // `-w` or `--filter` outside a workspace fails once it picks its
+        // targets; the project's own lockfile decides until then.
+        return Ok(super::workspace_lockfile::exists(
+            &project_dir.join(lpm_lockfile::LOCKFILE_NAME),
+        ));
     };
     if let Some(decided) = super::workspace_lockfile::recorded_auto_frozen(&root) {
         return Ok(decided);
     }
-    match crate::workspace_discovery_cache::discover_workspace(project_dir)
-        .map_err(|error| LpmError::Workspace(error.to_string()))?
-    {
-        Some(workspace) => Ok(super::workspace_lockfile::decide_auto_frozen(
-            &workspace.root,
-            workspace_has_lockfile(&workspace),
-        )),
-        None => Ok(lpm_lockfile::Lockfile::read_for_project(project_dir).is_ok()),
-    }
+    // The root's lockfile settles it without reading the members.
+    let has_lockfile = root.join(lpm_lockfile::LOCKFILE_NAME).is_file()
+        || crate::workspace_discovery_cache::discover_workspace(&root)
+            .map_err(|error| LpmError::Workspace(error.to_string()))?
+            .is_some_and(|workspace| workspace_has_lockfile(&workspace));
+    Ok(super::workspace_lockfile::decide_auto_frozen(
+        &root,
+        has_lockfile,
+    ))
 }
 
 /// Whether an install in `frozen_lockfile` mode can be frozen here: always

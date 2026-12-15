@@ -109,7 +109,8 @@ pub(crate) use manifest::{AddInstallOptions, run_add_packages, run_install_filte
 pub(crate) use manifest::{StagedKind, stage_packages_to_manifest};
 pub(crate) use member_closure::{
     FrozenPreflight, copied_workspace_peer_names, forget_frozen_member_preflight,
-    validate_frozen_member_install, workspace_linked_dependency_names,
+    refuse_package_specs_when_frozen, validate_frozen_member_install,
+    workspace_linked_dependency_names,
 };
 use package::*;
 use patches::*;

@@ -1483,9 +1483,6 @@ pub(crate) struct AddInstallOptions {
     pub(crate) linker_override: Option<lpm_linker::LinkerMode>,
     pub(crate) no_security_summary: bool,
     pub(crate) auto_build: bool,
-    /// The command's frozen mode. Package specs are refused when `Auto`
-    /// freezes the install of a project they would be added to.
-    pub(crate) frozen_lockfile: FrozenLockfileMode,
 }
 
 /// Install specific packages: add them to package.json then run full install.
@@ -1547,10 +1544,6 @@ pub async fn run_add_packages(
     lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference,
     install_options: AddInstallOptions,
 ) -> Result<(), LpmError> {
-    super::member_closure::refuse_package_specs_when_frozen(
-        [project_dir],
-        install_options.frozen_lockfile,
-    )?;
     let reviewed = crate::typosquat_guard::guard_explicit_package_specs(
         project_dir,
         packages,
@@ -1986,10 +1979,6 @@ pub async fn run_install_filtered_add(
         .iter()
         .map(|m| crate::commands::install_targets::install_root_for(m).to_path_buf())
         .collect();
-    super::member_closure::refuse_package_specs_when_frozen(
-        member_install_roots.iter().map(PathBuf::as_path),
-        install_options.frozen_lockfile,
-    )?;
     let workspace_root_for_config: PathBuf =
         crate::workspace_discovery_cache::find_workspace_root(cwd)
             .ok()

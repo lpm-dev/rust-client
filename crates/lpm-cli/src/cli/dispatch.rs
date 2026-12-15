@@ -1010,7 +1010,6 @@ async fn async_main(cli: Cli) -> Result<()> {
             // add path doesn't crash on the missing file. Bare install
             // intentionally keeps the missing-manifest error — it has
             // nothing to install against.
-            let cwd = resolve_install_project_dir(&cwd, !packages.is_empty(), cli.json)?;
             let frozen_lockfile_mode = if frozen_lockfile {
                 commands::install::FrozenLockfileMode::Always
             } else if no_frozen_lockfile {
@@ -1022,6 +1021,27 @@ async fn async_main(cli: Cli) -> Result<()> {
                 packages.is_empty() || !frozen_lockfile,
                 "the parser rejects `--frozen-lockfile` with package specs"
             );
+            // In CI, `Auto` refuses package specs for an install it freezes,
+            // before anything is written or authorized.
+            let refuses_frozen_specs = !packages.is_empty()
+                && frozen_lockfile_mode == commands::install::FrozenLockfileMode::Auto
+                && commands::install::install_running_in_ci();
+            let cwd = resolve_install_project_dir(&cwd, !packages.is_empty(), cli.json, |dir| {
+                if refuses_frozen_specs {
+                    commands::install::refuse_package_specs_when_frozen(dir, false)?;
+                }
+                Ok(())
+            })?;
+            // Package specs go to the projects that target selection picks in
+            // a workspace, or to the project in `cwd` on its own.
+            let specs_select_targets = !packages.is_empty()
+                && (!filter.is_empty()
+                    || !filter_prod.is_empty()
+                    || workspace_root
+                    || lpm_workspace::discover_workspace(&cwd).ok().flatten().is_some());
+            if refuses_frozen_specs {
+                commands::install::refuse_package_specs_when_frozen(&cwd, specs_select_targets)?;
+            }
             let cfg = commands::config::GlobalConfig::load_checked()?;
             let eff_allow_new = allow_new || cfg.get_bool("allowNew").unwrap_or(false);
             let lpm_skills_preference =
@@ -1171,9 +1191,6 @@ async fn async_main(cli: Cli) -> Result<()> {
                 no_security_summary: no_security_summary
                     || cfg.get_bool("noSecuritySummary").unwrap_or(false),
                 auto_build: auto_build || cfg.get_bool("autoBuild").unwrap_or(false),
-                // The install paths refuse package specs once they know
-                // which projects the specs go to.
-                frozen_lockfile: frozen_lockfile_mode,
             };
 
             let installed = if packages.is_empty() {
@@ -1398,8 +1415,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 // legacy `run_add_packages` is still preferred for standalone
                 // projects; the workspace path now preserves the same
                 // per-package ecosystem routing after target selection.
-                let workspace = lpm_workspace::discover_workspace(&cwd).ok().flatten();
-                if workspace.is_some() {
+                if specs_select_targets {
                     commands::install::run_install_filtered_add(
                         &client,
                         &cwd,
@@ -3059,7 +3075,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
 
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            let cwd = resolve_install_project_dir(&cwd, false, cli.json)?;
+            let cwd = resolve_install_project_dir(&cwd, false, cli.json, |_| Ok(()))?;
             let cfg = commands::config::GlobalConfig::load_checked()?;
             let eff_allow_new = allow_new || cfg.get_bool("allowNew").unwrap_or(false);
             let lpm_skills_preference =

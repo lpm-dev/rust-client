@@ -1908,6 +1908,83 @@ async fn a_ci_install_of_a_package_from_a_locked_folder_inside_a_member_follows_
     assert!(project.read_file("package.json").contains("\"ms\""));
 }
 
+/// Runs `CI=true lpm install left-pad` with `args` in `dir` and checks that
+/// it is refused as frozen and leaves `files` as they were.
+fn assert_ci_package_specs_refused(
+    project: &TempProject,
+    dir: &str,
+    args: &[&str],
+    files: &[&str],
+) {
+    let read = || {
+        files
+            .iter()
+            .map(|path| std::fs::read(project.path().join(path)).ok())
+            .collect::<Vec<_>>()
+    };
+    let before = read();
+    let output = lpm(project)
+        .current_dir(project.path().join(dir))
+        .env("CI", "true")
+        .args(["install", "left-pad"])
+        .args(args)
+        .args(["--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the install");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{args:?}: {stderr}");
+    assert!(
+        stderr.contains("frozen installs do not accept package specs"),
+        "{args:?}: {stderr}"
+    );
+    assert_eq!(read(), before, "{args:?} changed {files:?}");
+}
+
+#[test]
+fn a_ci_install_of_a_package_into_a_member_with_a_workspace_of_its_own_follows_the_outer_lockfile()
+{
+    let project = TempProject::empty(
+        r#"{ "name": "outer", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "app", "version": "1.0.0", "private": true, "workspaces": ["modules/*"] }"#,
+    );
+    install_workspace_once(&project);
+    assert!(project.path().join("lpm.lock").exists());
+    assert!(!project.path().join("packages/app/lpm.lock").exists());
+
+    assert_ci_package_specs_refused(
+        &project,
+        ".",
+        &["--filter", "app"],
+        &["package.json", "lpm.lock", "packages/app/package.json"],
+    );
+}
+
+#[test]
+fn a_ci_install_of_a_package_is_refused_before_its_script_policy_is_authorized() {
+    let project = TempProject::empty(r#"{ "name": "locked", "version": "1.0.0" }"#);
+    install_once_in(&project, ".");
+    assert_ci_package_specs_refused(&project, ".", &["--yolo"], &["package.json", "lpm.lock"]);
+}
+
+#[test]
+fn a_ci_install_of_a_package_is_refused_beside_a_lockfile_it_cannot_read() {
+    let project = TempProject::empty(r#"{ "name": "broken-lock", "version": "1.0.0" }"#);
+    project.write_file("lpm.lock", "not a lockfile");
+    assert_ci_package_specs_refused(&project, ".", &[], &["package.json", "lpm.lock"]);
+}
+
+#[test]
+fn a_ci_install_of_a_package_beside_a_lockfile_without_a_manifest_creates_none() {
+    let project = TempProject::empty("{}");
+    std::fs::remove_file(project.path().join("package.json")).unwrap();
+    project.write_file("lpm.lock", "not a lockfile");
+    assert_ci_package_specs_refused(&project, ".", &[], &["package.json", "lpm.lock"]);
+    assert!(!project.path().join("package.json").exists());
+}
+
 /// Runs `lpm ci`, `lpm install --frozen-lockfile` and `CI=true lpm install`
 /// in `dir` and asserts each succeeds.
 fn assert_frozen_installs_succeed(project: &TempProject, dir: &str, context: &str) {
