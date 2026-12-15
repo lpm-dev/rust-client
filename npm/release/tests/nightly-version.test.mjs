@@ -73,7 +73,7 @@ test("nightly publishing is changed-only beside candidate-based stable routing",
   const schedule = read(".github/workflows/nightly-schedule.yml");
 
   assert.doesNotMatch(workflow, /^\s+schedule:\s*$/m, "nightly-schedule.yml starts nightlies; release.yml has no cron");
-  assert.match(schedule, /^  schedule:\n    - cron: "\d+ \*\/2 \* \* \*"$/m);
+  assert.match(schedule, /^  schedule:\n    - cron: "17,47 \* \* \* \*"$/m);
   assert.doesNotMatch(workflow, /^\s+tags:\s*$/m);
   assert.match(workflow, /^\s+- candidate$/m);
   assert.match(workflow, /^\s+- promote$/m);

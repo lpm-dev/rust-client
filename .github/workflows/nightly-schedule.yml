@@ -1,12 +1,10 @@
 name: Nightly schedule
 
-# GitHub delivers this repository's scheduled events many hours late, so a
-# nightly cron can't pick its hour. This fires every two hours instead; a
-# firing that lands in the UK night starts the nightly if none has run
-# tonight. npm/release/nightly-schedule.mjs decides.
 on:
   schedule:
-    - cron: "17 */2 * * *"
+    - cron: "17,47 * * * *"
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions: {}

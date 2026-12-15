@@ -209,7 +209,7 @@ test("a rerun repeats no job that already did its work, except the read-only imm
 
 test("the nightly starts only from nightly-schedule.yml, which can start a nightly and its retry and nothing else", () => {
   const workflow = read(".github/workflows/nightly-schedule.yml");
-  assert.match(workflow, /^on:\n  schedule:\n    - cron: "17 \*\/2 \* \* \*"\n  workflow_dispatch:\n\n/m);
+  assert.match(workflow, /^on:\n  schedule:\n    - cron: "17,47 \* \* \* \*"\n  push:\n    branches: \[main\]\n  workflow_dispatch:\n\n/m);
   assert.match(workflow, /^permissions: \{\}$/m);
   assert.match(workflow, /^concurrency:\n  group: nightly-schedule\n  cancel-in-progress: false$/m);
   const jobs = jobsOf(workflow);

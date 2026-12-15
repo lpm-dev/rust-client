@@ -25,7 +25,13 @@ cat > "$fixture/bin/gh" <<'EOF'
 #!/bin/bash
 set -euo pipefail
 test "$1" = api
-cat "$LPM_TEST_ARTIFACT_ARCHIVE"
+if [ "$2" = --paginate ]; then
+  test "$4" = "repos/lpm-dev/rust-client/actions/runs/123/artifacts?per_page=100"
+  printf '%s\n' "$LPM_TEST_PAGES"
+else
+  test "$2" = repos/lpm-dev/rust-client/actions/artifacts/42/zip
+  cat "$LPM_TEST_ARTIFACT_ARCHIVE"
+fi
 EOF
 chmod +x "$fixture/bin/gh"
 export PATH="$fixture/bin:$PATH"
@@ -117,5 +123,19 @@ done
 make_archive "$fixture/empty.zip"
 expect_refusal "the archive holds nothing" download "$fixture/empty.zip" "$(digest_of "$fixture/empty.zip")" "$fixture/empty-output"
 expect_absent "$fixture/empty-output"
+
+export GITHUB_REPOSITORY=lpm-dev/rust-client GITHUB_RUN_ID=123 GITHUB_SHA=abc
+export LPM_TEST_ARTIFACT_ARCHIVE="$fixture/artifact.zip"
+artifact=$(jq -n --arg digest "$(digest_of "$fixture/artifact.zip")" '{name:"unsigned-mac", id:42, digest:$digest, expired:false, workflow_run:{id:123, head_sha:"abc"}}')
+resolver="$repo_root/scripts/ci/download-run-artifact.sh"
+export LPM_TEST_PAGES
+LPM_TEST_PAGES="[{\"artifacts\":[]},{\"artifacts\":[$artifact]}]"
+bash "$resolver" unsigned-mac "$fixture/resolved"
+test "$(cat "$fixture/resolved/value.txt")" = verified
+for filter in '.expired = true' '.workflow_run.id = 124' '.workflow_run.head_sha = "def"' '.name = "other"' '., .'; do
+  LPM_TEST_PAGES=$(jq -c "[{artifacts:[$filter]}]" <<< "$artifact")
+  expect_refusal "Expected one immutable artifact" bash "$resolver" unsigned-mac "$fixture/rejected"
+  expect_absent "$fixture/rejected"
+done
 
 echo "verified artifact downloads pass"

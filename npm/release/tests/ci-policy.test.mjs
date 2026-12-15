@@ -666,9 +666,15 @@ test("release verification runs what pull requests leave out", () => {
 
   for (const id of ["build", "build-windows"]) {
     const job = workflowJobs(release).find(([name]) => name === id)?.[1] ?? "";
+    assert.match(job, /^    needs: release-metadata$/m);
+    assert.doesNotMatch(job, /secrets\.|environment:|id-token:|: write$/m);
+    assert.match(job, /mode == 'candidate' \|\| needs\.release-metadata\.outputs\.mode == 'full'/);
+  }
+  for (const id of ["sign-macos", "sign-windows"]) {
+    const job = workflowJobs(release).find(([name]) => name === id)?.[1] ?? "";
     for (const verification of ["verify-windows-filesystem", "verify-windows-filesystem-arm64", "verify-macos-workspace", "verify-audit-windows"]) {
       assert.match(job, new RegExp(`^      - ${verification}$`, "m"), `${id} must wait for ${verification}`);
-      assert.match(job, new RegExp(`needs\\.${verification}\\.result == 'success' &&`), `${id} must not build after ${verification} fails`);
+      assert.match(job, new RegExp(`needs\\.${verification}\\.result == 'success' &&`), `${id} must not sign after ${verification} fails`);
     }
   }
 
