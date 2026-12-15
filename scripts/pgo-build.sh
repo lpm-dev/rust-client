@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Two-pass Profile-Guided Optimization (PGO) build for `lpm-rs`.
+# Two-pass Profile-Guided Optimization (PGO) build for `lpm-rs`, with optional
+# macOS temporal `-order_file` (default on macOS) and Linux LLVM BOLT (`ENABLE_BOLT=1`).
 #
 #   1. Instrumented build (`-Cprofile-generate` + `-Clto=thin` in RUSTFLAGS so
 #      Cargo's `-C metadata` crate hashes stay identical to Pass 2).
@@ -7,6 +8,7 @@
 #      fresh-warm, ci-warm, ci-cold, up-to-date, workspace monorepo + catalogs, run).
 #   3. Merge `.profraw` -> `.profdata` using the active toolchain's `llvm-profdata`.
 #   4. Optimized release build (`-Cprofile-use`) with full LTO from `[profile.release]`.
+#   5. Optional post-link LLVM BOLT on Linux (`ENABLE_BOLT=1`).
 #
 # Prereqs:
 #   rustup component add llvm-tools
@@ -15,6 +17,7 @@
 # Usage:
 #   ./scripts/pgo-build.sh
 #   OUT_DIR=/tmp/lpm-pgo ./scripts/pgo-build.sh
+#   ENABLE_BOLT=1 OUT_DIR=/tmp/lpm-pgo ./scripts/pgo-build.sh
 #   TARGET=aarch64-apple-darwin OUT_DIR=/tmp/lpm-pgo ./scripts/pgo-build.sh
 set -euo pipefail
 
@@ -37,9 +40,12 @@ TARGET="${TARGET:-}"
 FEATURES="${FEATURES:-}"
 EXTRA_RUSTFLAGS="${RUSTFLAGS:-}"
 PASS1_LTO="${PGO_PASS1_LTO:-thin}"
+ENABLE_BOLT="${ENABLE_BOLT:-0}"
+ENABLE_MACOS_ORDER="${ENABLE_MACOS_ORDER:-1}"
 PROFRAW_DIR="$OUT_DIR/pgo-profraw"
 PROFDATA_DIR="$OUT_DIR/pgo-profdata"
 PROFDATA="$PROFDATA_DIR/merged.profdata"
+RAW_ORDER="$PROFDATA_DIR/lpm-raw.order"
 
 SYSROOT="$(rustc --print sysroot)"
 HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
@@ -81,9 +87,21 @@ rm -rf "$BUILD_PROFRAW_DIR"
 mkdir -p "$BUILD_PROFRAW_DIR"
 
 EFFECTIVE_TARGET="${TARGET:-$HOST_TRIPLE}"
+USE_MACOS_ORDER=0
+if [[ "$ENABLE_MACOS_ORDER" == "1" && "$EFFECTIVE_TARGET" == *-apple-darwin ]]; then
+	USE_MACOS_ORDER=1
+fi
+USE_LINUX_BOLT=0
+if [[ "$ENABLE_BOLT" == "1" && "$EFFECTIVE_TARGET" == *-unknown-linux-gnu ]]; then
+	USE_LINUX_BOLT=1
+fi
+
 # Override LTO via RUSTFLAGS rather than CARGO_PROFILE_RELEASE_* so Cargo does
 # not alter `-C metadata` crate hashes between Pass 1 and Pass 2.
 PASS1_RUSTFLAGS="${EXTRA_RUSTFLAGS:+$EXTRA_RUSTFLAGS }-Cprofile-generate=$PROFRAW_DIR -Clto=$PASS1_LTO"
+if [[ "$USE_MACOS_ORDER" -eq 1 ]]; then
+	PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -Cllvm-args=-pgo-temporal-instrumentation"
+fi
 if [[ "$EFFECTIVE_TARGET" == aarch64-*linux* ]]; then
 	# Instrumented pass-1 `.text` can exceed AArch64's 128 MiB BL branch range
 	# under GNU ld.bfd without explicit stub-group placement.
@@ -114,14 +132,35 @@ node "$REPO_ROOT/scripts/release/pgo-train.mjs" \
 	--profraw-dir "$PROFRAW_DIR"
 
 echo "▶ pass 3: merge .profraw -> .profdata"
-"$LLVM_PROFDATA" merge -o "$PROFDATA" "$PROFRAW_DIR"/*.profraw
+MERGE_ARGS=(merge -o "$PROFDATA")
+if [[ "$USE_MACOS_ORDER" -eq 1 ]]; then
+	MERGE_ARGS+=(--temporal-profile-max-trace-length=100000)
+fi
+"$LLVM_PROFDATA" "${MERGE_ARGS[@]}" "$PROFRAW_DIR"/*.profraw
 PROFDATA_SIZE=$(wc -c < "$PROFDATA" | tr -d ' ')
 echo "  merged profile: $PROFDATA ($PROFDATA_SIZE bytes)"
 
+if [[ "$USE_MACOS_ORDER" -eq 1 ]]; then
+	echo "▶ pass 3b: generate macOS temporal function order"
+	"$LLVM_PROFDATA" order --output="$RAW_ORDER" "$PROFDATA"
+fi
+
 echo "▶ pass 4: PGO release build (full LTO)"
-CARGO_TARGET_DIR="$PASS2_TARGET_DIR" \
-	RUSTFLAGS="${EXTRA_RUSTFLAGS:+$EXTRA_RUSTFLAGS }-Cprofile-use=$PROFDATA" \
-	cargo "${CARGO_ARGS[@]}"
+PASS2_RUSTFLAGS="${EXTRA_RUSTFLAGS:+$EXTRA_RUSTFLAGS }-Cprofile-use=$PROFDATA"
+PASS2_ENV=(CARGO_TARGET_DIR="$PASS2_TARGET_DIR")
+if [[ "$USE_MACOS_ORDER" -eq 1 ]]; then
+	TRIPLE_UPPER="$(printf '%s' "$EFFECTIVE_TARGET" | tr '[:lower:]-' '[:upper:]_')"
+	PASS2_ENV+=(
+		"CARGO_TARGET_${TRIPLE_UPPER}_LINKER=$REPO_ROOT/scripts/release/macos-order-linker.mjs"
+		"LPM_MACOS_RAW_ORDER_FILE=$RAW_ORDER"
+	)
+fi
+if [[ "$USE_LINUX_BOLT" -eq 1 ]]; then
+	# Keep symbols via -Cstrip=none in RUSTFLAGS (not CARGO_PROFILE_RELEASE_STRIP)
+	# so Cargo's -C metadata hashes still match Pass 1.
+	PASS2_RUSTFLAGS="$PASS2_RUSTFLAGS -Cstrip=none -C link-arg=-Wl,--emit-relocs"
+fi
+env ${PASS2_ENV[@]+"${PASS2_ENV[@]}"} RUSTFLAGS="$PASS2_RUSTFLAGS" cargo "${CARGO_ARGS[@]}"
 
 FINAL_BIN="$PASS2_TARGET_DIR/$BIN_REL"
 if [[ ! -x "$FINAL_BIN" && -x "${FINAL_BIN}.exe" ]]; then
@@ -133,8 +172,15 @@ if [[ ! -x "$FINAL_BIN" ]]; then
 fi
 
 mkdir -p "$OUT_DIR/release"
-cp "$FINAL_BIN" "$OUT_DIR/release/$(basename "$FINAL_BIN")"
 OUT_BIN="$OUT_DIR/release/$(basename "$FINAL_BIN")"
+if [[ "$USE_LINUX_BOLT" -eq 1 ]]; then
+	echo "▶ pass 5: post-link LLVM BOLT optimization"
+	bash "$REPO_ROOT/scripts/release/bolt-optimize.sh" \
+		--input "$FINAL_BIN" \
+		--output "$OUT_BIN"
+else
+	cp "$FINAL_BIN" "$OUT_BIN"
+fi
 BINARY_SIZE=$(wc -c < "$OUT_BIN" | tr -d ' ')
 
 echo
