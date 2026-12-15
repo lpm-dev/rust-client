@@ -1631,12 +1631,13 @@ pub(crate) fn change_overrides_unlocked(
     vault_id: &str,
     edits: &[crate::companion::overrides::change::Edit],
     expect: crate::overrides::Expect<'_>,
-) -> Result<crate::companion::overrides::change::ChangePlan, String> {
+) -> Result<(crate::companion::overrides::change::ChangePlan, bool), String> {
     let mut companion = FileCompanion::open(directory)?;
     let mut plan = plan_with(&mut companion, vault_id, edits, expect)?;
     check_brokered_override_edits(&mut companion, plan.gate.marker(), vault_id, edits)?;
+    let mutated = !plan.mutations.is_empty();
     commit_plan(&mut companion, vault_id, &mut plan)?;
-    Ok(plan)
+    Ok((plan, mutated))
 }
 
 /// Write `environments` and carry `edits`, the environments the write

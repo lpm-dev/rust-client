@@ -83,7 +83,7 @@ impl BrokerTransport for UnixSocketTransport {
                 if request.is_hello() {
                     match &resp {
                         BrokerWireResponse::Hello(hello_resp)
-                            if validate_hello_reply(hello_resp.clone()).is_ok() =>
+                            if validate_hello_reply(hello_resp).is_ok() =>
                         {
                             self.hello_verified = true;
                         }
@@ -124,7 +124,7 @@ impl BrokerTransport for UnixSocketTransport {
         self.stream.is_some() && self.hello_verified
     }
 
-    fn send_notice_nonblocking(&mut self, notice: &NoticeRequest, hello: &HelloRequest) {
+    fn send_notice_nonblocking(&mut self, notice: &NoticeRequest, client_version: &str) {
         // Use a dedicated short-timeout connection and verify `hello` before
         // sending `notice`, never stalling longer than 50 ms on a slow peer.
         let Ok(mut stream) = UnixStream::connect(&self.socket_path) else {
@@ -133,7 +133,8 @@ impl BrokerTransport for UnixSocketTransport {
         let short_timeout = Duration::from_millis(50);
         let _ = stream.set_write_timeout(Some(short_timeout));
         let _ = stream.set_read_timeout(Some(short_timeout));
-        if encode_frame(&mut stream, &BrokerWireRequestRef::Hello(hello)).is_err() {
+        let hello = HelloRequest::current(client_version);
+        if encode_frame(&mut stream, &BrokerWireRequestRef::Hello(&hello)).is_err() {
             return;
         }
         let Ok(BrokerWireResponse::Hello(hello_resp)) =
@@ -141,7 +142,7 @@ impl BrokerTransport for UnixSocketTransport {
         else {
             return;
         };
-        if validate_hello_reply(hello_resp).is_err() {
+        if validate_hello_reply(&hello_resp).is_err() {
             return;
         }
         if encode_frame(&mut stream, &BrokerWireRequestRef::Notice(notice)).is_ok() {

@@ -118,13 +118,11 @@ impl HomeScope {
             return Err("home_digest must be a 64-character lowercase hex SHA-256".to_owned());
         }
         if let Some(scope) = &self.credential_scope
-            && (scope.is_empty()
-                || scope.len() > 64
-                || !scope
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+            && scope.as_str() != &self.home_digest[..16]
         {
-            return Err("credential_scope must be 1..=64 ASCII [A-Za-z0-9_-] chars".to_owned());
+            return Err(
+                "credential_scope must equal the first 16 hex characters of home_digest".to_owned(),
+            );
         }
         Ok(())
     }
@@ -782,9 +780,9 @@ struct BoundedZeroizingWriter {
 }
 
 impl BoundedZeroizingWriter {
-    fn new(limit: usize) -> Self {
+    fn with_capacity(initial_capacity: usize, limit: usize) -> Self {
         Self {
-            buf: Zeroizing::new(Vec::with_capacity(512.min(limit))),
+            buf: Zeroizing::new(Vec::with_capacity(initial_capacity.min(limit))),
             limit,
             exceeded: false,
         }
@@ -812,13 +810,48 @@ impl Write for BoundedZeroizingWriter {
 /// Encodes a serializable broker message into a bounded, zeroizing JSON byte
 /// buffer without ever growing past [`MAX_MESSAGE_BYTES`].
 pub fn encode_payload<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, String> {
-    let mut writer = BoundedZeroizingWriter::new(MAX_MESSAGE_BYTES);
+    encode_payload_with_capacity(value, 512)
+}
+
+/// Encodes a serializable broker message with an initial buffer capacity hint
+/// so large secret-bearing frames avoid reallocating old heap slabs.
+pub fn encode_payload_with_capacity<T: Serialize>(
+    value: &T,
+    initial_capacity: usize,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut writer = BoundedZeroizingWriter::with_capacity(initial_capacity, MAX_MESSAGE_BYTES);
     match serde_json::to_writer(&mut writer, value) {
         Ok(()) => Ok(writer.buf),
         Err(_) if writer.exceeded => Err(format!(
             "encoded broker message exceeds limit ({MAX_MESSAGE_BYTES} bytes)"
         )),
         Err(err) => Err(format!("failed to encode broker message: {err}")),
+    }
+}
+
+impl BrokerWireRequestRef<'_> {
+    /// Conservative encoded byte-size estimate for pre-sizing the zeroizing
+    /// serialization buffer without reallocating secret payloads.
+    pub fn estimated_encoded_bytes(self) -> usize {
+        match self {
+            Self::Hello(_) | Self::Notice(_) => 512,
+            Self::KeychainBatch(batch) => {
+                let data_bytes: usize = batch
+                    .operations
+                    .iter()
+                    .map(|op| match op {
+                        TypedKeychainOp::Update { data, .. }
+                        | TypedKeychainOp::Add { data, .. } => {
+                            data.len().div_ceil(3).saturating_mul(4)
+                        }
+                        _ => 0,
+                    })
+                    .sum();
+                512usize
+                    .saturating_add(batch.operations.len().saturating_mul(256))
+                    .saturating_add(data_bytes)
+            }
+        }
     }
 }
 
@@ -886,7 +919,14 @@ mod zeroizing_bytes {
         value: &Zeroizing<Vec<u8>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let mut encoded = Zeroizing::new(String::with_capacity(value.len().div_ceil(3) * 4));
+        let encoded_len = value.len().div_ceil(3).saturating_mul(4);
+        if encoded_len > crate::MAX_MESSAGE_BYTES {
+            return Err(serde::ser::Error::custom(format!(
+                "encoded broker payload exceeds limit ({} bytes)",
+                crate::MAX_MESSAGE_BYTES
+            )));
+        }
+        let mut encoded = Zeroizing::new(String::with_capacity(encoded_len));
         STANDARD.encode_string(value.as_slice(), &mut encoded);
         serializer.serialize_str(&encoded)
     }
@@ -917,8 +957,14 @@ mod opt_zeroizing_bytes {
     ) -> Result<S::Ok, S::Error> {
         match value {
             Some(bytes) => {
-                let mut encoded =
-                    Zeroizing::new(String::with_capacity(bytes.len().div_ceil(3) * 4));
+                let encoded_len = bytes.len().div_ceil(3).saturating_mul(4);
+                if encoded_len > crate::MAX_MESSAGE_BYTES {
+                    return Err(serde::ser::Error::custom(format!(
+                        "encoded broker payload exceeds limit ({} bytes)",
+                        crate::MAX_MESSAGE_BYTES
+                    )));
+                }
+                let mut encoded = Zeroizing::new(String::with_capacity(encoded_len));
                 STANDARD.encode_string(bytes.as_slice(), &mut encoded);
                 serializer.serialize_some(encoded.as_str())
             }
@@ -1083,5 +1129,31 @@ mod tests {
         assert!(decode_frame::<BrokerWireRequest>(&mut huge.as_slice()).is_err());
         let zero = 0u32.to_be_bytes();
         assert!(decode_frame::<BrokerWireRequest>(&mut zero.as_slice()).is_err());
+    }
+
+    #[test]
+    fn home_scope_requires_credential_scope_to_match_home_digest_prefix() {
+        let digest = "0123456789abcdef".repeat(4);
+        let valid_default = HomeScope {
+            home_digest: digest.clone(),
+            credential_scope: None,
+        };
+        assert!(valid_default.validate().is_ok());
+
+        let valid_scoped = HomeScope {
+            home_digest: digest.clone(),
+            credential_scope: Some("0123456789abcdef".to_owned()),
+        };
+        assert!(valid_scoped.validate().is_ok());
+        assert_eq!(
+            valid_scoped.derived_keychain_service().unwrap(),
+            "dev.lpm.vault:0123456789abcdef"
+        );
+
+        let mismatched = HomeScope {
+            home_digest: digest,
+            credential_scope: Some("fedcba9876543210".to_owned()),
+        };
+        assert!(mismatched.validate().is_err());
     }
 }

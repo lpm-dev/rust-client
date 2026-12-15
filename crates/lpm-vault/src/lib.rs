@@ -1421,7 +1421,7 @@ pub fn try_get_all_environments(
     };
     validate_explicit_vault_id(&vault_id)?;
     with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
-        Ok(read_all_environments_unlocked(directory, &vault_id)?.unwrap_or_default())
+        Ok(read_all_environments_readonly_unlocked(directory, &vault_id)?.unwrap_or_default())
     })
 }
 
@@ -1430,7 +1430,7 @@ pub fn try_get_all_environments_for_vault_id(
 ) -> Result<HashMap<String, HashMap<String, String>>, String> {
     validate_explicit_vault_id(vault_id)?;
     with_project_vault_transaction(|directory| {
-        Ok(read_all_environments_unlocked(directory, vault_id)?.unwrap_or_default())
+        Ok(read_all_environments_readonly_unlocked(directory, vault_id)?.unwrap_or_default())
     })
 }
 
@@ -2194,6 +2194,7 @@ struct EnvironmentInitializationVault {
     project_path: String,
     environments: EnvironmentMap,
     changed: bool,
+    _lock_pin: Option<storage_transaction::VaultLockPinGuard>,
 }
 
 struct PreparedEnvironmentFileInitialization<'a> {
@@ -2216,8 +2217,8 @@ pub fn capture_environment_initialization_snapshot(
     };
     validate_explicit_vault_id(vault_id)?;
     with_project_vault_transaction(|directory| {
-        let (environments, payload_digest) =
-            read_all_environments_with_digest_unlocked(directory, vault_id)?;
+        let ((environments, payload_digest), _pin) =
+            read_all_environments_for_write_unlocked(directory, vault_id)?;
         Ok(EnvironmentInitializationSnapshot {
             vault_id: Some(vault_id.to_owned()),
             environments: environments.unwrap_or_default(),
@@ -2295,11 +2296,13 @@ fn load_environment_initialization_vault<'a>(
             .unwrap_or_else(|_| project_dir.to_path_buf())
             .display()
             .to_string();
-        let environments = match vault_id.as_deref() {
+        let (environments, lock_pin) = match vault_id.as_deref() {
             Some(vault_id) => {
-                read_all_environments_unlocked(directory, vault_id)?.unwrap_or_default()
+                let ((envs, _), pin) =
+                    read_all_environments_for_write_unlocked(directory, vault_id)?;
+                (envs.unwrap_or_default(), Some(pin))
             }
-            None => HashMap::new(),
+            None => (HashMap::new(), None),
         };
         *state = Some(EnvironmentInitializationVault {
             vault_id,
@@ -2307,6 +2310,7 @@ fn load_environment_initialization_vault<'a>(
             project_path,
             environments,
             changed: false,
+            _lock_pin: lock_pin,
         });
     }
     state
@@ -2406,10 +2410,17 @@ fn initialize_environments_from_files_inner(
         }
         let mut state = match snapshot {
             Some(snapshot) if snapshot.vault_id == current_vault_id => {
-                let current_digest = match current_vault_id.as_deref() {
+                let gen_before = storage_transaction::vault_lock_release_generation();
+                let mut current_digest = match current_vault_id.as_deref() {
                     Some(vault_id) => vault_payload_digest_unlocked(directory, vault_id)?,
                     None => None,
                 };
+                let pin = storage_transaction::enter_vault_lock_pin();
+                if let Some(vault_id) = current_vault_id.as_deref()
+                    && storage_transaction::vault_lock_release_generation() != gen_before
+                {
+                    current_digest = vault_payload_digest_unlocked(directory, vault_id)?;
+                }
                 (current_digest == snapshot.payload_digest).then_some(
                     EnvironmentInitializationVault {
                         vault_id: current_vault_id,
@@ -2417,6 +2428,7 @@ fn initialize_environments_from_files_inner(
                         project_path: project_path.clone(),
                         environments: snapshot.environments,
                         changed: false,
+                        _lock_pin: Some(pin),
                     },
                 )
             }
@@ -2877,8 +2889,9 @@ fn commit_remote_environments_inner(
     with_project_vault_transaction(|directory| {
         links::require_for_write(directory, project_dir, expected_vault_id)?;
         let recording = history::scope::begin(expected_vault_id, &source);
-        let mut latest =
-            Some(read_all_environments_unlocked(directory, expected_vault_id)?.unwrap_or_default());
+        let ((latest_envs, _), _pin) =
+            read_all_environments_for_write_unlocked(directory, expected_vault_id)?;
+        let mut latest = Some(latest_envs.unwrap_or_default());
         let (mut resolved, mut organization_undo) = match target {
             RemoteSyncTarget::Personal => {
                 if latest.as_ref() != Some(baseline) {
@@ -3084,18 +3097,10 @@ fn read_all_environments_excluding_overrides_unlocked(
     )
 }
 
-fn read_all_environments_unlocked(
+fn read_all_environments_readonly_unlocked(
     directory: &storage_transaction::VaultStorageDirectory,
     vault_id: &str,
 ) -> Result<Option<EnvironmentMap>, String> {
-    read_all_environments_with_digest_unlocked(directory, vault_id)
-        .map(|(environments, _)| environments)
-}
-
-fn read_all_environments_with_digest_unlocked(
-    directory: &storage_transaction::VaultStorageDirectory,
-    vault_id: &str,
-) -> Result<(Option<EnvironmentMap>, Option<[u8; 32]>), String> {
     #[cfg(test)]
     ENVIRONMENT_FULL_DECODE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
@@ -3104,20 +3109,59 @@ fn read_all_environments_with_digest_unlocked(
         broker::EnvironmentScope::AllProjectEnvironments,
         || {
             if force_file_vault_backend() {
-                return fallback::read_all_environments_with_digest_unlocked(directory, vault_id);
+                return fallback::read_all_environments_with_digest_unlocked(directory, vault_id)
+                    .map(|(envs, _)| envs);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let (envs, _) = keychain::try_read_all_environments_with_digest_unlocked(vault_id)?;
+                let _ = broker::take_current_scope_values_projection();
+                Ok(envs)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                fallback::read_all_environments_with_digest_unlocked(directory, vault_id)
+                    .map(|(envs, _)| envs)
+            }
+        },
+    )
+}
+
+type EnvironmentsWithDigest = (Option<EnvironmentMap>, Option<[u8; 32]>);
+
+fn read_all_environments_for_write_unlocked(
+    directory: &storage_transaction::VaultStorageDirectory,
+    vault_id: &str,
+) -> Result<
+    (
+        EnvironmentsWithDigest,
+        storage_transaction::VaultLockPinGuard,
+    ),
+    String,
+> {
+    #[cfg(test)]
+    ENVIRONMENT_FULL_DECODE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+    broker::with_operation_scope(
+        vault_id,
+        broker::EnvironmentScope::AllProjectEnvironments,
+        || {
+            if force_file_vault_backend() {
+                let read =
+                    fallback::read_all_environments_with_digest_unlocked(directory, vault_id)?;
+                let pin = storage_transaction::enter_vault_lock_pin();
+                return Ok((read, pin));
             }
             #[cfg(target_os = "macos")]
             {
                 let gen_before = storage_transaction::vault_lock_release_generation();
                 let mut read = keychain::try_read_all_environments_with_digest_unlocked(vault_id)?;
-                // If `.vault-keychain.lock` was temporarily released while
-                // waiting for approval during this read, another process may
-                // have committed a change. Re-read once with the lock pinned so
-                // read-modify-write callers always merge from fresh base state.
+                // Pin `.vault-keychain.lock` through commit; if it was
+                // temporarily released while waiting for approval during this
+                // read, re-read once so callers merge from fresh base state.
+                let pin = storage_transaction::enter_vault_lock_pin();
                 if storage_transaction::vault_lock_release_generation() != gen_before {
-                    read = storage_transaction::with_vault_lock_pinned(|| {
-                        keychain::try_read_all_environments_with_digest_unlocked(vault_id)
-                    })?;
+                    read = keychain::try_read_all_environments_with_digest_unlocked(vault_id)?;
                 }
                 let (projected, _) = broker::take_current_scope_values_projection();
                 if projected {
@@ -3126,11 +3170,14 @@ fn read_all_environments_with_digest_unlocked(
                         "refusing to read-modify-write from a projected partial environment view; approve all environment classes in LPM Vault",
                     )));
                 }
-                Ok(read)
+                Ok((read, pin))
             }
             #[cfg(not(target_os = "macos"))]
             {
-                fallback::read_all_environments_with_digest_unlocked(directory, vault_id)
+                let read =
+                    fallback::read_all_environments_with_digest_unlocked(directory, vault_id)?;
+                let pin = storage_transaction::enter_vault_lock_pin();
+                Ok((read, pin))
             }
         },
     )
@@ -3149,7 +3196,15 @@ fn vault_payload_digest_unlocked(
             }
             #[cfg(target_os = "macos")]
             {
-                keychain::vault_payload_digest_unlocked(vault_id)
+                let digest = keychain::vault_payload_digest_unlocked(vault_id)?;
+                let (projected, _) = broker::take_current_scope_values_projection();
+                if projected {
+                    return Err(broker::format_env_broker_error(&broker::BrokerError::new(
+                        broker::BrokerErrorCode::ScopeDenied,
+                        "refusing to compare write snapshot against a projected partial environment view; approve all environment classes in LPM Vault",
+                    )));
+                }
+                Ok(digest)
             }
             #[cfg(not(target_os = "macos"))]
             {

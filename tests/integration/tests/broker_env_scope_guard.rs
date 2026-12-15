@@ -60,6 +60,7 @@ fn is_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
 }
 
 struct VaultScopeVisitor {
+    file: String,
     in_fn: String,
     scope_depth: usize,
     violations: Vec<String>,
@@ -82,6 +83,17 @@ impl<'ast> Visit<'ast> for VaultScopeVisitor {
         let prev = std::mem::replace(&mut self.in_fn, node.sig.ident.to_string());
         visit::visit_item_fn(self, node);
         self.in_fn = prev;
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        let name = path_tail(&node.path);
+        if name == "with_history_store" && self.scope_depth == 0 {
+            self.violations.push(format!(
+                "unscoped `with_history_store!` invocation inside `{}::{}`",
+                self.file, self.in_fn
+            ));
+        }
+        visit::visit_macro(self, node);
     }
 
     fn visit_expr_call(&mut self, node: &'ast ExprCall) {
@@ -107,8 +119,9 @@ impl<'ast> Visit<'ast> for VaultScopeVisitor {
                 return;
             }
 
+            let normalized_keychain = callee.strip_prefix("crate::").unwrap_or(callee.as_str());
             let is_non_data_home_helper = matches!(
-                callee.as_str(),
+                normalized_keychain,
                 "keychain::recover_project_transaction_unlocked"
                     | "keychain::any_project_protected"
                     | "keychain::has_pending_transaction_affecting_marker"
@@ -116,7 +129,7 @@ impl<'ast> Visit<'ast> for VaultScopeVisitor {
                     | "keychain::repair_companion_data"
                     | "keychain::plant_debug_companion_state"
             );
-            let guarded_backend_call = (callee.starts_with("keychain::")
+            let guarded_backend_call = (normalized_keychain.starts_with("keychain::")
                 && !is_non_data_home_helper)
                 || matches!(
                     callee.as_str(),
@@ -124,8 +137,8 @@ impl<'ast> Visit<'ast> for VaultScopeVisitor {
                 );
             if guarded_backend_call && self.scope_depth == 0 {
                 self.violations.push(format!(
-                    "unscoped Keychain backend call `{callee}` inside `lpm-vault/src/lib.rs::{}`",
-                    self.in_fn
+                    "unscoped Keychain backend call `{callee}` inside `{}::{}`",
+                    self.file, self.in_fn
                 ));
             }
         }
@@ -135,15 +148,24 @@ impl<'ast> Visit<'ast> for VaultScopeVisitor {
 
 #[test]
 fn lpm_vault_keychain_reads_and_writes_require_explicit_environment_scope() {
-    let ast = parse_file("crates/lpm-vault/src/lib.rs");
     let mut visitor = VaultScopeVisitor {
+        file: String::new(),
         in_fn: String::new(),
         scope_depth: 0,
         violations: Vec::new(),
         write_all_uses_all_envs: false,
         write_all_following_uses_all_envs: false,
     };
-    visitor.visit_file(&ast);
+    for rel in [
+        "crates/lpm-vault/src/lib.rs",
+        "crates/lpm-vault/src/overrides.rs",
+        "crates/lpm-vault/src/history/mod.rs",
+        "crates/lpm-vault/src/history/api.rs",
+    ] {
+        let ast = parse_file(rel);
+        visitor.file = rel.to_owned();
+        visitor.visit_file(&ast);
+    }
 
     assert!(
         visitor.violations.is_empty(),

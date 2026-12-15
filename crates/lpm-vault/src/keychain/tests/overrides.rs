@@ -897,13 +897,14 @@ fn the_check_before_values_refuses_a_record_whose_approval_attributes_contradict
 fn removing_overrides_from_a_project_without_values_changes_nothing_and_says_so() {
     let mut storage = MemoryProjectStorage::default();
     let _scope = crate::companion::LockScope::enter();
-    let plan = crate::keychain::overrides::change_with_storage(
+    let (plan, mutated) = crate::keychain::overrides::change_with_storage(
         &mut storage,
         VAULT,
         &[remove("API_URL"), Edit::ClearAll],
         crate::overrides::Expect::Nothing,
     )
     .expect("nothing to remove");
+    assert!(!mutated);
     assert!(plan.mutations.is_empty());
     assert!(matches!(
         plan.effects[..],
@@ -1036,7 +1037,7 @@ fn a_first_override_under_values_that_need_approval_asks_once_on_this_macs_keych
     eprintln!(
         "\nmacOS asks to approve the first override now. Approve every prompt and count them: one is expected.\n"
     );
-    let planned = {
+    let (planned, mutated) = {
         let _scope = crate::companion::LockScope::enter();
         crate::macos_keychain::prompting_for_personal_overrides(|| {
             recover_project_transaction(&mut storage)?;
@@ -1049,6 +1050,7 @@ fn a_first_override_under_values_that_need_approval_asks_once_on_this_macs_keych
         })
     }
     .expect("set the first override");
+    assert!(mutated);
     assert!(planned.activated);
     assert_eq!(
         storage.probe(&overrides_account(), &[PROJECT_INDEX_MARKER_ACCOUNT]),

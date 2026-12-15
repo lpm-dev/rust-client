@@ -340,6 +340,47 @@ fn map_broker_access(access: crate::broker::KeychainAccessClass) -> ClaimedAcces
     }
 }
 
+fn note_broker_account_projection(
+    account: &str,
+    projected: bool,
+    cross_class_tainted_keys: Vec<(String, String)>,
+) {
+    enum Target {
+        Values,
+        Overrides,
+        Other,
+    }
+    let target = crate::broker::with_current_operation_scope(|s| {
+        if s.vault_id == account {
+            Target::Values
+        } else if matches!(
+            crate::companion::account::CompanionAccount::parse(account),
+            Some(crate::companion::account::CompanionAccount::Record { kind, vault_id, .. })
+                if vault_id == s.vault_id && kind == crate::companion::overrides::OVERRIDES_KIND
+        ) {
+            Target::Overrides
+        } else {
+            Target::Other
+        }
+    })
+    .unwrap_or(Target::Other);
+    match target {
+        Target::Values => {
+            crate::broker::note_current_scope_values_projection(
+                projected,
+                cross_class_tainted_keys,
+            );
+        }
+        Target::Overrides => {
+            crate::broker::note_current_scope_overrides_projection(
+                projected,
+                cross_class_tainted_keys,
+            );
+        }
+        Target::Other => {}
+    }
+}
+
 /// [`approving_once`] for a Keychain call, given the context to pass.
 /// `reason` says what the run's approval is for, if the call is the first
 /// to need it. Releases `.vault-keychain.lock` around the blocking prompt.
@@ -806,14 +847,7 @@ impl SecurityFrameworkBackend {
                     cross_class_tainted_keys,
                     ..
                 } => {
-                    if crate::broker::with_current_operation_scope(|s| s.vault_id == account)
-                        .unwrap_or(false)
-                    {
-                        crate::broker::note_current_scope_values_projection(
-                            projected,
-                            cross_class_tainted_keys,
-                        );
-                    }
+                    note_broker_account_projection(account, projected, cross_class_tainted_keys);
                     Ok(data.map(|mut bytes| std::mem::take(&mut *bytes)))
                 }
                 _ => Err(crate::broker::BrokerError::new(
@@ -845,14 +879,7 @@ impl SecurityFrameworkBackend {
                     projected,
                     cross_class_tainted_keys,
                 } => {
-                    if crate::broker::with_current_operation_scope(|s| s.vault_id == account)
-                        .unwrap_or(false)
-                    {
-                        crate::broker::note_current_scope_values_projection(
-                            projected,
-                            cross_class_tainted_keys,
-                        );
-                    }
+                    note_broker_account_projection(account, projected, cross_class_tainted_keys);
                     match data {
                         None => Ok(None),
                         Some(mut bytes) => Ok(Some((
@@ -907,16 +934,28 @@ impl SecurityFrameworkBackend {
         match first_direct {
             Ok(first_val) => {
                 // Approval Off & screen unlocked: read the remaining items
-                // directly without touching the broker.
+                // directly without touching the broker. When values are absent,
+                // skip unused overrides reads to avoid an extra Keychain lookup.
+                let first_absent = first_val.is_none();
                 let mut out = Vec::with_capacity(accounts.len());
                 out.push(first_val);
                 for account in &accounts[1..] {
+                    if first_absent
+                        && matches!(
+                            crate::companion::account::CompanionAccount::parse(account),
+                            Some(crate::companion::account::CompanionAccount::Record { kind, .. })
+                                if kind == crate::companion::overrides::OVERRIDES_KIND
+                        )
+                    {
+                        out.push(None);
+                        continue;
+                    }
                     out.push(Self::read_with_access(service, account)?);
                 }
                 Ok(out)
             }
             Err(KeychainStorageError::InteractionNotAllowed) => {
-                if let Some((vault_id, environments)) =
+                if let Some((_vault_id, environments)) =
                     crate::broker::with_current_operation_scope(|scope| {
                         (scope.vault_id.clone(), scope.environments.clone())
                     })
@@ -943,12 +982,11 @@ impl SecurityFrameworkBackend {
                                         projected,
                                         cross_class_tainted_keys,
                                     } => {
-                                        if *account == vault_id {
-                                            crate::broker::note_current_scope_values_projection(
-                                                projected,
-                                                cross_class_tainted_keys,
-                                            );
-                                        }
+                                        note_broker_account_projection(
+                                            account,
+                                            projected,
+                                            cross_class_tainted_keys,
+                                        );
                                         out.push(data.map(|mut bytes| {
                                             (
                                                 std::mem::take(&mut *bytes),
@@ -1167,8 +1205,10 @@ impl SecurityFrameworkBackend {
             },
         );
         if outcome == ProbeOutcome::Inconclusive
-            && let Some(environments) =
-                crate::broker::with_current_operation_scope(|s| s.environments.clone())
+            && let Some(environments) = crate::broker::with_current_operation_scope(|s| {
+                s.is_protected.then(|| s.environments.clone())
+            })
+            .flatten()
             && let crate::broker::ForwardOutcome::Served(access) =
                 crate::broker::try_forward_typed_op(
                     crate::broker::TypedKeychainOp::ReadAttributes {

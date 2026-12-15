@@ -59,10 +59,17 @@ pub trait BrokerTransport: Send {
     /// has already completed a verified `Hello` handshake.
     fn is_connection_hello_verified(&self) -> bool;
 
+    /// Checks and clears whether the previous connection observed an idle
+    /// `CONNECTION_INTERRUPTED` between calls, so the next `hello` uses the
+    /// 12 s post-interrupt launchd respawn deadline.
+    fn take_was_interrupted(&mut self) -> bool {
+        false
+    }
+
     /// Sends a fire-and-forget secret-free notice without waiting for a reply.
     /// Must verify `hello` on any new connection before sending `notice`, and
     /// must never block a CLI run.
-    fn send_notice_nonblocking(&mut self, notice: &NoticeRequest, hello: &HelloRequest);
+    fn send_notice_nonblocking(&mut self, notice: &NoticeRequest, client_version: &str);
 
     /// Tears down and resets the underlying connection after an interruption.
     fn reset(&mut self);
@@ -88,7 +95,7 @@ impl BrokerTransport for DormantTransport {
         false
     }
 
-    fn send_notice_nonblocking(&mut self, _notice: &NoticeRequest, _hello: &HelloRequest) {}
+    fn send_notice_nonblocking(&mut self, _notice: &NoticeRequest, _client_version: &str) {}
 
     fn reset(&mut self) {}
 }
@@ -216,11 +223,17 @@ impl BrokerClient {
     /// Retries once with the 12 s post-interrupt deadline if the Agent was
     /// interrupted mid-handshake.
     pub fn ensure_hello(&mut self) -> Result<&HelloResponse, BrokerError> {
-        if !self.transport.is_connection_hello_verified() {
+        let was_interrupted = self.transport.take_was_interrupted();
+        if was_interrupted || !self.transport.is_connection_hello_verified() {
             self.hello = None;
         }
         if self.hello.is_none() {
-            let response = self.send_hello(self.initial_hello_timeout)?;
+            let timeout = if was_interrupted {
+                self.retry_hello_timeout
+            } else {
+                self.initial_hello_timeout
+            };
+            let response = self.send_hello(timeout)?;
             self.hello = Some(response);
         }
         Ok(self.hello.as_ref().expect("set above"))
@@ -230,7 +243,10 @@ impl BrokerClient {
         let hello_req = HelloRequest::current(self.client_version.clone());
         let req = BrokerWireRequestRef::Hello(&hello_req);
         match self.transport.round_trip(req, timeout) {
-            Ok(BrokerWireResponse::Hello(resp)) => validate_hello_reply(resp),
+            Ok(BrokerWireResponse::Hello(resp)) => {
+                validate_hello_reply(&resp)?;
+                Ok(resp)
+            }
             Ok(_) => {
                 self.transport.reset();
                 Err(BrokerError::new(
@@ -241,7 +257,10 @@ impl BrokerClient {
             Err(TransportError::Interrupted) => {
                 self.transport.reset();
                 match self.transport.round_trip(req, self.retry_hello_timeout) {
-                    Ok(BrokerWireResponse::Hello(resp)) => validate_hello_reply(resp),
+                    Ok(BrokerWireResponse::Hello(resp)) => {
+                        validate_hello_reply(&resp)?;
+                        Ok(resp)
+                    }
                     Ok(_) => {
                         self.transport.reset();
                         Err(BrokerError::new(
@@ -298,7 +317,9 @@ impl BrokerClient {
         let has_mutation = request.operations.iter().any(TypedKeychainOp::is_mutating);
         let wire = BrokerWireRequestRef::KeychainBatch(request);
         match self.transport.round_trip(wire, self.request_timeout) {
-            Ok(BrokerWireResponse::KeychainBatch(resp)) => finish_batch_response(resp, request),
+            Ok(BrokerWireResponse::KeychainBatch(resp)) => {
+                finish_batch_response(resp, request, has_mutation)
+            }
             Ok(_) => {
                 self.hello = None;
                 self.transport.reset();
@@ -331,15 +352,26 @@ impl BrokerClient {
                     }
                 };
                 if !resp.capabilities.keychain_proxy {
-                    return Err(BrokerError::new(
-                        BrokerErrorCode::HelperIncompatible,
-                        "LPM Vault helper does not advertise Keychain proxy support",
-                    ));
+                    return Err(if has_mutation {
+                        BrokerError::mutation_outcome_unknown(
+                            "LPM Vault helper reconnected without Keychain proxy capability after a write was sent; verify project state before retrying",
+                        )
+                    } else {
+                        BrokerError::new(
+                            BrokerErrorCode::HelperIncompatible,
+                            "LPM Vault helper does not advertise Keychain proxy support",
+                        )
+                    });
+                }
+                if request.mode == lpm_broker_protocol::RequestMode::LockedScreenCacheOnly
+                    && !resp.capabilities.locked_screen_cache
+                {
+                    return Err(BrokerError::default_for(BrokerErrorCode::MacLocked));
                 }
                 self.hello = Some(resp);
                 match self.transport.round_trip(wire, self.request_timeout) {
                     Ok(BrokerWireResponse::KeychainBatch(batch_resp)) => {
-                        finish_batch_response(batch_resp, request)
+                        finish_batch_response(batch_resp, request, has_mutation)
                     }
                     Ok(_) => {
                         self.hello = None;
@@ -386,15 +418,18 @@ impl BrokerClient {
     /// Sends a secret-free fire-and-forget notice (`ProjectInUse` /
     /// `ProjectChanged`) without blocking the CLI run.
     pub fn send_notice_nonblocking(&mut self, notice: &NoticeRequest) {
-        let hello = HelloRequest::current(self.client_version.clone());
-        self.transport.send_notice_nonblocking(notice, &hello);
+        self.transport
+            .send_notice_nonblocking(notice, &self.client_version);
     }
 
     fn send_hello_strict(&mut self, timeout: Duration) -> Result<HelloResponse, BrokerError> {
         let hello_req = HelloRequest::current(self.client_version.clone());
         let req = BrokerWireRequestRef::Hello(&hello_req);
         match self.transport.round_trip(req, timeout) {
-            Ok(BrokerWireResponse::Hello(resp)) => validate_hello_reply(resp),
+            Ok(BrokerWireResponse::Hello(resp)) => {
+                validate_hello_reply(&resp)?;
+                Ok(resp)
+            }
             Ok(_) => {
                 self.transport.reset();
                 Err(BrokerError::new(
@@ -414,16 +449,16 @@ impl BrokerClient {
 }
 
 fn map_post_send_error(err: BrokerError, has_mutation: bool) -> BrokerError {
-    if has_mutation && err.code == BrokerErrorCode::HelperUnresponsive {
-        BrokerError::mutation_outcome_unknown(
-            "LPM Vault helper timed out after a write was sent; the write may have completed — verify project state before retrying",
-        )
+    if has_mutation && err.allows_direct_fallback() {
+        BrokerError::mutation_outcome_unknown(format!(
+            "LPM Vault helper failed after a write was sent ({err}); the write may have completed — verify project state before retrying"
+        ))
     } else {
         err
     }
 }
 
-pub(crate) fn validate_hello_reply(resp: HelloResponse) -> Result<HelloResponse, BrokerError> {
+pub(crate) fn validate_hello_reply(resp: &HelloResponse) -> Result<(), BrokerError> {
     if !resp.ok && resp.error == Some(BrokerErrorCode::SessionRefused) {
         return Err(BrokerError::new(
             BrokerErrorCode::SessionRefused,
@@ -431,27 +466,33 @@ pub(crate) fn validate_hello_reply(resp: HelloResponse) -> Result<HelloResponse,
         ));
     }
     resp.validate_for_client(PROTOCOL_VERSION, MIN_SUPPORTED_AGENT_PROTOCOL)?;
-    Ok(resp)
+    Ok(())
 }
 
 fn finish_batch_response(
     resp: KeychainBatchResponse,
     request: &KeychainBatchRequest,
+    has_mutation: bool,
 ) -> Result<KeychainBatchResponse, BrokerError> {
     if !resp.ok {
-        return Err(resp
+        let err = resp
             .error
-            .unwrap_or_else(|| BrokerError::default_for(BrokerErrorCode::ApprovalUnavailable)));
+            .unwrap_or_else(|| BrokerError::default_for(BrokerErrorCode::ApprovalUnavailable));
+        return Err(map_post_send_error(err, has_mutation));
     }
     if resp.results.len() != request.operations.len() {
-        return Err(BrokerError::new(
-            BrokerErrorCode::HelperIncompatible,
-            format!(
-                "LPM Vault helper returned {} results for {} operations",
-                resp.results.len(),
-                request.operations.len()
-            ),
-        ));
+        let detail = format!(
+            "LPM Vault helper returned {} results for {} operations",
+            resp.results.len(),
+            request.operations.len()
+        );
+        return Err(if has_mutation {
+            BrokerError::mutation_outcome_unknown(format!(
+                "{detail} after a write was sent; verify project state before retrying"
+            ))
+        } else {
+            BrokerError::new(BrokerErrorCode::HelperIncompatible, detail)
+        });
     }
     Ok(resp)
 }
@@ -500,8 +541,12 @@ mod tests {
     struct ScriptedTransport {
         connected: bool,
         hello_verified: bool,
+        idle_interrupted: Arc<Mutex<bool>>,
+        hello_timeouts: Arc<Mutex<Vec<Duration>>>,
+        next_hello_caps: Arc<Mutex<Option<AgentCapabilities>>>,
         log: Arc<Mutex<Vec<LogEntry>>>,
         next_batch_error: Arc<Mutex<Option<TransportError>>>,
+        next_batch_response: Arc<Mutex<Option<KeychainBatchResponse>>>,
         always_helper_off: bool,
     }
 
@@ -510,8 +555,12 @@ mod tests {
             Self {
                 connected: false,
                 hello_verified: false,
+                idle_interrupted: Arc::new(Mutex::new(false)),
+                hello_timeouts: Arc::new(Mutex::new(Vec::new())),
+                next_hello_caps: Arc::new(Mutex::new(None)),
                 log,
                 next_batch_error: Arc::new(Mutex::new(None)),
+                next_batch_response: Arc::new(Mutex::new(None)),
                 always_helper_off: false,
             }
         }
@@ -521,7 +570,7 @@ mod tests {
         fn round_trip(
             &mut self,
             request: BrokerWireRequestRef<'_>,
-            _timeout: Duration,
+            timeout: Duration,
         ) -> Result<BrokerWireResponse, TransportError> {
             if self.always_helper_off {
                 self.connected = false;
@@ -538,17 +587,24 @@ mod tests {
             match request {
                 BrokerWireRequestRef::Hello(_) => {
                     self.log.lock().unwrap().push(LogEntry::Hello);
+                    self.hello_timeouts.lock().unwrap().push(timeout);
                     self.hello_verified = true;
+                    let capabilities =
+                        self.next_hello_caps
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .unwrap_or(AgentCapabilities {
+                                keychain_proxy: true,
+                                locked_screen_cache: true,
+                                level3_sessions: false,
+                            });
                     Ok(BrokerWireResponse::Hello(HelloResponse {
                         ok: true,
                         protocol_version: PROTOCOL_VERSION,
                         agent_version: "1.4.0".to_owned(),
                         min_cli_protocol: 1,
-                        capabilities: AgentCapabilities {
-                            keychain_proxy: true,
-                            locked_screen_cache: true,
-                            level3_sessions: false,
-                        },
+                        capabilities,
                         error: None,
                         detail: None,
                     }))
@@ -564,6 +620,9 @@ mod tests {
                         self.connected = false;
                         self.hello_verified = false;
                         return Err(err);
+                    }
+                    if let Some(resp) = self.next_batch_response.lock().unwrap().take() {
+                        return Ok(BrokerWireResponse::KeychainBatch(resp));
                     }
                     Ok(BrokerWireResponse::KeychainBatch(KeychainBatchResponse {
                         ok: true,
@@ -586,16 +645,30 @@ mod tests {
         }
 
         fn is_connection_hello_verified(&self) -> bool {
-            self.connected && self.hello_verified
+            self.connected && self.hello_verified && !*self.idle_interrupted.lock().unwrap()
         }
 
-        fn send_notice_nonblocking(&mut self, notice: &NoticeRequest, hello: &HelloRequest) {
-            if !self.is_connection_hello_verified()
-                && self
-                    .round_trip(BrokerWireRequestRef::Hello(hello), Duration::from_secs(1))
+        fn take_was_interrupted(&mut self) -> bool {
+            let mut flag = self.idle_interrupted.lock().unwrap();
+            if *flag {
+                *flag = false;
+                self.connected = false;
+                self.hello_verified = false;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn send_notice_nonblocking(&mut self, notice: &NoticeRequest, client_version: &str) {
+            if !self.is_connection_hello_verified() {
+                let hello = HelloRequest::current(client_version);
+                if self
+                    .round_trip(BrokerWireRequestRef::Hello(&hello), Duration::from_secs(1))
                     .is_err()
-            {
-                return;
+                {
+                    return;
+                }
             }
             let _ = self.round_trip(BrokerWireRequestRef::Notice(notice), Duration::from_secs(1));
         }
@@ -782,5 +855,115 @@ mod tests {
                 LogEntry::Batch,
             ]
         );
+    }
+
+    #[test]
+    fn idle_interruption_uses_retry_hello_timeout_on_next_call() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport::new(Arc::clone(&log));
+        let idle_flag = Arc::clone(&transport.idle_interrupted);
+        let timeouts = Arc::clone(&transport.hello_timeouts);
+        let mut client = BrokerClient::with_transport(Box::new(transport), "0.90.0")
+            .with_hello_timeouts(Duration::from_secs(2), Duration::from_secs(12));
+
+        let req = sample_read_batch("proj-1", "proj-1");
+        let ctx = AccountScopeContext {
+            vault_id: "proj-1".to_owned(),
+            ..Default::default()
+        };
+        client.execute_batch(&req, &ctx).expect("first batch");
+        *idle_flag.lock().unwrap() = true;
+        client
+            .execute_batch(&req, &ctx)
+            .expect("second batch after idle interrupt");
+
+        assert_eq!(
+            *timeouts.lock().unwrap(),
+            vec![Duration::from_secs(2), Duration::from_secs(12)]
+        );
+    }
+
+    #[test]
+    fn post_send_fallback_codes_and_mismatched_results_on_mutation_become_unknown_outcome() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport::new(log);
+        let next_err = Arc::clone(&transport.next_batch_error);
+        let next_resp = Arc::clone(&transport.next_batch_response);
+        let mut client = BrokerClient::with_transport(Box::new(transport), "0.90.0");
+
+        let write_req = KeychainBatchRequest {
+            home: sample_home(),
+            vault_id: "proj-1".to_owned(),
+            mode: RequestMode::Normal,
+            allowed_stage_accounts: Vec::new(),
+            operations: vec![TypedKeychainOp::Update {
+                operation_id: OperationId::new("op-write-1").unwrap(),
+                account: "proj-1".to_owned(),
+                data: Zeroizing::new(b"{}".to_vec()),
+                access: WriteAccessIntent::KeepExisting,
+                environments: EnvironmentScope::AllProjectEnvironments,
+            }],
+        };
+        let ctx = AccountScopeContext {
+            vault_id: "proj-1".to_owned(),
+            ..Default::default()
+        };
+
+        for code in [
+            BrokerErrorCode::HelperOff,
+            BrokerErrorCode::HelperIncompatible,
+            BrokerErrorCode::HelperUnresponsive,
+        ] {
+            *next_err.lock().unwrap() =
+                Some(TransportError::Broker(BrokerError::default_for(code)));
+            let err = client
+                .execute_batch(&write_req, &ctx)
+                .expect_err("post-send error on mutation must be terminal");
+            assert!(
+                err.outcome_unknown,
+                "code {code:?} must set outcome_unknown"
+            );
+            assert!(!err.allows_direct_fallback());
+        }
+
+        // Result-count mismatch after a mutating batch also becomes outcome_unknown.
+        *next_resp.lock().unwrap() = Some(KeychainBatchResponse {
+            ok: true,
+            results: Vec::new(),
+            error: None,
+        });
+        let err = client
+            .execute_batch(&write_req, &ctx)
+            .expect_err("mismatched result count on mutation");
+        assert!(err.outcome_unknown);
+        assert!(!err.allows_direct_fallback());
+    }
+
+    #[test]
+    fn post_interrupt_rehello_rechecks_locked_screen_cache_capability() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport::new(log);
+        let next_err = Arc::clone(&transport.next_batch_error);
+        let next_caps = Arc::clone(&transport.next_hello_caps);
+        let mut client = BrokerClient::with_transport(Box::new(transport), "0.90.0");
+
+        let mut req = sample_read_batch("proj-1", "proj-1");
+        req.mode = RequestMode::LockedScreenCacheOnly;
+        let ctx = AccountScopeContext {
+            vault_id: "proj-1".to_owned(),
+            ..Default::default()
+        };
+
+        *next_err.lock().unwrap() = Some(TransportError::Interrupted);
+        client.ensure_hello().expect("initial hello with cache");
+        *next_caps.lock().unwrap() = Some(AgentCapabilities {
+            keychain_proxy: true,
+            locked_screen_cache: false,
+            level3_sessions: false,
+        });
+        let err = client
+            .execute_batch(&req, &ctx)
+            .expect_err("re-hello without locked_screen_cache must return MacLocked");
+        assert_eq!(err.code, BrokerErrorCode::MacLocked);
     }
 }

@@ -1148,6 +1148,17 @@ fn discard_preparing_project_transaction(
     journal: &TransactionJournal,
 ) -> Result<(), String> {
     delete_stages(storage, journal)?;
+    // Verify the journal still belongs to this transaction_id before deleting.
+    if let Some(encoded) = storage.read(TRANSACTION_MARKER_ACCOUNT)? {
+        let stored: TransactionJournal = serde_json::from_slice(&encoded)
+            .map_err(|error| format!("vault transaction marker changed unexpectedly: {error}"))?;
+        if stored.transaction_id != journal.transaction_id {
+            return Err(
+                "vault transaction marker transaction_id changed unexpectedly; refusing to delete another transaction's journal"
+                    .to_owned(),
+            );
+        }
+    }
     delete_verified(storage, TRANSACTION_MARKER_ACCOUNT)
 }
 
@@ -2039,21 +2050,46 @@ fn read_environments_with_digest(
 /// The values a one-environment change starts from: the Keychain's, or,
 /// when it holds none, the file store's. History's "before" is whichever
 /// the change read.
+///
+/// Re-reads once under a pinned lock if `.vault-keychain.lock` was temporarily
+/// released during approval, refuses projected partial views fail-closed, and
+/// returns the [`VaultLockPinGuard`] so callers keep the lock held through
+/// commit.
 fn read_mutation_base(
     storage: &mut impl ProjectStorage,
     directory: &crate::storage_transaction::VaultStorageDirectory,
     vault_id: &str,
-) -> Result<EnvironmentMap, String> {
-    match read_environments_with_digest(storage, vault_id)?.0 {
+) -> Result<
+    (
+        EnvironmentMap,
+        crate::storage_transaction::VaultLockPinGuard,
+    ),
+    String,
+> {
+    let gen_before = crate::storage_transaction::vault_lock_release_generation();
+    let mut read = read_environments_with_digest(storage, vault_id)?;
+    let pin = crate::storage_transaction::enter_vault_lock_pin();
+    if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+        read = read_environments_with_digest(storage, vault_id)?;
+    }
+    let (projected, _) = crate::broker::take_current_scope_values_projection();
+    if projected {
+        return Err(crate::broker::format_env_broker_error(
+            &crate::broker::BrokerError::new(
+                crate::broker::BrokerErrorCode::ScopeDenied,
+                "refusing to read-modify-write from a projected partial environment view; approve all environment classes in LPM Vault",
+            ),
+        ));
+    }
+    let environments = match read.0 {
         Some(environments) => {
             crate::history::scope::observe_read(vault_id, Some(&environments));
-            Ok(environments)
+            environments
         }
-        None => Ok(
-            crate::fallback::read_all_environments_unlocked(directory, vault_id)?
-                .unwrap_or_default(),
-        ),
-    }
+        None => crate::fallback::read_all_environments_unlocked(directory, vault_id)?
+            .unwrap_or_default(),
+    };
+    Ok((environments, pin))
 }
 
 pub(crate) fn vault_payload_digest_unlocked(vault_id: &str) -> Result<Option<[u8; 32]>, String> {
@@ -2135,6 +2171,7 @@ fn write_all_environments_following_with_storage(
     edits: &[crate::companion::overrides::change::Edit],
 ) -> Result<(), String> {
     validate_vault_id(vault_id)?;
+    let gen_before = crate::storage_transaction::vault_lock_release_generation();
     let mut listed = ListedStorage::new(storage);
     let mut following = overrides::plan_listed(
         &mut listed,
@@ -2142,6 +2179,16 @@ fn write_all_environments_following_with_storage(
         edits,
         crate::overrides::Expect::Nothing,
     )?;
+    let _pin = crate::storage_transaction::enter_vault_lock_pin();
+    if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+        listed = ListedStorage::new(storage);
+        following = overrides::plan_listed(
+            &mut listed,
+            vault_id,
+            edits,
+            crate::overrides::Expect::Nothing,
+        )?;
+    }
     let mutations: Vec<ProjectStorageMutation> = std::mem::take(&mut following.mutations)
         .into_iter()
         .map(companion_gate::storage_mutation)
@@ -2176,7 +2223,7 @@ pub(crate) fn mutate_vault_env<T>(
     crate::storage_transaction::with_vault_transaction(|directory| {
         recover_project_transaction(&mut KeychainProjectStorage)?;
         let recording = crate::history::scope::begin(vault_id, source);
-        let mut environments =
+        let (mut environments, _pin) =
             read_mutation_base(&mut KeychainProjectStorage, directory, vault_id)?;
         let result = operation(environments.entry(env.to_owned()).or_default());
         write_all_environments_with_storage_after_recovery(
@@ -2204,7 +2251,7 @@ pub(crate) fn mutate_existing_vault_env<T>(
     crate::storage_transaction::with_vault_transaction(|directory| {
         recover_project_transaction(&mut KeychainProjectStorage)?;
         let recording = crate::history::scope::begin(vault_id, source);
-        let mut environments =
+        let (mut environments, _pin) =
             read_mutation_base(&mut KeychainProjectStorage, directory, vault_id)?;
         let Some(secrets) = environments.get_mut(env) else {
             return Ok(None);
@@ -4773,6 +4820,139 @@ mod tests {
                 .is_some(),
             "j2's journal must remain intact"
         );
+
+        let j1_preparing = TransactionJournal {
+            state: TransactionState::Preparing,
+            ..j1
+        };
+        let err_prep = discard_preparing_project_transaction(&mut storage, &j1_preparing)
+            .expect_err("discard_preparing must refuse deleting another transaction's journal");
+        assert!(
+            err_prep.contains("transaction_id changed"),
+            "got: {err_prep}"
+        );
+        assert!(
+            storage
+                .read(TRANSACTION_MARKER_ACCOUNT)
+                .expect("read")
+                .is_some(),
+            "j2's journal must remain intact after preparing discard refusal"
+        );
+    }
+
+    #[test]
+    fn read_mutation_base_refuses_projected_view_and_rereads_under_pin_after_lock_release() {
+        struct LockReleaseAndProjectionStorage {
+            reads: usize,
+            mark_projected: bool,
+            release_lock_on_first_read: bool,
+        }
+
+        impl ProjectStorage for LockReleaseAndProjectionStorage {
+            fn read(&mut self, _account: &str) -> Result<Option<Vec<u8>>, String> {
+                Ok(None)
+            }
+
+            fn read_with_access(
+                &mut self,
+                account: &str,
+            ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String> {
+                if account != "proj-rmw" {
+                    return Ok(None);
+                }
+                self.reads += 1;
+                if self.release_lock_on_first_read && self.reads == 1 {
+                    crate::storage_transaction::with_vault_lock_released(|| ())?;
+                    return Ok(Some((
+                        br#"{"environments":{"default":{"A":"stale"}}}"#.to_vec(),
+                        ClaimedAccess::Automatic,
+                    )));
+                }
+                if self.mark_projected {
+                    crate::broker::note_current_scope_values_projection(true, Vec::new());
+                }
+                Ok(Some((
+                    br#"{"environments":{"default":{"A":"fresh","CONCURRENT":"kept"}}}"#.to_vec(),
+                    ClaimedAccess::Automatic,
+                )))
+            }
+
+            fn write(&mut self, _account: &str, _value: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn accounts_with_access(&mut self) -> Result<Vec<(String, ClaimedAccess)>, String> {
+                Ok(Vec::new())
+            }
+            fn claimed_access(&mut self, _account: &str) -> Result<Option<ClaimedAccess>, String> {
+                Ok(None)
+            }
+            fn probe(&mut self, _account: &str, _open_accounts: &[&str]) -> ProbeOutcome {
+                ProbeOutcome::Absent
+            }
+            fn require_approval(
+                &mut self,
+                _account: &str,
+                _open_accounts: &[&str],
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        crate::fallback::tests::with_temp_vault_home(|_home| {
+            crate::storage_transaction::with_vault_transaction(|directory| {
+                // 1. Projected read is refused fail-closed before any write.
+                crate::broker::with_operation_scope(
+                    "proj-rmw",
+                    crate::broker::EnvironmentScope::AllProjectEnvironments,
+                    || {
+                        let mut storage = LockReleaseAndProjectionStorage {
+                            reads: 0,
+                            mark_projected: true,
+                            release_lock_on_first_read: false,
+                        };
+                        let err = read_mutation_base(&mut storage, directory, "proj-rmw")
+                            .expect_err("projected base must be refused");
+                        let parsed = crate::broker::parse_env_broker_error(&err)
+                            .expect("structured broker refusal");
+                        assert_eq!(parsed.code, lpm_common::ENV_BROKER_SCOPE_DENIED);
+                    },
+                );
+
+                // 2. Lock release during read triggers one pinned re-read and keeps
+                //    the lock pinned while the returned guard is alive.
+                crate::broker::with_operation_scope(
+                    "proj-rmw",
+                    crate::broker::EnvironmentScope::AllProjectEnvironments,
+                    || {
+                        let mut storage = LockReleaseAndProjectionStorage {
+                            reads: 0,
+                            mark_projected: false,
+                            release_lock_on_first_read: true,
+                        };
+                        let (envs, _pin) = read_mutation_base(&mut storage, directory, "proj-rmw")
+                            .expect("fresh base after lock release");
+                        assert_eq!(storage.reads, 2, "must re-read once after lock release");
+                        assert_eq!(
+                            envs.get("default").and_then(|m| m.get("CONCURRENT")).map(String::as_str),
+                            Some("kept")
+                        );
+                        let gen_pinned = crate::storage_transaction::vault_lock_release_generation();
+                        crate::storage_transaction::with_vault_lock_released(|| ())
+                            .expect("pinned release is a no-op");
+                        assert_eq!(
+                            crate::storage_transaction::vault_lock_release_generation(),
+                            gen_pinned,
+                            "returned VaultLockPinGuard must keep `.vault-keychain.lock` pinned through commit"
+                        );
+                    },
+                );
+                Ok(())
+            })
+            .expect("vault transaction");
+        });
     }
 
     #[test]

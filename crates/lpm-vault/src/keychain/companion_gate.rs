@@ -102,14 +102,16 @@ pub(super) fn authorize(
         vault_id,
         operation,
     )?;
-    let marker_state = match gate.marker() {
-        Some(marker) => match marker.encode() {
-            Ok(bytes) => crate::broker::ExistingMarkerState::Present(bytes),
-            Err(_) => crate::broker::ExistingMarkerState::Unknown,
-        },
-        None => crate::broker::ExistingMarkerState::Absent,
-    };
-    crate::broker::note_current_scope_marker(vault_id, marker_state);
+    if matches!(operation, Operation::Write) {
+        let marker_state = match gate.marker() {
+            Some(marker) => match marker.encode() {
+                Ok(bytes) => crate::broker::ExistingMarkerState::Present(bytes),
+                Err(_) => crate::broker::ExistingMarkerState::Unknown,
+            },
+            None => crate::broker::ExistingMarkerState::Absent,
+        };
+        crate::broker::note_current_scope_marker(vault_id, marker_state);
+    }
     if crate::companion::protection::is_protected_marker(gate.marker()) {
         crate::broker::mark_current_scope_protected();
     }
@@ -257,19 +259,27 @@ fn marker_declares_brokered(marker: Option<&crate::companion::marker::Marker>) -
     })
 }
 
+struct BatchedProtectionInputs<'a> {
+    values_access: Option<ClaimedAccess>,
+    prot_account: &'a str,
+    brokered_account: Option<&'a str>,
+    prot_read: Option<(Vec<u8>, ClaimedAccess)>,
+    brokered_read: Option<Option<(Vec<u8>, ClaimedAccess)>>,
+}
+
 fn evaluate_batched_protection_and_brokered(
     storage: &mut impl ProjectStorage,
     vault_id: &str,
     gate: &ProjectGate,
-    values_access: Option<ClaimedAccess>,
-    prot_read: Option<(Vec<u8>, ClaimedAccess)>,
-    brokered_read: Option<Option<(Vec<u8>, ClaimedAccess)>>,
+    inputs: BatchedProtectionInputs<'_>,
 ) -> Result<(crate::EffectiveProtection, crate::EffectiveBrokered), String> {
-    let prot_account = record_account(
-        crate::companion::protection::PROTECTION_KIND,
-        vault_id,
-        None,
-    );
+    let BatchedProtectionInputs {
+        values_access,
+        prot_account,
+        brokered_account,
+        prot_read,
+        brokered_read,
+    } = inputs;
     let prot_record = match prot_read {
         None => None,
         Some((bytes, access)) => {
@@ -281,7 +291,7 @@ fn evaluate_batched_protection_and_brokered(
                 ClaimedAccess::Automatic
                     if values_access == Some(ClaimedAccess::RequireApproval) =>
                 {
-                    match_values_approval(storage, vault_id, &prot_account)?;
+                    match_values_approval(storage, vault_id, prot_account)?;
                 }
                 ClaimedAccess::Automatic | ClaimedAccess::RequireApproval => {}
             }
@@ -294,13 +304,20 @@ fn evaluate_batched_protection_and_brokered(
         prot_record.as_ref().map(|bytes| bytes.as_slice()),
     );
 
-    let brokered_account =
-        record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
+    let owned_brokered_account;
+    let brokered_acct = match brokered_account {
+        Some(acct) => acct,
+        None => {
+            owned_brokered_account =
+                record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
+            &owned_brokered_account
+        }
+    };
     let brokered = match brokered_read {
         None => {
             // Marker did not declare brokered: check non-interactively that no
             // unlisted brokered record exists.
-            match storage.entry_exists_non_interactive(&brokered_account) {
+            match storage.entry_exists_non_interactive(brokered_acct) {
                 Ok(false) => crate::EffectiveBrokered::None,
                 Ok(true) => crate::EffectiveBrokered::FailClosed {
                     reason: "unlisted brokered record present without a protecting marker"
@@ -318,7 +335,7 @@ fn evaluate_batched_protection_and_brokered(
                 }
             } else if access == ClaimedAccess::Automatic
                 && values_access == Some(ClaimedAccess::RequireApproval)
-                && let Err(reason) = match_values_approval(storage, vault_id, &brokered_account)
+                && let Err(reason) = match_values_approval(storage, vault_id, brokered_acct)
             {
                 crate::EffectiveBrokered::FailClosed { reason }
             } else {
@@ -371,13 +388,13 @@ pub(super) fn read_values_excluding_overrides_with_protection(
         None,
     );
     let declares_brokered = marker_declares_brokered(gate.marker());
-    let brokered_account =
-        record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
-    let mut accounts: Vec<&str> = Vec::with_capacity(3);
+    let brokered_account = declares_brokered
+        .then(|| record_account(crate::companion::protection::BROKERED_KIND, vault_id, None));
+    let mut accounts: Vec<&str> = Vec::with_capacity(if declares_brokered { 3 } else { 2 });
     accounts.push(vault_id);
     accounts.push(&prot_account);
-    if declares_brokered {
-        accounts.push(&brokered_account);
+    if let Some(brokered_acct) = brokered_account.as_deref() {
+        accounts.push(brokered_acct);
     }
     let mut results = storage.read_batch_with_access(&accounts)?.into_iter();
     let values_raw = results.next().unwrap_or(None);
@@ -407,9 +424,13 @@ pub(super) fn read_values_excluding_overrides_with_protection(
         storage,
         vault_id,
         &gate,
-        values_access,
-        prot_raw,
-        brokered_raw,
+        BatchedProtectionInputs {
+            values_access,
+            prot_account: &prot_account,
+            brokered_account: brokered_account.as_deref(),
+            prot_read: prot_raw,
+            brokered_read: brokered_raw,
+        },
     )?;
     let text = values
         .map(|(mut bytes, _)| {
@@ -637,24 +658,32 @@ pub(super) fn read_for_run(
     let gate = authorize(storage, vault_id, Operation::ReadApplyingOverrides)?;
     let is_protected = crate::companion::protection::is_protected_marker(gate.marker());
     let overrides_account = record_account(OVERRIDES_KIND, vault_id, None);
-    let prot_account = record_account(
-        crate::companion::protection::PROTECTION_KIND,
-        vault_id,
-        None,
-    );
+    let prot_account = is_protected.then(|| {
+        record_account(
+            crate::companion::protection::PROTECTION_KIND,
+            vault_id,
+            None,
+        )
+    });
     let declares_brokered = is_protected && marker_declares_brokered(gate.marker());
-    let brokered_account =
-        record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
+    let brokered_account = declares_brokered
+        .then(|| record_account(crate::companion::protection::BROKERED_KIND, vault_id, None));
 
     // Batch values + overrides (+ protection + brokered when protected) into
     // one broker round trip when approval is On or the screen is locked.
-    let mut accounts: Vec<&str> = Vec::with_capacity(4);
+    let mut accounts: Vec<&str> = Vec::with_capacity(if declares_brokered {
+        4
+    } else if is_protected {
+        3
+    } else {
+        2
+    });
     accounts.push(vault_id);
     accounts.push(&overrides_account);
-    if is_protected {
-        accounts.push(&prot_account);
-        if declares_brokered {
-            accounts.push(&brokered_account);
+    if let Some(prot_acct) = prot_account.as_deref() {
+        accounts.push(prot_acct);
+        if let Some(brokered_acct) = brokered_account.as_deref() {
+            accounts.push(brokered_acct);
         }
     }
 
@@ -690,14 +719,18 @@ pub(super) fn read_for_run(
     };
 
     let Some((values, values_access)) = values else {
-        let (protection, brokered) = if is_protected {
+        let (protection, brokered) = if let Some(prot_acct) = prot_account.as_deref() {
             evaluate_batched_protection_and_brokered(
                 storage,
                 vault_id,
                 &gate,
-                None,
-                prot_raw,
-                brokered_raw,
+                BatchedProtectionInputs {
+                    values_access: None,
+                    prot_account: prot_acct,
+                    brokered_account: brokered_account.as_deref(),
+                    prot_read: prot_raw,
+                    brokered_read: brokered_raw,
+                },
             )?
         } else {
             read_keychain_protection_and_brokered(storage, vault_id, &gate, None)?
@@ -731,14 +764,18 @@ pub(super) fn read_for_run(
             Some(bytes)
         }
     };
-    let (protection, brokered) = if is_protected {
+    let (protection, brokered) = if let Some(prot_acct) = prot_account.as_deref() {
         evaluate_batched_protection_and_brokered(
             storage,
             vault_id,
             &gate,
-            Some(values_access),
-            prot_raw,
-            brokered_raw,
+            BatchedProtectionInputs {
+                values_access: Some(values_access),
+                prot_account: prot_acct,
+                brokered_account: brokered_account.as_deref(),
+                prot_read: prot_raw,
+                brokered_read: brokered_raw,
+            },
         )?
     } else {
         read_keychain_protection_and_brokered(storage, vault_id, &gate, Some(values_access))?

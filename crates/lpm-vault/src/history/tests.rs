@@ -671,8 +671,9 @@ mod api {
             let recording =
                 crate::history::scope::begin(&vault_id, &Source::new(Action::RenameEnvironment));
             crate::history::scope::renamed_environment(&recording, "default", "prod");
-            let mut values =
-                crate::read_all_environments_unlocked(directory, &vault_id)?.expect("the values");
+            let ((values, _), _pin) =
+                crate::read_all_environments_for_write_unlocked(directory, &vault_id)?;
+            let mut values = values.expect("the values");
             let default = values.remove("default").expect("the default environment");
             let renamed = std::collections::HashMap::from([("prod".to_owned(), default)]);
             crate::write_all_environments_unlocked(

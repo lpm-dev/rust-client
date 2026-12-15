@@ -109,6 +109,7 @@ pub(crate) struct OperationScope {
     pub(crate) existing_marker: ExistingMarkerState,
     pub(crate) values_require_approval: Option<bool>,
     pub(crate) last_values_projected: bool,
+    pub(crate) last_overrides_projected: bool,
     pub(crate) last_cross_class_tainted_keys: BTreeSet<(String, String)>,
 }
 
@@ -143,6 +144,7 @@ impl Drop for OperationScopeGuard {
                 outer.values_require_approval = inner.values_require_approval;
             }
             outer.last_values_projected |= inner.last_values_projected;
+            outer.last_overrides_projected |= inner.last_overrides_projected;
             outer
                 .last_cross_class_tainted_keys
                 .extend(inner.last_cross_class_tainted_keys);
@@ -175,6 +177,7 @@ pub(crate) fn enter_operation_scope(
                 .map_or(ExistingMarkerState::Unknown, |s| s.existing_marker.clone()),
             values_require_approval: same_vault.and_then(|s| s.values_require_approval),
             last_values_projected: false,
+            last_overrides_projected: false,
             last_cross_class_tainted_keys: BTreeSet::new(),
             vault_id,
             environments,
@@ -271,7 +274,27 @@ pub(crate) fn note_current_scope_values_projection(
     CURRENT_SCOPE.with_borrow_mut(|slot| {
         if let Some(scope) = slot.as_mut() {
             scope.last_values_projected = projected;
-            scope.last_cross_class_tainted_keys = cross_class_tainted_keys.into_iter().collect();
+            scope
+                .last_cross_class_tainted_keys
+                .extend(cross_class_tainted_keys);
+        }
+    });
+}
+
+/// Records whether the most recent brokered personal-overrides read was
+/// projected and any cross-class tainted `(env, key)` pairs returned by the
+/// Agent.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn note_current_scope_overrides_projection(
+    projected: bool,
+    cross_class_tainted_keys: Vec<(String, String)>,
+) {
+    CURRENT_SCOPE.with_borrow_mut(|slot| {
+        if let Some(scope) = slot.as_mut() {
+            scope.last_overrides_projected = projected;
+            scope
+                .last_cross_class_tainted_keys
+                .extend(cross_class_tainted_keys);
         }
     });
 }
@@ -288,6 +311,16 @@ pub(crate) fn take_current_scope_values_projection() -> (bool, BTreeSet<(String,
         } else {
             (false, BTreeSet::new())
         }
+    })
+}
+
+/// Takes and clears whether the latest personal-overrides read in the active
+/// [`OperationScope`] was projected.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn take_current_scope_overrides_projection() -> bool {
+    CURRENT_SCOPE.with_borrow_mut(|slot| {
+        slot.as_mut()
+            .is_some_and(|scope| std::mem::take(&mut scope.last_overrides_projected))
     })
 }
 
@@ -515,7 +548,10 @@ pub(crate) fn try_forward_typed_batch(
 
     let values_require_approval = scope.values_require_approval.unwrap_or_else(|| {
         operations.iter().any(|op| {
-            matches!(
+            if !op.is_mutating() {
+                return false;
+            }
+            if matches!(
                 op,
                 TypedKeychainOp::Update {
                     access: WriteAccessIntent::RequireApproval,
@@ -524,7 +560,26 @@ pub(crate) fn try_forward_typed_batch(
                     access: WriteAccessIntent::RequireApproval,
                     ..
                 }
-            )
+            ) {
+                return true;
+            }
+            // Fail closed when approval state is unknown for mutating ops on
+            // values, transaction stages, or follows-values companion records.
+            op.account().is_some_and(|acct| {
+                matches!(
+                    lpm_broker_protocol::validate_account_for_vault(
+                        &scope.vault_id,
+                        acct,
+                        &scope.allowed_stage_accounts,
+                    ),
+                    Ok(lpm_broker_protocol::AccountKind::Values
+                        | lpm_broker_protocol::AccountKind::TransactionStage
+                        | lpm_broker_protocol::AccountKind::CompanionRecord {
+                            follows_values: true,
+                            ..
+                        })
+                )
+            })
         })
     });
     let existing_marker = scope.existing_marker.clone();
@@ -567,7 +622,11 @@ pub(crate) fn try_forward_typed_batch(
                     mark_current_scope_locked_screen_active();
                     ForwardOutcome::Served(resp.results)
                 }
-                Ok(Err(retry_err)) if retry_err.code == BrokerErrorCode::HelperOff => {
+                Ok(Err(retry_err))
+                    if retry_err.code == BrokerErrorCode::HelperOff
+                        || (!scope.is_protected
+                            && retry_err.code == BrokerErrorCode::MacLocked) =>
+                {
                     ForwardOutcome::FallbackDirect
                 }
                 Ok(Err(retry_err)) => ForwardOutcome::TerminalError(retry_err),
@@ -578,7 +637,8 @@ pub(crate) fn try_forward_typed_batch(
         }
         Ok(Err(err))
             if effective_mode == RequestMode::LockedScreenCacheOnly
-                && err.code == BrokerErrorCode::HelperOff =>
+                && (err.code == BrokerErrorCode::HelperOff
+                    || (!scope.is_protected && err.code == BrokerErrorCode::MacLocked)) =>
         {
             ForwardOutcome::FallbackDirect
         }
@@ -624,6 +684,12 @@ fn enqueue_or_send_notice(notice: NoticeRequest) {
         return;
     }
     with_broker_client(|client| client.send_notice_nonblocking(&notice));
+}
+
+/// Discards any queued post-lock notices (used on panic unwind so failed or
+/// aborted scopes never leak stale notices into a later transaction).
+pub(crate) fn discard_deferred_notices() {
+    PENDING_POST_LOCK_NOTICES.with_borrow_mut(Vec::clear);
 }
 
 /// Flushes any notices queued while `.vault-keychain.lock` was held, right

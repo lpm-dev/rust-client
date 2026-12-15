@@ -519,18 +519,23 @@ fn change_unlocked(
                     )
                 }
             };
-            if result.is_ok() {
-                let is_protected = crate::broker::was_vault_protected_in_scope(vault_id)
-                    || crate::companion::known_gate(vault_id).is_some_and(|gate| {
-                        crate::companion::protection::is_protected_marker(gate.marker())
-                    });
-                crate::broker::notify_project_changed(
-                    vault_id,
-                    crate::broker::EnvironmentScope::AllProjectEnvironments,
-                    is_protected,
-                );
+            match result {
+                Ok((plan, mutated)) => {
+                    if mutated {
+                        let is_protected = crate::broker::was_vault_protected_in_scope(vault_id)
+                            || crate::companion::known_gate(vault_id).is_some_and(|gate| {
+                                crate::companion::protection::is_protected_marker(gate.marker())
+                            });
+                        crate::broker::notify_project_changed(
+                            vault_id,
+                            crate::broker::EnvironmentScope::AllProjectEnvironments,
+                            is_protected,
+                        );
+                    }
+                    Ok(plan)
+                }
+                Err(error) => Err(error),
             }
-            result
         },
     )
 }

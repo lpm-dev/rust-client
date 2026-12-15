@@ -1131,6 +1131,7 @@ pub(crate) fn ensure_vault_lock_healthy() -> Result<(), String> {
 /// `.vault-keychain.lock` while a transaction journal is open or during a
 /// post-release base re-read.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug)]
 pub(crate) struct VaultLockPinGuard {
     active: bool,
 }
@@ -1163,7 +1164,7 @@ pub(crate) fn enter_vault_lock_pin() -> VaultLockPinGuard {
 }
 
 /// Runs `work` with `.vault-keychain.lock` pinned (never released).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn with_vault_lock_pinned<T>(work: impl FnOnce() -> T) -> T {
     let _pin = enter_vault_lock_pin();
     work()
@@ -1315,6 +1316,23 @@ fn with_directory_transaction<T>(
         OsStr::new(TRANSACTION_LOCK_NAME),
         "vault transaction lock",
     )?;
+    struct OutermostBrokerCleanupGuard {
+        outermost: bool,
+        finished_normally: bool,
+    }
+    impl Drop for OutermostBrokerCleanupGuard {
+        fn drop(&mut self) {
+            if self.outermost && !self.finished_normally {
+                crate::broker::discard_deferred_notices();
+                crate::broker::clear_protected_vaults_in_scope();
+            }
+        }
+    }
+
+    let mut broker_cleanup = OutermostBrokerCleanupGuard {
+        outermost: false,
+        finished_normally: false,
+    };
     let (result, is_outermost) = {
         let previous = ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
             slot.replace(ActiveTransactionLock {
@@ -1328,6 +1346,7 @@ fn with_directory_transaction<T>(
         let _lock_guard = ActiveTransactionLockGuard { previous };
         let scope = LockScope::enter();
         let outermost = scope.companion.is_outermost();
+        broker_cleanup.outermost = outermost;
         let result = operation(&directory);
         if outermost {
             // History records what the operation stored, whether or not it
@@ -1337,6 +1356,7 @@ fn with_directory_transaction<T>(
         }
         (result, outermost)
     };
+    broker_cleanup.finished_normally = true;
     if is_outermost {
         crate::broker::flush_deferred_notices();
         crate::broker::clear_protected_vaults_in_scope();

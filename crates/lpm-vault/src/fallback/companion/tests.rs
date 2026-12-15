@@ -941,6 +941,7 @@ fn change_overrides(
 ) -> Result<crate::companion::overrides::change::ChangePlan, String> {
     with_vault_transaction(|directory| {
         change_overrides_unlocked(directory, VAULT, edits, crate::overrides::Expect::Nothing)
+            .map(|(plan, _)| plan)
     })
 }
 

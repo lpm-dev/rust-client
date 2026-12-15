@@ -14,11 +14,13 @@ use lpm_broker_protocol::{
     BrokerWireRequest, BrokerWireResponse, EnvironmentClass, EnvironmentScope, ExistingMarkerState,
     HelloResponse, KeychainAccessClass, KeychainBatchRequest, KeychainBatchResponse, NoticeRequest,
     PROTOCOL_VERSION, RequestMode, TRANSACTION_MARKER_ACCOUNT, TypedKeychainOp,
-    TypedKeychainResult, WriteAccessIntent, classes_present_in_values_blob, classify_environment,
-    decode_frame, encode_frame, project_values_blob_for_classes, validate_account_for_vault,
-    validate_batch_request,
+    TypedKeychainResult, WriteAccessIntent, classes_present_in_overrides_record,
+    classes_present_in_values_blob, classify_environment, decode_frame, encode_frame,
+    project_overrides_record_for_classes, project_values_blob_for_classes,
+    validate_account_for_vault, validate_batch_request,
 };
 use lpm_env_companion::account::{CompanionAccount, marker_account, record_account};
+use lpm_env_companion::overrides::OVERRIDES_KIND;
 use lpm_env_companion::protection::{PROTECTION_KIND, ProtectionRecord};
 use zeroize::Zeroizing;
 
@@ -64,6 +66,10 @@ pub struct FakeAgentState {
     /// When true, the fake Agent refuses requests whose required classes are
     /// not already in `approved_classes` with `ScopeDenied`.
     pub require_explicit_window: bool,
+    /// When true, a mutating batch targeting `AllProjectEnvironments` expands
+    /// `approved_classes` to include `Production` (simulating a user approving
+    /// the write prompt after an earlier dev-only read).
+    pub upgrade_window_on_write: bool,
     pub screen_locked: bool,
     pub locked_screen_cache: BTreeMap<String, StoredItem>,
     pub applied_operation_ids: BTreeSet<String>,
@@ -377,21 +383,40 @@ fn journal_stage_accounts_for_vault(
 
 fn compute_cross_class_tainted_keys(
     vault_id: &str,
-    raw_values_json: &[u8],
+    raw_values_json: Option<&[u8]>,
+    raw_overrides_json: Option<&[u8]>,
     protection_bytes: Option<&[u8]>,
     sensitive_environments: &BTreeSet<String>,
     allowed_classes: &BTreeSet<EnvironmentClass>,
-) -> Vec<(String, String)> {
-    let Ok(mut top) = serde_json::from_slice::<
-        BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
-    >(raw_values_json) else {
-        return Vec::new();
+) -> Result<Vec<(String, String)>, String> {
+    let all_envs: BTreeMap<String, BTreeMap<String, String>> = match raw_values_json {
+        Some(raw) => {
+            let mut top: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>> =
+                serde_json::from_slice(raw)
+                    .map_err(|err| format!("failed to parse values blob for taint scan: {err}"))?;
+            top.remove("environments")
+                .ok_or_else(|| "values blob missing environments map for taint scan".to_owned())?
+        }
+        None => BTreeMap::new(),
     };
-    let Some(all_envs) = top.remove("environments") else {
-        return Vec::new();
-    };
+    let overrides_envs: Option<BTreeMap<String, lpm_env_companion::overrides::PersonalOverrides>> =
+        match raw_overrides_json {
+            Some(raw) => Some(
+                lpm_env_companion::overrides::parse_all(raw, vault_id, 2)
+                    .or_else(|_| lpm_env_companion::overrides::parse_all(raw, vault_id, 1))
+                    .map_err(|err| {
+                        format!("failed to parse overrides record for taint scan: {err}")
+                    })?,
+            ),
+            None => None,
+        };
     let protection_record =
-        protection_bytes.and_then(|bytes| ProtectionRecord::parse(vault_id, bytes).ok());
+        match protection_bytes {
+            Some(bytes) => Some(ProtectionRecord::parse(vault_id, bytes).map_err(|err| {
+                format!("failed to parse protection record for taint scan: {err}")
+            })?),
+            None => None,
+        };
 
     let mut excluded_inputs: Vec<lpm_common::secret_mask::SecretInput> = Vec::new();
     for (env_name, vars) in &all_envs {
@@ -411,11 +436,30 @@ fn compute_cross_class_tainted_keys(
             }
         }
     }
+    if let Some(record) = &overrides_envs {
+        for (env_name, ov) in record {
+            let class = classify_environment(env_name, sensitive_environments);
+            if allowed_classes.contains(&class) {
+                continue;
+            }
+            for (key, value) in &ov.set {
+                let is_public = protection_record
+                    .as_ref()
+                    .is_some_and(|rec| rec.is_explicitly_public(env_name, key));
+                if !is_public {
+                    excluded_inputs.push(lpm_common::secret_mask::SecretInput::value(
+                        key.as_str(),
+                        value.as_str(),
+                    ));
+                }
+            }
+        }
+    }
     if excluded_inputs.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let ps = lpm_common::secret_mask::PatternSet::build(&excluded_inputs);
-    let mut tainted = Vec::new();
+    let mut tainted: BTreeSet<(String, String)> = BTreeSet::new();
     for (env_name, vars) in &all_envs {
         let class = classify_environment(env_name, sensitive_environments);
         if !allowed_classes.contains(&class) {
@@ -423,11 +467,24 @@ fn compute_cross_class_tainted_keys(
         }
         for (key, value) in vars {
             if ps.contains_secret(value.as_bytes()) {
-                tainted.push((env_name.clone(), key.clone()));
+                tainted.insert((env_name.clone(), key.clone()));
             }
         }
     }
-    tainted
+    if let Some(record) = &overrides_envs {
+        for (env_name, ov) in record {
+            let class = classify_environment(env_name, sensitive_environments);
+            if !allowed_classes.contains(&class) {
+                continue;
+            }
+            for (key, value) in &ov.set {
+                if ps.contains_secret(value.as_bytes()) {
+                    tainted.insert((env_name.clone(), key.clone()));
+                }
+            }
+        }
+    }
+    Ok(tainted.into_iter().collect())
 }
 
 fn execute_batch_in_fake(
@@ -540,44 +597,73 @@ fn execute_batch_in_fake(
         .unwrap_or_default();
 
     // Determine window classes available for this vault.
-    let window_classes: BTreeSet<EnvironmentClass> =
-        if let Some(explicit) = st.approved_classes.get(&batch.vault_id) {
-            explicit.clone()
-        } else if st.require_explicit_window {
-            BTreeSet::new()
-        } else {
-            // Default test window approves only the classes actually needed by
-            // the batch (for AllProjectEnvironments, the classes present in the
-            // stored/incoming values blob rather than unconditionally requiring
-            // production when no production environment exists).
-            let mut all = BTreeSet::new();
-            for op in &batch.operations {
-                match op.environments() {
-                    EnvironmentScope::Named(_) => {
-                        all.extend(op.environments().required_classes(&sensitive));
+    let overrides_acct = record_account(OVERRIDES_KIND, &batch.vault_id, None);
+    let has_mutation = batch.operations.iter().any(TypedKeychainOp::is_mutating);
+    if st.upgrade_window_on_write && has_mutation {
+        let entry = st
+            .approved_classes
+            .entry(batch.vault_id.clone())
+            .or_default();
+        entry.insert(EnvironmentClass::Development);
+        entry.insert(EnvironmentClass::Production);
+    }
+    let window_classes: BTreeSet<EnvironmentClass> = if let Some(explicit) =
+        st.approved_classes.get(&batch.vault_id)
+    {
+        explicit.clone()
+    } else if st.require_explicit_window {
+        BTreeSet::new()
+    } else {
+        // Default test window approves only the classes actually needed by
+        // the batch (for AllProjectEnvironments, the classes present in the
+        // stored/incoming values and overrides blobs).
+        let mut all = BTreeSet::new();
+        for op in &batch.operations {
+            match op.environments() {
+                EnvironmentScope::Named(_) => {
+                    all.extend(op.environments().required_classes(&sensitive));
+                }
+                EnvironmentScope::AllProjectEnvironments => {
+                    if let Some(existing) = st.items.get(&batch.vault_id)
+                        && let Ok(classes) =
+                            classes_present_in_values_blob(&existing.data, &sensitive)
+                    {
+                        all.extend(classes);
                     }
-                    EnvironmentScope::AllProjectEnvironments => {
-                        if let Some(existing) = st.items.get(&batch.vault_id)
-                            && let Ok(classes) =
-                                classes_present_in_values_blob(&existing.data, &sensitive)
-                        {
-                            all.extend(classes);
-                        }
-                        if let TypedKeychainOp::Update { data, .. }
-                        | TypedKeychainOp::Add { data, .. } = op
-                            && op.account() == Some(batch.vault_id.as_str())
+                    if let Some(existing_ov) = st.items.get(&overrides_acct)
+                        && let Ok(classes) = classes_present_in_overrides_record(
+                            &batch.vault_id,
+                            &existing_ov.data,
+                            &sensitive,
+                        )
+                    {
+                        all.extend(classes);
+                    }
+                    if let TypedKeychainOp::Update { data, .. }
+                    | TypedKeychainOp::Add { data, .. } = op
+                    {
+                        if op.account() == Some(batch.vault_id.as_str())
                             && let Ok(classes) = classes_present_in_values_blob(data, &sensitive)
                         {
                             all.extend(classes);
+                        } else if op.account() == Some(overrides_acct.as_str())
+                            && let Ok(classes) = classes_present_in_overrides_record(
+                                &batch.vault_id,
+                                data,
+                                &sensitive,
+                            )
+                        {
+                            all.extend(classes);
                         }
-                        if all.is_empty() {
-                            all.insert(EnvironmentClass::Development);
-                        }
+                    }
+                    if all.is_empty() {
+                        all.insert(EnvironmentClass::Development);
                     }
                 }
             }
-            all
-        };
+        }
+        all
+    };
 
     let mut results = Vec::with_capacity(batch.operations.len());
     for (op, kind) in batch.operations.iter().zip(kinds.iter()) {
@@ -611,6 +697,48 @@ fn execute_batch_in_fake(
                 return batch_err(BrokerError::new(
                     BrokerErrorCode::ScopeDenied,
                     "writing values requires an approval window covering every environment class present in the vault",
+                ));
+            }
+        }
+
+        // Verify personal-overrides writes cover every class present in BOTH
+        // the stored overrides record AND the incoming overrides record.
+        let is_overrides = matches!(
+            kind,
+            Some(AccountKind::CompanionRecord { kind: rec_kind, .. }) if rec_kind == OVERRIDES_KIND
+        );
+        if is_overrides && op.is_mutating() {
+            let mut required = BTreeSet::new();
+            if let Some(existing) = st.items.get(&overrides_acct) {
+                match classes_present_in_overrides_record(
+                    &batch.vault_id,
+                    &existing.data,
+                    &sensitive,
+                ) {
+                    Ok(classes) => required.extend(classes),
+                    Err(_) => {
+                        return batch_err(BrokerError::new(
+                            BrokerErrorCode::OperationForbidden,
+                            "stored overrides record is unreadable for environment-class validation",
+                        ));
+                    }
+                }
+            }
+            if let TypedKeychainOp::Update { data, .. } | TypedKeychainOp::Add { data, .. } = op {
+                match classes_present_in_overrides_record(&batch.vault_id, data, &sensitive) {
+                    Ok(classes) => required.extend(classes),
+                    Err(_) => {
+                        return batch_err(BrokerError::new(
+                            BrokerErrorCode::OperationForbidden,
+                            "incoming overrides record is unreadable for environment-class validation",
+                        ));
+                    }
+                }
+            }
+            if !required.is_subset(&window_classes) {
+                return batch_err(BrokerError::new(
+                    BrokerErrorCode::ScopeDenied,
+                    "writing personal overrides requires an approval window covering every environment class present in the overrides record",
                 ));
             }
         }
@@ -656,17 +784,86 @@ fn execute_batch_in_fake(
                                     ));
                                 }
                             };
-                            let cross_class_tainted_keys = if projected {
+                            let ov_bytes =
+                                source_map.get(&overrides_acct).map(|o| o.data.as_slice());
+                            let ov_has_excluded = ov_bytes.is_some_and(|raw| {
+                                classes_present_in_overrides_record(
+                                    &batch.vault_id,
+                                    raw,
+                                    &sensitive,
+                                )
+                                .is_ok_and(|classes| !classes.is_subset(&window_classes))
+                            });
+                            let cross_class_tainted_keys = if projected || ov_has_excluded {
                                 let prot_bytes = source_map
                                     .get(&record_account(PROTECTION_KIND, &batch.vault_id, None))
                                     .map(|p| p.data.as_slice());
-                                compute_cross_class_tainted_keys(
+                                match compute_cross_class_tainted_keys(
                                     &batch.vault_id,
-                                    &item.data,
+                                    Some(&item.data),
+                                    ov_bytes,
                                     prot_bytes,
                                     &sensitive,
                                     &window_classes,
-                                )
+                                ) {
+                                    Ok(keys) => keys,
+                                    Err(err) => {
+                                        return batch_err(BrokerError::new(
+                                            BrokerErrorCode::OperationForbidden,
+                                            err,
+                                        ));
+                                    }
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            TypedKeychainResult::Data {
+                                data: Some(data),
+                                access: include_access.then_some(item.access),
+                                projected,
+                                cross_class_tainted_keys,
+                            }
+                        } else if is_overrides {
+                            let (data, projected) = match project_overrides_record_for_classes(
+                                &batch.vault_id,
+                                &item.data,
+                                &sensitive,
+                                &window_classes,
+                            ) {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    return batch_err(BrokerError::new(
+                                        BrokerErrorCode::OperationForbidden,
+                                        err,
+                                    ));
+                                }
+                            };
+                            let values_bytes =
+                                source_map.get(&batch.vault_id).map(|v| v.data.as_slice());
+                            let values_has_excluded = values_bytes.is_some_and(|raw| {
+                                classes_present_in_values_blob(raw, &sensitive)
+                                    .is_ok_and(|classes| !classes.is_subset(&window_classes))
+                            });
+                            let cross_class_tainted_keys = if projected || values_has_excluded {
+                                let prot_bytes = source_map
+                                    .get(&record_account(PROTECTION_KIND, &batch.vault_id, None))
+                                    .map(|p| p.data.as_slice());
+                                match compute_cross_class_tainted_keys(
+                                    &batch.vault_id,
+                                    values_bytes,
+                                    Some(&item.data),
+                                    prot_bytes,
+                                    &sensitive,
+                                    &window_classes,
+                                ) {
+                                    Ok(keys) => keys,
+                                    Err(err) => {
+                                        return batch_err(BrokerError::new(
+                                            BrokerErrorCode::OperationForbidden,
+                                            err,
+                                        ));
+                                    }
+                                }
                             } else {
                                 Vec::new()
                             };
@@ -709,7 +906,7 @@ fn execute_batch_in_fake(
                         validate_account_for_vault(
                             &batch.vault_id,
                             acct,
-                            &batch.allowed_stage_accounts,
+                            &ctx.allowed_stage_accounts,
                         )
                         .is_ok()
                     })
@@ -847,7 +1044,7 @@ mod tests {
         );
         state.insert_item(
             record_account("overrides", "proj-1", None),
-            b"ov-bytes".to_vec(),
+            br#"{"schemaVersion":2,"vaultId":"proj-1","environments":{"default":{"set":{"DEV_OV":"1"},"unset":[]},"production":{"set":{"PROD_OV":"secret-ov"},"unset":[]}}}"#.to_vec(),
             KeychainAccessClass::RequireApproval,
         );
         state.approved_classes.insert(
@@ -899,7 +1096,97 @@ mod tests {
             !values_str.contains("secret"),
             "production secrets must not leak into a development window"
         );
+        let TypedKeychainResult::Data {
+            data: Some(ov_bytes),
+            projected: ov_projected,
+            ..
+        } = &resp.results[1]
+        else {
+            panic!("expected projected overrides data");
+        };
+        assert!(
+            *ov_projected,
+            "omitting production overrides must set projected = true"
+        );
+        let ov_str = std::str::from_utf8(ov_bytes).unwrap();
+        assert!(ov_str.contains("DEV_OV"));
+        assert!(!ov_str.contains("PROD_OV"));
+        assert!(!ov_str.contains("secret-ov"));
         assert_eq!(agent.state().lock().unwrap().batch_count, 1);
+    }
+
+    #[test]
+    fn overrides_write_under_dev_only_window_and_forged_scoped_list_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = FakeAgentState::default();
+        let ov_acct = record_account(OVERRIDES_KIND, "proj-ov", None);
+        state.insert_item(
+            &ov_acct,
+            br#"{"schemaVersion":2,"vaultId":"proj-ov","environments":{"default":{"set":{"DEV":"1"},"unset":[]},"production":{"set":{"PROD_OV":"prod-secret-777"},"unset":[]}}}"#.to_vec(),
+            KeychainAccessClass::RequireApproval,
+        );
+        // Another vault's staged account must never appear via forged allowed_stage_accounts.
+        let forged_stage = format!(
+            "{}other-tx:0",
+            lpm_broker_protocol::TRANSACTION_STAGE_PREFIX
+        );
+        state.insert_item(
+            &forged_stage,
+            b"secret".to_vec(),
+            KeychainAccessClass::Automatic,
+        );
+        state.approved_classes.insert(
+            "proj-ov".to_owned(),
+            BTreeSet::from([EnvironmentClass::Development]),
+        );
+
+        let agent = FakeBrokerAgent::start(dir.path().join("ov-guard.sock"), state).unwrap();
+        let mut client = test_client(&agent);
+
+        let write_req = KeychainBatchRequest {
+            home: test_home(),
+            vault_id: "proj-ov".to_owned(),
+            mode: RequestMode::Normal,
+            allowed_stage_accounts: Vec::new(),
+            operations: vec![TypedKeychainOp::Update {
+                operation_id: OperationId::new("op-ov-write").unwrap(),
+                account: ov_acct,
+                data: Zeroizing::new(
+                    br#"{"schemaVersion":2,"vaultId":"proj-ov","environments":{"default":{"set":{"DEV":"2"},"unset":[]}}}"#
+                        .to_vec(),
+                ),
+                access: WriteAccessIntent::KeepExisting,
+                environments: EnvironmentScope::AllProjectEnvironments,
+            }],
+        };
+        let ctx = AccountScopeContext {
+            vault_id: "proj-ov".to_owned(),
+            values_require_approval: true,
+            ..Default::default()
+        };
+        let err = client
+            .execute_batch(&write_req, &ctx)
+            .expect_err("overrides write missing production window must fail closed");
+        assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
+
+        // Forged allowed_stage_accounts in ScopedList must not enumerate another vault's stages.
+        let list_req = KeychainBatchRequest {
+            home: test_home(),
+            vault_id: "proj-ov".to_owned(),
+            mode: RequestMode::Normal,
+            allowed_stage_accounts: vec![forged_stage.clone()],
+            operations: vec![TypedKeychainOp::ScopedList {
+                environments: EnvironmentScope::single("default"),
+            }],
+        };
+        let list_resp = client.execute_batch(&list_req, &ctx).expect("scoped list");
+        let TypedKeychainResult::Accounts { accounts } = &list_resp.results[0] else {
+            panic!("expected Accounts");
+        };
+        assert!(
+            !accounts.iter().any(|(acct, _)| acct == &forged_stage),
+            "ScopedList must use journal-derived stage accounts, not request.allowed_stage_accounts"
+        );
     }
 
     #[test]

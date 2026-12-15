@@ -270,7 +270,9 @@ pub fn validate_marker_update_preserves_protection(
     let Some(updated_prot) = updated.feature(PROTECTION_FEATURE) else {
         return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
     };
-    if updated_prot.version < existing_prot.version
+    if updated.state != existing.state
+        || updated.restore != existing.restore
+        || updated_prot.version < existing_prot.version
         || updated_prot.if_unsupported < existing_prot.if_unsupported
         || updated_prot.if_unsupported < Level::Refuse
         || (existing_prot.state == FeatureState::Active
@@ -488,8 +490,8 @@ pub fn project_values_blob_for_classes(
     let out = ProjectedValuesEnvelope {
         environments: projected_map,
     };
-    let encoded = serde_json::to_vec(&out)
-        .map(Zeroizing::new)
+    let mut encoded = Zeroizing::new(Vec::with_capacity(raw_json.len()));
+    serde_json::to_writer(&mut *encoded, &out)
         .map_err(|err| format!("failed to encode projected values blob: {err}"))?;
     Ok((encoded, omitted_any))
 }
@@ -502,6 +504,105 @@ pub fn classes_present_in_values_blob(
 ) -> Result<BTreeSet<EnvironmentClass>, String> {
     let envelope: ValuesBlobClassesEnvelope<'_> = serde_json::from_slice(raw_json)
         .map_err(|err| format!("invalid values blob JSON: {err}"))?;
+    Ok(envelope
+        .environments
+        .keys()
+        .map(|env_name| classify_environment(env_name, sensitive_environments))
+        .collect())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OverridesRecordEnvelope<'a> {
+    schema_version: u16,
+    #[serde(borrow)]
+    vault_id: Cow<'a, str>,
+    #[serde(borrow)]
+    environments: BTreeMap<Cow<'a, str>, &'a serde_json::value::RawValue>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectedOverridesEnvelope<'a> {
+    schema_version: u16,
+    vault_id: &'a str,
+    environments: BTreeMap<&'a str, &'a serde_json::value::RawValue>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OverridesClassesEnvelope<'a> {
+    schema_version: u16,
+    #[serde(borrow)]
+    vault_id: Cow<'a, str>,
+    #[serde(borrow)]
+    environments: BTreeMap<Cow<'a, str>, serde::de::IgnoredAny>,
+}
+
+/// Parses a stored personal-overrides companion record
+/// (`{"schemaVersion": 1|2, "vaultId": "…", "environments": { … }}`) and
+/// returns only the environments whose [`EnvironmentClass`] is in
+/// `allowed_classes`, plus a `projected` flag that is `true` iff one or more
+/// environments were omitted.
+///
+/// Uses borrowed [`serde_json::value::RawValue`] slices so excluded override
+/// secrets are never decoded into heap-allocated strings.
+pub fn project_overrides_record_for_classes(
+    expected_vault_id: &str,
+    raw_json: &[u8],
+    sensitive_environments: &BTreeSet<String>,
+    allowed_classes: &BTreeSet<EnvironmentClass>,
+) -> Result<(Zeroizing<Vec<u8>>, bool), String> {
+    let envelope: OverridesRecordEnvelope<'_> = serde_json::from_slice(raw_json)
+        .map_err(|err| format!("invalid overrides record JSON for projection: {err}"))?;
+    if !matches!(envelope.schema_version, 1 | 2) {
+        return Err(format!(
+            "unsupported overrides record schemaVersion {}",
+            envelope.schema_version
+        ));
+    }
+    if envelope.vault_id != expected_vault_id {
+        return Err("overrides record vaultId does not match requested vault".to_owned());
+    }
+    let mut projected_map: BTreeMap<&str, &serde_json::value::RawValue> = BTreeMap::new();
+    let mut omitted_any = false;
+    for (env_name, raw_env) in &envelope.environments {
+        let class = classify_environment(env_name, sensitive_environments);
+        if allowed_classes.contains(&class) {
+            projected_map.insert(env_name.as_ref(), *raw_env);
+        } else {
+            omitted_any = true;
+        }
+    }
+    let out = ProjectedOverridesEnvelope {
+        schema_version: envelope.schema_version,
+        vault_id: envelope.vault_id.as_ref(),
+        environments: projected_map,
+    };
+    let mut encoded = Zeroizing::new(Vec::with_capacity(raw_json.len()));
+    serde_json::to_writer(&mut *encoded, &out)
+        .map_err(|err| format!("failed to encode projected overrides record: {err}"))?;
+    Ok((encoded, omitted_any))
+}
+
+/// Returns every [`EnvironmentClass`] present in a stored personal-overrides
+/// companion record without decoding or allocating any override secret values.
+pub fn classes_present_in_overrides_record(
+    expected_vault_id: &str,
+    raw_json: &[u8],
+    sensitive_environments: &BTreeSet<String>,
+) -> Result<BTreeSet<EnvironmentClass>, String> {
+    let envelope: OverridesClassesEnvelope<'_> = serde_json::from_slice(raw_json)
+        .map_err(|err| format!("invalid overrides record JSON: {err}"))?;
+    if !matches!(envelope.schema_version, 1 | 2) {
+        return Err(format!(
+            "unsupported overrides record schemaVersion {}",
+            envelope.schema_version
+        ));
+    }
+    if envelope.vault_id != expected_vault_id {
+        return Err("overrides record vaultId does not match requested vault".to_owned());
+    }
     Ok(envelope
         .environments
         .keys()
@@ -654,6 +755,32 @@ mod tests {
         };
         assert_eq!(
             validate_operation(&upd_unknown, &unknown_ctx, RequestMode::Normal),
+            Err(OperationPolicyViolation::ForbiddenMarkerDowngrade)
+        );
+
+        // Changing project-level state or restore on a protected marker is refused.
+        let mut restoring_marker = Marker::empty(vault_id, ProjectState::Restoring);
+        restoring_marker
+            .features
+            .insert(PROTECTION_FEATURE.to_owned(), protected_feature_entry());
+        restoring_marker.restore = Some(lpm_env_companion::marker::Restore {
+            phase: lpm_env_companion::marker::RestorePhase::Staging,
+            replaces: vec![PROTECTION_FEATURE.to_owned()],
+            features: BTreeMap::from([(PROTECTION_FEATURE.to_owned(), protected_feature_entry())]),
+        });
+        let state_change_op = TypedKeychainOp::Update {
+            operation_id: OperationId::new("op-8").unwrap(),
+            account: marker_account(vault_id),
+            data: Zeroizing::new(restoring_marker.encode().unwrap()),
+            access: WriteAccessIntent::KeepExisting,
+            environments: EnvironmentScope::AllProjectEnvironments,
+        };
+        let protected_ctx = AccountScopeContext {
+            existing_marker: ExistingMarkerState::Present(protected_marker_bytes(vault_id)),
+            ..unknown_ctx
+        };
+        assert_eq!(
+            validate_operation(&state_change_op, &protected_ctx, RequestMode::Normal),
             Err(OperationPolicyViolation::ForbiddenMarkerDowngrade)
         );
     }
@@ -818,6 +945,42 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn projects_overrides_record_strictly_to_allowed_classes() {
+        let record = br#"{
+            "schemaVersion": 2,
+            "vaultId": "proj-1",
+            "environments": {
+                "default": {"set": {"DEV_OVERRIDE": "1"}, "unset": []},
+                "production": {"set": {"PROD_OVERRIDE": "secret-prod-override"}, "unset": ["OLD"]}
+            }
+        }"#;
+        let sensitive = BTreeSet::new();
+        let dev_only = BTreeSet::from([EnvironmentClass::Development]);
+        let (projected, was_projected) =
+            project_overrides_record_for_classes("proj-1", record, &sensitive, &dev_only)
+                .expect("project overrides");
+        assert!(was_projected);
+        let text = std::str::from_utf8(&projected).expect("utf8");
+        assert!(text.contains("DEV_OVERRIDE"));
+        assert!(!text.contains("PROD_OVERRIDE"));
+        assert!(!text.contains("secret-prod-override"));
+
+        let classes =
+            classes_present_in_overrides_record("proj-1", record, &sensitive).expect("classes");
+        assert_eq!(
+            classes,
+            BTreeSet::from([EnvironmentClass::Development, EnvironmentClass::Production])
+        );
+
+        // Wrong vaultId fails closed.
+        assert!(
+            project_overrides_record_for_classes("other-proj", record, &sensitive, &dev_only)
+                .is_err()
+        );
+        assert!(classes_present_in_overrides_record("other-proj", record, &sensitive).is_err());
     }
 
     #[test]
