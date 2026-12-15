@@ -293,6 +293,19 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
     Ok(())
 }
 
+/// The error of a frozen install whose `lpm.lock` at `lockfile_path` is
+/// missing or can't be read.
+pub(super) fn unreadable_frozen_lockfile(
+    lockfile_path: &Path,
+    error: &lpm_lockfile::LockfileError,
+) -> LpmError {
+    LpmError::Lockfile(format!(
+        "Frozen lockfile mismatch\n  lockfile    {}\n  error       {}\n  hint        run `lpm install` locally and commit lpm.lock before running a frozen install",
+        lockfile_path.display(),
+        error,
+    ))
+}
+
 pub(super) fn validate_install_lockfile_state(
     input: LockfileValidationInput<'_>,
 ) -> Result<LockfileValidationState, LpmError> {
@@ -311,11 +324,7 @@ pub(super) fn validate_install_lockfile_state(
         match workspace_lockfile::read_metadata_shared(input.lockfile_path) {
             Ok(lockfile) => Some(lockfile),
             Err(e) if input.frozen_lockfile_active => {
-                return Err(LpmError::Lockfile(format!(
-                    "Frozen lockfile mismatch\n  lockfile    {}\n  error       {}\n  hint        run `lpm install` locally and commit lpm.lock before running a frozen install",
-                    input.lockfile_path.display(),
-                    e,
-                )));
+                return Err(unreadable_frozen_lockfile(input.lockfile_path, &e));
             }
             Err(e) if !current.lockfile_patches.is_empty() => {
                 return Err(LpmError::Lockfile(format!(

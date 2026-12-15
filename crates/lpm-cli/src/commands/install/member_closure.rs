@@ -858,9 +858,10 @@ pub(crate) async fn validate_frozen_member_install(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((project.clone(), omit_policy));
     };
-    // A project the workspace doesn't declare installs on its own, and its
-    // own install checks its lockfile.
+    // A project no workspace declares installs on its own, against its own
+    // lockfile.
     let Some(root) = workspace_root_of_project(project_dir)? else {
+        validate_frozen_project_install(project_dir, frozen_lockfile)?;
         passed();
         return Ok(());
     };
@@ -919,6 +920,47 @@ pub(crate) async fn validate_frozen_member_install(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((project, omit_policy));
     Ok(())
+}
+
+/// Before any lifecycle hook of a frozen install of a project no workspace
+/// declares, checks what its install checks first: `lpm.lock` can be read
+/// and holds the project's manifest as it stands. Without this, the
+/// project's `pnpm:devPreinstall` would run before the install refused the
+/// lockfile. `Auto` freezes such a project in CI only when it has a
+/// lockfile.
+fn validate_frozen_project_install(
+    project_dir: &Path,
+    frozen_lockfile: super::FrozenLockfileMode,
+) -> Result<(), LpmError> {
+    let lockfile_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
+    if frozen_lockfile == super::FrozenLockfileMode::Auto
+        && !super::workspace_lockfile::exists(&lockfile_path)
+    {
+        return Ok(());
+    }
+    // A manifest or global config the install can't read fails the install
+    // itself, with its own message.
+    let Ok(package) = lpm_workspace::read_package_json(&project_dir.join("package.json")) else {
+        return Ok(());
+    };
+    let Ok(global_config) = crate::commands::config::GlobalConfig::load_checked() else {
+        return Ok(());
+    };
+    let lockfile = super::workspace_lockfile::read_metadata_shared(&lockfile_path)
+        .map_err(|error| super::validation::unreadable_frozen_lockfile(&lockfile_path, &error))?;
+    // The install takes overrides and catalogs from the workspace it finds,
+    // as here.
+    let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
+        .flatten();
+    super::validation::frozen_install_accepts_lockfile(
+        project_dir,
+        &lockfile_path,
+        &package,
+        workspace.as_deref(),
+        &lockfile,
+        super::setup::resolve_auto_install_peers(&package, &global_config),
+    )
 }
 
 type MembersInstall<'a> = Pin<Box<dyn Future<Output = Result<(), LpmError>> + Send + 'a>>;

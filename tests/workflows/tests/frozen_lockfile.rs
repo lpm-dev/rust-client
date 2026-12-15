@@ -1334,6 +1334,130 @@ fn frozen_member_install_checks_again_after_its_dev_preinstall_changes_its_manif
     }
 }
 
+/// A project outside any workspace whose `pnpm:devPreinstall` leaves a
+/// marker, with `extra` merged into its manifest.
+fn hooked_standalone_project(extra: serde_json::Value) -> TempProject {
+    let project = TempProject::empty("{}");
+    write_hooked_standalone_manifest(&project, extra);
+    project
+}
+
+fn write_hooked_standalone_manifest(project: &TempProject, extra: serde_json::Value) {
+    let mut manifest = serde_json::json!({
+        "name": "standalone-hooked",
+        "version": "1.0.0",
+        "scripts": {
+            "pnpm:devPreinstall": "node -e \"require('fs').writeFileSync('dev-preinstall.marker', 'ran')\""
+        }
+    });
+    for (key, value) in extra.as_object().expect("an object").clone() {
+        manifest[key] = value;
+    }
+    project.write_file("package.json", &manifest.to_string());
+}
+
+/// Runs each `(label, args, in CI)` install in the project and checks that
+/// it fails with `expected_error` before `pnpm:devPreinstall` runs, and
+/// leaves `lpm.lock` as it was.
+fn assert_standalone_installs_fail_before_the_hook(
+    project: &TempProject,
+    forms: &[(&str, &[&str], bool)],
+    expected_error: &str,
+) {
+    let lockfile = project.path().join("lpm.lock");
+    let locked = std::fs::read(&lockfile).ok();
+    let marker = project.path().join("dev-preinstall.marker");
+    for (label, args, in_ci) in forms {
+        let _ = std::fs::remove_file(&marker);
+        let mut command = lpm(project);
+        command
+            .args(*args)
+            .args(["--no-skills", "--no-security-summary"]);
+        if *in_ci {
+            command.env("CI", "true");
+        }
+        let output = command.output().expect("run the install");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "{label} must fail:\nstdout: {}\nstderr: {stderr}",
+            String::from_utf8_lossy(&output.stdout),
+        );
+        assert!(
+            stderr.contains(expected_error),
+            "{label}: expected {expected_error:?}, got: {stderr}"
+        );
+        assert!(
+            !marker.exists(),
+            "{label} ran pnpm:devPreinstall before it refused the lockfile"
+        );
+        assert_eq!(
+            std::fs::read(&lockfile).ok(),
+            locked,
+            "{label} changed lpm.lock"
+        );
+    }
+}
+
+#[test]
+fn a_frozen_install_outside_a_workspace_refuses_a_drifted_manifest_before_its_dev_preinstall() {
+    let project = hooked_standalone_project(serde_json::json!({}));
+    install_once_in(&project, ".");
+    write_hooked_standalone_manifest(
+        &project,
+        serde_json::json!({ "dependencies": { "left-pad": "^1.3.0" } }),
+    );
+
+    assert_standalone_installs_fail_before_the_hook(
+        &project,
+        &[
+            (
+                "lpm install --frozen-lockfile",
+                &["install", "--frozen-lockfile"],
+                false,
+            ),
+            ("lpm ci", &["ci"], false),
+            ("CI=true lpm install", &["install"], true),
+        ],
+        "Frozen lockfile mismatch",
+    );
+}
+
+#[test]
+fn a_frozen_install_outside_a_workspace_without_a_lockfile_fails_before_its_dev_preinstall() {
+    let project = hooked_standalone_project(serde_json::json!({}));
+
+    assert_standalone_installs_fail_before_the_hook(
+        &project,
+        &[
+            (
+                "lpm install --frozen-lockfile",
+                &["install", "--frozen-lockfile"],
+                false,
+            ),
+            ("lpm ci", &["ci"], false),
+        ],
+        "Frozen lockfile mismatch",
+    );
+    assert!(!project.path().join("lpm.lock").exists());
+}
+
+#[test]
+fn a_ci_install_outside_a_workspace_without_a_lockfile_still_runs_its_dev_preinstall() {
+    let project = hooked_standalone_project(serde_json::json!({}));
+    let output = lpm(&project)
+        .env("CI", "true")
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the install");
+    assert!(
+        output.status.success(),
+        "without a lockfile, `CI=true lpm install` is mutable: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(project.path().join("dev-preinstall.marker").exists());
+}
+
 #[test]
 fn a_ci_install_of_a_package_in_a_new_member_is_refused_as_frozen() {
     let project = workspace_with_hooked_lib();
