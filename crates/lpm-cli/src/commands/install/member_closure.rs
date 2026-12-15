@@ -797,13 +797,22 @@ fn place_of_project(project_dir: &Path) -> Result<ProjectPlace, LpmError> {
     else {
         return Ok(ProjectPlace::Standalone);
     };
-    let declared = lpm_workspace::is_same_directory(&root, project_dir)
-        || lpm_workspace::workspace_declares_member(&root, project_dir).map_err(workspace_error)?;
-    Ok(if declared {
+    Ok(if workspace_declares_project(&root, project_dir)? {
         ProjectPlace::Declared(root)
     } else {
         ProjectPlace::Undeclared
     })
+}
+
+/// Whether the workspace at `root` declares the project at `project_dir`:
+/// it is the root, or a member the root manifest's globs name.
+pub(super) fn workspace_declares_project(
+    root: &Path,
+    project_dir: &Path,
+) -> Result<bool, LpmError> {
+    Ok(lpm_workspace::is_same_directory(root, project_dir)
+        || lpm_workspace::workspace_declares_member(root, project_dir)
+            .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?)
 }
 
 /// The workspace projects that the folder at `project_dir`, which the

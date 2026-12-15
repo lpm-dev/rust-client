@@ -6248,6 +6248,45 @@ fn iter_link_entries_returns_populated_entries() {
     assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
 }
 
+/// An old entry a replacement left at a staging name keeps its sidecar, but
+/// it isn't an entry: `lpm rebuild` would otherwise find a stale copy.
+#[test]
+fn iter_link_entries_skips_an_entry_left_at_a_staging_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let sri = synthetic_sri(b"iter_link_entries/staging");
+    write_object(
+        &store,
+        &sri,
+        &[("package.json", b"{\"name\":\"a\",\"version\":\"1.0.0\"}")],
+    );
+    let entry = populate_link_entry_source(
+        &store,
+        LinkEntryRequest {
+            graph_key: arc_key("a", "1.0.0"),
+            source_sri: sri.clone(),
+            object_dir: store.paths().object_dir(&sri).unwrap(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        },
+    )
+    .unwrap();
+    let leftover = entry.link_dir.with_extension("tmp.0123456789abcdef");
+    std::fs::create_dir_all(&leftover).unwrap();
+    std::fs::copy(
+        entry.link_dir.join(LINK_META_FILENAME),
+        leftover.join(LINK_META_FILENAME),
+    )
+    .unwrap();
+
+    let entries: Vec<PathBuf> = store
+        .iter_link_entries()
+        .unwrap()
+        .map(|(link_dir, _)| link_dir)
+        .collect();
+    assert_eq!(entries, vec![entry.link_dir]);
+}
+
 /// Empty store (no `links/` root yet) returns an empty iterator
 /// rather than an error. Mirrors the upgrade-in-place case where a
 /// user runs `lpm doctor` before any v2 install has populated the
@@ -10767,7 +10806,7 @@ fn swapping_a_staged_link_entry_into_place_replaces_the_old_one_and_leaves_nothi
     std::fs::create_dir_all(&staged).unwrap();
     std::fs::write(staged.join("index.js"), b"new").unwrap();
 
-    swap_into_place(&staged, &target).unwrap();
+    replace_entry(&staged, &target).unwrap();
 
     assert_eq!(std::fs::read(target.join("index.js")).unwrap(), b"new");
     assert!(!staged.exists());
@@ -10785,6 +10824,244 @@ fn a_failed_swap_puts_the_old_link_entry_back() {
     std::fs::create_dir_all(&target).unwrap();
     std::fs::write(target.join("index.js"), b"old").unwrap();
 
-    assert!(swap_into_place(&dir.path().join("missing-stage"), &target).is_err());
+    assert!(replace_entry(&dir.path().join("missing-stage"), &target).is_err());
     assert_eq!(std::fs::read(target.join("index.js")).unwrap(), b"old");
+}
+
+#[test]
+fn a_failed_rename_swap_puts_the_old_entry_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("index.js"), b"old").unwrap();
+
+    assert!(matches!(
+        swap_into_place_by_renames(&dir.path().join("missing-stage"), &target),
+        Err(RenameSwapError::MoveIn(_))
+    ));
+    assert_eq!(std::fs::read(target.join("index.js")).unwrap(), b"old");
+    let entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("entry")]);
+}
+
+#[test]
+fn a_rename_swap_replaces_the_old_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("old.js"), "old").unwrap();
+    let staged = dir.path().join("staged");
+    std::fs::create_dir(&staged).unwrap();
+    std::fs::write(staged.join("new.js"), "new").unwrap();
+
+    swap_into_place_by_renames(&staged, &target).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(target.join("new.js")).unwrap(),
+        "new"
+    );
+    let entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("entry")]);
+}
+
+#[test]
+fn a_rename_swap_over_a_file_or_a_link_leaves_no_leftover() {
+    for kind in ["file", "dangling link"] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("entry");
+        if kind == "file" {
+            std::fs::write(&target, "a leftover file").unwrap();
+        } else {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(dir.path().join("gone"), &target).unwrap();
+            #[cfg(not(unix))]
+            continue;
+        }
+        let staged = dir.path().join("staged");
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::write(staged.join("index.js"), "new").unwrap();
+
+        swap_into_place_by_renames(&staged, &target).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(target.join("index.js")).unwrap(),
+            "new",
+            "{kind}"
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("entry")], "{kind}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_where_an_entry_goes_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    std::os::unix::fs::symlink(dir.path().join("gone"), &target).unwrap();
+    let staged = dir.path().join("staged");
+    std::fs::create_dir(&staged).unwrap();
+    std::fs::write(staged.join("index.js"), "new").unwrap();
+
+    replace_entry(&staged, &target).unwrap();
+
+    assert!(
+        !std::fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("index.js")).unwrap(),
+        "new"
+    );
+}
+
+#[test]
+fn a_replacement_whose_stage_is_gone_leaves_the_entry_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("index.js"), "old").unwrap();
+
+    assert!(replace_entry(&dir.path().join("missing-stage"), &target).is_err());
+    assert_eq!(
+        std::fs::read_to_string(target.join("index.js")).unwrap(),
+        "old"
+    );
+}
+
+#[test]
+fn a_file_left_where_an_entry_goes_is_replaced_without_a_leftover() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    std::fs::write(&target, "a leftover file").unwrap();
+    let staged = dir.path().join("staged");
+    std::fs::create_dir(&staged).unwrap();
+    std::fs::write(staged.join("index.js"), "new").unwrap();
+
+    replace_entry(&staged, &target).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(target.join("index.js")).unwrap(),
+        "new"
+    );
+    let entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("entry")]);
+}
+
+/// Linux swaps the two directories atomically. macOS swaps them in one call
+/// too, but a lookup racing it can still miss the entry now and then.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_swapped_into_place_never_goes_missing() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir().unwrap();
+    // A filesystem that can't swap uses the two renames, which this test
+    // doesn't hold to the same promise.
+    let (probe_a, probe_b) = (dir.path().join("probe-a"), dir.path().join("probe-b"));
+    std::fs::create_dir(&probe_a).unwrap();
+    std::fs::create_dir(&probe_b).unwrap();
+    if !exchange_entries(&probe_a, &probe_b) {
+        eprintln!("this filesystem can't swap two directories; skipping");
+        return;
+    }
+
+    let target = dir.path().join("entry");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("index.js"), "0").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let missing = Arc::new(AtomicUsize::new(0));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Barrier::new(2));
+    // The entry's own path never goes missing. A lookup already inside the
+    // old tree when it's removed can still miss a file in it.
+    let reader = {
+        let (stop, missing, checks, started, entry) = (
+            Arc::clone(&stop),
+            Arc::clone(&missing),
+            Arc::clone(&checks),
+            Arc::clone(&started),
+            target.clone(),
+        );
+        std::thread::spawn(move || {
+            started.wait();
+            while !stop.load(Ordering::Relaxed) {
+                if std::fs::symlink_metadata(&entry).is_err() {
+                    missing.fetch_add(1, Ordering::Relaxed);
+                }
+                checks.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+    started.wait();
+
+    for round in 0..2000 {
+        let staged = dir.path().join(format!("staged-{round}"));
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::write(staged.join("index.js"), round.to_string()).unwrap();
+        replace_entry(&staged, &target).unwrap();
+        assert!(!staged.exists(), "the replaced tree is removed");
+    }
+    let checks_during_swaps = checks.load(Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+
+    assert!(
+        checks_during_swaps > 0,
+        "the reader checked during the swaps"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("index.js")).unwrap(),
+        "1999"
+    );
+    assert_eq!(
+        missing.load(Ordering::Relaxed),
+        0,
+        "a reader saw the entry missing while it was replaced"
+    );
+}
+
+#[test]
+fn a_directory_swapped_into_place_replaces_the_old_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("old.js"), "old").unwrap();
+    let staged = dir.path().join("staged");
+    std::fs::create_dir(&staged).unwrap();
+    std::fs::write(staged.join("new.js"), "new").unwrap();
+
+    replace_entry(&staged, &target).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(target.join("new.js")).unwrap(),
+        "new"
+    );
+    assert!(!target.join("old.js").exists());
+    assert!(!staged.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(leftovers, vec![std::ffi::OsString::from("entry")]);
 }

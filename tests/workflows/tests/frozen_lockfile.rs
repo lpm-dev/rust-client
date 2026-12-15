@@ -1908,6 +1908,188 @@ async fn a_ci_install_of_a_package_from_a_locked_folder_inside_a_member_follows_
     assert!(project.read_file("package.json").contains("\"ms\""));
 }
 
+#[test]
+fn adding_or_removing_a_package_in_a_folder_the_workspace_does_not_declare_says_where_to_run_it() {
+    let project = workspace_with_a_folder_inside_a_member();
+    install_workspace_once(&project);
+    let before = nested_workspace_files(&project);
+
+    for args in [
+        &[
+            "install",
+            "left-pad",
+            "--no-skills",
+            "--no-security-summary",
+        ][..],
+        &["uninstall", "left-pad"][..],
+    ] {
+        let output = lpm(&project)
+            .current_dir(project.path().join(NESTED_FOLDER))
+            .args(args)
+            .output()
+            .expect("run the command");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("doesn't declare it") && stderr.contains("--filter"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(nested_workspace_files(&project), before, "{args:?}");
+    }
+}
+
+#[test]
+fn a_migrated_workspace_lockfile_does_not_stop_a_folder_the_workspace_does_not_declare() {
+    let project = workspace_with_a_folder_inside_a_member();
+    // The workspace's lockfile was just written by `lpm migrate`.
+    let mut lockfile = lpm_lockfile::Lockfile::new_with_resolver("migrate");
+    lockfile.add_package(lpm_lockfile::LockedPackage {
+        name: "ms".to_string(),
+        version: "2.1.3".to_string(),
+        source: Some("registry+https://registry.npmjs.org".to_string()),
+        integrity: Some(
+            "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                .to_string(),
+        ),
+        ..Default::default()
+    });
+    support::finalize_exact_lockfile_fixture(&mut lockfile, &[("ms", "ms", "2.1.3")]);
+    lockfile
+        .write_all(&project.path().join("lpm.lock"))
+        .unwrap();
+    let migrated = std::fs::read(project.path().join("lpm.lock")).unwrap();
+
+    install_once_in(&project, NESTED_FOLDER);
+    assert!(project.path().join(NESTED_FOLDER).join("lpm.lock").exists());
+    assert_eq!(
+        std::fs::read(project.path().join("lpm.lock")).unwrap(),
+        migrated
+    );
+}
+
+/// Writes `lpm.lock` in `dir` by `resolver`, holding `ms` when `with_ms`,
+/// with an importer for `NESTED_FOLDER` when `records_folder`, as a lockfile
+/// written before the workspace stopped declaring the folder.
+fn write_lockfile_in(
+    project: &TempProject,
+    dir: &str,
+    resolver: &str,
+    with_ms: bool,
+    records_folder: bool,
+) {
+    let mut lockfile = lpm_lockfile::Lockfile::new_with_resolver(resolver);
+    let mut roots = Vec::new();
+    if with_ms {
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            name: "ms".to_string(),
+            version: "2.1.3".to_string(),
+            source: Some("registry+https://registry.npmjs.org".to_string()),
+            integrity: Some(
+                "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                    .to_string(),
+            ),
+            ..Default::default()
+        });
+        roots.push(("ms", "ms", "2.1.3"));
+    }
+    support::finalize_exact_lockfile_fixture(&mut lockfile, &roots);
+    let dependencies = roots
+        .iter()
+        .map(|(local_name, _, version)| ((*local_name).to_string(), (*version).to_string()))
+        .collect();
+    lockfile.importers.insert(
+        ".".to_string(),
+        lpm_lockfile::ImporterSnapshot {
+            dependencies,
+            ..Default::default()
+        },
+    );
+    if records_folder {
+        let importer = if dir == "." {
+            NESTED_FOLDER
+        } else {
+            NESTED_FOLDER
+                .strip_prefix(&format!("{dir}/"))
+                .expect("the folder is below dir")
+        };
+        lockfile.importers.insert(
+            importer.to_string(),
+            lpm_lockfile::ImporterSnapshot::default(),
+        );
+    }
+    lockfile
+        .write_all(&project.path().join(dir).join("lpm.lock"))
+        .unwrap();
+}
+
+#[test]
+fn a_folders_own_migrated_lockfile_is_checked_though_an_ancestor_lockfile_records_it() {
+    let project = workspace_with_a_folder_inside_a_member();
+    write_lockfile_in(&project, ".", "greedy-fusion", false, true);
+    // The folder's own lockfile was written by `lpm migrate` and no longer
+    // parses.
+    project.write_file(
+        "packages/lib/dist/lpm.lock",
+        "[metadata]\nlockfile-version = 15\nresolved-with = \"migrate\"\n<<<<<<< HEAD\n",
+    );
+
+    let output = lpm(&project)
+        .current_dir(project.path().join(NESTED_FOLDER))
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the install");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("lpm migrate --rollback"), "{stderr}");
+}
+
+#[test]
+fn a_lockfile_between_a_folder_and_a_migrated_workspace_lockfile_is_the_one_it_shares() {
+    let project = workspace_with_a_folder_inside_a_member();
+    // The workspace's lockfile was written by `lpm migrate` and doesn't
+    // record the folder; the member's leftover lockfile, an ordinary one,
+    // does.
+    write_lockfile_in(&project, ".", "migrate", true, false);
+    write_lockfile_in(&project, "packages/lib", "greedy-fusion", false, true);
+    let migrated = std::fs::read(project.path().join("lpm.lock")).unwrap();
+
+    let output = lpm(&project)
+        .current_dir(project.path().join(NESTED_FOLDER))
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the install");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("was written by `lpm migrate`"), "{stderr}");
+    assert_eq!(
+        std::fs::read(project.path().join("lpm.lock")).unwrap(),
+        migrated
+    );
+}
+
+#[test]
+fn a_migrated_ancestor_lockfile_that_records_a_folder_refuses_its_install() {
+    let project = workspace_with_a_folder_inside_a_member();
+    write_lockfile_in(&project, ".", "migrate", true, true);
+    let locked = std::fs::read(project.path().join("lpm.lock")).unwrap();
+
+    let output = lpm(&project)
+        .current_dir(project.path().join(NESTED_FOLDER))
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the install");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("was written by `lpm migrate`, and every workspace member")
+            && stderr.contains("then run it here again"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(project.path().join("lpm.lock")).unwrap(),
+        locked
+    );
+}
+
 /// Runs `CI=true lpm install left-pad` with `args` in `dir` and checks that
 /// it is refused as frozen and leaves `files` as they were.
 fn assert_ci_package_specs_refused(
