@@ -169,6 +169,26 @@ pub(super) async fn env_share(
         ));
     }
 
+    if let Some(org_id) = expected_principal_id.as_deref() {
+        super::protection::require_destination_approved_for_vault_id(
+            &vault_id,
+            lpm_vault::DestinationKind::CloudShare,
+            "lpm",
+            org_id,
+            &vault_id,
+            "all",
+        )?;
+    } else {
+        super::protection::require_any_approved_destination_for_vault_id(
+            &vault_id,
+            lpm_vault::DestinationKind::CloudShare,
+            "lpm",
+            org_slug,
+            Some(&vault_id),
+            Some("all"),
+        )?;
+    }
+
     let (private_key, member_access) =
         super::rotation::sharing_key_and_member_access_for_org_op(client, org_slug, "share")
             .await?;
@@ -181,6 +201,14 @@ pub(super) async fn env_share(
 				.into(),
 		));
     }
+    super::protection::require_destination_approved_for_vault_id(
+        &vault_id,
+        lpm_vault::DestinationKind::CloudShare,
+        "lpm",
+        &member_access.organization_id,
+        &vault_id,
+        "all",
+    )?;
     let member_access = std::sync::Arc::new(member_access);
 
     let schema_snapshot = manifest
@@ -201,7 +229,9 @@ pub(super) async fn env_share(
         ));
     }
 
-    let (result, registry_url, organization_id) = super::auth::execute_sync_with_bearer(
+    let gate_error: std::sync::Arc<std::sync::Mutex<Option<LpmError>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let share_outcome = super::auth::execute_sync_with_bearer(
         client,
         |registry_url, auth_token| {
             let project_name = project_name.clone();
@@ -214,6 +244,7 @@ pub(super) async fn env_share(
             let project_dir = project_dir.clone();
             let access = std::sync::Arc::clone(&member_access);
             let expected_principal_id = expected_principal_id.clone();
+            let gate_error = std::sync::Arc::clone(&gate_error);
             async move {
                 let checkpoint_version = current_manifest.org_sync_version_for_principal(
                     org_slug,
@@ -251,7 +282,31 @@ pub(super) async fn env_share(
                 } else {
                     checkpoint_version
                 };
-                let before_write = || super::sync_payload::verify_org_mutation_snapshot(&project_dir, &vault_id, org_slug, &registry_url, expected_principal_id.as_deref(), &schema_snapshot);
+                let before_write = || {
+                    super::sync_payload::verify_org_mutation_snapshot(
+                        &project_dir,
+                        &vault_id,
+                        org_slug,
+                        &registry_url,
+                        expected_principal_id.as_deref(),
+                        &schema_snapshot,
+                    )?;
+                    if let Err(err) = super::protection::require_destination_approved_for_vault_id(
+                        &vault_id,
+                        lpm_vault::DestinationKind::CloudShare,
+                        "lpm",
+                        &access.organization_id,
+                        &vault_id,
+                        "all",
+                    ) {
+                        let msg = err.to_string();
+                        if let Ok(mut slot) = gate_error.lock() {
+                            *slot = Some(err);
+                        }
+                        return Err(msg);
+                    }
+                    Ok(())
+                };
                 let push_metadata = lpm_vault::sync::PushMetadata {
                     name: Some(&project_name),
                     schema: schema_value.as_ref().as_ref(),
@@ -277,7 +332,18 @@ pub(super) async fn env_share(
             }
         },
     )
-    .await?;
+    .await;
+    let (result, registry_url, organization_id) = match share_outcome {
+        Ok(value) => value,
+        Err(err) => {
+            if let Ok(mut slot) = gate_error.lock()
+                && let Some(structured) = slot.take()
+            {
+                return Err(structured);
+            }
+            return Err(err);
+        }
+    };
 
     let checkpoint_warning = result.version.and_then(|version| {
         super::sync_payload::org_sync_checkpoint_warning(

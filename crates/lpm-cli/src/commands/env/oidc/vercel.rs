@@ -311,6 +311,14 @@ impl Target {
         self.environment == Environment::Preview
     }
 
+    pub(super) fn team_id(&self) -> &str {
+        &self.team_id
+    }
+
+    pub(super) fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
     pub(super) fn team(&self) -> String {
         labelled(self.team_slug.as_deref(), &self.team_id)
     }

@@ -1,0 +1,12 @@
+---
+source: tests/workflows/tests/env_protection.rs
+expression: err
+---
+{
+  "schema_version": 1,
+  "success": false,
+  "error": "cannot write to converted key 'BROKERED_DB_URL' in 'default'; manage it in LPM Vault",
+  "error_code": "env_hidden.weaken_refused",
+  "key": "BROKERED_DB_URL",
+  "target": "default"
+}

@@ -1782,20 +1782,20 @@ fn file_brokered_detection_uses_protected_feature_kind_and_entry_existence_witho
             crate::companion::marker::ProjectState::Active,
         );
 
-        // Absent brokered record -> false on both plain and protected markers.
+        // Absent brokered record -> None on both plain and protected markers.
         let (plain_absent, protected_absent) = with_vault_transaction(|directory| {
-            let companion = FileCompanion::open(directory)?;
+            let mut companion = FileCompanion::open(directory)?;
             Ok((
-                detect_file_brokered_credentials(&companion, Some(&plain_marker), VAULT),
-                detect_file_brokered_credentials(&companion, Some(&protected_marker), VAULT),
+                read_brokered_unlocked(&mut companion, Some(&plain_marker), VAULT).is_present(),
+                read_brokered_unlocked(&mut companion, Some(&protected_marker), VAULT).is_present(),
             ))
         })
         .expect("check absent");
         assert!(!plain_absent);
         assert!(!protected_absent);
 
-        // Present (even non-decryptable/raw) brokered file -> true for protected marker,
-        // false for unprotected marker without reading/decrypting bytes.
+        // Present (even non-decryptable/raw) brokered file -> FailClosed (is_present() == true)
+        // for protected marker, None for unprotected marker.
         let folder = vaults_path(home).join(companion_folder_name(VAULT));
         std::fs::create_dir_all(&folder).expect("create companion folder");
         let brokered_acct = crate::companion::protection::brokered_account(VAULT);
@@ -1803,17 +1803,17 @@ fn file_brokered_detection_uses_protected_feature_kind_and_entry_existence_witho
             .expect("seed brokered file");
 
         let (plain_present, protected_present) = with_vault_transaction(|directory| {
-            let companion = FileCompanion::open(directory)?;
+            let mut companion = FileCompanion::open(directory)?;
             Ok((
-                detect_file_brokered_credentials(&companion, Some(&plain_marker), VAULT),
-                detect_file_brokered_credentials(&companion, Some(&protected_marker), VAULT),
+                read_brokered_unlocked(&mut companion, Some(&plain_marker), VAULT).is_present(),
+                read_brokered_unlocked(&mut companion, Some(&protected_marker), VAULT).is_present(),
             ))
         })
         .expect("check present");
         assert!(!plain_present);
         assert!(
             protected_present,
-            "protected marker + present brokered companion entry must report has_brokered_credentials = true"
+            "protected marker + present brokered companion entry must report is_present() == true"
         );
     });
 }

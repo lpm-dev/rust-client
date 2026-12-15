@@ -1,0 +1,12 @@
+---
+source: tests/workflows/tests/env_protection.rs
+expression: brokered_json
+---
+{
+  "success": true,
+  "key": "BROKERED_DB_URL",
+  "value": "postgres://postgres:[hidden]@db.supabase.example:5432/postgres",
+  "hidden": true,
+  "brokered": true,
+  "context": "(hidden by LPM Vault · db.supabase.example:5432/postgres)"
+}

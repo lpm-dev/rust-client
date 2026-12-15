@@ -1492,7 +1492,7 @@ fn protection_record_follows_values_for_absence_strengthening_and_contradictory_
 }
 
 #[test]
-fn keychain_brokered_detection_uses_protected_feature_kind_and_attributes_only() {
+fn keychain_brokered_mirror_read_respects_protected_feature_and_fails_closed_on_corrupt_json() {
     let brokered_account = record_account(crate::companion::protection::BROKERED_KIND, VAULT, None);
     let mut protected_marker = crate::companion::marker::Marker::empty(
         VAULT,
@@ -1507,34 +1507,62 @@ fn keychain_brokered_detection_uses_protected_feature_kind_and_attributes_only()
         crate::companion::marker::ProjectState::Active,
     );
 
-    // Level 1-2 protected project with no brokered record: returns false and
-    // never reads brokered secret bytes.
+    // Level 1-2 protected project with no brokered record: returns None and
+    // never reads brokered bytes.
     let mut storage = storage_with_values();
-    assert!(!companion_gate::detect_keychain_brokered_credentials(
+    assert!(!companion_gate::read_keychain_brokered(
         &mut storage,
         Some(&protected_marker),
         VAULT,
-    ));
+        None,
+    )
+    .is_present());
     assert_eq!(storage.reads.get(&brokered_account).copied(), None);
 
-    // Level 3 protected project with brokered record present: returns true via
-    // attributes-only `claimed_access` with zero data reads of the brokered item.
+    // Corrupt brokered mirror: ignored for unprotected marker (zero reads),
+    // fails closed (is_present() == true) for protected marker.
     storage
         .values
-        .insert(brokered_account.clone(), "{}".to_owned());
-    assert!(!companion_gate::detect_keychain_brokered_credentials(
-        &mut storage,
-        Some(&plain_marker),
-        VAULT,
+        .insert(brokered_account.clone(), "{not-valid-json".to_owned());
+    assert!(
+        !companion_gate::read_keychain_brokered(&mut storage, Some(&plain_marker), VAULT, None,)
+            .is_present()
+    );
+    assert_eq!(storage.reads.get(&brokered_account).copied(), None);
+
+    let corrupt =
+        companion_gate::read_keychain_brokered(&mut storage, Some(&protected_marker), VAULT, None);
+    assert!(matches!(
+        corrupt,
+        crate::EffectiveBrokered::FailClosed { .. }
     ));
-    assert!(companion_gate::detect_keychain_brokered_credentials(
-        &mut storage,
-        Some(&protected_marker),
-        VAULT,
-    ));
-    assert_eq!(
-        storage.reads.get(&brokered_account).copied(),
-        None,
-        "brokered detection must query attributes only and never read secret bytes"
+    assert!(corrupt.is_present());
+
+    // Valid brokered mirror parses into EffectiveBrokered::Mirror.
+    let mut mirror = crate::BrokeredMirror::default();
+    mirror.0.entry("default".to_owned()).or_default().insert(
+        "STRIPE_SECRET_KEY".to_owned(),
+        crate::BrokeredKeyEntry {
+            binding_id: "bind_stripe_1".to_owned(),
+            generation: 1,
+            kind: "http".to_owned(),
+            label: "api.stripe.com".to_owned(),
+            hidden_form: format!("{}…[hidden]", concat!("sk_", "live_")),
+            placeholder_shape: "lpm_http_placeholder".to_owned(),
+        },
+    );
+    storage.values.insert(
+        brokered_account,
+        String::from_utf8(mirror.encode().expect("encode brokered mirror"))
+            .expect("brokered mirror utf-8"),
+    );
+    let valid =
+        companion_gate::read_keychain_brokered(&mut storage, Some(&protected_marker), VAULT, None);
+    assert!(valid.is_present());
+    assert!(
+        valid
+            .entry("default", "STRIPE_SECRET_KEY")
+            .expect("valid mirror")
+            .is_some()
     );
 }

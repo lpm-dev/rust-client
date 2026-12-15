@@ -1,0 +1,11 @@
+---
+source: tests/workflows/tests/env_protection.rs
+expression: err
+---
+{
+  "schema_version": 1,
+  "success": false,
+  "error": "This value stays in LPM Vault. Open LPM Vault to see it.",
+  "error_code": "env_hidden.reveal_unavailable",
+  "key": "JWT_SECRET"
+}

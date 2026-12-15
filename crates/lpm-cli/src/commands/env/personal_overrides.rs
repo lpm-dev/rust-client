@@ -357,11 +357,31 @@ fn list(
     if let Some(selected) = &selected {
         all.retain(|name, _| name == selected);
     }
-    let listed: Vec<Listed> = all
+    let protected_run = if !matches!(
+        lpm_vault::project_protection_marker_state(project_dir),
+        lpm_vault::ProjectMarkerProtection::Unprotected
+    ) {
+        let loaded = lpm_vault::try_get_all_run_environments(project_dir).map_err(vault_error)?;
+        if loaded.protection.is_protected() {
+            let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(vault_error)?;
+            Some((loaded, config))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let classifier = protected_run.as_ref().map(|(loaded, config)| {
+        let schema = config.as_ref().and_then(|c| c.env_schema.as_ref());
+        super::protection::ProjectEnvClassifier::new(loaded, schema)
+    });
+    let mut listed: Vec<Listed> = all
         .into_iter()
         .map(|(environment, mut overrides)| {
-            let mut set: Vec<(String, String)> =
-                std::mem::take(&mut overrides.set).into_iter().collect();
+            let mut set: Vec<(String, String, bool)> = std::mem::take(&mut overrides.set)
+                .into_iter()
+                .map(|(key, value)| (key, value, false))
+                .collect();
             set.sort_unstable_by(|left, right| left.0.cmp(&right.0));
             let mut unset = std::mem::take(&mut overrides.unset);
             unset.sort_unstable();
@@ -372,6 +392,19 @@ fn list(
             }
         })
         .collect();
+    if let Some(classifier) = &classifier {
+        for entry in &mut listed {
+            for (key, value, is_hidden) in &mut entry.set {
+                let (shown, hidden) = classifier.display_entry(&entry.environment, key, value);
+                if hidden && reveal {
+                    return Err(LpmError::env_hidden_reveal_unavailable(Some(key.clone())));
+                }
+                *value = shown;
+                *is_hidden = hidden;
+            }
+        }
+    }
+    let is_protected = classifier.is_some();
     if json_output {
         let environments: Vec<serde_json::Value> = listed
             .iter()
@@ -383,9 +416,9 @@ fn list(
                  }| {
                     serde_json::json!({
                         "env": environment,
-                        "set": set.iter().map(|(key, value)| serde_json::json!({
+                        "set": set.iter().map(|(key, value, _)| serde_json::json!({
                             "key": key,
-                            "value": if reveal { value.as_str() } else { HIDDEN },
+                            "value": if is_protected || reveal { value.as_str() } else { HIDDEN },
                             "passed": !lpm_env::is_denied_env_var(key),
                         })).collect::<Vec<_>>(),
                         "unset": unset.iter().map(|key| serde_json::json!({
@@ -426,13 +459,29 @@ fn list(
             "Personal overrides on {THIS_MACHINE} — {environment} ({})",
             set.len() + unset.len()
         ));
-        for (key, value) in set {
+        for (key, value, is_hidden) in set {
             let never_passed = if lpm_env::is_denied_env_var(key) {
                 "  (LPM never passes it to processes)"
             } else {
                 ""
             };
-            let line = if reveal {
+            let line = if is_protected {
+                if *is_hidden {
+                    install_ui::terminal_line!(
+                        "  {} = {}{}",
+                        install_ui::bold(key),
+                        install_ui::dim(value),
+                        install_ui::dim(never_passed),
+                    )
+                } else {
+                    install_ui::terminal_line!(
+                        "  {} = {}{}",
+                        install_ui::bold(key),
+                        value,
+                        install_ui::dim(never_passed),
+                    )
+                }
+            } else if reveal {
                 install_ui::terminal_line!(
                     "  {} = {}{}",
                     install_ui::bold(key),
@@ -472,7 +521,7 @@ fn list(
 /// One environment's overrides, in order.
 struct Listed {
     environment: String,
-    set: Vec<(String, String)>,
+    set: Vec<(String, String, bool)>,
     unset: Vec<String>,
 }
 

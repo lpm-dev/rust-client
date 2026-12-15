@@ -431,6 +431,186 @@ impl EffectiveProtection {
     }
 }
 
+/// One level-3 converted key entry inside the `brokered` companion mirror.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BrokeredKeyEntry {
+    pub binding_id: String,
+    pub generation: u64,
+    pub kind: String,
+    pub label: String,
+    pub hidden_form: String,
+    pub placeholder_shape: String,
+}
+
+impl BrokeredKeyEntry {
+    fn validate(&self) -> Result<(), InvalidProtectionRecord> {
+        if !matches!(self.kind.as_str(), "postgresql" | "http") {
+            return Err(invalid("brokered key entry has an unknown kind"));
+        }
+        if self.generation == 0 || self.generation > MAX_GENERATION {
+            return Err(invalid("brokered key entry generation is out of range"));
+        }
+        for (field, value) in [
+            ("bindingId", self.binding_id.as_str()),
+            ("label", self.label.as_str()),
+            ("hiddenForm", self.hidden_form.as_str()),
+            ("placeholderShape", self.placeholder_shape.as_str()),
+        ] {
+            if value.is_empty()
+                || value.len() > MAX_DESTINATION_FIELD_BYTES
+                || value.chars().any(is_disallowed_metadata_char)
+            {
+                return Err(invalid(format!("brokered key entry {field} is invalid")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Per-environment mirror of level-3 converted keys stored in companion kind
+/// `brokered`: `{ env: { KEY: BrokeredKeyEntry } }`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokeredMirror(pub BTreeMap<String, BTreeMap<String, BrokeredKeyEntry>>);
+
+impl BrokeredMirror {
+    /// Parses and validates a `brokered` companion record.
+    pub fn parse(bytes: &[u8]) -> Result<Self, InvalidProtectionRecord> {
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(invalid("the brokered mirror record is too large"));
+        }
+        let mirror: Self = serde_json::from_slice(bytes).map_err(|error| {
+            invalid(format!(
+                "the brokered mirror record is malformed: {}",
+                describe_json_error(&error)
+            ))
+        })?;
+        mirror.validate()?;
+        Ok(mirror)
+    }
+
+    /// Validates and encodes this mirror to compact JSON within `MAX_RECORD_BYTES`.
+    pub fn encode(&self) -> Result<Vec<u8>, InvalidProtectionRecord> {
+        self.validate()?;
+        let encoded = serde_json::to_vec(self)
+            .map_err(|error| invalid(format!("the brokered mirror can't be encoded: {error}")))?;
+        if encoded.len() > MAX_RECORD_BYTES {
+            return Err(invalid("the brokered mirror record is too large"));
+        }
+        Ok(encoded)
+    }
+
+    pub fn validate(&self) -> Result<(), InvalidProtectionRecord> {
+        if self.0.len() > MAX_PUBLIC_ENVIRONMENTS {
+            return Err(invalid("the brokered mirror lists too many environments"));
+        }
+        for (environment, keys) in &self.0 {
+            if !is_valid_environment_name(environment) {
+                return Err(invalid("the brokered mirror names an invalid environment"));
+            }
+            if keys.len() > MAX_PUBLIC_KEYS_PER_ENV {
+                return Err(invalid(
+                    "the brokered mirror lists too many keys in an environment",
+                ));
+            }
+            for (key, entry) in keys {
+                if !is_valid_variable_name(key) {
+                    return Err(invalid("the brokered mirror names an invalid key"));
+                }
+                entry.validate()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn entry(&self, environment: &str, key: &str) -> Option<&BrokeredKeyEntry> {
+        self.0.get(environment).and_then(|keys| keys.get(key))
+    }
+
+    #[inline]
+    pub fn environment(&self, environment: &str) -> Option<&BTreeMap<String, BrokeredKeyEntry>> {
+        self.0.get(environment)
+    }
+}
+
+/// Effective level-3 brokered mirror state for a project, failing closed when a
+/// `brokered` companion record exists but cannot be parsed or trusted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum EffectiveBrokered {
+    #[default]
+    None,
+    Mirror(BrokeredMirror),
+    FailClosed {
+        reason: String,
+    },
+}
+
+impl EffectiveBrokered {
+    #[inline]
+    pub fn is_present(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Looks up a converted key in `environment`. Returns `Err(reason)` under
+    /// [`Self::FailClosed`].
+    #[inline]
+    pub fn entry(&self, environment: &str, key: &str) -> Result<Option<&BrokeredKeyEntry>, &str> {
+        match self {
+            Self::None => Ok(None),
+            Self::Mirror(mirror) => Ok(mirror.entry(environment, key)),
+            Self::FailClosed { reason } => Err(reason.as_str()),
+        }
+    }
+
+    /// Lists converted keys in `environment`, or `Err(reason)` under
+    /// [`Self::FailClosed`].
+    #[inline]
+    pub fn environment_entries(
+        &self,
+        environment: &str,
+    ) -> Result<Option<&BTreeMap<String, BrokeredKeyEntry>>, &str> {
+        match self {
+            Self::None => Ok(None),
+            Self::Mirror(mirror) => Ok(mirror.environment(environment)),
+            Self::FailClosed { reason } => Err(reason.as_str()),
+        }
+    }
+
+    /// Returns the first key in `keys` that is converted in `environment`, or
+    /// `Err(reason)` under [`Self::FailClosed`] (blocking all writes when the
+    /// mirror is unreadable).
+    pub fn first_converted_key<'a>(
+        &self,
+        environment: &str,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Option<&'a str>, &str> {
+        match self {
+            Self::None => Ok(None),
+            Self::Mirror(mirror) => {
+                let Some(env_entries) = mirror.environment(environment) else {
+                    return Ok(None);
+                };
+                Ok(keys.into_iter().find(|key| env_entries.contains_key(*key)))
+            }
+            Self::FailClosed { reason } => Err(reason.as_str()),
+        }
+    }
+}
+
+/// Evaluates effective brokered-mirror state from raw companion record bytes.
+pub fn evaluate_brokered(record: Option<&[u8]>) -> EffectiveBrokered {
+    match record {
+        None => EffectiveBrokered::None,
+        Some(bytes) => match BrokeredMirror::parse(bytes) {
+            Ok(mirror) => EffectiveBrokered::Mirror(mirror),
+            Err(error) => EffectiveBrokered::FailClosed {
+                reason: error.to_string(),
+            },
+        },
+    }
+}
+
 /// Evaluates effective protection for `vault_id` from its gate and optional
 /// `protection` companion record bytes.
 ///
@@ -1874,5 +2054,46 @@ mod tests {
             );
         }
         assert!(gate.authorize(Operation::Maintenance).is_ok());
+    }
+
+    #[test]
+    fn brokered_mirror_round_trips_and_fails_closed_on_malformed_or_invalid_entries() {
+        let mut mirror = BrokeredMirror::default();
+        mirror.0.entry("default".to_owned()).or_default().insert(
+            "DATABASE_URL".to_owned(),
+            BrokeredKeyEntry {
+                binding_id: "bind_pg_1".to_owned(),
+                generation: 2,
+                kind: "postgresql".to_owned(),
+                label: "db.example.com:5432/app".to_owned(),
+                hidden_form: "postgres://postgres:[hidden]@db.example.com:5432/app".to_owned(),
+                placeholder_shape: "lpm_pg_placeholder".to_owned(),
+            },
+        );
+        let bytes = mirror.encode().expect("encode valid mirror");
+        let parsed = BrokeredMirror::parse(&bytes).expect("parse valid mirror");
+        assert_eq!(parsed, mirror);
+        assert_eq!(
+            parsed
+                .entry("default", "DATABASE_URL")
+                .map(|e| e.label.as_str()),
+            Some("db.example.com:5432/app")
+        );
+
+        assert_eq!(evaluate_brokered(None), EffectiveBrokered::None);
+        assert_eq!(
+            evaluate_brokered(Some(&bytes)),
+            EffectiveBrokered::Mirror(mirror)
+        );
+        assert!(matches!(
+            evaluate_brokered(Some(b"{malformed")),
+            EffectiveBrokered::FailClosed { .. }
+        ));
+
+        // Unknown kind and zero generation are rejected.
+        let bad_kind = br#"{"default":{"K":{"bindingId":"b","generation":1,"kind":"ssh","label":"h","hiddenForm":"[hidden:K]","placeholderShape":"p"}}}"#;
+        assert!(BrokeredMirror::parse(bad_kind).is_err());
+        let zero_gen = br#"{"default":{"K":{"bindingId":"b","generation":0,"kind":"http","label":"h","hiddenForm":"[hidden:K]","placeholderShape":"p"}}}"#;
+        assert!(BrokeredMirror::parse(zero_gen).is_err());
     }
 }

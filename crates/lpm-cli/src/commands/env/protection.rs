@@ -1,0 +1,606 @@
+//! Secret-hiding classification, display formatting, print/export omission,
+//! and outbound destination gates shared across `lpm env` commands.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use lpm_common::LpmError;
+use lpm_common::secret_mask::{
+    PatternSet, format_brokered_context, format_generic_mask, format_hidden_display,
+};
+use lpm_env::{EnvSchema, EnvVarRule, EvalContext, PrintFormat};
+use lpm_vault::{
+    AllRunEnvironments, BrokeredKeyEntry, DestinationKind, EffectiveBrokered, EffectiveProtection,
+};
+
+/// Project-wide secret classifier built from a single `AllRunEnvironments`
+/// snapshot and optional `lpm.json` schema.
+pub(super) struct ProjectEnvClassifier<'a> {
+    protection: &'a EffectiveProtection,
+    brokered: &'a EffectiveBrokered,
+    schema: Option<&'a EnvSchema>,
+    taint_patterns: Option<Arc<PatternSet>>,
+}
+
+impl<'a> ProjectEnvClassifier<'a> {
+    pub(super) fn new(all: &'a AllRunEnvironments, schema: Option<&'a EnvSchema>) -> Self {
+        let taint_patterns = if all.protection.is_protected() {
+            lpm_runner::dotenv::build_all_environments_pattern_set(all, schema)
+        } else {
+            None
+        };
+        Self {
+            protection: &all.protection,
+            brokered: &all.brokered,
+            schema,
+            taint_patterns,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_protected(&self) -> bool {
+        self.protection.is_protected()
+    }
+
+    /// Whether `(environment, key, value)` is hidden on CLI surfaces.
+    ///
+    /// Setting-shaped hidden keys remain hidden on CLI surfaces until the user
+    /// makes them public in LPM Vault.
+    pub(super) fn is_hidden(&self, environment: &str, key: &str, value: &str) -> bool {
+        if !self.is_protected() {
+            return false;
+        }
+        if matches!(self.protection, EffectiveProtection::FailClosed { .. }) {
+            return true;
+        }
+        if !matches!(self.brokered.entry(environment, key), Ok(None)) {
+            return true;
+        }
+        if self.schema.is_some_and(|schema| schema.is_secret(key)) {
+            return true;
+        }
+        if !self.protection.is_key_public(environment, key) {
+            return true;
+        }
+        self.taint_patterns
+            .as_ref()
+            .is_some_and(|patterns| patterns.contains_secret(value.as_bytes()))
+    }
+
+    /// Whether a historical entry for `(environment, key)` may not be revealed.
+    /// Checks both current and pre-rename environment/key names and taints
+    /// historical `before`/`after` values against current project secrets.
+    pub(super) fn is_history_hidden(
+        &self,
+        environment: &str,
+        renamed_environment_from: Option<&str>,
+        key: &str,
+        renamed_key_from: Option<&str>,
+        before: Option<&str>,
+        after: Option<&str>,
+    ) -> bool {
+        if !self.is_protected() {
+            return false;
+        }
+        if matches!(self.protection, EffectiveProtection::FailClosed { .. }) {
+            return true;
+        }
+        let envs = [Some(environment), renamed_environment_from];
+        let keys = [Some(key), renamed_key_from];
+        for env_name in envs.into_iter().flatten() {
+            for key_name in keys.into_iter().flatten() {
+                if self.schema.is_some_and(|schema| schema.is_secret(key_name)) {
+                    return true;
+                }
+                if !self.protection.is_key_public(env_name, key_name) {
+                    return true;
+                }
+            }
+        }
+        if let Some(patterns) = &self.taint_patterns {
+            for value in [before, after].into_iter().flatten() {
+                if patterns.contains_secret(value.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `(display_string, is_hidden)` for a Vault or override entry.
+    pub(super) fn display_entry(
+        &self,
+        environment: &str,
+        key: &str,
+        value: &str,
+    ) -> (String, bool) {
+        if self.is_hidden(environment, key, value) {
+            let shown = if matches!(self.protection, EffectiveProtection::FailClosed { .. }) {
+                format_generic_mask(key)
+            } else {
+                format_hidden_display(key, value)
+            };
+            (shown, true)
+        } else {
+            (value.to_owned(), false)
+        }
+    }
+
+    pub(super) fn brokered_entry(
+        &self,
+        environment: &str,
+        key: &str,
+    ) -> Result<Option<&'a BrokeredKeyEntry>, &'a str> {
+        self.brokered.entry(environment, key)
+    }
+
+    pub(super) fn brokered_entries(
+        &self,
+        environment: &str,
+    ) -> Result<Option<&'a BTreeMap<String, BrokeredKeyEntry>>, &'a str> {
+        self.brokered.environment_entries(environment)
+    }
+
+    pub(super) fn taint_patterns(&self) -> Option<Arc<PatternSet>> {
+        self.taint_patterns.as_ref().map(Arc::clone)
+    }
+
+    pub(super) fn hidden_keys_for_environment(
+        &self,
+        environment: &str,
+        values: &HashMap<String, String>,
+        overrides: Option<&lpm_vault::PersonalOverrides>,
+    ) -> std::collections::BTreeSet<String> {
+        let mut hidden = std::collections::BTreeSet::new();
+        if !self.is_protected() {
+            return hidden;
+        }
+        for (key, value) in values {
+            if self.is_hidden(environment, key, value) {
+                hidden.insert(key.clone());
+            }
+        }
+        if let Some(overrides) = overrides {
+            for (key, value) in &overrides.set {
+                if self.is_hidden(environment, key, value) {
+                    hidden.insert(key.clone());
+                }
+            }
+        }
+        hidden
+    }
+}
+
+/// Result of filtering and formatting an environment for `env print`,
+/// `env export`, `env print --ci`, or `env export --ci`.
+pub(super) struct ProtectedPrintOutput {
+    pub(super) rendered: String,
+    pub(super) emitted_count: usize,
+    pub(super) omitted_keys: Vec<String>,
+}
+
+/// Filters hidden and brokered keys out of `vars`, refuses if any required key
+/// in `schema` (matching `eval_ctx` and `include_rule`) is hidden, formats
+/// `format`, and appends `# KEY=<hidden_form>` comment lines for dotenv and
+/// shell formats.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "print/export filtering carries explicit schema, context, format, and brokered inputs"
+)]
+pub(super) fn format_protected_env_output(
+    vars: &HashMap<String, String>,
+    protection: &EffectiveProtection,
+    brokered: &EffectiveBrokered,
+    is_hidden: impl Fn(&str, &str) -> bool,
+    schema: Option<&EnvSchema>,
+    eval_ctx: EvalContext<'_>,
+    include_rule: Option<&dyn Fn(&EnvVarRule) -> bool>,
+    format: PrintFormat,
+    secret_keys: &HashSet<String>,
+) -> Result<ProtectedPrintOutput, LpmError> {
+    if !protection.is_protected() {
+        let mut selected = vars.clone();
+        if let (Some(schema), Some(keep)) = (schema, include_rule) {
+            selected.retain(|key, _| schema.vars.get(key).is_some_and(keep));
+        }
+        let emitted_count = selected.len();
+        let rendered = lpm_env::format_env(&selected, format, secret_keys);
+        return Ok(ProtectedPrintOutput {
+            rendered,
+            emitted_count,
+            omitted_keys: Vec::new(),
+        });
+    }
+
+    let brokered_for_env: Option<&BTreeMap<String, BrokeredKeyEntry>> = match brokered
+        .environment_entries(eval_ctx.environment)
+    {
+        Ok(entries) => entries,
+        Err(_) => {
+            return Err(LpmError::env_hidden_weaken_refused(
+                "this project's brokered key mirror is unreadable; open LPM Vault to restore it",
+                None,
+                Some(eval_ctx.environment.to_owned()),
+            ));
+        }
+    };
+
+    // Check required schema keys before omitting hidden values so required_when
+    // predicates see the full resolved environment.
+    if let Some(schema) = schema {
+        let mut schema_keys: Vec<&str> = schema.vars.keys().map(String::as_str).collect();
+        schema_keys.sort_unstable();
+        for key in schema_keys {
+            let rule = &schema.vars[key];
+            if let Some(keep) = include_rule
+                && !keep(rule)
+            {
+                continue;
+            }
+            let required = rule.required
+                || rule
+                    .required_in
+                    .iter()
+                    .any(|selector| selector.matches(eval_ctx))
+                || rule
+                    .required_when
+                    .as_ref()
+                    .is_some_and(|condition| condition.matches(vars));
+            if !required {
+                continue;
+            }
+            let is_brokered = brokered_for_env.is_some_and(|map| map.contains_key(key));
+            let is_hidden_value = vars.get(key).is_some_and(|value| is_hidden(key, value));
+            if is_brokered || is_hidden_value {
+                return Err(LpmError::env_hidden_required_key_hidden(
+                    key.to_owned(),
+                    Some(eval_ctx.stage.as_str().to_owned()),
+                    format!(
+                        "required key '{key}' is hidden by LPM Vault and cannot be printed or exported"
+                    ),
+                ));
+            }
+        }
+    }
+
+    let mut public_vars: HashMap<String, String> = HashMap::with_capacity(vars.len());
+    let mut omitted: Vec<(String, String)> = Vec::new();
+    for (key, value) in vars {
+        if let (Some(schema), Some(keep)) = (schema, include_rule)
+            && !schema.vars.get(key).is_some_and(keep)
+        {
+            continue;
+        }
+        if is_hidden(key, value) {
+            let display = if matches!(protection, EffectiveProtection::FailClosed { .. }) {
+                format_generic_mask(key)
+            } else {
+                format_hidden_display(key, value)
+            };
+            omitted.push((key.clone(), display));
+        } else {
+            public_vars.insert(key.clone(), value.clone());
+        }
+    }
+
+    if let Some(entries) = brokered_for_env {
+        for (key, entry) in entries {
+            if let (Some(schema), Some(keep)) = (schema, include_rule)
+                && !schema.vars.get(key).is_some_and(keep)
+            {
+                continue;
+            }
+            if !omitted.iter().any(|(existing, _)| existing == key) {
+                let context = format_brokered_context(&entry.label);
+                let safe_hidden = lpm_common::sanitize_terminal_inline(&entry.hidden_form);
+                omitted.push((key.clone(), format!("{safe_hidden} {context}")));
+            }
+        }
+    }
+    omitted.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+
+    let emitted_count = public_vars.len();
+    let mut rendered = lpm_env::format_env(&public_vars, format, secret_keys);
+    if !omitted.is_empty() && matches!(format, PrintFormat::Dotenv | PrintFormat::Shell) {
+        for (key, display) in &omitted {
+            if !rendered.is_empty() {
+                rendered.push('\n');
+            }
+            let safe_key = lpm_common::sanitize_terminal_inline(key);
+            let safe_display = lpm_common::sanitize_terminal_inline(display);
+            rendered.push_str("# ");
+            rendered.push_str(&safe_key);
+            rendered.push('=');
+            rendered.push_str(&safe_display);
+        }
+    }
+
+    let omitted_keys = omitted.into_iter().map(|(key, _)| key).collect();
+    Ok(ProtectedPrintOutput {
+        rendered,
+        emitted_count,
+        omitted_keys,
+    })
+}
+
+/// Prints the stderr notice for keys omitted by `env print` / `env export`.
+pub(super) fn note_omitted_hidden_keys(omitted_keys: &[String]) {
+    if omitted_keys.is_empty() {
+        return;
+    }
+    let count = omitted_keys.len();
+    let noun = if count == 1 { "key" } else { "keys" };
+    eprintln!(
+        "lpm: omitted {count} hidden {noun} ({}); they stay in LPM Vault",
+        omitted_keys.join(", ")
+    );
+}
+
+/// Formats a safe, secret-free target descriptor for JSON error envelopes.
+pub(super) fn safe_destination_target(
+    provider: &str,
+    account: &str,
+    project: &str,
+    environment: &str,
+) -> String {
+    format!(
+        "{}/{}/{}/{}",
+        lpm_common::sanitize_terminal_inline(provider),
+        lpm_common::sanitize_terminal_inline(account),
+        lpm_common::sanitize_terminal_inline(project),
+        lpm_common::sanitize_terminal_inline(environment),
+    )
+}
+
+/// Re-reads effective protection fresh for `vault_id` and verifies that at
+/// least one destination matching `(kind, provider, project, environment)` is
+/// approved before prompting or running pre-send discovery requests.
+pub(super) fn require_any_approved_destination_for_vault_id(
+    vault_id: &str,
+    kind: DestinationKind,
+    provider: &str,
+    account_fallback: &str,
+    project: Option<&str>,
+    environment: Option<&str>,
+) -> Result<EffectiveProtection, LpmError> {
+    let protection = lpm_vault::read_effective_protection_for_vault_id(vault_id)
+        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    match &protection {
+        EffectiveProtection::Unprotected => Ok(protection),
+        EffectiveProtection::FailClosed { .. } => Err(
+            LpmError::env_hidden_destination_not_approved(Some(safe_destination_target(
+                provider,
+                account_fallback,
+                project.unwrap_or("*"),
+                environment.unwrap_or("*"),
+            ))),
+        ),
+        EffectiveProtection::Protected(record) => {
+            let matched = record.destinations.iter().any(|dest| {
+                dest.kind == kind
+                    && dest.provider == provider
+                    && project.is_none_or(|p| dest.project == p)
+                    && environment.is_none_or(|e| dest.environment == e)
+            });
+            if matched {
+                Ok(protection)
+            } else {
+                Err(LpmError::env_hidden_destination_not_approved(Some(
+                    safe_destination_target(
+                        provider,
+                        account_fallback,
+                        project.unwrap_or("*"),
+                        environment.unwrap_or("*"),
+                    ),
+                )))
+            }
+        }
+    }
+}
+
+/// Re-reads effective protection fresh for `vault_id` and verifies that
+/// `(kind, provider, account, project, environment)` is approved.
+pub(super) fn require_destination_approved_for_vault_id(
+    vault_id: &str,
+    kind: DestinationKind,
+    provider: &str,
+    account: &str,
+    project: &str,
+    environment: &str,
+) -> Result<(), LpmError> {
+    let protection = lpm_vault::read_effective_protection_for_vault_id(vault_id)
+        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    check_destination_approved(&protection, kind, provider, account, project, environment)
+}
+
+/// Re-reads effective protection fresh for `vault_id` and verifies that every
+/// environment in `environments` is approved for `(kind, provider, account, project)`.
+pub(super) fn require_destinations_approved_for_vault_id(
+    vault_id: &str,
+    kind: DestinationKind,
+    provider: &str,
+    account: &str,
+    project: &str,
+    environments: &[String],
+) -> Result<(), LpmError> {
+    let protection = lpm_vault::read_effective_protection_for_vault_id(vault_id)
+        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    for environment in environments {
+        check_destination_approved(&protection, kind, provider, account, project, environment)?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_destination_approved(
+    protection: &EffectiveProtection,
+    kind: DestinationKind,
+    provider: &str,
+    account: &str,
+    project: &str,
+    environment: &str,
+) -> Result<(), LpmError> {
+    if protection.is_destination_approved_parts(kind, provider, account, project, environment) {
+        return Ok(());
+    }
+    Err(LpmError::env_hidden_destination_not_approved(Some(
+        safe_destination_target(provider, account, project, environment),
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lpm_vault::{ApprovedDestination, ProtectionRecord};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn format_protected_env_omits_hidden_keys_and_adds_comments_only_for_dotenv_and_shell() {
+        let mut record = ProtectionRecord::empty("v_test123");
+        record.public.insert(
+            "default".to_owned(),
+            BTreeSet::from(["APP_NAME".to_owned()]),
+        );
+        let protection = EffectiveProtection::Protected(record);
+        let stripe_val = concat!("sk_", "live_", "0123456789abcdef");
+        let vars = HashMap::from([
+            ("APP_NAME".to_owned(), "demo".to_owned()),
+            ("STRIPE_KEY".to_owned(), stripe_val.to_owned()),
+            ("NODE_ENV".to_owned(), "production".to_owned()),
+        ]);
+        let is_hidden = |key: &str, _val: &str| !protection.is_key_public("default", key);
+        let secret_keys = HashSet::new();
+
+        let dotenv = format_protected_env_output(
+            &vars,
+            &protection,
+            &EffectiveBrokered::None,
+            is_hidden,
+            None,
+            EvalContext::default(),
+            None,
+            PrintFormat::Dotenv,
+            &secret_keys,
+        )
+        .expect("dotenv succeeds without required hidden keys");
+        assert_eq!(dotenv.emitted_count, 1);
+        assert_eq!(dotenv.omitted_keys, vec!["NODE_ENV", "STRIPE_KEY"]);
+        assert!(dotenv.rendered.contains("APP_NAME=demo"));
+        assert!(dotenv.rendered.contains("# NODE_ENV=[hidden:NODE_ENV]"));
+        assert!(dotenv.rendered.contains(&format!(
+            "# STRIPE_KEY={}…[hidden]",
+            concat!("sk_", "live_")
+        )));
+        assert!(!dotenv.rendered.contains(stripe_val));
+        assert!(!dotenv.rendered.contains("NODE_ENV=production"));
+
+        let json = format_protected_env_output(
+            &vars,
+            &protection,
+            &EffectiveBrokered::None,
+            is_hidden,
+            None,
+            EvalContext::default(),
+            None,
+            PrintFormat::Json,
+            &secret_keys,
+        )
+        .expect("json stays a flat map");
+        let parsed: serde_json::Value = serde_json::from_str(&json.rendered).expect("valid json");
+        assert_eq!(parsed, serde_json::json!({"APP_NAME": "demo"}));
+    }
+
+    #[test]
+    fn format_protected_env_fails_when_required_schema_key_is_hidden() {
+        let protection = EffectiveProtection::Protected(ProtectionRecord::empty("v_test123"));
+        let vars = HashMap::from([(
+            "DATABASE_URL".to_owned(),
+            "postgres://u:pw@db/app".to_owned(),
+        )]);
+        let schema: EnvSchema = serde_json::from_value(serde_json::json!({
+            "vars": {
+                "DATABASE_URL": { "required": true }
+            }
+        }))
+        .expect("schema parses");
+        let err = format_protected_env_output(
+            &vars,
+            &protection,
+            &EffectiveBrokered::None,
+            |_k, _v| true,
+            Some(&schema),
+            EvalContext {
+                environment: "default",
+                stage: lpm_env::EnvStage::Development,
+                service: None,
+            },
+            None,
+            PrintFormat::Dotenv,
+            &HashSet::new(),
+        )
+        .err()
+        .expect("must fail when required key is hidden");
+        assert_eq!(err.error_code(), lpm_common::ENV_HIDDEN_REQUIRED_KEY_HIDDEN);
+        assert!(matches!(
+            err,
+            LpmError::EnvHidden(ctx)
+                if ctx.key.as_deref() == Some("DATABASE_URL")
+                    && ctx.stage.as_deref() == Some("development")
+        ));
+    }
+
+    #[test]
+    fn destination_gate_matches_exact_five_tuple_and_fails_closed() {
+        let mut record = ProtectionRecord::empty("v_test123");
+        record.destinations.insert(ApprovedDestination {
+            kind: DestinationKind::Push,
+            provider: "vercel".to_owned(),
+            account: "team_123".to_owned(),
+            project: "prj_abc".to_owned(),
+            environment: "production".to_owned(),
+        });
+        let protection = EffectiveProtection::Protected(record);
+        assert!(
+            check_destination_approved(
+                &protection,
+                DestinationKind::Push,
+                "vercel",
+                "team_123",
+                "prj_abc",
+                "production",
+            )
+            .is_ok()
+        );
+        let err = check_destination_approved(
+            &protection,
+            DestinationKind::Push,
+            "vercel",
+            "team_123",
+            "prj_abc",
+            "staging",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            lpm_common::ENV_HIDDEN_DESTINATION_NOT_APPROVED
+        );
+        assert_eq!(
+            err.to_string(),
+            lpm_common::ENV_HIDDEN_DESTINATION_NOT_APPROVED_MESSAGE
+        );
+
+        let fail_closed = EffectiveProtection::FailClosed {
+            reason: "missing".to_owned(),
+        };
+        assert!(
+            check_destination_approved(
+                &fail_closed,
+                DestinationKind::Push,
+                "vercel",
+                "team_123",
+                "prj_abc",
+                "production",
+            )
+            .is_err()
+        );
+    }
+}

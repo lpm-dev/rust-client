@@ -661,6 +661,24 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
             "kind": kind.as_str(),
             "error": message,
         }),
+        lpm_common::LpmError::EnvHidden(context) => {
+            let mut json = serde_json::json!({
+                "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+                "success": false,
+                "error": context.message,
+                "error_code": context.code,
+            });
+            if let Some(key) = &context.key {
+                json["key"] = serde_json::json!(key);
+            }
+            if let Some(stage) = &context.stage {
+                json["stage"] = serde_json::json!(stage);
+            }
+            if let Some(target) = &context.target {
+                json["target"] = serde_json::json!(target);
+            }
+            json
+        }
         _ => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
@@ -1343,6 +1361,9 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         }
         lpm_common::LpmError::History { message, .. } => {
             diagnostic_lines("Local history error", Some(message), error)
+        }
+        lpm_common::LpmError::EnvHidden(context) => {
+            diagnostic_lines("Hidden by LPM Vault", Some(&context.message), error)
         }
         lpm_common::LpmError::EnvProjectRefused(reason) => {
             diagnostic_lines("This env project needs attention", Some(reason), error)

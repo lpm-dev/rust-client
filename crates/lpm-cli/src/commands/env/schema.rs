@@ -229,7 +229,9 @@ fn format_print_env(
         ),
         None => lpm_runner::dotenv::announce_personal_overrides(&composed, &environment),
     }
-    let mut env_vars = composed.into_vars();
+    let protection = composed.protection().clone();
+    let brokered = composed.brokered().clone();
+    let is_hidden_fn = |key: &str, value: &str| composed.is_value_hidden(key, value);
 
     // Collect secret keys for masking
     let secret_keys: std::collections::HashSet<String> = schema
@@ -242,6 +244,29 @@ fn format_print_env(
         })
         .unwrap_or_default();
 
+    if protection.is_protected() {
+        let include_rule: Option<&dyn Fn(&lpm_env::EnvVarRule) -> bool> =
+            (schema_only || client_only).then_some(&shown as &dyn Fn(&lpm_env::EnvVarRule) -> bool);
+        let out = super::protection::format_protected_env_output(
+            composed.vars(),
+            &protection,
+            &brokered,
+            is_hidden_fn,
+            schema,
+            lpm_env::EvalContext {
+                environment: &environment,
+                stage: scope.stage.unwrap_or_default(),
+                service: scope.service.as_deref(),
+            },
+            include_rule,
+            format,
+            &secret_keys,
+        )?;
+        super::protection::note_omitted_hidden_keys(&out.omitted_keys);
+        return Ok(out.rendered);
+    }
+
+    let mut env_vars = composed.into_vars();
     if let Some(schema) = filter {
         env_vars.retain(|key, _| schema.vars.get(key).is_some_and(shown));
     }

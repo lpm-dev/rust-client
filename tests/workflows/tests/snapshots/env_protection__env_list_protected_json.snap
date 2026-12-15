@@ -1,0 +1,15 @@
+---
+source: tests/workflows/tests/env_protection.rs
+expression: json
+---
+{
+  "success": true,
+  "env": "default",
+  "count": 4,
+  "values": {
+    "API_SECRET": "[hidden:API_SECRET]",
+    "APP_NAME": "acme-web",
+    "BROKERED_DB_URL": "postgres://postgres:[hidden]@db.supabase.example:5432/postgres",
+    "DATABASE_URL": "postgres://u:[hidden]@db.internal:5432/mydb"
+  }
+}

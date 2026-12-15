@@ -924,6 +924,72 @@ enum PlatformClient {
 }
 
 impl PlatformClient {
+    fn destination_tuple(&self, env_name: &str) -> (&'static str, String, String, String) {
+        match self {
+            Self::Vercel(client) => (
+                "vercel",
+                client
+                    .config
+                    .team_id
+                    .clone()
+                    .unwrap_or_else(|| "personal".to_owned()),
+                client.config.project_id.clone(),
+                env_name.to_owned(),
+            ),
+            Self::Coolify(client) => (
+                "coolify",
+                lpm_common::safe_url_origin(&client.config().url),
+                client.config().application_id.clone(),
+                env_name.to_owned(),
+            ),
+            Self::Fly(client) => (
+                "fly",
+                client.config().organization_id.clone(),
+                client.config().app_id.clone(),
+                env_name.to_owned(),
+            ),
+            Self::Railway(client) => {
+                let cfg = client.config();
+                let project = match &cfg.service_id {
+                    Some(service_id) => format!("{}/{service_id}", cfg.project_id),
+                    None => cfg.project_id.clone(),
+                };
+                (
+                    "railway",
+                    cfg.environment_id.clone(),
+                    project,
+                    env_name.to_owned(),
+                )
+            }
+            Self::GitHubActions(client) => {
+                let cfg = client.config();
+                let account = cfg.repository.split('/').next().unwrap_or("").to_owned();
+                let project = match &cfg.environment {
+                    Some(gh_env) => format!("{}/{gh_env}", cfg.repository_id),
+                    None => cfg.repository_id.clone(),
+                };
+                ("github-actions", account, project, env_name.to_owned())
+            }
+        }
+    }
+
+    fn connect_environment(&self) -> &str {
+        match self {
+            Self::Coolify(client) => {
+                client
+                    .config()
+                    .linked_env
+                    .as_deref()
+                    .unwrap_or(if client.config().preview {
+                        "preview"
+                    } else {
+                        "default"
+                    })
+            }
+            _ => self.linked_env().unwrap_or("default"),
+        }
+    }
+
     fn from_connection(connection: &PlatformConnection) -> Result<Self, LpmError> {
         match connection.platform.as_str() {
             "vercel" => {
@@ -1958,6 +2024,102 @@ pub(super) async fn vars_connect(
     // A folder that isn't linked is refused before it's asked for a token.
     if let Some(vault_id) = lpm_vault::vault_id::read_vault_id(project_dir) {
         super::links::ensure_folder_linked_to(project_dir, &vault_id, json_output)?;
+        // Fail fast before prompting for an API token or making network calls
+        // if hiding is enabled and this Connect destination is not approved.
+        let connect_env = linked_env.as_deref().unwrap_or(
+            if platform == "coolify" && args.contains(&"--preview") {
+                "preview"
+            } else {
+                "default"
+            },
+        );
+        match platform {
+            "vercel" => {
+                if let Some(project_id) = parse_flag(args, "--project").filter(|v| !v.is_empty()) {
+                    let account = parse_flag(args, "--team").unwrap_or("personal");
+                    super::protection::require_destination_approved_for_vault_id(
+                        &vault_id,
+                        lpm_vault::DestinationKind::Connect,
+                        "vercel",
+                        account,
+                        project_id,
+                        connect_env,
+                    )?;
+                } else {
+                    super::protection::require_any_approved_destination_for_vault_id(
+                        &vault_id,
+                        lpm_vault::DestinationKind::Connect,
+                        "vercel",
+                        "*",
+                        None,
+                        None,
+                    )?;
+                }
+            }
+            "coolify" => {
+                if let (Some(url), Some(application_id)) = (
+                    parse_flag(args, "--url").filter(|v| !v.is_empty()),
+                    parse_flag(args, "--application").filter(|v| !v.is_empty()),
+                ) {
+                    let account = lpm_common::safe_url_origin(url);
+                    super::protection::require_destination_approved_for_vault_id(
+                        &vault_id,
+                        lpm_vault::DestinationKind::Connect,
+                        "coolify",
+                        &account,
+                        application_id,
+                        connect_env,
+                    )?;
+                } else {
+                    super::protection::require_any_approved_destination_for_vault_id(
+                        &vault_id,
+                        lpm_vault::DestinationKind::Connect,
+                        "coolify",
+                        "*",
+                        None,
+                        None,
+                    )?;
+                }
+            }
+            "railway" => {
+                if let (Some(project_id), Some(environment_id)) = (
+                    parse_flag(args, "--project").filter(|v| !v.is_empty()),
+                    parse_flag(args, "--environment").filter(|v| !v.is_empty()),
+                ) {
+                    let project = match parse_flag(args, "--service").filter(|v| !v.is_empty()) {
+                        Some(service_id) => format!("{project_id}/{service_id}"),
+                        None => project_id.to_owned(),
+                    };
+                    super::protection::require_destination_approved_for_vault_id(
+                        &vault_id,
+                        lpm_vault::DestinationKind::Connect,
+                        "railway",
+                        environment_id,
+                        &project,
+                        connect_env,
+                    )?;
+                } else {
+                    super::protection::require_any_approved_destination_for_vault_id(
+                        &vault_id,
+                        lpm_vault::DestinationKind::Connect,
+                        "railway",
+                        "*",
+                        None,
+                        None,
+                    )?;
+                }
+            }
+            _ => {
+                super::protection::require_any_approved_destination_for_vault_id(
+                    &vault_id,
+                    lpm_vault::DestinationKind::Connect,
+                    platform,
+                    "*",
+                    None,
+                    None,
+                )?;
+            }
+        }
     }
     let platform_token = if let Some(token) = parse_flag(args, "--token") {
         token.to_owned()
@@ -2134,6 +2296,16 @@ pub(super) async fn vars_connect(
         }
         _ => unreachable!("supported platform validated above"),
     };
+    let (dest_provider, dest_account, dest_project, dest_env) =
+        client.destination_tuple(client.connect_environment());
+    super::protection::require_destination_approved_for_vault_id(
+        &vault_id,
+        lpm_vault::DestinationKind::Connect,
+        dest_provider,
+        &dest_account,
+        &dest_project,
+        &dest_env,
+    )?;
     if !json_output {
         output::info(&format!(
             "verifying the {display_name} connection directly..."
@@ -2161,7 +2333,18 @@ pub(super) async fn vars_connect(
             let platform = platform.clone();
             let org_slug = org_slug.clone();
             let expected_principal_id = expected_principal_id.clone();
+            let dest_account = dest_account.clone();
+            let dest_project = dest_project.clone();
+            let dest_env = dest_env.clone();
             async move {
+                super::protection::require_destination_approved_for_vault_id(
+                    &vault_id,
+                    lpm_vault::DestinationKind::Connect,
+                    dest_provider,
+                    &dest_account,
+                    &dest_project,
+                    &dest_env,
+                )?;
                 save_platform_connection(
                     &registry_url,
                     &auth_token,
@@ -2232,6 +2415,14 @@ pub(super) async fn vars_platform_push(
         .ok_or_else(|| {
             LpmError::Env("no env project configured. Run `lpm env set` first".into())
         })?;
+    super::protection::require_any_approved_destination_for_vault_id(
+        &vault_id,
+        lpm_vault::DestinationKind::Push,
+        platform,
+        "*",
+        None,
+        None,
+    )?;
     let expected_principal_id = Some(expected_platform_principal_from_manifest(
         &manifest,
         registry_client.base_url(),
@@ -2261,6 +2452,16 @@ pub(super) async fn vars_platform_push(
         parse_flag(args, "--env"),
         client.linked_env(),
     )?;
+    let (dest_provider, dest_account, dest_project, dest_env) =
+        client.destination_tuple(&resolved_env.canonical);
+    super::protection::require_destination_approved_for_vault_id(
+        &vault_id,
+        lpm_vault::DestinationKind::Push,
+        dest_provider,
+        &dest_account,
+        &dest_project,
+        &dest_env,
+    )?;
     let local = std::sync::Arc::new(
         lpm_runner::dotenv::load_project_env_for_resolved_with_config(
             project_dir,
@@ -2276,9 +2477,21 @@ pub(super) async fn vars_platform_push(
             .and_then(|config| config.env_schema.as_ref()),
     )?;
     let source_dir = project_dir.to_path_buf();
+    let gate_vault_id = vault_id.clone();
+    let gate_account = dest_account.clone();
+    let gate_project = dest_project.clone();
+    let gate_env = dest_env.clone();
     client.set_source_check(std::sync::Arc::new(move || {
         super::sync_payload::verify_schema_snapshot(&source_dir, snapshot.as_deref())
-            .map_err(LpmError::Env)
+            .map_err(LpmError::Env)?;
+        super::protection::require_destination_approved_for_vault_id(
+            &gate_vault_id,
+            lpm_vault::DestinationKind::Push,
+            dest_provider,
+            &gate_account,
+            &gate_project,
+            &gate_env,
+        )
     }));
 
     if !json_output {
@@ -2429,6 +2642,14 @@ pub(super) async fn vars_platform_push(
         }
     }
 
+    super::protection::require_destination_approved_for_vault_id(
+        &vault_id,
+        lpm_vault::DestinationKind::Push,
+        dest_provider,
+        &dest_account,
+        &dest_project,
+        &dest_env,
+    )?;
     let env_name = resolved_env.canonical.as_str();
     let result = match client.apply(&diff, &local, &remote, clean).await {
         Ok(result) => result,

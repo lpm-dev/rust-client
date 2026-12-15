@@ -84,6 +84,24 @@ pub fn known_feature(name: &str) -> Option<&'static KnownFeature> {
     KNOWN_FEATURES.iter().find(|feature| feature.name == name)
 }
 
+/// Whether this build supports `version` of feature `name`.
+///
+/// `PROTECTED.supported_versions` stays empty in production builds until
+/// end-to-end activation lands; test builds with `internal-test-protected-v1`
+/// may opt into `protected` v1 via `LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1=1`.
+#[inline]
+pub fn is_supported_feature_version(name: &str, version: u16) -> bool {
+    #[cfg(feature = "internal-test-protected-v1")]
+    if name == PROTECTED.name
+        && version == 1
+        && std::env::var_os("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    {
+        return true;
+    }
+    known_feature(name).is_some_and(|known| known.supported_versions.contains(&version))
+}
+
 /// Whether a known feature lists `kind`.
 pub fn is_known_kind(kind: &str) -> bool {
     KNOWN_FEATURES

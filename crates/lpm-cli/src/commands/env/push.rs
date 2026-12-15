@@ -78,6 +78,51 @@ pub(super) async fn vars_push(
         .personal_expected_principal_for_registry(client.base_url())
         .map_err(LpmError::Env)?;
 
+    // Enforce destination approval before any confirmation prompt or outbound write.
+    let gate_principal_id = if let Some(principal_id) = expected_principal_id.as_deref() {
+        super::protection::require_destination_approved_for_vault_id(
+            &vault_id,
+            lpm_vault::DestinationKind::CloudPush,
+            "lpm",
+            principal_id,
+            &vault_id,
+            "all",
+        )?;
+        Some(principal_id.to_owned())
+    } else {
+        let protection = super::protection::require_any_approved_destination_for_vault_id(
+            &vault_id,
+            lpm_vault::DestinationKind::CloudPush,
+            "lpm",
+            "personal",
+            Some(&vault_id),
+            Some("all"),
+        )?;
+        if protection.is_protected() {
+            let resolved_principal = super::auth::execute_sync_with_bearer(
+                client,
+                |registry_url, auth_token| async move {
+                    let state =
+                        lpm_vault::sync::get_my_public_key_state(&registry_url, &auth_token)
+                            .await?;
+                    Ok(state.principal_id)
+                },
+            )
+            .await?;
+            super::protection::require_destination_approved_for_vault_id(
+                &vault_id,
+                lpm_vault::DestinationKind::CloudPush,
+                "lpm",
+                &resolved_principal,
+                &vault_id,
+                "all",
+            )?;
+            Some(resolved_principal)
+        } else {
+            None
+        }
+    };
+
     match super::SyncConfirmation::current(yes, json_output) {
         super::SyncConfirmation::Proceed => {}
         super::SyncConfirmation::Required => {
@@ -116,7 +161,9 @@ pub(super) async fn vars_push(
     let secrets_json = std::sync::Arc::new(super::sync_payload::build_sync_payload(all_envs)?);
 
     let project_dir = project_dir.to_path_buf();
-    let (result, registry_url) = super::auth::execute_sync_with_bearer(
+    let gate_error: std::sync::Arc<std::sync::Mutex<Option<LpmError>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let push_outcome = super::auth::execute_sync_with_bearer(
         client,
         |registry_url, auth_token| {
             let project_name = project_name.clone();
@@ -127,6 +174,8 @@ pub(super) async fn vars_push(
             let secrets_json = std::sync::Arc::clone(&secrets_json);
             let project_dir = project_dir.clone();
             let expected_principal_id = expected_principal_id.clone();
+            let gate_principal_id = gate_principal_id.clone();
+            let gate_error = std::sync::Arc::clone(&gate_error);
             async move {
                 let sync_principal_id = current_manifest
                     .personal_sync_principal_for_registry(&registry_url)?;
@@ -148,7 +197,49 @@ pub(super) async fn vars_push(
                 } else {
                     None
                 };
-                let before_write = || super::sync_payload::verify_personal_mutation_snapshot(&project_dir, &vault_id, &registry_url, expected_principal_id.as_deref(), &schema_snapshot);
+                let effective_expected_principal = expected_principal_id
+                    .as_deref()
+                    .or(gate_principal_id.as_deref());
+                let before_write = || {
+                    super::sync_payload::verify_personal_mutation_snapshot(
+                        &project_dir,
+                        &vault_id,
+                        &registry_url,
+                        expected_principal_id.as_deref(),
+                        &schema_snapshot,
+                    )?;
+                    let check = if let Some(principal_id) = effective_expected_principal {
+                        super::protection::require_destination_approved_for_vault_id(
+                            &vault_id,
+                            lpm_vault::DestinationKind::CloudPush,
+                            "lpm",
+                            principal_id,
+                            &vault_id,
+                            "all",
+                        )
+                    } else {
+                        match lpm_vault::read_effective_protection_for_vault_id(&vault_id) {
+                            Ok(protection) if !protection.is_protected() => Ok(()),
+                            Ok(_) => Err(LpmError::env_hidden_destination_not_approved(Some(
+                                super::protection::safe_destination_target(
+                                    "lpm",
+                                    "personal",
+                                    &vault_id,
+                                    "all",
+                                ),
+                            ))),
+                            Err(err) => Err(lpm_runner::dotenv::vault_error(LpmError::Env)(err)),
+                        }
+                    };
+                    if let Err(err) = check {
+                        let msg = err.to_string();
+                        if let Ok(mut slot) = gate_error.lock() {
+                            *slot = Some(err);
+                        }
+                        return Err(msg);
+                    }
+                    Ok(())
+                };
                 let push_metadata = lpm_vault::sync::PushMetadata {
                     name: Some(&project_name),
                     schema: schema_value.as_ref().as_ref(),
@@ -161,14 +252,13 @@ pub(super) async fn vars_push(
                     secrets_json.as_str(),
                     lpm_vault::sync::PersonalPushOptions {
                         expected_version,
-                        expected_principal_id: expected_principal_id.as_deref(),
+                        expected_principal_id: effective_expected_principal,
                         force,
                         metadata: Some(&push_metadata),
                     },
                 )
                 .await?;
-                if expected_principal_id
-                    .as_deref()
+                if effective_expected_principal
                     .is_some_and(|expected| result.principal_id.as_deref() != Some(expected))
                 {
                     return Err(lpm_vault::sync::SyncError::from(
@@ -179,7 +269,18 @@ pub(super) async fn vars_push(
             }
         },
     )
-    .await?;
+    .await;
+    let (result, registry_url) = match push_outcome {
+        Ok(value) => value,
+        Err(err) => {
+            if let Ok(mut slot) = gate_error.lock()
+                && let Some(structured) = slot.take()
+            {
+                return Err(structured);
+            }
+            return Err(err);
+        }
+    };
 
     let version = result
         .version

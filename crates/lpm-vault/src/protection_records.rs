@@ -389,6 +389,68 @@ impl PairingAllowance {
     }
 }
 
+/// Non-consuming check of whether an active pairing allowance matches `code`
+/// (and `principal` / `origin` when provided) at `now_secs`.
+///
+/// Deletes an expired allowance atomically inside the lock (matching
+/// [`take_matching_pairing_allowance`]) and fails closed on malformed records
+/// or allowances whose TTL exceeds 10 minutes. Valid matching allowances remain
+/// stored so the caller can consume them atomically via
+/// [`take_matching_pairing_allowance`] right before the final send.
+pub fn peek_pairing_allowance_matches(
+    code: &str,
+    principal: Option<&str>,
+    origin: Option<&str>,
+    now_secs: u64,
+) -> Result<bool, String> {
+    crate::with_project_vault_transaction(|directory| {
+        let raw = read_open_record_unlocked(
+            directory,
+            PAIRING_ALLOWANCE_ACCOUNT,
+            PAIRING_ALLOWANCE_FALLBACK_FILE,
+            PAIRING_ALLOWANCE_MAX_BYTES as u64,
+        )?;
+        let Some(bytes) = raw else {
+            return Ok(false);
+        };
+        let allowance = PairingAllowance::parse_bytes(&bytes)?;
+        if now_secs >= allowance.expires_at {
+            delete_open_record_unlocked(
+                directory,
+                PAIRING_ALLOWANCE_ACCOUNT,
+                PAIRING_ALLOWANCE_FALLBACK_FILE,
+                "pairing allowance",
+            )?;
+            return Ok(false);
+        }
+        if allowance.expires_at - now_secs > PAIRING_ALLOWANCE_MAX_TTL_SECS {
+            return Err(format!(
+                "pairing allowance TTL exceeds {PAIRING_ALLOWANCE_MAX_TTL_SECS} seconds"
+            ));
+        }
+        let normalized_code = Zeroizing::new(code.to_ascii_uppercase());
+        let code_ok = bool::from(allowance.code.as_bytes().ct_eq(normalized_code.as_bytes()));
+        if !code_ok {
+            return Ok(false);
+        }
+        if let Some(expected_principal) = principal
+            && allowance.principal != expected_principal
+        {
+            return Ok(false);
+        }
+        if let Some(expected_origin) = origin {
+            let Ok(canonical_origin) = crate::crypto::personal::registry_origin(expected_origin)
+            else {
+                return Ok(false);
+            };
+            if allowance.origin != canonical_origin {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
+}
+
 /// Atomically verify and consume a matching pairing allowance inside the vault
 /// lock so a single allowance cannot be replayed across multiple runs, and a
 /// wrong code never burns an active allowance.
@@ -447,11 +509,8 @@ pub fn take_matching_pairing_allowance(
 /// Store a validated pairing allowance whose TTL at `now_secs` does not exceed
 /// 10 minutes. In production LPM Vault writes `__lpm_pairing_allowance__`; the
 /// CLI only consumes it via [`take_matching_pairing_allowance`].
-#[cfg(test)]
-pub(crate) fn write_pairing_allowance(
-    allowance: &PairingAllowance,
-    now_secs: u64,
-) -> Result<(), String> {
+#[cfg(any(test, feature = "acceptance-test-hooks"))]
+pub fn write_pairing_allowance(allowance: &PairingAllowance, now_secs: u64) -> Result<(), String> {
     allowance.validate_for_write(now_secs)?;
     let bytes = allowance.encode()?;
     crate::with_project_vault_transaction(|directory| {
@@ -559,7 +618,7 @@ fn add_open_record_if_absent_unlocked(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "acceptance-test-hooks"))]
 fn write_open_record_unlocked(
     directory: &VaultStorageDirectory,
     account: &str,
@@ -868,6 +927,68 @@ mod tests {
                 !take_matching_pairing_allowance("AB12CD", "usr_123", "https://lpm.dev", now)
                     .expect("absent")
             );
+        });
+    }
+
+    #[test]
+    fn peek_pairing_allowance_is_non_consuming_deletes_expired_and_fails_closed() {
+        with_temp_vault_home(|_| {
+            force_file_vault();
+            let now = 1_750_000_000u64;
+            let allowance = PairingAllowance::new(
+                "AB12CD",
+                "usr_123",
+                "https://lpm.dev",
+                now + PAIRING_ALLOWANCE_MAX_TTL_SECS,
+            )
+            .expect("valid allowance");
+            write_pairing_allowance(&allowance, now).expect("write allowance");
+
+            // Non-consuming peek succeeds repeatedly for code-only and full tuple.
+            assert!(peek_pairing_allowance_matches("ab12cd", None, None, now + 1).unwrap());
+            assert!(
+                peek_pairing_allowance_matches(
+                    "AB12CD",
+                    Some("usr_123"),
+                    Some("https://lpm.dev/"),
+                    now + 2,
+                )
+                .unwrap()
+            );
+            assert!(
+                !peek_pairing_allowance_matches(
+                    "AB12CD",
+                    Some("usr_other"),
+                    Some("https://lpm.dev"),
+                    now + 2,
+                )
+                .unwrap()
+            );
+            // Still present for atomic take afterward.
+            assert!(
+                take_matching_pairing_allowance("AB12CD", "usr_123", "https://lpm.dev", now + 3)
+                    .unwrap()
+            );
+
+            // Expired peek deletes the record atomically so clock rollback cannot revive it.
+            write_pairing_allowance(&allowance, now).expect("rewrite allowance");
+            assert!(
+                !peek_pairing_allowance_matches(
+                    "AB12CD",
+                    None,
+                    None,
+                    now + PAIRING_ALLOWANCE_MAX_TTL_SECS,
+                )
+                .unwrap()
+            );
+            assert!(!peek_pairing_allowance_matches("AB12CD", None, None, now + 1).unwrap());
+
+            // Malformed record fails closed.
+            let file_path = crate::lpm_root_dir()
+                .expect("lpm root")
+                .join(PAIRING_ALLOWANCE_FALLBACK_FILE);
+            std::fs::write(&file_path, b"{bad").expect("write bad json");
+            assert!(peek_pairing_allowance_matches("AB12CD", None, None, now).is_err());
         });
     }
 }

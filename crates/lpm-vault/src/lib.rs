@@ -237,7 +237,234 @@ pub fn plant_debug_companion_state(
     })
 }
 
-pub use lpm_env_companion::protection::{EffectiveProtection, ProtectionRecord};
+pub use lpm_env_companion::protection::{
+    ApprovedDestination, BrokeredKeyEntry, BrokeredMirror, DestinationKind, EffectiveBrokered,
+    EffectiveProtection, ProtectionRecord,
+};
+
+/// Parsed details of a secret-hiding weakening refusal returned by `lpm-vault`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvHiddenRefusal {
+    pub message: String,
+    pub key: Option<String>,
+    pub target: Option<String>,
+}
+
+const CONVERTED_KEY_PREFIX: &str = "cannot write to converted key '";
+const UNREADABLE_BROKERED_PREFIX: &str = "cannot write to '";
+const UNREADABLE_BROKERED_SUFFIX: &str =
+    "': this project's brokered key mirror is unreadable; open LPM Vault to restore it";
+const COPY_OVER_PUBLIC_PREFIX: &str = "cannot copy hidden key '";
+
+pub(crate) fn format_converted_key_refusal(environment: &str, key: &str) -> String {
+    format!("{CONVERTED_KEY_PREFIX}{key}' in '{environment}'; manage it in LPM Vault")
+}
+
+pub(crate) fn format_unreadable_brokered_refusal(environment: &str) -> String {
+    format!("{UNREADABLE_BROKERED_PREFIX}{environment}{UNREADABLE_BROKERED_SUFFIX}")
+}
+
+pub(crate) fn format_copy_over_public_refusal(key: &str, source: &str, target: &str) -> String {
+    format!("{COPY_OVER_PUBLIC_PREFIX}{key}' from '{source}' over public key in '{target}'")
+}
+
+/// Parses a `lpm-vault` error string produced by a secret-hiding refusal so the
+/// CLI maps it to `LpmError::EnvHidden` (`env_hidden.weaken_refused`) with
+/// structured non-secret `key` and `target` fields.
+pub fn parse_env_hidden_weaken_refused(message: &str) -> Option<EnvHiddenRefusal> {
+    if let Some(rest) = message.strip_prefix(CONVERTED_KEY_PREFIX)
+        && let Some((key, rest)) = rest.split_once("' in '")
+        && let Some((env, _)) = rest.split_once("';")
+    {
+        return Some(EnvHiddenRefusal {
+            message: message.to_owned(),
+            key: Some(key.to_owned()),
+            target: Some(env.to_owned()),
+        });
+    }
+    if let Some(rest) = message.strip_prefix(UNREADABLE_BROKERED_PREFIX)
+        && let Some(env) = rest.strip_suffix(UNREADABLE_BROKERED_SUFFIX)
+    {
+        return Some(EnvHiddenRefusal {
+            message: message.to_owned(),
+            key: None,
+            target: Some(env.to_owned()),
+        });
+    }
+    if let Some(rest) = message.strip_prefix(COPY_OVER_PUBLIC_PREFIX)
+        && let Some((key, rest)) = rest.split_once("' from '")
+        && let Some((_, rest)) = rest.split_once("' over public key in '")
+        && let Some(target) = rest.strip_suffix('\'')
+    {
+        return Some(EnvHiddenRefusal {
+            message: message.to_owned(),
+            key: Some(key.to_owned()),
+            target: Some(target.to_owned()),
+        });
+    }
+    None
+}
+
+pub(crate) fn check_environments_against_brokered(
+    brokered: &EffectiveBrokered,
+    environments: &EnvironmentMap,
+) -> Result<(), String> {
+    if !brokered.is_present() {
+        return Ok(());
+    }
+    let mut env_names: Vec<&str> = environments.keys().map(String::as_str).collect();
+    env_names.sort_unstable();
+    for env in env_names {
+        let Some(vars) = environments.get(env) else {
+            continue;
+        };
+        if vars.is_empty() {
+            continue;
+        }
+        let mut keys: Vec<&str> = vars.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        match brokered.first_converted_key(env, keys) {
+            Ok(None) => {}
+            Ok(Some(key)) => return Err(format_converted_key_refusal(env, key)),
+            Err(_) => return Err(format_unreadable_brokered_refusal(env)),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_override_edits_against_brokered(
+    brokered: &EffectiveBrokered,
+    edits: &[companion::overrides::change::Edit],
+) -> Result<(), String> {
+    if !brokered.is_present() {
+        return Ok(());
+    }
+    for edit in edits {
+        if let companion::overrides::change::Edit::Set {
+            environment, key, ..
+        } = edit
+        {
+            match brokered.entry(environment, key) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Err(format_converted_key_refusal(environment, key)),
+                Err(_) => return Err(format_unreadable_brokered_refusal(environment)),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Workflow-test helpers for seeding protected companion state in file-vault
+/// homes without exposing any production CLI mutation surface.
+#[cfg(feature = "acceptance-test-hooks")]
+pub mod test_protection {
+    use std::path::Path;
+
+    use lpm_env_companion::account::CompanionAccount;
+    use lpm_env_companion::lifecycle::Mutation;
+    use lpm_env_companion::marker::{Marker, ProjectState};
+    use lpm_env_companion::protection::{
+        BrokeredMirror, ProtectionRecord, brokered_account, plan_enable_protection,
+        protected_feature_entry, protection_account,
+    };
+    use zeroize::Zeroizing;
+
+    /// Plants a valid `protected` v1 marker and `ProtectionRecord` (plus an
+    /// optional `BrokeredMirror`) for the project at `project_dir` in the
+    /// current file-vault test home.
+    pub fn plant_protected_project(
+        project_dir: &Path,
+        record: &ProtectionRecord,
+        brokered: Option<&BrokeredMirror>,
+    ) -> Result<(), String> {
+        let vault_id = crate::vault_id::read_vault_id(project_dir)
+            .ok_or_else(|| "project has no vault id in lpm.json".to_owned())?;
+        crate::storage_transaction::with_vault_transaction(|directory| {
+            let marker_acct = CompanionAccount::Marker {
+                vault_id: vault_id.clone(),
+            };
+            let current_marker =
+                crate::fallback::companion::read_unchecked(directory, &marker_acct)?
+                    .map(|bytes| Marker::parse(&vault_id, &bytes).map_err(|e| e.to_string()))
+                    .transpose()?;
+            let txs = plan_enable_protection(&vault_id, current_marker.as_ref(), None, record)
+                .map_err(|e| e.to_string())?;
+            for mutations in txs {
+                crate::fallback::companion::commit_unchecked(directory, &vault_id, mutations)?;
+            }
+            if let Some(mirror) = brokered {
+                let bytes = mirror.encode().map_err(|e| e.to_string())?;
+                crate::fallback::companion::commit_unchecked(
+                    directory,
+                    &vault_id,
+                    vec![Mutation::Write {
+                        account: brokered_account(&vault_id),
+                        value: Zeroizing::new(bytes),
+                    }],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Plants a `protected` v1 marker with damaged (malformed JSON) protection
+    /// record bytes so tests can verify fail-closed behavior and `env repair`.
+    pub fn plant_damaged_protection_record(
+        project_dir: &Path,
+        raw_protection_bytes: &[u8],
+    ) -> Result<(), String> {
+        let vault_id = crate::vault_id::read_vault_id(project_dir)
+            .ok_or_else(|| "project has no vault id in lpm.json".to_owned())?;
+        crate::storage_transaction::with_vault_transaction(|directory| {
+            let marker_acct = CompanionAccount::Marker {
+                vault_id: vault_id.clone(),
+            };
+            let mut marker = crate::fallback::companion::read_unchecked(directory, &marker_acct)?
+                .and_then(|bytes| Marker::parse(&vault_id, &bytes).ok())
+                .unwrap_or_else(|| Marker::empty(&vault_id, ProjectState::Active));
+            marker.features.insert(
+                lpm_env_companion::protection::PROTECTION_FEATURE.to_owned(),
+                protected_feature_entry(),
+            );
+            let marker_bytes = marker.encode().map_err(|e| e.to_string())?;
+            crate::fallback::companion::commit_unchecked(
+                directory,
+                &vault_id,
+                vec![
+                    Mutation::Write {
+                        account: marker_acct,
+                        value: Zeroizing::new(marker_bytes),
+                    },
+                    Mutation::Write {
+                        account: protection_account(&vault_id),
+                        value: Zeroizing::new(raw_protection_bytes.to_vec()),
+                    },
+                ],
+            )
+        })
+    }
+
+    /// Reads raw companion bytes for `account` in file storage (test verification).
+    pub fn read_companion_record_raw(
+        account: &CompanionAccount,
+    ) -> Result<Option<Vec<u8>>, String> {
+        crate::storage_transaction::with_vault_transaction(|directory| {
+            crate::fallback::companion::read_unchecked(directory, account)
+        })
+    }
+
+    /// Returns `(marker_present, protection_record_present)` for `project_dir`
+    /// in the current file-vault test home.
+    pub fn marker_and_protection_present(project_dir: &Path) -> Result<(bool, bool), String> {
+        let vault_id = crate::vault_id::read_vault_id(project_dir)
+            .ok_or_else(|| "project has no vault id in lpm.json".to_owned())?;
+        let marker = read_companion_record_raw(&CompanionAccount::Marker {
+            vault_id: vault_id.clone(),
+        })?;
+        let protection = read_companion_record_raw(&protection_account(&vault_id))?;
+        Ok((marker.is_some(), protection.is_some()))
+    }
+}
 
 /// What running a project reads: the selected environment's values and its
 /// personal overrides on this machine.
@@ -254,6 +481,9 @@ pub struct RunEnvironment {
     /// Effective secret-protection policy for this project (`Unprotected` when
     /// hiding is not enabled).
     pub protection: EffectiveProtection,
+    /// Effective level-3 brokered key mirror for this project (`None` when no
+    /// keys are converted).
+    pub brokered: EffectiveBrokered,
     /// Whether the project has level-3 brokered credentials enabled (brokered
     /// launches never use the task cache).
     pub has_brokered_credentials: bool,
@@ -274,6 +504,7 @@ impl Default for RunEnvironment {
             overrides: PersonalOverrides::default(),
             overrides_identity: None,
             protection: EffectiveProtection::Unprotected,
+            brokered: EffectiveBrokered::None,
             has_brokered_credentials: false,
             other_env_values: EnvironmentMap::new(),
             other_env_overrides: std::collections::BTreeMap::new(),
@@ -378,6 +609,7 @@ pub(crate) struct StoredRunEnvironment {
     pub(crate) overrides: PersonalOverrides,
     pub(crate) overrides_identity: Option<OverridesIdentity>,
     pub(crate) protection: EffectiveProtection,
+    pub(crate) brokered: EffectiveBrokered,
     pub(crate) has_brokered_credentials: bool,
     pub(crate) other_env_values: EnvironmentMap,
     pub(crate) other_env_overrides: std::collections::BTreeMap<String, PersonalOverrides>,
@@ -844,14 +1076,25 @@ pub fn try_get_all(project_dir: &Path) -> Result<HashMap<String, String>, String
 pub fn try_get_all_environments_excluding_overrides(
     project_dir: &Path,
 ) -> Result<(EnvironmentMap, EffectiveProtection), String> {
+    let (envs, protection, _) = try_get_all_environments_excluding_overrides_full(project_dir)?;
+    Ok((envs, protection))
+}
+
+fn try_get_all_environments_excluding_overrides_full(
+    project_dir: &Path,
+) -> Result<(EnvironmentMap, EffectiveProtection, EffectiveBrokered), String> {
     let Some(vault_id) = vault_id::read_vault_id(project_dir) else {
-        return Ok((HashMap::new(), EffectiveProtection::Unprotected));
+        return Ok((
+            HashMap::new(),
+            EffectiveProtection::Unprotected,
+            EffectiveBrokered::None,
+        ));
     };
     validate_explicit_vault_id(&vault_id)?;
     with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
-        let (envs, protection) =
+        let (envs, protection, brokered) =
             read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
-        Ok((envs.unwrap_or_default(), protection))
+        Ok((envs.unwrap_or_default(), protection, brokered))
     })
 }
 
@@ -863,22 +1106,119 @@ pub fn try_get_all_env_excluding_overrides(
     project_dir: &Path,
     env: Option<&str>,
 ) -> Result<(HashMap<String, String>, EffectiveProtection), String> {
-    let (mut envs, protection) = try_get_all_environments_excluding_overrides(project_dir)?;
-    let values = match env {
+    let run = try_get_run_environment_excluding_overrides(project_dir, env)?;
+    Ok((run.values, run.protection))
+}
+
+/// Like [`try_get_run_environment`], but excludes personal overrides while
+/// preserving `values_environment`, `other_env_values` (for cross-environment
+/// taint), `protection`, and `brokered`.
+pub fn try_get_run_environment_excluding_overrides(
+    project_dir: &Path,
+    env: Option<&str>,
+) -> Result<RunEnvironment, String> {
+    let (mut envs, protection, brokered) =
+        try_get_all_environments_excluding_overrides_full(project_dir)?;
+    let (values_environment, values) = match env {
         Some(name) => {
             let own = envs.remove(name).unwrap_or_default();
             if lpm_env::reads_default_environment(name, !own.is_empty()) {
-                envs.remove(lpm_env::DEFAULT_ENVIRONMENT)
-                    .unwrap_or_default()
+                (
+                    lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                    envs.remove(lpm_env::DEFAULT_ENVIRONMENT)
+                        .unwrap_or_default(),
+                )
             } else {
-                own
+                (name.to_owned(), own)
             }
         }
-        None => envs
-            .remove(lpm_env::DEFAULT_ENVIRONMENT)
-            .unwrap_or_default(),
+        None => (
+            lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+            envs.remove(lpm_env::DEFAULT_ENVIRONMENT)
+                .unwrap_or_default(),
+        ),
     };
-    Ok((values, protection))
+    let other_env_values = if protection.is_protected() {
+        envs
+    } else {
+        EnvironmentMap::new()
+    };
+    let has_brokered_credentials = brokered.is_present();
+    Ok(RunEnvironment {
+        values,
+        values_environment,
+        overrides: PersonalOverrides::default(),
+        overrides_identity: None,
+        protection,
+        brokered,
+        has_brokered_credentials,
+        other_env_values,
+        other_env_overrides: std::collections::BTreeMap::new(),
+    })
+}
+
+/// Reads and evaluates `EffectiveProtection` fresh for `project_dir` (without
+/// reading values). Used right before outbound sends to enforce destination
+/// gates without TOCTOU drift.
+pub fn read_effective_protection(project_dir: &Path) -> Result<EffectiveProtection, String> {
+    let Some(vault_id) = vault_id::read_vault_id(project_dir) else {
+        return Ok(EffectiveProtection::Unprotected);
+    };
+    validate_explicit_vault_id(&vault_id)?;
+    with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
+        read_effective_protection_unlocked(directory, &vault_id)
+    })
+}
+
+/// Reads and evaluates `EffectiveProtection` fresh for an explicit `vault_id`.
+pub fn read_effective_protection_for_vault_id(
+    vault_id: &str,
+) -> Result<EffectiveProtection, String> {
+    validate_explicit_vault_id(vault_id)?;
+    with_project_vault_transaction(|directory| {
+        read_effective_protection_unlocked(directory, vault_id)
+    })
+}
+
+fn read_effective_protection_unlocked(
+    directory: &storage_transaction::VaultStorageDirectory,
+    vault_id: &str,
+) -> Result<EffectiveProtection, String> {
+    if force_file_vault_backend() {
+        return fallback::companion::read_effective_protection_unlocked(directory, vault_id);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let keychain_prot = keychain::read_effective_protection_unlocked(vault_id)?;
+        if keychain_prot.is_protected() {
+            return Ok(keychain_prot);
+        }
+        fallback::companion::read_effective_protection_unlocked(directory, vault_id)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fallback::companion::read_effective_protection_unlocked(directory, vault_id)
+    }
+}
+
+/// Returns `true` if ANY project in the current LPM home has secret hiding
+/// enabled (or damaged protection / pending companion transaction — fail
+/// closed). Used by account-wide `lpm env pair`.
+pub fn any_project_has_hiding_enabled() -> Result<bool, String> {
+    if force_file_vault_backend() {
+        return fallback::companion::any_project_protected_readonly();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if keychain::any_project_protected()? {
+            return Ok(true);
+        }
+        fallback::companion::any_project_protected_readonly()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fallback::companion::any_project_protected_readonly()
+    }
 }
 
 /// Get all environments with their secrets.
@@ -949,6 +1289,7 @@ pub fn try_get_run_environment_for_project_vault(
             overrides: stored.overrides,
             overrides_identity: stored.overrides_identity,
             protection: stored.protection,
+            brokered: stored.brokered,
             has_brokered_credentials: stored.has_brokered_credentials,
             other_env_values: stored.other_env_values,
             other_env_overrides: stored.other_env_overrides,
@@ -977,6 +1318,7 @@ pub fn try_get_run_environment_for_vault_id(
             overrides: stored.overrides,
             overrides_identity: stored.overrides_identity,
             protection: stored.protection,
+            brokered: stored.brokered,
             has_brokered_credentials: stored.has_brokered_credentials,
             other_env_values: stored.other_env_values,
             other_env_overrides: stored.other_env_overrides,
@@ -1111,6 +1453,8 @@ pub struct AllRunEnvironments {
     pub overrides_identity: Option<OverridesIdentity>,
     /// Effective secret-protection policy for this project.
     pub protection: EffectiveProtection,
+    /// Effective level-3 brokered key mirror for this project.
+    pub brokered: EffectiveBrokered,
     /// Whether the project has level-3 brokered credentials enabled.
     pub has_brokered_credentials: bool,
 }
@@ -1122,6 +1466,7 @@ impl Default for AllRunEnvironments {
             overrides: HashMap::new(),
             overrides_identity: None,
             protection: EffectiveProtection::Unprotected,
+            brokered: EffectiveBrokered::None,
             has_brokered_credentials: false,
         }
     }
@@ -1167,6 +1512,7 @@ impl AllRunEnvironments {
             overrides: self.overrides.get(name).cloned().unwrap_or_default(),
             overrides_identity: self.overrides_identity,
             protection: self.protection.clone(),
+            brokered: self.brokered.clone(),
             has_brokered_credentials: self.has_brokered_credentials,
             other_env_values,
             other_env_overrides,
@@ -1215,6 +1561,7 @@ pub fn try_get_all_run_environments(project_dir: &Path) -> Result<AllRunEnvironm
         overrides: stored.overrides.into_iter().collect(),
         overrides_identity: stored.overrides_identity,
         protection: stored.protection,
+        brokered: stored.brokered,
         has_brokered_credentials: stored.has_brokered_credentials,
     })
 }
@@ -1237,6 +1584,7 @@ pub fn try_get_all_run_environments_for_vault_id(
         overrides: stored.overrides.into_iter().collect(),
         overrides_identity: stored.overrides_identity,
         protection: stored.protection,
+        brokered: stored.brokered,
         has_brokered_credentials: stored.has_brokered_credentials,
     })
 }
@@ -1246,6 +1594,7 @@ pub(crate) struct StoredRunEnvironments {
     pub(crate) overrides: std::collections::BTreeMap<String, PersonalOverrides>,
     pub(crate) overrides_identity: Option<OverridesIdentity>,
     pub(crate) protection: EffectiveProtection,
+    pub(crate) brokered: EffectiveBrokered,
     pub(crate) has_brokered_credentials: bool,
 }
 
@@ -1269,6 +1618,9 @@ fn read_all_run_environments_unlocked(
                 }
                 if !stored.protection.is_protected() {
                     stored.protection = file_stored.protection;
+                }
+                if !stored.brokered.is_present() {
+                    stored.brokered = file_stored.brokered;
                 }
                 stored.has_brokered_credentials |= file_stored.has_brokered_credentials;
             }
@@ -1314,6 +1666,9 @@ fn read_run_environment_unlocked(
                 }
                 if !stored.protection.is_protected() {
                     stored.protection = file_stored.protection;
+                }
+                if !stored.brokered.is_present() {
+                    stored.brokered = file_stored.brokered;
                 }
                 stored.has_brokered_credentials |= file_stored.has_brokered_credentials;
                 stored.other_env_values = file_stored.other_env_values;
@@ -1850,6 +2205,30 @@ pub fn copy_environment(
     overwrite: bool,
     history_source: &history::Source,
 ) -> Result<Option<EnvironmentCopyResult>, String> {
+    let empty = std::collections::HashSet::new();
+    copy_environment_with_schema_secrets(
+        project_dir,
+        source,
+        target,
+        overwrite,
+        &empty,
+        history_source,
+    )
+}
+
+/// Copy values between two environments in one vault transaction while
+/// enforcing secret-protection rules: refuses copying any hidden key in
+/// `source` (including `schema_secret_keys` and cross-environment tainted
+/// keys) over a key that is public in `target`, and refuses writing over a
+/// converted (brokered) key in `target`.
+pub fn copy_environment_with_schema_secrets(
+    project_dir: &Path,
+    source: &str,
+    target: &str,
+    overwrite: bool,
+    schema_secret_keys: &std::collections::HashSet<String>,
+    history_source: &history::Source,
+) -> Result<Option<EnvironmentCopyResult>, String> {
     if source == target {
         return Err("source and target environments are the same".to_owned());
     }
@@ -1866,13 +2245,65 @@ pub fn copy_environment(
 
     with_project_vault_transaction(|directory| {
         let recording = history::scope::begin(&vault_id, history_source);
-        let mut environments =
-            read_all_environments_unlocked(directory, &vault_id)?.unwrap_or_default();
-        let Some(source_secrets) = environments.remove(source) else {
+        let stored = read_all_run_environments_unlocked(directory, &vault_id)?;
+        let mut environments = stored.values.unwrap_or_default();
+        let Some(source_secrets) = environments.get(source).cloned() else {
             return Ok(None);
         };
         if source_secrets.is_empty() {
             return Ok(None);
+        }
+
+        if stored.protection.is_protected() {
+            let mut hidden_inputs: Vec<lpm_common::secret_mask::SecretInput> = Vec::new();
+            for (env_name, vals) in &environments {
+                for (key, value) in vals {
+                    let forced = schema_secret_keys.contains(key);
+                    if forced || !stored.protection.is_key_public(env_name, key) {
+                        hidden_inputs.push(if forced {
+                            lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
+                        } else {
+                            lpm_common::secret_mask::SecretInput::value(key, value.as_str())
+                        });
+                    }
+                }
+            }
+            for (env_name, ovs) in &stored.overrides {
+                for (key, value) in &ovs.set {
+                    let forced = schema_secret_keys.contains(key);
+                    if forced || !stored.protection.is_key_public(env_name, key) {
+                        hidden_inputs.push(if forced {
+                            lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
+                        } else {
+                            lpm_common::secret_mask::SecretInput::value(key, value.as_str())
+                        });
+                    }
+                }
+            }
+            let taint_ps = if hidden_inputs.is_empty() {
+                None
+            } else {
+                Some(lpm_common::secret_mask::PatternSet::build(&hidden_inputs))
+            };
+            let existing_target = environments.get(target);
+            let mut sorted_keys: Vec<&str> = source_secrets.keys().map(String::as_str).collect();
+            sorted_keys.sort_unstable();
+            for key in sorted_keys {
+                let will_copy =
+                    overwrite || existing_target.is_none_or(|map| !map.contains_key(key));
+                if !will_copy {
+                    continue;
+                }
+                let value = &source_secrets[key];
+                let hidden_in_source = schema_secret_keys.contains(key)
+                    || !stored.protection.is_key_public(source, key)
+                    || taint_ps
+                        .as_ref()
+                        .is_some_and(|ps| ps.contains_secret(value.as_bytes()));
+                if hidden_in_source && stored.protection.is_key_public(target, key) {
+                    return Err(format_copy_over_public_refusal(key, source, target));
+                }
+            }
         }
 
         let target_secrets = environments.entry(target.to_owned()).or_default();
@@ -1888,7 +2319,6 @@ pub fn copy_environment(
         }
 
         if copied > 0 {
-            environments.insert(source.to_owned(), source_secrets);
             write_all_environments_unlocked(
                 directory,
                 &vault_id,
@@ -2183,25 +2613,37 @@ fn commit_remote_environments_inner(
 fn read_all_environments_excluding_overrides_unlocked(
     directory: &storage_transaction::VaultStorageDirectory,
     vault_id: &str,
-) -> Result<(Option<EnvironmentMap>, EffectiveProtection), String> {
+) -> Result<
+    (
+        Option<EnvironmentMap>,
+        EffectiveProtection,
+        EffectiveBrokered,
+    ),
+    String,
+> {
     if force_file_vault_backend() {
         return fallback::read_all_environments_excluding_overrides_unlocked(directory, vault_id);
     }
     #[cfg(target_os = "macos")]
     {
-        let (envs, keychain_protection) =
+        let (envs, keychain_protection, keychain_brokered) =
             keychain::try_read_all_environments_excluding_overrides_unlocked(vault_id)?;
         if envs.is_some() {
-            return Ok((envs, keychain_protection));
+            return Ok((envs, keychain_protection, keychain_brokered));
         }
-        let (file_envs, file_protection) =
+        let (file_envs, file_protection, file_brokered) =
             fallback::read_all_environments_excluding_overrides_unlocked(directory, vault_id)?;
         let protection = if keychain_protection.is_protected() {
             keychain_protection
         } else {
             file_protection
         };
-        Ok((file_envs, protection))
+        let brokered = if keychain_brokered.is_present() {
+            keychain_brokered
+        } else {
+            file_brokered
+        };
+        Ok((file_envs, protection, brokered))
     }
     #[cfg(not(target_os = "macos"))]
     {

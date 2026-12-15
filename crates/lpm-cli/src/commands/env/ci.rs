@@ -21,18 +21,19 @@ pub(super) fn emit_project_env_for_ci(
         CiEnvDestination::DotenvFile(_) => lpm_env::PrintFormat::Dotenv,
     };
     let (resolved_env, config) = super::local::resolve_env_from_flag(env_mode, project_dir)?;
-    let env_vars = lpm_runner::dotenv::load_project_env_with_config_and_context(
+    let composed = lpm_runner::dotenv::load_project_env_with_config_and_context(
         project_dir,
         env_mode,
         config.as_ref(),
         lpm_env::EnvStage::Ci,
         None,
         lpm_runner::dotenv::OverridePolicy::Exclude,
-    )?
-    .into_vars();
-    let secret_keys: HashSet<String> = config
+    )?;
+    let env_label = resolved_env.as_deref().unwrap_or("default");
+    let schema = config
         .as_ref()
-        .and_then(|config| config.env_schema.as_ref())
+        .and_then(|config| config.env_schema.as_ref());
+    let secret_keys: HashSet<String> = schema
         .map(|schema| {
             schema
                 .vars
@@ -41,14 +42,39 @@ pub(super) fn emit_project_env_for_ci(
                 .collect()
         })
         .unwrap_or_default();
-    let output = lpm_env::format_env(&env_vars, format, &secret_keys);
+    let (output, emitted_count, omitted_hidden_count) = if composed.protection().is_protected() {
+        let out = super::protection::format_protected_env_output(
+            composed.vars(),
+            composed.protection(),
+            composed.brokered(),
+            |key, value| composed.is_value_hidden(key, value),
+            schema,
+            lpm_env::EvalContext {
+                environment: env_label,
+                stage: lpm_env::EnvStage::Ci,
+                service: None,
+            },
+            None,
+            format,
+            &secret_keys,
+        )?;
+        super::protection::note_omitted_hidden_keys(&out.omitted_keys);
+        (out.rendered, out.emitted_count, out.omitted_keys.len())
+    } else {
+        let env_vars = composed.into_vars();
+        let count = env_vars.len();
+        (
+            lpm_env::format_env(&env_vars, format, &secret_keys),
+            count,
+            0,
+        )
+    };
 
     match destination {
         CiEnvDestination::Stdout => {
             println!("{output}");
             install_ui::done_untrusted(&format!(
-                "Emitted {} environment variables for {}",
-                env_vars.len(),
+                "Emitted {emitted_count} environment variables for {}",
                 ci_format_label(format)
             ));
         }
@@ -65,22 +91,23 @@ pub(super) fn emit_project_env_for_ci(
             )
             .map_err(LpmError::from)?;
             if json_output {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "success": true,
-                        "exported": env_vars.len(),
-                        "to": file,
-                        "env": resolved_env.as_deref().unwrap_or("default"),
-                        "warnings": write.warnings,
-                    })
-                );
+                let mut payload = serde_json::json!({
+                    "success": true,
+                    "exported": emitted_count,
+                    "to": file,
+                    "env": env_label,
+                    "warnings": write.warnings,
+                });
+                if omitted_hidden_count > 0 {
+                    payload["omitted_hidden"] = serde_json::json!(omitted_hidden_count);
+                }
+                println!("{payload}");
                 return Ok(());
             }
             super::local::print_secret_file_warnings(&write.warnings);
             install_ui::done_line(crate::install_ui::terminal_line!(
                 "Wrote {} vars to {}",
-                install_ui::status_ok(&env_vars.len().to_string()),
+                install_ui::status_ok(&emitted_count.to_string()),
                 install_ui::cyan(file)
             ));
         }

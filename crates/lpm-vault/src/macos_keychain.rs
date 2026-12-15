@@ -1136,7 +1136,7 @@ pub(crate) fn add_open_bytes_non_interactive(
 
 /// Write or replace an open (no-ACL) Keychain item strictly non-interactively,
 /// never triggering Touch ID.
-#[cfg(test)]
+#[cfg(any(test, feature = "acceptance-test-hooks"))]
 pub(crate) fn write_open_bytes_non_interactive(
     service: &str,
     account: &str,
@@ -1272,6 +1272,19 @@ fn held(
 /// one attributes-only listing.
 pub(crate) fn accounts_with_access(service: &str) -> Result<Vec<(String, ClaimedAccess)>, String> {
     SecurityFrameworkBackend::accounts(service).map_err(|error| error.to_string())
+}
+
+/// Non-interactive attributes-only listing of `service`. Returns `Ok(None)`
+/// when the listing requires interactive authentication (`InteractionNotAllowed`)
+/// so callers can check open items first without prompting.
+pub(crate) fn accounts_with_access_non_interactive(
+    service: &str,
+) -> Result<Option<Vec<(String, ClaimedAccess)>>, String> {
+    match SecurityFrameworkBackend::accounts_through(service, non_interactive_context()) {
+        Ok(accounts) => Ok(Some(accounts)),
+        Err(KeychainStorageError::InteractionNotAllowed) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Read `account` without authentication UI to learn whether it demands user

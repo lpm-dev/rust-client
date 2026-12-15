@@ -37,8 +37,7 @@ pub(super) fn env_repair(
         print_review(&review);
         if repairs.is_empty() {
             return Err(LpmError::Env(
-                "only LPM Vault can set this env project's CLI approval right; switch it there"
-                    .to_owned(),
+                unrepairable_vault_guidance(&review.problems).to_owned(),
             ));
         }
         if !yes {
@@ -76,11 +75,26 @@ pub(super) fn env_repair(
             return Err(LpmError::ExitCode(1));
         }
         return Err(LpmError::Env(
-            "only LPM Vault can set this env project's CLI approval right; switch it there"
-                .to_owned(),
+            unrepairable_vault_guidance(&review.problems).to_owned(),
         ));
     }
     Ok(())
+}
+
+fn is_protection_problem(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    lower.contains("protection") || lower.contains("protected") || lower.contains("brokered")
+}
+
+fn unrepairable_vault_guidance(problems: &[lpm_vault::CompanionProblem]) -> &'static str {
+    if problems
+        .iter()
+        .any(|p| p.repair.is_none() && is_protection_problem(&p.description))
+    {
+        "only LPM Vault can repair this env project's secret protection settings; open LPM Vault to restore them"
+    } else {
+        "only LPM Vault can set this env project's CLI approval right; switch it there"
+    }
 }
 
 /// Whether the project is undamaged after `repaired`. Damage only LPM Vault
@@ -105,6 +119,9 @@ fn print_review(review: &CompanionReview) {
         println!("    {}", install_ui::red(&problem.description));
         let fix = match &problem.repair {
             Some(repair) => repair.describe(),
+            None if is_protection_problem(&problem.description) => {
+                "open LPM Vault to restore this project's secret protection settings".to_owned()
+            }
             None => "switch the project's CLI approval in LPM Vault to set it again".to_owned(),
         };
         println!(

@@ -24,7 +24,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// `other`.
 pub fn vault_error(other: fn(String) -> LpmError) -> impl Fn(String) -> LpmError {
     move |message| {
-        if lpm_vault::is_env_project_refusal(&message) {
+        if let Some(hidden) = lpm_vault::parse_env_hidden_weaken_refused(&message) {
+            LpmError::env_hidden_weaken_refused(hidden.message, hidden.key, hidden.target)
+        } else if lpm_vault::is_env_project_refusal(&message) {
             LpmError::EnvProjectRefused(message)
         } else if lpm_vault::override_marker::describes(&message) {
             LpmError::PersonalOverridesUnreported(message)
@@ -215,8 +217,12 @@ pub struct ProjectEnvLayers {
     vault_values: HashMap<String, String>,
     /// Effective secret-protection policy for this project.
     protection: lpm_vault::EffectiveProtection,
+    /// Effective level-3 brokered key mirror for this project.
+    brokered: lpm_vault::EffectiveBrokered,
     /// Whether level-3 brokered credentials are active for this project.
     has_brokered_credentials: bool,
+    /// Requested canonical environment name for Vault classification.
+    requested_environment: String,
     /// Complete, unfiltered vault read (including other environments when
     /// protected) used for classification, taint propagation, and shared
     /// `Arc<PatternSet>` caching before `vaultEnv` filtering.
@@ -236,7 +242,9 @@ impl Default for ProjectEnvLayers {
             vault_count: 0,
             vault_values: HashMap::new(),
             protection: lpm_vault::EffectiveProtection::Unprotected,
+            brokered: lpm_vault::EffectiveBrokered::None,
             has_brokered_credentials: false,
+            requested_environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
             raw_vault_read: None,
             stripped_vault_keys: Vec::new(),
         }
@@ -269,7 +277,7 @@ pub struct Verdict {
 /// A child's environment through layer 4, with what the personal overrides
 /// still decide. Its later layers write through it, so each write takes the
 /// name back from the overrides.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ChildEnv {
     vars: HashMap<String, String>,
     overrides: Arc<PersonalOverrides>,
@@ -287,6 +295,35 @@ pub struct ChildEnv {
     /// Vault/override keys stripped by `tasks.<name>.vaultEnv` so child
     /// launchers also strip inherited copies from the parent environment.
     stripped_vault_keys: Vec<String>,
+    /// Effective secret-protection policy for this project (`Unprotected` when
+    /// hiding is inactive).
+    protection: lpm_vault::EffectiveProtection,
+    /// Effective level-3 brokered key mirror for this project.
+    brokered: lpm_vault::EffectiveBrokered,
+    /// Keys classified hidden in this environment under Vault protection.
+    hidden_keys: Arc<BTreeSet<String>>,
+    /// Compiled pattern set of hidden values across the project for taint
+    /// checks on non-Vault values (`.env`, service env, validation errors).
+    taint_patterns: Option<Arc<lpm_common::secret_mask::PatternSet>>,
+}
+
+impl Default for ChildEnv {
+    fn default() -> Self {
+        Self {
+            vars: HashMap::new(),
+            overrides: Arc::new(PersonalOverrides::default()),
+            overrides_identity: None,
+            origins: OverrideOrigins::default(),
+            applied: 0,
+            applied_names: Vec::new(),
+            validated: Vec::new(),
+            stripped_vault_keys: Vec::new(),
+            protection: lpm_vault::EffectiveProtection::Unprotected,
+            brokered: lpm_vault::EffectiveBrokered::None,
+            hidden_keys: Arc::new(BTreeSet::new()),
+            taint_patterns: None,
+        }
+    }
 }
 
 /// Names only: the values are secrets.
@@ -341,6 +378,60 @@ impl ChildEnv {
     /// launchers also remove any copy inherited from the parent environment.
     pub fn stripped_vault_keys(&self) -> &[String] {
         &self.stripped_vault_keys
+    }
+
+    /// Effective secret-protection policy for this environment.
+    #[inline]
+    pub fn protection(&self) -> &lpm_vault::EffectiveProtection {
+        &self.protection
+    }
+
+    /// Effective level-3 brokered key mirror for this environment.
+    #[inline]
+    pub fn brokered(&self) -> &lpm_vault::EffectiveBrokered {
+        &self.brokered
+    }
+
+    /// Keys classified hidden by Vault protection in this environment.
+    #[inline]
+    pub fn hidden_keys(&self) -> &BTreeSet<String> {
+        &self.hidden_keys
+    }
+
+    /// Attaches Vault protection classification (for callers such as `env ls`
+    /// that compose a `ChildEnv` from `AllRunEnvironments`).
+    pub fn with_protection(
+        mut self,
+        protection: lpm_vault::EffectiveProtection,
+        brokered: lpm_vault::EffectiveBrokered,
+        hidden_keys: BTreeSet<String>,
+        taint_patterns: Option<Arc<lpm_common::secret_mask::PatternSet>>,
+    ) -> Self {
+        self.protection = protection;
+        self.brokered = brokered;
+        self.hidden_keys = Arc::new(hidden_keys);
+        self.taint_patterns = taint_patterns;
+        self
+    }
+
+    /// Whether `(key, value)` is hidden under active Vault protection
+    /// (including `FailClosed`, hidden Vault/override keys, and taint matches).
+    pub fn is_value_hidden(&self, key: &str, value: &str) -> bool {
+        if !self.protection.is_protected() {
+            return false;
+        }
+        if matches!(
+            self.protection,
+            lpm_vault::EffectiveProtection::FailClosed { .. }
+        ) {
+            return true;
+        }
+        if env_key_in_set(&self.hidden_keys, key) {
+            return true;
+        }
+        self.taint_patterns
+            .as_ref()
+            .is_some_and(|ps| ps.contains_secret(value.as_bytes()))
     }
 
     /// How many personal overrides changed this environment.
@@ -461,6 +552,7 @@ impl ProjectEnvLayers {
         protection: lpm_vault::EffectiveProtection,
         has_brokered_credentials: bool,
     ) -> Self {
+        let brokered = child.brokered.clone();
         Self {
             vars: HashMap::new(),
             overrides: Arc::clone(&child.overrides),
@@ -469,7 +561,9 @@ impl ProjectEnvLayers {
             vault_count,
             vault_values: HashMap::new(),
             protection,
+            brokered,
             has_brokered_credentials,
+            requested_environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
             raw_vault_read: None,
             stripped_vault_keys: Vec::new(),
         }
@@ -681,13 +775,17 @@ impl ProjectEnvLayers {
                 let overrides = layers.overrides.clone();
                 let vault_count = layers.vault_count;
                 let protection = layers.protection.clone();
+                let brokered = layers.brokered.clone();
                 let has_brokered_credentials = layers.has_brokered_credentials;
+                let requested_environment = layers.requested_environment.clone();
                 let child = layers.compose(None, None)?;
                 *self = Self {
                     overrides,
                     vault_count,
                     protection,
+                    brokered,
                     has_brokered_credentials,
+                    requested_environment,
                     ..Self::default()
                 };
                 Ok(child)
@@ -710,10 +808,22 @@ impl ProjectEnvLayers {
             }
             return Ok(child);
         }
+        let (hidden_keys, taint_patterns) = if self.protection.is_protected() {
+            let schema = config.and_then(|c| c.env_schema.as_ref());
+            let classified =
+                self.classify_hidden_values_opts(&self.requested_environment, schema, true);
+            (Arc::new(classified.hidden_keys), classified.pattern_set)
+        } else {
+            (Arc::new(BTreeSet::new()), None)
+        };
         let mut vars = self.vars;
         merge_configured_service_env(&mut vars, config, service)?;
         let mut child = apply_layer_four(vars, &self.overrides, self.overrides_identity);
         child.stripped_vault_keys = self.stripped_vault_keys;
+        child.protection = self.protection;
+        child.brokered = self.brokered;
+        child.hidden_keys = hidden_keys;
+        child.taint_patterns = taint_patterns;
         Ok(child)
     }
 
@@ -728,11 +838,22 @@ impl ProjectEnvLayers {
                 "service values can't follow personal overrides".to_owned(),
             ));
         }
+        let (hidden_keys, taint_patterns) = if self.protection.is_protected() {
+            let classified =
+                self.classify_hidden_values_opts(&self.requested_environment, None, true);
+            (Arc::new(classified.hidden_keys), classified.pattern_set)
+        } else {
+            (Arc::new(BTreeSet::new()), None)
+        };
         let mut vars = self.vars.clone();
         merge_project_env(&mut vars, service_env)?;
         remove_dangerous_env_vars(&mut vars, "service env");
         let mut child = apply_layer_four(vars, &self.overrides, self.overrides_identity);
         child.stripped_vault_keys = self.stripped_vault_keys.clone();
+        child.protection = self.protection.clone();
+        child.brokered = self.brokered.clone();
+        child.hidden_keys = hidden_keys;
+        child.taint_patterns = taint_patterns;
         Ok(child)
     }
 }
@@ -774,6 +895,10 @@ fn apply_layer_four(
         applied_names,
         validated: Vec::new(),
         stripped_vault_keys: Vec::new(),
+        protection: lpm_vault::EffectiveProtection::Unprotected,
+        brokered: lpm_vault::EffectiveBrokered::None,
+        hidden_keys: Arc::new(BTreeSet::new()),
+        taint_patterns: None,
     }
 }
 
@@ -1126,9 +1251,9 @@ fn classify_run_environment(
 
 /// Builds a masking [`PatternSet`] covering hidden values across EVERY
 /// environment of a protected project (for standalone consumers such as
-/// `lpm tunnel`, `lpm inspect`, and `lpm mcp serve` that observe traffic
-/// without knowing which environment the app is running).
-pub(crate) fn build_all_environments_pattern_set(
+/// `lpm tunnel`, `lpm inspect`, `lpm mcp serve`, and CLI cross-environment
+/// taint checks).
+pub fn build_all_environments_pattern_set(
     all: &lpm_vault::AllRunEnvironments,
     schema: Option<&lpm_env::EnvSchema>,
 ) -> Option<Arc<lpm_common::secret_mask::PatternSet>> {
@@ -1205,6 +1330,7 @@ pub fn classify_protected_env(
         overrides: overrides.clone(),
         overrides_identity: None,
         protection: protection.clone(),
+        brokered: lpm_vault::EffectiveBrokered::None,
         has_brokered_credentials: false,
         other_env_values: HashMap::new(),
         other_env_overrides: std::collections::BTreeMap::new(),
@@ -1328,13 +1454,7 @@ pub(crate) fn load_project_env_layers_with_vault_env(
                 }
             }
             OverridePolicy::Exclude => {
-                lpm_vault::try_get_all_env_excluding_overrides(project_dir, env_name).map(
-                    |(values, protection)| lpm_vault::RunEnvironment {
-                        values,
-                        protection,
-                        ..lpm_vault::RunEnvironment::default()
-                    },
-                )
+                lpm_vault::try_get_run_environment_excluding_overrides(project_dir, env_name)
             }
         }
         .map(Arc::new)
@@ -1345,7 +1465,9 @@ pub(crate) fn load_project_env_layers_with_vault_env(
     let mut overrides = read.overrides.clone();
     let overrides_identity = read.overrides_identity;
     let protection = read.protection.clone();
+    let brokered = read.brokered.clone();
     let has_brokered_credentials = read.has_brokered_credentials;
+    let requested_environment = env_name.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT).to_owned();
 
     let stripped_vault_keys = if let Some(allowed) = vault_env {
         let stripped = filter_vault_env(&mut vault_vars, &mut overrides, allowed);
@@ -1373,7 +1495,9 @@ pub(crate) fn load_project_env_layers_with_vault_env(
         vault_count,
         vault_values: vault_vars,
         protection,
+        brokered,
         has_brokered_credentials,
+        requested_environment,
         raw_vault_read,
         stripped_vault_keys,
     })
@@ -1711,6 +1835,9 @@ fn evaluate_child_env_with_case_policy(
         vars,
         overrides,
         origins,
+        protection,
+        hidden_keys,
+        taint_patterns,
         ..
     } = child;
     validate_process_values(vars)?;
@@ -1793,6 +1920,26 @@ fn evaluate_child_env_with_case_policy(
         for (error, caused) in errors.iter_mut().zip(&from_overrides) {
             if *caused {
                 error.forget_value();
+            }
+            if protection.is_protected() {
+                let value_tainted = taint_patterns.as_ref().is_some_and(|ps| match &error.kind {
+                    lpm_env::ValidationErrorKind::InvalidFormat { got, .. }
+                    | lpm_env::ValidationErrorKind::PatternMismatch { got, .. }
+                    | lpm_env::ValidationErrorKind::NotInEnum { got, .. } => {
+                        ps.contains_secret(got.as_bytes())
+                    }
+                    _ => false,
+                });
+                let hidden = matches!(
+                    protection,
+                    lpm_vault::EffectiveProtection::FailClosed { .. }
+                ) || env_key_in_set(hidden_keys, &error.key)
+                    || schema.is_secret(&error.key)
+                    || value_tainted;
+                if hidden {
+                    error.is_secret = true;
+                    error.forget_value();
+                }
             }
         }
         // Keep defaults replacing inherited empties, while preserving cacheEnv provenance.
@@ -3125,6 +3272,7 @@ mod tests {
             overrides: PersonalOverrides::default(),
             overrides_identity: None,
             protection: lpm_vault::EffectiveProtection::Protected(record),
+            brokered: lpm_vault::EffectiveBrokered::None,
             has_brokered_credentials: false,
             other_env_values: HashMap::from([(
                 "production".into(),
@@ -3181,6 +3329,7 @@ mod tests {
             overrides: PersonalOverrides::default(),
             overrides_identity: None,
             protection: lpm_vault::EffectiveProtection::Protected(record),
+            brokered: lpm_vault::EffectiveBrokered::None,
             has_brokered_credentials: false,
             other_env_values: HashMap::new(),
             other_env_overrides: std::collections::BTreeMap::new(),
