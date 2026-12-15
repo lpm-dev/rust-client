@@ -1029,6 +1029,148 @@ pub(crate) fn list_listening_ports_for_pids_until(
     Some(rows)
 }
 
+/// Listeners owned by `pids`, queried on the calling thread. Unlike
+/// [`list_listening_ports_for_pids_until`] it joins no batch, so a caller
+/// with one query, such as a session scan, never waits for others to join.
+/// `None` when the table could not be read, or not before the deadline. A
+/// process whose sockets can't be read is named in `unread`, which leaves
+/// every other process's answer standing.
+pub(crate) fn list_listening_ports_for_pids_direct_until(
+    pids: &HashSet<u32>,
+    deadline: std::time::Instant,
+) -> Option<PidListeners> {
+    if pids.is_empty() {
+        return Some(PidListeners::default());
+    }
+    #[cfg(target_os = "linux")]
+    let scan = {
+        let _ = deadline;
+        list_listening_ports_linux_for_pids(pids)?
+    };
+    #[cfg(target_os = "macos")]
+    let scan = query_listening_ports_macos_for_pids(pids, deadline);
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    let scan = {
+        let (rows, unread) = query_listening_ports_lsof_for_pids(pids, deadline);
+        PidListeners { rows, unread }
+    };
+    #[cfg(windows)]
+    let scan = PidListeners {
+        rows: windows_listeners_where(|socket| pids.contains(&socket.pid)),
+        unread: HashSet::new(),
+    };
+    #[cfg(not(any(unix, windows)))]
+    let scan = PidListeners {
+        rows: list_listening_ports_platform()
+            .into_iter()
+            .filter(|row| row.pid.is_some_and(|pid| pids.contains(&pid)))
+            .collect(),
+        unread: HashSet::new(),
+    };
+    (std::time::Instant::now() < deadline).then_some(scan)
+}
+
+/// What a PID-scoped listener scan read: the listeners, and the processes
+/// whose sockets it could not read in full, for which a listener missing
+/// from `rows` proves nothing.
+#[derive(Debug, Default)]
+pub(crate) struct PidListeners {
+    pub(crate) rows: Vec<ListeningPort>,
+    pub(crate) unread: HashSet<u32>,
+}
+
+/// What a TCP connection attempt says about who listens at an address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectProbe {
+    /// Something accepted the connection.
+    Accepted,
+    /// The connection was refused: nothing listens there.
+    Refused,
+    /// The address can't be reached from here now: one the system lacks,
+    /// such as `::1` with IPv6 turned off, or no local port left to connect
+    /// from. It proves nothing about a listener on its own.
+    Unreachable,
+    /// No answer in time, or an error that proves neither: a listener whose
+    /// backlog is full drops connections like this.
+    NoAnswer,
+}
+
+/// What connecting to each address one server may serve on says together:
+/// accepted at any, else no answer at any, else refused at any, the others
+/// unreachable. Stops at the first address that accepts.
+pub fn across_addresses(outcomes: impl IntoIterator<Item = ConnectProbe>) -> ConnectProbe {
+    let mut found = ConnectProbe::Unreachable;
+    for outcome in outcomes {
+        found = match (found, outcome) {
+            (_, ConnectProbe::Accepted) => return ConnectProbe::Accepted,
+            (ConnectProbe::NoAnswer, _) | (_, ConnectProbe::NoAnswer) => ConnectProbe::NoAnswer,
+            (ConnectProbe::Refused, _) | (_, ConnectProbe::Refused) => ConnectProbe::Refused,
+            _ => ConnectProbe::Unreachable,
+        };
+    }
+    found
+}
+
+/// Tries one TCP connection to `address`, closing it at once.
+pub fn probe_connection(address: SocketAddr, timeout: std::time::Duration) -> ConnectProbe {
+    connect_outcome(std::net::TcpStream::connect_timeout(&address, timeout).map(drop))
+}
+
+fn connect_outcome(result: std::io::Result<()>) -> ConnectProbe {
+    use std::io::ErrorKind;
+
+    match result {
+        Ok(()) => ConnectProbe::Accepted,
+        Err(error) if address_family_missing(&error) => ConnectProbe::Unreachable,
+        Err(error) => match error.kind() {
+            ErrorKind::ConnectionRefused => ConnectProbe::Refused,
+            ErrorKind::AddrNotAvailable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable => ConnectProbe::Unreachable,
+            _ => ConnectProbe::NoAnswer,
+        },
+    }
+}
+
+/// Whether a connection failed because the system lacks the address's
+/// family, such as IPv6 turned off in the kernel, which no `ErrorKind`
+/// names.
+fn address_family_missing(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let missing = [
+        libc::EAFNOSUPPORT,
+        libc::EPROTONOSUPPORT,
+        libc::EPFNOSUPPORT,
+    ];
+    #[cfg(windows)]
+    let missing = {
+        use windows_sys::Win32::Networking::WinSock::{
+            WSAEAFNOSUPPORT, WSAEPFNOSUPPORT, WSAEPROTONOSUPPORT,
+        };
+        [WSAEAFNOSUPPORT, WSAEPROTONOSUPPORT, WSAEPFNOSUPPORT]
+    };
+    #[cfg(not(any(unix, windows)))]
+    let missing: [i32; 0] = [];
+    error
+        .raw_os_error()
+        .is_some_and(|code| missing.contains(&code))
+}
+
+/// The ports any socket on this system listens on, from a table that lists
+/// every user's listeners: `None` where there is none to read (macOS lists
+/// only this user's processes; this Windows reader can't tell a failed
+/// read from an empty table) or it can't be read.
+pub(crate) fn ports_in_use() -> Option<HashSet<u16>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_listening_ports_from(&LINUX_TCP_TABLES)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProcessIdentity(String);
@@ -1037,6 +1179,25 @@ impl ProcessIdentity {
     /// The identity as recorded, for storing beside a PID.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Whether another platform's CLI recorded this identity, so its
+    /// process is not one of this system's.
+    pub(crate) fn recorded_on_another_platform(&self) -> bool {
+        const PLATFORMS: [&str; 3] = ["linux:", "macos:", "windows:"];
+        let this = if cfg!(target_os = "linux") {
+            Some("linux:")
+        } else if cfg!(target_os = "macos") {
+            Some("macos:")
+        } else if cfg!(windows) {
+            Some("windows:")
+        } else {
+            None
+        };
+        PLATFORMS
+            .into_iter()
+            .find(|platform| self.0.starts_with(platform))
+            .is_some_and(|platform| this.is_some_and(|this| this != platform))
     }
 }
 
@@ -1517,6 +1678,67 @@ fn windows_exit_code_is_active(exit_code: u32) -> bool {
     use windows_sys::Win32::Foundation::STILL_ACTIVE;
 
     exit_code == STILL_ACTIVE as u32
+}
+
+/// Whether `pid` names a running process: `Some(false)` only when the
+/// system says no such process exists, `None` when it could not tell.
+pub fn process_liveness(pid: u32) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        let Ok(raw) = libc::pid_t::try_from(pid) else {
+            return Some(false);
+        };
+        if raw <= 0 {
+            return Some(false);
+        }
+        // SAFETY: signal 0 performs an existence/permission check and does not
+        // deliver a signal to the target process.
+        if unsafe { libc::kill(raw, 0) } == 0 {
+            return Some(true);
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EPERM) => Some(true),
+            Some(libc::ESRCH) => Some(false),
+            _ => None,
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, GetLastError,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        if pid == 0 {
+            return Some(false);
+        }
+        // SAFETY: the call has no input pointers; a successful owned handle is
+        // closed below after querying its exit code.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            // SAFETY: reads the calling thread's last-error value.
+            return match unsafe { GetLastError() } {
+                ERROR_INVALID_PARAMETER => Some(false),
+                ERROR_ACCESS_DENIED => Some(true),
+                _ => None,
+            };
+        }
+        let mut exit_code = 0u32;
+        // SAFETY: `exit_code` is writable and `handle` is live on this path.
+        let queried = unsafe { GetExitCodeProcess(handle, &mut exit_code) } != 0;
+        // SAFETY: `handle` is a valid owned process handle.
+        unsafe {
+            CloseHandle(handle);
+        }
+        queried.then(|| windows_exit_code_is_active(exit_code))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 #[doc(hidden)]
@@ -2998,15 +3220,15 @@ fn query_listening_ports_unix_for_pids(
     #[cfg(target_os = "linux")]
     {
         let _ = deadline;
-        list_listening_ports_linux_for_pids(pids)
+        list_listening_ports_linux_for_pids(pids).map_or_else(Vec::new, |scan| scan.rows)
     }
     #[cfg(target_os = "macos")]
     {
-        query_listening_ports_macos_for_pids(pids, deadline)
+        query_listening_ports_macos_for_pids(pids, deadline).rows
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        query_listening_ports_lsof_for_pids(pids, deadline)
+        query_listening_ports_lsof_for_pids(pids, deadline).0
     }
 }
 
@@ -3046,7 +3268,7 @@ fn macos_process_name(pid: u32) -> Option<String> {
 fn query_listening_ports_macos_for_pids(
     pids: &HashSet<u32>,
     deadline: std::time::Instant,
-) -> Vec<ListeningPort> {
+) -> PidListeners {
     const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
     const SOCKINFO_TCP: i32 = 2;
     const TSI_S_LISTEN: i32 = 1;
@@ -3201,27 +3423,35 @@ fn query_listening_ports_macos_for_pids(
         }
     }
 
-    if !fallback_pids.is_empty() && std::time::Instant::now() < deadline {
-        for row in query_listening_ports_lsof_for_pids(&fallback_pids, deadline) {
+    // Processes libproc couldn't read stay unread unless `lsof` reads them.
+    let mut unread = fallback_pids;
+    if !unread.is_empty() && std::time::Instant::now() < deadline {
+        let (fallback_rows, still_unread) = query_listening_ports_lsof_for_pids(&unread, deadline);
+        for row in fallback_rows {
             if seen.insert(row.socket_identity()) {
                 rows.push(row);
             }
         }
+        unread = still_unread;
     }
 
-    rows
+    PidListeners { rows, unread }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
+/// The listeners `lsof` lists for `pids`, and the processes of each run
+/// that failed: `lsof` also fails when a process has no listener, so those
+/// are only not known to have one.
 fn query_listening_ports_lsof_for_pids(
     pids: &HashSet<u32>,
     deadline: std::time::Instant,
-) -> Vec<ListeningPort> {
+) -> (Vec<ListeningPort>, HashSet<u32>) {
     let mut pids: Vec<u32> = pids.iter().copied().collect();
     pids.sort_unstable();
 
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
+    let mut unread = HashSet::new();
     for chunk in pids.chunks(100) {
         let pid_list = join_pids(chunk);
         let mut command = Command::new("lsof");
@@ -3236,6 +3466,7 @@ fn query_listening_ports_lsof_for_pids(
             "pcPtn",
         ]);
         let Some(output) = command_stdout_capped_until(&mut command, deadline) else {
+            unread.extend(chunk);
             continue;
         };
         if output.is_empty() {
@@ -3249,7 +3480,7 @@ fn query_listening_ports_lsof_for_pids(
             }
         }
     }
-    rows
+    (rows, unread)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -3577,41 +3808,114 @@ fn list_listening_ports_linux() -> Vec<ListeningPort> {
 }
 
 #[cfg(target_os = "linux")]
-fn list_listening_ports_linux_for_pids(pids: &HashSet<u32>) -> Vec<ListeningPort> {
-    let by_inode = linux_listening_socket_index();
+/// The listeners of `pids`; `None` when a TCP table that exists couldn't be
+/// read.
+fn list_listening_ports_linux_for_pids(pids: &HashSet<u32>) -> Option<PidListeners> {
+    let by_inode = linux_listening_socket_index_from(&LINUX_TCP_TABLES)?;
     if by_inode.is_empty() {
-        return Vec::new();
+        return Some(PidListeners::default());
     }
     let timebase = LinuxTimebase {
         uptime_secs: linux_system_uptime_secs(),
         ticks_per_second: linux_ticks_per_second(),
     };
-    let mut rows = Vec::with_capacity(pids.len());
+    let mut scan = PidListeners {
+        rows: Vec::with_capacity(pids.len()),
+        unread: HashSet::new(),
+    };
     let mut seen = HashSet::<ListeningSocketIdentity>::with_capacity(pids.len());
     let mut matched_inodes = HashSet::with_capacity(pids.len());
+    let mut proc_dir = PathBuf::with_capacity(16);
     for &pid in pids {
-        let pid_raw = pid.to_string();
-        let mut proc_dir = PathBuf::with_capacity(6 + pid_raw.len());
+        proc_dir.clear();
         proc_dir.push("/proc");
-        proc_dir.push(pid_raw);
-        append_linux_listeners_for_pid(
+        proc_dir.push(pid.to_string());
+        let read_in_full = append_linux_listeners_for_pid(
             pid,
             &proc_dir,
             &by_inode,
             &mut matched_inodes,
             &mut seen,
-            &mut rows,
+            &mut scan.rows,
             timebase,
         );
+        if !read_in_full {
+            scan.unread.insert(pid);
+        }
     }
-    rows
+    Some(scan)
 }
 
 #[cfg(target_os = "linux")]
+const LINUX_TCP_TABLES: [(&str, bool); 2] = [("/proc/net/tcp", false), ("/proc/net/tcp6", true)];
+
+/// Every listening socket the tables show, by inode, reading past a table
+/// that can't be read.
+#[cfg(target_os = "linux")]
 fn linux_listening_socket_index() -> HashMap<u64, Vec<ProcTcpEntry>> {
-    let mut sockets = parse_proc_net_tcp_file("/proc/net/tcp", false);
-    sockets.extend(parse_proc_net_tcp_file("/proc/net/tcp6", true));
-    let mut by_inode: HashMap<u64, Vec<ProcTcpEntry>> = HashMap::with_capacity(sockets.len());
+    let mut sockets = Vec::new();
+    for (path, ipv6) in LINUX_TCP_TABLES {
+        if let Some(content) = read_proc_net_tcp(path) {
+            sockets.extend(
+                content
+                    .lines()
+                    .filter_map(|line| parse_proc_net_tcp_line(line, ipv6)),
+            );
+        }
+    }
+    linux_socket_index(sockets)
+}
+
+/// Every listening socket in `tables`, by inode; `None` when one that
+/// exists couldn't be read, since a family missing from the answer could
+/// hide a listener.
+#[cfg(target_os = "linux")]
+fn linux_listening_socket_index_from(
+    tables: &[(&str, bool)],
+) -> Option<HashMap<u64, Vec<ProcTcpEntry>>> {
+    let mut sockets = Vec::new();
+    for &(path, ipv6) in tables {
+        sockets.extend(
+            read_proc_net_tcp(path)?
+                .lines()
+                .filter_map(|line| parse_proc_net_tcp_line(line, ipv6)),
+        );
+    }
+    Some(linux_socket_index(sockets))
+}
+
+/// The ports of every listening socket in `tables`, read for the port
+/// alone; `None` when one that exists couldn't be read.
+#[cfg(target_os = "linux")]
+fn linux_listening_ports_from(tables: &[(&str, bool)]) -> Option<HashSet<u16>> {
+    let mut ports = HashSet::new();
+    for &(path, _) in tables {
+        ports.extend(
+            read_proc_net_tcp(path)?
+                .lines()
+                .filter_map(proc_net_tcp_listening_port),
+        );
+    }
+    Some(ports)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_net_tcp_listening_port(line: &str) -> Option<u16> {
+    let mut fields = line.split_ascii_whitespace();
+    let _slot = fields.next()?;
+    let local = fields.next()?;
+    let _remote = fields.next()?;
+    if fields.next()? != "0A" {
+        return None;
+    }
+    u16::from_str_radix(local.rsplit_once(':')?.1, 16).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_socket_index(
+    sockets: impl IntoIterator<Item = ProcTcpEntry>,
+) -> HashMap<u64, Vec<ProcTcpEntry>> {
+    let mut by_inode: HashMap<u64, Vec<ProcTcpEntry>> = HashMap::new();
     for socket in sockets {
         by_inode.entry(socket.inode).or_default().push(socket);
     }
@@ -3627,10 +3931,10 @@ fn append_linux_listeners_for_pid(
     seen: &mut HashSet<ListeningSocketIdentity>,
     rows: &mut Vec<ListeningPort>,
     timebase: LinuxTimebase,
-) {
-    let matches = linux_socket_matches_for_pid(proc_dir, by_inode, matched_inodes);
+) -> bool {
+    let (matches, read_in_full) = linux_socket_matches_for_pid(proc_dir, by_inode, matched_inodes);
     if matches.is_empty() {
-        return;
+        return read_in_full;
     }
     let info = read_linux_process_info(pid, timebase);
     for socket in matches {
@@ -3656,6 +3960,7 @@ fn append_linux_listeners_for_pid(
             uptime: info.uptime.clone(),
         });
     }
+    read_in_full
 }
 
 #[cfg(target_os = "linux")]
@@ -3696,18 +4001,15 @@ fn unmatched_linux_sockets(
     rows
 }
 
+/// A `/proc/net/tcp` table's text: empty where the system has no such
+/// family, `None` when the table exists but couldn't be read.
 #[cfg(target_os = "linux")]
-fn parse_proc_net_tcp_file(path: &str, ipv6: bool) -> Vec<ProcTcpEntry> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut rows = Vec::new();
-    for line in content.lines() {
-        if let Some(entry) = parse_proc_net_tcp_line(line, ipv6) {
-            rows.push(entry);
-        }
+fn read_proc_net_tcp(path: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
     }
-    rows
 }
 
 #[cfg(target_os = "linux")]
@@ -3777,19 +4079,29 @@ fn parse_proc_ipv6_address(raw: &str) -> Option<Option<String>> {
 }
 
 #[cfg(target_os = "linux")]
+/// The listening sockets among the descriptors of the process at
+/// `proc_pid_dir`, and whether every descriptor could be read. A process
+/// that exited, or a descriptor closed meanwhile, hides nothing.
 fn linux_socket_matches_for_pid(
     proc_pid_dir: &Path,
     by_inode: &HashMap<u64, Vec<ProcTcpEntry>>,
     matched_inodes: &mut HashSet<u64>,
-) -> Vec<ProcTcpEntry> {
-    let Ok(fd_entries) = std::fs::read_dir(proc_pid_dir.join("fd")) else {
-        return Vec::new();
+) -> (Vec<ProcTcpEntry>, bool) {
+    let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let fd_entries = match std::fs::read_dir(proc_pid_dir.join("fd")) {
+        Ok(entries) => entries,
+        Err(error) => return (Vec::new(), gone(&error)),
     };
 
     let mut matches = Vec::new();
-    for fd_entry in fd_entries.flatten() {
-        let Ok(target) = std::fs::read_link(fd_entry.path()) else {
-            continue;
+    let mut read_in_full = true;
+    for fd_entry in fd_entries {
+        let target = match fd_entry.and_then(|entry| std::fs::read_link(entry.path())) {
+            Ok(target) => target,
+            Err(error) => {
+                read_in_full &= gone(&error);
+                continue;
+            }
         };
         let Some(inode) = socket_inode_from_link(&target) else {
             continue;
@@ -3800,7 +4112,7 @@ fn linux_socket_matches_for_pid(
         matched_inodes.insert(inode);
         matches.extend(sockets.iter().cloned());
     }
-    matches
+    (matches, read_in_full)
 }
 
 #[cfg(target_os = "linux")]
@@ -3986,6 +4298,40 @@ fn list_listening_ports_windows() -> Vec<ListeningPort> {
     }
 
     rows
+}
+
+/// The listeners `keep` selects from the system's TCP tables, without the
+/// process details `lpm ports` looks up for every one.
+#[cfg(windows)]
+fn windows_listeners_where(keep: impl Fn(&WindowsTcpEntry) -> bool) -> Vec<ListeningPort> {
+    let mut sockets = windows_tcp4_listeners();
+    sockets.extend(windows_tcp6_listeners());
+    let mut seen = HashSet::<ListeningSocketIdentity>::new();
+    sockets
+        .into_iter()
+        .filter(|socket| keep(socket))
+        .filter(|socket| {
+            seen.insert(ListeningSocketIdentity::new(
+                socket.port,
+                Some(socket.pid),
+                Some(socket.address_family),
+                socket.address.clone(),
+            ))
+        })
+        .map(|socket| ListeningPort {
+            port: socket.port,
+            address: socket.address,
+            address_family: Some(socket.address_family),
+            pid: Some(socket.pid),
+            process: None,
+            command: None,
+            cwd: None,
+            project_dir: None,
+            project: None,
+            framework: None,
+            uptime: None,
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -4665,6 +5011,8 @@ mod tests {
     fn process_liveness_rejects_pids_that_do_not_fit_positive_pid_t() {
         assert!(!process_is_running(u32::MAX));
         assert!(!process_is_running(0));
+        assert_eq!(process_liveness(std::process::id()), Some(true));
+        assert_eq!(process_liveness(0), Some(false));
     }
 
     #[cfg(unix)]
@@ -6191,6 +6539,170 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
         ));
     }
 
+    #[test]
+    fn a_server_s_addresses_say_refused_only_when_one_refuses_and_none_answers() {
+        use ConnectProbe::{Accepted, NoAnswer, Refused, Unreachable};
+
+        assert_eq!(across_addresses([Refused, Unreachable]), Refused);
+        assert_eq!(across_addresses([Unreachable, Unreachable]), Unreachable);
+        assert_eq!(across_addresses([Refused, NoAnswer]), NoAnswer);
+        assert_eq!(across_addresses([Unreachable, Accepted]), Accepted);
+        let mut asked = 0;
+        let first_accepts = [Accepted, Refused].into_iter().inspect(|_| asked += 1);
+        assert_eq!(across_addresses(first_accepts), Accepted);
+        assert_eq!(asked, 1, "an address was probed after one accepted");
+    }
+
+    #[test]
+    fn an_address_family_the_system_lacks_is_unreachable() {
+        #[cfg(unix)]
+        let missing = [
+            libc::EAFNOSUPPORT,
+            libc::EPROTONOSUPPORT,
+            libc::EPFNOSUPPORT,
+        ];
+        #[cfg(windows)]
+        let missing = [10047, 10043, 10046];
+        for code in missing {
+            assert_eq!(
+                connect_outcome(Err(std::io::Error::from_raw_os_error(code))),
+                ConnectProbe::Unreachable,
+                "os error {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_connection_tells_a_closed_port_from_one_that_gives_no_answer() {
+        use std::io::{Error, ErrorKind};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        assert_eq!(
+            probe_connection(address, std::time::Duration::from_secs(2)),
+            ConnectProbe::Accepted
+        );
+        drop(listener);
+
+        // A freed port is soon another test's, so refusals are checked as errors.
+        assert_eq!(
+            connect_outcome(Err(Error::from(ErrorKind::ConnectionRefused))),
+            ConnectProbe::Refused
+        );
+        for unreachable in [ErrorKind::AddrNotAvailable, ErrorKind::NetworkUnreachable] {
+            assert_eq!(
+                connect_outcome(Err(Error::from(unreachable))),
+                ConnectProbe::Unreachable
+            );
+        }
+        assert_eq!(
+            connect_outcome(Err(Error::from(ErrorKind::TimedOut))),
+            ConnectProbe::NoAnswer
+        );
+        assert_eq!(
+            connect_outcome(Err(Error::from(ErrorKind::WouldBlock))),
+            ConnectProbe::NoAnswer
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tcp_table_that_exists_but_cant_be_read_is_not_an_empty_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let unreadable = temp.path().to_str().unwrap();
+        let missing = temp.path().join("tcp6");
+        let missing = missing.to_str().unwrap();
+
+        assert!(linux_listening_socket_index_from(&[(unreadable, false)]).is_none());
+        assert!(
+            linux_listening_socket_index_from(&[(missing, true)])
+                .is_some_and(|index| index.is_empty())
+        );
+        assert!(linux_listening_ports_from(&[(unreadable, false)]).is_none());
+        assert_eq!(
+            linux_listening_ports_from(&[(missing, true)]),
+            Some(HashSet::new())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_ports_in_use_are_the_listening_ports_of_every_table() {
+        let temp = tempfile::tempdir().unwrap();
+        let tcp = temp.path().join("tcp");
+        let tcp6 = temp.path().join("tcp6");
+        std::fs::write(
+            &tcp,
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             \x20  0: 0100007F:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000 501 0 123456 1 0000000000000000 100 0 0 10 0\n\
+             \x20  1: 0100007F:1F90 0100007F:1234 01 00000000:00000000 00:00000000 00000000 501 0 123457 1 0000000000000000 100 0 0 10 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &tcp6,
+            "  sl  local_address rem_address   st\n\
+             \x20  0: 00000000000000000000000001000000:14B5 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 501 0 789012 1 0000000000000000 100 0 0 10 0\n",
+        )
+        .unwrap();
+
+        let ports = linux_listening_ports_from(&[
+            (tcp.to_str().unwrap(), false),
+            (tcp6.to_str().unwrap(), true),
+        ]);
+
+        assert_eq!(ports, Some(HashSet::from([3000, 5301])));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_whose_descriptors_cant_be_read_leaves_the_others_scanned() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let own = std::process::id();
+        let with_init = HashSet::from([own, 1]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        let scan = list_listening_ports_for_pids_direct_until(&with_init, deadline)
+            .expect("one process whose descriptors can't be read made the whole scan unknown");
+
+        assert!(
+            scan.rows
+                .iter()
+                .any(|row| row.port == port && row.pid == Some(own))
+        );
+        assert!(scan.rows.iter().all(|row| row.pid != Some(1)));
+        assert_eq!(scan.unread, HashSet::from([1]));
+        drop(listener);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_direct_scan_finds_a_process_s_listener_without_reading_process_details() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pid = std::process::id();
+
+        let rows = list_listening_ports_for_pids_direct_until(
+            &HashSet::from([pid]),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap()
+        .rows;
+
+        let row = rows
+            .iter()
+            .find(|row| row.port == port)
+            .expect("the process's own listener was missed");
+        assert_eq!(row.pid, Some(pid));
+        assert_eq!(row.process, None);
+        assert!(rows.iter().all(|row| row.pid == Some(pid)));
+        drop(listener);
+    }
+
     #[cfg(windows)]
     #[test]
     fn list_listening_ports_windows_includes_current_process_listener() {
@@ -6614,10 +7126,12 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
         let v6_port = v6.local_addr().unwrap().port();
 
         let pids = HashSet::from([std::process::id()]);
-        let rows = query_listening_ports_macos_for_pids(
+        let scan = query_listening_ports_macos_for_pids(
             &pids,
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         );
+        assert!(scan.unread.is_empty());
+        let rows = scan.rows;
 
         assert!(
             rows.iter().any(|row| {

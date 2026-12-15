@@ -533,7 +533,7 @@ async fn active_tls_consumers() -> Result<Vec<String>, LpmError> {
     if proxy_status.running && proxy_status.tls_addr.is_some() && !proxy_status.routes.is_empty() {
         consumers.insert("local proxy daemon".to_string());
     }
-    for session in lpm_runner::dev_session::discover_active_https_sessions()? {
+    for session in lpm_runner::dev_session::discover_local_tls_sessions()? {
         consumers.insert(format!("lpm dev at {}", session.project_dir.display()));
     }
     Ok(consumers.into_iter().collect())

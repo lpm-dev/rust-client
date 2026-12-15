@@ -1487,6 +1487,81 @@ fn sync_parent(_parent: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Renames `from` to `to` unless an entry is at `to`, which is an
+/// `AlreadyExists` error. `Ok(false)` where the filesystem or platform
+/// can't rename that way, and nothing moved.
+#[cfg(target_os = "linux")]
+pub fn rename_without_replacing(from: &Path, to: &Path) -> io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    let renamed = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if renamed == 0 {
+        return Ok(true);
+    }
+    no_replace_rename_unsupported(io::Error::last_os_error())
+}
+
+/// Renames `from` to `to` unless an entry is at `to`, which is an
+/// `AlreadyExists` error. `Ok(false)` where the filesystem or platform
+/// can't rename that way, and nothing moved.
+#[cfg(target_os = "macos")]
+pub fn rename_without_replacing(from: &Path, to: &Path) -> io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    let renamed = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if renamed == 0 {
+        return Ok(true);
+    }
+    no_replace_rename_unsupported(io::Error::last_os_error())
+}
+
+/// Renames `from` to `to` unless an entry is at `to`, which is an
+/// `AlreadyExists` error. `Ok(false)` where the filesystem or platform
+/// can't rename that way, and nothing moved.
+#[cfg(windows)]
+pub fn rename_without_replacing(from: &Path, to: &Path) -> io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let path = crate::absolute_extended_path(path)?;
+        Ok(path.as_os_str().encode_wide().chain(Some(0)).collect())
+    }
+
+    let from = wide(from)?;
+    let to = wide(to)?;
+    // SAFETY: both pointers reference NUL-terminated UTF-16 buffers that
+    // live for the duration of the call. Without MOVEFILE_REPLACE_EXISTING
+    // the move fails when the destination exists.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+        return Ok(true);
+    }
+    Err(io::Error::last_os_error())
+}
+
+/// Renames `from` to `to` unless an entry is at `to`, which is an
+/// `AlreadyExists` error. `Ok(false)` where the filesystem or platform
+/// can't rename that way, and nothing moved.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn rename_without_replacing(_from: &Path, _to: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
 #[cfg(not(windows))]
 fn replace_file(from: &Path, to: &Path, _write_through: bool) -> io::Result<()> {
     fs::rename(from, to)
@@ -1598,11 +1673,30 @@ mod tests {
     #[cfg(unix)]
     use super::write_file_atomic_with_options;
     use super::{
-        AtomicWriteOptions, create_file_atomic_in_dir_with_options, create_temporary, simulated,
-        write_file_atomic, write_file_atomic_in_dir_with,
+        AtomicWriteOptions, create_file_atomic_in_dir_with_options, create_temporary,
+        rename_without_replacing, simulated, write_file_atomic, write_file_atomic_in_dir_with,
     };
     use std::fs;
     use std::io::{self, Write as _};
+
+    #[test]
+    fn renaming_without_replacing_moves_to_a_free_name_and_refuses_a_taken_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let from = temp.path().join("from");
+        let free = temp.path().join("free");
+        let taken = temp.path().join("taken");
+        fs::write(&from, b"moved").unwrap();
+        fs::write(&taken, b"kept").unwrap();
+
+        let error = rename_without_replacing(&from, &taken).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&taken).unwrap(), b"kept");
+        assert!(from.is_file());
+
+        assert!(rename_without_replacing(&from, &free).unwrap());
+        assert_eq!(fs::read(&free).unwrap(), b"moved");
+        assert!(!from.exists());
+    }
 
     fn create(dir: &std::path::Path, contents: &[u8]) -> io::Result<Option<()>> {
         let directory =
