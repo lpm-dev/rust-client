@@ -37,6 +37,9 @@ pub(super) struct WorkspaceLockfileCoordinator {
     /// longer keeps.
     frozen: std::sync::atomic::AtomicBool,
     committed_sync_noop_flags: Mutex<Option<(bool, bool)>>,
+    /// Whether `Auto` freezes installs in this transaction in CI, decided
+    /// on first use (see [`active_workspace_freezes_auto`]).
+    auto_frozen: std::sync::OnceLock<bool>,
     #[cfg(test)]
     projection_materializations: AtomicUsize,
 }
@@ -183,6 +186,7 @@ impl WorkspaceLockfileCoordinator {
             non_persisting_importers: Mutex::new(BTreeSet::new()),
             frozen: std::sync::atomic::AtomicBool::new(false),
             committed_sync_noop_flags: Mutex::new(None),
+            auto_frozen: std::sync::OnceLock::new(),
             #[cfg(test)]
             projection_materializations: AtomicUsize::new(0),
         })
@@ -1845,14 +1849,18 @@ pub(super) fn decide_auto_frozen(root: &Path, has_lockfile: bool) -> bool {
 pub(super) fn active_workspace_freezes_auto() -> Option<bool> {
     ACTIVE_TARGET
         .try_with(|target| {
-            AUTO_FROZEN_DECISIONS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&crate::workspace_discovery_cache::canonicalize_or_original(
-                    &target.coordinator.root,
-                ))
-                .copied()
-                .unwrap_or_else(|| target.coordinator.existing.is_some())
+            let coordinator = &target.coordinator;
+            // Once per transaction, shared by all its targets.
+            *coordinator.auto_frozen.get_or_init(|| {
+                let root =
+                    crate::workspace_discovery_cache::canonicalize_or_original(&coordinator.root);
+                AUTO_FROZEN_DECISIONS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&root)
+                    .copied()
+                    .unwrap_or_else(|| coordinator.existing.is_some())
+            })
         })
         .ok()
 }

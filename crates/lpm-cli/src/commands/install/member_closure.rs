@@ -763,32 +763,40 @@ fn workspace_has_lockfile(workspace: &lpm_workspace::Workspace) -> bool {
             .any(|member| member.path.join(lpm_lockfile::LOCKFILE_NAME).is_file())
 }
 
-/// Whether the workspace project at `dir` is the workspace's root or one of
-/// its members.
-fn is_workspace_project(workspace: &lpm_workspace::Workspace, dir: &Path) -> bool {
-    let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
-    let dir = canonicalize(dir);
-    canonicalize(&workspace.root) == dir
-        || workspace
-            .members
-            .iter()
-            .any(|member| canonicalize(&member.path) == dir)
+/// The root of the workspace whose root or declared member is the project
+/// at `project_dir`, decided as an install transaction decides it: from the
+/// root manifest's globs, without reading the members' manifests. A
+/// project inside a workspace's folder that the workspace doesn't declare,
+/// such as a member's publish directory, installs on its own.
+fn workspace_root_of_project(project_dir: &Path) -> Result<Option<PathBuf>, LpmError> {
+    let workspace_error = |error: lpm_workspace::WorkspaceError| {
+        LpmError::Workspace(format!("workspace discovery failed: {error}"))
+    };
+    let Some(root) = crate::workspace_discovery_cache::find_workspace_root(project_dir)
+        .map_err(workspace_error)?
+    else {
+        return Ok(None);
+    };
+    let declared = lpm_workspace::is_same_directory(&root, project_dir)
+        || lpm_workspace::workspace_declares_member(&root, project_dir).map_err(workspace_error)?;
+    Ok(declared.then_some(root))
 }
 
 /// Whether `Auto` makes an install of the project at `project_dir` frozen
 /// in CI: for a workspace project, whether the workspace has a lockfile, as
 /// a recursive install decides it; otherwise whether the project has one.
 pub(crate) fn auto_freezes_in_ci(project_dir: &Path) -> Result<bool, LpmError> {
+    if workspace_root_of_project(project_dir)?.is_none() {
+        return Ok(lpm_lockfile::Lockfile::read_for_project(project_dir).is_ok());
+    }
     match crate::workspace_discovery_cache::discover_workspace(project_dir)
         .map_err(|error| LpmError::Workspace(error.to_string()))?
     {
-        Some(workspace) if is_workspace_project(&workspace, project_dir) => {
-            Ok(super::workspace_lockfile::decide_auto_frozen(
-                &workspace.root,
-                workspace_has_lockfile(&workspace),
-            ))
-        }
-        _ => Ok(lpm_lockfile::Lockfile::read_for_project(project_dir).is_ok()),
+        Some(workspace) => Ok(super::workspace_lockfile::decide_auto_frozen(
+            &workspace.root,
+            workspace_has_lockfile(&workspace),
+        )),
+        None => Ok(lpm_lockfile::Lockfile::read_for_project(project_dir).is_ok()),
     }
 }
 
@@ -830,8 +838,13 @@ pub(crate) async fn validate_frozen_member_install(
     {
         return Ok(());
     }
-    // A workspace that fails discovery fails the install later too; say so
-    // before any hook runs.
+    // A project the workspace doesn't declare installs on its own, and its
+    // own install checks its lockfile.
+    if workspace_root_of_project(project_dir)?.is_none() {
+        return Ok(());
+    }
+    // A workspace that fails discovery fails its member's install later too;
+    // say so before any hook runs.
     let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
         .map_err(|error| LpmError::Workspace(error.to_string()))?
     else {

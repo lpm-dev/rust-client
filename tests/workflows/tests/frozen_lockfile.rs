@@ -1271,11 +1271,11 @@ fn frozen_member_install_rejects_a_workspace_that_fails_discovery_before_any_hoo
         .output()
         .expect("run the member install");
 
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
     assert!(
-        !output.status.success(),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        stderr.contains("duplicate workspace package names") && stderr.contains("lib"),
+        "refused for the duplicate name: {stderr}"
     );
     for marker in HOOK_MARKERS {
         assert!(
@@ -1321,6 +1321,7 @@ fn frozen_member_install_checks_again_after_its_dev_preinstall_changes_its_manif
         !output.status.success(),
         "the edited manifest no longer matches: {stderr}"
     );
+    assert!(stderr.contains("Frozen lockfile mismatch"), "{stderr}");
     assert!(
         project.path().join("app-dev-preinstall.marker").exists(),
         "app's own pnpm:devPreinstall runs, as the check before it passed"
@@ -1367,4 +1368,89 @@ fn a_ci_install_of_a_package_in_a_new_member_is_refused_as_frozen() {
         std::fs::read(project.path().join("lpm.lock")).unwrap(),
         lockfile
     );
+}
+
+/// Runs `lpm ci`, `lpm install --frozen-lockfile` and `CI=true lpm install`
+/// in `dir` and asserts each succeeds.
+fn assert_frozen_installs_succeed(project: &TempProject, dir: &str, context: &str) {
+    let forms: [(&str, &[&str], bool); 3] = [
+        ("lpm ci", &["ci"], false),
+        (
+            "lpm install --frozen-lockfile",
+            &["install", "--frozen-lockfile"],
+            false,
+        ),
+        ("CI=true lpm install", &["install"], true),
+    ];
+    for (label, args, in_ci) in forms {
+        let mut command = lpm(project);
+        command
+            .current_dir(project.path().join(dir))
+            .args(args)
+            .args(["--no-skills", "--no-security-summary"]);
+        if in_ci {
+            command.env("CI", "true");
+        }
+        let output = command.output().expect("run the install");
+        assert!(
+            output.status.success(),
+            "{context}: {label}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// Installs the project in `dir` once, mutably, so it has a lockfile of its own.
+fn install_once_in(project: &TempProject, dir: &str) {
+    let output = lpm(project)
+        .current_dir(project.path().join(dir))
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the install");
+    assert!(
+        output.status.success(),
+        "install in {dir}\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_project_the_workspace_does_not_declare_installs_frozen_though_the_workspace_is_broken() {
+    let project = workspace_with_hooked_lib();
+    project.write_file(
+        "examples/app/package.json",
+        r#"{ "name": "example-app", "version": "1.0.0" }"#,
+    );
+    install_once_in(&project, "examples/app");
+    // The workspace now fails discovery, which examples/app isn't part of.
+    project.write_file(
+        "packages/lib-copy/package.json",
+        r#"{ "name": "lib", "version": "1.0.0" }"#,
+    );
+
+    assert_frozen_installs_succeed(&project, "examples/app", "a project outside the globs");
+}
+
+#[test]
+fn a_members_publish_directory_with_its_own_lockfile_installs_frozen_on_its_own() {
+    let project = TempProject::empty(
+        r#"{ "name": "publish-dir-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{ "name": "lib", "version": "1.0.0", "publishConfig": { "directory": "dist" } }"#,
+    );
+    project.write_file(
+        "packages/lib/dist/package.json",
+        r#"{ "name": "lib", "version": "1.0.0" }"#,
+    );
+    install_once_in(&project, "packages/lib/dist");
+    assert!(
+        !project.path().join("lpm.lock").exists(),
+        "the workspace has no lockfile; only the publish directory does"
+    );
+
+    assert_frozen_installs_succeed(&project, "packages/lib/dist", "a publish directory");
 }
