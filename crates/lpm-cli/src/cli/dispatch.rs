@@ -1034,7 +1034,10 @@ async fn async_main(cli: Cli) -> Result<()> {
                     }
                     Ok(())
                 })?;
+            // A manifest this command created changes the answer only when it
+            // makes the pnpm-workspace.yaml beside it a workspace.
             if refuses_frozen_specs
+                && (!created_manifest || cwd.join("pnpm-workspace.yaml").is_file())
                 && let Err(error) = commands::install::refuse_package_specs_when_frozen(&cwd)
             {
                 // Refused specs leave behind no manifest that this command
@@ -1044,13 +1047,12 @@ async fn async_main(cli: Cli) -> Result<()> {
                 }
                 return Err(error);
             }
-            // Package specs go to the projects that target selection picks in
-            // a workspace, or to the project in `cwd` on its own.
-            let specs_select_targets = !packages.is_empty()
-                && (!filter.is_empty()
-                    || !filter_prod.is_empty()
-                    || workspace_root
-                    || lpm_workspace::discover_workspace(&cwd).ok().flatten().is_some());
+            if created_manifest && !cli.json {
+                crate::install_ui::phase_untrusted(&format!(
+                    "No package.json found in {}. Created a new one.",
+                    cwd.display(),
+                ));
+            }
             let cfg = commands::config::GlobalConfig::load_checked()?;
             let eff_allow_new = allow_new || cfg.get_bool("allowNew").unwrap_or(false);
             let lpm_skills_preference =
@@ -1424,7 +1426,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 // legacy `run_add_packages` is still preferred for standalone
                 // projects; the workspace path now preserves the same
                 // per-package ecosystem routing after target selection.
-                if specs_select_targets {
+                let workspace = lpm_workspace::discover_workspace(&cwd).ok().flatten();
+                if workspace.is_some() {
                     commands::install::run_install_filtered_add(
                         &client,
                         &cwd,

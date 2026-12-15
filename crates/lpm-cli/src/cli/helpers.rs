@@ -744,7 +744,8 @@ pub(super) fn remove_created_manifest(dir: &std::path::Path) {
 ///
 /// `before_creating_manifest` runs with `cwd` before a missing manifest is
 /// created there, and its error leaves `cwd` as it was. The flag says
-/// whether this call created the manifest.
+/// whether this call created the manifest; the caller says so once it
+/// keeps it.
 pub(super) fn resolve_install_project_dir(
     cwd: &std::path::Path,
     adding_packages: bool,
@@ -785,12 +786,6 @@ pub(super) fn resolve_install_project_dir(
             use std::io::Write;
             f.write_all(MINIMAL_PACKAGE_JSON.as_bytes())
                 .map_err(lpm_common::LpmError::Io)?;
-            if !json_output {
-                crate::install_ui::phase_untrusted(&format!(
-                    "No package.json found in {}. Created a new one.",
-                    cwd.display(),
-                ));
-            }
             true
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

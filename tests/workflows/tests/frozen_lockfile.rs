@@ -1937,6 +1937,10 @@ fn assert_ci_package_specs_refused(
         stderr.contains("frozen installs do not accept package specs"),
         "{args:?}: {stderr}"
     );
+    assert!(
+        !stderr.contains("Created a new one"),
+        "{args:?} spoke of a manifest it removed: {stderr}"
+    );
     assert_eq!(read(), before, "{args:?} changed {files:?}");
 }
 
