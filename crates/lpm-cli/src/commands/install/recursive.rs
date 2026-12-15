@@ -356,10 +356,13 @@ async fn run_selected_workspace_install(
             || legacy_importers
                 .iter()
                 .any(|(_, path)| path.join(lpm_lockfile::LOCKFILE_NAME).is_file());
+        // `Auto` keeps the command's first decision for this workspace: a
+        // later round, such as the members an install reached through its
+        // graph, isn't frozen by the lockfile an earlier round wrote.
         let workspace_frozen = options.frozen_lockfile == super::FrozenLockfileMode::Always
             || (options.frozen_lockfile == super::FrozenLockfileMode::Auto
                 && super::install_running_in_ci()
-                && has_any_lockfile);
+                && workspace_lockfile::decide_auto_frozen(&workspace.root, has_any_lockfile));
         if workspace_frozen {
             workspace_lockfile_coordinator.mark_frozen();
             if targets.is_empty() {

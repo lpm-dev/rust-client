@@ -1046,3 +1046,411 @@ fn frozen_workspace_preflight_rejects_peer_rules_and_overrides_drift_before_hook
         "frozen preflight must reject peerDependencyRules drift before running member pnpm:devPreinstall"
     );
 }
+
+/// A workspace whose `lib` runs `pnpm:devPreinstall` and `postinstall`, each
+/// leaving a marker at the root, installed once without `app`.
+fn workspace_with_hooked_lib() -> TempProject {
+    let project = TempProject::empty(
+        r#"{ "name": "member-frozen-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        &serde_json::json!({
+            "name": "lib",
+            "version": "1.0.0",
+            "scripts": {
+                "pnpm:devPreinstall": "node -e \"require('fs').writeFileSync('../../lib-dev-preinstall.marker', 'ran')\"",
+                "postinstall": "node -e \"require('fs').writeFileSync('../../lib-postinstall.marker', 'ran')\""
+            }
+        })
+        .to_string(),
+    );
+    project
+}
+
+/// `app` depends on `lib` and runs its own `pnpm:devPreinstall`.
+fn write_app(project: &TempProject, extra_dependencies: &[(&str, &str)]) {
+    let mut dependencies = serde_json::Map::new();
+    dependencies.insert("lib".into(), "workspace:*".into());
+    for (name, range) in extra_dependencies {
+        dependencies.insert((*name).into(), (*range).into());
+    }
+    project.write_file(
+        "packages/app/package.json",
+        &serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": dependencies,
+            "scripts": {
+                "pnpm:devPreinstall": "node -e \"require('fs').writeFileSync('../../app-dev-preinstall.marker', 'ran')\""
+            }
+        })
+        .to_string(),
+    );
+}
+
+const HOOK_MARKERS: [&str; 3] = [
+    "app-dev-preinstall.marker",
+    "lib-dev-preinstall.marker",
+    "lib-postinstall.marker",
+];
+
+fn remove_hook_markers(project: &TempProject) {
+    for marker in HOOK_MARKERS {
+        let _ = std::fs::remove_file(project.path().join(marker));
+    }
+}
+
+/// Runs each frozen form of the member install in `packages/app` and checks
+/// that it fails before any hook runs and leaves `lpm.lock` as it was.
+fn assert_frozen_member_installs_fail_before_hooks(project: &TempProject, expected_error: &str) {
+    let lockfile = project.path().join("lpm.lock");
+    let locked = std::fs::read(&lockfile).expect("read lpm.lock");
+    let forms: [(&str, &[&str], bool); 3] = [
+        (
+            "lpm install --frozen-lockfile",
+            &["install", "--frozen-lockfile"],
+            false,
+        ),
+        ("lpm ci", &["ci"], false),
+        ("CI=true lpm install", &["install"], true),
+    ];
+    for (label, args, in_ci) in forms {
+        remove_hook_markers(project);
+        let mut command = lpm(project);
+        command
+            .current_dir(project.path().join("packages/app"))
+            .args(args)
+            .args(["--no-skills", "--no-security-summary"]);
+        if in_ci {
+            command.env("CI", "true");
+        }
+        let output = command.output().expect("run the member install");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "{label} in a member must fail:\nstdout: {}\nstderr: {stderr}",
+            String::from_utf8_lossy(&output.stdout),
+        );
+        assert!(
+            stderr.contains(expected_error),
+            "{label}: expected {expected_error:?}, got: {stderr}"
+        );
+        for marker in HOOK_MARKERS {
+            assert!(
+                !project.path().join(marker).exists(),
+                "{label} ran a hook ({marker}) before rejecting the lockfile"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&lockfile).expect("read lpm.lock"),
+            locked,
+            "{label} changed lpm.lock"
+        );
+    }
+}
+
+#[test]
+fn frozen_member_install_rejects_a_member_missing_from_the_lockfile_before_any_hook() {
+    let project = workspace_with_hooked_lib();
+    install_workspace_once(&project);
+    write_app(&project, &[]);
+
+    assert_frozen_member_installs_fail_before_hooks(
+        &project,
+        "workspace importer \"packages/app\" is missing from lpm.lock",
+    );
+}
+
+#[test]
+fn frozen_member_install_rejects_a_drifted_member_manifest_before_any_hook() {
+    let project = workspace_with_hooked_lib();
+    write_app(&project, &[]);
+    install_workspace_once(&project);
+    write_app(&project, &[("left-pad", "^1.3.0")]);
+
+    assert_frozen_member_installs_fail_before_hooks(&project, "Frozen lockfile mismatch");
+}
+
+#[test]
+fn member_install_that_is_not_frozen_still_runs_its_dev_preinstall() {
+    let project = workspace_with_hooked_lib();
+    install_workspace_once(&project);
+    write_app(&project, &[]);
+    remove_hook_markers(&project);
+
+    let output = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the member install");
+
+    assert!(
+        output.status.success(),
+        "a member install that may update lpm.lock succeeds:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        project.path().join("app-dev-preinstall.marker").exists(),
+        "the member's pnpm:devPreinstall runs"
+    );
+}
+
+#[test]
+fn frozen_member_install_rejects_a_drifted_linked_member_before_any_hook() {
+    let project = workspace_with_hooked_lib();
+    write_app(&project, &[]);
+    install_workspace_once(&project);
+    // app still matches lpm.lock; only lib, which app links, drifted.
+    project.write_file(
+        "packages/lib/package.json",
+        &serde_json::json!({
+            "name": "lib",
+            "version": "1.0.0",
+            "dependencies": { "left-pad": "^1.3.0" },
+            "scripts": {
+                "pnpm:devPreinstall": "node -e \"require('fs').writeFileSync('../../lib-dev-preinstall.marker', 'ran')\"",
+                "postinstall": "node -e \"require('fs').writeFileSync('../../lib-postinstall.marker', 'ran')\""
+            }
+        })
+        .to_string(),
+    );
+
+    assert_frozen_member_installs_fail_before_hooks(&project, "Frozen lockfile mismatch");
+}
+
+#[test]
+fn a_fresh_ci_member_install_with_a_linked_member_writes_both_importers() {
+    let project = workspace_with_hooked_lib();
+    write_app(&project, &[]);
+    assert!(!project.path().join("lpm.lock").exists());
+
+    let output = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .env("CI", "true")
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the member install");
+
+    assert!(
+        output.status.success(),
+        "a first install in CI writes the lockfile, though the linked member writes it first:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lockfile = std::fs::read_to_string(project.path().join("lpm.lock")).expect("read lpm.lock");
+    for importer in ["packages/app", "packages/lib"] {
+        assert!(
+            lockfile.contains(importer),
+            "{importer} is missing:\n{lockfile}"
+        );
+    }
+}
+
+#[test]
+fn frozen_member_install_rejects_a_workspace_that_fails_discovery_before_any_hook() {
+    let project = workspace_with_hooked_lib();
+    write_app(&project, &[]);
+    install_workspace_once(&project);
+    // Two members with one name: the workspace no longer discovers.
+    project.write_file(
+        "packages/lib-copy/package.json",
+        r#"{ "name": "lib", "version": "1.0.0" }"#,
+    );
+    remove_hook_markers(&project);
+
+    let output = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run the member install");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("duplicate workspace package names") && stderr.contains("lib"),
+        "refused for the duplicate name: {stderr}"
+    );
+    for marker in HOOK_MARKERS {
+        assert!(
+            !project.path().join(marker).exists(),
+            "a hook ({marker}) ran before the workspace was refused"
+        );
+    }
+}
+
+#[test]
+fn frozen_member_install_checks_again_after_its_dev_preinstall_changes_its_manifest() {
+    let project = workspace_with_hooked_lib();
+    write_app(&project, &[]);
+    install_workspace_once(&project);
+    // Scripts are not part of the locked manifest, so app still matches
+    // lpm.lock until its own pnpm:devPreinstall adds a dependency.
+    let add_dependency = "node -e \"const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.dependencies['left-pad']='^1.3.0';fs.writeFileSync('package.json',JSON.stringify(p));fs.writeFileSync('../../app-dev-preinstall.marker','ran')\"";
+    project.write_file(
+        "packages/app/package.json",
+        &serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": { "lib": "workspace:*" },
+            "scripts": { "pnpm:devPreinstall": add_dependency }
+        })
+        .to_string(),
+    );
+    remove_hook_markers(&project);
+
+    let output = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run the member install");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "the edited manifest no longer matches: {stderr}"
+    );
+    assert!(stderr.contains("Frozen lockfile mismatch"), "{stderr}");
+    assert!(
+        project.path().join("app-dev-preinstall.marker").exists(),
+        "app's own pnpm:devPreinstall runs, as the check before it passed"
+    );
+    for marker in ["lib-dev-preinstall.marker", "lib-postinstall.marker"] {
+        assert!(
+            !project.path().join(marker).exists(),
+            "the linked member's hook ({marker}) ran after app's manifest changed: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_ci_install_of_a_package_in_a_new_member_is_refused_as_frozen() {
+    let project = workspace_with_hooked_lib();
+    install_workspace_once(&project);
+    write_app(&project, &[]);
+    let manifest = std::fs::read(project.path().join("packages/app/package.json")).unwrap();
+    let lockfile = std::fs::read(project.path().join("lpm.lock")).unwrap();
+
+    let output = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .env("CI", "true")
+        .args([
+            "install",
+            "left-pad",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run the member install");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("frozen installs do not accept package specs"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(project.path().join("packages/app/package.json")).unwrap(),
+        manifest
+    );
+    assert_eq!(
+        std::fs::read(project.path().join("lpm.lock")).unwrap(),
+        lockfile
+    );
+}
+
+/// Runs `lpm ci`, `lpm install --frozen-lockfile` and `CI=true lpm install`
+/// in `dir` and asserts each succeeds.
+fn assert_frozen_installs_succeed(project: &TempProject, dir: &str, context: &str) {
+    let forms: [(&str, &[&str], bool); 3] = [
+        ("lpm ci", &["ci"], false),
+        (
+            "lpm install --frozen-lockfile",
+            &["install", "--frozen-lockfile"],
+            false,
+        ),
+        ("CI=true lpm install", &["install"], true),
+    ];
+    for (label, args, in_ci) in forms {
+        let mut command = lpm(project);
+        command
+            .current_dir(project.path().join(dir))
+            .args(args)
+            .args(["--no-skills", "--no-security-summary"]);
+        if in_ci {
+            command.env("CI", "true");
+        }
+        let output = command.output().expect("run the install");
+        assert!(
+            output.status.success(),
+            "{context}: {label}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// Installs the project in `dir` once, mutably, so it has a lockfile of its own.
+fn install_once_in(project: &TempProject, dir: &str) {
+    let output = lpm(project)
+        .current_dir(project.path().join(dir))
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the install");
+    assert!(
+        output.status.success(),
+        "install in {dir}\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_project_the_workspace_does_not_declare_installs_frozen_though_the_workspace_is_broken() {
+    let project = workspace_with_hooked_lib();
+    project.write_file(
+        "examples/app/package.json",
+        r#"{ "name": "example-app", "version": "1.0.0" }"#,
+    );
+    install_once_in(&project, "examples/app");
+    // The workspace now fails discovery, which examples/app isn't part of.
+    project.write_file(
+        "packages/lib-copy/package.json",
+        r#"{ "name": "lib", "version": "1.0.0" }"#,
+    );
+
+    assert_frozen_installs_succeed(&project, "examples/app", "a project outside the globs");
+}
+
+#[test]
+fn a_members_publish_directory_with_its_own_lockfile_installs_frozen_on_its_own() {
+    let project = TempProject::empty(
+        r#"{ "name": "publish-dir-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{ "name": "lib", "version": "1.0.0", "publishConfig": { "directory": "dist" } }"#,
+    );
+    project.write_file(
+        "packages/lib/dist/package.json",
+        r#"{ "name": "lib", "version": "1.0.0" }"#,
+    );
+    install_once_in(&project, "packages/lib/dist");
+    assert!(
+        !project.path().join("lpm.lock").exists(),
+        "the workspace has no lockfile; only the publish directory does"
+    );
+
+    assert_frozen_installs_succeed(&project, "packages/lib/dist", "a publish directory");
+}

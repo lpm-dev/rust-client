@@ -735,6 +735,181 @@ fn local_folder(row: &lpm_lockfile::LockedPackage) -> Option<&str> {
         .or_else(|| source.strip_prefix("link+"))
 }
 
+/// The projects, canonical, with the omit policy their check used, whose
+/// frozen preflight passed in this command and whose `pnpm:devPreinstall`
+/// hasn't run since.
+static FROZEN_PREFLIGHT_PASSED: std::sync::LazyLock<
+    std::sync::Mutex<Vec<(PathBuf, InstallOmitPolicy)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Forgets that the frozen preflight passed for the project at
+/// `project_dir`, once its `pnpm:devPreinstall` ran and may have changed
+/// its manifest, so the next check reads it again.
+pub(crate) fn forget_frozen_member_preflight(project_dir: &Path) {
+    let project = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
+    FROZEN_PREFLIGHT_PASSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(passed, _)| *passed != project);
+}
+
+/// Whether `workspace` has a lockfile: its `lpm.lock`, or a member's older
+/// one a migration would merge.
+fn workspace_has_lockfile(workspace: &lpm_workspace::Workspace) -> bool {
+    workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file()
+        || workspace
+            .members
+            .iter()
+            .any(|member| member.path.join(lpm_lockfile::LOCKFILE_NAME).is_file())
+}
+
+/// The root of the workspace whose root or declared member is the project
+/// at `project_dir`, decided as an install transaction decides it: from the
+/// root manifest's globs, without reading the members' manifests. A
+/// project inside a workspace's folder that the workspace doesn't declare,
+/// such as a member's publish directory, installs on its own.
+fn workspace_root_of_project(project_dir: &Path) -> Result<Option<PathBuf>, LpmError> {
+    let workspace_error = |error: lpm_workspace::WorkspaceError| {
+        LpmError::Workspace(format!("workspace discovery failed: {error}"))
+    };
+    let Some(root) = crate::workspace_discovery_cache::find_workspace_root(project_dir)
+        .map_err(workspace_error)?
+    else {
+        return Ok(None);
+    };
+    let declared = lpm_workspace::is_same_directory(&root, project_dir)
+        || lpm_workspace::workspace_declares_member(&root, project_dir).map_err(workspace_error)?;
+    Ok(declared.then_some(root))
+}
+
+/// Whether `Auto` makes an install of the project at `project_dir` frozen
+/// in CI: for a workspace project, whether the workspace has a lockfile, as
+/// a recursive install decides it; otherwise whether the project has one.
+pub(crate) fn auto_freezes_in_ci(project_dir: &Path) -> Result<bool, LpmError> {
+    let Some(root) = workspace_root_of_project(project_dir)? else {
+        return Ok(lpm_lockfile::Lockfile::read_for_project(project_dir).is_ok());
+    };
+    if let Some(decided) = super::workspace_lockfile::recorded_auto_frozen(&root) {
+        return Ok(decided);
+    }
+    match crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
+    {
+        Some(workspace) => Ok(super::workspace_lockfile::decide_auto_frozen(
+            &workspace.root,
+            workspace_has_lockfile(&workspace),
+        )),
+        None => Ok(lpm_lockfile::Lockfile::read_for_project(project_dir).is_ok()),
+    }
+}
+
+/// Before any lifecycle hook of a frozen install of the workspace project at
+/// `project_dir` outside a recursive install, checks what a recursive
+/// install checks for its targets, for the project and every workspace
+/// project it links: `lpm.lock` needs no migration and holds each of them
+/// with a manifest that matches. Without this, the project's
+/// `pnpm:devPreinstall` and the installs of the projects it links, with
+/// their hooks, would run before the frozen install refused the lockfile.
+///
+/// `Auto` freezes the install in CI when the workspace has a lockfile, as a
+/// recursive install does. The command decides that once, here, before the
+/// members the project links install and could write the workspace's first
+/// lockfile. Outside CI, `Auto` and `Never` return before any file is read.
+pub(crate) async fn validate_frozen_member_install(
+    project_dir: &Path,
+    frozen_lockfile: super::FrozenLockfileMode,
+    omit_policy: InstallOmitPolicy,
+) -> Result<(), LpmError> {
+    let frozen_can_apply = match frozen_lockfile {
+        super::FrozenLockfileMode::Always => true,
+        super::FrozenLockfileMode::Never => false,
+        super::FrozenLockfileMode::Auto => super::install_running_in_ci(),
+    };
+    if !frozen_can_apply
+        || super::workspace::in_recursive_install()
+        || super::workspace_lockfile::active()
+        || super::workspace_lockfile::mutation_active()
+    {
+        return Ok(());
+    }
+    let project = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
+    if FROZEN_PREFLIGHT_PASSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|(passed, policy)| *passed == project && *policy == omit_policy)
+    {
+        return Ok(());
+    }
+    let passed = || {
+        FROZEN_PREFLIGHT_PASSED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((project.clone(), omit_policy));
+    };
+    // A project the workspace doesn't declare installs on its own, and its
+    // own install checks its lockfile.
+    let Some(root) = workspace_root_of_project(project_dir)? else {
+        passed();
+        return Ok(());
+    };
+    // The command already decided that `Auto` leaves this workspace's
+    // installs mutable.
+    if frozen_lockfile == super::FrozenLockfileMode::Auto
+        && super::workspace_lockfile::recorded_auto_frozen(&root) == Some(false)
+    {
+        return Ok(());
+    }
+    // A workspace that fails discovery fails its member's install later too;
+    // say so before any hook runs.
+    let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
+    else {
+        return Ok(());
+    };
+    if frozen_lockfile == super::FrozenLockfileMode::Auto
+        && !super::workspace_lockfile::decide_auto_frozen(
+            &workspace.root,
+            workspace_has_lockfile(&workspace),
+        )
+    {
+        return Ok(());
+    }
+    let projects = crate::workspace_discovery_cache::scope_discovery(
+        project_dir,
+        Some(Arc::clone(&workspace)),
+        async {
+            let mut graph = WorkspaceLinkGraph::new(&workspace, omit_policy)?;
+            let Some(id) = graph.project_of(&project) else {
+                return Ok::<_, LpmError>(Vec::new());
+            };
+            let mut projects = vec![id];
+            projects.extend(graph.closure(&[id]));
+            Ok(projects)
+        },
+    )
+    .await?;
+    if projects.is_empty() {
+        return Ok(());
+    }
+    let targets: Vec<(&Path, &lpm_workspace::PackageJson)> = projects
+        .into_iter()
+        .map(|id| match id.checked_sub(1) {
+            None => (workspace.root.as_path(), &workspace.root_package),
+            Some(member) => {
+                let member = &workspace.members[member];
+                (member.path.as_path(), &member.package)
+            }
+        })
+        .collect();
+    super::workspace_lockfile::validate_frozen_preflight_for_projects(&workspace, &targets)?;
+    FROZEN_PREFLIGHT_PASSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((project, omit_policy));
+    Ok(())
+}
+
 type MembersInstall<'a> = Pin<Box<dyn Future<Output = Result<(), LpmError>> + Send + 'a>>;
 
 /// Install the workspace projects `project_dir` links, transitively, when
@@ -869,4 +1044,110 @@ fn install_projects<'a>(
         .await?;
         completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
     })
+}
+
+#[cfg(test)]
+mod frozen_preflight_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_local_install_reads_no_workspace_for_the_frozen_preflight() {
+        let _env = crate::test_env::ScopedEnv::update(
+            ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "CIRCLECI"].map(|key| (key, None)),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{ "name": "ws", "private": true, "workspaces": ["packages/*"] }"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("packages/app")).unwrap();
+        std::fs::write(
+            dir.path().join("packages/app/package.json"),
+            r#"{ "name": "app", "version": "1.0.0" }"#,
+        )
+        .unwrap();
+        let before = crate::workspace_discovery_cache::unscoped_discoveries();
+
+        for mode in [
+            super::super::FrozenLockfileMode::Auto,
+            super::super::FrozenLockfileMode::Never,
+        ] {
+            validate_frozen_member_install(
+                &dir.path().join("packages/app"),
+                mode,
+                InstallOmitPolicy::default(),
+            )
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(
+            crate::workspace_discovery_cache::unscoped_discoveries(),
+            before,
+            "an install that can't be frozen discovers no workspace"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ci_install_of_an_unlocked_workspace_discovers_it_once() {
+        let _env = crate::test_env::ScopedEnv::update(
+            ["GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "CIRCLECI"]
+                .map(|key| (key, None))
+                .into_iter()
+                .chain([("CI", Some(std::ffi::OsString::from("true")))]),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{ "name": "ws", "private": true, "workspaces": ["packages/*"] }"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("packages/app")).unwrap();
+        std::fs::write(
+            dir.path().join("packages/app/package.json"),
+            r#"{ "name": "app", "version": "1.0.0" }"#,
+        )
+        .unwrap();
+        let standalone = tempfile::tempdir().unwrap();
+        std::fs::write(
+            standalone.path().join("package.json"),
+            r#"{ "name": "alone", "version": "1.0.0" }"#,
+        )
+        .unwrap();
+        let before = crate::workspace_discovery_cache::unscoped_discoveries();
+
+        // The dispatcher checks first, then the install itself.
+        for _ in 0..2 {
+            for project in [
+                dir.path().join("packages/app"),
+                standalone.path().to_path_buf(),
+            ] {
+                validate_frozen_member_install(
+                    &project,
+                    super::super::FrozenLockfileMode::Auto,
+                    InstallOmitPolicy::default(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+
+        assert_eq!(
+            crate::workspace_discovery_cache::unscoped_discoveries(),
+            before + 1,
+            "the second check reuses the decision that the workspace stays mutable"
+        );
+        assert!(
+            FROZEN_PREFLIGHT_PASSED
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(passed, _)| *passed
+                    == crate::workspace_discovery_cache::canonicalize_or_original(
+                        standalone.path()
+                    )),
+            "a project outside any workspace is checked once"
+        );
+    }
 }

@@ -37,6 +37,9 @@ pub(super) struct WorkspaceLockfileCoordinator {
     /// longer keeps.
     frozen: std::sync::atomic::AtomicBool,
     committed_sync_noop_flags: Mutex<Option<(bool, bool)>>,
+    /// Whether `Auto` freezes installs in this transaction in CI, decided
+    /// on first use (see [`active_workspace_freezes_auto`]).
+    auto_frozen: std::sync::OnceLock<bool>,
     #[cfg(test)]
     projection_materializations: AtomicUsize,
 }
@@ -183,6 +186,7 @@ impl WorkspaceLockfileCoordinator {
             non_persisting_importers: Mutex::new(BTreeSet::new()),
             frozen: std::sync::atomic::AtomicBool::new(false),
             committed_sync_noop_flags: Mutex::new(None),
+            auto_frozen: std::sync::OnceLock::new(),
             #[cfg(test)]
             projection_materializations: AtomicUsize::new(0),
         })
@@ -1782,6 +1786,95 @@ fn commit_pending_manifest_transactions() -> Result<(), LpmError> {
         }
         Ok(())
     })
+}
+
+/// The frozen preflight a recursive install runs before any hook, for the
+/// workspace projects `targets` names by directory, as the workspace
+/// discovered it, and manifest: `lpm.lock` needs no migration, holds no
+/// removed importer, and holds each target with a manifest that matches.
+pub(super) fn validate_frozen_preflight_for_projects(
+    workspace: &lpm_workspace::Workspace,
+    targets: &[(&Path, &lpm_workspace::PackageJson)],
+) -> Result<(), LpmError> {
+    let legacy_importers = workspace
+        .members
+        .iter()
+        .map(|member| {
+            importer_key(&workspace.root, &member.path).map(|key| (key, member.path.clone()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let coordinator = WorkspaceLockfileCoordinator::new(&workspace.root, &legacy_importers)?;
+    let importers = targets
+        .iter()
+        .map(|(dir, package)| importer_key(&workspace.root, dir).map(|key| (key, *package)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let importers: Vec<(&str, &lpm_workspace::PackageJson)> = importers
+        .iter()
+        .map(|(key, package)| (key.as_str(), *package))
+        .collect();
+    let global_auto_install_peers = crate::commands::config::GlobalConfig::load_checked()
+        .ok()
+        .and_then(|config| config.get_bool("auto-install-peers"));
+    coordinator.validate_frozen_preflight_for_targets(
+        &workspace.root_package,
+        &importers,
+        global_auto_install_peers,
+    )
+}
+
+/// Whether `Auto` freezes this command's installs in each workspace, by
+/// root, as the command decided before any of its installs could write the
+/// workspace's first lockfile.
+static AUTO_FROZEN_DECISIONS: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, bool>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Records, the first time this command asks for the workspace at `root`,
+/// whether `Auto` freezes its installs (`has_lockfile`), and returns the
+/// decision the command keeps: a member install that writes the workspace's
+/// first lockfile doesn't freeze the installs after it.
+pub(super) fn decide_auto_frozen(root: &Path, has_lockfile: bool) -> bool {
+    *AUTO_FROZEN_DECISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(crate::workspace_discovery_cache::canonicalize_or_original(
+            root,
+        ))
+        .or_insert(has_lockfile)
+}
+
+/// The decision [`decide_auto_frozen`] recorded for the workspace at
+/// `root`, if this command made one.
+pub(super) fn recorded_auto_frozen(root: &Path) -> Option<bool> {
+    AUTO_FROZEN_DECISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&crate::workspace_discovery_cache::canonicalize_or_original(
+            root,
+        ))
+        .copied()
+}
+
+/// Whether `Auto` freezes the member install running here in CI: the
+/// command's decision for its workspace, or else whether the workspace had
+/// a lockfile when its transaction began, as a recursive install decides.
+/// `None` outside a member install.
+pub(super) fn active_workspace_freezes_auto() -> Option<bool> {
+    ACTIVE_TARGET
+        .try_with(|target| {
+            let coordinator = &target.coordinator;
+            // Once per transaction, shared by all its targets.
+            *coordinator.auto_frozen.get_or_init(|| {
+                let root =
+                    crate::workspace_discovery_cache::canonicalize_or_original(&coordinator.root);
+                AUTO_FROZEN_DECISIONS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&root)
+                    .copied()
+                    .unwrap_or_else(|| coordinator.existing.is_some())
+            })
+        })
+        .ok()
 }
 
 pub(super) fn importer_key(root: &Path, target: &Path) -> Result<String, LpmError> {

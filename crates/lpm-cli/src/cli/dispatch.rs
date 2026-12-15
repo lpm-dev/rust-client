@@ -1024,8 +1024,8 @@ async fn async_main(cli: Cli) -> Result<()> {
             );
             if !packages.is_empty()
                 && frozen_lockfile_mode == commands::install::FrozenLockfileMode::Auto
-                && lpm_lockfile::Lockfile::read_for_project(&cwd).is_ok()
                 && commands::install::install_running_in_ci()
+                && commands::install::auto_freezes_in_ci(&cwd)?
             {
                 return Err(lpm_common::LpmError::Lockfile(
                     "frozen installs do not accept package specs. Run `lpm install` locally to update package.json and lpm.lock, or pass --no-frozen-lockfile for a mutable install."
@@ -1299,9 +1299,21 @@ async fn async_main(cli: Cli) -> Result<()> {
                     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
                 })
                     } else {
+                        // A frozen install that can't keep lpm.lock fails
+                        // before pnpm:devPreinstall, as a recursive one does.
+                        commands::install::validate_frozen_member_install(
+                            &cwd,
+                            frozen_lockfile_mode,
+                            omit_policy,
+                        )
+                        .await?;
                         let root_lifecycle =
                             commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
                         root_lifecycle.run_before_install(&cwd, cli.json)?;
+                        if root_lifecycle.has_dev_preinstall() {
+                            // It may have changed the manifest: check again.
+                            commands::install::forget_frozen_member_preflight(&cwd);
+                        }
 
                         commands::install::with_deferred_report(async {
                         let completion = commands::install::run_with_options(
@@ -3193,8 +3205,20 @@ async fn async_main(cli: Cli) -> Result<()> {
                     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
                 })
             } else {
+                // `lpm ci` never updates lpm.lock: a member it can't keep
+                // fails before pnpm:devPreinstall, as the root's run does.
+                commands::install::validate_frozen_member_install(
+                    &cwd,
+                    commands::install::FrozenLockfileMode::Always,
+                    omit_policy,
+                )
+                .await?;
                 let root_lifecycle = commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
                 root_lifecycle.run_before_install(&cwd, cli.json)?;
+                if root_lifecycle.has_dev_preinstall() {
+                    // It may have changed the manifest: check again.
+                    commands::install::forget_frozen_member_preflight(&cwd);
+                }
 
                 commands::install::with_deferred_report(async {
                     let completion = commands::install::run_with_options(

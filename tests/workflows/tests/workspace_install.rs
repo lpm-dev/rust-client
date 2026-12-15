@@ -9297,6 +9297,78 @@ async fn a_member_a_registry_package_depends_on_gets_its_own_install() {
 }
 
 #[tokio::test]
+async fn a_first_ci_install_that_reaches_a_member_through_a_registry_package_writes_both_importers()
+{
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "connector",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "@fixture/helper": "^1.0.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = 'connector+' + require('@fixture/helper');\n",
+        )],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "leaf", "version": "1.0.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    )
+    .await;
+    for (dir, args) in [
+        ("packages/app", &[][..]),
+        ("", &["--recursive", "--filter", "@fixture/app"][..]),
+    ] {
+        let context = format!("CI install in {dir:?} with {args:?}");
+        let project = TempProject::empty(
+            r#"{ "name": "connector-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+        );
+        project.write_file(
+            "packages/helper/package.json",
+            r#"{ "name": "@fixture/helper", "version": "1.0.0", "dependencies": { "leaf": "1.0.0" } }"#,
+        );
+        project.write_file(
+            "packages/helper/index.js",
+            "module.exports = 'helper+' + require('leaf');\n",
+        );
+        project.write_file(
+            "packages/app/package.json",
+            r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "connector": "1.0.0" } }"#,
+        );
+
+        // No lockfile at the start: the helper, reached only through the
+        // connector, installs after app wrote the first lpm.lock, and the
+        // command must not freeze itself against that lockfile.
+        let output = lpm_with_registry(&project, &mock.url())
+            .env("CI", "true")
+            .env("LPM_STORE_VERSION", "v2")
+            .current_dir(project.path().join(dir))
+            .arg("install")
+            .args(args)
+            .args(INSTALL_FLAGS)
+            .output()
+            .expect("run install");
+
+        assert_install_succeeded(&output, &context);
+        let lockfile = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+        for importer in ["packages/app", "packages/helper"] {
+            assert!(
+                lockfile.contains(importer),
+                "{context}: {importer} missing:\n{lockfile}"
+            );
+        }
+        assert_eq!(
+            node_require(&project, "packages/app", "connector"),
+            "connector+helper+leaf",
+            "{context}: the helper got its own install"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_filtered_install_installs_a_member_the_project_links_by_path_under_an_alias() {
     let mock = MockRegistry::start().await;
     mock.with_manifest_package(
