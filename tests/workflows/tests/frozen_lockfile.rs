@@ -1104,6 +1104,16 @@ fn remove_hook_markers(project: &TempProject) {
 /// Runs each frozen form of the member install in `packages/app` and checks
 /// that it fails before any hook runs and leaves `lpm.lock` as it was.
 fn assert_frozen_member_installs_fail_before_hooks(project: &TempProject, expected_error: &str) {
+    assert_frozen_member_installs_fail_before_hooks_with(project, &[], expected_error);
+}
+
+/// [`assert_frozen_member_installs_fail_before_hooks`], with `extra_args`
+/// added to the `lpm install` forms.
+fn assert_frozen_member_installs_fail_before_hooks_with(
+    project: &TempProject,
+    extra_args: &[&str],
+    expected_error: &str,
+) {
     let lockfile = project.path().join("lpm.lock");
     let locked = std::fs::read(&lockfile).expect("read lpm.lock");
     let forms: [(&str, &[&str], bool); 3] = [
@@ -1116,11 +1126,16 @@ fn assert_frozen_member_installs_fail_before_hooks(project: &TempProject, expect
         ("CI=true lpm install", &["install"], true),
     ];
     for (label, args, in_ci) in forms {
+        // `lpm ci` takes none of the install's extra flags.
+        if !extra_args.is_empty() && args[0] == "ci" {
+            continue;
+        }
         remove_hook_markers(project);
         let mut command = lpm(project);
         command
             .current_dir(project.path().join("packages/app"))
             .args(args)
+            .args(extra_args)
             .args(["--no-skills", "--no-security-summary"]);
         if in_ci {
             command.env("CI", "true");
@@ -1440,6 +1455,47 @@ fn a_frozen_install_outside_a_workspace_without_a_lockfile_fails_before_its_dev_
         "Frozen lockfile mismatch",
     );
     assert!(!project.path().join("lpm.lock").exists());
+}
+
+#[test]
+fn a_frozen_install_with_force_fails_before_any_hook() {
+    let project = hooked_standalone_project(serde_json::json!({}));
+    install_once_in(&project, ".");
+    assert_standalone_installs_fail_before_the_hook(
+        &project,
+        &[
+            (
+                "lpm install --frozen-lockfile --force",
+                &["install", "--frozen-lockfile", "--force"],
+                false,
+            ),
+            ("CI=true lpm install --force", &["install", "--force"], true),
+        ],
+        "frozen installs cannot force fresh resolution",
+    );
+
+    let workspace = workspace_with_hooked_lib();
+    write_app(&workspace, &[]);
+    install_workspace_once(&workspace);
+    assert_frozen_member_installs_fail_before_hooks_with(
+        &workspace,
+        &["--force"],
+        "frozen installs cannot force fresh resolution",
+    );
+}
+
+#[test]
+fn a_frozen_install_of_an_unreadable_migrated_lockfile_says_how_to_recover_before_any_hook() {
+    let project = hooked_standalone_project(serde_json::json!({}));
+    project.write_file(
+        "lpm.lock",
+        "[metadata]\nlockfile-version = 15\nresolved-with = \"migrate\"\n\n[[packages]\nname = \"broken\n",
+    );
+    assert_standalone_installs_fail_before_the_hook(
+        &project,
+        &[("lpm ci", &["ci"], false)],
+        "was written by `lpm migrate`",
+    );
 }
 
 #[test]

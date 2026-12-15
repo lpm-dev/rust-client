@@ -293,6 +293,14 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
     Ok(())
 }
 
+/// The error of a frozen install given `--force`.
+pub(super) fn frozen_force_refusal() -> LpmError {
+    LpmError::Lockfile(
+        "Frozen lockfile mismatch\n  flag        --force\n  hint        frozen installs cannot force fresh resolution; pass --no-frozen-lockfile for a mutable install"
+            .into(),
+    )
+}
+
 /// The error of a frozen install whose `lpm.lock` at `lockfile_path` is
 /// missing or can't be read.
 pub(super) fn unreadable_frozen_lockfile(
@@ -349,10 +357,7 @@ pub(super) fn validate_install_lockfile_state(
     }
     if input.frozen_lockfile_active {
         if input.force {
-            return Err(LpmError::Lockfile(
-                "Frozen lockfile mismatch\n  flag        --force\n  hint        frozen installs cannot force fresh resolution; pass --no-frozen-lockfile for a mutable install"
-                    .into(),
-            ));
+            return Err(frozen_force_refusal());
         }
         let lockfile = lockfile_for_validation
             .as_ref()

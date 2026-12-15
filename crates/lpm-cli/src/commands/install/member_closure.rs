@@ -814,6 +814,18 @@ pub(crate) fn auto_freezes_in_ci(project_dir: &Path) -> Result<bool, LpmError> {
     }
 }
 
+/// The install a frozen preflight runs before.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrozenPreflight {
+    pub(crate) frozen_lockfile: super::FrozenLockfileMode,
+    pub(crate) omit_policy: InstallOmitPolicy,
+    /// `--force`, which a frozen install refuses.
+    pub(crate) force: bool,
+    /// Whether the project's own `pnpm:devPreinstall` runs after the check.
+    /// The command's first check, made before that hook, knows.
+    pub(crate) dev_preinstall_follows: bool,
+}
+
 /// Before any lifecycle hook of a frozen install of the workspace project at
 /// `project_dir` outside a recursive install, checks what a recursive
 /// install checks for its targets, for the project and every workspace
@@ -826,11 +838,20 @@ pub(crate) fn auto_freezes_in_ci(project_dir: &Path) -> Result<bool, LpmError> {
 /// recursive install does. The command decides that once, here, before the
 /// members the project links install and could write the workspace's first
 /// lockfile. Outside CI, `Auto` and `Never` return before any file is read.
+///
+/// A project no workspace declares runs no other project's hooks, so it is
+/// checked only when its own `pnpm:devPreinstall` follows: its install
+/// makes the same checks first otherwise.
 pub(crate) async fn validate_frozen_member_install(
     project_dir: &Path,
-    frozen_lockfile: super::FrozenLockfileMode,
-    omit_policy: InstallOmitPolicy,
+    preflight: FrozenPreflight,
 ) -> Result<(), LpmError> {
+    let FrozenPreflight {
+        frozen_lockfile,
+        omit_policy,
+        force,
+        dev_preinstall_follows,
+    } = preflight;
     let frozen_can_apply = match frozen_lockfile {
         super::FrozenLockfileMode::Always => true,
         super::FrozenLockfileMode::Never => false,
@@ -861,7 +882,9 @@ pub(crate) async fn validate_frozen_member_install(
     // A project no workspace declares installs on its own, against its own
     // lockfile.
     let Some(root) = workspace_root_of_project(project_dir)? else {
-        validate_frozen_project_install(project_dir, frozen_lockfile)?;
+        if dev_preinstall_follows {
+            validate_frozen_project_install(project_dir, frozen_lockfile, force)?;
+        }
         passed();
         return Ok(());
     };
@@ -886,6 +909,9 @@ pub(crate) async fn validate_frozen_member_install(
         )
     {
         return Ok(());
+    }
+    if force {
+        return Err(super::validation::frozen_force_refusal());
     }
     let projects = crate::workspace_discovery_cache::scope_discovery(
         project_dir,
@@ -931,12 +957,16 @@ pub(crate) async fn validate_frozen_member_install(
 fn validate_frozen_project_install(
     project_dir: &Path,
     frozen_lockfile: super::FrozenLockfileMode,
+    force: bool,
 ) -> Result<(), LpmError> {
     let lockfile_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
     if frozen_lockfile == super::FrozenLockfileMode::Auto
         && !super::workspace_lockfile::exists(&lockfile_path)
     {
         return Ok(());
+    }
+    if force {
+        return Err(super::validation::frozen_force_refusal());
     }
     // A manifest or global config the install can't read fails the install
     // itself, with its own message.
@@ -946,8 +976,18 @@ fn validate_frozen_project_install(
     let Ok(global_config) = crate::commands::config::GlobalConfig::load_checked() else {
         return Ok(());
     };
-    let lockfile = super::workspace_lockfile::read_metadata_shared(&lockfile_path)
-        .map_err(|error| super::validation::unreadable_frozen_lockfile(&lockfile_path, &error))?;
+    let lockfile = match super::workspace_lockfile::read_metadata_shared(&lockfile_path) {
+        Ok(lockfile) => lockfile,
+        Err(error) => {
+            // A lockfile `lpm migrate` wrote says how to recover it, as the
+            // install does.
+            super::LockedIntegrities::detect(project_dir)?;
+            return Err(super::validation::unreadable_frozen_lockfile(
+                &lockfile_path,
+                &error,
+            ));
+        }
+    };
     // The install takes overrides and catalogs from the workspace it finds,
     // as here.
     let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
@@ -1120,6 +1160,43 @@ mod frozen_preflight_tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_standalone_project_is_checked_only_before_its_own_dev_preinstall() {
+        let project = || {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("package.json"),
+                r#"{ "name": "standalone", "version": "1.0.0" }"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join(lpm_lockfile::LOCKFILE_NAME),
+                "not a lockfile",
+            )
+            .unwrap();
+            dir
+        };
+        let preflight = |dev_preinstall_follows| FrozenPreflight {
+            frozen_lockfile: super::super::FrozenLockfileMode::Always,
+            omit_policy: InstallOmitPolicy::default(),
+            force: false,
+            dev_preinstall_follows,
+        };
+
+        // Without a hook in between, the install's own first check reads
+        // the lockfile.
+        let without_hook = project();
+        validate_frozen_member_install(without_hook.path(), preflight(false))
+            .await
+            .unwrap();
+        let with_hook = project();
+        let error = validate_frozen_member_install(with_hook.path(), preflight(true))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Frozen lockfile mismatch"), "{error}");
+    }
+
+    #[tokio::test]
     async fn a_local_install_reads_no_workspace_for_the_frozen_preflight() {
         let _env = crate::test_env::ScopedEnv::update(
             ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "CIRCLECI"].map(|key| (key, None)),
@@ -1144,8 +1221,12 @@ mod frozen_preflight_tests {
         ] {
             validate_frozen_member_install(
                 &dir.path().join("packages/app"),
-                mode,
-                InstallOmitPolicy::default(),
+                FrozenPreflight {
+                    frozen_lockfile: mode,
+                    omit_policy: InstallOmitPolicy::default(),
+                    force: false,
+                    dev_preinstall_follows: false,
+                },
             )
             .await
             .unwrap();
@@ -1194,8 +1275,12 @@ mod frozen_preflight_tests {
             ] {
                 validate_frozen_member_install(
                     &project,
-                    super::super::FrozenLockfileMode::Auto,
-                    InstallOmitPolicy::default(),
+                    FrozenPreflight {
+                        frozen_lockfile: super::super::FrozenLockfileMode::Auto,
+                        omit_policy: InstallOmitPolicy::default(),
+                        force: false,
+                        dev_preinstall_follows: false,
+                    },
                 )
                 .await
                 .unwrap();

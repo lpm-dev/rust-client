@@ -1301,14 +1301,18 @@ async fn async_main(cli: Cli) -> Result<()> {
                     } else {
                         // A frozen install that can't keep lpm.lock fails
                         // before pnpm:devPreinstall, as a recursive one does.
-                        commands::install::validate_frozen_member_install(
-                            &cwd,
-                            frozen_lockfile_mode,
-                            omit_policy,
-                        )
-                        .await?;
                         let root_lifecycle =
                             commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
+                        commands::install::validate_frozen_member_install(
+                            &cwd,
+                            commands::install::FrozenPreflight {
+                                frozen_lockfile: frozen_lockfile_mode,
+                                omit_policy,
+                                force,
+                                dev_preinstall_follows: root_lifecycle.has_dev_preinstall(),
+                            },
+                        )
+                        .await?;
                         root_lifecycle.run_before_install(&cwd, cli.json)?;
                         if root_lifecycle.has_dev_preinstall() {
                             // It may have changed the manifest: check again.
@@ -3207,13 +3211,17 @@ async fn async_main(cli: Cli) -> Result<()> {
             } else {
                 // `lpm ci` never updates lpm.lock: a member it can't keep
                 // fails before pnpm:devPreinstall, as the root's run does.
+                let root_lifecycle = commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
                 commands::install::validate_frozen_member_install(
                     &cwd,
-                    commands::install::FrozenLockfileMode::Always,
-                    omit_policy,
+                    commands::install::FrozenPreflight {
+                        frozen_lockfile: commands::install::FrozenLockfileMode::Always,
+                        omit_policy,
+                        force: false,
+                        dev_preinstall_follows: root_lifecycle.has_dev_preinstall(),
+                    },
                 )
                 .await?;
-                let root_lifecycle = commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
                 root_lifecycle.run_before_install(&cwd, cli.json)?;
                 if root_lifecycle.has_dev_preinstall() {
                     // It may have changed the manifest: check again.
