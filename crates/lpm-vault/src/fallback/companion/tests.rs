@@ -2035,10 +2035,36 @@ fn any_project_protected_readonly_allows_deleted_unprotected_folders_and_orphan_
             "legacy .links pointing at a deleted unprotected folder must not block env pair"
         );
 
-        // Planting ONLY an orphaned `record.brokered` (without marker or `record.protection`)
-        // must fail closed on protection reads, brokered reads, and values writes.
+        // Corrupting `{digest}.links` next to a companion folder that has a
+        // marker must fail closed rather than silently swallowing the parse error.
         let folder = vaults_path(home).join(companion_folder_name(VAULT));
         std::fs::create_dir_all(&folder).expect("ensure companion folder");
+        let plain_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+        let plain_bytes = plain_marker.encode().expect("encode plain marker");
+        with_vault_transaction(|dir| {
+            commit_unchecked(dir, VAULT, vec![write(marker_account(), plain_bytes)])
+        })
+        .expect("seed plain marker");
+        std::fs::write(&links_file, b"{corrupt-links-json").expect("corrupt links file");
+        assert!(
+            any_project_protected_readonly().expect("corrupt links fails closed"),
+            "corrupt .links file must fail closed on any_project_protected_readonly"
+        );
+        std::fs::write(
+            &links_file,
+            br#"{"schemaVersion":1,"folders":["/nonexistent/deleted-repo"]}"#,
+        )
+        .expect("restore legacy links");
+        assert!(
+            !any_project_protected_readonly().expect("restored legacy links"),
+            "restored legacy .links pointing at a deleted unprotected folder must pass"
+        );
+
+        // Planting ONLY an orphaned `record.brokered` (without marker or `record.protection`)
+        // must fail closed on protection reads, brokered reads, and values writes.
         let brokered_file = folder.join(BROKERED_ENTRY);
         std::fs::write(&brokered_file, b"sealed-brokered-orphan").expect("plant orphan brokered");
         assert!(any_project_protected_readonly().expect("orphan brokered detected"));
@@ -2060,5 +2086,105 @@ fn any_project_protected_readonly_allows_deleted_unprotected_folders_and_orphan_
         })
         .expect_err("orphan brokered record must refuse writes");
         assert!(write_err.contains("brokered"), "{write_err}");
+    });
+}
+
+#[test]
+fn try_get_all_environments_with_protection_reports_override_access_when_protected() {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        let project = home.join("protected-report-proj");
+        std::fs::create_dir_all(&project).expect("create project dir");
+        std::fs::write(
+            project.join("lpm.json"),
+            format!(r#"{{"vault":"{VAULT}"}}"#),
+        )
+        .expect("write lpm.json");
+
+        let source = crate::history::Source::new(crate::history::Action::Set);
+        crate::set_env(&project, "default", &[("API_KEY", "secret-val")], &source)
+            .expect("set env");
+
+        // Unprotected read must not report override access.
+        let marker_unprotected = tempfile::tempdir().expect("marker dir");
+        let stored_unprotected = crate::override_marker::reporting_to(
+            vec![marker_unprotected.path().to_path_buf()],
+            || crate::try_get_all_environments_with_protection(&project),
+        )
+        .expect("unprotected read");
+        assert!(!stored_unprotected.protection.is_protected());
+        assert_eq!(
+            std::fs::read_dir(marker_unprotected.path())
+                .expect("read marker dir")
+                .count(),
+            0,
+            "unprotected read must not emit override marker entries"
+        );
+
+        // Enable protection and verify protected read reports HMAC-keyed override access.
+        #[cfg(feature = "internal-test-protected-v1")]
+        {
+            struct AcceptProtectedGuard(Option<std::ffi::OsString>);
+            impl Drop for AcceptProtectedGuard {
+                fn drop(&mut self) {
+                    // SAFETY: guarded by `with_temp_vault_home` global test lock.
+                    unsafe {
+                        match &self.0 {
+                            Some(prev) => {
+                                std::env::set_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1", prev)
+                            }
+                            None => std::env::remove_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1"),
+                        }
+                    }
+                }
+            }
+            let _accept_guard =
+                AcceptProtectedGuard(std::env::var_os("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1"));
+            // SAFETY: guarded by `with_temp_vault_home` global test lock.
+            unsafe {
+                std::env::set_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1", "1");
+            }
+
+            let mut protected_marker = crate::companion::marker::Marker::empty(
+                VAULT,
+                crate::companion::marker::ProjectState::Active,
+            );
+            protected_marker.features.insert(
+                crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+                crate::companion::protection::protected_feature_entry(),
+            );
+            let protection_record = crate::ProtectionRecord::empty(VAULT);
+            let marker_bytes = protected_marker.encode().expect("encode marker");
+            let prot_bytes = protection_record.encode().expect("encode protection");
+            with_vault_transaction(|dir| {
+                commit_unchecked(
+                    dir,
+                    VAULT,
+                    vec![
+                        write(marker_account(), marker_bytes),
+                        write(
+                            crate::companion::protection::protection_account(VAULT),
+                            prot_bytes,
+                        ),
+                    ],
+                )
+            })
+            .expect("seed protection");
+
+            let marker_protected = tempfile::tempdir().expect("marker dir");
+            let stored_protected = crate::override_marker::reporting_to(
+                vec![marker_protected.path().to_path_buf()],
+                || crate::try_get_all_environments_with_protection(&project),
+            )
+            .expect("protected read");
+            assert!(stored_protected.protection.is_protected());
+            assert_eq!(
+                std::fs::read_dir(marker_protected.path())
+                    .expect("read marker dir")
+                    .count(),
+                1,
+                "protected read that loads overrides for taint must report override access"
+            );
+        }
     });
 }

@@ -108,10 +108,13 @@ pub(super) fn change_with_storage(
     super::validate_vault_id(vault_id)?;
     let mut listed = ListedStorage::new(storage);
     let mut plan = plan_listed(&mut listed, vault_id, edits, expect)?;
-    if edits.iter().any(|edit| matches!(edit, Edit::Set { .. }))
-        && crate::companion::protection::is_protected_marker(plan.gate.marker())
-    {
-        let values_access = listed.claimed_access(vault_id)?;
+    if edits.iter().any(|edit| matches!(edit, Edit::Set { .. })) {
+        let values_access = if crate::companion::protection::is_protected_marker(plan.gate.marker())
+        {
+            listed.claimed_access(vault_id)?
+        } else {
+            None
+        };
         let brokered = super::companion_gate::read_keychain_brokered(
             &mut listed,
             plan.gate.marker(),

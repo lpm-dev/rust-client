@@ -1255,6 +1255,39 @@ pub fn env_map_get<'a>(map: &'a HashMap<String, String>, key: &str) -> Option<&'
     }
 }
 
+/// Platform-consistent lookup in a per-environment brokered-key map (exact on
+/// Unix, ASCII case-insensitive on Windows).
+#[inline]
+pub fn brokered_entry_in_map<'a>(
+    map: &'a std::collections::BTreeMap<String, lpm_vault::BrokeredKeyEntry>,
+    key: &str,
+) -> Option<&'a lpm_vault::BrokeredKeyEntry> {
+    if let Some(entry) = map.get(key) {
+        return Some(entry);
+    }
+    if cfg!(windows) {
+        map.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, entry)| entry)
+    } else {
+        None
+    }
+}
+
+/// Platform-consistent lookup of `(environment, key)` in an
+/// [`lpm_vault::EffectiveBrokered`] mirror (exact on Unix, ASCII
+/// case-insensitive on Windows).
+#[inline]
+pub fn brokered_entry_for_platform<'a>(
+    brokered: &'a lpm_vault::EffectiveBrokered,
+    environment: &str,
+    key: &str,
+) -> Result<Option<&'a lpm_vault::BrokeredKeyEntry>, &'a str> {
+    Ok(brokered
+        .environment_entries(environment)?
+        .and_then(|map| brokered_entry_in_map(map, key)))
+}
+
 /// Classifies a full [`lpm_vault::RunEnvironment`] (unfiltered by `vaultEnv`),
 /// using `raw.values_environment` for Vault values, `requested_environment`
 /// for overrides, and `other_env_values` / `other_env_overrides` for
@@ -1409,18 +1442,21 @@ pub fn build_all_environments_pattern_set(
     all: &lpm_vault::AllRunEnvironments,
     schema: Option<&lpm_env::EnvSchema>,
 ) -> Option<Arc<lpm_common::secret_mask::PatternSet>> {
-    build_pattern_set_from_environments(&all.values, Some(&all.overrides), &all.protection, schema)
+    build_pattern_set_from_environments(&all.values, &all.overrides, &all.protection, schema)
 }
 
 /// Builds a masking [`PatternSet`] covering hidden values across `values` and
-/// optional `overrides` under `protection` and `schema`, including transitive
-/// taint propagation for public keys whose values embed a hidden secret.
-pub fn build_pattern_set_from_environments(
+/// `overrides` under `protection` and `schema`, including transitive taint
+/// propagation for public keys whose values embed a hidden secret.
+pub fn build_pattern_set_from_environments<'a, I>(
     values: &lpm_vault::EnvironmentMap,
-    overrides: Option<&HashMap<String, PersonalOverrides>>,
+    overrides: I,
     protection: &lpm_vault::EffectiveProtection,
     schema: Option<&lpm_env::EnvSchema>,
-) -> Option<Arc<lpm_common::secret_mask::PatternSet>> {
+) -> Option<Arc<lpm_common::secret_mask::PatternSet>>
+where
+    I: IntoIterator<Item = (&'a String, &'a PersonalOverrides)>,
+{
     if !protection.is_protected() {
         return None;
     }
@@ -1442,19 +1478,17 @@ pub fn build_pattern_set_from_environments(
             }
         }
     }
-    if let Some(overrides_by_env) = overrides {
-        for (env_name, env_overrides) in overrides_by_env {
-            for (key, value) in &env_overrides.set {
-                let forced = is_forced_secret(key);
-                if forced || !protection.is_key_public(env_name, key) {
-                    inputs.push(if forced {
-                        lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
-                    } else {
-                        lpm_common::secret_mask::SecretInput::value(key, value.as_str())
-                    });
+    for (env_name, env_overrides) in overrides {
+        for (key, value) in &env_overrides.set {
+            let forced = is_forced_secret(key);
+            if forced || !protection.is_key_public(env_name, key) {
+                inputs.push(if forced {
+                    lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
                 } else {
-                    public_candidates.push((key.as_str(), value.as_str()));
-                }
+                    lpm_common::secret_mask::SecretInput::value(key, value.as_str())
+                });
+            } else {
+                public_candidates.push((key.as_str(), value.as_str()));
             }
         }
     }
@@ -1924,36 +1958,47 @@ pub fn read_vault_environments_for_run(
     policy: OverridePolicy,
     environments: impl FnOnce(&[&str]) -> Vec<lpm_env::ResolvedEnv>,
 ) -> Result<Option<Vec<lpm_env::ResolvedEnv>>, String> {
-    crate::env_access::read_vaults(|| {
-        let all = match policy {
-            OverridePolicy::Apply => lpm_vault::try_get_all_run_environments(project_dir)?,
-            OverridePolicy::Exclude => {
-                let (values, protection) =
-                    lpm_vault::try_get_all_environments_excluding_overrides(project_dir)?;
-                lpm_vault::AllRunEnvironments {
-                    values,
-                    protection,
-                    ..lpm_vault::AllRunEnvironments::default()
-                }
-            }
-        };
-        let resolved = environments(&all.environment_names());
-        let values = resolved
-            .iter()
-            .map(|environment| {
-                let mode = resolved_load_mode(environment);
-                let run = all.run_environment(mode);
-                (
-                    crate::env_access::VaultReadKey {
-                        project_dir: project_dir.to_path_buf(),
-                        env_name: mode.map(ToOwned::to_owned),
-                        with_overrides: matches!(policy, OverridePolicy::Apply),
-                    },
-                    Arc::new(run),
-                )
-            })
-            .collect();
-        Ok((resolved, values))
+    crate::env_access::read_vaults(|| match policy {
+        OverridePolicy::Apply => {
+            let all = lpm_vault::try_get_all_run_environments(project_dir)?;
+            let resolved = environments(&all.environment_names());
+            let values = resolved
+                .iter()
+                .map(|environment| {
+                    let mode = resolved_load_mode(environment);
+                    let run = all.run_environment(mode);
+                    (
+                        crate::env_access::VaultReadKey {
+                            project_dir: project_dir.to_path_buf(),
+                            env_name: mode.map(ToOwned::to_owned),
+                            with_overrides: true,
+                        },
+                        Arc::new(run),
+                    )
+                })
+                .collect();
+            Ok((resolved, values))
+        }
+        OverridePolicy::Exclude => {
+            let stored = lpm_vault::try_get_all_environments_with_protection(project_dir)?;
+            let resolved = environments(&stored.environment_names());
+            let values = resolved
+                .iter()
+                .map(|environment| {
+                    let mode = resolved_load_mode(environment);
+                    let run = stored.run_environment_excluding_overrides(mode);
+                    (
+                        crate::env_access::VaultReadKey {
+                            project_dir: project_dir.to_path_buf(),
+                            env_name: mode.map(ToOwned::to_owned),
+                            with_overrides: false,
+                        },
+                        Arc::new(run),
+                    )
+                })
+                .collect();
+            Ok((resolved, values))
+        }
     })
 }
 

@@ -1898,7 +1898,8 @@ fn env_pair_is_not_blocked_when_unprotected_project_folder_is_deleted() {
     std::fs::create_dir_all(&other_dir).unwrap();
     std::fs::write(other_dir.join("package.json"), r#"{"name":"other"}"#).unwrap();
 
-    // Remove the unprotected project's `lpm.json`.
+    // Remove the unprotected project's `lpm.json` and check that modern
+    // `vaultId`-bearing `.links` does not block `env pair`.
     std::fs::remove_file(project.path().join("lpm.json")).unwrap();
 
     // `env pair` without `--yes` must reach confirmation_required (never `env_hidden.weaken_refused`).
@@ -1913,6 +1914,32 @@ fn env_pair_is_not_blocked_when_unprotected_project_folder_is_deleted() {
         err["error_code"],
         lpm_common::ENV_HIDDEN_WEAKEN_REFUSED,
         "deleted unprotected project must never block env pair: {err}"
+    );
+
+    // Also simulate a legacy pre-`vaultId` `.links` file pointing to a deleted
+    // checkout directory: `env pair` must still not be blocked.
+    let vaults_dir = project.home().join(".lpm").join("vaults");
+    for entry in std::fs::read_dir(&vaults_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) == Some("links") {
+            std::fs::write(
+                &path,
+                br#"{"schemaVersion":1,"folders":["/nonexistent/deleted-checkout"]}"#,
+            )
+            .unwrap();
+        }
+    }
+    let legacy_pair_out = lpm(&project)
+        .current_dir(&other_dir)
+        .args(["env", "pair", "ABC123", "--json"])
+        .output()
+        .unwrap();
+    assert!(!legacy_pair_out.status.success());
+    let legacy_err = parse_error_json(&legacy_pair_out);
+    assert_ne!(
+        legacy_err["error_code"],
+        lpm_common::ENV_HIDDEN_WEAKEN_REFUSED,
+        "legacy pre-vaultId .links for deleted unprotected project must not block env pair: {legacy_err}"
     );
 }
 

@@ -383,7 +383,9 @@ pub(super) fn vars_check(
             let characters: Vec<CheckedCharacterWarning> = raw_characters
                 .into_iter()
                 .map(|stored| {
-                    let current_value = composed.vars().get(&stored.key).map_or("", String::as_str);
+                    let current_value =
+                        lpm_runner::dotenv::env_map_get(composed.vars(), &stored.key)
+                            .map_or("", String::as_str);
                     let hidden = composed.is_value_hidden(&stored.key, current_value);
                     CheckedCharacterWarning { stored, hidden }
                 })

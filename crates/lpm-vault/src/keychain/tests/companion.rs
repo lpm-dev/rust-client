@@ -1621,3 +1621,64 @@ fn unprotected_write_authorizes_marker_only_once_with_zero_protection_or_brokere
     assert_eq!(storage.reads.get(&prot_account).copied(), None);
     assert_eq!(storage.reads.get(&brokered_account).copied(), None);
 }
+
+#[test]
+fn unlisted_brokered_record_refuses_keychain_override_set_without_protecting_marker() {
+    let mut storage = storage_with_values();
+    let plain_marker = crate::companion::marker::Marker::empty(
+        VAULT,
+        crate::companion::marker::ProjectState::Active,
+    );
+    storage.values.insert(
+        marker_account(VAULT),
+        String::from_utf8(plain_marker.encode().expect("encode plain marker"))
+            .expect("plain marker utf-8"),
+    );
+    let brokered_account = record_account(crate::companion::protection::BROKERED_KIND, VAULT, None);
+    storage
+        .values
+        .insert(brokered_account.clone(), "orphan-brokered-bytes".to_owned());
+
+    let edits = vec![crate::overrides::Edit::Set {
+        environment: "default".to_owned(),
+        key: "TOKEN".to_owned(),
+        value: zeroize::Zeroizing::new("override-value".to_owned()),
+    }];
+    let _scope = crate::companion::LockScope::enter();
+    let err = crate::keychain::overrides::change_with_storage(
+        &mut storage,
+        VAULT,
+        &edits,
+        crate::overrides::Expect::Nothing,
+    )
+    .expect_err("unlisted brokered record must refuse override Set even with a plain marker");
+    assert!(err.contains("brokered"), "{err}");
+    assert_eq!(
+        storage.reads.get(&brokered_account).copied(),
+        None,
+        "unlisted brokered detection must stay non-interactive without reading the item body"
+    );
+}
+
+#[test]
+fn unprotected_keychain_reads_never_read_protection_or_brokered_bodies() {
+    let mut storage = storage_with_values();
+    let prot_account = record_account(crate::companion::protection::PROTECTION_KIND, VAULT, None);
+    let brokered_account = record_account(crate::companion::protection::BROKERED_KIND, VAULT, None);
+
+    storage.reads.clear();
+    let (_values, protection, brokered) =
+        companion_gate::read_values_excluding_overrides_with_protection(&mut storage, VAULT)
+            .expect("read values excluding overrides");
+    assert!(!protection.is_protected());
+    assert!(!brokered.is_present());
+    assert_eq!(storage.reads.get(&prot_account).copied(), None);
+    assert_eq!(storage.reads.get(&brokered_account).copied(), None);
+
+    storage.reads.clear();
+    let run = companion_gate::read_for_run(&mut storage, VAULT).expect("read for run");
+    assert!(!run.effective_protection(VAULT).is_protected());
+    assert!(!run.brokered().is_present());
+    assert_eq!(storage.reads.get(&prot_account).copied(), None);
+    assert_eq!(storage.reads.get(&brokered_account).copied(), None);
+}

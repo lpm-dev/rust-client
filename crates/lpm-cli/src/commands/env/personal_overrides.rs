@@ -358,7 +358,8 @@ fn list(
     if let Some(selected) = &selected {
         all.retain(|name, _| name == selected);
     }
-    let protected_run = if is_protected_vault {
+    let has_set_overrides = all.values().any(|ov| !ov.set.is_empty());
+    let protected_run = if is_protected_vault && has_set_overrides {
         let mut loaded =
             lpm_vault::try_get_all_run_environments(project_dir).map_err(vault_error)?;
         if !loaded.protection.is_protected() {
@@ -405,7 +406,7 @@ fn list(
             }
         }
     }
-    let is_protected = classifier.is_some();
+    let is_protected = is_protected_vault;
     if json_output {
         let environments: Vec<serde_json::Value> = listed
             .iter()

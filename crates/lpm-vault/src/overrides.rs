@@ -62,6 +62,23 @@ pub(crate) type AllOverrides = (
     bool,
 );
 
+/// Reports a protected-project override read (for taint classification) to any
+/// enclosing task cache marker, HMAC-keyed so raw override digests never leak.
+pub(crate) fn report_protected_overrides_access(
+    vault_id: &str,
+    identity: Option<crate::OverridesIdentity>,
+) -> Result<(), String> {
+    crate::override_marker::report_access_with(|| {
+        match crate::protection_records::get_or_create_cache_hmac_key() {
+            Ok(hmac_key) => crate::override_marker::Access::Overrides {
+                vault_id,
+                overrides: identity.map(|id| id.keyed(&hmac_key)),
+            },
+            Err(_) => crate::override_marker::Access::Uncertain,
+        }
+    })
+}
+
 /// The overrides of the env project `vault_id`, once every `lpm` above this
 /// one knows they were read.
 fn reported(
@@ -70,22 +87,14 @@ fn reported(
     identity: Option<crate::OverridesIdentity>,
     is_protected: bool,
 ) -> Result<BTreeMap<String, PersonalOverrides>, String> {
-    crate::override_marker::report_access_with(|| {
-        if is_protected {
-            match crate::protection_records::get_or_create_cache_hmac_key() {
-                Ok(hmac_key) => crate::override_marker::Access::Overrides {
-                    vault_id,
-                    overrides: identity.map(|id| id.keyed(&hmac_key)),
-                },
-                Err(_) => crate::override_marker::Access::Uncertain,
-            }
-        } else {
-            crate::override_marker::Access::Overrides {
-                vault_id,
-                overrides: identity,
-            }
-        }
-    })?;
+    if is_protected {
+        report_protected_overrides_access(vault_id, identity)?;
+    } else {
+        crate::override_marker::report_access(crate::override_marker::Access::Overrides {
+            vault_id,
+            overrides: identity,
+        })?;
+    }
     Ok(overrides)
 }
 

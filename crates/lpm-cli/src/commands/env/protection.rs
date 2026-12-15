@@ -40,6 +40,11 @@ pub(super) fn oidc_provider_for_registry(
     ))
 }
 
+enum OverridesRef<'a> {
+    HashMap(&'a HashMap<String, PersonalOverrides>),
+    BTreeMap(&'a BTreeMap<String, PersonalOverrides>),
+}
+
 /// Project-wide secret classifier built from a single Vault snapshot and
 /// optional `lpm.json` schema. Always receives both team values and personal
 /// overrides (empty on unprotected projects) so hidden personal overrides
@@ -48,7 +53,7 @@ pub(super) fn oidc_provider_for_registry(
 /// and statically hidden lookups never compile an Aho-Corasick automaton.
 pub(super) struct ProjectEnvClassifier<'a> {
     values: &'a EnvironmentMap,
-    overrides: &'a HashMap<String, PersonalOverrides>,
+    overrides: OverridesRef<'a>,
     protection: &'a EffectiveProtection,
     brokered: &'a EffectiveBrokered,
     schema: Option<&'a EnvSchema>,
@@ -59,7 +64,7 @@ impl<'a> ProjectEnvClassifier<'a> {
     pub(super) fn new(all: &'a AllRunEnvironments, schema: Option<&'a EnvSchema>) -> Self {
         Self {
             values: &all.values,
-            overrides: &all.overrides,
+            overrides: OverridesRef::HashMap(&all.overrides),
             protection: &all.protection,
             brokered: &all.brokered,
             schema,
@@ -73,7 +78,7 @@ impl<'a> ProjectEnvClassifier<'a> {
     ) -> Self {
         Self {
             values: &stored.values,
-            overrides: &stored.overrides,
+            overrides: OverridesRef::BTreeMap(&stored.overrides),
             protection: &stored.protection,
             brokered: &stored.brokered,
             schema,
@@ -97,12 +102,24 @@ impl<'a> ProjectEnvClassifier<'a> {
                 if !matches!(self.protection, EffectiveProtection::Protected(_)) {
                     return None;
                 }
-                lpm_runner::dotenv::build_pattern_set_from_environments(
-                    self.values,
-                    Some(self.overrides),
-                    self.protection,
-                    self.schema,
-                )
+                match self.overrides {
+                    OverridesRef::HashMap(map) => {
+                        lpm_runner::dotenv::build_pattern_set_from_environments(
+                            self.values,
+                            map,
+                            self.protection,
+                            self.schema,
+                        )
+                    }
+                    OverridesRef::BTreeMap(map) => {
+                        lpm_runner::dotenv::build_pattern_set_from_environments(
+                            self.values,
+                            map,
+                            self.protection,
+                            self.schema,
+                        )
+                    }
+                }
             })
             .as_ref()
     }
@@ -110,19 +127,13 @@ impl<'a> ProjectEnvClassifier<'a> {
     /// Whether `(environment, key)` is hidden by policy/schema/brokered status
     /// alone, without inspecting its value for taint.
     pub(super) fn is_statically_hidden(&self, environment: &str, key: &str) -> bool {
-        if !self.is_protected() {
-            return false;
-        }
-        if self.is_fail_closed() {
-            return true;
-        }
-        if !matches!(self.brokered.entry(environment, key), Ok(None)) {
-            return true;
-        }
-        if self.schema.is_some_and(|schema| schema.is_secret(key)) {
-            return true;
-        }
-        !self.protection.is_key_public(environment, key)
+        is_key_statically_hidden(
+            self.protection,
+            self.brokered,
+            self.schema,
+            environment,
+            key,
+        )
     }
 
     /// Whether `(environment, key, value)` is hidden on CLI surfaces.
@@ -138,44 +149,6 @@ impl<'a> ProjectEnvClassifier<'a> {
         }
         self.get_taint_patterns()
             .is_some_and(|patterns| patterns.contains_secret(value.as_bytes()))
-    }
-
-    /// Whether a historical entry for `(environment, key)` may not be revealed.
-    /// Checks both current and pre-rename environment/key names (including
-    /// brokered keys) and taints historical `before`/`after` values against
-    /// current project secrets.
-    pub(super) fn is_history_hidden(
-        &self,
-        environment: &str,
-        renamed_environment_from: Option<&str>,
-        key: &str,
-        renamed_key_from: Option<&str>,
-        before: Option<&str>,
-        after: Option<&str>,
-    ) -> bool {
-        if !self.is_protected() {
-            return false;
-        }
-        if self.is_fail_closed() {
-            return true;
-        }
-        let envs = [Some(environment), renamed_environment_from];
-        let keys = [Some(key), renamed_key_from];
-        for env_name in envs.into_iter().flatten() {
-            for key_name in keys.into_iter().flatten() {
-                if self.is_statically_hidden(env_name, key_name) {
-                    return true;
-                }
-            }
-        }
-        if let Some(patterns) = self.get_taint_patterns() {
-            for value in [before, after].into_iter().flatten() {
-                if patterns.contains_secret(value.as_bytes()) {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     /// Returns `(display_string, is_hidden)` for a Vault or override entry.
@@ -202,7 +175,7 @@ impl<'a> ProjectEnvClassifier<'a> {
         environment: &str,
         key: &str,
     ) -> Result<Option<&'a BrokeredKeyEntry>, &'a str> {
-        self.brokered.entry(environment, key)
+        lpm_runner::dotenv::brokered_entry_for_platform(self.brokered, environment, key)
     }
 
     pub(super) fn brokered_entries(
@@ -241,6 +214,75 @@ impl<'a> ProjectEnvClassifier<'a> {
         }
         hidden
     }
+}
+
+fn is_key_statically_hidden(
+    protection: &EffectiveProtection,
+    brokered: &EffectiveBrokered,
+    schema: Option<&EnvSchema>,
+    environment: &str,
+    key: &str,
+) -> bool {
+    if !protection.is_protected() {
+        return false;
+    }
+    if matches!(protection, EffectiveProtection::FailClosed { .. }) {
+        return true;
+    }
+    if !matches!(
+        lpm_runner::dotenv::brokered_entry_for_platform(brokered, environment, key),
+        Ok(None)
+    ) {
+        return true;
+    }
+    if schema.is_some_and(|schema| schema.is_secret(key)) {
+        return true;
+    }
+    !protection.is_key_public(environment, key)
+}
+
+/// Whether a historical entry for `(environment, key)` may not be revealed,
+/// using a caller-cached [`PatternSet`] so history scans compile taint
+/// patterns at most once per command.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "history classification checks current and pre-rename environment/key pairs and before/after values"
+)]
+pub(super) fn is_history_entry_hidden(
+    protection: &EffectiveProtection,
+    brokered: &EffectiveBrokered,
+    schema: Option<&EnvSchema>,
+    taint_patterns: Option<&PatternSet>,
+    environment: &str,
+    renamed_environment_from: Option<&str>,
+    key: &str,
+    renamed_key_from: Option<&str>,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> bool {
+    if !protection.is_protected() {
+        return false;
+    }
+    if matches!(protection, EffectiveProtection::FailClosed { .. }) {
+        return true;
+    }
+    let envs = [Some(environment), renamed_environment_from];
+    let keys = [Some(key), renamed_key_from];
+    for env_name in envs.into_iter().flatten() {
+        for key_name in keys.into_iter().flatten() {
+            if is_key_statically_hidden(protection, brokered, schema, env_name, key_name) {
+                return true;
+            }
+        }
+    }
+    if let Some(patterns) = taint_patterns {
+        for value in [before, after].into_iter().flatten() {
+            if patterns.contains_secret(value.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Result of filtering and formatting an environment for `env print`,
@@ -308,8 +350,11 @@ pub(super) fn format_protected_env_output(
     };
     let brokered_entry_for_key = |key: &str| {
         requested_brokered
-            .and_then(|map| map.get(key))
-            .or_else(|| fallback_brokered.and_then(|map| map.get(key)))
+            .and_then(|map| lpm_runner::dotenv::brokered_entry_in_map(map, key))
+            .or_else(|| {
+                fallback_brokered
+                    .and_then(|map| lpm_runner::dotenv::brokered_entry_in_map(map, key))
+            })
     };
 
     // Check required schema keys before omitting hidden values so required_when

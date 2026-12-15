@@ -244,8 +244,8 @@ pub(super) fn read_values_excluding_overrides_with_protection(
     let gate = authorize(storage, vault_id, Operation::ReadExcludingOverrides)?;
     let values = read_values(storage, vault_id)?;
     let values_access = values.as_ref().map(|(_, access)| *access);
-    let protection = read_keychain_effective_protection(storage, vault_id, &gate, values_access)?;
-    let brokered = read_keychain_brokered(storage, gate.marker(), vault_id, values_access);
+    let (protection, brokered) =
+        read_keychain_protection_and_brokered(storage, vault_id, &gate, values_access)?;
     let text = values
         .map(|(mut bytes, _)| {
             crate::zeroizing_text(std::mem::take(&mut *bytes))
@@ -295,6 +295,45 @@ pub(super) fn read_effective_protection_only(
         other => other,
     };
     read_keychain_effective_protection(storage, vault_id, &gate, values_access)
+}
+
+fn read_keychain_protection_and_brokered(
+    storage: &mut impl ProjectStorage,
+    vault_id: &str,
+    gate: &ProjectGate,
+    values_access: Option<ClaimedAccess>,
+) -> Result<(crate::EffectiveProtection, crate::EffectiveBrokered), String> {
+    if !crate::companion::protection::is_protected_marker(gate.marker()) {
+        let prot_account = record_account(
+            crate::companion::protection::PROTECTION_KIND,
+            vault_id,
+            None,
+        );
+        let brokered_account =
+            record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
+        let prot_exists = storage.entry_exists_non_interactive(&prot_account);
+        let brokered_exists = storage.entry_exists_non_interactive(&brokered_account);
+        let protection = match (&prot_exists, &brokered_exists) {
+            (Ok(false), Ok(false)) => crate::EffectiveProtection::Unprotected,
+            (Ok(true), _) | (_, Ok(true)) => {
+                crate::companion::protection::evaluate(vault_id, gate, Some(&[]))
+            }
+            (Err(reason), _) | (_, Err(reason)) => crate::EffectiveProtection::FailClosed {
+                reason: reason.clone(),
+            },
+        };
+        let brokered = match brokered_exists {
+            Ok(false) => crate::EffectiveBrokered::None,
+            Ok(true) => crate::EffectiveBrokered::FailClosed {
+                reason: "unlisted brokered record present without a protecting marker".to_owned(),
+            },
+            Err(reason) => crate::EffectiveBrokered::FailClosed { reason },
+        };
+        return Ok((protection, brokered));
+    }
+    let protection = read_keychain_effective_protection(storage, vault_id, gate, values_access)?;
+    let brokered = read_keychain_brokered(storage, gate.marker(), vault_id, values_access);
+    Ok((protection, brokered))
 }
 
 fn read_keychain_effective_protection(
@@ -432,8 +471,8 @@ pub(super) fn read_for_run(
 ) -> Result<RunRead, String> {
     let gate = authorize(storage, vault_id, Operation::ReadApplyingOverrides)?;
     let Some((values, values_access)) = read_values(storage, vault_id)? else {
-        let protection = read_keychain_effective_protection(storage, vault_id, &gate, None)?;
-        let brokered = read_keychain_brokered(storage, gate.marker(), vault_id, None);
+        let (protection, brokered) =
+            read_keychain_protection_and_brokered(storage, vault_id, &gate, None)?;
         return Ok(RunRead {
             values: None,
             gate,
@@ -461,9 +500,8 @@ pub(super) fn read_for_run(
             Some(bytes)
         }
     };
-    let protection =
-        read_keychain_effective_protection(storage, vault_id, &gate, Some(values_access))?;
-    let brokered = read_keychain_brokered(storage, gate.marker(), vault_id, Some(values_access));
+    let (protection, brokered) =
+        read_keychain_protection_and_brokered(storage, vault_id, &gate, Some(values_access))?;
     Ok(RunRead {
         values: Some(values),
         gate,

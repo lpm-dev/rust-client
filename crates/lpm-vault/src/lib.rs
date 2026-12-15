@@ -1111,9 +1111,12 @@ fn try_get_all_environments_excluding_overrides_full(
     };
     validate_explicit_vault_id(&vault_id)?;
     with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
-        let (envs, protection, brokered) =
-            read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
-        Ok((envs.unwrap_or_default(), protection, brokered))
+        let read = read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
+        Ok((
+            read.values.unwrap_or_default(),
+            read.protection,
+            read.brokered,
+        ))
     })
 }
 
@@ -1124,9 +1127,63 @@ fn try_get_all_environments_excluding_overrides_full(
 #[derive(Debug)]
 pub struct StoredEnvironmentsWithProtection {
     pub values: EnvironmentMap,
-    pub overrides: HashMap<String, PersonalOverrides>,
+    pub overrides: std::collections::BTreeMap<String, PersonalOverrides>,
     pub protection: EffectiveProtection,
     pub brokered: EffectiveBrokered,
+}
+
+impl StoredEnvironmentsWithProtection {
+    /// Sorted environment names that have stored team values.
+    pub fn environment_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.values.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Builds a [`RunEnvironment`] for `environment` without applying personal
+    /// overrides to `overrides`, while preserving `values_environment`,
+    /// `other_env_values`, `other_env_overrides` (for cross-layer taint when
+    /// `protection` is `Protected(_)`), `protection`, and `brokered`.
+    pub fn run_environment_excluding_overrides(&self, environment: Option<&str>) -> RunEnvironment {
+        let name = environment.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT);
+        let own = self.values.get(name);
+        let fell_back = environment.is_some()
+            && lpm_env::reads_default_environment(name, own.is_some_and(|own| !own.is_empty()));
+        let (values_environment, selected) = if fell_back {
+            (
+                lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                self.values.get(lpm_env::DEFAULT_ENVIRONMENT),
+            )
+        } else {
+            (name.to_owned(), own)
+        };
+        let other_env_values = if self.protection.is_protected() {
+            self.values
+                .iter()
+                .filter(|(k, _)| k.as_str() != values_environment.as_str())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        } else {
+            EnvironmentMap::new()
+        };
+        let other_env_overrides = if matches!(self.protection, EffectiveProtection::Protected(_)) {
+            self.overrides.clone()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let has_brokered_credentials = self.brokered.is_present();
+        RunEnvironment {
+            values: selected.cloned().unwrap_or_default(),
+            values_environment,
+            overrides: PersonalOverrides::default(),
+            overrides_identity: None,
+            protection: self.protection.clone(),
+            brokered: self.brokered.clone(),
+            has_brokered_credentials,
+            other_env_values,
+            other_env_overrides,
+        }
+    }
 }
 
 /// Reads all team environments together with `EffectiveProtection`,
@@ -1138,30 +1195,41 @@ pub fn try_get_all_environments_with_protection(
     let Some(vault_id) = vault_id::read_vault_id(project_dir) else {
         return Ok(StoredEnvironmentsWithProtection {
             values: EnvironmentMap::new(),
-            overrides: HashMap::new(),
+            overrides: std::collections::BTreeMap::new(),
             protection: EffectiveProtection::Unprotected,
             brokered: EffectiveBrokered::None,
         });
     };
     validate_explicit_vault_id(&vault_id)?;
-    with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
-        let (envs, protection, brokered) =
-            read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
-        let overrides = if matches!(protection, EffectiveProtection::Protected(_)) {
-            overrides::read_all_unlocked(directory, &vault_id)?
-                .0
-                .into_iter()
-                .collect()
-        } else {
-            HashMap::new()
-        };
-        Ok(StoredEnvironmentsWithProtection {
-            values: envs.unwrap_or_default(),
-            overrides,
-            protection,
-            brokered,
-        })
-    })
+    let (stored, overrides_identity) =
+        with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
+            let read = read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
+            let (overrides, overrides_identity) =
+                if matches!(read.protection, EffectiveProtection::Protected(_)) {
+                    let (all_overrides, identity, _) =
+                        read_all_overrides_for_effective_store_unlocked(
+                            directory,
+                            &vault_id,
+                            read.used_file_fallback,
+                        )?;
+                    (all_overrides, Some(identity))
+                } else {
+                    (std::collections::BTreeMap::new(), None)
+                };
+            Ok((
+                StoredEnvironmentsWithProtection {
+                    values: read.values.unwrap_or_default(),
+                    overrides,
+                    protection: read.protection,
+                    brokered: read.brokered,
+                },
+                overrides_identity,
+            ))
+        })?;
+    if let Some(identity) = overrides_identity {
+        overrides::report_protected_overrides_access(&vault_id, identity)?;
+    }
+    Ok(stored)
 }
 
 /// Get a single environment's secrets (with `default` fallback when `env` is
@@ -1212,12 +1280,11 @@ pub fn try_get_run_environment_excluding_overrides(
     } else {
         EnvironmentMap::new()
     };
-    let other_env_overrides: std::collections::BTreeMap<String, PersonalOverrides> =
-        if matches!(protection, EffectiveProtection::Protected(_)) {
-            stored.overrides.into_iter().collect()
-        } else {
-            std::collections::BTreeMap::new()
-        };
+    let other_env_overrides = if matches!(protection, EffectiveProtection::Protected(_)) {
+        stored.overrides
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let has_brokered_credentials = brokered.is_present();
     Ok(RunEnvironment {
         values,
@@ -2343,9 +2410,10 @@ pub fn copy_environment_with_schema_secrets(
 
     with_project_vault_transaction(|directory| {
         let recording = history::scope::begin(&vault_id, history_source);
-        let (raw_envs, protection, _brokered) =
-            read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
-        let mut environments = raw_envs.unwrap_or_default();
+        let read = read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
+        let protection = read.protection;
+        let used_file_fallback = read.used_file_fallback;
+        let mut environments = read.values.unwrap_or_default();
         if environments.get(source).is_none_or(HashMap::is_empty) {
             return Ok(None);
         }
@@ -2379,7 +2447,13 @@ pub fn copy_environment_with_schema_secrets(
                 // and `target`; load overrides only (reusing `environments` and
                 // `protection` already read above) and run multi-pass
                 // fixed-point taint across all environments and overrides.
-                let (overrides, _, _) = overrides::read_all_unlocked(directory, &vault_id)?;
+                let (overrides, overrides_identity, _) =
+                    read_all_overrides_for_effective_store_unlocked(
+                        directory,
+                        &vault_id,
+                        used_file_fallback,
+                    )?;
+                overrides::report_protected_overrides_access(&vault_id, overrides_identity)?;
                 let mut hidden_inputs: Vec<lpm_common::secret_mask::SecretInput> = Vec::new();
                 let mut public_entries: Vec<(&str, &str)> = Vec::new();
                 for (env_name, vals) in &environments {
@@ -2753,26 +2827,49 @@ fn commit_remote_environments_inner(
     })
 }
 
+struct StoredEnvironmentsRead {
+    values: Option<EnvironmentMap>,
+    protection: EffectiveProtection,
+    brokered: EffectiveBrokered,
+    used_file_fallback: bool,
+}
+
+fn read_all_overrides_for_effective_store_unlocked(
+    directory: &storage_transaction::VaultStorageDirectory,
+    vault_id: &str,
+    used_file_fallback: bool,
+) -> Result<overrides::AllOverrides, String> {
+    if used_file_fallback || force_file_vault_backend() {
+        return fallback::companion::read_all_overrides_unlocked(directory, vault_id);
+    }
+    overrides::read_all_unlocked(directory, vault_id)
+}
+
 fn read_all_environments_excluding_overrides_unlocked(
     directory: &storage_transaction::VaultStorageDirectory,
     vault_id: &str,
-) -> Result<
-    (
-        Option<EnvironmentMap>,
-        EffectiveProtection,
-        EffectiveBrokered,
-    ),
-    String,
-> {
+) -> Result<StoredEnvironmentsRead, String> {
     if force_file_vault_backend() {
-        return fallback::read_all_environments_excluding_overrides_unlocked(directory, vault_id);
+        let (values, protection, brokered) =
+            fallback::read_all_environments_excluding_overrides_unlocked(directory, vault_id)?;
+        return Ok(StoredEnvironmentsRead {
+            values,
+            protection,
+            brokered,
+            used_file_fallback: true,
+        });
     }
     #[cfg(target_os = "macos")]
     {
         let (envs, keychain_protection, keychain_brokered) =
             keychain::try_read_all_environments_excluding_overrides_unlocked(vault_id)?;
         if envs.is_some() {
-            return Ok((envs, keychain_protection, keychain_brokered));
+            return Ok(StoredEnvironmentsRead {
+                values: envs,
+                protection: keychain_protection,
+                brokered: keychain_brokered,
+                used_file_fallback: false,
+            });
         }
         let (file_envs, file_protection, file_brokered) =
             fallback::read_all_environments_excluding_overrides_unlocked(directory, vault_id)?;
@@ -2786,11 +2883,23 @@ fn read_all_environments_excluding_overrides_unlocked(
         } else {
             file_brokered
         };
-        Ok((file_envs, protection, brokered))
+        Ok(StoredEnvironmentsRead {
+            values: file_envs,
+            protection,
+            brokered,
+            used_file_fallback: true,
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
-        fallback::read_all_environments_excluding_overrides_unlocked(directory, vault_id)
+        let (values, protection, brokered) =
+            fallback::read_all_environments_excluding_overrides_unlocked(directory, vault_id)?;
+        Ok(StoredEnvironmentsRead {
+            values,
+            protection,
+            brokered,
+            used_file_fallback: true,
+        })
     }
 }
 

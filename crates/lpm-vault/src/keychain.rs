@@ -508,6 +508,16 @@ impl<S: ProjectStorage> ProjectStorage for ListedStorage<'_, S> {
         Ok(claim)
     }
 
+    fn entry_exists_non_interactive(&mut self, account: &str) -> Result<bool, String> {
+        if let Some(claim) = self.claims.get(account) {
+            return Ok(claim.is_some());
+        }
+        if let Some(listing) = &self.listing {
+            return Ok(listing.contains_key(account));
+        }
+        self.storage.entry_exists_non_interactive(account)
+    }
+
     fn probe(&mut self, account: &str, open_accounts: &[&str]) -> ProbeOutcome {
         if let Some(outcome) = self.probes.get(account) {
             return *outcome;

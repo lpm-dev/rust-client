@@ -1095,13 +1095,9 @@ fn read_overrides_record(
     }
 }
 
-/// The personal overrides record, read in the caller's lock after the Apply
-/// gate, with the gate that decides what it means; `None` for a project
-/// without values, which has no overrides: they live beside values, and a
-/// record left without them is never applied.
 /// What a run reads in the caller's lock, after the Apply gate: the values
-/// file's name and content, and the personal overrides record only when
-/// there are values, which overrides need.
+/// file's name and content, the personal overrides record only when there are
+/// values, and the evaluated protection and brokered metadata.
 pub(crate) struct RunRead {
     pub(crate) values: Option<(String, Vec<u8>)>,
     /// The folder the values file is in, which names it in an error.
@@ -1112,12 +1108,12 @@ pub(crate) struct RunRead {
     brokered: crate::EffectiveBrokered,
 }
 
-/// Checks whether ANY project in file storage has secret hiding enabled (or
-/// damaged protection / pending companion transaction — fail closed).
-///
 const PROTECTION_ENTRY: &str = "record.protection";
 const BROKERED_ENTRY: &str = "record.brokered";
 
+/// Checks whether ANY project in file storage has secret hiding enabled (or
+/// damaged protection / pending companion transaction — fail closed).
+///
 /// Strictly read-only: never creates directories, acquires locks, reads project
 /// values, or prompts for approval.
 pub(crate) fn any_project_protected_readonly() -> Result<bool, String> {
@@ -1154,27 +1150,30 @@ pub(crate) fn any_project_protected_readonly() -> Result<bool, String> {
 
         // Recover the vault ID corresponding to `digest` from `{digest}.links`
         // (`vaultId` field first, then linked project folders' `lpm.json`) or
-        // legacy `{vault_id}.enc` stems.
+        // legacy `{vault_id}.enc` stems. Fail closed on a damaged `.links`
+        // file rather than silently ignoring it.
         let mut recovered_vault_id: Option<String> = None;
-        if let Ok(Some(link_info)) =
-            crate::links::read_link_info_for_digest_readonly(&vaults, digest)
-        {
-            if let Some(candidate) = link_info.vault_id
-                && vault_digest(&candidate) == digest
-            {
-                recovered_vault_id = Some(candidate);
-            }
-            if recovered_vault_id.is_none() {
-                for linked_folder in link_info.folders {
-                    if let Some(candidate) =
-                        crate::vault_id::read_vault_id(std::path::Path::new(&linked_folder))
-                        && vault_digest(&candidate) == digest
-                    {
-                        recovered_vault_id = Some(candidate);
-                        break;
+        match crate::links::read_link_info_for_digest_readonly(&vaults, digest) {
+            Ok(Some(link_info)) => {
+                if let Some(candidate) = link_info.vault_id
+                    && vault_digest(&candidate) == digest
+                {
+                    recovered_vault_id = Some(candidate);
+                }
+                if recovered_vault_id.is_none() {
+                    for linked_folder in link_info.folders {
+                        if let Some(candidate) =
+                            crate::vault_id::read_vault_id(std::path::Path::new(&linked_folder))
+                            && vault_digest(&candidate) == digest
+                        {
+                            recovered_vault_id = Some(candidate);
+                            break;
+                        }
                     }
                 }
             }
+            Ok(None) => {}
+            Err(_) => return Ok(true),
         }
         if recovered_vault_id.is_none() {
             let legacy_map = legacy_by_digest.get_or_insert_with(|| {
@@ -1241,9 +1240,11 @@ pub(crate) fn read_protection_and_brokered_unlocked(
 ) -> Result<(crate::EffectiveProtection, crate::EffectiveBrokered), String> {
     let mut companion = FileCompanion::open(directory)?;
     let gate = authorize_with(&mut companion, vault_id, Operation::ReadExcludingOverrides)?;
-    let protection = evaluate_file_protection(&mut companion, vault_id, &gate);
-    let brokered = read_brokered_unlocked(&mut companion, gate.marker(), vault_id);
-    Ok((protection, brokered))
+    Ok(evaluate_file_protection_and_brokered(
+        &mut companion,
+        vault_id,
+        &gate,
+    ))
 }
 
 /// Reads and evaluates `EffectiveProtection` for `vault_id` inside the caller's
@@ -1257,14 +1258,59 @@ pub(crate) fn read_effective_protection_unlocked(
     Ok(evaluate_file_protection(&mut companion, vault_id, &gate))
 }
 
-fn has_unlisted_protection_or_brokered(
+fn unlisted_protection_and_brokered(
     companion: &FileCompanion<'_>,
     vault_id: &str,
-) -> Result<bool, String> {
-    Ok(
-        companion.entry_exists(&crate::companion::protection::protection_account(vault_id))?
-            || companion.entry_exists(&crate::companion::protection::brokered_account(vault_id))?,
-    )
+) -> Result<(bool, bool), String> {
+    let Some(folder) = companion
+        .vaults
+        .open_existing_directory_readonly(&companion_folder_name(vault_id))?
+    else {
+        return Ok((false, false));
+    };
+    let has_protection = folder.entry_exists(PROTECTION_ENTRY)?;
+    let has_brokered = folder.entry_exists(BROKERED_ENTRY)?;
+    Ok((has_protection, has_brokered))
+}
+
+fn evaluate_file_protection_and_brokered(
+    companion: &mut FileCompanion<'_>,
+    vault_id: &str,
+    gate: &ProjectGate,
+) -> (crate::EffectiveProtection, crate::EffectiveBrokered) {
+    if !crate::companion::protection::is_protected_marker(gate.marker()) {
+        return match unlisted_protection_and_brokered(companion, vault_id) {
+            Ok((false, false)) => (
+                crate::EffectiveProtection::Unprotected,
+                crate::EffectiveBrokered::None,
+            ),
+            Ok((has_protection, has_brokered)) => {
+                let protection = if has_protection || has_brokered {
+                    crate::companion::protection::evaluate(vault_id, gate, Some(&[]))
+                } else {
+                    crate::EffectiveProtection::Unprotected
+                };
+                let brokered = if has_brokered {
+                    crate::EffectiveBrokered::FailClosed {
+                        reason: "unlisted brokered record present without a protecting marker"
+                            .to_owned(),
+                    }
+                } else {
+                    crate::EffectiveBrokered::None
+                };
+                (protection, brokered)
+            }
+            Err(reason) => (
+                crate::EffectiveProtection::FailClosed {
+                    reason: reason.clone(),
+                },
+                crate::EffectiveBrokered::FailClosed { reason },
+            ),
+        };
+    }
+    let protection = evaluate_file_protection(companion, vault_id, gate);
+    let brokered = read_brokered_unlocked(companion, gate.marker(), vault_id);
+    (protection, brokered)
 }
 
 fn evaluate_file_protection(
@@ -1273,11 +1319,11 @@ fn evaluate_file_protection(
     gate: &ProjectGate,
 ) -> crate::EffectiveProtection {
     if !crate::companion::protection::is_protected_marker(gate.marker()) {
-        // Also check for an unlisted `protection` or `brokered` record
-        // (marker-loss window) without listing or decrypting the folder.
-        return match has_unlisted_protection_or_brokered(companion, vault_id) {
-            Ok(false) => crate::EffectiveProtection::Unprotected,
-            Ok(true) => crate::companion::protection::evaluate(vault_id, gate, Some(&[])),
+        // Check for an unlisted `protection` or `brokered` record in a single
+        // folder open without listing or decrypting entries.
+        return match unlisted_protection_and_brokered(companion, vault_id) {
+            Ok((false, false)) => crate::EffectiveProtection::Unprotected,
+            Ok(_) => crate::companion::protection::evaluate(vault_id, gate, Some(&[])),
             Err(reason) => crate::EffectiveProtection::FailClosed { reason },
         };
     }
@@ -1460,8 +1506,8 @@ pub(crate) fn read_for_run_unlocked(
         Some(_) => read_overrides_record(&mut companion, vault_id)?,
         None => None,
     };
-    let protection = evaluate_file_protection(&mut companion, vault_id, &gate);
-    let brokered = read_brokered_unlocked(&mut companion, gate.marker(), vault_id);
+    let (protection, brokered) =
+        evaluate_file_protection_and_brokered(&mut companion, vault_id, &gate);
     Ok(RunRead {
         values,
         vaults: companion.vaults,
@@ -1536,8 +1582,11 @@ pub(crate) fn read_all_overrides_unlocked(
         return Ok((std::collections::BTreeMap::new(), None, false));
     }
     let record = read_overrides_record(&mut companion, vault_id)?;
-    let is_protected = crate::companion::protection::is_protected_marker(gate.marker())
-        || has_unlisted_protection_or_brokered(&companion, vault_id)?;
+    let is_protected = crate::companion::protection::is_protected_marker(gate.marker()) || {
+        let (has_protection, has_brokered) =
+            unlisted_protection_and_brokered(&companion, vault_id)?;
+        has_protection || has_brokered
+    };
     let overrides = crate::companion::overrides::evaluate_all(
         &gate,
         vault_id,

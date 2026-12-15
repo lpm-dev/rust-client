@@ -586,21 +586,29 @@ struct LazyHistoryClassifier {
     protection: lpm_vault::EffectiveProtection,
     config: Option<lpm_runner::lpm_json::LpmJsonConfig>,
     loaded: Option<lpm_vault::AllRunEnvironments>,
+    taint_patterns: Option<Option<std::sync::Arc<lpm_common::secret_mask::PatternSet>>>,
 }
 
 impl LazyHistoryClassifier {
-    fn load(project_dir: &std::path::Path) -> Result<Option<Self>, LpmError> {
+    fn load(
+        project_dir: &std::path::Path,
+        preloaded_config: Option<Option<lpm_runner::lpm_json::LpmJsonConfig>>,
+    ) -> Result<Option<Self>, LpmError> {
         let protection = lpm_vault::read_effective_protection(project_dir)
             .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
         if !protection.is_protected() {
             return Ok(None);
         }
-        let config = lpm_runner::lpm_json::read_lpm_json(project_dir)
-            .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+        let config = match preloaded_config {
+            Some(config) => config,
+            None => lpm_runner::lpm_json::read_lpm_json(project_dir)
+                .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?,
+        };
         Ok(Some(Self {
             protection,
             config,
             loaded: None,
+            taint_patterns: None,
         }))
     }
 
@@ -713,14 +721,30 @@ impl LazyHistoryClassifier {
                     true
                 } else {
                     if self.loaded.is_none() {
-                        let all = lpm_vault::try_get_all_run_environments(project_dir)
+                        let mut all = lpm_vault::try_get_all_run_environments(project_dir)
                             .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+                        if !all.protection.is_protected() {
+                            all.protection = lpm_vault::EffectiveProtection::FailClosed {
+                                reason: "protection state changed during history reveal".to_owned(),
+                            };
+                        }
+                        let schema = self.config.as_ref().and_then(|c| c.env_schema.as_ref());
+                        self.taint_patterns = Some(
+                            lpm_runner::dotenv::build_all_environments_pattern_set(&all, schema),
+                        );
                         self.loaded = Some(all);
                     }
                     let all = self.loaded.as_ref().expect("loaded above");
                     let schema = self.config.as_ref().and_then(|c| c.env_schema.as_ref());
-                    let classifier = super::protection::ProjectEnvClassifier::new(all, schema);
-                    classifier.is_history_hidden(
+                    let taint_patterns = self
+                        .taint_patterns
+                        .as_ref()
+                        .and_then(|cached| cached.as_deref());
+                    super::protection::is_history_entry_hidden(
+                        &all.protection,
+                        &all.brokered,
+                        schema,
+                        taint_patterns,
                         &environment.name,
                         renamed_env_from,
                         &change.key,
@@ -752,9 +776,9 @@ fn history_list(
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let environment = canonical_environment(list.environment, project_dir)?;
+    let (environment, config) = super::local::resolve_env_from_flag(list.environment, project_dir)?;
     let mut reveal_guard = if list.reveal {
-        let guard = LazyHistoryClassifier::load(project_dir)?;
+        let guard = LazyHistoryClassifier::load(project_dir, Some(config))?;
         if let Some(guard) = &guard {
             guard.precheck(environment.as_deref(), list.key)?;
         }
@@ -1052,7 +1076,7 @@ fn history_show(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let mut reveal_guard = if reveal {
-        let guard = LazyHistoryClassifier::load(project_dir)?;
+        let guard = LazyHistoryClassifier::load(project_dir, None)?;
         if let Some(guard) = &guard {
             guard.precheck(None, None)?;
         }
