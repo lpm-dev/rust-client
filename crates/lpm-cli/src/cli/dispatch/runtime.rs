@@ -174,9 +174,9 @@ const MAX_BLOCKING_THREADS_LIMIT: usize = 4096;
 ///
 /// `LPM_MAX_BLOCKING_THREADS` wins when it holds an integer from 1 to 4096.
 /// Otherwise the CPU- and memory-based default grows by one thread for each
-/// workspace target an explicit concurrency lets a recursive install run at
-/// once: a target holds a pool thread for as long as its lifecycle scripts
-/// run.
+/// workspace target an explicit concurrency lets a workspace install run at
+/// once, for the commands that run one: a target holds a pool thread for as
+/// long as its lifecycle scripts run.
 fn runtime_max_blocking_threads(
     env_override: Option<&str>,
     explicit_install_targets: usize,
@@ -205,13 +205,53 @@ fn runtime_max_blocking_threads(
 }
 
 /// Workspace targets `--workspace-concurrency` or `LPM_WORKSPACE_CONCURRENCY`
-/// lets a recursive install run at once; none without either.
+/// lets an install run at once, for a command that can install workspace
+/// projects: a project install and the commands that end in one, which can
+/// install the members a project links. Any other command, a global install,
+/// a preview or a run without an install among them, installs no workspace
+/// and reserves no threads for one. Keep this list in step with the callers
+/// of the install pipeline (`run_with_options*` and the recursive install).
 fn explicit_install_targets(command: Option<&Commands>) -> usize {
-    let cli_override = match command {
-        Some(Commands::Install(args)) => args.workspace_concurrency,
-        _ => None,
+    let installs_workspaces = match command {
+        Some(Commands::Install(args)) => !args.global,
+        Some(Commands::Ci(_)) => true,
+        Some(Commands::Dev(args)) => !args.no_install,
+        Some(Commands::Deploy(args)) => !args.dry_run,
+        Some(Commands::Migrate(args)) => !args.no_install && !args.dry_run && !args.rollback,
+        Some(Commands::Upgrade(args)) => !args.dry_run,
+        // npm, pnpm, Yarn or Bun install the dependencies themselves.
+        Some(Commands::Add(args)) => {
+            !args.dry_run
+                && !args.no_install_deps
+                && matches!(
+                    args.pm,
+                    crate::commands::add::PackageManagerChoice::Lpm
+                        | crate::commands::add::PackageManagerChoice::Auto
+                )
+        }
+        Some(Commands::Tidy(args)) => args.fix,
+        Some(Commands::Audit(args)) => match &args.action {
+            Some(crate::commands::audit::AuditCmd::Fix { dry_run }) => !dry_run,
+            Some(_) => false,
+            None => args.fix && !args.dry_run,
+        },
+        Some(Commands::Doctor(args)) => args.action.is_none() && (args.fix || args.yes),
+        _ => false,
     };
-    crate::commands::install::explicit_workspace_install_concurrency(cli_override).unwrap_or(0)
+    if !installs_workspaces {
+        return 0;
+    }
+    let from_environment =
+        crate::commands::install::explicit_workspace_install_concurrency(None).unwrap_or(0);
+    match command {
+        // A recursive install schedules targets by the flag, and the members a
+        // member install links by the environment, so cover both.
+        Some(Commands::Install(args)) => args
+            .workspace_concurrency
+            .map_or(0, std::num::NonZeroUsize::get)
+            .max(from_environment),
+        _ => from_environment,
+    }
 }
 
 /// Keeps the project's `.lpm` and the LPM home, `active`, out of git after
@@ -827,6 +867,7 @@ mod tests {
 
     #[test]
     fn an_explicit_workspace_concurrency_adds_its_install_targets() {
+        let _env = crate::test_env::ScopedEnv::update([("LPM_WORKSPACE_CONCURRENCY", None)]);
         let cli = Cli::try_parse_from([
             "lpm",
             "install",
@@ -836,5 +877,90 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(super::explicit_install_targets(cli.command.as_ref()), 20);
+    }
+
+    fn install_targets_for(argv: &[&str]) -> usize {
+        let cli = Cli::try_parse_from(argv).unwrap_or_else(|error| panic!("{argv:?}: {error}"));
+        super::explicit_install_targets(cli.command.as_ref())
+    }
+
+    #[test]
+    fn environment_workspace_concurrency_adds_threads_for_commands_that_install_workspaces() {
+        let _env = crate::test_env::ScopedEnv::set([(
+            "LPM_WORKSPACE_CONCURRENCY",
+            std::ffi::OsString::from("20"),
+        )]);
+        for argv in [
+            &["lpm", "install"][..],
+            &["lpm", "install", "react"],
+            &["lpm", "ci"],
+            &["lpm", "migrate"],
+            &["lpm", "upgrade"],
+            &["lpm", "tidy", "--fix"],
+            &["lpm", "add", "some-package"],
+            &["lpm", "add", "some-package", "--pm", "auto"],
+            &["lpm", "audit", "--fix"],
+            &["lpm", "doctor", "--fix"],
+            &["lpm", "doctor", "--yes"],
+            &["lpm", "audit", "fix"],
+            &["lpm", "dev"],
+            &["lpm", "deploy", "out", "--filter", "web"],
+        ] {
+            assert_eq!(install_targets_for(argv), 20, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn a_member_install_reserves_threads_for_the_larger_of_the_flag_and_the_environment() {
+        let _env = crate::test_env::ScopedEnv::set([(
+            "LPM_WORKSPACE_CONCURRENCY",
+            std::ffi::OsString::from("20"),
+        )]);
+        assert_eq!(
+            install_targets_for(&["lpm", "install", "--workspace-concurrency", "4"]),
+            20,
+            "the members a member install links are scheduled by the environment"
+        );
+        assert_eq!(
+            install_targets_for(&["lpm", "install", "--workspace-concurrency", "32"]),
+            32
+        );
+    }
+
+    #[test]
+    fn environment_workspace_concurrency_adds_no_threads_for_commands_that_install_no_workspace() {
+        let _env = crate::test_env::ScopedEnv::set([(
+            "LPM_WORKSPACE_CONCURRENCY",
+            std::ffi::OsString::from("20"),
+        )]);
+        for argv in [
+            &["lpm", "install", "--global", "some-package"][..],
+            &["lpm", "migrate", "--no-install"],
+            &["lpm", "migrate", "--dry-run"],
+            &["lpm", "migrate", "--rollback"],
+            &["lpm", "add", "some-package", "--pm", "npm"],
+            &["lpm", "add", "some-package", "--pm", "pnpm"],
+            &["lpm", "add", "some-package", "--pm", "yarn"],
+            &["lpm", "add", "some-package", "--pm", "bun"],
+            &["lpm", "upgrade", "--dry-run"],
+            &["lpm", "tidy"],
+            &["lpm", "add", "some-package", "--dry-run"],
+            &["lpm", "add", "some-package", "--no-install-deps"],
+            &["lpm", "audit"],
+            &["lpm", "audit", "--fix", "--dry-run"],
+            &["lpm", "audit", "fix", "--dry-run"],
+            &["lpm", "audit", "signatures"],
+            &["lpm", "doctor"],
+            &["lpm", "doctor", "--fix", "list"],
+            &["lpm", "dev", "--no-install"],
+            &["lpm", "deploy", "out", "--filter", "web", "--dry-run"],
+            &["lpm", "run", "build"],
+            &["lpm", "test"],
+            &["lpm", "info", "react"],
+            &["lpm", "publish"],
+            &["lpm", "login"],
+        ] {
+            assert_eq!(install_targets_for(argv), 0, "{argv:?}");
+        }
     }
 }
