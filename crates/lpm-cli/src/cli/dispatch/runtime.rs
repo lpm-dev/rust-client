@@ -207,21 +207,42 @@ fn runtime_max_blocking_threads(
 /// Workspace targets `--workspace-concurrency` or `LPM_WORKSPACE_CONCURRENCY`
 /// lets an install run at once, for a command that can install workspace
 /// projects: a project install and the commands that end in one, which can
-/// install the members a project links. Any other command, a global install
-/// among them, installs no workspace and reserves no threads for one.
+/// install the members a project links. Any other command, a global install,
+/// a preview or a run without an install among them, installs no workspace
+/// and reserves no threads for one. Keep this list in step with the callers
+/// of the install pipeline (`run_with_options*` and the recursive install).
 fn explicit_install_targets(command: Option<&Commands>) -> usize {
-    let cli_override = match command {
-        Some(Commands::Install(args)) if !args.global => args.workspace_concurrency,
-        Some(Commands::Ci(_) | Commands::Dev(_) | Commands::Deploy(_)) => None,
-        Some(Commands::Migrate(args)) if !args.no_install && !args.dry_run => None,
-        Some(Commands::Upgrade(args)) if !args.dry_run => None,
-        Some(Commands::Add(args)) if !args.dry_run && !args.no_install_deps => None,
-        Some(Commands::Tidy(args)) if args.fix => None,
-        Some(Commands::Audit(args)) if args.fix => None,
-        Some(Commands::Doctor(args)) if args.fix => None,
-        _ => return 0,
+    let installs_workspaces = match command {
+        Some(Commands::Install(args)) => !args.global,
+        Some(Commands::Ci(_)) => true,
+        Some(Commands::Dev(args)) => !args.no_install,
+        Some(Commands::Deploy(args)) => !args.dry_run,
+        Some(Commands::Migrate(args)) => !args.no_install && !args.dry_run,
+        Some(Commands::Upgrade(args)) => !args.dry_run,
+        Some(Commands::Add(args)) => !args.dry_run && !args.no_install_deps,
+        Some(Commands::Tidy(args)) => args.fix,
+        Some(Commands::Audit(args)) => match &args.action {
+            Some(crate::commands::audit::AuditCmd::Fix { dry_run }) => !dry_run,
+            Some(_) => false,
+            None => args.fix && !args.dry_run,
+        },
+        Some(Commands::Doctor(args)) => args.action.is_none() && (args.fix || args.yes),
+        _ => false,
     };
-    crate::commands::install::explicit_workspace_install_concurrency(cli_override).unwrap_or(0)
+    if !installs_workspaces {
+        return 0;
+    }
+    let from_environment =
+        crate::commands::install::explicit_workspace_install_concurrency(None).unwrap_or(0);
+    match command {
+        // A recursive install schedules targets by the flag, and the members a
+        // member install links by the environment, so cover both.
+        Some(Commands::Install(args)) => args
+            .workspace_concurrency
+            .map_or(0, std::num::NonZeroUsize::get)
+            .max(from_environment),
+        _ => from_environment,
+    }
 }
 
 /// Keeps the project's `.lpm` and the LPM home, `active`, out of git after
@@ -869,11 +890,30 @@ mod tests {
             &["lpm", "add", "some-package"],
             &["lpm", "audit", "--fix"],
             &["lpm", "doctor", "--fix"],
+            &["lpm", "doctor", "--yes"],
+            &["lpm", "audit", "fix"],
             &["lpm", "dev"],
             &["lpm", "deploy", "out", "--filter", "web"],
         ] {
             assert_eq!(install_targets_for(argv), 20, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn a_member_install_reserves_threads_for_the_larger_of_the_flag_and_the_environment() {
+        let _env = crate::test_env::ScopedEnv::set([(
+            "LPM_WORKSPACE_CONCURRENCY",
+            std::ffi::OsString::from("20"),
+        )]);
+        assert_eq!(
+            install_targets_for(&["lpm", "install", "--workspace-concurrency", "4"]),
+            20,
+            "the members a member install links are scheduled by the environment"
+        );
+        assert_eq!(
+            install_targets_for(&["lpm", "install", "--workspace-concurrency", "32"]),
+            32
+        );
     }
 
     #[test]
@@ -891,7 +931,13 @@ mod tests {
             &["lpm", "add", "some-package", "--dry-run"],
             &["lpm", "add", "some-package", "--no-install-deps"],
             &["lpm", "audit"],
+            &["lpm", "audit", "--fix", "--dry-run"],
+            &["lpm", "audit", "fix", "--dry-run"],
+            &["lpm", "audit", "signatures"],
             &["lpm", "doctor"],
+            &["lpm", "doctor", "--fix", "list"],
+            &["lpm", "dev", "--no-install"],
+            &["lpm", "deploy", "out", "--filter", "web", "--dry-run"],
             &["lpm", "run", "build"],
             &["lpm", "test"],
             &["lpm", "info", "react"],
