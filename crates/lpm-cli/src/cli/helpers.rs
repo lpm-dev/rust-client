@@ -716,6 +716,18 @@ pub(super) fn npmrc_project_dir(cwd: &std::path::Path, json_output: bool) -> std
     dir
 }
 
+/// The manifest `lpm install <pkg>` creates in a folder without one.
+const MINIMAL_PACKAGE_JSON: &str = "{\n  \"dependencies\": {}\n}\n";
+
+/// Removes the manifest [`resolve_install_project_dir`] created in `dir`,
+/// unless something changed it since, as another writer could have.
+pub(super) fn remove_created_manifest(dir: &std::path::Path) {
+    let path = dir.join("package.json");
+    if std::fs::read_to_string(&path).is_ok_and(|text| text == MINIMAL_PACKAGE_JSON) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Resolve the directory that the install dispatcher should treat as
 /// the project root for this invocation. Three outcomes:
 ///
@@ -764,7 +776,6 @@ pub(super) fn resolve_install_project_dir(
     // a TOCTOU race with a parallel writer — if someone else won the
     // race, we treat the file as already-present.
     let pkg_json_path = cwd.join("package.json");
-    const MINIMAL_PACKAGE_JSON: &str = "{\n  \"dependencies\": {}\n}\n";
     let created = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -909,6 +920,20 @@ mod tests {
     use crate::provenance_fetch::DriftIgnorePolicy;
     use crate::script_policy_config::ScriptPolicy;
     use clap::Parser;
+
+    #[test]
+    fn a_created_manifest_is_removed_only_while_it_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("package.json");
+        std::fs::write(&path, MINIMAL_PACKAGE_JSON).unwrap();
+        remove_created_manifest(dir.path());
+        assert!(!path.exists());
+
+        // Another writer's manifest stays.
+        std::fs::write(&path, r#"{ "name": "theirs" }"#).unwrap();
+        remove_created_manifest(dir.path());
+        assert!(path.exists());
+    }
 
     fn parse(args: &[&str]) -> Commands {
         Cli::try_parse_from(args)

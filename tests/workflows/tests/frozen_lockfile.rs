@@ -2018,6 +2018,60 @@ fn a_ci_install_of_a_package_in_a_member_of_a_broken_workspace_stops_before_its_
 }
 
 #[test]
+fn a_ci_install_of_a_package_below_a_broken_inner_workspace_stops_before_its_script_policy() {
+    // An unlocked outer workspace whose member `app` declares a workspace of
+    // its own, with two members of the same name. `app/dist` has a lockfile.
+    let project = TempProject::empty(
+        r#"{ "name": "outer", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "app", "version": "1.0.0", "private": true, "workspaces": ["modules/*"] }"#,
+    );
+    project.write_file(
+        "packages/app/modules/a/package.json",
+        r#"{ "name": "dup", "version": "1.0.0" }"#,
+    );
+    project.write_file(
+        "packages/app/modules/b/package.json",
+        r#"{ "name": "dup", "version": "1.0.0" }"#,
+    );
+    project.write_file(
+        "packages/app/dist/package.json",
+        r#"{ "name": "app-dist", "version": "1.0.0" }"#,
+    );
+    project.write_file("packages/app/dist/lpm.lock", "not a lockfile");
+    let files = [
+        "package.json",
+        "packages/app/package.json",
+        "packages/app/dist/package.json",
+        "packages/app/dist/lpm.lock",
+    ];
+    let read = || {
+        files
+            .iter()
+            .map(|path| std::fs::read(project.path().join(path)).ok())
+            .collect::<Vec<_>>()
+    };
+    let before = read();
+
+    let output = lpm(&project)
+        .current_dir(project.path().join("packages/app/dist"))
+        .env("CI", "true")
+        .args(["install", "left-pad", "--yolo"])
+        .args(["--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the install");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("workspace discovery failed") && stderr.contains("dup"),
+        "{stderr}"
+    );
+    assert_eq!(read(), before);
+}
+
+#[test]
 fn a_ci_install_of_a_package_at_a_pnpm_workspace_root_without_a_manifest_leaves_none() {
     let project = TempProject::empty("{}");
     std::fs::remove_file(project.path().join("package.json")).unwrap();

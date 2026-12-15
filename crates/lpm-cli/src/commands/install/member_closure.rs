@@ -837,7 +837,7 @@ pub(crate) fn refuse_package_specs_when_frozen(project_dir: &Path) -> Result<(),
     let frozen = match crate::workspace_discovery_cache::find_workspace_root(project_dir)
         .map_err(workspace_error)?
     {
-        Some(root) => workspace_freezes_package_specs(&root)?,
+        Some(root) => workspace_freezes_package_specs(&root, project_dir)?,
         None => super::workspace_lockfile::exists(&project_dir.join(lpm_lockfile::LOCKFILE_NAME)),
     };
     if frozen {
@@ -849,15 +849,17 @@ pub(crate) fn refuse_package_specs_when_frozen(project_dir: &Path) -> Result<(),
     Ok(())
 }
 
-/// Whether `Auto` freezes, in CI, the installs of the workspace at `root`.
-/// Its own lockfile settles it without reading the members' manifests; a
-/// workspace that fails discovery fails here, as its install would.
-fn workspace_freezes_package_specs(root: &Path) -> Result<bool, LpmError> {
+/// Whether `Auto` freezes, in CI, the installs of the workspace at `root`,
+/// which holds `project_dir`. Its own lockfile settles it without reading
+/// the members' manifests. Otherwise the workspace is discovered from
+/// `project_dir`, as the routing discovers it, and a discovery error there
+/// fails here, before anything is authorized.
+fn workspace_freezes_package_specs(root: &Path, project_dir: &Path) -> Result<bool, LpmError> {
     if let Some(decided) = super::workspace_lockfile::recorded_auto_frozen(root) {
         return Ok(decided);
     }
     let has_lockfile = root.join(lpm_lockfile::LOCKFILE_NAME).is_file()
-        || crate::workspace_discovery_cache::discover_workspace(root)
+        || crate::workspace_discovery_cache::discover_workspace(project_dir)
             .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?
             .is_some_and(|workspace| workspace_has_lockfile(&workspace));
     Ok(super::workspace_lockfile::decide_auto_frozen(

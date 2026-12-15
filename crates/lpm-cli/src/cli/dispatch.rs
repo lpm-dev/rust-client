@@ -28,8 +28,9 @@ use super::helpers::{
     cli_script_policy_override, command_allows_background_update, command_may_exchange_for_reads,
     command_needs_global_state, install_omit_policy_from_cli, maybe_emit_network_fs_warning,
     npmrc_project_dir, package_root_for, print_version_with_notice, project_relative_path,
-    project_root_for, project_root_for_state, resolve_install_project_dir, resolve_tunnel_bearer,
-    should_suppress_update_banner, spawn_background_update_check, tunnel_action_requires_session,
+    project_root_for, project_root_for_state, remove_created_manifest, resolve_install_project_dir,
+    resolve_tunnel_bearer, should_suppress_update_banner, spawn_background_update_check,
+    tunnel_action_requires_session,
 };
 
 pub(crate) fn run() -> Result<()> {
@@ -1039,7 +1040,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 // Refused specs leave behind no manifest that this command
                 // created for them.
                 if created_manifest {
-                    let _ = std::fs::remove_file(cwd.join("package.json"));
+                    remove_created_manifest(&cwd);
                 }
                 return Err(error);
             }
