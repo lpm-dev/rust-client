@@ -955,10 +955,8 @@ impl SecurityFrameworkBackend {
                 Ok(out)
             }
             Err(KeychainStorageError::InteractionNotAllowed) => {
-                if let Some((_vault_id, environments)) =
-                    crate::broker::with_current_operation_scope(|scope| {
-                        (scope.vault_id.clone(), scope.environments.clone())
-                    })
+                if let Some(environments) =
+                    crate::broker::with_current_operation_scope(|scope| scope.environments.clone())
                 {
                     let ops: Vec<crate::broker::TypedKeychainOp> = accounts
                         .iter()

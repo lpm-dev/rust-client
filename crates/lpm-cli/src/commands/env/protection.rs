@@ -57,6 +57,7 @@ pub(super) struct ProjectEnvClassifier<'a> {
     protection: &'a EffectiveProtection,
     brokered: &'a EffectiveBrokered,
     cross_class_tainted_keys: &'a BTreeSet<(String, String)>,
+    cross_class_tainted_index: OnceCell<HashSet<(&'a str, &'a str)>>,
     schema: Option<&'a EnvSchema>,
     taint_patterns: OnceCell<Option<Arc<PatternSet>>>,
 }
@@ -69,6 +70,7 @@ impl<'a> ProjectEnvClassifier<'a> {
             protection: &all.protection,
             brokered: &all.brokered,
             cross_class_tainted_keys: &all.cross_class_tainted_keys,
+            cross_class_tainted_index: OnceCell::new(),
             schema,
             taint_patterns: OnceCell::new(),
         }
@@ -84,6 +86,7 @@ impl<'a> ProjectEnvClassifier<'a> {
             protection: &stored.protection,
             brokered: &stored.brokered,
             cross_class_tainted_keys: &stored.cross_class_tainted_keys,
+            cross_class_tainted_index: OnceCell::new(),
             schema,
             taint_patterns: OnceCell::new(),
         }
@@ -150,12 +153,16 @@ impl<'a> ProjectEnvClassifier<'a> {
         if !self.is_protected() {
             return false;
         }
-        if self
-            .cross_class_tainted_keys
-            .iter()
-            .any(|(env, k)| env == environment && k == key)
-        {
-            return true;
+        if !self.cross_class_tainted_keys.is_empty() {
+            let index = self.cross_class_tainted_index.get_or_init(|| {
+                self.cross_class_tainted_keys
+                    .iter()
+                    .map(|(env, k)| (env.as_str(), k.as_str()))
+                    .collect()
+            });
+            if index.contains(&(environment, key)) {
+                return true;
+            }
         }
         self.get_taint_patterns()
             .is_some_and(|patterns| patterns.contains_secret(value.as_bytes()))

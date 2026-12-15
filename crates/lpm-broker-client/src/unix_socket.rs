@@ -124,9 +124,13 @@ impl BrokerTransport for UnixSocketTransport {
         self.stream.is_some() && self.hello_verified
     }
 
-    fn send_notice_nonblocking(&mut self, notice: &NoticeRequest, client_version: &str) {
+    fn send_notices_nonblocking(&mut self, notices: &[NoticeRequest], client_version: &str) {
+        if notices.is_empty() {
+            return;
+        }
         // Use a dedicated short-timeout connection and verify `hello` before
-        // sending `notice`, never stalling longer than 50 ms on a slow peer.
+        // sending the batch of notices, never stalling longer than 50 ms on a
+        // slow peer.
         let Ok(mut stream) = UnixStream::connect(&self.socket_path) else {
             return;
         };
@@ -145,7 +149,10 @@ impl BrokerTransport for UnixSocketTransport {
         if validate_hello_reply(&hello_resp).is_err() {
             return;
         }
-        if encode_frame(&mut stream, &BrokerWireRequestRef::Notice(notice)).is_ok() {
+        for notice in notices {
+            if encode_frame(&mut stream, &BrokerWireRequestRef::Notice(notice)).is_err() {
+                break;
+            }
             let _ = decode_frame::<BrokerWireResponse>(&mut stream);
         }
     }

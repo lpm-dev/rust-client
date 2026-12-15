@@ -66,10 +66,10 @@ pub trait BrokerTransport: Send {
         false
     }
 
-    /// Sends a fire-and-forget secret-free notice without waiting for a reply.
-    /// Must verify `hello` on any new connection before sending `notice`, and
-    /// must never block a CLI run.
-    fn send_notice_nonblocking(&mut self, notice: &NoticeRequest, client_version: &str);
+    /// Sends one or more fire-and-forget secret-free notices without waiting
+    /// for replies. Must verify `hello` on any new connection before sending
+    /// any notice, and must never block a CLI run.
+    fn send_notices_nonblocking(&mut self, notices: &[NoticeRequest], client_version: &str);
 
     /// Tears down and resets the underlying connection after an interruption.
     fn reset(&mut self);
@@ -95,7 +95,7 @@ impl BrokerTransport for DormantTransport {
         false
     }
 
-    fn send_notice_nonblocking(&mut self, _notice: &NoticeRequest, _client_version: &str) {}
+    fn send_notices_nonblocking(&mut self, _notices: &[NoticeRequest], _client_version: &str) {}
 
     fn reset(&mut self) {}
 }
@@ -299,17 +299,17 @@ impl BrokerClient {
         request: &KeychainBatchRequest,
         scope_ctx: &AccountScopeContext,
     ) -> Result<KeychainBatchResponse, BrokerError> {
-        let hello = self.ensure_hello()?.clone();
+        let capabilities = self.ensure_hello()?.capabilities;
         validate_batch_request(request, scope_ctx).map_err(map_policy_violation)?;
 
-        if !hello.capabilities.keychain_proxy {
+        if !capabilities.keychain_proxy {
             return Err(BrokerError::new(
                 BrokerErrorCode::HelperIncompatible,
                 "LPM Vault helper does not advertise Keychain proxy support",
             ));
         }
         if request.mode == lpm_broker_protocol::RequestMode::LockedScreenCacheOnly
-            && !hello.capabilities.locked_screen_cache
+            && !capabilities.locked_screen_cache
         {
             return Err(BrokerError::default_for(BrokerErrorCode::MacLocked));
         }
@@ -418,8 +418,17 @@ impl BrokerClient {
     /// Sends a secret-free fire-and-forget notice (`ProjectInUse` /
     /// `ProjectChanged`) without blocking the CLI run.
     pub fn send_notice_nonblocking(&mut self, notice: &NoticeRequest) {
+        self.send_notices_nonblocking(std::slice::from_ref(notice));
+    }
+
+    /// Sends a batch of secret-free fire-and-forget notices on a single
+    /// verified connection without blocking the CLI run.
+    pub fn send_notices_nonblocking(&mut self, notices: &[NoticeRequest]) {
+        if notices.is_empty() {
+            return;
+        }
         self.transport
-            .send_notice_nonblocking(notice, &self.client_version);
+            .send_notices_nonblocking(notices, &self.client_version);
     }
 
     fn send_hello_strict(&mut self, timeout: Duration) -> Result<HelloResponse, BrokerError> {
@@ -660,7 +669,10 @@ mod tests {
             }
         }
 
-        fn send_notice_nonblocking(&mut self, notice: &NoticeRequest, client_version: &str) {
+        fn send_notices_nonblocking(&mut self, notices: &[NoticeRequest], client_version: &str) {
+            if notices.is_empty() {
+                return;
+            }
             if !self.is_connection_hello_verified() {
                 let hello = HelloRequest::current(client_version);
                 if self
@@ -670,7 +682,10 @@ mod tests {
                     return;
                 }
             }
-            let _ = self.round_trip(BrokerWireRequestRef::Notice(notice), Duration::from_secs(1));
+            for notice in notices {
+                let _ =
+                    self.round_trip(BrokerWireRequestRef::Notice(notice), Duration::from_secs(1));
+            }
         }
 
         fn reset(&mut self) {

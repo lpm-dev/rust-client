@@ -1443,4 +1443,37 @@ mod tests {
             "pre-flight policy violation must never hit the wire"
         );
     }
+
+    #[test]
+    fn send_notices_nonblocking_delivers_multiple_cold_notices_over_one_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = FakeBrokerAgent::start(
+            dir.path().join("batch-notice.sock"),
+            FakeAgentState::default(),
+        )
+        .unwrap();
+        let mut client = test_client(&agent);
+
+        let notices = vec![
+            NoticeRequest::ProjectInUse {
+                home: test_home(),
+                vault_id: "proj-1".to_owned(),
+                environments: EnvironmentScope::AllProjectEnvironments,
+            },
+            NoticeRequest::ProjectChanged {
+                home: test_home(),
+                vault_id: "proj-1".to_owned(),
+                environments: EnvironmentScope::AllProjectEnvironments,
+            },
+        ];
+        client.send_notices_nonblocking(&notices);
+
+        let state_arc = agent.state();
+        let st = state_arc.lock().unwrap();
+        assert_eq!(st.notices, notices, "both cold notices must be delivered");
+        assert_eq!(
+            st.hello_count, 1,
+            "batched cold notices must share one verified hello handshake"
+        );
+    }
 }

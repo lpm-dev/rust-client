@@ -111,6 +111,7 @@ pub(super) fn change_with_storage(
     let mut plan = plan_listed(&mut listed, vault_id, edits, expect)?;
     let _pin = crate::storage_transaction::enter_vault_lock_pin();
     if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+        super::recover_project_transaction(storage)?;
         listed = ListedStorage::new(storage);
         plan = plan_listed(&mut listed, vault_id, edits, expect)?;
     }

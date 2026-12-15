@@ -1050,6 +1050,7 @@ pub(crate) fn authorize_unlocked(
     let gate = authorize_with(&mut FileCompanion::open(directory)?, vault_id, operation)?;
     if crate::companion::protection::is_protected_marker(gate.marker()) {
         crate::broker::note_vault_protected(vault_id);
+        crate::broker::mark_current_scope_protected();
     }
     Ok(gate)
 }

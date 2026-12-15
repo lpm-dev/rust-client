@@ -2419,6 +2419,10 @@ fn initialize_environments_from_files_inner(
                 if let Some(vault_id) = current_vault_id.as_deref()
                     && storage_transaction::vault_lock_release_generation() != gen_before
                 {
+                    #[cfg(target_os = "macos")]
+                    if !force_file_vault_backend() {
+                        keychain::recover_project_transaction_unlocked()?;
+                    }
                     current_digest = vault_payload_digest_unlocked(directory, vault_id)?;
                 }
                 (current_digest == snapshot.payload_digest).then_some(
@@ -2554,147 +2558,197 @@ pub fn copy_environment_with_schema_secrets(
         .to_string();
 
     with_project_vault_transaction(|directory| {
-        let recording = history::scope::begin(&vault_id, history_source);
-        let read = read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
-        let protection = read.protection;
-        let used_file_fallback = read.used_file_fallback;
-        let mut environments = read.values.unwrap_or_default();
-        if environments.get(source).is_none_or(HashMap::is_empty) {
-            return Ok(None);
-        }
+        broker::with_operation_scope(
+            &vault_id,
+            broker::EnvironmentScope::AllProjectEnvironments,
+            || {
+                let recording = history::scope::begin(&vault_id, history_source);
+                let gen_before = storage_transaction::vault_lock_release_generation();
+                let mut read =
+                    read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
+                let _pin = storage_transaction::enter_vault_lock_pin();
+                if storage_transaction::vault_lock_release_generation() != gen_before {
+                    #[cfg(target_os = "macos")]
+                    if !force_file_vault_backend() {
+                        keychain::recover_project_transaction_unlocked()?;
+                    }
+                    read =
+                        read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
+                }
+                if read.values_projected {
+                    return Err(broker::format_env_broker_error(&broker::BrokerError::new(
+                        broker::BrokerErrorCode::ScopeDenied,
+                        "refusing to copy environments from a projected partial environment view; approve all environment classes in LPM Vault",
+                    )));
+                }
+                let protection = read.protection;
+                let used_file_fallback = read.used_file_fallback;
+                let cross_class_tainted_keys = read.cross_class_tainted_keys;
+                let mut environments = read.values.unwrap_or_default();
+                if environments.get(source).is_none_or(HashMap::is_empty) {
+                    return Ok(None);
+                }
 
-        if protection.is_protected() {
-            // Collect keys that will actually be copied over a target key that
-            // is public in `target`. Under `FailClosed`, `is_key_public` is
-            // always false so this loop never builds a PatternSet or reads
-            // overrides.
-            let existing_target = environments.get(target);
-            let source_map = &environments[source];
-            let mut sorted_keys: Vec<&str> = source_map.keys().map(String::as_str).collect();
-            sorted_keys.sort_unstable();
-            let mut public_candidates: Vec<&str> = Vec::new();
-            for key in sorted_keys {
-                let will_copy =
-                    overwrite || existing_target.is_none_or(|map| !map.contains_key(key));
-                if !will_copy || !protection.is_key_public(target, key) {
-                    continue;
-                }
-                let statically_hidden =
-                    schema_secret_keys.contains(key) || !protection.is_key_public(source, key);
-                if statically_hidden {
-                    return Err(format_copy_over_public_refusal(key, source, target));
-                }
-                public_candidates.push(key);
-            }
-
-            if !public_candidates.is_empty() {
-                // At least one copied key is statically public in both `source`
-                // and `target`; load overrides only (reusing `environments` and
-                // `protection` already read above) and run multi-pass
-                // fixed-point taint across all environments and overrides.
-                let (overrides, overrides_identity, _) =
-                    read_all_overrides_for_effective_store_unlocked(
-                        directory,
-                        &vault_id,
-                        used_file_fallback,
-                    )?;
-                overrides::report_protected_overrides_access_unlocked(
-                    directory,
-                    &vault_id,
-                    overrides_identity,
-                )?;
-                let mut hidden_inputs: Vec<lpm_common::secret_mask::SecretInput> = Vec::new();
-                let mut public_entries: Vec<(&str, &str)> = Vec::new();
-                for (env_name, vals) in &environments {
-                    for (key, value) in vals {
-                        let forced = schema_secret_keys.contains(key);
-                        if forced || !protection.is_key_public(env_name, key) {
-                            hidden_inputs.push(if forced {
-                                lpm_common::secret_mask::SecretInput::forced_value(
-                                    key,
-                                    value.as_str(),
-                                )
-                            } else {
-                                lpm_common::secret_mask::SecretInput::value(key, value.as_str())
-                            });
-                        } else {
-                            public_entries.push((key.as_str(), value.as_str()));
+                if protection.is_protected() {
+                    // Collect keys that will actually be copied over a target key that
+                    // is public in `target`. Under `FailClosed`, `is_key_public` is
+                    // always false so this loop never builds a PatternSet or reads
+                    // overrides.
+                    let existing_target = environments.get(target);
+                    let source_map = &environments[source];
+                    let mut sorted_keys: Vec<&str> =
+                        source_map.keys().map(String::as_str).collect();
+                    sorted_keys.sort_unstable();
+                    let mut public_candidates: Vec<&str> = Vec::new();
+                    for key in sorted_keys {
+                        let will_copy =
+                            overwrite || existing_target.is_none_or(|map| !map.contains_key(key));
+                        if !will_copy || !protection.is_key_public(target, key) {
+                            continue;
                         }
-                    }
-                }
-                for (env_name, ovs) in &overrides {
-                    for (key, value) in &ovs.set {
-                        let forced = schema_secret_keys.contains(key);
-                        if forced || !protection.is_key_public(env_name, key) {
-                            hidden_inputs.push(if forced {
-                                lpm_common::secret_mask::SecretInput::forced_value(
-                                    key,
-                                    value.as_str(),
-                                )
-                            } else {
-                                lpm_common::secret_mask::SecretInput::value(key, value.as_str())
-                            });
-                        } else {
-                            public_entries.push((key.as_str(), value.as_str()));
-                        }
-                    }
-                }
-                if !hidden_inputs.is_empty() {
-                    let mut tainted = vec![false; public_entries.len()];
-                    let mut taint_ps = lpm_common::secret_mask::PatternSet::build(&hidden_inputs);
-                    loop {
-                        let mut added = false;
-                        for (index, (key, value)) in public_entries.iter().enumerate() {
-                            if !tainted[index] && taint_ps.contains_secret(value.as_bytes()) {
-                                tainted[index] = true;
-                                hidden_inputs.push(lpm_common::secret_mask::SecretInput::value(
-                                    *key, *value,
-                                ));
-                                added = true;
-                            }
-                        }
-                        if !added {
-                            break;
-                        }
-                        taint_ps = lpm_common::secret_mask::PatternSet::build(&hidden_inputs);
-                    }
-                    for key in public_candidates {
-                        let value = &source_map[key];
-                        if taint_ps.contains_secret(value.as_bytes()) {
+                        let statically_hidden = schema_secret_keys.contains(key)
+                            || !protection.is_key_public(source, key)
+                            || cross_class_tainted_keys
+                                .iter()
+                                .any(|(env, k)| env == source && k == key);
+                        if statically_hidden {
                             return Err(format_copy_over_public_refusal(key, source, target));
                         }
+                        public_candidates.push(key);
+                    }
+
+                    if !public_candidates.is_empty() {
+                        // At least one copied key is statically public in both `source`
+                        // and `target`; load overrides only (reusing `environments` and
+                        // `protection` already read above) and run multi-pass
+                        // fixed-point taint across all environments and overrides.
+                        let (overrides, overrides_identity, _) =
+                            read_all_overrides_for_effective_store_unlocked(
+                                directory,
+                                &vault_id,
+                                used_file_fallback,
+                            )?;
+                        if broker::take_current_scope_overrides_projection() {
+                            return Err(broker::format_env_broker_error(
+                                &broker::BrokerError::new(
+                                    broker::BrokerErrorCode::ScopeDenied,
+                                    "refusing to copy over public keys with a projected partial personal-overrides view; approve all environment classes in LPM Vault",
+                                ),
+                            ));
+                        }
+                        overrides::report_protected_overrides_access_unlocked(
+                            directory,
+                            &vault_id,
+                            overrides_identity,
+                        )?;
+                        let mut hidden_inputs: Vec<lpm_common::secret_mask::SecretInput> =
+                            Vec::new();
+                        let mut public_entries: Vec<(&str, &str)> = Vec::new();
+                        for (env_name, vals) in &environments {
+                            for (key, value) in vals {
+                                let forced = schema_secret_keys.contains(key);
+                                if forced || !protection.is_key_public(env_name, key) {
+                                    hidden_inputs.push(if forced {
+                                        lpm_common::secret_mask::SecretInput::forced_value(
+                                            key,
+                                            value.as_str(),
+                                        )
+                                    } else {
+                                        lpm_common::secret_mask::SecretInput::value(
+                                            key,
+                                            value.as_str(),
+                                        )
+                                    });
+                                } else {
+                                    public_entries.push((key.as_str(), value.as_str()));
+                                }
+                            }
+                        }
+                        for (env_name, ovs) in &overrides {
+                            for (key, value) in &ovs.set {
+                                let forced = schema_secret_keys.contains(key);
+                                if forced || !protection.is_key_public(env_name, key) {
+                                    hidden_inputs.push(if forced {
+                                        lpm_common::secret_mask::SecretInput::forced_value(
+                                            key,
+                                            value.as_str(),
+                                        )
+                                    } else {
+                                        lpm_common::secret_mask::SecretInput::value(
+                                            key,
+                                            value.as_str(),
+                                        )
+                                    });
+                                } else {
+                                    public_entries.push((key.as_str(), value.as_str()));
+                                }
+                            }
+                        }
+                        if !hidden_inputs.is_empty() {
+                            let mut tainted = vec![false; public_entries.len()];
+                            let mut taint_ps =
+                                lpm_common::secret_mask::PatternSet::build(&hidden_inputs);
+                            loop {
+                                let mut added = false;
+                                for (index, (key, value)) in public_entries.iter().enumerate() {
+                                    if !tainted[index] && taint_ps.contains_secret(value.as_bytes())
+                                    {
+                                        tainted[index] = true;
+                                        hidden_inputs.push(
+                                            lpm_common::secret_mask::SecretInput::value(
+                                                *key, *value,
+                                            ),
+                                        );
+                                        added = true;
+                                    }
+                                }
+                                if !added {
+                                    break;
+                                }
+                                taint_ps =
+                                    lpm_common::secret_mask::PatternSet::build(&hidden_inputs);
+                            }
+                            for key in public_candidates {
+                                let value = &source_map[key];
+                                if taint_ps.contains_secret(value.as_bytes()) {
+                                    return Err(format_copy_over_public_refusal(
+                                        key, source, target,
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
-            }
-        }
 
-        let source_pairs: Vec<(String, String)> = environments[source]
-            .iter()
-            .filter(|(key, _)| {
-                overwrite
-                    || environments
-                        .get(target)
-                        .is_none_or(|map| !map.contains_key(*key))
-            })
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let skipped = environments[source].len() - source_pairs.len();
-        let copied = source_pairs.len();
-        if copied > 0 {
-            let target_secrets = environments.entry(target.to_owned()).or_default();
-            for (key, value) in source_pairs {
-                target_secrets.insert(key, value);
-            }
-            write_all_environments_unlocked(
-                directory,
-                &vault_id,
-                &project_name,
-                &project_path,
-                &environments,
-                &recording,
-            )?;
-        }
-        Ok(Some(EnvironmentCopyResult { copied, skipped }))
+                let source_pairs: Vec<(String, String)> = environments[source]
+                    .iter()
+                    .filter(|(key, _)| {
+                        overwrite
+                            || environments
+                                .get(target)
+                                .is_none_or(|map| !map.contains_key(*key))
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let skipped = environments[source].len() - source_pairs.len();
+                let copied = source_pairs.len();
+                if copied > 0 {
+                    let target_secrets = environments.entry(target.to_owned()).or_default();
+                    for (key, value) in source_pairs {
+                        target_secrets.insert(key, value);
+                    }
+                    write_all_environments_unlocked(
+                        directory,
+                        &vault_id,
+                        &project_name,
+                        &project_path,
+                        &environments,
+                        &recording,
+                    )?;
+                }
+                Ok(Some(EnvironmentCopyResult { copied, skipped }))
+            },
+        )
     })
 }
 
@@ -3115,7 +3169,13 @@ fn read_all_environments_readonly_unlocked(
             #[cfg(target_os = "macos")]
             {
                 let (envs, _) = keychain::try_read_all_environments_with_digest_unlocked(vault_id)?;
-                let _ = broker::take_current_scope_values_projection();
+                let (projected, _) = broker::take_current_scope_values_projection();
+                if projected {
+                    return Err(broker::format_env_broker_error(&broker::BrokerError::new(
+                        broker::BrokerErrorCode::ScopeDenied,
+                        "refusing to return an incomplete environment map from a partial approval window; approve all environment classes in LPM Vault",
+                    )));
+                }
                 Ok(envs)
             }
             #[cfg(not(target_os = "macos"))]
@@ -3161,6 +3221,7 @@ fn read_all_environments_for_write_unlocked(
                 // read, re-read once so callers merge from fresh base state.
                 let pin = storage_transaction::enter_vault_lock_pin();
                 if storage_transaction::vault_lock_release_generation() != gen_before {
+                    keychain::recover_project_transaction_unlocked()?;
                     read = keychain::try_read_all_environments_with_digest_unlocked(vault_id)?;
                 }
                 let (projected, _) = broker::take_current_scope_values_projection();
@@ -3684,7 +3745,7 @@ fn mutate_secrets_env<T>(
         vault_id,
         broker::EnvironmentScope::AllProjectEnvironments,
         || {
-            let result = if force_file_vault_backend() {
+            if force_file_vault_backend() {
                 fallback::mutate_vault_file_env(vault_id, env, operation, source)
             } else {
                 #[cfg(target_os = "macos")]
@@ -3704,19 +3765,7 @@ fn mutate_secrets_env<T>(
                     let _ = (project_name, project_path);
                     fallback::mutate_vault_file_env(vault_id, env, operation, source)
                 }
-            };
-            if result.is_ok() {
-                let is_protected = broker::was_vault_protected_in_scope(vault_id)
-                    || companion::known_gate(vault_id).is_some_and(|gate| {
-                        companion::protection::is_protected_marker(gate.marker())
-                    });
-                broker::notify_project_changed(
-                    vault_id,
-                    broker::EnvironmentScope::AllProjectEnvironments,
-                    is_protected,
-                );
             }
-            result
         },
     )
 }
@@ -3733,7 +3782,7 @@ fn mutate_existing_secrets_env<T>(
         vault_id,
         broker::EnvironmentScope::AllProjectEnvironments,
         || {
-            let result = if force_file_vault_backend() {
+            if force_file_vault_backend() {
                 fallback::mutate_existing_vault_file_env(vault_id, env, operation, source)
             } else {
                 #[cfg(target_os = "macos")]
@@ -3753,19 +3802,7 @@ fn mutate_existing_secrets_env<T>(
                     let _ = (project_name, project_path);
                     fallback::mutate_existing_vault_file_env(vault_id, env, operation, source)
                 }
-            };
-            if matches!(result, Ok(Some(_))) {
-                let is_protected = broker::was_vault_protected_in_scope(vault_id)
-                    || companion::known_gate(vault_id).is_some_and(|gate| {
-                        companion::protection::is_protected_marker(gate.marker())
-                    });
-                broker::notify_project_changed(
-                    vault_id,
-                    broker::EnvironmentScope::AllProjectEnvironments,
-                    is_protected,
-                );
             }
-            result
         },
     )
 }
@@ -3781,7 +3818,7 @@ fn write_all_environments(
         vault_id,
         broker::EnvironmentScope::AllProjectEnvironments,
         || {
-            let result = if force_file_vault_backend() {
+            if force_file_vault_backend() {
                 fallback::write_all_environments(vault_id, environments, source)
             } else {
                 #[cfg(target_os = "macos")]
@@ -3800,19 +3837,7 @@ fn write_all_environments(
                     let _ = (project_name, project_path);
                     fallback::write_all_environments(vault_id, environments, source)
                 }
-            };
-            if result.is_ok() {
-                let is_protected = broker::was_vault_protected_in_scope(vault_id)
-                    || companion::known_gate(vault_id).is_some_and(|gate| {
-                        companion::protection::is_protected_marker(gate.marker())
-                    });
-                broker::notify_project_changed(
-                    vault_id,
-                    broker::EnvironmentScope::AllProjectEnvironments,
-                    is_protected,
-                );
             }
-            result
         },
     )
 }

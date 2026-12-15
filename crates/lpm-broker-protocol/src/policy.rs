@@ -479,9 +479,14 @@ pub fn project_values_blob_for_classes(
         .map_err(|err| format!("invalid values blob JSON for projection: {err}"))?;
     let mut projected_map: BTreeMap<&str, &serde_json::value::RawValue> = BTreeMap::new();
     let mut omitted_any = false;
+    let mut estimated_len: usize = 32;
     for (env_name, raw_vars) in &envelope.environments {
         let class = classify_environment(env_name, sensitive_environments);
         if allowed_classes.contains(&class) {
+            estimated_len = estimated_len
+                .saturating_add(env_name.len())
+                .saturating_add(raw_vars.get().len())
+                .saturating_add(8);
             projected_map.insert(env_name.as_ref(), *raw_vars);
         } else {
             omitted_any = true;
@@ -490,7 +495,7 @@ pub fn project_values_blob_for_classes(
     let out = ProjectedValuesEnvelope {
         environments: projected_map,
     };
-    let mut encoded = Zeroizing::new(Vec::with_capacity(raw_json.len()));
+    let mut encoded = Zeroizing::new(Vec::with_capacity(estimated_len));
     serde_json::to_writer(&mut *encoded, &out)
         .map_err(|err| format!("failed to encode projected values blob: {err}"))?;
     Ok((encoded, omitted_any))
@@ -566,9 +571,14 @@ pub fn project_overrides_record_for_classes(
     }
     let mut projected_map: BTreeMap<&str, &serde_json::value::RawValue> = BTreeMap::new();
     let mut omitted_any = false;
+    let mut estimated_len: usize = 64usize.saturating_add(envelope.vault_id.len());
     for (env_name, raw_env) in &envelope.environments {
         let class = classify_environment(env_name, sensitive_environments);
         if allowed_classes.contains(&class) {
+            estimated_len = estimated_len
+                .saturating_add(env_name.len())
+                .saturating_add(raw_env.get().len())
+                .saturating_add(8);
             projected_map.insert(env_name.as_ref(), *raw_env);
         } else {
             omitted_any = true;
@@ -579,7 +589,7 @@ pub fn project_overrides_record_for_classes(
         vault_id: envelope.vault_id.as_ref(),
         environments: projected_map,
     };
-    let mut encoded = Zeroizing::new(Vec::with_capacity(raw_json.len()));
+    let mut encoded = Zeroizing::new(Vec::with_capacity(estimated_len));
     serde_json::to_writer(&mut *encoded, &out)
         .map_err(|err| format!("failed to encode projected overrides record: {err}"))?;
     Ok((encoded, omitted_any))

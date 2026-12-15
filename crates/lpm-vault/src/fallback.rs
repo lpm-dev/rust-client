@@ -987,6 +987,7 @@ fn commit_environments(
     // The write is durable now, so history records it even if the cleanup
     // after it fails.
     crate::history::scope::committed(recording, environments);
+    crate::broker::notify_project_changed_if_protected_in_scope(vault_id);
     remove_legacy_vault_file(&vaults, vault_id)
 }
 

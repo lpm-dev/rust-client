@@ -750,7 +750,9 @@ pub fn forget(
             crate::broker::EnvironmentScope::AllProjectEnvironments,
             || {
                 crate::authorize_companion(directory, &vault_id, Operation::Write)?;
-                let values = read_values(directory, &vault_id)?;
+                let ((values, _), _pin) =
+                    crate::read_all_environments_for_write_unlocked(directory, &vault_id)?;
+                let values = ZeroizingValues::from(values.unwrap_or_default());
                 with_history_store!(directory, |store| {
                     let mut random = SystemRandom;
                     match marker_history(store, &vault_id)? {
@@ -807,7 +809,16 @@ fn switch(project_dir: &Path, off: bool) -> Result<(), HistoryError> {
             &vault_id,
             crate::broker::EnvironmentScope::AllProjectEnvironments,
             || {
+                let gen_before = crate::storage_transaction::vault_lock_release_generation();
                 crate::authorize_companion(directory, &vault_id, Operation::Write)?;
+                let _pin = crate::storage_transaction::enter_vault_lock_pin();
+                if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+                    #[cfg(target_os = "macos")]
+                    if !crate::force_file_vault_backend() {
+                        crate::keychain::recover_project_transaction_unlocked()?;
+                    }
+                    crate::authorize_companion(directory, &vault_id, Operation::Write)?;
+                }
                 with_history_store!(directory, |store| {
                     let gate = crate::companion::open_project(store, &vault_id)
                         .map_err(HistoryError::Storage)?;

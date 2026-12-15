@@ -841,6 +841,11 @@ fn apply_project_transaction_after_recovery(
     // journal so no other process can observe, discard, or roll forward an
     // in-progress transaction.
     let _journal_pin = crate::storage_transaction::enter_vault_lock_pin();
+    if storage.read(TRANSACTION_MARKER_ACCOUNT)?.is_some() {
+        return Err(
+            "another vault transaction journal is present; refusing to overwrite it".to_owned(),
+        );
+    }
     let mut commit_was_verified = false;
     let result = (|| {
         write_journal(storage, &journal, false)?;
@@ -1147,8 +1152,8 @@ fn discard_preparing_project_transaction(
     storage: &mut impl ProjectStorage,
     journal: &TransactionJournal,
 ) -> Result<(), String> {
-    delete_stages(storage, journal)?;
-    // Verify the journal still belongs to this transaction_id before deleting.
+    // Verify the journal still belongs to this transaction_id before deleting
+    // its stages or marker.
     if let Some(encoded) = storage.read(TRANSACTION_MARKER_ACCOUNT)? {
         let stored: TransactionJournal = serde_json::from_slice(&encoded)
             .map_err(|error| format!("vault transaction marker changed unexpectedly: {error}"))?;
@@ -1159,6 +1164,7 @@ fn discard_preparing_project_transaction(
             );
         }
     }
+    delete_stages(storage, journal)?;
     delete_verified(storage, TRANSACTION_MARKER_ACCOUNT)
 }
 
@@ -2070,6 +2076,7 @@ fn read_mutation_base(
     let mut read = read_environments_with_digest(storage, vault_id)?;
     let pin = crate::storage_transaction::enter_vault_lock_pin();
     if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+        recover_project_transaction(storage)?;
         read = read_environments_with_digest(storage, vault_id)?;
     }
     let (projected, _) = crate::broker::take_current_scope_values_projection();
@@ -2181,6 +2188,7 @@ fn write_all_environments_following_with_storage(
     )?;
     let _pin = crate::storage_transaction::enter_vault_lock_pin();
     if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+        recover_project_transaction(storage)?;
         listed = ListedStorage::new(storage);
         following = overrides::plan_listed(
             &mut listed,
@@ -2319,6 +2327,7 @@ fn write_all_environments_with_storage_after_recovery(
         following,
     )?;
     crate::history::scope::committed(recording, environments);
+    crate::broker::notify_project_changed_if_protected_in_scope(vault_id);
     Ok(())
 }
 
@@ -4953,6 +4962,209 @@ mod tests {
             })
             .expect("vault transaction");
         });
+    }
+
+    #[test]
+    fn read_mutation_base_recovers_foreign_committed_journal_after_lock_release_and_apply_refuses_overwrite()
+     {
+        struct ForeignJournalStorage {
+            inner: MemoryProjectStorage,
+            reads: usize,
+            foreign_journal: Option<(TransactionJournal, String, Vec<u8>)>,
+        }
+
+        impl ProjectStorage for ForeignJournalStorage {
+            fn read(&mut self, account: &str) -> Result<Option<Vec<u8>>, String> {
+                self.inner.read(account)
+            }
+
+            fn read_with_access(
+                &mut self,
+                account: &str,
+            ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String> {
+                if account == "proj-j" {
+                    self.reads += 1;
+                    if self.reads == 1 {
+                        crate::storage_transaction::with_vault_lock_released(|| ())?;
+                        if let Some((journal, stage_acct, stage_bytes)) =
+                            self.foreign_journal.take()
+                        {
+                            self.inner.write_verified(&stage_acct, &stage_bytes)?;
+                            write_journal(&mut self.inner, &journal, false)?;
+                        }
+                    }
+                }
+                self.inner.read_with_access(account)
+            }
+
+            fn write(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
+                self.inner.write(account, value)
+            }
+            fn delete(&mut self, account: &str) -> Result<bool, String> {
+                self.inner.delete(account)
+            }
+            fn accounts_with_access(&mut self) -> Result<Vec<(String, ClaimedAccess)>, String> {
+                self.inner.accounts_with_access()
+            }
+            fn claimed_access(&mut self, account: &str) -> Result<Option<ClaimedAccess>, String> {
+                self.inner.claimed_access(account)
+            }
+            fn probe(&mut self, account: &str, open_accounts: &[&str]) -> ProbeOutcome {
+                self.inner.probe(account, open_accounts)
+            }
+            fn require_approval(
+                &mut self,
+                account: &str,
+                open_accounts: &[&str],
+            ) -> Result<(), String> {
+                self.inner.require_approval(account, open_accounts)
+            }
+        }
+
+        crate::fallback::tests::with_temp_vault_home(|_home| {
+            crate::storage_transaction::with_vault_transaction(|directory| {
+                let mut inner = MemoryProjectStorage::default();
+                inner
+                    .write_verified("proj-j", br#"{"environments":{"default":{"A":"before"}}}"#)
+                    .unwrap();
+                let updated_bytes =
+                    br#"{"environments":{"default":{"A":"before","FROM_B":"rolled_forward"}}}"#
+                        .to_vec();
+                let tx_id = "33333333-3333-4333-8333-333333333333";
+                let stage_acct = format!("{TRANSACTION_STAGE_PREFIX}{tx_id}:0");
+                let make_foreign = || TransactionJournal {
+                    schema_version: TRANSACTION_SCHEMA_VERSION,
+                    transaction_id: tx_id.to_owned(),
+                    state: TransactionState::Committed,
+                    operations: vec![TransactionJournalOperation {
+                        action: "write".to_owned(),
+                        target_account: "proj-j".to_owned(),
+                        staged_account: Some(stage_acct.clone()),
+                        operation_sha256: transaction_operation_sha256(
+                            "write",
+                            "proj-j",
+                            Some(&updated_bytes),
+                        ),
+                    }],
+                };
+                let mut storage = ForeignJournalStorage {
+                    inner,
+                    reads: 0,
+                    foreign_journal: Some((
+                        make_foreign(),
+                        stage_acct.clone(),
+                        updated_bytes.clone(),
+                    )),
+                };
+                crate::broker::with_operation_scope(
+                    "proj-j",
+                    crate::broker::EnvironmentScope::AllProjectEnvironments,
+                    || {
+                        let (envs, _pin) = read_mutation_base(&mut storage, directory, "proj-j")
+                            .expect("foreign committed journal must roll forward before re-read");
+                        assert_eq!(
+                            envs.get("default")
+                                .and_then(|m| m.get("FROM_B"))
+                                .map(String::as_str),
+                            Some("rolled_forward"),
+                            "re-read must observe rolled-forward foreign transaction"
+                        );
+                        assert!(
+                            storage
+                                .inner
+                                .read(TRANSACTION_MARKER_ACCOUNT)
+                                .unwrap()
+                                .is_none(),
+                            "foreign journal must be cleaned up after roll-forward"
+                        );
+                    },
+                );
+
+                // Backstop: apply_project_transaction_after_recovery refuses overwriting
+                // any existing journal.
+                write_journal(&mut storage.inner, &make_foreign(), false).unwrap();
+                let err = apply_project_transaction_after_recovery(
+                    &mut storage.inner,
+                    vec![ProjectStorageMutation::Write {
+                        account: "proj-j".to_owned(),
+                        value: zeroize::Zeroizing::new(br#"{"environments":{}}"#.to_vec()),
+                    }],
+                )
+                .expect_err("must refuse overwriting an existing journal");
+                assert!(err.contains("refusing to overwrite"), "got: {err}");
+                Ok(())
+            })
+            .expect("vault transaction");
+        });
+    }
+
+    #[test]
+    fn read_for_run_surfaces_overrides_only_projection() {
+        struct OverridesOnlyProjectedStorage;
+        impl ProjectStorage for OverridesOnlyProjectedStorage {
+            fn read(&mut self, _account: &str) -> Result<Option<Vec<u8>>, String> {
+                Ok(None)
+            }
+            fn read_with_access(
+                &mut self,
+                account: &str,
+            ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String> {
+                if account == "proj-ov-only" {
+                    crate::broker::note_current_scope_values_projection(false, Vec::new());
+                    Ok(Some((
+                        br#"{"environments":{"default":{"A":"1"}}}"#.to_vec(),
+                        ClaimedAccess::Automatic,
+                    )))
+                } else if account
+                    == lpm_env_companion::account::record_account("overrides", "proj-ov-only", None)
+                {
+                    crate::broker::note_current_scope_overrides_projection(true, Vec::new());
+                    Ok(Some((
+                        br#"{"schemaVersion":2,"vaultId":"proj-ov-only","environments":{"default":{"set":{},"unset":[]}}}"#.to_vec(),
+                        ClaimedAccess::Automatic,
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn write(&mut self, _account: &str, _value: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn accounts_with_access(&mut self) -> Result<Vec<(String, ClaimedAccess)>, String> {
+                Ok(Vec::new())
+            }
+            fn claimed_access(&mut self, _account: &str) -> Result<Option<ClaimedAccess>, String> {
+                Ok(None)
+            }
+            fn probe(&mut self, _account: &str, _open_accounts: &[&str]) -> ProbeOutcome {
+                ProbeOutcome::Absent
+            }
+            fn require_approval(
+                &mut self,
+                _account: &str,
+                _open_accounts: &[&str],
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let _lock = crate::companion::LockScope::enter();
+        crate::broker::with_operation_scope(
+            "proj-ov-only",
+            crate::broker::EnvironmentScope::single("default"),
+            || {
+                let mut storage = OverridesOnlyProjectedStorage;
+                let run_read = companion_gate::read_for_run(&mut storage, "proj-ov-only")
+                    .expect("read_for_run");
+                assert!(
+                    run_read.values_projected,
+                    "overrides-only projection must surface via values_projected"
+                );
+            },
+        );
     }
 
     #[test]

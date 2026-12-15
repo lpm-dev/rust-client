@@ -190,6 +190,9 @@ fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
         "crates/lpm-cli/src/commands/env/schema.rs",
         "crates/lpm-cli/src/commands/env/inventory.rs",
         "crates/lpm-cli/src/commands/env/personal_overrides.rs",
+        "crates/lpm-cli/src/commands/env/push.rs",
+        "crates/lpm-cli/src/commands/env/pull.rs",
+        "crates/lpm-cli/src/commands/env/remote.rs",
     ];
     for rel in cli_env_files {
         let src = std::fs::read_to_string(workspace_root().join(rel)).unwrap();

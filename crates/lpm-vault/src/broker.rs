@@ -475,36 +475,15 @@ pub(crate) enum ForwardOutcome<T> {
 /// Agent while temporarily releasing `.vault-keychain.lock` around the wait
 /// (unless the lock is pinned, e.g. during an active transaction journal).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn execute_typed_batch(
-    scope: &OperationScope,
-    mode: RequestMode,
-    operations: Vec<TypedKeychainOp>,
-    values_require_approval: bool,
-    existing_marker: ExistingMarkerState,
+fn execute_typed_batch(
+    request: &KeychainBatchRequest,
+    scope_ctx: &AccountScopeContext,
+    has_mutation: bool,
 ) -> Result<Result<KeychainBatchResponse, BrokerError>, String> {
-    let has_mutation = operations.iter().any(TypedKeychainOp::is_mutating);
-    let home = match home_scope_for_current_process() {
-        Ok(h) => h,
-        Err(msg) => return Ok(Err(BrokerError::new(BrokerErrorCode::ScopeDenied, msg))),
-    };
-    let request = KeychainBatchRequest {
-        home,
-        vault_id: scope.vault_id.clone(),
-        mode,
-        allowed_stage_accounts: scope.allowed_stage_accounts.clone(),
-        operations,
-    };
-    let scope_ctx = AccountScopeContext {
-        vault_id: scope.vault_id.clone(),
-        values_require_approval,
-        allowed_stage_accounts: scope.allowed_stage_accounts.clone(),
-        existing_marker,
-    };
-
     // Release the home-wide `.vault-keychain.lock` while waiting for the Agent
     // (which may display an approval prompt), then reacquire and revalidate.
     match crate::storage_transaction::with_vault_lock_released(|| {
-        with_broker_client(|client| client.execute_batch(&request, &scope_ctx))
+        with_broker_client(|client| client.execute_batch(request, scope_ctx))
     }) {
         Ok(res) => Ok(res),
         Err(lock_err) => {
@@ -539,6 +518,7 @@ pub(crate) fn try_forward_typed_batch(
         return ForwardOutcome::FallbackDirect;
     };
     let all_read_only = operations.iter().all(|op| !op.is_mutating());
+    let has_mutation = !all_read_only;
     let effective_mode =
         if requested_mode == RequestMode::Normal && all_read_only && scope.locked_screen_active {
             RequestMode::LockedScreenCacheOnly
@@ -582,21 +562,31 @@ pub(crate) fn try_forward_typed_batch(
             })
         })
     });
-    let existing_marker = scope.existing_marker.clone();
 
-    let first_ops = if all_read_only && effective_mode == RequestMode::Normal {
-        Some(operations.clone())
-    } else {
-        None
+    let home = match home_scope_for_current_process() {
+        Ok(h) => h,
+        Err(msg) => {
+            return ForwardOutcome::TerminalError(BrokerError::new(
+                BrokerErrorCode::ScopeDenied,
+                msg,
+            ));
+        }
+    };
+    let mut request = KeychainBatchRequest {
+        home,
+        vault_id: scope.vault_id.clone(),
+        mode: effective_mode,
+        allowed_stage_accounts: scope.allowed_stage_accounts.clone(),
+        operations,
+    };
+    let scope_ctx = AccountScopeContext {
+        vault_id: scope.vault_id,
+        values_require_approval,
+        allowed_stage_accounts: scope.allowed_stage_accounts,
+        existing_marker: scope.existing_marker,
     };
 
-    match execute_typed_batch(
-        &scope,
-        effective_mode,
-        operations,
-        values_require_approval,
-        existing_marker.clone(),
-    ) {
+    match execute_typed_batch(&request, &scope_ctx, has_mutation) {
         Err(lock_err) => ForwardOutcome::LockError(lock_err),
         Ok(Ok(resp)) => {
             if effective_mode == RequestMode::LockedScreenCacheOnly {
@@ -609,14 +599,8 @@ pub(crate) fn try_forward_typed_batch(
                 && err.code == BrokerErrorCode::MacLocked
                 && all_read_only =>
         {
-            let retry_ops = first_ops.expect("cloned above for Normal read-only batch");
-            match execute_typed_batch(
-                &scope,
-                RequestMode::LockedScreenCacheOnly,
-                retry_ops,
-                values_require_approval,
-                existing_marker,
-            ) {
+            request.mode = RequestMode::LockedScreenCacheOnly;
+            match execute_typed_batch(&request, &scope_ctx, false) {
                 Err(lock_err) => ForwardOutcome::LockError(lock_err),
                 Ok(Ok(resp)) => {
                     mark_current_scope_locked_screen_active();
@@ -699,11 +683,21 @@ pub(crate) fn flush_deferred_notices() {
     if queued.is_empty() {
         return;
     }
-    with_broker_client(|client| {
-        for notice in &queued {
-            client.send_notice_nonblocking(notice);
-        }
-    });
+    with_broker_client(|client| client.send_notices_nonblocking(&queued));
+}
+
+/// Emits a `ProjectChanged` notice for `vault_id` if the current lock scope
+/// observed secret protection on it (must be called inside the vault
+/// transaction before `LockScope` and `PROTECTED_VAULTS_IN_SCOPE` are cleared).
+pub(crate) fn notify_project_changed_if_protected_in_scope(vault_id: &str) {
+    let is_protected = was_vault_protected_in_scope(vault_id)
+        || crate::companion::known_gate(vault_id)
+            .is_some_and(|gate| crate::companion::protection::is_protected_marker(gate.marker()));
+    notify_project_changed(
+        vault_id,
+        EnvironmentScope::AllProjectEnvironments,
+        is_protected,
+    );
 }
 
 /// Sends a secret-free, non-blocking `ProjectInUse` notice after a direct read
@@ -852,7 +846,10 @@ mod tests {
                 let state_arc = agent.state();
                 let st = state_arc.lock().unwrap();
                 assert_eq!(st.notices.len(), 2);
-                assert!(st.hello_count >= 2, "notices must verify hello first");
+                assert_eq!(
+                    st.hello_count, 1,
+                    "batched deferred notices must verify hello once and share one connection"
+                );
                 assert!(matches!(
                     &st.notices[0],
                     NoticeRequest::ProjectInUse { vault_id, .. } if vault_id == "proj-prot"
@@ -1241,7 +1238,133 @@ mod tests {
                     )),
                     "env copy must emit ProjectChanged with AllProjectEnvironments"
                 );
+                drop(st);
 
+                // 5. With history turned OFF, direct writes still emit
+                //    `ProjectChanged`, while no-op deletes emit nothing.
+                crate::history::turn_off(&project_dir).expect("turn history off");
+                agent.state().lock().unwrap().notices.clear();
+                crate::set_env(
+                    &project_dir,
+                    "staging",
+                    &[("AFTER_HISTORY_OFF", "secret_val_99999")],
+                    &crate::history::Source::new(crate::history::Action::Set),
+                )
+                .expect("set_env with history off");
+                let after_history_off_set = agent
+                    .state()
+                    .lock()
+                    .unwrap()
+                    .notices
+                    .iter()
+                    .filter(|n| matches!(n, NoticeRequest::ProjectChanged { vault_id: v, .. } if v == &vault_id))
+                    .count();
+                assert!(
+                    after_history_off_set >= 1,
+                    "set_env must emit ProjectChanged even when history is Off"
+                );
+
+                agent.state().lock().unwrap().notices.clear();
+                let deleted = crate::delete_env(
+                    &project_dir,
+                    "staging",
+                    &["NONEXISTENT_KEY_NOOP"],
+                    &crate::history::Source::new(crate::history::Action::Delete),
+                )
+                .expect("no-op delete");
+                assert!(deleted.is_empty());
+                let after_noop_delete = agent
+                    .state()
+                    .lock()
+                    .unwrap()
+                    .notices
+                    .iter()
+                    .filter(|n| matches!(n, NoticeRequest::ProjectChanged { vault_id: v, .. } if v == &vault_id))
+                    .count();
+                assert_eq!(
+                    after_noop_delete, 0,
+                    "no-op delete must not emit ProjectChanged"
+                );
+
+                drop(agent);
+            });
+        }
+
+        #[test]
+        fn projected_dev_only_window_with_upgrade_on_write_still_fails_closed_without_dropping_prod()
+         {
+            crate::fallback::tests::with_temp_vault_home(|home| {
+                let mut state = FakeAgentState::default();
+                state.upgrade_window_on_write = true;
+                let vault_id = "proj-upgrade-rmw";
+                let orig_blob = br#"{"environments":{"default":{"DEV":"1"},"production":{"PROD":"keep-prod-secret"}}}"#.to_vec();
+                state.insert_item(
+                    vault_id,
+                    orig_blob.clone(),
+                    KeychainAccessClass::RequireApproval,
+                );
+                state.approved_classes.insert(
+                    vault_id.to_owned(),
+                    BTreeSet::from([EnvironmentClass::Development]),
+                );
+
+                let sock = home.join("upgrade-rmw.sock");
+                let agent = FakeBrokerAgent::start(sock.clone(), state).unwrap();
+                let _env = EnvVarGuard::set(ACCEPTANCE_BROKER_SOCKET_ENV, sock.as_os_str());
+                reset_broker_client_for_tests();
+
+                with_operation_scope(vault_id, EnvironmentScope::AllProjectEnvironments, || {
+                    // Simulate a read-side call under a dev-only window.
+                    let outcome = try_forward_typed_op(
+                        TypedKeychainOp::ReadData {
+                            account: vault_id.to_owned(),
+                            include_access: true,
+                            environments: EnvironmentScope::AllProjectEnvironments,
+                        },
+                        RequestMode::Normal,
+                        |res| match res {
+                            TypedKeychainResult::Data {
+                                data,
+                                projected,
+                                cross_class_tainted_keys,
+                                ..
+                            } => {
+                                note_current_scope_values_projection(
+                                    projected,
+                                    cross_class_tainted_keys,
+                                );
+                                Ok(data)
+                            }
+                            _ => Err(BrokerError::default_for(
+                                BrokerErrorCode::HelperIncompatible,
+                            )),
+                        },
+                    );
+                    let ForwardOutcome::Served(Some(bytes)) = outcome else {
+                        panic!("expected projected data from fake agent");
+                    };
+                    assert!(
+                        !std::str::from_utf8(&bytes)
+                            .unwrap()
+                            .contains("keep-prod-secret"),
+                        "dev-only window must omit production"
+                    );
+                    let (projected, _) = take_current_scope_values_projection();
+                    assert!(
+                        projected,
+                        "projection flag must be recorded so read-only sync/push/copy fail closed before any upgraded write"
+                    );
+                });
+
+                let state_arc = agent.state();
+                let st = state_arc.lock().unwrap();
+                assert_eq!(st.batch_count, 1);
+                assert_eq!(
+                    st.items.get(vault_id).map(|i| i.data.as_slice()),
+                    Some(orig_blob.as_slice()),
+                    "production environment must remain untouched on the Agent"
+                );
+                drop(st);
                 drop(agent);
             });
         }

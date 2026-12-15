@@ -170,6 +170,7 @@ struct ConnState {
 }
 
 type PendingNoticeSlot = Arc<Mutex<Option<usize>>>;
+const MAX_PENDING_NOTICE_CONNS: usize = 8;
 
 fn close_notice_slot(slot: &PendingNoticeSlot) {
     if let Ok(mut guard) = slot.lock()
@@ -213,7 +214,7 @@ pub(crate) struct MacosXpcTransport {
     conn: Option<XpcConnection>,
     conn_state: Option<Arc<ConnState>>,
     hello_verified: bool,
-    pending_notice: Option<PendingNoticeSlot>,
+    pending_notices: Vec<PendingNoticeSlot>,
 }
 
 // SAFETY: `MacosXpcTransport` synchronizes access through `&mut self`, and both
@@ -231,7 +232,7 @@ impl MacosXpcTransport {
             conn: None,
             conn_state: None,
             hello_verified: false,
-            pending_notice: None,
+            pending_notices: Vec::new(),
         }
     }
 
@@ -337,8 +338,13 @@ impl MacosXpcTransport {
             }
         }
     }
-    fn cancel_pending_notice(&mut self) {
-        if let Some(slot) = self.pending_notice.take() {
+    fn prune_pending_notices(&mut self) {
+        self.pending_notices
+            .retain(|slot| slot.lock().ok().is_some_and(|guard| guard.is_some()));
+    }
+
+    fn cancel_all_pending_notices(&mut self) {
+        for slot in self.pending_notices.drain(..) {
             close_notice_slot(&slot);
         }
     }
@@ -346,7 +352,7 @@ impl MacosXpcTransport {
 
 impl Drop for MacosXpcTransport {
     fn drop(&mut self) {
-        self.cancel_pending_notice();
+        self.cancel_all_pending_notices();
         self.drop_connection();
         if let Some(queue) = self.queue.take() {
             unsafe {
@@ -363,14 +369,13 @@ impl BrokerTransport for MacosXpcTransport {
         timeout: Duration,
     ) -> Result<BrokerWireResponse, TransportError> {
         // Observe any idle interruption or invalidation before sending.
-        if let Some(state) = self.conn_state.as_ref() {
-            if state.interrupted.load(Ordering::Acquire) {
-                self.drop_connection();
-                if !request.is_hello() {
-                    return Err(TransportError::Interrupted);
-                }
-            } else if state.invalidated.load(Ordering::Acquire) {
-                self.drop_connection();
+        if let Some(state) = self.conn_state.as_ref()
+            && (state.interrupted.load(Ordering::Acquire)
+                || state.invalidated.load(Ordering::Acquire))
+        {
+            self.drop_connection();
+            if !request.is_hello() {
+                return Err(TransportError::Interrupted);
             }
         }
 
@@ -511,27 +516,37 @@ impl BrokerTransport for MacosXpcTransport {
         false
     }
 
-    fn send_notice_nonblocking(&mut self, notice: &NoticeRequest, client_version: &str) {
+    fn send_notices_nonblocking(&mut self, notices: &[NoticeRequest], client_version: &str) {
+        if notices.is_empty() {
+            return;
+        }
+
         // Fast path: reuse an already hello-verified connection.
         if self.is_connection_hello_verified()
             && let Some(conn) = self.conn
         {
-            if let Ok(notice_payload) = encode_payload(&BrokerWireRequestRef::Notice(notice)) {
-                unsafe {
-                    send_xpc_payload_no_reply(conn, &notice_payload);
+            for notice in notices {
+                if let Ok(notice_payload) = encode_payload(&BrokerWireRequestRef::Notice(notice)) {
+                    unsafe {
+                        send_xpc_payload_no_reply(conn, &notice_payload);
+                    }
                 }
             }
             return;
         }
 
         // Cold path: verify Agent via preflight + secret-free `hello`
-        // asynchronously before encoding or sending `notice`, so a dormant
+        // asynchronously before encoding or sending any notices, so a dormant
         // helper does zero JSON work and a squatter never receives vault_id /
         // home_digest on an unverified connection.
         if preflight_mach_service().is_err() {
             return;
         }
-        self.cancel_pending_notice();
+        self.prune_pending_notices();
+        if self.pending_notices.len() >= MAX_PENDING_NOTICE_CONNS {
+            let oldest = self.pending_notices.remove(0);
+            close_notice_slot(&oldest);
+        }
         let Ok(queue) = self.ensure_queue() else {
             return;
         };
@@ -539,9 +554,15 @@ impl BrokerTransport for MacosXpcTransport {
         let Ok(hello_payload) = encode_payload(&BrokerWireRequestRef::Hello(&hello)) else {
             return;
         };
-        let Ok(notice_payload) = encode_payload(&BrokerWireRequestRef::Notice(notice)) else {
+        let mut notice_payloads = Vec::with_capacity(notices.len());
+        for notice in notices {
+            if let Ok(payload) = encode_payload(&BrokerWireRequestRef::Notice(notice)) {
+                notice_payloads.push(payload);
+            }
+        }
+        if notice_payloads.is_empty() {
             return;
-        };
+        }
         let Ok((conn, _state)) = Self::create_verified_connection(queue) else {
             return;
         };
@@ -555,23 +576,6 @@ impl BrokerTransport for MacosXpcTransport {
         }
 
         let slot: PendingNoticeSlot = Arc::new(Mutex::new(Some(conn as usize)));
-        self.pending_notice = Some(Arc::clone(&slot));
-
-        // Bound cold-notice connection lifetime at 2 s so a stopped or hung
-        // Agent never leaks an untracked XPC connection.
-        let timeout_slot = Arc::clone(&slot);
-        let timeout_block: RcBlock<dyn Fn()> = RcBlock::new(move || {
-            close_notice_slot(&timeout_slot);
-        });
-        unsafe {
-            let deadline = dispatch_time(DISPATCH_TIME_NOW, NOTICE_TIMEOUT_NS);
-            dispatch_after(
-                deadline,
-                queue,
-                &*timeout_block as *const _ as *const c_void,
-            );
-        }
-
         let reply_slot = Arc::clone(&slot);
         let retained_queue = unsafe { RetainedQueue::retain(queue) };
         let reply_block: RcBlock<dyn Fn(XpcObject)> = RcBlock::new(move |reply: XpcObject| {
@@ -584,22 +588,30 @@ impl BrokerTransport for MacosXpcTransport {
                 && let Ok(guard) = reply_slot.lock()
                 && let Some(conn_addr) = *guard
             {
-                let notice_msg = unsafe { make_xpc_message(&notice_payload) };
-                if !notice_msg.is_null() {
-                    let ack_slot = Arc::clone(&reply_slot);
-                    let ack_block: RcBlock<dyn Fn(XpcObject)> = RcBlock::new(move |_| {
-                        close_notice_slot(&ack_slot);
-                    });
-                    unsafe {
-                        xpc_connection_send_message_with_reply(
-                            conn_addr as XpcConnection,
-                            notice_msg,
-                            retained_queue.0,
-                            &*ack_block as *const _ as *const c_void,
-                        );
-                        xpc_release(notice_msg);
+                let live_conn = conn_addr as XpcConnection;
+                if let Some((last, preceding)) = notice_payloads.split_last() {
+                    for payload in preceding {
+                        unsafe {
+                            send_xpc_payload_no_reply(live_conn, payload);
+                        }
                     }
-                    close_now = false;
+                    let notice_msg = unsafe { make_xpc_message(last) };
+                    if !notice_msg.is_null() {
+                        let ack_slot = Arc::clone(&reply_slot);
+                        let ack_block: RcBlock<dyn Fn(XpcObject)> = RcBlock::new(move |_| {
+                            close_notice_slot(&ack_slot);
+                        });
+                        unsafe {
+                            xpc_connection_send_message_with_reply(
+                                live_conn,
+                                notice_msg,
+                                retained_queue.0,
+                                &*ack_block as *const _ as *const c_void,
+                            );
+                            xpc_release(notice_msg);
+                        }
+                        close_now = false;
+                    }
                 }
             }
             if close_now {
@@ -607,14 +619,49 @@ impl BrokerTransport for MacosXpcTransport {
             }
         });
 
-        unsafe {
-            xpc_connection_send_message_with_reply(
-                conn,
-                hello_msg,
-                queue,
-                &*reply_block as *const _ as *const c_void,
-            );
-            xpc_release(hello_msg);
+        // Send `hello_msg` while holding `slot.lock()` and BEFORE arming the
+        // 2 s timeout or registering in `self.pending_notices`, so neither
+        // `reply_block` nor `timeout_block` nor `Drop` can release `conn`
+        // while this send is in progress.
+        let still_active = {
+            let guard = slot.lock();
+            if let Ok(guard) = guard
+                && let Some(conn_addr) = *guard
+            {
+                unsafe {
+                    xpc_connection_send_message_with_reply(
+                        conn_addr as XpcConnection,
+                        hello_msg,
+                        queue,
+                        &*reply_block as *const _ as *const c_void,
+                    );
+                    xpc_release(hello_msg);
+                }
+                true
+            } else {
+                unsafe {
+                    xpc_release(hello_msg);
+                }
+                false
+            }
+        };
+
+        if still_active {
+            // Bound cold-notice connection lifetime at 2 s so a stopped or hung
+            // Agent never leaks an untracked XPC connection.
+            let timeout_slot = Arc::clone(&slot);
+            let timeout_block: RcBlock<dyn Fn()> = RcBlock::new(move || {
+                close_notice_slot(&timeout_slot);
+            });
+            unsafe {
+                let deadline = dispatch_time(DISPATCH_TIME_NOW, NOTICE_TIMEOUT_NS);
+                dispatch_after(
+                    deadline,
+                    queue,
+                    &*timeout_block as *const _ as *const c_void,
+                );
+            }
+            self.pending_notices.push(slot);
         }
     }
 

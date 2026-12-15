@@ -791,12 +791,26 @@ impl BoundedZeroizingWriter {
 
 impl Write for BoundedZeroizingWriter {
     fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
-        if self.buf.len().saturating_add(chunk.len()) > self.limit {
+        let needed = self.buf.len().saturating_add(chunk.len());
+        if needed > self.limit {
             self.exceeded = true;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
                 "broker message exceeds limit",
             ));
+        }
+        // Grow via a fresh Zeroizing buffer so dropping the previous buffer
+        // explicitly wipes any secret bytes already written before freeing.
+        if needed > self.buf.capacity() {
+            let grown = self
+                .buf
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .min(self.limit);
+            let mut next = Zeroizing::new(Vec::with_capacity(grown));
+            next.extend_from_slice(&self.buf);
+            self.buf = next;
         }
         self.buf.extend_from_slice(chunk);
         Ok(chunk.len())
@@ -836,20 +850,39 @@ impl BrokerWireRequestRef<'_> {
         match self {
             Self::Hello(_) | Self::Notice(_) => 512,
             Self::KeychainBatch(batch) => {
-                let data_bytes: usize = batch
+                let stages_bytes: usize = batch
+                    .allowed_stage_accounts
+                    .iter()
+                    .map(|s| s.len().saturating_add(4))
+                    .sum();
+                let ops_bytes: usize = batch
                     .operations
                     .iter()
-                    .map(|op| match op {
-                        TypedKeychainOp::Update { data, .. }
-                        | TypedKeychainOp::Add { data, .. } => {
-                            data.len().div_ceil(3).saturating_mul(4)
-                        }
-                        _ => 0,
+                    .map(|op| {
+                        let acct_len = op.account().map_or(0, str::len);
+                        let env_len: usize = match op.environments() {
+                            EnvironmentScope::AllProjectEnvironments => 64,
+                            EnvironmentScope::Named(names) => 48usize.saturating_add(
+                                names.iter().map(|name| name.len().saturating_add(4)).sum(),
+                            ),
+                        };
+                        let data_len = match op {
+                            TypedKeychainOp::Update { data, .. }
+                            | TypedKeychainOp::Add { data, .. } => {
+                                data.len().div_ceil(3).saturating_mul(4)
+                            }
+                            _ => 0,
+                        };
+                        256usize
+                            .saturating_add(acct_len)
+                            .saturating_add(env_len)
+                            .saturating_add(data_len)
                     })
                     .sum();
                 512usize
-                    .saturating_add(batch.operations.len().saturating_mul(256))
-                    .saturating_add(data_bytes)
+                    .saturating_add(batch.vault_id.len())
+                    .saturating_add(stages_bytes)
+                    .saturating_add(ops_bytes)
             }
         }
     }
@@ -1155,5 +1188,36 @@ mod tests {
             credential_scope: Some("fedcba9876543210".to_owned()),
         };
         assert!(mismatched.validate().is_err());
+    }
+
+    #[test]
+    fn estimated_encoded_bytes_avoids_reallocation_with_max_named_environments() {
+        let names: Vec<String> = (0..MAX_ENVIRONMENTS_PER_REQUEST)
+            .map(|i| format!("environment-name-with-long-suffix-{i:03}"))
+            .collect();
+        let req = KeychainBatchRequest {
+            home: HomeScope {
+                home_digest: "a".repeat(64),
+                credential_scope: Some("a".repeat(16)),
+            },
+            vault_id: "proj-1".to_owned(),
+            mode: RequestMode::Normal,
+            allowed_stage_accounts: Vec::new(),
+            operations: vec![TypedKeychainOp::Update {
+                operation_id: OperationId::new("op-many-envs").unwrap(),
+                account: "proj-1".to_owned(),
+                data: Zeroizing::new(vec![b's'; 4096]),
+                access: WriteAccessIntent::RequireApproval,
+                environments: EnvironmentScope::Named(names),
+            }],
+        };
+        let wire = BrokerWireRequestRef::KeychainBatch(&req);
+        let est = wire.estimated_encoded_bytes();
+        let encoded = encode_payload_with_capacity(&wire, est).expect("encode");
+        assert_eq!(
+            encoded.capacity(),
+            est.min(MAX_MESSAGE_BYTES),
+            "estimated capacity must avoid reallocating secret buffers"
+        );
     }
 }

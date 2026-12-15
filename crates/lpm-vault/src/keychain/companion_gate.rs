@@ -702,6 +702,8 @@ pub(super) fn read_for_run(
     };
     let (values_projected, cross_class_tainted_keys) =
         crate::broker::take_current_scope_values_projection();
+    let values_projected =
+        values_projected || crate::broker::take_current_scope_overrides_projection();
 
     let values = match values_raw {
         None => None,
