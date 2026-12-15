@@ -3,6 +3,7 @@
 //! workspace dependency) gets that copy refreshed from the member's files,
 //! as pnpm's setting of the same name does.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -255,27 +256,50 @@ impl InjectedCopyRefresh {
             })
             .filter(|(_, _, sources)| !sources.is_empty())
             .collect();
+        // Indexes, so each member costs its own folders and copies, not a
+        // scan of the workspace.
+        let mut name_of: HashMap<PathBuf, Option<&String>> = HashMap::with_capacity(projects.len());
+        for (dir, name) in projects {
+            name_of.entry(canonicalize(dir)).or_insert(name.as_ref());
+        }
+        let mut folders_of: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
+        for (folder, package_dir) in &folders {
+            folders_of
+                .entry(package_dir.as_path())
+                .or_default()
+                .push(folder.clone());
+        }
+        let mut consumers_of: HashMap<&Path, Vec<usize>> = HashMap::new();
+        for (index, (_, _, sources)) in candidates.iter().enumerate() {
+            for source in sources {
+                consumers_of
+                    .entry(source.as_path())
+                    .or_default()
+                    .push(index);
+            }
+        }
         members
             .into_iter()
             .filter_map(|(member_dir, script)| {
                 let member = canonicalize(&member_dir);
-                let member_name = projects
+                let member_name = (*name_of.get(&member)?)?.clone();
+                let member_folders = folders_of
+                    .get(member.as_path())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut copying: Vec<usize> = member_folders
                     .iter()
-                    .find(|(dir, _)| canonicalize(dir) == member)?
-                    .1
-                    .clone()?;
-                let member_folders: Vec<PathBuf> = folders
-                    .iter()
-                    .filter(|(_, package_dir)| **package_dir == member)
-                    .map(|(folder, _)| folder.clone())
+                    .filter_map(|folder| consumers_of.get(folder.as_path()))
+                    .flatten()
+                    .copied()
+                    .filter(|&index| candidates[index].0 != member)
                     .collect();
-                let consumers: Vec<Consumer> = candidates
-                    .iter()
-                    .filter(|(dir, _, sources)| {
-                        *dir != member
-                            && sources.iter().any(|source| member_folders.contains(source))
-                    })
-                    .map(|(_, consumer, _)| consumer.clone())
+                // In the order the workspace lists the consumers, each once.
+                copying.sort_unstable();
+                copying.dedup();
+                let consumers: Vec<Consumer> = copying
+                    .into_iter()
+                    .map(|index| candidates[index].1.clone())
                     .collect();
                 (!consumers.is_empty()).then_some(Self {
                     script,
