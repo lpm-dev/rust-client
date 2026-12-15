@@ -3119,14 +3119,10 @@ fn report_npm_firewall_preflight(
     result: NpmFirewallPreflightResult,
     json_output: bool,
 ) -> Result<NpmFirewallPreflightStats, LpmError> {
-    if let Some(warning) = crate::oidc::take_spent_by_the_firewall_warning() {
-        if json_output {
-            if let Some(unreported) = super::report_capture::push_warning(warning) {
-                output::warn(&unreported);
-            }
-        } else {
-            output::warn(&warning);
-        }
+    // With --json the command's own document carries it, once: a target's
+    // report can be one a workspace install never prints.
+    if !json_output && let Some(warning) = crate::oidc::take_spent_by_the_firewall_warning() {
+        output::warn(&warning);
     }
     let mut stats = result.stats;
     let mut seen_bypassed = HashSet::with_capacity(stats.bypassed.len());

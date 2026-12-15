@@ -3763,7 +3763,8 @@ where
     let completion =
         crate::trust_snapshot::scope_install(report_capture::scope(capture.clone(), future))
             .await?;
-    if let Some(report) = report_capture::take(&capture) {
+    if let Some(mut report) = report_capture::take(&capture) {
+        crate::oidc::attach_spent_by_the_firewall_warning(&mut report);
         report_capture::emit_install_json(&report);
     }
     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
