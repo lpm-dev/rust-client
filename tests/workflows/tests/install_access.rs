@@ -746,6 +746,37 @@ async fn a_gitlab_job_whose_firewall_check_spends_its_own_token_lists_the_warnin
 
 /// The install printed one JSON document whose `warnings` hold the firewall
 /// spend warning once, and didn't print it on stderr as well.
+#[tokio::test]
+async fn adding_a_source_package_in_a_gitlab_job_keeps_the_warning_in_json() {
+    for dry_run in [false, true] {
+        let registry = registry_for_a_gitlab_job_with_the_firewall_on().await;
+        let project = TempProject::empty(r#"{"name":"gitlab-app","version":"1.0.0"}"#);
+        support::write_npm_firewall_global_config(&project, "monitor");
+        let mut add = lpm_in_a_gitlab_job(&project, &registry.url(), false);
+        add.args([
+            "add",
+            &format!("{FIREWALL_CHECKED}@1.0.0"),
+            "--path",
+            "vendor",
+            "--yes",
+            "--no-skills",
+            "--json",
+        ]);
+        if dry_run {
+            add.arg("--dry-run");
+        }
+
+        let output = add.output().expect("run lpm add in a GitLab job");
+
+        assert!(
+            output.status.success(),
+            "dry run {dry_run}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_spend_warning_once_in_json(&output);
+    }
+}
+
 fn assert_spend_warning_once_in_json(install: &std::process::Output) {
     let report: serde_json::Value =
         serde_json::from_slice(&install.stdout).expect("install prints one JSON document");

@@ -2247,6 +2247,7 @@ async fn run_locked(
             crate::output::json_output_error(error, "failed to serialize add output")
         })?;
         crate::commands::install::attach_lockfile_libc_report(&mut output);
+        crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
         serde_json::to_writer_pretty(&mut stdout, &output).map_err(|error| {
