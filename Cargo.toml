@@ -259,6 +259,30 @@ opt-level = "z"
 [profile.release.package.cliclack]
 opt-level = "z"
 
+[profile.release.package.console]
+opt-level = "z"
+
+[profile.release.package.crossterm]
+opt-level = "z"
+
+[profile.release.package.cvss]
+opt-level = "z"
+
+[profile.release.package.dbus]
+opt-level = "z"
+
+[profile.release.package.diffy]
+opt-level = "z"
+
+[profile.release.package.indicatif]
+opt-level = "z"
+
+[profile.release.package.jiff]
+opt-level = "z"
+
+[profile.release.package.jiff-core]
+opt-level = "z"
+
 [profile.release.package.jsonschema]
 opt-level = "z"
 
@@ -271,10 +295,16 @@ opt-level = "z"
 [profile.release.package.libsqlite3-sys]
 opt-level = "z"
 
+[profile.release.package.lpm-auth]
+opt-level = "z"
+
 [profile.release.package.lpm-cert]
 opt-level = "z"
 
 [profile.release.package.lpm-dashboard]
+opt-level = "z"
+
+[profile.release.package.lpm-env]
 opt-level = "z"
 
 [profile.release.package.lpm-env-backup]
@@ -295,6 +325,9 @@ opt-level = "z"
 [profile.release.package.lpm-inspect]
 opt-level = "z"
 
+[profile.release.package.lpm-keyring]
+opt-level = "z"
+
 [profile.release.package.lpm-migrate]
 opt-level = "z"
 
@@ -307,7 +340,16 @@ opt-level = "z"
 [profile.release.package.lpm-proxy]
 opt-level = "z"
 
+[profile.release.package.lpm-runtime]
+opt-level = "z"
+
+[profile.release.package.lpm-sandbox]
+opt-level = "z"
+
 [profile.release.package.lpm-skill]
+opt-level = "z"
+
+[profile.release.package.lpm-source-config]
 opt-level = "z"
 
 [profile.release.package.lpm-triage-advisor]
@@ -320,6 +362,12 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.miette]
+opt-level = "z"
+
+[profile.release.package.oxc_diagnostics]
+opt-level = "z"
+
+[profile.release.package.oxc_sourcemap]
 opt-level = "z"
 
 [profile.release.package.ratatui]
@@ -343,13 +391,25 @@ opt-level = "z"
 [profile.release.package.rmcp]
 opt-level = "z"
 
+[profile.release.package.roxmltree]
+opt-level = "z"
+
 [profile.release.package.rusqlite]
 opt-level = "z"
 
 [profile.release.package.schemars]
 opt-level = "z"
 
+[profile.release.package.serde_yaml]
+opt-level = "z"
+
+[profile.release.package.spdx]
+opt-level = "z"
+
 [profile.release.package.toml_edit]
+opt-level = "z"
+
+[profile.release.package.zxcvbn]
 opt-level = "z"
 
 [workspace.lints.rust]

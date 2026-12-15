@@ -168,7 +168,7 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: clippy, rustfmt
+          components: clippy, rustfmt, llvm-tools
           targets: wasm32-unknown-unknown
 
       - name: Restore cargo cache
@@ -307,6 +307,12 @@ jobs:
 
       - name: Runtime readiness bench helper tests
         run: node bench/scripts/run-runtime-readiness.mjs --self-test
+
+      - name: PGO offline training helper tests
+        run: node scripts/release/pgo-train.mjs --self-test
+
+      - name: PGO metadata-parity regression test
+        run: bash scripts/release/test-pgo-profile-match.sh
 
       - name: Portable env decoder regression
         run: python3 -m unittest discover -s scripts/tests -p test_export_env_validator.py
@@ -538,6 +544,9 @@ jobs:
 
       - name: Generated environment TypeScript and ESM consumers
         run: npx --yes --package typescript@5.9.3 -- node scripts/check-env-codegen-types.mjs target/debug/lpm-rs
+
+      - name: PGO offline training smoke test
+        run: node scripts/release/pgo-train.mjs --lpm-bin target/debug/lpm-rs
 
       # The workspace tests build lpm-rs with the Sigstore mock, which compiles
       # out the shipped build's own rejection of mock Fulcio and Rekor roots
