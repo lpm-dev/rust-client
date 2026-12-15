@@ -118,6 +118,59 @@ fn generic_set_target(key: &str) -> GenericSetTarget {
     }
 }
 
+/// Every action `lpm config` accepts, aliases included. The `--help` text,
+/// the unknown-action error and the argument checks all follow this list.
+pub(crate) const ACTIONS: &[&str] = &[
+    "get",
+    "set",
+    "delete",
+    "unset",
+    "list",
+    "ls",
+    "scripts",
+    "triage",
+    "sandbox",
+    "sigstore",
+    "signatures",
+    "trust-policy",
+    "typosquat",
+    "firewall",
+    "integrity",
+    "release-age",
+    "release-age-policy",
+    "release-age-exclude",
+    "source-analysis",
+    "skills",
+    "lpm-skills",
+    "npm-skills",
+    "lpm-dev",
+    "lpm-insights",
+    "socket",
+    "vercel",
+];
+
+/// The focused settings that `--set <VALUE>` writes without a prompt.
+pub(crate) const SET_ACTIONS: &[&str] = &[
+    "scripts",
+    "triage",
+    "sandbox",
+    "sigstore",
+    "signatures",
+    "trust-policy",
+    "typosquat",
+    "firewall",
+    "integrity",
+    "release-age",
+    "release-age-policy",
+    "source-analysis",
+    "lpm-skills",
+    "npm-skills",
+    "lpm-insights",
+];
+
+/// The focused editors that run only in a terminal and refuse `--set`.
+pub(crate) const INTERACTIVE_ACTIONS: &[&str] = &["skills", "lpm-dev", "socket", "vercel"];
+
 /// CLI configuration management.
 ///
 /// Stores config in ~/.lpm/config.toml (user/machine config).
@@ -155,6 +208,9 @@ fn generic_set_target(key: &str) -> GenericSetTarget {
 /// - `lpm config lpm-insights` owns
 ///   `fetch-lpm-security-insights = true | false`.
 /// - `lpm config lpm-dev` groups the two LPM.dev preferences.
+/// - `lpm config socket` edits the Socket.dev firewall and the
+///   dependency-skills security provider.
+/// - `lpm config vercel` selects Vercel Remote Cache for the current project.
 ///
 /// Focused settings default to interactive in a TTY; `--set <value>` is the
 /// non-interactive setter required for CI / scripted setup.
@@ -166,29 +222,7 @@ pub async fn run(
     json_output: bool,
 ) -> Result<(), LpmError> {
     validate_action_arguments(action, key, value, set)?;
-    if json_output
-        && set.is_none()
-        && matches!(
-            action,
-            Some(
-                "scripts"
-                    | "triage"
-                    | "sandbox"
-                    | "sigstore"
-                    | "signatures"
-                    | "trust-policy"
-                    | "typosquat"
-                    | "firewall"
-                    | "integrity"
-                    | "release-age"
-                    | "release-age-policy"
-                    | "source-analysis"
-                    | "lpm-skills"
-                    | "npm-skills"
-                    | "lpm-insights"
-            )
-        )
-    {
+    if json_output && set.is_none() && action.is_some_and(|action| SET_ACTIONS.contains(&action)) {
         return Err(LpmError::Config(
             "focused config commands require --set <VALUE> with --json".into(),
         ));
@@ -670,16 +704,25 @@ pub async fn run(
                 config.print_human();
             }
         }
-        _ => {
-            return Err(LpmError::Config(format!(
-                "unknown config action: {action}. \
-                 Use: get, set, delete (alias: unset), list (alias: ls), \
-                 scripts, triage, sandbox, sigstore, signatures, trust-policy, typosquat, firewall, integrity, release-age, release-age-policy, release-age-exclude, source-analysis, skills, lpm-skills, npm-skills, lpm-dev, lpm-insights, socket"
-            )));
-        }
+        _ => return Err(unknown_action_error(action)),
     }
 
     Ok(())
+}
+
+/// The error for an action that isn't in [`ACTIONS`], listing the ones that are.
+fn unknown_action_error(action: &str) -> LpmError {
+    let accepted = ACTIONS
+        .iter()
+        .map(|accepted| match *accepted {
+            "unset" => "delete (alias: unset)",
+            "ls" => "list (alias: ls)",
+            other => other,
+        })
+        .filter(|accepted| !matches!(*accepted, "delete" | "list"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    LpmError::Config(format!("unknown config action: {action}. Use: {accepted}"))
 }
 
 fn announce_generic_set(
@@ -724,12 +767,9 @@ fn validate_action_arguments(
         Some("set") => key.is_none() || value.is_none() || set.is_some(),
         Some("list" | "ls") => key.is_some() || value.is_some() || set.is_some(),
         Some("release-age-exclude") => false,
-        Some(
-            "scripts" | "triage" | "sandbox" | "sigstore" | "signatures" | "trust-policy"
-            | "typosquat" | "firewall" | "integrity" | "release-age" | "release-age-policy"
-            | "source-analysis" | "skills" | "lpm-dev" | "lpm-skills" | "npm-skills"
-            | "lpm-insights" | "socket" | "vercel",
-        ) => key.is_some() || value.is_some(),
+        Some(action) if SET_ACTIONS.contains(&action) || INTERACTIVE_ACTIONS.contains(&action) => {
+            key.is_some() || value.is_some()
+        }
         Some(_) => false,
     };
     if invalid {

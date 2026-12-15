@@ -201,8 +201,8 @@ pub(crate) struct LoginArgs {
     )]
     pub(crate) login_registry: Option<crate::commands::third_party_login::LoginRegistryUrl>,
 
-    /// Store a Socket API token and check the packages behind dependency
-    /// skills with Socket before they link.
+    /// Store a Socket.dev API token for the Socket.dev firewall and the
+    /// dependency-skills check. Turn either check on with `lpm config socket`.
     #[arg(long)]
     pub(crate) socket: bool,
 
@@ -233,11 +233,11 @@ pub(crate) struct LogoutArgs {
     #[arg(long)]
     pub(crate) gitlab: bool,
 
-    /// Remove the stored Socket API token and stop checking dependency skills with Socket.
+    /// Remove the stored Socket.dev API token. Socket.dev settings stay as they are.
     #[arg(long)]
     pub(crate) socket: bool,
 
-    /// Remove the stored Vercel login, revoking a browser login.
+    /// Remove the stored Vercel access token.
     #[arg(long)]
     pub(crate) vercel: bool,
 

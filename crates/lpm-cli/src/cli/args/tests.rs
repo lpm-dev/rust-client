@@ -22,6 +22,78 @@ fn subcommand_long_help(name: &str) -> String {
         .join(" ")
 }
 
+/// One argument's help, as `--help` prints it, with whitespace collapsed.
+fn subcommand_argument_help(subcommand: &str, argument: &str) -> String {
+    use clap::CommandFactory;
+
+    // Derived subcommands add their arguments when the command is built.
+    let mut command = Cli::command();
+    command.build();
+    let argument = command
+        .find_subcommand(subcommand)
+        .expect("subcommand registered")
+        .get_arguments()
+        .find(|candidate| candidate.get_id() == argument)
+        .expect("argument registered");
+    argument
+        .get_long_help()
+        .or_else(|| argument.get_help())
+        .map(ToString::to_string)
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The words of a help text, such as `release-age-policy`, without punctuation.
+fn help_words(help: &str) -> std::collections::BTreeSet<&str> {
+    help.split(|character: char| !(character.is_ascii_alphanumeric() || character == '-'))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+#[test]
+fn config_action_help_names_every_action_the_dispatcher_accepts() {
+    let help = subcommand_argument_help("config", "action");
+    let words = help_words(&help);
+    for action in commands::config::ACTIONS {
+        assert!(
+            words.contains(action),
+            "`lpm config --help` leaves out the `{action}` action: {help}"
+        );
+    }
+}
+
+#[test]
+fn config_set_help_names_every_setting_that_takes_set() {
+    let help = subcommand_argument_help("config", "set");
+    let words = help_words(&help);
+    for action in commands::config::SET_ACTIONS {
+        assert!(
+            words.contains(action),
+            "`lpm config --help` leaves out `{action}` from --set: {help}"
+        );
+    }
+}
+
+#[test]
+fn socket_login_help_leaves_turning_checks_on_to_lpm_config_socket() {
+    let help = subcommand_argument_help("login", "socket");
+    assert!(help.contains("`lpm config socket`"), "{help}");
+    assert!(help.contains("firewall"), "{help}");
+    assert!(!help.contains("before they link"), "{help}");
+}
+
+#[test]
+fn socket_and_vercel_logout_help_promise_only_to_remove_the_stored_token() {
+    let socket = subcommand_argument_help("logout", "socket");
+    assert!(socket.contains("token"), "{socket}");
+    assert!(!socket.contains("stop"), "{socket}");
+    let vercel = subcommand_argument_help("logout", "vercel");
+    assert!(vercel.contains("token"), "{vercel}");
+    assert!(!vercel.contains("browser"), "{vercel}");
+}
+
 #[test]
 fn sandbox_log_help_names_the_command_that_shows_its_reports() {
     let help = subcommand_long_help("rebuild");

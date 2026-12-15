@@ -1562,3 +1562,26 @@ fn firewall_policy_profile_after_delete_ignores_keys_outside_the_policy_table() 
         lpm_registry::client::NpmFirewallPolicyProfile::default()
     );
 }
+
+#[test]
+fn unknown_action_error_names_every_action_the_dispatcher_accepts() {
+    let message = unknown_action_error("nope").to_string();
+    for action in ACTIONS {
+        assert!(
+            message
+                .split(|character: char| !(character.is_ascii_alphanumeric() || character == '-'))
+                .any(|word| word == *action),
+            "the unknown-action error leaves out `{action}`: {message}"
+        );
+    }
+}
+
+#[test]
+fn every_set_setting_and_interactive_editor_is_an_accepted_action() {
+    for action in SET_ACTIONS.iter().chain(INTERACTIVE_ACTIONS) {
+        assert!(
+            ACTIONS.contains(action),
+            "`{action}` is missing from ACTIONS"
+        );
+    }
+}
