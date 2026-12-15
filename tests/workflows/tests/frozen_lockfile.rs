@@ -1456,6 +1456,48 @@ fn a_members_publish_directory_with_its_own_lockfile_installs_frozen_on_its_own(
 }
 
 #[test]
+fn a_publish_directory_installs_the_workspace_projects_its_own_manifest_links() {
+    let project = TempProject::empty(
+        r#"{ "name": "publish-links-ws", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    project.write_file(
+        "packages/helper/package.json",
+        r#"{ "name": "helper", "version": "1.0.0", "main": "index.js" }"#,
+    );
+    project.write_file("packages/helper/index.js", "module.exports = 'helper';\n");
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{ "name": "lib", "version": "1.0.0", "main": "index.js", "dependencies": { "helper": "workspace:*" } }"#,
+    );
+    project.write_file(
+        "packages/lib/index.js",
+        "module.exports = 'lib uses ' + require('helper');\n",
+    );
+    project.write_file(
+        "packages/pub/package.json",
+        r#"{ "name": "pub", "version": "1.0.0", "publishConfig": { "directory": "dist" } }"#,
+    );
+    project.write_file(
+        "packages/pub/dist/package.json",
+        r#"{ "name": "pub", "version": "1.0.0", "dependencies": { "lib": "workspace:*" } }"#,
+    );
+
+    install_once_in(&project, "packages/pub/dist");
+
+    let output = std::process::Command::new("node")
+        .current_dir(project.path().join("packages/pub/dist"))
+        .args(["-e", "process.stdout.write(require('lib'))"])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "lib, which the publish directory links, can't load its own dependency: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "lib uses helper");
+}
+
+#[test]
 fn a_publish_directory_installs_without_the_workspace_projects_its_owner_links() {
     let project = workspace_with_hooked_lib();
     project.write_file(

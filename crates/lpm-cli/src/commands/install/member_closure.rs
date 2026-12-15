@@ -167,6 +167,12 @@ impl<'w> WorkspaceLinkGraph<'w> {
         self.by_dir.get(dir).copied()
     }
 
+    /// The project whose own directory is the canonical `dir`: the root or
+    /// a member the workspace declares, not a member's publish directory.
+    fn declared_project_of(&self, dir: &Path) -> Option<usize> {
+        self.project_of(dir).filter(|&id| self.canonical[id] == dir)
+    }
+
     /// The project's directory, as the workspace discovered it.
     pub(super) fn path(&self, id: usize) -> &Path {
         &self.paths[id]
@@ -200,7 +206,12 @@ impl<'w> WorkspaceLinkGraph<'w> {
     /// manifest the install can't read, or a reference it rejects, is left
     /// for the install itself to report.
     fn declared_links(&self, id: usize) -> Vec<usize> {
-        let package = self.package(id);
+        self.manifest_links(&self.paths[id], self.package(id))
+    }
+
+    /// The projects that `package`, the manifest of the project at `dir`,
+    /// links, as its install extracts them.
+    fn manifest_links(&self, dir: &Path, package: &lpm_workspace::PackageJson) -> Vec<usize> {
         let mut deps = super::manifest_install_deps(package);
         if self.omit_policy.dev {
             deps.retain(|name, _| {
@@ -213,7 +224,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
             own_peers,
             ..
         }) = super::workspace::extract_workspace_member_links(
-            &self.paths[id],
+            dir,
             package,
             &mut deps,
             Some(self.workspace),
@@ -924,13 +935,6 @@ pub(super) async fn install_workspace_dependency_members(
     if super::workspace::in_recursive_install() || super::experimental_resolver::benchmark_only() {
         return Ok(());
     }
-    // A project the workspace doesn't declare, such as a member's publish
-    // directory, installs on its own. The link graph still reads a publish
-    // directory as its member, for the links other projects make to it, so
-    // it would hand this project the member's links.
-    if !matches!(workspace_root_of_project(project_dir), Ok(Some(_))) {
-        return Ok(());
-    }
     let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
         .ok()
         .flatten()
@@ -944,11 +948,27 @@ pub(super) async fn install_workspace_dependency_members(
         async {
             let mut graph = WorkspaceLinkGraph::new(&workspace, omit_policy)?;
             let project = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
-            let Some(id) = graph.project_of(&project) else {
-                return Ok::<_, LpmError>(Vec::new());
+            let projects = match graph.declared_project_of(&project) {
+                Some(id) => graph.closure(&[id]),
+                // A folder the workspace doesn't declare, such as a member's
+                // publish directory, installs on its own: with the projects
+                // its own manifest links, not those of the member it's in,
+                // which the graph reads a publish directory as.
+                None => {
+                    let Ok(package) =
+                        lpm_workspace::read_package_json(&project_dir.join("package.json"))
+                    else {
+                        return Ok::<_, LpmError>(Vec::new());
+                    };
+                    let mut projects = graph.manifest_links(project_dir, &package);
+                    let reached = graph.closure(&projects);
+                    projects.extend(reached);
+                    projects.sort_unstable();
+                    projects.dedup();
+                    projects
+                }
             };
-            Ok(graph
-                .closure(&[id])
+            Ok(projects
                 .into_iter()
                 .map(|id| graph.path(id).to_path_buf())
                 .collect())
