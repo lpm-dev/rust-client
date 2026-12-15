@@ -587,6 +587,7 @@ pub fn commit_rollback(
                 let gen_before_auth = crate::storage_transaction::vault_lock_release_generation();
                 crate::authorize_companion(directory, &vault_id, Operation::Write)?;
                 if crate::storage_transaction::vault_lock_release_generation() != gen_before_auth {
+                    let _auth_pin = crate::storage_transaction::enter_vault_lock_pin();
                     #[cfg(target_os = "macos")]
                     if !crate::force_file_vault_backend() {
                         crate::keychain::recover_project_transaction_unlocked()?;
@@ -774,6 +775,7 @@ pub fn forget(
                 let gen_before_auth = crate::storage_transaction::vault_lock_release_generation();
                 crate::authorize_companion(directory, &vault_id, Operation::Write)?;
                 if crate::storage_transaction::vault_lock_release_generation() != gen_before_auth {
+                    let _auth_pin = crate::storage_transaction::enter_vault_lock_pin();
                     #[cfg(target_os = "macos")]
                     if !crate::force_file_vault_backend() {
                         crate::keychain::recover_project_transaction_unlocked()?;

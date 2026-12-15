@@ -114,6 +114,7 @@ impl<'a> ProjectEnvClassifier<'a> {
                             self.values,
                             map,
                             self.protection,
+                            self.cross_class_tainted_keys,
                             self.schema,
                         )
                     }
@@ -122,6 +123,7 @@ impl<'a> ProjectEnvClassifier<'a> {
                             self.values,
                             map,
                             self.protection,
+                            self.cross_class_tainted_keys,
                             self.schema,
                         )
                     }

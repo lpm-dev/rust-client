@@ -245,27 +245,129 @@ fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
         panic!("expected `fn {name}` in {rel}");
     }
 
-    let runner_multi_ast = collect_fn_ast(
-        "crates/lpm-runner/src/dotenv.rs",
-        "read_vault_environments_for_run",
+    struct MatchArmCheck {
+        apply_ok: bool,
+        exclude_ok: bool,
+    }
+
+    impl<'ast> Visit<'ast> for MatchArmCheck {
+        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+            if let syn::Pat::Path(pat_path) = &arm.pat {
+                let pat = path_tail(&pat_path.path);
+                let mut collector = FnPathCollector { paths: Vec::new() };
+                collector.visit_expr(&arm.body);
+                let has_refusal = collector
+                    .paths
+                    .iter()
+                    .any(|p| p.ends_with("refuse_projected_all_environments_check"));
+                if pat.ends_with("OverridePolicy::Apply")
+                    && has_refusal
+                    && collector
+                        .paths
+                        .iter()
+                        .any(|p| p.ends_with("try_get_all_run_environments"))
+                {
+                    self.apply_ok = true;
+                } else if pat.ends_with("OverridePolicy::Exclude")
+                    && has_refusal
+                    && collector
+                        .paths
+                        .iter()
+                        .any(|p| p.ends_with("try_get_all_environments_with_protection"))
+                {
+                    self.exclude_ok = true;
+                }
+            }
+            visit::visit_arm(self, arm);
+        }
+    }
+
+    {
+        let dotenv_ast = parse_file("crates/lpm-runner/src/dotenv.rs");
+        let func = dotenv_ast
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Fn(func) if func.sig.ident == "read_vault_environments_for_run" => {
+                    Some(func)
+                }
+                _ => None,
+            })
+            .expect(
+                "expected `fn read_vault_environments_for_run` in crates/lpm-runner/src/dotenv.rs",
+            );
+        let mut arm_check = MatchArmCheck {
+            apply_ok: false,
+            exclude_ok: false,
+        };
+        arm_check.visit_item_fn(func);
+        assert!(
+            arm_check.apply_ok && arm_check.exclude_ok,
+            "`read_vault_environments_for_run` must refuse projected multi-env views in BOTH `OverridePolicy::Apply` and `OverridePolicy::Exclude` match arms"
+        );
+    }
+
+    let mask_loader_ast = collect_fn_ast(
+        "crates/lpm-runner/src/script/environment.rs",
+        "load_project_mask_patterns",
     );
-    let projected_refusal_calls = runner_multi_ast
-        .paths
-        .iter()
-        .filter(|p| p.ends_with("refuse_projected_all_environments_check"))
-        .count();
     assert!(
-        projected_refusal_calls >= 2
-            && runner_multi_ast
+        mask_loader_ast
+            .paths
+            .iter()
+            .any(|p| p.ends_with("masking_state_for_all_environments"))
+            && !mask_loader_ast
                 .paths
                 .iter()
-                .any(|p| p.ends_with("try_get_all_run_environments"))
-            && runner_multi_ast
-                .paths
-                .iter()
-                .any(|p| p.ends_with("try_get_all_environments_with_protection")),
-        "`read_vault_environments_for_run` must refuse projected multi-env views in BOTH Apply and Exclude branches"
+                .any(|p| p.ends_with("build_all_environments_pattern_set")),
+        "`load_project_mask_patterns` must route all-environment masking through `masking_state_for_all_environments` so projected views fail closed"
     );
+
+    {
+        struct FieldAccessAndPathCollector {
+            paths: Vec<String>,
+            fields: Vec<String>,
+        }
+        impl<'ast> Visit<'ast> for FieldAccessAndPathCollector {
+            fn visit_path(&mut self, node: &'ast SynPath) {
+                self.paths.push(path_tail(node));
+                visit::visit_path(self, node);
+            }
+            fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
+                if let syn::Member::Named(ident) = &node.member {
+                    self.fields.push(ident.to_string());
+                }
+                visit::visit_expr_field(self, node);
+            }
+        }
+
+        let env_ast = parse_file("crates/lpm-runner/src/script/environment.rs");
+        let func = env_ast
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Fn(func) if func.sig.ident == "masking_state_for_all_environments" => {
+                    Some(func)
+                }
+                _ => None,
+            })
+            .expect(
+                "expected `fn masking_state_for_all_environments` in crates/lpm-runner/src/script/environment.rs",
+            );
+        let mut collector = FieldAccessAndPathCollector {
+            paths: Vec::new(),
+            fields: Vec::new(),
+        };
+        collector.visit_item_fn(func);
+        assert!(
+            collector.fields.iter().any(|f| f == "values_projected")
+                && collector
+                    .paths
+                    .iter()
+                    .any(|p| p.ends_with("ProjectMaskingState::FailClosed")),
+            "`masking_state_for_all_environments` must check `values_projected` and fail closed via `ProjectMaskingState::FailClosed`"
+        );
+    }
 
     let excl_ast = collect_fn_ast(
         "crates/lpm-vault/src/lib.rs",

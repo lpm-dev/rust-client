@@ -1191,6 +1191,10 @@ impl StoredEnvironmentsWithProtection {
     /// overrides to `overrides`, while preserving `values_environment`,
     /// `other_env_values`, `other_env_overrides` (for cross-layer taint when
     /// `protection` is `Protected(_)`), `protection`, and `brokered`.
+    ///
+    /// When `self.values_projected` is `true`, fallback to `default` is
+    /// suppressed because an absent target environment may have been omitted by
+    /// a partial approval window rather than being empty.
     pub fn run_environment_excluding_overrides(&self, environment: Option<&str>) -> RunEnvironment {
         let name = environment.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT);
         let own = self.values.get(name);
@@ -1814,6 +1818,10 @@ impl AllRunEnvironments {
     /// What [`try_get_run_environment`] reads for `environment`: an
     /// environment without values of its own reads `default`'s values, but
     /// only its own overrides. `None` reads `default` without a fallback.
+    ///
+    /// When `self.values_projected` is `true`, fallback to `default` is
+    /// suppressed because an absent target environment may have been omitted by
+    /// a partial approval window rather than being empty.
     pub fn run_environment(&self, environment: Option<&str>) -> RunEnvironment {
         let name = environment.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT);
         let own = self.values.get(name);
