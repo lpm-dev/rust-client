@@ -309,7 +309,10 @@ jobs:
         run: node bench/scripts/run-runtime-readiness.mjs --self-test
 
       - name: PGO offline training helper tests
-        run: node scripts/release/pgo-train.mjs --self-test
+        run: |
+          node scripts/release/pgo-train.mjs --self-test
+          node scripts/release/macos-order-linker.mjs --self-test
+          bash scripts/release/test-bolt-optimize.sh
 
       - name: PGO metadata-parity regression test
         run: bash scripts/release/test-pgo-profile-match.sh

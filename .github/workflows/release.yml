@@ -379,7 +379,10 @@ jobs:
         run: node bench/scripts/run-runtime-readiness.mjs --self-test
 
       - name: PGO offline training helper tests
-        run: node scripts/release/pgo-train.mjs --self-test
+        run: |
+          node scripts/release/pgo-train.mjs --self-test
+          node scripts/release/macos-order-linker.mjs --self-test
+          bash scripts/release/test-bolt-optimize.sh
 
       - name: Portable env decoder regression
         run: python3 -m unittest discover -s scripts/tests -p test_export_env_validator.py
@@ -610,7 +613,17 @@ jobs:
           echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc' >> "$GITHUB_ENV"
           echo 'CC_x86_64_unknown_linux_musl=musl-gcc' >> "$GITHUB_ENV"
 
-      - name: Build (PGO)
+      - name: Install LLVM BOLT for Linux post-link optimization
+        if: matrix.portable_glibc == true
+        env:
+          LPM_CI_APT_INSTALL_TIMEOUT_SECONDS: "180"
+        run: |
+          bash scripts/ci/install-apt-packages.sh bolt-20 libbolt-20-dev
+          test -f /usr/lib/llvm-20/lib/libbolt_rt_instr.a
+          llvm-bolt-20 --version
+          merge-fdata-20 --version
+
+      - name: Build (PGO + macOS temporal order_file)
         if: matrix.target != 'x86_64-unknown-linux-musl' && matrix.portable_glibc != true
         env:
           MATRIX_TARGET: ${{ matrix.target }}
@@ -631,19 +644,39 @@ jobs:
 
           # Keep [profile.release] unchanged and override LTO in RUSTFLAGS so
           # Cargo preserves identical `-C metadata` crate hashes across passes.
+          PASS1_RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw -Clto=thin"
+          if [[ "$MATRIX_TARGET" == *-apple-darwin ]]; then
+            PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -Cllvm-args=-pgo-temporal-instrumentation"
+          fi
+
           CARGO_TARGET_DIR="$PGO_DIR/pass1-target" \
             LLVM_PROFILE_FILE="$PGO_DIR/build-profraw/build-%p-%m.profraw" \
-            RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw -Clto=thin" \
+            RUSTFLAGS="$PASS1_RUSTFLAGS" \
             cargo build --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs
 
           node scripts/release/pgo-train.mjs \
             --lpm-bin "$PGO_DIR/pass1-target/${MATRIX_TARGET}/release/lpm-rs" \
             --profraw-dir "$PGO_DIR/profraw"
 
-          "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
+          MERGE_ARGS=(merge -o "$PGO_DIR/merged.profdata")
+          if [[ "$MATRIX_TARGET" == *-apple-darwin ]]; then
+            MERGE_ARGS+=(--temporal-profile-max-trace-length=100000)
+          fi
+          "$LLVM_PROFDATA" "${MERGE_ARGS[@]}" "$PGO_DIR/profraw"/*.profraw
           rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw"
 
-          RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
+          PASS2_ENV=()
+          if [[ "$MATRIX_TARGET" == *-apple-darwin ]]; then
+            "$LLVM_PROFDATA" order --output="$PGO_DIR/lpm-raw.order" "$PGO_DIR/merged.profdata"
+            TRIPLE_UPPER="$(printf '%s' "$MATRIX_TARGET" | tr '[:lower:]-' '[:upper:]_')"
+            PASS2_ENV+=(
+              "CARGO_TARGET_${TRIPLE_UPPER}_LINKER=$PWD/scripts/release/macos-order-linker.mjs"
+              "LPM_MACOS_RAW_ORDER_FILE=$PGO_DIR/lpm-raw.order"
+            )
+          fi
+
+          env ${PASS2_ENV[@]+"${PASS2_ENV[@]}"} \
+            RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
             cargo build --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs
 
       - name: Preserve app-bundle macOS binary
@@ -722,7 +755,9 @@ jobs:
           "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
           rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw" "$PGO_DIR/train-work"
 
-          PASS2_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-use=/pgo/merged.profdata"
+          # Keep symbols via -Cstrip=none in RUSTFLAGS (not CARGO_PROFILE_RELEASE_STRIP)
+          # so Cargo's -C metadata hashes still match Pass 1.
+          PASS2_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-use=/pgo/merged.profdata -Cstrip=none -C link-arg=-Wl,--emit-relocs"
           RUSTFLAGS="$PASS2_RUSTFLAGS" docker run --rm \
             --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/work" \
@@ -749,6 +784,16 @@ jobs:
                 --bin lpm-rs \
                 --features portable-linux
             '
+
+          LLVM_BOLT=llvm-bolt-20 \
+            MERGE_FDATA=merge-fdata-20 \
+            bash scripts/release/bolt-optimize.sh \
+              --input "target/${MATRIX_TARGET}/release/lpm-rs" \
+              --output "$PGO_DIR/lpm-rs-bolt" \
+              --work-dir "$PGO_DIR/bolt-work" \
+              --train-docker-image "${MATRIX_TRAIN_IMAGE}" \
+              --skip-smoke
+          mv -f "$PGO_DIR/lpm-rs-bolt" "target/${MATRIX_TARGET}/release/lpm-rs"
 
       - name: Build static musl binary
         if: matrix.target == 'x86_64-unknown-linux-musl'
