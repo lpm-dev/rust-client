@@ -1963,6 +1963,84 @@ fn a_ci_install_of_a_package_into_a_member_with_a_workspace_of_its_own_follows_t
 }
 
 #[test]
+fn a_ci_install_of_a_package_in_a_member_of_a_broken_workspace_stops_before_its_script_policy() {
+    let project = workspace_with_hooked_lib();
+    write_app(&project, &[]);
+    install_workspace_once(&project);
+    // The workspace now fails discovery: two members are named `lib`.
+    project.write_file(
+        "packages/lib-copy/package.json",
+        r#"{ "name": "lib", "version": "1.0.0" }"#,
+    );
+    let files = ["lpm.lock", "packages/app/package.json"];
+    let before: Vec<_> = files
+        .iter()
+        .map(|path| std::fs::read(project.path().join(path)).ok())
+        .collect();
+    assert!(before[0].is_some(), "the workspace is locked");
+
+    // The workspace's lockfile refuses the specs, before the script policy.
+    assert_ci_package_specs_refused(&project, "packages/app", &["--yolo"], &files);
+
+    // Without that lockfile, the discovery error stops the command first.
+    std::fs::remove_file(project.path().join("lpm.lock")).unwrap();
+    let output = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .env("CI", "true")
+        .args(["install", "left-pad", "--yolo"])
+        .args(["--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run the install");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("workspace discovery failed") && stderr.contains("lib-copy"),
+        "{stderr}"
+    );
+    let after: Vec<_> = files
+        .iter()
+        .map(|path| std::fs::read(project.path().join(path)).ok())
+        .collect();
+    assert_eq!(after[1..], before[1..]);
+
+    // A project the broken workspace doesn't declare decides on its own lockfile.
+    project.write_file(
+        "examples/app/package.json",
+        r#"{ "name": "example-app", "version": "1.0.0" }"#,
+    );
+    project.write_file("examples/app/lpm.lock", "not a lockfile");
+    assert_ci_package_specs_refused(
+        &project,
+        "examples/app",
+        &[],
+        &["examples/app/package.json", "examples/app/lpm.lock"],
+    );
+}
+
+#[test]
+fn a_ci_install_of_a_package_at_a_pnpm_workspace_root_without_a_manifest_leaves_none() {
+    let project = TempProject::empty("{}");
+    std::fs::remove_file(project.path().join("package.json")).unwrap();
+    project.write_file("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "app", "version": "1.0.0" }"#,
+    );
+    project.write_file("packages/app/lpm.lock", "not a lockfile");
+    assert_ci_package_specs_refused(
+        &project,
+        ".",
+        &["-w"],
+        &[
+            "package.json",
+            "packages/app/package.json",
+            "packages/app/lpm.lock",
+        ],
+    );
+    assert!(!project.path().join("package.json").exists());
+}
+
+#[test]
 fn a_ci_install_of_a_package_is_refused_before_its_script_policy_is_authorized() {
     let project = TempProject::empty(r#"{ "name": "locked", "version": "1.0.0" }"#);
     install_once_in(&project, ".");

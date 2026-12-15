@@ -731,18 +731,19 @@ pub(super) fn npmrc_project_dir(cwd: &std::path::Path, json_output: bool) -> std
 ///    error downstream.
 ///
 /// `before_creating_manifest` runs with `cwd` before a missing manifest is
-/// created there, and its error leaves `cwd` as it was.
+/// created there, and its error leaves `cwd` as it was. The flag says
+/// whether this call created the manifest.
 pub(super) fn resolve_install_project_dir(
     cwd: &std::path::Path,
     adding_packages: bool,
     json_output: bool,
     before_creating_manifest: impl FnOnce(&std::path::Path) -> Result<(), lpm_common::LpmError>,
-) -> Result<std::path::PathBuf, lpm_common::LpmError> {
+) -> Result<(std::path::PathBuf, bool), lpm_common::LpmError> {
     if cwd.join("package.json").is_file()
         || cwd.join("Package.swift").is_file()
         || crate::xcode_project::find_xcodeproj_in_directory(cwd)?.is_some()
     {
-        return Ok(cwd.to_path_buf());
+        return Ok((cwd.to_path_buf(), false));
     }
     if let Some(ancestor) = lpm_workspace::find_project_root(cwd) {
         if !json_output {
@@ -752,10 +753,10 @@ pub(super) fn resolve_install_project_dir(
                 ancestor.display(),
             ));
         }
-        return Ok(ancestor);
+        return Ok((ancestor, false));
     }
     if !adding_packages {
-        return Ok(cwd.to_path_buf());
+        return Ok((cwd.to_path_buf(), false));
     }
     before_creating_manifest(cwd)?;
     // Auto-create a minimal manifest so `lpm i <pkg>` mirrors
@@ -764,7 +765,7 @@ pub(super) fn resolve_install_project_dir(
     // race, we treat the file as already-present.
     let pkg_json_path = cwd.join("package.json");
     const MINIMAL_PACKAGE_JSON: &str = "{\n  \"dependencies\": {}\n}\n";
-    match std::fs::OpenOptions::new()
+    let created = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&pkg_json_path)
@@ -779,13 +780,15 @@ pub(super) fn resolve_install_project_dir(
                     cwd.display(),
                 ));
             }
+            true
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // Lost the race — fall through and use the existing file.
+            false
         }
         Err(e) => return Err(lpm_common::LpmError::Io(e)),
-    }
-    Ok(cwd.to_path_buf())
+    };
+    Ok((cwd.to_path_buf(), created))
 }
 
 /// Whether the trailing "update available" banner should be suppressed

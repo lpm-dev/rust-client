@@ -806,15 +806,6 @@ fn place_of_project(project_dir: &Path) -> Result<ProjectPlace, LpmError> {
     })
 }
 
-/// The root of the workspace whose root or declared member is the project
-/// at `project_dir` (see [`place_of_project`]).
-fn workspace_root_of_project(project_dir: &Path) -> Result<Option<PathBuf>, LpmError> {
-    Ok(match place_of_project(project_dir)? {
-        ProjectPlace::Declared(root) => Some(root),
-        ProjectPlace::Standalone | ProjectPlace::Undeclared => None,
-    })
-}
-
 /// The workspace projects that the folder at `project_dir`, which the
 /// workspace doesn't declare, links through its own manifest, with the
 /// projects those link. None of the links of the member whose folder holds
@@ -832,20 +823,22 @@ fn undeclared_folder_links(graph: &mut WorkspaceLinkGraph<'_>, project_dir: &Pat
 }
 
 /// Refuses package specs in CI when `Auto` freezes the install they would
-/// change. Through target selection (`in_workspace`), the specs change the
-/// workspace whose root is the nearest above `project_dir`, as the install
-/// transaction picks it, whichever of its projects `-w`, `--filter` or the
-/// folder selects. Its installs are frozen when it has a lockfile, as a
-/// recursive install decides. Otherwise they change the project at
-/// `project_dir`, frozen when it has a lockfile, as its install decides.
-pub(crate) fn refuse_package_specs_when_frozen(
-    project_dir: &Path,
-    in_workspace: bool,
-) -> Result<(), LpmError> {
-    let frozen = if in_workspace {
-        workspace_freezes_package_specs(project_dir)?
-    } else {
-        super::workspace_lockfile::exists(&project_dir.join(lpm_lockfile::LOCKFILE_NAME))
+/// change. In a workspace, they change the workspace whose root is the
+/// nearest above `project_dir` and holds it, as the routing and the install
+/// transaction pick it (`find_workspace_root`), whichever of its projects
+/// `-w`, `--filter` or the folder selects. Its installs are frozen when it
+/// has a lockfile, as a recursive install decides. Outside a workspace,
+/// they change the project at `project_dir`, frozen when it has a lockfile,
+/// as its install decides.
+pub(crate) fn refuse_package_specs_when_frozen(project_dir: &Path) -> Result<(), LpmError> {
+    let workspace_error = |error: lpm_workspace::WorkspaceError| {
+        LpmError::Workspace(format!("workspace discovery failed: {error}"))
+    };
+    let frozen = match crate::workspace_discovery_cache::find_workspace_root(project_dir)
+        .map_err(workspace_error)?
+    {
+        Some(root) => workspace_freezes_package_specs(&root)?,
+        None => super::workspace_lockfile::exists(&project_dir.join(lpm_lockfile::LOCKFILE_NAME)),
     };
     if frozen {
         return Err(LpmError::Lockfile(
@@ -856,28 +849,19 @@ pub(crate) fn refuse_package_specs_when_frozen(
     Ok(())
 }
 
-/// Whether `Auto` freezes, in CI, the workspace that package specs added
-/// from `project_dir` change.
-fn workspace_freezes_package_specs(project_dir: &Path) -> Result<bool, LpmError> {
-    let Some(root) = crate::workspace_discovery_cache::find_workspace_root(project_dir)
-        .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?
-    else {
-        // `-w` or `--filter` outside a workspace fails once it picks its
-        // targets; the project's own lockfile decides until then.
-        return Ok(super::workspace_lockfile::exists(
-            &project_dir.join(lpm_lockfile::LOCKFILE_NAME),
-        ));
-    };
-    if let Some(decided) = super::workspace_lockfile::recorded_auto_frozen(&root) {
+/// Whether `Auto` freezes, in CI, the installs of the workspace at `root`.
+/// Its own lockfile settles it without reading the members' manifests; a
+/// workspace that fails discovery fails here, as its install would.
+fn workspace_freezes_package_specs(root: &Path) -> Result<bool, LpmError> {
+    if let Some(decided) = super::workspace_lockfile::recorded_auto_frozen(root) {
         return Ok(decided);
     }
-    // The root's lockfile settles it without reading the members.
     let has_lockfile = root.join(lpm_lockfile::LOCKFILE_NAME).is_file()
-        || crate::workspace_discovery_cache::discover_workspace(&root)
-            .map_err(|error| LpmError::Workspace(error.to_string()))?
+        || crate::workspace_discovery_cache::discover_workspace(root)
+            .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?
             .is_some_and(|workspace| workspace_has_lockfile(&workspace));
     Ok(super::workspace_lockfile::decide_auto_frozen(
-        &root,
+        root,
         has_lockfile,
     ))
 }
