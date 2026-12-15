@@ -308,6 +308,9 @@ jobs:
       - name: Runtime readiness bench helper tests
         run: node bench/scripts/run-runtime-readiness.mjs --self-test
 
+      - name: PGO offline training helper tests
+        run: node scripts/release/pgo-train.mjs --self-test
+
       - name: Portable env decoder regression
         run: python3 -m unittest discover -s scripts/tests -p test_export_env_validator.py
 

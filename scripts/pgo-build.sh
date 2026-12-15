@@ -1,112 +1,124 @@
 #!/usr/bin/env bash
-# Phase 39 P4 — Profile-Guided Optimization build recipe.
+# Two-pass Profile-Guided Optimization (PGO) build for `lpm-rs`.
 #
-# Two-pass build:
-#   1. Instrumented build (emits `.profraw` files while running a
-#      training workload).
-#   2. Train: run `lpm install` against the benchmark fixture 3×
-#      cold, which stresses resolve / fetch / extract / scan / link
-#      hot paths (NDJSON parse, SHA-512, tar walk, behavioral scan,
-#      symlink + clonefile loops).
-#   3. Merge `.profraw` → `.profdata` via llvm-profdata.
-#   4. Rebuild with `-Cprofile-use` applied on top of the existing
-#      release profile (LTO + codegen-units=1 + opt-level=3 + strip).
+#   1. Instrumented build (`-Cprofile-generate`) with thin LTO for fast pass-1 builds.
+#   2. Offline hermetic training via `scripts/release/pgo-train.mjs` (startup, cold,
+#      fresh-warm, ci-warm, ci-cold, up-to-date, workspace monorepo).
+#   3. Merge `.profraw` -> `.profdata` using the active toolchain's `llvm-profdata`.
+#   4. Optimized release build (`-Cprofile-use`) with full LTO from `[profile.release]`.
 #
 # Prereqs:
-#   rustup component add llvm-tools-preview
-#
-# Artifacts:
-#   $OUT_DIR/pgo-profdata/merged.profdata    — training profile
-#   $OUT_DIR/release/lpm-rs                  — PGO-optimized binary
+#   rustup component add llvm-tools
+#   node (v18+)
 #
 # Usage:
-#   ./scripts/pgo-build.sh                   # default OUT_DIR=/tmp/lpm-pgo
-#   OUT_DIR=/path/to/dir ./scripts/pgo-build.sh
+#   ./scripts/pgo-build.sh
+#   OUT_DIR=/tmp/lpm-pgo ./scripts/pgo-build.sh
+#   TARGET=aarch64-apple-darwin OUT_DIR=/tmp/lpm-pgo ./scripts/pgo-build.sh
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="${OUT_DIR:-/tmp/lpm-pgo}"
+TARGET="${TARGET:-}"
+FEATURES="${FEATURES:-}"
+EXTRA_RUSTFLAGS="${RUSTFLAGS:-}"
+PASS1_LTO="${PGO_PASS1_LTO:-thin}"
+PASS1_CGU="${PGO_PASS1_CODEGEN_UNITS:-16}"
 PROFRAW_DIR="$OUT_DIR/pgo-profraw"
 PROFDATA_DIR="$OUT_DIR/pgo-profdata"
 PROFDATA="$PROFDATA_DIR/merged.profdata"
-BENCH_FIXTURE="$REPO_ROOT/bench/project/package.json"
-TRAINING_WORKDIR="$OUT_DIR/pgo-train"
 
-LLVM_PROFDATA="$(find "$HOME/.rustup" -name llvm-profdata 2>/dev/null | head -1 || true)"
-if [[ -z "$LLVM_PROFDATA" ]]; then
-	echo "error: llvm-profdata not found. Run:" >&2
-	echo "  rustup component add llvm-tools-preview" >&2
+SYSROOT="$(rustc --print sysroot)"
+HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
+if [[ ! -x "$LLVM_PROFDATA" && -x "${LLVM_PROFDATA}.exe" ]]; then
+	LLVM_PROFDATA="${LLVM_PROFDATA}.exe"
+fi
+if [[ ! -x "$LLVM_PROFDATA" ]]; then
+	echo "error: llvm-profdata not found at $LLVM_PROFDATA" >&2
+	echo "Install it with: rustup component add llvm-tools" >&2
 	exit 1
 fi
 
-mkdir -p "$OUT_DIR" "$PROFRAW_DIR" "$PROFDATA_DIR" "$TRAINING_WORKDIR"
+command -v node >/dev/null || {
+	echo "error: node is required to run scripts/release/pgo-train.mjs" >&2
+	exit 1
+}
 
-# ── Pass 1: instrumented build ───────────────────────────────────────
-#
-# Writing .profraw from a parallel workload overwrites itself unless
-# `%p` (PID) + `%m` (module signature) are in the filename. The
-# `LLVM_PROFILE_FILE` env var is consumed by the instrumented binary
-# at runtime, NOT at compile time — set it before running, not here.
-echo "▶ pass 1: instrumented build"
-CARGO_TARGET_DIR="$OUT_DIR" \
-	RUSTFLAGS="-Cprofile-generate=$PROFRAW_DIR" \
-	cargo build --release -p lpm-cli
+rm -rf "$PROFRAW_DIR" "$PROFDATA_DIR"
+mkdir -p "$OUT_DIR" "$PROFRAW_DIR" "$PROFDATA_DIR"
 
-LPM_BIN="$OUT_DIR/release/lpm-rs"
-if [[ ! -x "$LPM_BIN" ]]; then
-	echo "error: instrumented binary missing at $LPM_BIN" >&2
+CARGO_ARGS=(build --locked --release -p lpm-cli --bin lpm-rs)
+if [[ -n "$TARGET" ]]; then
+	CARGO_ARGS+=(--target "$TARGET")
+	BIN_REL="$TARGET/release/lpm-rs"
+else
+	BIN_REL="release/lpm-rs"
+fi
+if [[ -n "$FEATURES" ]]; then
+	CARGO_ARGS+=(--features "$FEATURES")
+fi
+
+# Pass 1 uses its own target directory so profile-generate object artifacts
+# never collide with Pass 2's profile-use cache.
+PASS1_TARGET_DIR="$OUT_DIR/pass1-target"
+PASS2_TARGET_DIR="$OUT_DIR/pass2-target"
+BUILD_PROFRAW_DIR="$OUT_DIR/build-profraw"
+rm -rf "$BUILD_PROFRAW_DIR"
+mkdir -p "$BUILD_PROFRAW_DIR"
+
+EFFECTIVE_TARGET="${TARGET:-$HOST_TRIPLE}"
+PASS1_RUSTFLAGS="${EXTRA_RUSTFLAGS:+$EXTRA_RUSTFLAGS }-Cprofile-generate=$PROFRAW_DIR"
+if [[ "$EFFECTIVE_TARGET" == aarch64-*linux* ]]; then
+	# Instrumented pass-1 `.text` can exceed AArch64's 128 MiB BL branch range
+	# under GNU ld.bfd without explicit stub-group placement.
+	PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -C link-arg=-Wl,--stub-group-size=67108864"
+fi
+
+echo "▶ pass 1: instrumented build (lto=$PASS1_LTO, codegen-units=$PASS1_CGU)"
+# Direct proc-macro and build.rs profile writes away from $PROFRAW_DIR so
+# build-time helpers neither pollute the training profile nor collide.
+CARGO_TARGET_DIR="$PASS1_TARGET_DIR" \
+	CARGO_PROFILE_RELEASE_LTO="$PASS1_LTO" \
+	CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$PASS1_CGU" \
+	LLVM_PROFILE_FILE="$BUILD_PROFRAW_DIR/build-%p-%m.profraw" \
+	RUSTFLAGS="$PASS1_RUSTFLAGS" \
+	cargo "${CARGO_ARGS[@]}"
+rm -rf "$BUILD_PROFRAW_DIR"
+
+INSTRUMENTED_BIN="$PASS1_TARGET_DIR/$BIN_REL"
+if [[ ! -x "$INSTRUMENTED_BIN" && -x "${INSTRUMENTED_BIN}.exe" ]]; then
+	INSTRUMENTED_BIN="${INSTRUMENTED_BIN}.exe"
+fi
+if [[ ! -x "$INSTRUMENTED_BIN" ]]; then
+	echo "error: instrumented binary missing at $INSTRUMENTED_BIN" >&2
 	exit 1
 fi
 
-# ── Pass 2: training workload ────────────────────────────────────────
-echo "▶ pass 2: training workload (3 cold installs on bench fixture)"
-cp "$BENCH_FIXTURE" "$TRAINING_WORKDIR/"
+echo "▶ pass 2: offline training workload"
+node "$REPO_ROOT/scripts/release/pgo-train.mjs" \
+	--lpm-bin "$INSTRUMENTED_BIN" \
+	--profraw-dir "$PROFRAW_DIR"
 
-for i in 1 2 3; do
-	echo "  training run $i/3"
-	# Cold: wipe project state + global store + metadata cache so the
-	# instrumented binary exercises the full resolve → fetch → extract
-	# → link critical path on each iteration.
-	(cd "$TRAINING_WORKDIR" && rm -rf node_modules lpm.lock lpm.lockb)
-	rm -rf "$HOME/.lpm/cache" "$HOME/.lpm/store" 2>/dev/null || true
-	# `%p` per-PID filename keeps the 3 runs' .profraw distinct.
-	(cd "$TRAINING_WORKDIR" && \
-		LLVM_PROFILE_FILE="$PROFRAW_DIR/lpm-%p-%m.profraw" \
-		"$LPM_BIN" install --allow-new >/dev/null 2>&1) || {
-		echo "warning: training run $i failed; continuing" >&2
-	}
-done
-
-RAW_COUNT=$(find "$PROFRAW_DIR" -name '*.profraw' | wc -l | tr -d ' ')
-if [[ "$RAW_COUNT" -eq 0 ]]; then
-	echo "error: no .profraw files written. Check RUSTFLAGS and training workload." >&2
-	exit 1
-fi
-echo "  wrote $RAW_COUNT .profraw files"
-
-# ── Pass 3: merge profiles ───────────────────────────────────────────
-echo "▶ pass 3: merge .profraw → .profdata"
+echo "▶ pass 3: merge .profraw -> .profdata"
 "$LLVM_PROFDATA" merge -o "$PROFDATA" "$PROFRAW_DIR"/*.profraw
 PROFDATA_SIZE=$(wc -c < "$PROFDATA" | tr -d ' ')
 echo "  merged profile: $PROFDATA ($PROFDATA_SIZE bytes)"
 
-# ── Pass 4: PGO-optimized build ──────────────────────────────────────
-#
-# `-Cprofile-use` applied on top of the existing release profile
-# (LTO + codegen-units=1 + strip from Cargo.toml [profile.release]).
-# `-Cllvm-args=-pgo-warn-missing-function` surfaces hot functions the
-# training didn't cover — useful for expanding the workload later.
-echo "▶ pass 4: PGO build"
-# Re-use the same CARGO_TARGET_DIR so incremental artefacts are kept;
-# RUSTFLAGS differ from pass 1 so cargo will recompile anyway.
-CARGO_TARGET_DIR="$OUT_DIR" \
-	RUSTFLAGS="-Cprofile-use=$PROFDATA -Cllvm-args=-pgo-warn-missing-function" \
-	cargo build --release -p lpm-cli
+echo "▶ pass 4: PGO release build (full LTO)"
+CARGO_TARGET_DIR="$PASS2_TARGET_DIR" \
+	RUSTFLAGS="${EXTRA_RUSTFLAGS:+$EXTRA_RUSTFLAGS }-Cprofile-use=$PROFDATA" \
+	cargo "${CARGO_ARGS[@]}"
 
-BINARY_SIZE=$(stat -f%z "$LPM_BIN" 2>/dev/null || stat -c%s "$LPM_BIN")
+FINAL_BIN="$PASS2_TARGET_DIR/$BIN_REL"
+if [[ ! -x "$FINAL_BIN" && -x "${FINAL_BIN}.exe" ]]; then
+	FINAL_BIN="${FINAL_BIN}.exe"
+fi
+mkdir -p "$OUT_DIR/release"
+cp "$FINAL_BIN" "$OUT_DIR/release/$(basename "$FINAL_BIN")"
+OUT_BIN="$OUT_DIR/release/$(basename "$FINAL_BIN")"
+BINARY_SIZE=$(wc -c < "$OUT_BIN" | tr -d ' ')
+
 echo
-echo "✓ PGO build complete: $LPM_BIN ($BINARY_SIZE bytes)"
+echo "✓ PGO build complete: $OUT_BIN ($BINARY_SIZE bytes)"
 echo "  profile: $PROFDATA"
-echo
-echo "Next: compare against a non-PGO build with the same flags via:"
-echo "  LPM_BIN=$LPM_BIN bench/run.sh cold-install-clean"

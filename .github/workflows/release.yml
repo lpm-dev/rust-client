@@ -378,6 +378,9 @@ jobs:
       - name: Runtime readiness bench helper tests
         run: node bench/scripts/run-runtime-readiness.mjs --self-test
 
+      - name: PGO offline training helper tests
+        run: node scripts/release/pgo-train.mjs --self-test
+
       - name: Portable env decoder regression
         run: python3 -m unittest discover -s scripts/tests -p test_export_env_validator.py
 
@@ -589,6 +592,12 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
+          components: llvm-tools
+
+      - name: Install Node 22 for PGO training and Linux ABI verification
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
 
       - name: Install musl build tools
         if: matrix.target == 'x86_64-unknown-linux-musl'
@@ -598,11 +607,36 @@ jobs:
           echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc' >> "$GITHUB_ENV"
           echo 'CC_x86_64_unknown_linux_musl=musl-gcc' >> "$GITHUB_ENV"
 
-      - name: Build
+      - name: Build (PGO)
         if: matrix.target != 'x86_64-unknown-linux-musl' && matrix.portable_glibc != true
         env:
           MATRIX_TARGET: ${{ matrix.target }}
-        run: cargo build --locked --release --target "$MATRIX_TARGET" -p lpm-cli
+        run: |
+          set -euo pipefail
+          PGO_DIR="$RUNNER_TEMP/pgo"
+          rm -rf "$PGO_DIR"
+          mkdir -p "$PGO_DIR/profraw" "$PGO_DIR/build-profraw"
+          SYSROOT="$(rustc --print sysroot)"
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
+          test -x "$LLVM_PROFDATA"
+
+          CARGO_TARGET_DIR="$PGO_DIR/pass1-target" \
+            CARGO_PROFILE_RELEASE_LTO=thin \
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            LLVM_PROFILE_FILE="$PGO_DIR/build-profraw/build-%p-%m.profraw" \
+            RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw" \
+            cargo build --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs
+
+          node scripts/release/pgo-train.mjs \
+            --lpm-bin "$PGO_DIR/pass1-target/${MATRIX_TARGET}/release/lpm-rs" \
+            --profraw-dir "$PGO_DIR/profraw"
+
+          "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
+          rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw"
+
+          RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
+            cargo build --locked --release --target "$MATRIX_TARGET" -p lpm-cli
 
       - name: Preserve app-bundle macOS binary
         if: runner.os == 'macOS'
@@ -610,16 +644,70 @@ jobs:
           MATRIX_TARGET: ${{ matrix.target }}
         run: cp "target/${MATRIX_TARGET}/release/lpm-rs" "$RUNNER_TEMP/lpm-rs-app-bundle"
 
-      - name: Build portable GNU Linux binary
+      - name: Build portable GNU Linux binary (PGO)
         if: matrix.portable_glibc == true
         env:
           MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
           MATRIX_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          PGO_DIR="$RUNNER_TEMP/pgo"
+          rm -rf "$PGO_DIR"
+          mkdir -p "$PGO_DIR/profraw" "$PGO_DIR/build-profraw"
+          SYSROOT="$(rustc --print sysroot)"
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
+          test -x "$LLVM_PROFDATA"
+
+          PASS1_RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=/pgo/profraw"
+          if [[ "$MATRIX_TARGET" == aarch64-* ]]; then
+            # Instrumented pass-1 .text can exceed AArch64's 128 MiB BL range under GNU ld.bfd.
+            PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -C link-arg=-Wl,--stub-group-size=67108864"
+          fi
+
           docker run --rm \
             --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/work" \
+            --mount "type=bind,source=$PGO_DIR,target=/pgo" \
+            --mount "type=bind,source=$HOME/.cargo,target=/cargo" \
+            --mount "type=bind,source=$HOME/.rustup,target=/rustup,readonly" \
+            --workdir /work \
+            --env CARGO_HOME=/cargo \
+            --env CARGO_INCREMENTAL \
+            --env CARGO_TARGET_DIR=/pgo/pass1-target \
+            --env CARGO_PROFILE_RELEASE_LTO=thin \
+            --env CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            --env LLVM_PROFILE_FILE=/pgo/build-profraw/build-%p-%m.profraw \
+            --env HOME=/tmp/lpm-home \
+            --env LPM_BUILD_VERSION \
+            --env MATRIX_TARGET \
+            --env "RUSTFLAGS=$PASS1_RUSTFLAGS" \
+            --env RUSTUP_HOME=/rustup \
+            --env RUST_TOOLCHAIN \
+            "${MATRIX_BUILD_IMAGE}" \
+            bash -ceu '
+              export PATH="/cargo/bin:$PATH"
+              cargo "+${RUST_TOOLCHAIN}" build \
+                --locked \
+                --release \
+                --target "${MATRIX_TARGET}" \
+                -p lpm-cli \
+                --bin lpm-rs \
+                --features portable-linux
+            '
+
+          node scripts/release/pgo-train.mjs \
+            --lpm-bin "$PGO_DIR/pass1-target/${MATRIX_TARGET}/release/lpm-rs" \
+            --profraw-dir "$PGO_DIR/profraw"
+
+          "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
+          rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw"
+
+          PASS2_RUSTFLAGS="$RUSTFLAGS -Cprofile-use=/pgo/merged.profdata"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD,target=/work" \
+            --mount "type=bind,source=$PGO_DIR,target=/pgo,readonly" \
             --mount "type=bind,source=$HOME/.cargo,target=/cargo" \
             --mount "type=bind,source=$HOME/.rustup,target=/rustup,readonly" \
             --workdir /work \
@@ -628,7 +716,7 @@ jobs:
             --env HOME=/tmp/lpm-home \
             --env LPM_BUILD_VERSION \
             --env MATRIX_TARGET \
-            --env RUSTFLAGS \
+            --env "RUSTFLAGS=$PASS2_RUSTFLAGS" \
             --env RUSTUP_HOME=/rustup \
             --env RUST_TOOLCHAIN \
             "${MATRIX_BUILD_IMAGE}" \
@@ -642,11 +730,36 @@ jobs:
                 --features portable-linux
             '
 
-      - name: Build static musl binary
+      - name: Build static musl binary (PGO)
         if: matrix.target == 'x86_64-unknown-linux-musl'
         env:
           MATRIX_TARGET: ${{ matrix.target }}
-        run: cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -C link-arg=-static
+        run: |
+          set -euo pipefail
+          PGO_DIR="$RUNNER_TEMP/pgo"
+          rm -rf "$PGO_DIR"
+          mkdir -p "$PGO_DIR/profraw" "$PGO_DIR/build-profraw"
+          SYSROOT="$(rustc --print sysroot)"
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
+          test -x "$LLVM_PROFDATA"
+
+          CARGO_TARGET_DIR="$PGO_DIR/pass1-target" \
+            CARGO_PROFILE_RELEASE_LTO=thin \
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            LLVM_PROFILE_FILE="$PGO_DIR/build-profraw/build-%p-%m.profraw" \
+            RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw" \
+            cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -C link-arg=-static
+
+          node scripts/release/pgo-train.mjs \
+            --lpm-bin "$PGO_DIR/pass1-target/${MATRIX_TARGET}/release/lpm-rs" \
+            --profraw-dir "$PGO_DIR/profraw"
+
+          "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
+          rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw"
+
+          RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
+            cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -C link-arg=-static
 
       - name: Stage non-macOS binary
         if: runner.os != 'macOS'
@@ -656,12 +769,6 @@ jobs:
         run: |
           cp "target/${MATRIX_TARGET}/release/lpm-rs" "$MATRIX_BINARY"
           chmod +x "$MATRIX_BINARY"
-
-      - name: Install Node 22 for GNU Linux ABI verification
-        if: matrix.portable_glibc == true
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
 
       - name: Verify GNU Linux ABI ceiling
         if: matrix.portable_glibc == true
@@ -1226,12 +1333,71 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
+          components: llvm-tools
 
-      - name: Build CLI
+      - name: Install Node 22 for PGO training
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Build CLI (PGO)
         shell: pwsh
         env:
           MATRIX_TARGET: ${{ matrix.target }}
-        run: cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pgoDir = Join-Path $env:RUNNER_TEMP 'pgo'
+          if ($pgoDir -match '\s') {
+            throw "PGO temp path must not contain whitespace: $pgoDir"
+          }
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $pgoDir
+          $profrawDir = Join-Path $pgoDir 'profraw'
+          $buildProfrawDir = Join-Path $pgoDir 'build-profraw'
+          $pass1TargetDir = Join-Path $pgoDir 'pass1-target'
+          $mergedProfdata = Join-Path $pgoDir 'merged.profdata'
+          New-Item -ItemType Directory -Force -Path $profrawDir, $buildProfrawDir | Out-Null
+
+          $sysroot = (rustc --print sysroot).Trim()
+          $hostLine = (rustc -vV | Where-Object { $_ -like 'host:*' } | Select-Object -First 1)
+          $hostTriple = $hostLine.Split(':', 2)[1].Trim()
+          $llvmProfdata = Join-Path $sysroot "lib\rustlib\$hostTriple\bin\llvm-profdata.exe"
+          if (-not (Test-Path $llvmProfdata)) {
+            throw "llvm-profdata.exe not found at $llvmProfdata"
+          }
+
+          $origRustflags = $env:RUSTFLAGS
+          try {
+            $env:CARGO_TARGET_DIR = $pass1TargetDir
+            $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
+            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
+            $env:LLVM_PROFILE_FILE = Join-Path $buildProfrawDir 'build-%p-%m.profraw'
+            $env:RUSTFLAGS = "$origRustflags -Cprofile-generate=$profrawDir"
+            cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item Env:CARGO_TARGET_DIR, Env:CARGO_PROFILE_RELEASE_LTO, Env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS, Env:LLVM_PROFILE_FILE -ErrorAction SilentlyContinue
+            $env:RUSTFLAGS = $origRustflags
+          }
+
+          $instBin = Join-Path $pass1TargetDir "$env:MATRIX_TARGET\release\lpm-rs.exe"
+          node scripts/release/pgo-train.mjs --lpm-bin $instBin --profraw-dir $profrawDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $profrawFiles = @(Get-ChildItem -Path $profrawDir -Filter '*.profraw' | Select-Object -ExpandProperty FullName)
+          if ($profrawFiles.Count -eq 0) {
+            throw "No .profraw files produced in $profrawDir"
+          }
+          & $llvmProfdata merge -o $mergedProfdata @profrawFiles
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force $pass1TargetDir, $buildProfrawDir, $profrawDir
+
+          try {
+            $env:RUSTFLAGS = "$origRustflags -Cprofile-use=$mergedProfdata"
+            cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            $env:RUSTFLAGS = $origRustflags
+          }
 
       - name: Build sandbox helper
         shell: pwsh
