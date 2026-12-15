@@ -592,19 +592,106 @@ pub struct LinkEntryRequest {
     pub platform: Arc<LinkMetaPlatform>,
 }
 
-/// Moves the staged `staged` over the directory `target`: `target` moves
-/// aside first and is removed once `staged` took its place, or put back if
-/// it couldn't. A leftover moved aside is a staging directory a later sweep
-/// removes.
-fn swap_into_place(staged: &Path, target: &Path) -> std::io::Result<()> {
+/// Puts the staged `staged` in the place of the existing entry `target`.
+/// Where the OS swaps two entries in one call (Linux, macOS), `target` isn't
+/// moved away first, so a process loading from it, such as a consumer of an
+/// injected copy that a refresh replaces, doesn't find it missing between
+/// two renames. Linux makes the swap atomic. The old entry, left at
+/// `staged`, is then removed, whatever kind of entry it was. Where the swap
+/// fails, for any reason, the two renames of [`swap_into_place_by_renames`]
+/// run instead. An entry that can't be moved aside, such as one in an
+/// overlay filesystem's lower layer, can still be removed: it is then
+/// removed first, and `staged` renamed in. When `staged` couldn't be moved
+/// in after `target` was moved aside, `target` is put back.
+fn replace_entry(staged: &Path, target: &Path) -> std::io::Result<()> {
+    if exchange_entries(staged, target) {
+        let _ = lpm_common::remove_path_entry(staged);
+        return Ok(());
+    }
+    match swap_into_place_by_renames(staged, target) {
+        Ok(()) => Ok(()),
+        Err(RenameSwapError::MoveAside) => {
+            match lpm_common::remove_path_entry(target) {
+                Ok(()) => {}
+                // Already gone, as when another install moved it.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            std::fs::rename(staged, target)
+        }
+        Err(RenameSwapError::MoveIn(error)) => Err(error),
+    }
+}
+
+/// Which rename of [`swap_into_place_by_renames`] failed.
+#[derive(Debug)]
+enum RenameSwapError {
+    /// `target` couldn't be moved aside; nothing changed.
+    MoveAside,
+    /// `staged` couldn't take `target`'s place; `target` was put back.
+    MoveIn(std::io::Error),
+}
+
+/// Moves `target` aside, renames `staged` into its place, and removes the
+/// entry moved aside, or puts it back if `staged` couldn't take its place.
+/// A leftover moved aside is a staging entry a later sweep removes.
+fn swap_into_place_by_renames(staged: &Path, target: &Path) -> Result<(), RenameSwapError> {
     let aside = tmp_sibling(target);
-    std::fs::rename(target, &aside)?;
+    std::fs::rename(target, &aside).map_err(|_| RenameSwapError::MoveAside)?;
     if let Err(error) = std::fs::rename(staged, target) {
         let _ = std::fs::rename(&aside, target);
-        return Err(error);
+        return Err(RenameSwapError::MoveIn(error));
     }
-    let _ = std::fs::remove_dir_all(&aside);
+    let _ = lpm_common::remove_path_entry(&aside);
     Ok(())
+}
+
+/// Whether the entries `a` and `b` were swapped in one call. `false` where
+/// the OS or the filesystem can't, or the call failed.
+#[cfg(target_os = "linux")]
+fn exchange_entries(a: &Path, b: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let (Ok(a), Ok(b)) = (
+        std::ffi::CString::new(a.as_os_str().as_bytes()),
+        std::ffi::CString::new(b.as_os_str().as_bytes()),
+    ) else {
+        return false;
+    };
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    let exchanged = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    exchanged == 0
+}
+
+/// Whether the entries `a` and `b` were swapped in one call. `false` where
+/// the OS or the filesystem can't, or the call failed.
+#[cfg(target_os = "macos")]
+fn exchange_entries(a: &Path, b: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let (Ok(a), Ok(b)) = (
+        std::ffi::CString::new(a.as_os_str().as_bytes()),
+        std::ffi::CString::new(b.as_os_str().as_bytes()),
+    ) else {
+        return false;
+    };
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) == 0 }
+}
+
+/// No one-call swap here (Windows has none for directories).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn exchange_entries(_a: &Path, _b: &Path) -> bool {
+    false
 }
 
 /// What populating a store object from a local folder made of it.
@@ -3020,18 +3107,14 @@ impl Store {
                 return Err(error);
             }
         };
-        // Replaced only once its successor is staged, so readers find the
-        // entry missing for as short a time as the swap takes.
-        if final_dir.symlink_metadata().is_ok()
-            && let Err(error) = lpm_common::remove_path_entry(&final_dir)
-        {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(LpmError::Store(format!(
-                "failed to remove stale virtual-store link entry at {}: {error}",
-                final_dir.display()
-            )));
-        }
-        if let Err(error) = std::fs::rename(&tmp_dir, &final_dir) {
+        // Replaced only once its successor is staged, and swapped in, so a
+        // process loading from the entry doesn't find it missing.
+        let published = if final_dir.symlink_metadata().is_ok() {
+            replace_entry(&tmp_dir, &final_dir)
+        } else {
+            std::fs::rename(&tmp_dir, &final_dir)
+        };
+        if let Err(error) = published {
             let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(LpmError::Store(format!(
                 "failed to publish virtual-store link entry at {}: {error}",
@@ -3222,8 +3305,9 @@ impl Store {
         // (sidecar lingered, but the package dir got truncated) or causes
         // the subsequent rename to hard-fail with ENOTEMPTY against a
         // non-empty leftover. The stale entry stays in place until its
-        // replacement is staged, so a project linking it never sees it
-        // missing for longer than two renames.
+        // replacement is staged, and is then swapped with it
+        // ([`replace_entry`]), so a project linking it doesn't find it
+        // missing.
         let mut stale_entry = false;
         if final_dir.exists() {
             let reuse_check_start = std::time::Instant::now();
@@ -3383,8 +3467,8 @@ impl Store {
         };
 
         let rename_start = std::time::Instant::now();
-        let rename_result = if stale_entry && final_dir.exists() {
-            swap_into_place(&tmp_dir, &final_dir)
+        let rename_result = if stale_entry && final_dir.symlink_metadata().is_ok() {
+            replace_entry(&tmp_dir, &final_dir)
         } else {
             std::fs::rename(&tmp_dir, &final_dir)
         };
@@ -3444,26 +3528,21 @@ impl Store {
                         },
                     });
                 }
-                if final_dir.exists() {
-                    // Final dir exists but is incomplete or stale. Remove the
-                    // leftover and retry the rename once; a third attempt won't
-                    // change filesystem-level failures such as permission errors.
+                if final_dir.symlink_metadata().is_ok() {
+                    // Final dir exists but is incomplete or stale. Swap the
+                    // staged entry in once; a third attempt won't change
+                    // filesystem-level failures such as permission errors.
                     tracing::warn!(
                         target = %final_dir.display(),
-                        "virtual store: rename hit incomplete or stale leftover; removing and retrying once"
+                        "virtual store: rename hit incomplete or stale leftover; replacing it once"
                     );
-                    if let Err(e) = std::fs::remove_dir_all(&final_dir) {
-                        let _ = std::fs::remove_dir_all(&tmp_dir);
-                        return Err(LpmError::Store(format!(
-                            "failed to remove incomplete or stale virtual-store link entry during retry at {}: {e}",
-                            final_dir.display()
-                        )));
-                    }
                     timings.collision_recovery_ms = timings
                         .collision_recovery_ms
                         .saturating_add(recovery_start.elapsed().as_millis());
                     let retry_rename_start = std::time::Instant::now();
-                    let retry_rename_result = std::fs::rename(&tmp_dir, &final_dir);
+                    // Swapped, so a process loading from the entry doesn't
+                    // find it missing.
+                    let retry_rename_result = replace_entry(&tmp_dir, &final_dir);
                     let renamed = std::time::Instant::now();
                     timings.rename_ms = timings
                         .rename_ms
@@ -3569,6 +3648,11 @@ impl Store {
         })?;
         let iter = read_dir.filter_map(|entry| {
             let entry = entry.ok()?;
+            // A stage, or an old entry a replacement left, keeps a sidecar
+            // but is no entry.
+            if super::fs_util::is_staging_dir_name(&entry.file_name()) {
+                return None;
+            }
             let link_dir = entry.path();
             let file_type = entry.file_type().ok()?;
             if file_type.is_symlink() {
