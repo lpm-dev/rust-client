@@ -1784,6 +1784,49 @@ fn commit_pending_manifest_transactions() -> Result<(), LpmError> {
     })
 }
 
+/// The frozen preflight a recursive install runs before any hook, for the
+/// workspace projects `targets` names by directory, as the workspace
+/// discovered it, and manifest: `lpm.lock` needs no migration, holds no
+/// removed importer, and holds each target with a manifest that matches.
+pub(super) fn validate_frozen_preflight_for_projects(
+    workspace: &lpm_workspace::Workspace,
+    targets: &[(&Path, &lpm_workspace::PackageJson)],
+) -> Result<(), LpmError> {
+    let legacy_importers = workspace
+        .members
+        .iter()
+        .map(|member| {
+            importer_key(&workspace.root, &member.path).map(|key| (key, member.path.clone()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let coordinator = WorkspaceLockfileCoordinator::new(&workspace.root, &legacy_importers)?;
+    let importers = targets
+        .iter()
+        .map(|(dir, package)| importer_key(&workspace.root, dir).map(|key| (key, *package)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let importers: Vec<(&str, &lpm_workspace::PackageJson)> = importers
+        .iter()
+        .map(|(key, package)| (key.as_str(), *package))
+        .collect();
+    let global_auto_install_peers = crate::commands::config::GlobalConfig::load_checked()
+        .ok()
+        .and_then(|config| config.get_bool("auto-install-peers"));
+    coordinator.validate_frozen_preflight_for_targets(
+        &workspace.root_package,
+        &importers,
+        global_auto_install_peers,
+    )
+}
+
+/// Whether the workspace of the member install running here has a lockfile,
+/// its `lpm.lock` or a member's older one, which decides frozen mode as a
+/// recursive install decides it. `None` outside a member install.
+pub(super) fn active_workspace_has_lockfile() -> Option<bool> {
+    ACTIVE_TARGET
+        .try_with(|target| target.coordinator.existing.is_some())
+        .ok()
+}
+
 pub(super) fn importer_key(root: &Path, target: &Path) -> Result<String, LpmError> {
     let relative = target.strip_prefix(root).map_err(|_| {
         LpmError::Internal(format!(

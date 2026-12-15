@@ -1299,6 +1299,14 @@ async fn async_main(cli: Cli) -> Result<()> {
                     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
                 })
                     } else {
+                        // A frozen install that can't keep lpm.lock fails
+                        // before pnpm:devPreinstall, as a recursive one does.
+                        commands::install::validate_frozen_member_install(
+                            &cwd,
+                            frozen_lockfile_mode,
+                            omit_policy,
+                        )
+                        .await?;
                         let root_lifecycle =
                             commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
                         root_lifecycle.run_before_install(&cwd, cli.json)?;
@@ -3193,6 +3201,14 @@ async fn async_main(cli: Cli) -> Result<()> {
                     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
                 })
             } else {
+                // `lpm ci` never updates lpm.lock: a member it can't keep
+                // fails before pnpm:devPreinstall, as the root's run does.
+                commands::install::validate_frozen_member_install(
+                    &cwd,
+                    commands::install::FrozenLockfileMode::Always,
+                    omit_policy,
+                )
+                .await?;
                 let root_lifecycle = commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
                 root_lifecycle.run_before_install(&cwd, cli.json)?;
 

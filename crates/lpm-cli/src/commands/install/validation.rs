@@ -13,11 +13,19 @@ pub(crate) enum FrozenLockfileMode {
 }
 
 impl FrozenLockfileMode {
+    /// Whether the install of the project whose lockfile is `lockfile_path`
+    /// runs frozen. In CI, `Auto` freezes a workspace project whenever the
+    /// workspace has a lockfile, as a recursive install does, so a member
+    /// missing from `lpm.lock` is refused rather than written in.
     pub(super) fn is_active(self, lockfile_path: &Path) -> bool {
         match self {
             Self::Always => true,
             Self::Never => false,
-            Self::Auto => workspace_lockfile::exists(lockfile_path) && install_running_in_ci(),
+            Self::Auto => {
+                install_running_in_ci()
+                    && workspace_lockfile::active_workspace_has_lockfile()
+                        .unwrap_or_else(|| workspace_lockfile::exists(lockfile_path))
+            }
         }
     }
 }

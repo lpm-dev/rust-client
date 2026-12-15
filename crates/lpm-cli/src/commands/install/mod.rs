@@ -107,7 +107,9 @@ use manifest::*;
 pub(crate) use manifest::{AddInstallOptions, run_add_packages, run_install_filtered_add};
 #[cfg(test)]
 pub(crate) use manifest::{StagedKind, stage_packages_to_manifest};
-pub(crate) use member_closure::{copied_workspace_peer_names, workspace_linked_dependency_names};
+pub(crate) use member_closure::{
+    copied_workspace_peer_names, validate_frozen_member_install, workspace_linked_dependency_names,
+};
 use package::*;
 use patches::*;
 pub(crate) use peer::peer_issues_json_value;
@@ -936,6 +938,8 @@ pub(crate) async fn run_with_options_with_lpm_root(
         verbose,
         audit_after_install,
     };
+    member_closure::validate_frozen_member_install(project_dir, frozen_lockfile, omit_policy)
+        .await?;
     boxed_future(|| {
         member_closure::install_workspace_dependency_members(
             client,

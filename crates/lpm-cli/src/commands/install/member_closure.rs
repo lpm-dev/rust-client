@@ -735,6 +735,95 @@ fn local_folder(row: &lpm_lockfile::LockedPackage) -> Option<&str> {
         .or_else(|| source.strip_prefix("link+"))
 }
 
+/// The projects whose frozen preflight passed in this command, canonical.
+static FROZEN_PREFLIGHT_PASSED: std::sync::LazyLock<std::sync::Mutex<HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Before any lifecycle hook of a frozen install of the workspace project at
+/// `project_dir` outside a recursive install, checks what a recursive
+/// install checks for its targets, for the project and every workspace
+/// project it links: `lpm.lock` needs no migration and holds each of them
+/// with a manifest that matches. Without this, the project's
+/// `pnpm:devPreinstall` and the installs of the projects it links, with
+/// their hooks, would run before the frozen install refused the lockfile.
+/// `Auto` freezes the install in CI when the workspace has a lockfile, as a
+/// recursive install does.
+pub(crate) async fn validate_frozen_member_install(
+    project_dir: &Path,
+    frozen_lockfile: super::FrozenLockfileMode,
+    omit_policy: InstallOmitPolicy,
+) -> Result<(), LpmError> {
+    if frozen_lockfile == super::FrozenLockfileMode::Never
+        || super::workspace::in_recursive_install()
+        || super::workspace_lockfile::active()
+        || super::workspace_lockfile::mutation_active()
+    {
+        return Ok(());
+    }
+    let Some(workspace) = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
+        .flatten()
+    else {
+        return Ok(());
+    };
+    let frozen = match frozen_lockfile {
+        super::FrozenLockfileMode::Always => true,
+        super::FrozenLockfileMode::Never => false,
+        super::FrozenLockfileMode::Auto => {
+            super::install_running_in_ci()
+                && (workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file()
+                    || workspace
+                        .members
+                        .iter()
+                        .any(|member| member.path.join(lpm_lockfile::LOCKFILE_NAME).is_file()))
+        }
+    };
+    if !frozen {
+        return Ok(());
+    }
+    let project = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
+    if FROZEN_PREFLIGHT_PASSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&project)
+    {
+        return Ok(());
+    }
+    let projects = crate::workspace_discovery_cache::scope_discovery(
+        project_dir,
+        Some(Arc::clone(&workspace)),
+        async {
+            let mut graph = WorkspaceLinkGraph::new(&workspace, omit_policy)?;
+            let Some(id) = graph.project_of(&project) else {
+                return Ok::<_, LpmError>(Vec::new());
+            };
+            let mut projects = vec![id];
+            projects.extend(graph.closure(&[id]));
+            Ok(projects)
+        },
+    )
+    .await?;
+    if projects.is_empty() {
+        return Ok(());
+    }
+    let targets: Vec<(&Path, &lpm_workspace::PackageJson)> = projects
+        .into_iter()
+        .map(|id| match id.checked_sub(1) {
+            None => (workspace.root.as_path(), &workspace.root_package),
+            Some(member) => {
+                let member = &workspace.members[member];
+                (member.path.as_path(), &member.package)
+            }
+        })
+        .collect();
+    super::workspace_lockfile::validate_frozen_preflight_for_projects(&workspace, &targets)?;
+    FROZEN_PREFLIGHT_PASSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(project);
+    Ok(())
+}
+
 type MembersInstall<'a> = Pin<Box<dyn Future<Output = Result<(), LpmError>> + Send + 'a>>;
 
 /// Install the workspace projects `project_dir` links, transitively, when
