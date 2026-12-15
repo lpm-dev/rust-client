@@ -697,12 +697,39 @@ impl SpentAssertions {
     /// The job's own fixed token, `LPM_OIDC_TOKEN` or the legacy
     /// `LPM_GITLAB_OIDC_TOKEN`, if LPM.dev took it for a read.
     fn took_own_token(&self) -> Option<&'static str> {
-        self.taken
+        Self::own_token_in(&self.taken)
+    }
+
+    /// The job's own fixed token, if it was sent for an exchange.
+    fn sent_own_token(&self) -> Option<&'static str> {
+        Self::own_token_in(&self.sent)
+    }
+
+    fn own_token_in(variables: &std::sync::Mutex<Vec<&'static str>>) -> Option<&'static str> {
+        variables
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .copied()
             .find(|variable| *variable != READ_TOKEN_ENV)
+    }
+}
+
+/// While the npm firewall's up-front exchange runs: if the command drops it
+/// before it ends, as when another part of the install fails first, a job's
+/// own token that was sent counts as spent, since LPM.dev may have taken it.
+struct SpendIfDropped<'a> {
+    spent: &'a SpentAssertions,
+    armed: bool,
+}
+
+impl Drop for SpendIfDropped<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(variable) = self.spent.sent_own_token()
+        {
+            record_spent_by_the_firewall(variable);
+        }
     }
 }
 
@@ -819,6 +846,16 @@ pub(crate) fn take_spent_by_the_firewall_warning() -> Option<String> {
     }
 }
 
+/// Whether this command has a firewall spend warning still to give.
+pub(crate) fn spent_by_the_firewall_warning_pending() -> bool {
+    matches!(
+        *SPENT_BY_THE_FIREWALL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        FirewallSpend::Pending(_)
+    )
+}
+
 /// The firewall spend warning for a firewall report to print now. None with
 /// `--json`, whose document carries it, and none while a caller such as
 /// `lpm dev` mutes stderr, so the caller prints it once stderr is back.
@@ -832,6 +869,12 @@ pub(crate) fn take_spent_by_the_firewall_warning_to_print(json_output: bool) -> 
 /// Adds the firewall spend warning, if this command has one to give, to the
 /// `warnings` of `report`, the command's own JSON document.
 pub(crate) fn attach_spent_by_the_firewall_warning(report: &mut serde_json::Value) {
+    // A document printed while stdout is suppressed, as a global install's
+    // nested install prints it, never reaches the reader: the warning stays
+    // for the command, or for stderr at exit.
+    if crate::output::stdout_suppressed() {
+        return;
+    }
     let Some(warning) = take_spent_by_the_firewall_warning() else {
         return;
     };
@@ -1179,8 +1222,13 @@ pub fn package_read_exchange() -> lpm_registry::CiReadExchange {
                 lpm_registry::CiReadPurpose::Upfront => ReadSources::Any,
             };
             let registry_url = client.base_url().to_owned();
+            let mut dropped = SpendIfDropped {
+                spent: &spent,
+                armed: sources == ReadSources::Any,
+            };
             let exchanged =
                 exchange_read_oidc_token_from(&client, &registry_url, sources, &spent).await;
+            dropped.armed = false;
             // Without a token minted for reads, the up-front exchange, the
             // npm firewall's, takes the job's own: the one a publish needs.
             if sources == ReadSources::Any
@@ -3134,6 +3182,41 @@ mod tests {
             take_spent_by_the_firewall_warning().is_none(),
             "reported once"
         );
+    }
+
+    #[tokio::test]
+    async fn an_up_front_exchange_dropped_after_sending_the_jobs_own_token_counts_as_spent() {
+        let registry = registry_exchange_answering(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "token": "t" }))
+                .set_delay(std::time::Duration::from_secs(30)),
+        )
+        .await;
+        let _env = scoped(&[("LPM_OIDC_TOKEN", "job-jwt")]);
+        reset_spent_by_the_firewall();
+        let exchange = package_read_exchange();
+        let client = lpm_registry::RegistryClient::new().with_base_url(registry.uri());
+        let mut running = exchange(client, lpm_registry::CiReadPurpose::Upfront);
+
+        // The command drops the exchange once LPM.dev has the request.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while registry
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the exchange was sent"
+            );
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), &mut running).await;
+        }
+        drop(running);
+
+        let warning =
+            take_spent_by_the_firewall_warning().expect("a token that left may have been taken");
+        assert!(warning.contains("exchanged LPM_OIDC_TOKEN"), "{warning}");
     }
 
     #[test]

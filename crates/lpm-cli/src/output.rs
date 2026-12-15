@@ -37,6 +37,16 @@ impl Drop for StdoutSuppressionLease {
     }
 }
 
+/// Whether a nested command's stdout is suppressed right now, so a document
+/// printed there never reaches the reader.
+pub fn stdout_suppressed() -> bool {
+    stdout_suppression_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .active_leases
+        > 0
+}
+
 /// Suppress stdout for nested command execution when the outer command
 /// owns the machine-readable stdout contract.
 pub fn suppress_stdout(enabled: bool) -> Result<Option<StdoutSuppressionLease>, String> {

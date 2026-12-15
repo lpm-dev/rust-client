@@ -574,13 +574,15 @@ const FIREWALL_CHECKED: &str = "firewall-checked";
 /// for the read token an exchange gives, exchanges each provider token
 /// once, and takes a publish preflight with the publish token one gives.
 async fn registry_for_a_gitlab_job_with_the_firewall_on() -> MockRegistry {
+    gitlab_job_registry_serving(&make_tarball(FIREWALL_CHECKED, "1.0.0")).await
+}
+
+/// [`registry_for_a_gitlab_job_with_the_firewall_on`], serving `tarball` as
+/// `FIREWALL_CHECKED`.
+async fn gitlab_job_registry_serving(tarball: &[u8]) -> MockRegistry {
     let registry = MockRegistry::start().await;
     registry
-        .with_package(
-            FIREWALL_CHECKED,
-            "1.0.0",
-            &make_tarball(FIREWALL_CHECKED, "1.0.0"),
-        )
+        .with_package(FIREWALL_CHECKED, "1.0.0", tarball)
         .await;
     Mock::given(method("POST"))
         .and(path("/api/registry/-/npm-firewall/verdicts"))
@@ -772,6 +774,46 @@ async fn adding_a_source_package_in_a_gitlab_job_keeps_the_warning_in_json() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_spend_warning_once_in_json(&output);
+    }
+}
+
+#[tokio::test]
+async fn a_global_install_in_a_gitlab_job_still_warns_on_stderr() {
+    for json in [false, true] {
+        // `lpm install -g` installs executable tools only.
+        let tool = support::mock_registry::make_tarball_from_pkg_json(
+            serde_json::json!({
+                "name": FIREWALL_CHECKED,
+                "version": "1.0.0",
+                "bin": { FIREWALL_CHECKED: "cli.js" },
+            }),
+            &[("cli.js", b"#!/usr/bin/env node\n")],
+        );
+        let registry = gitlab_job_registry_serving(&tool).await;
+        let project = TempProject::empty(r#"{"name":"gitlab-app","version":"1.0.0"}"#);
+        support::write_npm_firewall_global_config(&project, "monitor");
+        let mut install = lpm_in_a_gitlab_job(&project, &registry.url(), false);
+        if json {
+            install.arg("--json");
+        }
+        install.args(["install", "-g", &format!("{FIREWALL_CHECKED}@1.0.0")]);
+
+        let output = install
+            .output()
+            .expect("run a global install in a GitLab job");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "json {json}: {stderr}");
+        assert_eq!(
+            stderr.matches(SPENT_FOR_THE_FIREWALL).count(),
+            1,
+            "json {json}: the nested install's discarded document doesn't take the warning: {stderr}"
+        );
+        assert!(
+            !stdout.contains(SPENT_FOR_THE_FIREWALL),
+            "json {json}: {stdout}"
+        );
     }
 }
 

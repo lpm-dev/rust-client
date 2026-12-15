@@ -19,15 +19,20 @@ pub(super) fn print_dry_run(
     root.socket_firewall = socket_firewall;
     root.security = security;
     if json_output {
-        let mut document = serde_json::to_value(&root).map_err(|error| {
+        let failed = |error| {
             crate::output::json_output_error(error, "failed to serialize add dry-run output")
-        })?;
-        crate::oidc::attach_spent_by_the_firewall_warning(&mut document);
+        };
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
-        serde_json::to_writer_pretty(&mut stdout, &document).map_err(|error| {
-            crate::output::json_output_error(error, "failed to serialize add dry-run output")
-        })?;
+        // Only a document with the firewall spend warning goes through a
+        // `Value`, to gain its `warnings`.
+        if crate::oidc::spent_by_the_firewall_warning_pending() {
+            let mut document = serde_json::to_value(&root).map_err(failed)?;
+            crate::oidc::attach_spent_by_the_firewall_warning(&mut document);
+            serde_json::to_writer_pretty(&mut stdout, &document).map_err(failed)?;
+        } else {
+            serde_json::to_writer_pretty(&mut stdout, &root).map_err(failed)?;
+        }
         stdout.write_all(b"\n")?;
     } else {
         eprintln!("\n  Dry run -- no project files will be modified.\n");
