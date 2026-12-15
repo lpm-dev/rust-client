@@ -102,18 +102,7 @@ fn output_text(output: &std::process::Output) -> String {
 }
 
 fn app_sees(project: &TempProject) -> String {
-    let output = std::process::Command::new("node")
-        .current_dir(project.path().join("packages/app"))
-        .arg("-e")
-        .arg("process.stdout.write(require('@fixture/lib'))")
-        .output()
-        .expect("run node");
-    assert!(
-        output.status.success(),
-        "require from app failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    app_sees_package(project, "@fixture/lib")
 }
 
 #[test]
@@ -898,15 +887,30 @@ fn app_sees_package(project: &TempProject, name: &str) -> String {
 
 #[test]
 fn a_filtered_install_refreshes_every_member_a_consumer_injects_after_their_listed_builds() {
-    let project = workspace_with(SYNC_BUILD);
-    lib_building_on_postinstall(&project, "");
+    let project = workspace_with(r#""syncInjectedDepsAfterScripts": ["build", "compile"]"#);
+    // lib runs two listed scripts; its copy is still made again once.
+    let lpm_binary = support::lpm_binary();
+    let lib = serde_json::json!({
+        "name": "@fixture/lib",
+        "version": "1.0.0",
+        "main": "index.js",
+        "scripts": {
+            "build": "node build.js",
+            "compile": "node build.js",
+            "postinstall": format!(
+                "\"{0}\" run build && \"{0}\" run compile",
+                lpm_binary.display()
+            ),
+        },
+    });
+    project.write_file("packages/lib/package.json", &lib.to_string());
     let second = serde_json::json!({
         "name": "@fixture/other-lib",
         "version": "1.0.0",
         "main": "index.js",
         "scripts": {
             "build": "node build.js",
-            "postinstall": format!("\"{}\" run build", support::lpm_binary().display()),
+            "postinstall": format!("\"{}\" run build", lpm_binary.display()),
         },
     });
     project.write_file("packages/other-lib/package.json", &second.to_string());
@@ -924,17 +928,21 @@ fn a_filtered_install_refreshes_every_member_a_consumer_injects_after_their_list
     project.write_file("packages/lib/src.txt", "built");
     project.write_file("packages/other-lib/src.txt", "built too");
 
-    install_with(
-        &project,
-        "",
-        &[
+    let output = lpm_with_registry(&project, UNREACHABLE_REGISTRY)
+        .env("LPM_STORE_VERSION", "v2")
+        .current_dir(project.path())
+        .args([
+            "install",
             "--recursive",
             "--filter",
             "@fixture/lib",
             "--filter",
             "@fixture/other-lib",
-        ],
-    );
+        ])
+        .args(INSTALL_FLAGS)
+        .output()
+        .expect("run install");
+    assert_success(&output, "filtered install of both libs");
 
     assert_eq!(
         app_sees_package(&project, "@fixture/lib"),
@@ -944,8 +952,19 @@ fn a_filtered_install_refreshes_every_member_a_consumer_injects_after_their_list
     assert_eq!(
         app_sees_package(&project, "@fixture/other-lib"),
         "built too",
-        "app also gets the second member's build, though the first refresh relinked app"
+        "app also gets the second member's build"
     );
+    let text = output_text(&output);
+    for member in ["@fixture/lib", "@fixture/other-lib"] {
+        assert_eq!(
+            text.matches(&format!(
+                "Refreshed the injected copy of {member} in @fixture/app"
+            ))
+            .count(),
+            1,
+            "app's copy of {member} is refreshed once: {text}"
+        );
+    }
 }
 
 #[cfg(unix)]

@@ -1072,8 +1072,8 @@ pub(crate) enum RelinkSkip {
 }
 
 /// Links the lockfile graph of the project at `project_dir` again from the
-/// store, offline, so its copies of the member `member_name`, whose
-/// canonical folders are `member_folders`, hold the member's files as they
+/// store, offline, so its copies of the members `member_names`, whose
+/// canonical folders are `member_folders`, hold the members' files as they
 /// are now; every other copy it links stays as the store holds it. The
 /// install repeats the one its record holds (store generation, linker,
 /// policies and command options), installs no other workspace project,
@@ -1083,7 +1083,7 @@ pub(crate) enum RelinkSkip {
 pub(crate) async fn relink_local_copies(
     client: &RegistryClient,
     project_dir: &Path,
-    member_name: &str,
+    member_names: &[&str],
     member_folders: &[PathBuf],
 ) -> Result<Relinked, LpmError> {
     let Some(record_text) = state::RecordedInstall::read_text(project_dir) else {
@@ -1108,7 +1108,7 @@ pub(crate) async fn relink_local_copies(
     let options = recorded.options.clone();
     let linker_mode = recorded.linker_mode;
     let refresh = Arc::new(replay::RefreshReplay::new(
-        member_name.to_owned(),
+        member_names.iter().map(|name| (*name).to_owned()).collect(),
         member_folders.to_vec(),
         recorded,
         record_text,

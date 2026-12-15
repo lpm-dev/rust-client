@@ -1644,11 +1644,17 @@ pub(super) async fn run_offline_install_phase(
     let copy_record = member_copies.check_at(lockfile_path);
     if !copy_record.is_empty() {
         if let Some(refresh) = refresh.as_ref() {
-            refresh.stop(if copy_record.links(&refresh.member_name) {
-                super::replay::ReplayStop::LockfileLinksMember
-            } else {
-                super::replay::ReplayStop::LockfileOutOfDate
-            });
+            refresh.stop(
+                if refresh
+                    .member_names
+                    .iter()
+                    .any(|name| copy_record.links(name))
+                {
+                    super::replay::ReplayStop::LockfileLinksMember
+                } else {
+                    super::replay::ReplayStop::LockfileOutOfDate
+                },
+            );
         }
         return Err(copy_record.offline_error());
     }
