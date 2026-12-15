@@ -790,6 +790,58 @@ async fn a_gitlab_job_with_the_legacy_token_is_warned_by_that_name() {
 }
 
 #[tokio::test]
+async fn a_failed_install_that_spent_the_token_still_warns_on_stderr() {
+    let registry = registry_for_a_gitlab_job_with_the_firewall_on().await;
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"gitlab-app","version":"1.0.0","dependencies":{{"{FIREWALL_CHECKED}":"1.0.0"}},"scripts":{{"postinstall":"node -e \"process.exit(3)\""}}}}"#
+    ));
+    support::write_npm_firewall_global_config(&project, "monitor");
+
+    let install = lpm_in_a_gitlab_job(&project, &registry.url(), false)
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run install in a GitLab job");
+
+    let stderr = String::from_utf8_lossy(&install.stderr);
+    assert!(
+        !install.status.success(),
+        "the root postinstall fails: {stderr}"
+    );
+    serde_json::from_slice::<serde_json::Value>(&install.stdout)
+        .expect("the failed install prints one JSON document");
+    assert_eq!(
+        stderr.matches(SPENT_FOR_THE_FIREWALL).count(),
+        1,
+        "the warning reaches stderr once though the command failed: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn adding_a_package_in_a_gitlab_job_keeps_the_warning_in_json() {
+    let registry = registry_for_a_gitlab_job_with_the_firewall_on().await;
+    let project = TempProject::empty(r#"{"name":"gitlab-app","version":"1.0.0"}"#);
+    support::write_npm_firewall_global_config(&project, "monitor");
+
+    let install = lpm_in_a_gitlab_job(&project, &registry.url(), false)
+        .args([
+            "install",
+            &format!("{FIREWALL_CHECKED}@1.0.0"),
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run install in a GitLab job");
+
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert_spend_warning_once_in_json(&install);
+}
+
+#[tokio::test]
 async fn a_member_install_whose_linked_member_spends_the_token_keeps_the_warning_in_json() {
     let registry = registry_for_a_gitlab_job_with_the_firewall_on().await;
     let project = TempProject::empty(

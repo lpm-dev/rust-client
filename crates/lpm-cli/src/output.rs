@@ -56,16 +56,36 @@ pub fn suppress_stdout(enabled: bool) -> Result<Option<StdoutSuppressionLease>, 
     Ok(Some(StdoutSuppressionLease { _private: () }))
 }
 
+/// How many stderr suppressions are active.
+static STDERR_SUPPRESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A stderr suppression; stderr comes back when the last one drops.
+pub struct StderrSuppression {
+    _gag: gag::Gag,
+}
+
+impl Drop for StderrSuppression {
+    fn drop(&mut self) {
+        STDERR_SUPPRESSIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Suppress stderr for nested command execution when the outer command
 /// owns the human-readable stderr contract.
-pub fn suppress_stderr(enabled: bool) -> Result<Option<gag::Gag>, String> {
+pub fn suppress_stderr(enabled: bool) -> Result<Option<StderrSuppression>, String> {
     if !enabled {
         return Ok(None);
     }
 
-    gag::Gag::stderr()
-        .map(Some)
-        .map_err(|error| format!("failed to suppress stderr: {error}"))
+    let gag = gag::Gag::stderr().map_err(|error| format!("failed to suppress stderr: {error}"))?;
+    STDERR_SUPPRESSIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Ok(Some(StderrSuppression { _gag: gag }))
+}
+
+/// Whether a nested command's stderr is suppressed right now, so a warning
+/// written there would be lost.
+pub fn stderr_suppressed() -> bool {
+    STDERR_SUPPRESSIONS.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
 /// Print a success message.

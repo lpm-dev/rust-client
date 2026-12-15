@@ -1510,9 +1510,15 @@ async fn send_classified_registry_oidc_exchange(
     };
 
     let status = response.status();
+    // LPM.dev answers a refusal (4xx) before it records the token. A server
+    // error can come from a gateway after it did, so it counts as spent.
+    let unspent = status.is_client_error();
     let body = lpm_http::read_body_capped(response, REGISTRY_OIDC_RESPONSE_MAX_BYTES)
         .await
-        .map_err(|error| crate::outbound_http::body_error("OIDC exchange response ", &error))?;
+        .map_err(|error| ExchangeFailure {
+            error: crate::outbound_http::body_error("OIDC exchange response ", &error),
+            unspent,
+        })?;
     if !status.is_success() {
         return Err(ExchangeFailure {
             error: LpmError::Registry(exchange_refusal(
@@ -1521,7 +1527,7 @@ async fn send_classified_registry_oidc_exchange(
                 provider_jwt,
                 request.reuse_hint.as_deref(),
             )),
-            unspent: true,
+            unspent,
         });
     }
 
@@ -3118,6 +3124,41 @@ mod tests {
             take_spent_by_the_firewall_warning().is_none(),
             "reported once"
         );
+    }
+
+    #[tokio::test]
+    async fn an_up_front_exchange_a_gateway_fails_counts_as_spent() {
+        let registry = registry_exchange_answering(ResponseTemplate::new(504)).await;
+        let _env = scoped(&[("LPM_OIDC_TOKEN", "job-jwt")]);
+        reset_spent_by_the_firewall();
+        let exchange = package_read_exchange();
+        let client = lpm_registry::RegistryClient::new().with_base_url(registry.uri());
+
+        let _ = exchange(client, lpm_registry::CiReadPurpose::Upfront).await;
+
+        assert!(
+            take_spent_by_the_firewall_warning().is_some(),
+            "LPM.dev can record the token before a gateway answers 504"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_whose_body_is_too_long_to_read_leaves_the_token_unspent() {
+        let registry =
+            registry_exchange_answering(ResponseTemplate::new(403).set_body_bytes(vec![
+                b'x';
+                REGISTRY_OIDC_RESPONSE_MAX_BYTES
+                    + 1
+            ]))
+            .await;
+        let _env = scoped(&[("LPM_OIDC_TOKEN", "job-jwt")]);
+        reset_spent_by_the_firewall();
+        let exchange = package_read_exchange();
+        let client = lpm_registry::RegistryClient::new().with_base_url(registry.uri());
+
+        let _ = exchange(client, lpm_registry::CiReadPurpose::Upfront).await;
+
+        assert!(take_spent_by_the_firewall_warning().is_none());
     }
 
     #[tokio::test]
