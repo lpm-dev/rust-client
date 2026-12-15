@@ -867,6 +867,7 @@ mod tests {
 
     #[test]
     fn an_explicit_workspace_concurrency_adds_its_install_targets() {
+        let _env = crate::test_env::ScopedEnv::update([("LPM_WORKSPACE_CONCURRENCY", None)]);
         let cli = Cli::try_parse_from([
             "lpm",
             "install",
