@@ -79,6 +79,7 @@ pub fn install_root_for(manifest: &Path) -> &Path {
 /// | yes | yes | -   | anywhere       | `members = [workspace_root/package.json]` |
 /// | yes | -   | yes | anywhere       | `members = FilterEngine` result (may be 0..N) |
 /// | yes | -   | -   | inside member  | `members = [current_member/package.json]` |
+/// | yes | -   | -   | in a folder of a member with its own package.json the workspace doesn't declare | error: run in the member, or use `--filter` / `-w` |
 /// | yes | -   | -   | at root        | error: ambiguous (only when `has_packages == true`) |
 ///
 /// The argument parser rejects `-w` together with a filter, so no caller
@@ -190,13 +191,58 @@ pub fn resolve_install_targets(
         .canonicalize()
         .unwrap_or_else(|_| workspace.root.clone());
 
-    // Find the workspace member whose path equals (or is an ancestor of) cwd.
-    let containing_member = workspace.members.iter().find(|m| {
-        let member_canonical = m.path.canonicalize().unwrap_or_else(|_| m.path.clone());
-        cwd_canonical == member_canonical || cwd_canonical.starts_with(&member_canonical)
+    // The workspace member that is cwd, or else the one whose folder holds
+    // it. An exact member wins over a member whose folder holds it. Each
+    // member path is resolved once.
+    let member_canonical_path = |m: &lpm_workspace::WorkspaceMember| {
+        m.path.canonicalize().unwrap_or_else(|_| m.path.clone())
+    };
+    let members: Vec<(&lpm_workspace::WorkspaceMember, PathBuf)> = workspace
+        .members
+        .iter()
+        .map(|m| (m, member_canonical_path(m)))
+        .collect();
+    let exact_member = members.iter().find(|(_, path)| cwd_canonical == *path);
+    // Of the members whose folder holds cwd, the deepest one: a nested
+    // member's folder is also inside the outer member's.
+    let containing_member = exact_member.or_else(|| {
+        members
+            .iter()
+            .filter(|(_, path)| cwd_canonical.starts_with(path))
+            .max_by_key(|(_, path)| path.components().count())
     });
 
-    if let Some(member) = containing_member {
+    // A folder inside a member with a package.json of its own, which the
+    // workspace doesn't declare, such as the member's publish directory, is
+    // neither the member nor a workspace project; so is any folder below it.
+    // Adding to or removing from the member from there would change a
+    // manifest the command doesn't run in, so say where to run it instead.
+    if let Some((member, member_path)) = containing_member
+        && exact_member.is_none()
+        && let Some(project) = undeclared_project_between(&cwd_canonical, member_path)
+    {
+        // The folder with the package.json, which can be above cwd, named
+        // as cwd names it.
+        let levels_up = cwd_canonical
+            .components()
+            .count()
+            .saturating_sub(project.components().count());
+        let project = cwd
+            .is_absolute()
+            .then(|| cwd.ancestors().nth(levels_up))
+            .flatten()
+            .unwrap_or(&project);
+        return Err(LpmError::Workspace(format!(
+            "{} has a package.json of its own inside workspace member {}, but the workspace \
+             doesn't declare it. Run the command in {}, select projects with `--filter` or `-w`, \
+             or add the folder to the workspace's packages.",
+            project.display(),
+            member.package.name.as_deref().unwrap_or("(unnamed)"),
+            member.path.display(),
+        )));
+    }
+
+    if let Some((member, _)) = containing_member {
         let member_manifest = member.path.join("package.json");
         return Ok(InstallTargets {
             member_manifests: vec![member_manifest],
@@ -241,6 +287,16 @@ pub fn resolve_install_targets(
         member_manifests: vec![root_manifest],
         multi_member: false,
     })
+}
+
+/// The nearest folder from `cwd` up to, but not including, the member folder
+/// `member` that holds a package.json: a project the workspace doesn't
+/// declare, inside the member.
+fn undeclared_project_between(cwd: &Path, member: &Path) -> Option<PathBuf> {
+    cwd.ancestors()
+        .take_while(|dir| *dir != member && dir.starts_with(member))
+        .find(|dir| dir.join("package.json").is_file())
+        .map(Path::to_path_buf)
 }
 
 fn topologically_sorted_selection(
@@ -316,6 +372,101 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn a_project_in_a_members_folder_the_workspace_does_not_declare_is_refused_with_guidance() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_workspace(tmp.path(), &[("lib", "packages/lib")]);
+        let dist = tmp.path().join("packages/lib/dist");
+        fs::create_dir_all(&dist).unwrap();
+        fs::write(dist.join("package.json"), r#"{ "name": "lib-dist" }"#).unwrap();
+
+        let error = resolve_install_targets(&dist, &[], false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("doesn't declare it") && error.contains("--filter"),
+            "{error}"
+        );
+        // From a folder below it, the message names the folder with the
+        // package.json.
+        let esm = dist.join("esm");
+        fs::create_dir_all(&esm).unwrap();
+        let error = resolve_install_targets(&esm, &[], false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("{} has a package.json", dist.display())),
+            "{error}"
+        );
+        // `-w` still targets the root.
+        let targets = resolve_install_targets(&dist, &[], true, true).unwrap();
+        assert_eq!(
+            targets.member_manifests,
+            vec![tmp.path().join("package.json")]
+        );
+
+        // A folder inside the member without a manifest of its own still
+        // targets the member.
+        let src = tmp.path().join("packages/lib/src");
+        fs::create_dir_all(&src).unwrap();
+        let targets = resolve_install_targets(&src, &[], false, true).unwrap();
+        assert_eq!(
+            targets.member_manifests,
+            vec![tmp.path().join("packages/lib/package.json")]
+        );
+    }
+
+    #[test]
+    fn inside_a_nested_member_the_deepest_member_holding_cwd_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_workspace(
+            tmp.path(),
+            &[("lib", "packages/lib"), ("lib-sub", "packages/lib/z-sub")],
+        );
+        let sub = tmp.path().join("packages/lib/z-sub");
+
+        // A folder without a manifest of its own targets the nested member.
+        let src = sub.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let targets = resolve_install_targets(&src, &[], false, true).unwrap();
+        assert_eq!(targets.member_manifests, vec![sub.join("package.json")]);
+
+        // A folder with one the workspace doesn't declare is pointed at the
+        // nested member, not the outer one.
+        let dist = sub.join("dist");
+        fs::create_dir_all(&dist).unwrap();
+        fs::write(dist.join("package.json"), r#"{ "name": "sub-dist" }"#).unwrap();
+        let error = resolve_install_targets(&dist, &[], false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("lib-sub"), "{error}");
+        assert!(error.contains(&sub.display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_member_inside_another_members_folder_is_its_own_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Discovery lists `packages/lib` before `packages/lib/z-sub`, whose
+        // folder it holds.
+        write_workspace(
+            tmp.path(),
+            &[("lib", "packages/lib"), ("lib-sub", "packages/lib/z-sub")],
+        );
+        let workspace = lpm_workspace::discover_workspace(tmp.path())
+            .unwrap()
+            .unwrap();
+        let names: Vec<_> = workspace
+            .members
+            .iter()
+            .filter_map(|member| member.package.name.as_deref())
+            .collect();
+        assert_eq!(names, ["lib", "lib-sub"], "the outer member comes first");
+        let sub = tmp.path().join("packages/lib/z-sub");
+
+        let targets = resolve_install_targets(&sub, &[], false, true).unwrap();
+        assert_eq!(targets.member_manifests, vec![sub.join("package.json")]);
     }
 
     /// Build a standalone (non-workspace) project at `root` with a single

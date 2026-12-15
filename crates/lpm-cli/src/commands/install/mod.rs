@@ -1390,16 +1390,56 @@ async fn run_install_pipeline(
         .clone()
         .unwrap_or_else(|| project_dir.to_path_buf());
     if expectations.locked_integrities.is_none() {
-        expectations.locked_integrities = LockedIntegrities::detect(&transaction_root)?;
-        // A workspace install that carries the integrities in installs every
-        // member; one that finds them itself covers only part of the
-        // workspace and couldn't replace the lockfile without dropping them.
-        if expectations.locked_integrities.is_some() && workspace_root.is_some() {
+        // The lockfile this install replaces: the workspace's, for its root
+        // or a member it declares (a recursive install's discovery scope
+        // knows its members); otherwise the one the project reads, as for a
+        // member's publish directory, which installs on its own.
+        let workspace_project = match workspace_root.as_deref() {
+            Some(root) => {
+                lpm_workspace::is_same_directory(root, project_dir)
+                    || crate::workspace_discovery_cache::active_workspace_for_declared_member(
+                        project_dir,
+                    )
+                    .is_some()
+                    || member_closure::workspace_declares_project(root, project_dir)?
+            }
+            None => false,
+        };
+        // The install writes the workspace's lockfile for a workspace project
+        // and the project's own otherwise (see the setup's lockfile path).
+        let lockfile_root = if workspace_project {
+            transaction_root.as_path()
+        } else {
+            project_dir
+        };
+        expectations.locked_integrities = LockedIntegrities::detect(lockfile_root)?;
+        let migrated_shared_lockfile = if workspace_project {
+            // A workspace install that carries the integrities in installs
+            // every member; one that finds them itself covers only part of
+            // the workspace and couldn't replace the lockfile without
+            // dropping them.
+            expectations
+                .locked_integrities
+                .is_some()
+                .then(|| lockfile_root.join(lpm_lockfile::LOCKFILE_NAME))
+        } else if let Some(root) = workspace_root.as_deref() {
+            migrated_lockfile_shared_by(project_dir, root)?
+        } else {
+            None
+        };
+        if let Some(lockfile) = migrated_shared_lockfile {
+            // The root's install doesn't install a folder the workspace
+            // doesn't declare.
+            let then = if workspace_project {
+                ""
+            } else {
+                ", then run it here again"
+            };
             return Err(LpmError::Lockfile(format!(
                 "{} was written by `lpm migrate`, and every workspace member must be checked \
                  against the integrities it recorded before it's replaced. Run `lpm install` \
-                 from the workspace root, which installs every member.",
-                transaction_root.join(lpm_lockfile::LOCKFILE_NAME).display()
+                 from the workspace root, which installs every member{then}.",
+                lockfile.display()
             )));
         }
     }
@@ -1508,6 +1548,45 @@ async fn run_install_pipeline(
         )),
     ));
     replay::with_install_options(recorded_options, verified).await
+}
+
+/// The lockfile `lpm migrate` wrote that `project_dir`, a folder the
+/// workspace at `root` doesn't declare, shares: the nearest lockfile above it
+/// that still records its path, which its install reads and replaces. Only
+/// a lockfile up to `root` counts. The heads of those lockfiles say whether
+/// any was migrated before anything else is read.
+fn migrated_lockfile_shared_by(
+    project_dir: &Path,
+    root: &Path,
+) -> Result<Option<PathBuf>, LpmError> {
+    let mut migrated = Vec::new();
+    for dir in project_dir.ancestors().skip(1) {
+        // One that can't be read is read again below if it's the one shared.
+        if !matches!(LockedIntegrities::detect(dir), Ok(None)) {
+            migrated.push(dir);
+        }
+        if lpm_workspace::is_same_directory(dir, root) {
+            break;
+        }
+    }
+    if migrated.is_empty() {
+        return Ok(None);
+    }
+    let shared = match lpm_lockfile::Lockfile::locate_for_project(project_dir) {
+        Ok(shared) => shared,
+        Err(lpm_lockfile::LockfileError::NotFound(_)) => return Ok(None),
+        Err(error) => return Err(LpmError::Lockfile(error.to_string())),
+    };
+    let Some(owner) = shared.parent() else {
+        return Ok(None);
+    };
+    if !migrated
+        .iter()
+        .any(|dir| lpm_workspace::is_same_directory(dir, owner))
+    {
+        return Ok(None);
+    }
+    Ok(LockedIntegrities::detect(owner)?.map(|_| shared))
 }
 
 /// Adds what the command's libc verification found to its JSON `report`.
