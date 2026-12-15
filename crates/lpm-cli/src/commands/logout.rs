@@ -28,6 +28,12 @@ pub(crate) async fn revoke_and_clear_vercel_login_at(
     api: &str,
     json_output: bool,
 ) -> Result<(), String> {
+    let cleared = revoke_and_clear_vercel_login_locked(api, json_output).await;
+    crate::commands::remote_cache::forget_session_checks();
+    cleared
+}
+
+async fn revoke_and_clear_vercel_login_locked(api: &str, json_output: bool) -> Result<(), String> {
     crate::vercel::with_login_lock(async {
         if let Ok(Some((
             crate::vercel::StoredLogin::Oauth {
@@ -49,7 +55,27 @@ pub(crate) async fn revoke_and_clear_vercel_login_at(
     .await
 }
 
+/// Logs out of each of `targets`. Clearing an LPM.dev or registry login,
+/// even partway, makes the recorded remote cache checks stand for no one;
+/// a Vercel logout does that itself.
 pub async fn run(
+    client: &RegistryClient,
+    session: &Arc<lpm_auth::SessionManager>,
+    registry_url: &str,
+    revoke: bool,
+    json_output: bool,
+    targets: LogoutTargets<'_>,
+) -> Result<(), LpmError> {
+    let changes_cache_credentials =
+        targets.clear_lpm || targets.custom_registry.is_some() || targets.all_custom_registries;
+    let result = log_out(client, session, registry_url, revoke, json_output, targets).await;
+    if changes_cache_credentials {
+        crate::commands::remote_cache::forget_session_checks();
+    }
+    result
+}
+
+async fn log_out(
     client: &RegistryClient,
     session: &Arc<lpm_auth::SessionManager>,
     registry_url: &str,

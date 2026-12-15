@@ -1,0 +1,633 @@
+//! `lpm sessions`: listing, opening and closing the view of running
+//! `lpm dev` sessions.
+
+mod support;
+
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::time::{Duration, Instant};
+use support::{TempProject, lpm, lpm_spawnable};
+
+const SERVER_JS: &str = r#"
+const net = require("net");
+const server = net.createServer();
+server.listen(Number(process.env.PORT), "127.0.0.1", () => {
+  setTimeout(() => server.close(() => process.exit(0)), 20000);
+});
+"#;
+
+/// A server on Node's default address: the IPv6 wildcard, which takes IPv4
+/// connections too where the system allows it.
+#[cfg(unix)]
+const DUAL_STACK_SERVER_JS: &str = r#"
+const net = require("net");
+const server = net.createServer();
+server.listen(Number(process.env.PORT), () => {
+  setTimeout(() => server.close(() => process.exit(0)), 20000);
+});
+"#;
+
+/// An `lpm dev` run, stopped the way a user stops it, so it stops its
+/// server too: a killed `lpm dev` leaves the server holding its port.
+struct DevServer {
+    child: Option<Child>,
+    /// Where the run records its session, which names its server.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    sessions_dir: PathBuf,
+}
+
+impl DevServer {
+    /// Kills the run without letting it stop its server, then the server,
+    /// which `lpm dev` starts in a process group of its own.
+    #[cfg(unix)]
+    fn kill(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let Ok(pid) = libc::pid_t::try_from(child.id()) else {
+            return;
+        };
+        let servers = recorded_server_groups(&self.sessions_dir, child.id());
+        // SAFETY: the child leads a process group of its own, made at
+        // spawn; a negative PID signals that group only.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+        let _ = child.wait();
+        for group in servers {
+            // SAFETY: a negative PID signals only the server's own group.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for DevServer {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let Some(child) = self.child.as_mut() else {
+                return;
+            };
+            let Ok(pid) = libc::pid_t::try_from(child.id()) else {
+                return;
+            };
+            // SAFETY: `pid` is this test's own child, not yet reaped.
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if child.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            self.kill();
+        }
+        #[cfg(not(unix))]
+        if let Some(mut child) = self.child.take() {
+            let _ = lpm_runner::ports::terminate_child_process_tree(&mut child);
+        }
+    }
+}
+
+/// The process groups of the servers the `lpm dev` run `lpm_pid` recorded:
+/// `lpm dev` starts each server's shell in a group of its own, which the
+/// recorded owner, the shell or a process it started, belongs to.
+#[cfg(unix)]
+fn recorded_server_groups(sessions_dir: &Path, lpm_pid: u32) -> Vec<libc::pid_t> {
+    let Ok(entries) = std::fs::read_dir(sessions_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| !name.starts_with('.') && name.ends_with(".json"))
+        })
+        .filter_map(|entry| std::fs::read(entry.path()).ok())
+        .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .filter(|record| record["lpmPid"].as_u64() == Some(u64::from(lpm_pid)))
+        .filter_map(|record| record["ownerPid"].as_u64())
+        .filter_map(|owner| libc::pid_t::try_from(owner).ok())
+        // SAFETY: getpgid and getpgrp have no preconditions; a PID that
+        // names no process returns -1.
+        .map(|owner| unsafe { libc::getpgid(owner) })
+        .filter(|&group| group > 1 && group != unsafe { libc::getpgrp() })
+        .collect()
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn write_dev_project(directory: &Path, name: &str, lpm_json: &str) {
+    std::fs::create_dir_all(directory).unwrap();
+    std::fs::write(
+        directory.join("package.json"),
+        format!(r#"{{"name":"{name}","version":"1.0.0","scripts":{{"dev":"node server.js"}}}}"#),
+    )
+    .unwrap();
+    std::fs::write(directory.join("server.js"), SERVER_JS).unwrap();
+    std::fs::write(directory.join("lpm.json"), lpm_json).unwrap();
+}
+
+fn start_dev(project: &TempProject, directory: &Path, port: u16) -> DevServer {
+    start_dev_with(project, directory, port, &[])
+}
+
+fn start_dev_with(project: &TempProject, directory: &Path, port: u16, extra: &[&str]) -> DevServer {
+    let mut command = lpm_spawnable(project);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let child = command
+        .current_dir(directory)
+        .args([
+            "dev",
+            "--no-open",
+            "--no-install",
+            "--port",
+            &port.to_string(),
+        ])
+        .args(extra)
+        .env_remove("LPM_REMOTE_CACHE")
+        .spawn()
+        .expect("failed to start lpm dev");
+    DevServer {
+        child: Some(child),
+        sessions_dir: project.home().join(".lpm").join("dev-sessions"),
+    }
+}
+
+fn sessions_json(project: &TempProject) -> serde_json::Value {
+    let output = lpm(project)
+        .args(["sessions", "list", "--json"])
+        .output()
+        .expect("failed to run lpm sessions list --json");
+    assert!(
+        output.status.success(),
+        "lpm sessions list --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("lpm sessions list --json printed invalid JSON")
+}
+
+fn wait_for_ready_sessions(project: &TempProject, count: usize) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let listed = sessions_json(project);
+        let ready = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|session| session["state"] == "ready")
+            .count();
+        if ready == count {
+            return listed;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {count} ready sessions, last listing: {listed:#}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dev_run_killed_outright_leaves_no_server_on_its_port() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("shop");
+    write_dev_project(&checkout, "storefront", "{}");
+    let port = free_port();
+    let mut dev = start_dev(&project, &checkout, port);
+    wait_for_ready_sessions(&project, 1);
+
+    dev.kill();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the server still holds port {port}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn sessions_list_reports_an_explicit_empty_state() {
+    let project = TempProject::empty(r#"{"name":"no-sessions","version":"1.0.0"}"#);
+
+    let listed = sessions_json(&project);
+    let human = lpm(&project)
+        .args(["sessions", "list"])
+        .output()
+        .expect("failed to run lpm sessions list");
+
+    insta::assert_json_snapshot!("sessions_list_json_empty", listed);
+    assert!(human.status.success());
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("0 running"), "{stdout}");
+    assert!(
+        stdout.contains("No lpm dev sessions are running"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn sessions_list_shows_a_running_dev_session_with_its_verified_preview() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("shop");
+    write_dev_project(&checkout, "storefront", "{}");
+    let port = free_port();
+    let _dev = start_dev(&project, &checkout, port);
+
+    let listed = wait_for_ready_sessions(&project, 1);
+
+    let session = &listed["sessions"][0];
+    let id = session["id"].as_str().unwrap();
+    assert_eq!(id.len(), 32);
+    assert_eq!(session["short_id"].as_str().unwrap(), &id[..8]);
+    assert_eq!(
+        session["preview"]["url"],
+        format!("http://localhost:{port}/")
+    );
+    assert_eq!(session["preview"]["listening"], true);
+    assert_eq!(
+        session["actions"],
+        serde_json::json!(["open_preview", "copy_url", "reveal_folder"])
+    );
+    insta::assert_json_snapshot!("sessions_list_json_one_ready_session", listed, {
+        ".sessions[].id" => "[ID]",
+        ".sessions[].short_id" => "[SHORT_ID]",
+        ".sessions[].project.path" => "[PATH]",
+        ".sessions[].preview.url" => "[URL]",
+        ".sessions[].started_at_ms" => "[TIME]",
+        ".sessions[].ready_at_ms" => "[TIME]",
+    });
+}
+
+#[test]
+fn a_session_published_on_every_address_is_listed_as_localhost() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("shop");
+    write_dev_project(&checkout, "storefront", "{}");
+    let port = free_port();
+    let _dev = start_dev_with(&project, &checkout, port, &["--host", "0.0.0.0"]);
+
+    let listed = wait_for_ready_sessions(&project, 1);
+
+    let session = &listed["sessions"][0];
+    assert_eq!(
+        session["preview"]["url"],
+        format!("http://localhost:{port}/")
+    );
+    assert_eq!(
+        session["actions"],
+        serde_json::json!(["open_preview", "copy_url", "reveal_folder"])
+    );
+}
+
+#[test]
+fn two_checkouts_of_one_project_are_listed_apart_with_their_own_ports() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let main = project.path().join("shop");
+    let fix = project.path().join("shop-fix");
+    write_dev_project(&main, "storefront", "{}");
+    write_dev_project(&fix, "storefront", "{}");
+    let (main_port, fix_port) = (free_port(), free_port());
+    let _main = start_dev(&project, &main, main_port);
+    let _fix = start_dev(&project, &fix, fix_port);
+
+    let listed = wait_for_ready_sessions(&project, 2);
+
+    let sessions = listed["sessions"].as_array().unwrap();
+    let titles: Vec<&str> = sessions
+        .iter()
+        .map(|session| session["title"].as_str().unwrap())
+        .collect();
+    assert_ne!(
+        titles[0], titles[1],
+        "two checkouts share a title: {titles:?}"
+    );
+    assert!(
+        titles.iter().any(|title| title.contains("shop-fix")),
+        "{titles:?}"
+    );
+    assert_ne!(sessions[0]["id"], sessions[1]["id"]);
+    let mut urls: Vec<&str> = sessions
+        .iter()
+        .map(|session| session["preview"]["url"].as_str().unwrap())
+        .collect();
+    urls.sort_unstable();
+    let mut expected = vec![
+        format!("http://localhost:{main_port}/"),
+        format!("http://localhost:{fix_port}/"),
+    ];
+    expected.sort_unstable();
+    assert_eq!(urls, expected);
+}
+
+#[test]
+fn a_configured_remote_cache_reads_as_unverified_until_a_check_runs() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("app");
+    write_dev_project(
+        &checkout,
+        "cached-app",
+        r#"{"remoteCache":{"enabled":true},"tasks":{"build":{"cache":true,"outputs":["dist/**"]}}}"#,
+    );
+    let _dev = start_dev(&project, &checkout, free_port());
+
+    let listed = wait_for_ready_sessions(&project, 1);
+
+    assert_eq!(
+        listed["sessions"][0]["task_cache"],
+        serde_json::json!({
+            "badge": "unverified",
+            "provider": "LPM.dev",
+            "reason": "never_checked",
+            "checked_at_ms": null,
+        })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sessions_open_opens_the_verified_preview_with_the_configured_browser() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("app");
+    write_dev_project(&checkout, "open-app", "{}");
+    let port = free_port();
+    let _dev = start_dev(&project, &checkout, port);
+    let listed = wait_for_ready_sessions(&project, 1);
+    let short_id = listed["sessions"][0]["short_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (browser, opened) = recording_browser(&project);
+
+    let output = lpm(&project)
+        .args(["sessions", "open", &short_id, "--json"])
+        .env("BROWSER", &browser)
+        .output()
+        .expect("failed to run lpm sessions open");
+
+    assert!(
+        output.status.success(),
+        "lpm sessions open failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["url"], format!("http://localhost:{port}/"));
+    assert_eq!(reply["id"], listed["sessions"][0]["id"]);
+    assert_eq!(reply["generation"], listed["sessions"][0]["generation"]);
+    assert_eq!(
+        std::fs::read_to_string(&opened).unwrap(),
+        format!("http://localhost:{port}/")
+    );
+    insta::assert_json_snapshot!("sessions_open_json_opened", reply, {
+        ".id" => "[ID]",
+        ".url" => "[URL]",
+    });
+}
+
+/// A `BROWSER` that writes the URL it is given to the returned file.
+#[cfg(unix)]
+fn recording_browser(project: &TempProject) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let opened = project.path().join("opened-url");
+    let browser = project.path().join("record-browser.sh");
+    std::fs::write(
+        &browser,
+        format!("#!/bin/sh\nprintf '%s' \"$1\" > '{}'\n", opened.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (browser, opened)
+}
+
+#[cfg(unix)]
+#[test]
+fn sessions_open_opens_a_session_published_on_every_address_as_localhost() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("app");
+    write_dev_project(&checkout, "wildcard-app", "{}");
+    std::fs::write(checkout.join("server.js"), DUAL_STACK_SERVER_JS).unwrap();
+    let port = free_port();
+    let _dev = start_dev_with(&project, &checkout, port, &["--host", "0.0.0.0"]);
+    let listed = wait_for_ready_sessions(&project, 1);
+    let id = listed["sessions"][0]["id"].as_str().unwrap().to_owned();
+    let (browser, opened) = recording_browser(&project);
+
+    let output = lpm(&project)
+        .args(["sessions", "open", &id, "--json"])
+        .env("BROWSER", &browser)
+        .output()
+        .expect("failed to run lpm sessions open");
+
+    assert!(
+        output.status.success(),
+        "lpm sessions open failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&opened).unwrap(),
+        format!("http://localhost:{port}/"),
+        "a preview published under 0.0.0.0 opened at an address browsers refuse"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sessions_open_keeps_localhost_for_a_server_listening_on_every_address() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("app");
+    write_dev_project(&checkout, "dual-stack-app", "{}");
+    std::fs::write(checkout.join("server.js"), DUAL_STACK_SERVER_JS).unwrap();
+    let port = free_port();
+    let _dev = start_dev(&project, &checkout, port);
+    let listed = wait_for_ready_sessions(&project, 1);
+    let id = listed["sessions"][0]["id"].as_str().unwrap().to_owned();
+    let browser = project.path().join("browser.sh");
+    std::fs::write(&browser, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let output = lpm(&project)
+        .args(["sessions", "open", &id, "--json"])
+        .env("BROWSER", &browser)
+        .output()
+        .expect("failed to run lpm sessions open");
+
+    assert!(
+        output.status.success(),
+        "lpm sessions open failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        reply["url"],
+        format!("http://localhost:{port}/"),
+        "the session's own socket answering IPv4 was taken for another process"
+    );
+}
+
+#[test]
+fn logging_out_forgets_the_remote_cache_checks_cache_badges_rely_on() {
+    let project = TempProject::empty(r#"{"name":"logout-checks","version":"1.0.0"}"#);
+    let checks = project
+        .home()
+        .join(".lpm")
+        .join("sessions")
+        .join("remote-cache");
+    std::fs::create_dir_all(&checks).unwrap();
+    // A check filed before any login or logout, in the first generation.
+    let check = checks.join(format!("{}.0.json", "a".repeat(32)));
+    std::fs::write(&check, b"{}").unwrap();
+
+    let output = lpm(&project)
+        .args(["--json", "logout"])
+        .output()
+        .expect("failed to run lpm logout");
+
+    assert!(
+        output.status.success(),
+        "lpm logout failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !check.exists(),
+        "a check made under the previous login still stands for the badge"
+    );
+}
+
+#[test]
+fn sessions_open_rejects_an_id_no_session_has_with_a_stable_error_code() {
+    let project = TempProject::empty(r#"{"name":"no-sessions","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["sessions", "open", "deadbeef", "--json"])
+        .output()
+        .expect("failed to run lpm sessions open");
+
+    assert!(!output.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(error["success"], false);
+    assert_eq!(error["error_code"], "sessions");
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("no running session has the ID `deadbeef`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn sessions_open_rejects_a_selector_that_is_not_an_id() {
+    let project = TempProject::empty(r#"{"name":"no-sessions","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["sessions", "open", "../x", "--json"])
+        .output()
+        .expect("failed to run lpm sessions open");
+
+    assert!(!output.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(error["error_code"], "sessions");
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("is not a session ID")
+    );
+}
+
+#[test]
+fn sessions_quit_succeeds_when_no_menu_is_open() {
+    let project = TempProject::empty(r#"{"name":"no-sessions","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["sessions", "quit", "--json"])
+        .output()
+        .expect("failed to run lpm sessions quit");
+
+    assert!(output.status.success());
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    insta::assert_json_snapshot!("sessions_quit_json_no_menu", reply);
+}
+
+#[test]
+fn sessions_list_reports_unreadable_records_as_partial_discovery_and_keeps_them() {
+    let project = TempProject::empty(r#"{"name":"no-sessions","version":"1.0.0"}"#);
+    let sessions_dir = project.home().join(".lpm").join("dev-sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let malformed = sessions_dir.join("4242-abcdef.json");
+    std::fs::write(&malformed, b"{not a record").unwrap();
+
+    let listed = sessions_json(&project);
+
+    assert_eq!(listed["count"], 0);
+    assert_eq!(listed["discovery"]["status"], "partial");
+    assert_eq!(listed["discovery"]["skipped_records"], 1);
+    assert!(
+        malformed.is_file(),
+        "listing removed a record it could not read"
+    );
+    let human = lpm(&project)
+        .args(["sessions", "list"])
+        .output()
+        .expect("failed to run lpm sessions list");
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        !stdout.contains("No lpm dev sessions are running"),
+        "a list that could not read every record said none run: {stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(stderr.contains("could not be read"), "{stdout}{stderr}");
+}
+
+#[test]
+fn sessions_builtin_leaves_a_project_sessions_script_to_lpm_run() {
+    let project = TempProject::empty(
+        r#"{"name":"script-sessions","version":"1.0.0","scripts":{"sessions":"node -e \"console.log('project sessions script')\""}}"#,
+    );
+
+    let builtin = lpm(&project)
+        .args(["sessions", "list", "--json"])
+        .output()
+        .expect("failed to run lpm sessions list");
+    let script = lpm(&project)
+        .args(["run", "sessions"])
+        .output()
+        .expect("failed to run lpm run sessions");
+
+    assert!(builtin.status.success());
+    let listed: serde_json::Value = serde_json::from_slice(&builtin.stdout).unwrap();
+    assert_eq!(listed["command"], "sessions list");
+    assert!(script.status.success());
+    assert!(String::from_utf8_lossy(&script.stdout).contains("project sessions script"));
+}

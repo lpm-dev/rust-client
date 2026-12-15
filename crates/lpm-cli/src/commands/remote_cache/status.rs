@@ -230,10 +230,33 @@ pub(super) fn remote_status(
         return disabled;
     }
 
+    let records_for_sessions = checks_the_default_account(session.as_deref());
+    // Read before any credential: a login or logout while this check runs
+    // means its answer belongs to the previous login.
+    let generation = LpmRoot::from_env()
+        .ok()
+        .and_then(|root| lpm_sessions::cache_check::generation(&root))
+        .unwrap_or_default();
     let client = match resolve_client(lpm_config, session) {
         Ok(Some(client)) => client,
         Ok(None) => return disabled,
         Err(error) => {
+            // A check that couldn't start is a failed check: the badge must
+            // stop saying none has run, or keep showing an older success.
+            // A configuration only this checkout has wrong says nothing
+            // about the account other checkouts share.
+            let config = lpm_config.and_then(|cfg| cfg.remote_cache.as_ref());
+            if let Ok(provider) = resolve_provider(config)
+                && (records_for_sessions || provider != RemoteCacheProvider::Lpm)
+                && check_offline(
+                    config_for_provider(config, provider).as_deref(),
+                    provider,
+                    None,
+                )
+                .is_ok()
+            {
+                record_check_for_sessions(lpm_config, provider, None, &generation);
+            }
             return RemoteStatus {
                 enabled: true,
                 provider: resolve_provider(lpm_config.and_then(|cfg| cfg.remote_cache.as_ref()))
@@ -253,7 +276,16 @@ pub(super) fn remote_status(
         status: None,
         ..disabled
     };
-    match client.fetch_status() {
+    let fetched = client.fetch_status();
+    if records_for_sessions || client.provider != RemoteCacheProvider::Lpm {
+        record_check_for_sessions(
+            lpm_config,
+            client.provider,
+            fetched.as_ref().ok(),
+            &generation,
+        );
+    }
+    match fetched {
         Ok(remote) => RemoteStatus {
             status: remote.status,
             read_only: remote.read_only,
@@ -268,12 +300,97 @@ pub(super) fn remote_status(
     }
 }
 
+/// Drops the checks `lpm sessions` badges rely on, once a login or logout
+/// may have changed whose account a stored login names. Best effort: a
+/// check left behind only expires a day later.
+pub(crate) fn forget_session_checks() {
+    let Ok(root) = LpmRoot::from_env() else {
+        return;
+    };
+    if let Err(error) = lpm_sessions::cache_check::forget_all(&root) {
+        tracing::debug!(%error, "could not forget the remote cache checks for lpm sessions");
+    }
+}
+
+/// Whether this run checks the LPM account `lpm run` uses by default: a
+/// `--registry` or `--token` given to this command checks another one, whose
+/// result must not stand for the checkout's badge.
+fn checks_the_default_account(session: Option<&lpm_auth::SessionManager>) -> bool {
+    let Some(session) = session else {
+        return true;
+    };
+    session.current_source_peek() != Some(lpm_auth::TokenSource::ExplicitFlag)
+        && same_registry(
+            session.registry_url(),
+            &lpm_common::resolve_lpm_registry_url(),
+        )
+}
+
+/// Whether two registry URLs name one registry: the same origin and path,
+/// as the cache URL derived from each would be.
+fn same_registry(first: &str, second: &str) -> bool {
+    match (reqwest::Url::parse(first), reqwest::Url::parse(second)) {
+        (Ok(first), Ok(second)) => {
+            first.origin() == second.origin()
+                && first.path().trim_end_matches('/') == second.path().trim_end_matches('/')
+        }
+        _ => first == second,
+    }
+}
+
+/// Files the check's outcome, without credentials or usage, for the cache
+/// badge `lpm sessions` shows, under the account `lpm dev` publishes for the
+/// same configuration. Best effort: a failure only leaves the badge
+/// unverified.
+fn record_check_for_sessions(
+    lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+    provider: RemoteCacheProvider,
+    fetched: Option<&FetchedRemoteStatus>,
+    generation: &str,
+) {
+    use lpm_sessions::cache_check::{CheckOutcome, RemoteCacheCheck, ServiceStatus};
+
+    let Ok(root) = LpmRoot::from_env() else {
+        return;
+    };
+    let Ok(account) = session_cache_account(&root, lpm_config) else {
+        return;
+    };
+    let outcome = fetched.map_or(CheckOutcome::Failed, |remote| CheckOutcome::Status {
+        status: ServiceStatus::from_api(remote.status.as_deref()),
+        read_only: remote.credential_read_only,
+    });
+    let check = RemoteCacheCheck {
+        provider: provider.as_str().to_owned(),
+        valid_until_ms: fetched
+            .and_then(|remote| remote.valid_until)
+            .and_then(|until| until.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|until| u64::try_from(until.as_millis()).unwrap_or(u64::MAX)),
+        account,
+        checked_at_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            }),
+        outcome,
+    };
+    if let Err(error) = lpm_sessions::cache_check::record_if_current(&root, &check, generation) {
+        tracing::debug!(%error, "could not record the remote cache check for lpm sessions");
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct FetchedRemoteStatus {
     pub(super) status: Option<String>,
+    /// Whether this run keeps from uploading.
     pub(super) read_only: bool,
+    /// Whether the credential itself can't upload, for every checkout that
+    /// uses it: what `lpm sessions` badges may rely on.
+    pub(super) credential_read_only: bool,
     pub(super) usage_bytes: Option<u64>,
     pub(super) limit_bytes: Option<u64>,
+    /// When the credential stops working, where the provider knows.
+    pub(super) valid_until: Option<std::time::SystemTime>,
 }
 
 impl RemoteCacheClient {
@@ -320,20 +437,193 @@ impl RemoteCacheClient {
         }
 
         let body = read_remote_status_body(response, idle).await?;
+        let credential_read_only =
+            body.get("readOnly").and_then(serde_json::Value::as_bool) == Some(true);
         Ok(FetchedRemoteStatus {
             status: body
                 .get("status")
                 .and_then(serde_json::Value::as_str)
                 .map(ToOwned::to_owned),
-            read_only: body.get("readOnly").and_then(serde_json::Value::as_bool) == Some(true),
+            read_only: self.read_only || credential_read_only,
+            credential_read_only,
             usage_bytes: body
                 .get("usageBytes")
                 .or_else(|| body.get("usage_bytes"))
                 .and_then(serde_json::Value::as_u64),
+            valid_until: None,
             limit_bytes: body
                 .get("limitBytes")
                 .or_else(|| body.get("limit_bytes"))
                 .and_then(serde_json::Value::as_u64),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::remote_cache::config::tests::{
+        account_of, cached_tasks_config, clean_env,
+    };
+
+    #[test]
+    fn a_status_run_whose_credential_is_missing_files_a_failed_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = clean_env(temp.path(), &[("GITHUB_REPOSITORY", "acme/shop")]);
+        let config =
+            cached_tasks_config(serde_json::json!({"enabled": true, "provider": "github"}));
+
+        let status = remote_status(Some(&config), None);
+
+        assert!(status.error.is_some(), "the client unexpectedly resolved");
+        let root = LpmRoot::from_dir(temp.path().to_path_buf());
+        let check = lpm_sessions::cache_check::read(&root, &account_of(&config))
+            .expect("no failed check was filed");
+        assert_eq!(
+            check.outcome,
+            lpm_sessions::cache_check::CheckOutcome::Failed
+        );
+    }
+
+    fn filed_checks(home: &Path) -> usize {
+        std::fs::read_dir(home.join("sessions").join("remote-cache")).map_or(0, |entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
+                .count()
+        })
+    }
+
+    #[test]
+    fn a_configuration_only_this_checkout_has_wrong_files_no_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = clean_env(
+            temp.path(),
+            &[("LPM_REMOTE_CACHE_URL", "https://cache.example.com")],
+        );
+        let config = cached_tasks_config(serde_json::json!({"enabled": true}));
+
+        let status = remote_status(Some(&config), None);
+
+        assert!(status.error.is_some(), "the client unexpectedly resolved");
+        assert_eq!(
+            filed_checks(temp.path()),
+            0,
+            "one checkout's configuration error was filed for the whole account"
+        );
+    }
+
+    #[test]
+    fn registries_on_one_host_under_different_paths_are_different_accounts() {
+        assert!(same_registry(
+            "https://registry.example/a",
+            "https://registry.example/a/"
+        ));
+        assert!(same_registry(
+            "https://Registry.Example/a",
+            "https://registry.example/a"
+        ));
+        assert!(!same_registry(
+            "https://registry.example/a",
+            "https://registry.example/b"
+        ));
+        assert!(!same_registry(
+            "https://registry.example",
+            "https://other.example"
+        ));
+    }
+
+    #[test]
+    fn a_status_run_for_another_registry_or_token_files_no_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let cache_url = format!("http://127.0.0.1:{closed}");
+        let _env = clean_env(
+            temp.path(),
+            &[
+                ("LPM_REMOTE_CACHE_URL", cache_url.as_str()),
+                ("LPM_REMOTE_CACHE_TOKEN", "token"),
+                ("LPM_REMOTE_CACHE_SIGNATURE_KEY", "signature-key"),
+            ],
+        );
+        let config = cached_tasks_config(serde_json::json!({"enabled": true}));
+
+        for session in [
+            lpm_auth::SessionManager::new("https://registry.example.com", None),
+            lpm_auth::SessionManager::new(
+                lpm_common::resolve_lpm_registry_url(),
+                Some("flag-token".to_string()),
+            ),
+        ] {
+            let status = remote_status(Some(&config), Some(Arc::new(session)));
+            assert!(status.error.is_some(), "the closed port answered");
+            assert_eq!(filed_checks(temp.path()), 0);
+        }
+
+        remote_status(Some(&config), None);
+        assert_eq!(
+            filed_checks(temp.path()),
+            1,
+            "the default account's failed check was not filed"
+        );
+    }
+
+    #[test]
+    fn a_status_check_is_filed_under_the_account_dev_publishes() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = clean_env(temp.path(), &[("LPM_REMOTE_CACHE_TOKEN", "token-one")]);
+        let config = cached_tasks_config(serde_json::json!({"enabled": true}));
+        let fetched = FetchedRemoteStatus {
+            status: Some("paused".to_string()),
+            read_only: false,
+            credential_read_only: false,
+            usage_bytes: Some(1),
+            limit_bytes: Some(2),
+            valid_until: Some(
+                std::time::UNIX_EPOCH + std::time::Duration::from_millis(4_102_444_800_123),
+            ),
+        };
+
+        record_check_for_sessions(
+            Some(&config),
+            RemoteCacheProvider::Lpm,
+            Some(&fetched),
+            &lpm_sessions::cache_check::generation(&LpmRoot::from_dir(temp.path().to_path_buf()))
+                .unwrap(),
+        );
+
+        let root = LpmRoot::from_dir(temp.path().to_path_buf());
+        let check = lpm_sessions::cache_check::read(&root, &account_of(&config))
+            .expect("no check was filed under the published account");
+        assert_eq!(
+            check.outcome,
+            lpm_sessions::cache_check::CheckOutcome::Status {
+                status: lpm_sessions::cache_check::ServiceStatus::Paused,
+                read_only: false,
+            }
+        );
+        assert_eq!(
+            check.valid_until_ms,
+            Some(4_102_444_800_123),
+            "the check outlived the credential it used"
+        );
+        let stored: Vec<String> = std::fs::read_dir(root.sessions_dir().join("remote-cache"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&check.account)
+            })
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+            .collect();
+        assert_eq!(stored.len(), 1);
+        assert!(!stored[0].contains("token-one"));
+        assert!(!stored[0].contains("usage"));
     }
 }

@@ -400,7 +400,7 @@ pub(super) fn argv_runs_json_only_helper(args: &[std::ffi::OsString]) -> bool {
 /// the home and what the home already holds can be cleaned up.
 pub(super) fn adds_no_secrets_to_the_lpm_home(cmd: &Commands) -> bool {
     match cmd {
-        Commands::Logout(_) => true,
+        Commands::Logout(_) | Commands::Sessions(_) => true,
         Commands::Cert(args) => matches!(args.action.as_str(), "status" | "uninstall"),
         _ => false,
     }
@@ -824,7 +824,7 @@ pub(super) fn command_allows_background_update(command: &Commands) -> bool {
     match command {
         Commands::Install(args) => !args.offline,
         Commands::Ci(args) => !args.offline,
-        Commands::Doctor(_) => false,
+        Commands::Doctor(_) | Commands::Sessions(_) => false,
         _ => true,
     }
 }

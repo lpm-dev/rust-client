@@ -18,6 +18,7 @@ members = [
     "crates/lpm-skill-wasm",
     "crates/lpm-sandbox",
     "crates/lpm-runner",
+    "crates/lpm-sessions",
     "crates/lpm-runtime",
     "crates/lpm-task",
     "crates/lpm-plugin",
@@ -77,6 +78,7 @@ lpm-security = { path = "crates/lpm-security" }
 lpm-skill = { path = "crates/lpm-skill" }
 lpm-sandbox = { path = "crates/lpm-sandbox" }
 lpm-runner = { path = "crates/lpm-runner" }
+lpm-sessions = { path = "crates/lpm-sessions" }
 lpm-runtime = { path = "crates/lpm-runtime" }
 lpm-task = { path = "crates/lpm-task" }
 lpm-plugin = { path = "crates/lpm-plugin" }

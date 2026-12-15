@@ -68,8 +68,15 @@ pub async fn run_socket(token: Option<String>, json_output: bool) -> Result<(), 
 /// `lpm login --vercel`: checks a Vercel access token with Vercel and stores
 /// it for the `vercel` remote cache provider. Once LPM's "Sign in with
 /// Vercel" app may use Remote Cache, a terminal without `--token` logs in in
-/// the browser instead.
+/// the browser instead. A login, even one that fails partway, makes the
+/// recorded remote cache checks stand for no one.
 pub async fn run_vercel(token: Option<String>, json_output: bool) -> Result<(), LpmError> {
+    let result = log_in_to_vercel(token, json_output).await;
+    crate::commands::remote_cache::forget_session_checks();
+    result
+}
+
+async fn log_in_to_vercel(token: Option<String>, json_output: bool) -> Result<(), LpmError> {
     use crate::vercel::{self, StoredLogin};
 
     let base = vercel::api_base().map_err(LpmError::Config)?;
@@ -482,7 +489,19 @@ pub fn run_gitlab(
     Ok(())
 }
 
+/// `lpm login --registry <url>`. A login, even one that fails partway,
+/// makes the recorded remote cache checks stand for no one.
 pub fn run_custom(
+    registry_url: &LoginRegistryUrl,
+    token: Option<String>,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    let result = log_in_to_custom_registry(registry_url, token, json_output);
+    crate::commands::remote_cache::forget_session_checks();
+    result
+}
+
+fn log_in_to_custom_registry(
     registry_url: &LoginRegistryUrl,
     token: Option<String>,
     json_output: bool,

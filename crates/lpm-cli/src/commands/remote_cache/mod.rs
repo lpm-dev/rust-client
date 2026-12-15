@@ -10,11 +10,12 @@ mod vercel;
 
 use answers::*;
 use config::*;
-pub(crate) use config::{remote_cache_requested, session_task_cache_policy};
+pub(crate) use config::{remote_cache_requested, session_cache_account, session_task_cache_policy};
 use env_policy::*;
 use github::*;
 use integrity::*;
 use redirect::*;
+pub(crate) use status::forget_session_checks;
 use status::*;
 pub use status::{cache_status_json, print_cache_status_human, status_for_project};
 use upload::*;
@@ -1041,7 +1042,7 @@ impl RemoteCacheClient {
             .get_or_init(|| async { self.clone().fetch_status_async().await.ok() })
             .await;
         let refusal = match status {
-            Some(status) if status.read_only => {
+            Some(status) if status.credential_read_only => {
                 format!(
                     "{} can read Vercel Remote Cache but not write to it; skipping remote cache uploads for this run",
                     self.credential

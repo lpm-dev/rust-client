@@ -12,14 +12,7 @@ pub(super) const VERCEL_MAX_ARTIFACT_BYTES: u64 = 100 * 1024 * 1024;
 pub(super) fn resolve_vercel_client(
     config: Option<&lpm_runner::lpm_json::RemoteCacheConfig>,
 ) -> Result<RemoteCacheClient, String> {
-    reject_max_artifact_size(config)?;
-    if config.is_some_and(|cfg| cfg.url.is_some()) {
-        return Err(
-            "remoteCache.url doesn't apply to the vercel provider; remove it, or set remoteCache.provider to \"lpm\" to use another cache server"
-                .into(),
-        );
-    }
-    let api = crate::vercel::api_base()?;
+    let api = vercel_api_for(config)?;
     let credential = vercel_credential(&api, config.and_then(|cfg| cfg.team.as_deref()))?
         .ok_or(
             "remote cache provider is vercel but no Vercel token is set; run `lpm login --vercel`, or set TURBO_TOKEN and TURBO_TEAM",
@@ -46,6 +39,21 @@ pub(super) fn resolve_vercel_client(
         limits,
         github: None,
     })
+}
+
+/// The Vercel API the cache's requests go to, once the configuration
+/// passes the checks that need no credential.
+pub(super) fn vercel_api_for(
+    config: Option<&lpm_runner::lpm_json::RemoteCacheConfig>,
+) -> Result<String, String> {
+    reject_max_artifact_size(config)?;
+    if config.is_some_and(|cfg| cfg.url.is_some()) {
+        return Err(
+            "remoteCache.url doesn't apply to the vercel provider; remove it, or set remoteCache.provider to \"lpm\" to use another cache server"
+                .into(),
+        );
+    }
+    crate::vercel::api_base()
 }
 
 /// What messages call the login `lpm login --vercel` stored.

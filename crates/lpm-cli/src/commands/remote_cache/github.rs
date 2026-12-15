@@ -41,7 +41,7 @@ const OCTET_STREAM: &str = "application/octet-stream";
 /// with one that lapses on the way.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(30);
 const TOKEN_VARIABLE: &str = "ACTIONS_RUNTIME_TOKEN";
-const RESULTS_URL_VARIABLE: &str = "ACTIONS_RESULTS_URL";
+pub(super) const RESULTS_URL_VARIABLE: &str = "ACTIONS_RESULTS_URL";
 const WRITE_DENIED_PREFIX: &str = "cache write denied:";
 const MISSING_CREDENTIALS: &str = "remote cache provider is github but ACTIONS_RUNTIME_TOKEN and ACTIONS_RESULTS_URL aren't set; GitHub gives them only to JavaScript actions, so add lpm-dev/setup-lpm with `remote-cache: github`, or crazy-max/ghaction-github-runtime, before this step";
 /// Why a run outside GitHub Actions has no remote cache with this provider,
@@ -58,8 +58,13 @@ pub(super) struct Access {
 
 impl Access {
     fn expired(&self, now: SystemTime) -> bool {
+        self.valid_until().is_some_and(|until| now >= until)
+    }
+
+    /// The moment this run stops using the token, a margin before it expires.
+    fn valid_until(&self) -> Option<SystemTime> {
         self.expires_at
-            .is_some_and(|expires_at| now + EXPIRY_MARGIN >= expires_at)
+            .and_then(|expires_at| expires_at.checked_sub(EXPIRY_MARGIN))
     }
 }
 
@@ -70,12 +75,10 @@ pub(super) struct GithubCache {
     version: String,
 }
 
-/// The client for the GitHub Actions cache of the repository the workflow
-/// runs in, with the credentials the runner gives JavaScript actions, which
-/// a step such as `lpm-dev/setup-lpm` passes on to later steps.
-pub(super) fn resolve_github_client(
+/// The github provider's settings checks, which need no credential.
+pub(super) fn check_github_configuration(
     config: Option<&lpm_runner::lpm_json::RemoteCacheConfig>,
-) -> Result<RemoteCacheClient, String> {
+) -> Result<(), String> {
     if config.is_some_and(|cfg| cfg.url.is_some()) {
         return Err(
             "remoteCache.url doesn't apply to the github provider; remove it, or set remoteCache.provider to \"lpm\" to use another cache server"
@@ -96,6 +99,19 @@ pub(super) fn resolve_github_client(
                 .into(),
         );
     }
+    if let Some(mib) = config.and_then(|cfg| cfg.max_artifact_mib) {
+        github_max_artifact_bytes(mib)?;
+    }
+    Ok(())
+}
+
+/// The client for the GitHub Actions cache of the repository the workflow
+/// runs in, with the credentials the runner gives JavaScript actions, which
+/// a step such as `lpm-dev/setup-lpm` passes on to later steps.
+pub(super) fn resolve_github_client(
+    config: Option<&lpm_runner::lpm_json::RemoteCacheConfig>,
+) -> Result<RemoteCacheClient, String> {
+    check_github_configuration(config)?;
     let (Some(token), Some(results_url)) = (
         non_empty_env(TOKEN_VARIABLE),
         non_empty_env(RESULTS_URL_VARIABLE),
@@ -158,7 +174,7 @@ pub(super) fn resolve_github_client(
 /// that signs it, as a fingerprint that doesn't reveal it. Entries can't be
 /// overwritten, so without the key in the version, an entry signed with
 /// another key, or unsigned, would hold its key against every later upload.
-fn entry_version(signature_key: Option<&str>) -> Result<String, String> {
+pub(super) fn entry_version(signature_key: Option<&str>) -> Result<String, String> {
     let signer = match signature_key {
         Some(key) => {
             let mut mac = new_hmac(key)?;
@@ -216,7 +232,7 @@ fn is_enterprise_server(server_url: &str) -> bool {
 /// `*.ghe.com` one. A step can rewrite `ACTIONS_RESULTS_URL` for the steps
 /// after it, so any other host could collect the token. Debug builds also
 /// take HTTP to this machine, which only tests serve.
-fn service_origin(value: &str) -> Result<String, String> {
+pub(super) fn service_origin(value: &str) -> Result<String, String> {
     let refused = || {
         format!(
             "{RESULTS_URL_VARIABLE} must be GitHub's cache service, an HTTPS host under actions.githubusercontent.com or ghe.com; skipping the remote cache"
@@ -877,8 +893,12 @@ impl RemoteCacheClient {
         FetchedRemoteStatus {
             status: Some(status.to_owned()),
             read_only: self.read_only,
+            // What the token allows, which every checkout of the repository
+            // shares; a checkout's own readOnly setting applies on its own.
+            credential_read_only: !github.access.writable,
             usage_bytes: None,
             limit_bytes: None,
+            valid_until: github.access.valid_until(),
         }
     }
 }
@@ -979,6 +999,8 @@ mod tests {
         let expiry = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         assert!(!github.expired(expiry - EXPIRY_MARGIN - Duration::from_secs(1)));
         assert!(github.expired(expiry - EXPIRY_MARGIN));
+        // The deadline a recorded check carries is the one the client keeps.
+        assert_eq!(github.valid_until(), Some(expiry - EXPIRY_MARGIN));
     }
 
     #[test]

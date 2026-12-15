@@ -42,7 +42,7 @@ impl SurfaceBaseline {
     }
 }
 
-pub const EXPECTED_SURFACE_COUNT: usize = 182;
+pub const EXPECTED_SURFACE_COUNT: usize = 185;
 
 pub const EXPECTED_COMMAND_VARIANTS: &[&str] = &[
     "Info",
@@ -117,6 +117,7 @@ pub const EXPECTED_COMMAND_VARIANTS: &[&str] = &[
     "Graph",
     "Why",
     "Ports",
+    "Sessions",
     "Hosts",
     "Proxy",
     "Tunnel",
@@ -2308,6 +2309,47 @@ pub const SURFACES: &[SurfaceBaseline] = &[
             "crates/lpm-cli/src/firewall_bypass.rs",
             "crates/lpm-cli/src/security_approval/firewall_bypass.rs",
             "tests/workflows/tests/firewall_bypass.rs",
+        ],
+    },
+    SurfaceBaseline {
+        id: 183,
+        name: "`lpm sessions` / `lpm sessions list`",
+        unit: true,
+        integration: false,
+        workflow: true,
+        cli_binary: false,
+        json_contract: JsonContractStatus::Covered,
+        references: &[
+            "crates/lpm-cli/src/commands/sessions.rs",
+            "crates/lpm-sessions/src/model.rs",
+            "crates/lpm-runner/src/dev_session.rs",
+            "tests/workflows/tests/sessions.rs",
+        ],
+    },
+    SurfaceBaseline {
+        id: 184,
+        name: "`lpm sessions open <id>`",
+        unit: true,
+        integration: false,
+        workflow: true,
+        cli_binary: false,
+        json_contract: JsonContractStatus::Covered,
+        references: &[
+            "crates/lpm-sessions/src/open.rs",
+            "tests/workflows/tests/sessions.rs",
+        ],
+    },
+    SurfaceBaseline {
+        id: 185,
+        name: "`lpm sessions quit`",
+        unit: true,
+        integration: false,
+        workflow: true,
+        cli_binary: false,
+        json_contract: JsonContractStatus::Covered,
+        references: &[
+            "crates/lpm-sessions/src/control.rs",
+            "tests/workflows/tests/sessions.rs",
         ],
     },
 ];

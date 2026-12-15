@@ -89,10 +89,13 @@ impl LaunchRecorder {
             environment: environment
                 .environment
                 .or_else(|| self.requested_environment.clone()),
-            task_cache: Some(crate::commands::remote_cache::session_task_cache_policy(
-                self.config.as_deref(),
-                environment.personal_overrides,
-            )),
+            task_cache: self.home.as_ref().map(|home| {
+                crate::commands::remote_cache::session_task_cache_policy(
+                    home,
+                    self.config.as_deref(),
+                    environment.personal_overrides,
+                )
+            }),
         })
     }
 }
@@ -104,6 +107,8 @@ pub(super) fn preview_url(target: &LocalTarget, host: &str) -> PreviewUrl {
         host: host.to_owned(),
         port: target.port,
         base_path: target.base_path.clone(),
+        address: Some(target.address),
+        any_loopback_family: target.any_loopback_family,
     }
 }
 

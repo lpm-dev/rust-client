@@ -797,6 +797,39 @@ mod tests {
     }
 
     #[test]
+    fn a_vercel_logout_forgets_the_remote_cache_checks_sessions_shows() {
+        use lpm_sessions::cache_check::{
+            CheckOutcome, RemoteCacheCheck, generation, read, record_if_current,
+        };
+
+        let (home, _env) = isolated_logins();
+        let root = lpm_common::LpmRoot::from_dir(home.path());
+        let account = "a".repeat(32);
+        let check = RemoteCacheCheck {
+            provider: "vercel".to_string(),
+            valid_until_ms: None,
+            account: account.clone(),
+            checked_at_ms: 42,
+            outcome: CheckOutcome::Failed,
+        };
+        assert!(record_if_current(&root, &check, &generation(&root).unwrap()).unwrap());
+
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(crate::commands::logout::revoke_and_clear_vercel_login_at(
+                "http://127.0.0.1:9",
+                true,
+            ))
+            .unwrap();
+
+        assert_eq!(
+            read(&root, &account),
+            None,
+            "the previous login's check still stands"
+        );
+    }
+
+    #[test]
     fn a_logout_waits_for_a_refresh_in_flight_and_revokes_what_it_stored() {
         let (_home, _env) = isolated_logins();
         let runtime = tokio::runtime::Runtime::new().unwrap();
