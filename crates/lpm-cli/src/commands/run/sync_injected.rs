@@ -463,12 +463,14 @@ mod pending {
             "member": crate::workspace_discovery_cache::canonicalize_or_original(member_dir),
             "script": script,
         });
+        // The time comes first, padded, so the names sort in the order the
+        // refreshes were left; the process ID keeps two scripts apart.
         let name = format!(
-            "{}-{}.json",
-            std::process::id(),
+            "{:020}-{}.json",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_nanos())
+                .map_or(0, |elapsed| elapsed.as_nanos()),
+            std::process::id(),
         );
         let written = std::fs::create_dir_all(&dir)
             .and_then(|()| lpm_common::write_file_atomic(&dir.join(name), entry.to_string()));
@@ -488,9 +490,12 @@ mod pending {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             return Vec::new();
         };
+        // Sorted by name, refreshes run in the order they were left, on
+        // every file system.
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        paths.sort();
         let mut pending: Vec<(PathBuf, String)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
+        for path in paths {
             let read =
                 lpm_common::read_text_file_capped(&path, lpm_common::STATE_FILE_SIZE_CAP_BYTES);
             let _ = std::fs::remove_file(&path);

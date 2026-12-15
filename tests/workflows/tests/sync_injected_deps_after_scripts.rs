@@ -880,6 +880,74 @@ fn a_listed_build_a_filtered_install_runs_refreshes_the_consumers_outside_its_se
     );
 }
 
+/// What `require(name)` gives inside app.
+fn app_sees_package(project: &TempProject, name: &str) -> String {
+    let output = std::process::Command::new("node")
+        .current_dir(project.path().join("packages/app"))
+        .arg("-e")
+        .arg(format!("process.stdout.write(require({name:?}))"))
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "require({name}) from app failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn a_filtered_install_refreshes_every_member_a_consumer_injects_after_their_listed_builds() {
+    let project = workspace_with(SYNC_BUILD);
+    lib_building_on_postinstall(&project, "");
+    let second = serde_json::json!({
+        "name": "@fixture/other-lib",
+        "version": "1.0.0",
+        "main": "index.js",
+        "scripts": {
+            "build": "node build.js",
+            "postinstall": format!("\"{}\" run build", support::lpm_binary().display()),
+        },
+    });
+    project.write_file("packages/other-lib/package.json", &second.to_string());
+    project.write_file(
+        "packages/other-lib/build.js",
+        "const fs = require('fs');\nfs.writeFileSync('index.js', `module.exports = ${JSON.stringify(fs.readFileSync('src.txt', 'utf8'))};\\n`);\n",
+    );
+    project.write_file("packages/other-lib/src.txt", "first");
+    project.write_file("packages/other-lib/index.js", "module.exports = 'first';\n");
+    project.write_file(
+        "packages/app/package.json",
+        r#"{ "name": "@fixture/app", "version": "1.0.0", "dependencies": { "@fixture/lib": "workspace:*", "@fixture/other-lib": "workspace:*" }, "dependenciesMeta": { "@fixture/lib": { "injected": true }, "@fixture/other-lib": { "injected": true } } }"#,
+    );
+    install(&project, "", "v2");
+    project.write_file("packages/lib/src.txt", "built");
+    project.write_file("packages/other-lib/src.txt", "built too");
+
+    install_with(
+        &project,
+        "",
+        &[
+            "--recursive",
+            "--filter",
+            "@fixture/lib",
+            "--filter",
+            "@fixture/other-lib",
+        ],
+    );
+
+    assert_eq!(
+        app_sees_package(&project, "@fixture/lib"),
+        "built",
+        "app gets lib's build"
+    );
+    assert_eq!(
+        app_sees_package(&project, "@fixture/other-lib"),
+        "built too",
+        "app also gets the second member's build, though the first refresh relinked app"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_listed_build_that_lost_its_install_marker_never_waits_for_the_install_running_it() {

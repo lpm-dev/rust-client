@@ -1115,7 +1115,7 @@ pub(crate) async fn relink_local_copies(
     ));
     let _store_generation = store_version.replay_in_process();
     let _member_installs = workspace::MemberInstallScope::enter();
-    workspace::note_installed_project(project_dir);
+    workspace::note_replayed_project(project_dir);
     // JSON mode with no report keeps the relink off the terminal; the
     // capture keeps its warnings, which the next install reports.
     let pipeline = report_capture::scope(

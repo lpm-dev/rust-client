@@ -2386,6 +2386,15 @@ pub(super) fn note_installed_project(project_dir: &Path) {
     member_installs().installed.insert(project);
 }
 
+/// Record that a replay inside the current [`MemberInstallScope`] relinks
+/// the project at `project_dir`. Unlike [`note_installed_project`], the
+/// command doesn't count the project as installed afterwards, so a later
+/// refresh of another member's copy in it still runs.
+pub(super) fn note_replayed_project(project_dir: &Path) {
+    let project = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
+    member_installs().installed.insert(project);
+}
+
 /// Every project this command's installs installed, kept after they end.
 static COMMAND_INSTALLED_PROJECTS: std::sync::LazyLock<std::sync::Mutex<HashSet<PathBuf>>> =
     std::sync::LazyLock::new(Default::default);
