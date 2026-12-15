@@ -521,30 +521,33 @@ jobs:
             os: macos-15-intel
             binary: lpm-darwin-x64
             bundle_platform: darwin-x64
-            timeout_minutes: 120
+            timeout_minutes: 180
           - target: aarch64-apple-darwin
             os: macos-15
             binary: lpm-darwin-arm64
             bundle_platform: darwin-arm64
-            timeout_minutes: 120
+            timeout_minutes: 180
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
             binary: lpm-linux-x64
-            timeout_minutes: 120
+            timeout_minutes: 180
             portable_glibc: true
             build_image: quay.io/pypa/manylinux_2_28_x86_64@sha256:d5f19b5957cf25df7ac15465924cafe2358754a187e510af386bf9596598a372
             runtime_image: rockylinux/rockylinux:8.10-minimal@sha256:af5fbd460188a87059557422b2c00978f488ac6bc6b78d63a02e2fad040d7733
+            train_image: node:22-bookworm-slim@sha256:7d44e1134e45410e9d513b5b0ca605e0d5b2140eee40fcf77e85f3dded87e4ce
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             binary: lpm-linux-x64-musl
-            timeout_minutes: 120
+            timeout_minutes: 180
+            train_image: node:22-alpine@sha256:b74031e546d7f4faf561d797ac1b76beccac856a042815ca77db4fd047581605
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             binary: lpm-linux-arm64
-            timeout_minutes: 120
+            timeout_minutes: 180
             portable_glibc: true
             build_image: quay.io/pypa/manylinux_2_28_aarch64@sha256:34368babc008d6405b4b74c77868d6a5d15b6010cb953574d1f2bb9184392a9b
             runtime_image: rockylinux/rockylinux:8.10-minimal@sha256:55ddcbe11a7bf1696f67ce3b2ffcc6d58b3d33007be03bc372d61fc147a92015
+            train_image: node:22-bookworm-slim@sha256:f4e1c2b3f87c1fb0b5f1799f6b59dab1a847c6ad300d9476b2ccf2b7ae3b4313
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -614,6 +617,11 @@ jobs:
         run: |
           set -euo pipefail
           PGO_DIR="$RUNNER_TEMP/pgo"
+          if [[ "$PGO_DIR" =~ [[:space:]] ]]; then
+            echo "::error::PGO temp path must not contain whitespace: $PGO_DIR"
+            exit 1
+          fi
+          trap 'rm -rf "$PGO_DIR"' EXIT
           rm -rf "$PGO_DIR"
           mkdir -p "$PGO_DIR/profraw" "$PGO_DIR/build-profraw"
           SYSROOT="$(rustc --print sysroot)"
@@ -621,11 +629,11 @@ jobs:
           LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
           test -x "$LLVM_PROFDATA"
 
+          # Keep [profile.release] unchanged and override LTO in RUSTFLAGS so
+          # Cargo preserves identical `-C metadata` crate hashes across passes.
           CARGO_TARGET_DIR="$PGO_DIR/pass1-target" \
-            CARGO_PROFILE_RELEASE_LTO=thin \
-            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
             LLVM_PROFILE_FILE="$PGO_DIR/build-profraw/build-%p-%m.profraw" \
-            RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw" \
+            RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw -Clto=thin" \
             cargo build --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs
 
           node scripts/release/pgo-train.mjs \
@@ -636,7 +644,7 @@ jobs:
           rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw"
 
           RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
-            cargo build --locked --release --target "$MATRIX_TARGET" -p lpm-cli
+            cargo build --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs
 
       - name: Preserve app-bundle macOS binary
         if: runner.os == 'macOS'
@@ -649,17 +657,23 @@ jobs:
         env:
           MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
           MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
         run: |
           set -euo pipefail
           PGO_DIR="$RUNNER_TEMP/pgo"
+          if [[ "$PGO_DIR" =~ [[:space:]] ]]; then
+            echo "::error::PGO temp path must not contain whitespace: $PGO_DIR"
+            exit 1
+          fi
+          trap 'rm -rf "$PGO_DIR"' EXIT
           rm -rf "$PGO_DIR"
-          mkdir -p "$PGO_DIR/profraw" "$PGO_DIR/build-profraw"
+          mkdir -p "$PGO_DIR/profraw" "$PGO_DIR/build-profraw" "$PGO_DIR/train-work"
           SYSROOT="$(rustc --print sysroot)"
           HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
           LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
           test -x "$LLVM_PROFDATA"
 
-          PASS1_RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=/pgo/profraw"
+          PASS1_RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=/pgo/profraw -Clto=thin"
           if [[ "$MATRIX_TARGET" == aarch64-* ]]; then
             # Instrumented pass-1 .text can exceed AArch64's 128 MiB BL range under GNU ld.bfd.
             PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -C link-arg=-Wl,--stub-group-size=67108864"
@@ -675,8 +689,6 @@ jobs:
             --env CARGO_HOME=/cargo \
             --env CARGO_INCREMENTAL \
             --env CARGO_TARGET_DIR=/pgo/pass1-target \
-            --env CARGO_PROFILE_RELEASE_LTO=thin \
-            --env CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
             --env LLVM_PROFILE_FILE=/pgo/build-profraw/build-%p-%m.profraw \
             --env HOME=/tmp/lpm-home \
             --env LPM_BUILD_VERSION \
@@ -696,12 +708,18 @@ jobs:
                 --features portable-linux
             '
 
-          node scripts/release/pgo-train.mjs \
-            --lpm-bin "$PGO_DIR/pass1-target/${MATRIX_TARGET}/release/lpm-rs" \
-            --profraw-dir "$PGO_DIR/profraw"
+          docker run --rm --network none \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD/scripts/release,target=/scripts,readonly" \
+            --mount "type=bind,source=$PGO_DIR,target=/pgo" \
+            "${MATRIX_TRAIN_IMAGE}" \
+            node /scripts/pgo-train.mjs \
+              --lpm-bin "/pgo/pass1-target/${MATRIX_TARGET}/release/lpm-rs" \
+              --profraw-dir /pgo/profraw \
+              --work-dir /pgo/train-work
 
           "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
-          rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw"
+          rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw" "$PGO_DIR/train-work"
 
           PASS2_RUSTFLAGS="$RUSTFLAGS -Cprofile-use=/pgo/merged.profdata"
           docker run --rm \
@@ -727,6 +745,7 @@ jobs:
                 --release \
                 --target "${MATRIX_TARGET}" \
                 -p lpm-cli \
+                --bin lpm-rs \
                 --features portable-linux
             '
 
@@ -734,29 +753,39 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         env:
           MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
         run: |
           set -euo pipefail
           PGO_DIR="$RUNNER_TEMP/pgo"
+          if [[ "$PGO_DIR" =~ [[:space:]] ]]; then
+            echo "::error::PGO temp path must not contain whitespace: $PGO_DIR"
+            exit 1
+          fi
+          trap 'rm -rf "$PGO_DIR"' EXIT
           rm -rf "$PGO_DIR"
-          mkdir -p "$PGO_DIR/profraw" "$PGO_DIR/build-profraw"
+          mkdir -p "$PGO_DIR/profraw" "$PGO_DIR/build-profraw" "$PGO_DIR/train-work"
           SYSROOT="$(rustc --print sysroot)"
           HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
           LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
           test -x "$LLVM_PROFDATA"
 
           CARGO_TARGET_DIR="$PGO_DIR/pass1-target" \
-            CARGO_PROFILE_RELEASE_LTO=thin \
-            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
             LLVM_PROFILE_FILE="$PGO_DIR/build-profraw/build-%p-%m.profraw" \
-            RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw" \
+            RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw -Clto=thin" \
             cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -C link-arg=-static
 
-          node scripts/release/pgo-train.mjs \
-            --lpm-bin "$PGO_DIR/pass1-target/${MATRIX_TARGET}/release/lpm-rs" \
-            --profraw-dir "$PGO_DIR/profraw"
+          docker run --rm --network none \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD/scripts/release,target=/scripts,readonly" \
+            --mount "type=bind,source=$PGO_DIR,target=/pgo" \
+            "${MATRIX_TRAIN_IMAGE}" \
+            node /scripts/pgo-train.mjs \
+              --lpm-bin "/pgo/pass1-target/${MATRIX_TARGET}/release/lpm-rs" \
+              --profraw-dir /pgo/profraw \
+              --work-dir /pgo/train-work
 
           "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
-          rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw"
+          rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw" "$PGO_DIR/train-work"
 
           RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
             cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -C link-arg=-static
@@ -1038,16 +1067,39 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Execute release binary (Linux glibc)
-        if: runner.os == 'Linux' && matrix.target != 'x86_64-unknown-linux-musl'
+      - name: Execute release binary (Linux)
+        if: runner.os == 'Linux'
         env:
           MATRIX_BINARY: ${{ matrix.binary }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
           RELEASE_VERSION: ${{ needs.release-metadata.outputs.version }}
         run: |
           set -euo pipefail
           VERSION="${RELEASE_VERSION}"
-          actual=$("./${MATRIX_BINARY}" --version)
-          test "$actual" = "lpm $VERSION"
+          if [ "$MATRIX_TARGET" != "x86_64-unknown-linux-musl" ]; then
+            actual=$("./${MATRIX_BINARY}" --version)
+            test "$actual" = "lpm $VERSION"
+          fi
+          SMOKE_DIR="$(mktemp -d "${RUNNER_TEMP}/lpm-smoke.XXXXXX")"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          docker run --rm --network none \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD,target=/work,readonly" \
+            --mount "type=bind,source=$SMOKE_DIR,target=/smoke" \
+            "${MATRIX_TRAIN_IMAGE}" \
+            node /work/scripts/release/pgo-train.mjs \
+              --lpm-bin "/work/${MATRIX_BINARY}" \
+              --work-dir /smoke \
+              --quiet
+
+      - name: Smoke-test release binary (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          node scripts/release/pgo-train.mjs \
+            --lpm-bin "$RUNNER_TEMP/lpm-rs-app-bundle" \
+            --quiet
 
       - name: Delete temporary signing keychain (macOS)
         if: always() && runner.os == 'macOS'
@@ -1311,7 +1363,7 @@ jobs:
     # Each target builds on its own architecture, so the binary it stages
     # also runs below.
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -1319,9 +1371,12 @@ jobs:
           - target: x86_64-pc-windows-msvc
             platform: win32-x64
             os: windows-latest
+            pgo: true
+          # Windows ARM64 PGO is gated off until rust-lang/rust#156675 lands.
           - target: aarch64-pc-windows-msvc
             platform: win32-arm64
             os: windows-11-arm
+            pgo: false
     env:
       LPM_BUILD_VERSION: ${{ needs.release-metadata.outputs.version }}
       RUSTFLAGS: "-D warnings"
@@ -1335,12 +1390,13 @@ jobs:
           targets: ${{ matrix.target }}
           components: llvm-tools
 
-      - name: Install Node 22 for PGO training
+      - name: Install Node 22 for PGO training and release smoke test
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
       - name: Build CLI (PGO)
+        if: matrix.pgo == true
         shell: pwsh
         env:
           MATRIX_TARGET: ${{ matrix.target }}
@@ -1367,37 +1423,46 @@ jobs:
 
           $origRustflags = $env:RUSTFLAGS
           try {
-            $env:CARGO_TARGET_DIR = $pass1TargetDir
-            $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
-            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
-            $env:LLVM_PROFILE_FILE = Join-Path $buildProfrawDir 'build-%p-%m.profraw'
-            $env:RUSTFLAGS = "$origRustflags -Cprofile-generate=$profrawDir"
-            cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs
+            try {
+              $env:CARGO_TARGET_DIR = $pass1TargetDir
+              $env:LLVM_PROFILE_FILE = Join-Path $buildProfrawDir 'build-%p-%m.profraw'
+              $env:RUSTFLAGS = "$origRustflags -Cprofile-generate=$profrawDir -Clto=thin"
+              cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              Remove-Item Env:CARGO_TARGET_DIR, Env:LLVM_PROFILE_FILE -ErrorAction SilentlyContinue
+              $env:RUSTFLAGS = $origRustflags
+            }
+
+            $instBin = Join-Path $pass1TargetDir "$env:MATRIX_TARGET\release\lpm-rs.exe"
+            node scripts/release/pgo-train.mjs --lpm-bin $instBin --profraw-dir $profrawDir
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Remove-Item Env:CARGO_TARGET_DIR, Env:CARGO_PROFILE_RELEASE_LTO, Env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS, Env:LLVM_PROFILE_FILE -ErrorAction SilentlyContinue
-            $env:RUSTFLAGS = $origRustflags
-          }
 
-          $instBin = Join-Path $pass1TargetDir "$env:MATRIX_TARGET\release\lpm-rs.exe"
-          node scripts/release/pgo-train.mjs --lpm-bin $instBin --profraw-dir $profrawDir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $profrawFiles = @(Get-ChildItem -Path $profrawDir -Filter '*.profraw' | Select-Object -ExpandProperty FullName)
-          if ($profrawFiles.Count -eq 0) {
-            throw "No .profraw files produced in $profrawDir"
-          }
-          & $llvmProfdata merge -o $mergedProfdata @profrawFiles
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Remove-Item -Recurse -Force $pass1TargetDir, $buildProfrawDir, $profrawDir
-
-          try {
-            $env:RUSTFLAGS = "$origRustflags -Cprofile-use=$mergedProfdata"
-            cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli
+            $profrawFiles = @(Get-ChildItem -Path $profrawDir -Filter '*.profraw' | Select-Object -ExpandProperty FullName)
+            if ($profrawFiles.Count -eq 0) {
+              throw "No .profraw files produced in $profrawDir"
+            }
+            & $llvmProfdata merge -o $mergedProfdata @profrawFiles
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item -Recurse -Force $pass1TargetDir, $buildProfrawDir, $profrawDir
+
+            try {
+              $env:RUSTFLAGS = "$origRustflags -Cprofile-use=$mergedProfdata"
+              cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              $env:RUSTFLAGS = $origRustflags
+            }
           } finally {
-            $env:RUSTFLAGS = $origRustflags
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $pgoDir
           }
+
+      - name: Build CLI
+        if: matrix.pgo != true
+        shell: pwsh
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs
 
       - name: Build sandbox helper
         shell: pwsh
@@ -1443,6 +1508,8 @@ jobs:
             Write-Error "Release sandbox helper reported '$helper', expected '$version'."
             exit 1
           }
+          node scripts/release/pgo-train.mjs --lpm-bin ".\lpm-$env:MATRIX_PLATFORM.exe" --quiet
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   sign-windows:
     name: Sign Windows binaries

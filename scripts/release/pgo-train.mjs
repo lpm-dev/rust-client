@@ -9,6 +9,21 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import zlib from 'node:zlib';
 
+const ALLOWLIST_POSIX_ENV = ['PATH', 'LANG', 'LC_ALL', 'TZ'];
+const ALLOWLIST_WIN32_ENV = [
+  'PATH',
+  'SystemRoot',
+  'ComSpec',
+  'PATHEXT',
+  'WINDIR',
+  'SystemDrive',
+  'NUMBER_OF_PROCESSORS',
+  'PROCESSOR_ARCHITECTURE',
+  'LANG',
+  'LC_ALL',
+  'TZ',
+];
+
 function parseArgs(argv) {
   const opts = {
     lpmBin: null,
@@ -57,8 +72,8 @@ function parseArgs(argv) {
             'Usage: node scripts/release/pgo-train.mjs --lpm-bin <path> [options]',
             '',
             'Runs a hermetic, offline PGO/BOLT training workload against a local 127.0.0.1',
-            'synthetic npm registry (single-package + workspace monorepo across cold,',
-            'fresh-warm, ci-warm, up-to-date, list, and startup paths).',
+            'synthetic npm registry (single-package + workspace monorepo with catalogs across',
+            'cold, fresh-warm, ci-warm, ci-cold, up-to-date, why, run, and startup paths).',
             '',
             'Options:',
             '  --lpm-bin PATH         Executable to train',
@@ -76,6 +91,66 @@ function parseArgs(argv) {
     }
   }
   return opts;
+}
+
+function buildTrainingEnv({ hostEnv, fakeHome, lpmHome, profrawDir = null, platform = process.platform }) {
+  const isWin = platform === 'win32';
+  const allowlist = isWin ? ALLOWLIST_WIN32_ENV : ALLOWLIST_POSIX_ENV;
+  const env = {};
+
+  if (isWin) {
+    const byUpper = new Map();
+    for (const [k, v] of Object.entries(hostEnv)) {
+      if (v !== undefined) {
+        byUpper.set(k.toUpperCase(), [k, v]);
+      }
+    }
+    for (const key of allowlist) {
+      const hit = byUpper.get(key.toUpperCase());
+      if (hit) {
+        env[hit[0]] = hit[1];
+      }
+    }
+  } else {
+    for (const key of allowlist) {
+      if (hostEnv[key] !== undefined) {
+        env[key] = hostEnv[key];
+      }
+    }
+  }
+
+  const tmpDir = path.join(fakeHome, 'tmp');
+  env.HOME = fakeHome;
+  env.USERPROFILE = fakeHome;
+  env.XDG_CONFIG_HOME = path.join(fakeHome, '.config');
+  env.XDG_CACHE_HOME = path.join(fakeHome, '.cache');
+  env.XDG_DATA_HOME = path.join(fakeHome, '.local', 'share');
+  env.TMPDIR = tmpDir;
+  env.TEMP = tmpDir;
+  env.TMP = tmpDir;
+  if (isWin) {
+    env.APPDATA = path.join(fakeHome, 'AppData', 'Roaming');
+    env.LOCALAPPDATA = path.join(fakeHome, 'AppData', 'Local');
+  }
+
+  // Disable every network, keyring, telemetry, and update-check side channel so
+  // training stays 100% offline and deterministic.
+  env.LPM_HOME = lpmHome;
+  env.LPM_NO_UPDATE_CHECK = '1';
+  env.LPM_NPM_FIREWALL = 'off';
+  env.LPM_SOCKET_FIREWALL = 'false';
+  env.LPM_FORCE_FILE_AUTH = '1';
+  env.LPM_FORCE_FILE_VAULT = '1';
+  env.LPM_DISABLE_HOST_CLI_AUTH = '1';
+  env.LPM_SIGSTORE_TUF_URL_OVERRIDE = 'off';
+  env.LPM_DISABLE_TELEMETRY = '1';
+  env.NO_COLOR = '1';
+
+  if (profrawDir) {
+    env.LLVM_PROFILE_FILE = path.join(profrawDir, 'lpm-%p-%m.profraw');
+  }
+
+  return env;
 }
 
 function writeOctal(buf, offset, length, value) {
@@ -124,17 +199,111 @@ function createTarGz(files) {
   return zlib.gzipSync(Buffer.concat(chunks), { level: 6 });
 }
 
+function renderHelperModule(pkgName, version) {
+  const tag = JSON.stringify(`${pkgName}@${version}`);
+  return `'use strict';
+
+class DependencyGraphCache {
+  constructor(limit = 128) {
+    this.limit = limit;
+    this.entries = new Map();
+    this.hits = 0;
+    this.misses = 0;
+  }
+
+  get(key) {
+    if (!this.entries.has(key)) {
+      this.misses += 1;
+      return undefined;
+    }
+    const value = this.entries.get(key);
+    this.entries.delete(key);
+    this.entries.set(key, value);
+    this.hits += 1;
+    return value;
+  }
+
+  set(key, value) {
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
+    } else if (this.entries.size >= this.limit) {
+      const oldest = this.entries.keys().next().value;
+      this.entries.delete(oldest);
+    }
+    this.entries.set(key, value);
+    return this;
+  }
+
+  snapshot() {
+    return {
+      tag: ${tag},
+      size: this.entries.size,
+      hits: this.hits,
+      misses: this.misses,
+      keys: Array.from(this.entries.keys()),
+    };
+  }
+}
+
+function normalizeOptions(input = {}) {
+  const defaults = { strict: true, retries: 3, timeoutMs: 5000, label: ${tag} };
+  const merged = Object.assign({}, defaults, input);
+  const tags = Array.isArray(merged.tags) ? merged.tags.filter(Boolean).map(String) : [];
+  return {
+    strict: Boolean(merged.strict),
+    retries: Math.max(0, Math.min(10, Number(merged.retries) || 0)),
+    timeoutMs: Math.max(100, Number(merged.timeoutMs) || 5000),
+    label: String(merged.label || ${tag}),
+    tags,
+  };
+}
+
+async function computeDigest(items, options) {
+  const cfg = normalizeOptions(options);
+  const cache = new DependencyGraphCache(64);
+  const acc = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = String(items[i]);
+    const cached = cache.get(item);
+    if (cached !== undefined) {
+      acc.push(cached);
+      continue;
+    }
+    const transformed = \`\${cfg.label}:\${i}:\${item.trim().toLowerCase()}\`;
+    cache.set(item, transformed);
+    acc.push(transformed);
+  }
+  return { count: acc.length, items: acc, stats: cache.snapshot() };
+}
+
+module.exports = {
+  DependencyGraphCache,
+  normalizeOptions,
+  computeDigest,
+  describe() {
+    return ${tag};
+  },
+};
+`;
+}
+
 function buildSyntheticCorpus() {
   const versions = [
     '1.0.0',
+    '1.0.1',
     '1.1.0',
+    '1.1.2',
     '1.2.0',
     '1.2.1',
+    '1.2.2',
     '1.3.0-beta.1',
     '1.3.0',
+    '1.3.1',
     '1.4.0',
+    '1.4.2',
     '2.0.0-rc.1',
     '2.0.0',
+    '2.0.1',
     '2.1.0',
   ];
 
@@ -227,11 +396,11 @@ function buildSyntheticCorpus() {
         },
         {
           path: 'package/index.js',
-          content: `'use strict';\nconst helper = require('./lib/helper');\nmodule.exports = { name: ${JSON.stringify(spec.name)}, version: ${JSON.stringify(version)}, helper };\n`,
+          content: `'use strict';\nconst helper = require('./lib/helper');\nfunction createClient(options) {\n  const cfg = helper.normalizeOptions(options);\n  return { name: ${JSON.stringify(spec.name)}, version: ${JSON.stringify(version)}, cfg, run: (items) => helper.computeDigest(items, cfg) };\n}\nmodule.exports = { name: ${JSON.stringify(spec.name)}, version: ${JSON.stringify(version)}, createClient, helper };\n`,
         },
         {
           path: 'package/lib/helper.js',
-          content: `'use strict';\nmodule.exports = function describe() {\n  return ${JSON.stringify(`${spec.name}@${version}`)};\n};\n`,
+          content: renderHelperModule(spec.name, version),
         },
         {
           path: 'package/README.md',
@@ -295,7 +464,15 @@ function startRegistryServer(corpus) {
       return;
     }
 
-    const pkgName = decodeURIComponent(pathname.replace(/^\/+/, ''));
+    let pkgName;
+    try {
+      pkgName = decodeURIComponent(pathname.replace(/^\/+/, ''));
+    } catch {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Bad request' }));
+      return;
+    }
+
     const entry = corpus.packages.get(pkgName);
     if (!entry) {
       res.writeHead(404, { 'content-type': 'application/json' });
@@ -371,6 +548,9 @@ function writeSingleProject(dir, registryUrl) {
     name: 'pgo-single-fixture',
     version: '1.0.0',
     private: true,
+    scripts: {
+      check: 'node -e "process.exit(0)"',
+    },
     dependencies,
     devDependencies: {
       '@acme/pkg-6': '^2.0.0',
@@ -391,8 +571,15 @@ function writeWorkspaceProject(dir, registryUrl) {
     version: '1.0.0',
     private: true,
     workspaces: ['packages/*'],
+    catalogs: {
+      default: {
+        '@acme/peer-host': '^2.0.0',
+        'mid-0': '^2.0.0',
+        'leaf-0': '^1.4.0',
+      },
+    },
     dependencies: {
-      '@acme/peer-host': '^2.0.0',
+      '@acme/peer-host': 'catalog:',
     },
   });
 
@@ -401,10 +588,10 @@ function writeWorkspaceProject(dir, registryUrl) {
       dir: 'packages/core',
       name: '@ws/core',
       deps: {
-        '@acme/peer-host': '^2.0.0',
+        '@acme/peer-host': 'catalog:',
         '@acme/pkg-0': '^2.0.0',
-        'mid-0': '^2.0.0',
-        'leaf-0': '^1.4.0',
+        'mid-0': 'catalog:',
+        'leaf-0': 'catalog:',
       },
     },
     {
@@ -412,7 +599,7 @@ function writeWorkspaceProject(dir, registryUrl) {
       name: '@ws/ui',
       deps: {
         '@ws/core': 'workspace:*',
-        '@acme/peer-host': '^2.0.0',
+        '@acme/peer-host': 'catalog:',
         'app-lib-0': '^2.0.0',
         'app-lib-1': '^2.0.0',
       },
@@ -509,7 +696,7 @@ function runLpm(lpmBin, args, cwd, env, label) {
 }
 
 function rmSafe(targetPath) {
-  fs.rmSync(targetPath, { recursive: true, force: true });
+  fs.rmSync(targetPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
 function cleanWorkspaceNodeModules(wsDir) {
@@ -525,7 +712,59 @@ function cleanWorkspaceNodeModules(wsDir) {
 async function runSelfTest() {
   const corpus = buildSyntheticCorpus();
   assert.ok(corpus.packages.size >= 50, `expected >= 50 synthetic packages, got ${corpus.packages.size}`);
-  assert.ok(corpus.tarballs.size >= 500, `expected >= 500 tarballs, got ${corpus.tarballs.size}`);
+  assert.ok(corpus.tarballs.size >= 800, `expected >= 800 tarballs, got ${corpus.tarballs.size}`);
+
+  const envNoProf = buildTrainingEnv({
+    hostEnv: {
+      PATH: '/usr/bin',
+      CI: 'true',
+      GITHUB_ACTIONS: 'true',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://example.invalid',
+      HTTPS_PROXY: 'http://127.0.0.1:9',
+      LPM_TOKEN: 'secret',
+      LPM_STORE_VERSION: '1',
+      LPM_LINKER: 'legacy',
+      npm_config_registry: 'https://registry.npmjs.org/',
+    },
+    fakeHome: '/tmp/fake-home',
+    lpmHome: '/tmp/fake-home/.lpm',
+    profrawDir: null,
+    platform: 'linux',
+  });
+  assert.equal(envNoProf.PATH, '/usr/bin');
+  assert.equal(envNoProf.LPM_NO_UPDATE_CHECK, '1');
+  assert.equal(envNoProf.LPM_NPM_FIREWALL, 'off');
+  assert.equal(envNoProf.LPM_SOCKET_FIREWALL, 'false');
+  assert.equal(envNoProf.LPM_FORCE_FILE_AUTH, '1');
+  assert.equal(envNoProf.LPM_FORCE_FILE_VAULT, '1');
+  assert.equal(envNoProf.LPM_DISABLE_HOST_CLI_AUTH, '1');
+  assert.equal(envNoProf.LPM_SIGSTORE_TUF_URL_OVERRIDE, 'off');
+  assert.equal(envNoProf.LPM_DISABLE_TELEMETRY, '1');
+  assert.equal(envNoProf.LLVM_PROFILE_FILE, undefined);
+  for (const forbidden of [
+    'CI',
+    'GITHUB_ACTIONS',
+    'ACTIONS_ID_TOKEN_REQUEST_URL',
+    'HTTPS_PROXY',
+    'LPM_TOKEN',
+    'LPM_STORE_VERSION',
+    'LPM_LINKER',
+    'npm_config_registry',
+  ]) {
+    assert.equal(envNoProf[forbidden], undefined, `${forbidden} must not leak into training env`);
+  }
+
+  const envWithProf = buildTrainingEnv({
+    hostEnv: { Path: 'C:\\Windows\\System32', SystemRoot: 'C:\\Windows', LPM_TOKEN: 'secret' },
+    fakeHome: 'C:\\tmp\\home',
+    lpmHome: 'C:\\tmp\\home\\.lpm',
+    profrawDir: 'C:\\tmp\\profraw',
+    platform: 'win32',
+  });
+  assert.equal(envWithProf.Path, 'C:\\Windows\\System32');
+  assert.equal(envWithProf.SystemRoot, 'C:\\Windows');
+  assert.equal(envWithProf.LPM_TOKEN, undefined);
+  assert.ok(envWithProf.LLVM_PROFILE_FILE.endsWith('lpm-%p-%m.profraw'));
 
   const samplePkg = corpus.packages.get('@acme/pkg-3');
   assert.ok(samplePkg, 'scoped package should exist');
@@ -534,7 +773,9 @@ async function runSelfTest() {
   const rawTgz = corpus.tarballs.get(meta.dist.tarballPath);
   const decompressed = zlib.gunzipSync(rawTgz);
   assert.equal(decompressed.length % 512, 0);
-  assert.ok(decompressed.toString('utf8').includes('package/package.json'));
+  const archiveText = decompressed.toString('utf8');
+  assert.ok(archiveText.includes('package/package.json'));
+  assert.ok(archiveText.includes('DependencyGraphCache'));
 
   const server = await startRegistryServer(corpus);
   try {
@@ -548,6 +789,9 @@ async function runSelfTest() {
     const bytes = Buffer.from(await tgzRes.arrayBuffer());
     const digest = `sha512-${crypto.createHash('sha512').update(bytes).digest('base64')}`;
     assert.equal(digest, body.versions['2.1.0'].dist.integrity);
+
+    const badRes = await fetch(`${server.baseUrl}/%E0%A4%A`);
+    assert.equal(badRes.status, 400);
   } finally {
     await server.close();
   }
@@ -586,6 +830,11 @@ async function main() {
   const singleDir = path.join(workDir, 'single');
   const wsDir = path.join(workDir, 'workspace');
   fs.mkdirSync(lpmHome, { recursive: true });
+  fs.mkdirSync(path.join(fakeHome, 'tmp'), { recursive: true });
+  if (process.platform === 'win32') {
+    fs.mkdirSync(path.join(fakeHome, 'AppData', 'Roaming'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, 'AppData', 'Local'), { recursive: true });
+  }
 
   const corpus = buildSyntheticCorpus();
   const server = await startRegistryServer(corpus);
@@ -593,18 +842,12 @@ async function main() {
     writeSingleProject(singleDir, server.baseUrl);
     writeWorkspaceProject(wsDir, server.baseUrl);
 
-    const env = {
-      ...process.env,
-      HOME: fakeHome,
-      USERPROFILE: fakeHome,
-      LPM_HOME: lpmHome,
-      LPM_FIREWALL_MODE: 'off',
-      LPM_NO_UPDATE_NOTIFIER: '1',
-      NO_COLOR: '1',
-    };
-    if (opts.profrawDir) {
-      env.LLVM_PROFILE_FILE = path.join(opts.profrawDir, 'lpm-%p-%m.profraw');
-    }
+    const env = buildTrainingEnv({
+      hostEnv: process.env,
+      fakeHome,
+      lpmHome,
+      profrawDir: opts.profrawDir,
+    });
 
     const installFlags = ['install', '--policy=deny', '--no-security-summary', '--no-skills'];
     const t0 = Date.now();
@@ -641,11 +884,12 @@ async function main() {
     rmSafe(path.join(lpmHome, 'cache'));
     await runLpm(opts.lpmBin, [...installFlags, '--frozen-lockfile'], singleDir, env, 'single-ci-cold');
 
-    log('single-package: up-to-date x5 + why');
+    log('single-package: up-to-date x5 + why + run');
     for (let i = 0; i < 5; i += 1) {
       await runLpm(opts.lpmBin, installFlags, singleDir, env, `single-up-to-date-${i + 1}`);
     }
     await runLpm(opts.lpmBin, ['--json', 'why', '@acme/peer-host'], singleDir, env, 'single-why');
+    await runLpm(opts.lpmBin, ['run', 'check'], singleDir, env, 'single-run');
 
     log('workspace monorepo: cold install');
     await runLpm(opts.lpmBin, installFlags, wsDir, env, 'ws-cold');
@@ -691,8 +935,14 @@ async function main() {
     log(`completed offline training workload in ${secs}s`);
   } finally {
     await server.close();
-    if (!opts.keepWork && !opts.workDir) {
-      rmSafe(workDir);
+    if (!opts.keepWork) {
+      if (!opts.workDir) {
+        rmSafe(workDir);
+      } else {
+        rmSafe(singleDir);
+        rmSafe(wsDir);
+        rmSafe(fakeHome);
+      }
     }
   }
 }

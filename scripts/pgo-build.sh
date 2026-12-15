@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Two-pass Profile-Guided Optimization (PGO) build for `lpm-rs`.
 #
-#   1. Instrumented build (`-Cprofile-generate`) with thin LTO for fast pass-1 builds.
+#   1. Instrumented build (`-Cprofile-generate` + `-Clto=thin` in RUSTFLAGS so
+#      Cargo's `-C metadata` crate hashes stay identical to Pass 2).
 #   2. Offline hermetic training via `scripts/release/pgo-train.mjs` (startup, cold,
-#      fresh-warm, ci-warm, ci-cold, up-to-date, workspace monorepo).
+#      fresh-warm, ci-warm, ci-cold, up-to-date, workspace monorepo + catalogs, run).
 #   3. Merge `.profraw` -> `.profdata` using the active toolchain's `llvm-profdata`.
 #   4. Optimized release build (`-Cprofile-use`) with full LTO from `[profile.release]`.
 #
@@ -18,12 +19,24 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT_DIR="${OUT_DIR:-/tmp/lpm-pgo}"
+cd "$REPO_ROOT"
+
+if [[ -n "${OUT_DIR:-}" ]]; then
+	mkdir -p "$OUT_DIR"
+	OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+else
+	OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lpm-pgo.XXXXXX")"
+fi
+
+if [[ "$OUT_DIR" =~ [[:space:]] ]]; then
+	echo "error: OUT_DIR must not contain whitespace (RUSTFLAGS splits on spaces): $OUT_DIR" >&2
+	exit 1
+fi
+
 TARGET="${TARGET:-}"
 FEATURES="${FEATURES:-}"
 EXTRA_RUSTFLAGS="${RUSTFLAGS:-}"
 PASS1_LTO="${PGO_PASS1_LTO:-thin}"
-PASS1_CGU="${PGO_PASS1_CODEGEN_UNITS:-16}"
 PROFRAW_DIR="$OUT_DIR/pgo-profraw"
 PROFDATA_DIR="$OUT_DIR/pgo-profdata"
 PROFDATA="$PROFDATA_DIR/merged.profdata"
@@ -46,7 +59,7 @@ command -v node >/dev/null || {
 }
 
 rm -rf "$PROFRAW_DIR" "$PROFDATA_DIR"
-mkdir -p "$OUT_DIR" "$PROFRAW_DIR" "$PROFDATA_DIR"
+mkdir -p "$PROFRAW_DIR" "$PROFDATA_DIR"
 
 CARGO_ARGS=(build --locked --release -p lpm-cli --bin lpm-rs)
 if [[ -n "$TARGET" ]]; then
@@ -68,19 +81,19 @@ rm -rf "$BUILD_PROFRAW_DIR"
 mkdir -p "$BUILD_PROFRAW_DIR"
 
 EFFECTIVE_TARGET="${TARGET:-$HOST_TRIPLE}"
-PASS1_RUSTFLAGS="${EXTRA_RUSTFLAGS:+$EXTRA_RUSTFLAGS }-Cprofile-generate=$PROFRAW_DIR"
+# Override LTO via RUSTFLAGS rather than CARGO_PROFILE_RELEASE_* so Cargo does
+# not alter `-C metadata` crate hashes between Pass 1 and Pass 2.
+PASS1_RUSTFLAGS="${EXTRA_RUSTFLAGS:+$EXTRA_RUSTFLAGS }-Cprofile-generate=$PROFRAW_DIR -Clto=$PASS1_LTO"
 if [[ "$EFFECTIVE_TARGET" == aarch64-*linux* ]]; then
 	# Instrumented pass-1 `.text` can exceed AArch64's 128 MiB BL branch range
 	# under GNU ld.bfd without explicit stub-group placement.
 	PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -C link-arg=-Wl,--stub-group-size=67108864"
 fi
 
-echo "▶ pass 1: instrumented build (lto=$PASS1_LTO, codegen-units=$PASS1_CGU)"
+echo "▶ pass 1: instrumented build (lto=$PASS1_LTO via RUSTFLAGS)"
 # Direct proc-macro and build.rs profile writes away from $PROFRAW_DIR so
 # build-time helpers neither pollute the training profile nor collide.
 CARGO_TARGET_DIR="$PASS1_TARGET_DIR" \
-	CARGO_PROFILE_RELEASE_LTO="$PASS1_LTO" \
-	CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$PASS1_CGU" \
 	LLVM_PROFILE_FILE="$BUILD_PROFRAW_DIR/build-%p-%m.profraw" \
 	RUSTFLAGS="$PASS1_RUSTFLAGS" \
 	cargo "${CARGO_ARGS[@]}"
@@ -114,6 +127,11 @@ FINAL_BIN="$PASS2_TARGET_DIR/$BIN_REL"
 if [[ ! -x "$FINAL_BIN" && -x "${FINAL_BIN}.exe" ]]; then
 	FINAL_BIN="${FINAL_BIN}.exe"
 fi
+if [[ ! -x "$FINAL_BIN" ]]; then
+	echo "error: Pass 2 binary missing at $FINAL_BIN" >&2
+	exit 1
+fi
+
 mkdir -p "$OUT_DIR/release"
 cp "$FINAL_BIN" "$OUT_DIR/release/$(basename "$FINAL_BIN")"
 OUT_BIN="$OUT_DIR/release/$(basename "$FINAL_BIN")"

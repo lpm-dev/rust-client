@@ -265,9 +265,6 @@ opt-level = "z"
 [profile.release.package.crossterm]
 opt-level = "z"
 
-[profile.release.package.crypto-bigint]
-opt-level = "z"
-
 [profile.release.package.cvss]
 opt-level = "z"
 
@@ -275,12 +272,6 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.diffy]
-opt-level = "z"
-
-[profile.release.package.ecdsa]
-opt-level = "z"
-
-[profile.release.package.elliptic-curve]
 opt-level = "z"
 
 [profile.release.package.indicatif]
@@ -349,9 +340,6 @@ opt-level = "z"
 [profile.release.package.lpm-proxy]
 opt-level = "z"
 
-[profile.release.package.lpm-runner]
-opt-level = "z"
-
 [profile.release.package.lpm-runtime]
 opt-level = "z"
 
@@ -362,9 +350,6 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.lpm-source-config]
-opt-level = "z"
-
-[profile.release.package.lpm-task]
 opt-level = "z"
 
 [profile.release.package.lpm-triage-advisor]
@@ -379,34 +364,10 @@ opt-level = "z"
 [profile.release.package.miette]
 opt-level = "z"
 
-[profile.release.package.object]
-opt-level = "z"
-
-[profile.release.package.oxc_codegen]
-opt-level = "z"
-
 [profile.release.package.oxc_diagnostics]
 opt-level = "z"
 
-[profile.release.package.oxc_semantic]
-opt-level = "z"
-
 [profile.release.package.oxc_sourcemap]
-opt-level = "z"
-
-[profile.release.package.oxc_transformer]
-opt-level = "z"
-
-[profile.release.package.oxc_traverse]
-opt-level = "z"
-
-[profile.release.package.p256]
-opt-level = "z"
-
-[profile.release.package.p384]
-opt-level = "z"
-
-[profile.release.package.pkcs8]
 opt-level = "z"
 
 [profile.release.package.ratatui]
@@ -446,9 +407,6 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.toml_edit]
-opt-level = "z"
-
-[profile.release.package.x509-parser]
 opt-level = "z"
 
 [profile.release.package.zxcvbn]
