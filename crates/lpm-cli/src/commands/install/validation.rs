@@ -226,6 +226,29 @@ pub(super) fn frozen_install_accepts_lockfile(
     lockfile: &lpm_lockfile::Lockfile,
     auto_install_peers: bool,
 ) -> Result<(), LpmError> {
+    frozen_install_accepts_lockfile_and_force(
+        project_dir,
+        lockfile_path,
+        package,
+        workspace,
+        lockfile,
+        auto_install_peers,
+        false,
+    )
+}
+
+/// [`frozen_install_accepts_lockfile`] for an install given `force`, which
+/// it refuses where the install does: after the patch records, before the
+/// importer snapshot.
+pub(super) fn frozen_install_accepts_lockfile_and_force(
+    project_dir: &Path,
+    lockfile_path: &Path,
+    package: &lpm_workspace::PackageJson,
+    workspace: Option<&lpm_workspace::Workspace>,
+    lockfile: &lpm_lockfile::Lockfile,
+    auto_install_peers: bool,
+    force: bool,
+) -> Result<(), LpmError> {
     let mut catalog_resolutions = Vec::new();
     let overrides = prepare_override_resolution_state(OverrideResolutionInput {
         package,
@@ -243,6 +266,9 @@ pub(super) fn frozen_install_accepts_lockfile(
     )?
     .with_locked_root_providers(project_dir, Some(lockfile));
     validate_lockfile_patch_records(lockfile_path, lockfile, &current.lockfile_patches)?;
+    if force {
+        return Err(frozen_force_refusal());
+    }
     validate_frozen_importer_snapshot(lockfile_path, lockfile, &current.importer_snapshot)
 }
 
@@ -293,6 +319,27 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
     Ok(())
 }
 
+/// The error of a frozen install given `--force`.
+pub(super) fn frozen_force_refusal() -> LpmError {
+    LpmError::Lockfile(
+        "Frozen lockfile mismatch\n  flag        --force\n  hint        frozen installs cannot force fresh resolution; pass --no-frozen-lockfile for a mutable install"
+            .into(),
+    )
+}
+
+/// The error of a frozen install whose `lpm.lock` at `lockfile_path` is
+/// missing or can't be read.
+pub(super) fn unreadable_frozen_lockfile(
+    lockfile_path: &Path,
+    error: &lpm_lockfile::LockfileError,
+) -> LpmError {
+    LpmError::Lockfile(format!(
+        "Frozen lockfile mismatch\n  lockfile    {}\n  error       {}\n  hint        run `lpm install` locally and commit lpm.lock before running a frozen install",
+        lockfile_path.display(),
+        error,
+    ))
+}
+
 pub(super) fn validate_install_lockfile_state(
     input: LockfileValidationInput<'_>,
 ) -> Result<LockfileValidationState, LpmError> {
@@ -311,11 +358,7 @@ pub(super) fn validate_install_lockfile_state(
         match workspace_lockfile::read_metadata_shared(input.lockfile_path) {
             Ok(lockfile) => Some(lockfile),
             Err(e) if input.frozen_lockfile_active => {
-                return Err(LpmError::Lockfile(format!(
-                    "Frozen lockfile mismatch\n  lockfile    {}\n  error       {}\n  hint        run `lpm install` locally and commit lpm.lock before running a frozen install",
-                    input.lockfile_path.display(),
-                    e,
-                )));
+                return Err(unreadable_frozen_lockfile(input.lockfile_path, &e));
             }
             Err(e) if !current.lockfile_patches.is_empty() => {
                 return Err(LpmError::Lockfile(format!(
@@ -340,10 +383,7 @@ pub(super) fn validate_install_lockfile_state(
     }
     if input.frozen_lockfile_active {
         if input.force {
-            return Err(LpmError::Lockfile(
-                "Frozen lockfile mismatch\n  flag        --force\n  hint        frozen installs cannot force fresh resolution; pass --no-frozen-lockfile for a mutable install"
-                    .into(),
-            ));
+            return Err(frozen_force_refusal());
         }
         let lockfile = lockfile_for_validation
             .as_ref()

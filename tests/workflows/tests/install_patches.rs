@@ -564,6 +564,52 @@ fn install_patches_hard_errors_on_missing_patch_file() {
     );
 }
 
+/// A frozen install with `--force` and a stale patch record reports the
+/// patch record first, as the install orders its checks, with or without a
+/// `pnpm:devPreinstall` that the check before hooks runs ahead of.
+#[test]
+fn a_frozen_install_with_force_reports_a_stale_patch_record_first_with_or_without_a_hook() {
+    for hook in [false, true] {
+        let project = TempProject::empty("");
+        build_patch_install_fixture(
+            &project,
+            "frozen-force-patch",
+            "lodash",
+            "4.17.21",
+            &[("index.js", "x\n")],
+            "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-x\n+X\n",
+        );
+        project.write_file(
+            "patches/lodash@4.17.21.patch",
+            "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-x\n+Y\n",
+        );
+        if hook {
+            let mut manifest: serde_json::Value =
+                serde_json::from_str(&project.read_file("package.json")).unwrap();
+            manifest["scripts"] = serde_json::json!({
+                "pnpm:devPreinstall": "node -e \"require('fs').writeFileSync('hook.marker', 'ran')\""
+            });
+            project.write_file("package.json", &manifest.to_string());
+        }
+
+        let out = lpm_isolated(&project, "http://127.0.0.1:1")
+            .args(["install", "--frozen-lockfile", "--force", "--offline"])
+            .output()
+            .expect("spawn lpm install");
+        let combined = strip_ansi(&format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+        assert!(!out.status.success(), "hook {hook}: {combined}");
+        assert!(
+            combined.contains("Patch lockfile mismatch"),
+            "hook {hook}: the patch record comes before --force: {combined}"
+        );
+        assert!(!project.path().join("hook.marker").exists(), "hook {hook}");
+    }
+}
+
 /// Patch path and manifest fingerprint are unchanged, but the patch
 /// file bytes no longer match the checksum recorded in `lpm.lock`.
 /// Install must stop before applying the edited patch.

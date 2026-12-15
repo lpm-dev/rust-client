@@ -3,12 +3,26 @@ use lpm_common::LpmError;
 use std::io::Write;
 use std::path::Path;
 
+/// The `lpm add --dry-run --json` document: the root package's preview,
+/// with the warnings the add gave in `warnings`, as `lpm add --json` has
+/// them.
+#[derive(serde::Serialize)]
+struct DryRunDocument<'a> {
+    #[serde(flatten)]
+    root: &'a super::preview::PackagePreview,
+    warnings: Vec<String>,
+}
+
+/// Prints the dry run of the packages in `packages`. `warnings` are the
+/// warnings the add gave, which the terminal already showed, for the JSON
+/// document.
 pub(super) fn print_dry_run(
     packages: &mut Vec<super::preview::PackagePreview>,
     json_output: bool,
     firewall: Option<serde_json::Value>,
     socket_firewall: Option<serde_json::Value>,
     security: Option<serde_json::Value>,
+    mut warnings: Vec<String>,
 ) -> Result<(), LpmError> {
     let mut previews = std::mem::take(packages).into_iter();
     let Some(mut root) = previews.next() else {
@@ -22,17 +36,14 @@ pub(super) fn print_dry_run(
         let failed = |error| {
             crate::output::json_output_error(error, "failed to serialize add dry-run output")
         };
+        warnings.extend(crate::oidc::take_spent_by_the_firewall_warning_for_document());
+        let document = DryRunDocument {
+            root: &root,
+            warnings,
+        };
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
-        // Only a document with the firewall spend warning goes through a
-        // `Value`, to gain its `warnings`.
-        if crate::oidc::spent_by_the_firewall_warning_pending() {
-            let mut document = serde_json::to_value(&root).map_err(failed)?;
-            crate::oidc::attach_spent_by_the_firewall_warning(&mut document);
-            serde_json::to_writer_pretty(&mut stdout, &document).map_err(failed)?;
-        } else {
-            serde_json::to_writer_pretty(&mut stdout, &root).map_err(failed)?;
-        }
+        serde_json::to_writer_pretty(&mut stdout, &document).map_err(failed)?;
         stdout.write_all(b"\n")?;
     } else {
         eprintln!("\n  Dry run -- no project files will be modified.\n");

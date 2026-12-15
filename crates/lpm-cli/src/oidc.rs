@@ -846,16 +846,6 @@ pub(crate) fn take_spent_by_the_firewall_warning() -> Option<String> {
     }
 }
 
-/// Whether this command has a firewall spend warning still to give.
-pub(crate) fn spent_by_the_firewall_warning_pending() -> bool {
-    matches!(
-        *SPENT_BY_THE_FIREWALL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-        FirewallSpend::Pending(_)
-    )
-}
-
 /// The firewall spend warning for a firewall report to print now. None with
 /// `--json`, whose document carries it, and none while a caller such as
 /// `lpm dev` mutes stderr, so the caller prints it once stderr is back.
@@ -866,16 +856,22 @@ pub(crate) fn take_spent_by_the_firewall_warning_to_print(json_output: bool) -> 
     take_spent_by_the_firewall_warning()
 }
 
+/// The firewall spend warning, if this command has one to give, for the
+/// command's own JSON document. A document printed while stdout is
+/// suppressed, as a global install's nested install prints it, never
+/// reaches the reader: the warning stays for the command, or for stderr at
+/// exit.
+pub(crate) fn take_spent_by_the_firewall_warning_for_document() -> Option<String> {
+    if crate::output::stdout_suppressed() {
+        return None;
+    }
+    take_spent_by_the_firewall_warning()
+}
+
 /// Adds the firewall spend warning, if this command has one to give, to the
 /// `warnings` of `report`, the command's own JSON document.
 pub(crate) fn attach_spent_by_the_firewall_warning(report: &mut serde_json::Value) {
-    // A document printed while stdout is suppressed, as a global install's
-    // nested install prints it, never reaches the reader: the warning stays
-    // for the command, or for stderr at exit.
-    if crate::output::stdout_suppressed() {
-        return;
-    }
-    let Some(warning) = take_spent_by_the_firewall_warning() else {
+    let Some(warning) = take_spent_by_the_firewall_warning_for_document() else {
         return;
     };
     match report

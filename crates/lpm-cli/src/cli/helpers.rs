@@ -716,6 +716,18 @@ pub(super) fn npmrc_project_dir(cwd: &std::path::Path, json_output: bool) -> std
     dir
 }
 
+/// The manifest `lpm install <pkg>` creates in a folder without one.
+const MINIMAL_PACKAGE_JSON: &str = "{\n  \"dependencies\": {}\n}\n";
+
+/// Removes the manifest [`resolve_install_project_dir`] created in `dir`,
+/// unless something changed it since, as another writer could have.
+pub(super) fn remove_created_manifest(dir: &std::path::Path) {
+    let path = dir.join("package.json");
+    if std::fs::read_to_string(&path).is_ok_and(|text| text == MINIMAL_PACKAGE_JSON) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Resolve the directory that the install dispatcher should treat as
 /// the project root for this invocation. Three outcomes:
 ///
@@ -729,16 +741,22 @@ pub(super) fn npmrc_project_dir(cwd: &std::path::Path, json_output: bool) -> std
 ///    `cwd` and return `cwd`. Otherwise return `cwd` unchanged and let
 ///    the bare-install path emit its existing "no package.json found"
 ///    error downstream.
+///
+/// `before_creating_manifest` runs with `cwd` before a missing manifest is
+/// created there, and its error leaves `cwd` as it was. The flag says
+/// whether this call created the manifest; the caller says so once it
+/// keeps it.
 pub(super) fn resolve_install_project_dir(
     cwd: &std::path::Path,
     adding_packages: bool,
     json_output: bool,
-) -> Result<std::path::PathBuf, lpm_common::LpmError> {
+    before_creating_manifest: impl FnOnce(&std::path::Path) -> Result<(), lpm_common::LpmError>,
+) -> Result<(std::path::PathBuf, bool), lpm_common::LpmError> {
     if cwd.join("package.json").is_file()
         || cwd.join("Package.swift").is_file()
         || crate::xcode_project::find_xcodeproj_in_directory(cwd)?.is_some()
     {
-        return Ok(cwd.to_path_buf());
+        return Ok((cwd.to_path_buf(), false));
     }
     if let Some(ancestor) = lpm_workspace::find_project_root(cwd) {
         if !json_output {
@@ -748,18 +766,18 @@ pub(super) fn resolve_install_project_dir(
                 ancestor.display(),
             ));
         }
-        return Ok(ancestor);
+        return Ok((ancestor, false));
     }
     if !adding_packages {
-        return Ok(cwd.to_path_buf());
+        return Ok((cwd.to_path_buf(), false));
     }
+    before_creating_manifest(cwd)?;
     // Auto-create a minimal manifest so `lpm i <pkg>` mirrors
     // `npm i <pkg>` in a fresh directory. `create_new` guards against
     // a TOCTOU race with a parallel writer — if someone else won the
     // race, we treat the file as already-present.
     let pkg_json_path = cwd.join("package.json");
-    const MINIMAL_PACKAGE_JSON: &str = "{\n  \"dependencies\": {}\n}\n";
-    match std::fs::OpenOptions::new()
+    let created = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&pkg_json_path)
@@ -768,19 +786,15 @@ pub(super) fn resolve_install_project_dir(
             use std::io::Write;
             f.write_all(MINIMAL_PACKAGE_JSON.as_bytes())
                 .map_err(lpm_common::LpmError::Io)?;
-            if !json_output {
-                crate::install_ui::phase_untrusted(&format!(
-                    "No package.json found in {}. Created a new one.",
-                    cwd.display(),
-                ));
-            }
+            true
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // Lost the race — fall through and use the existing file.
+            false
         }
         Err(e) => return Err(lpm_common::LpmError::Io(e)),
-    }
-    Ok(cwd.to_path_buf())
+    };
+    Ok((cwd.to_path_buf(), created))
 }
 
 /// Whether the trailing "update available" banner should be suppressed
@@ -901,6 +915,20 @@ mod tests {
     use crate::provenance_fetch::DriftIgnorePolicy;
     use crate::script_policy_config::ScriptPolicy;
     use clap::Parser;
+
+    #[test]
+    fn a_created_manifest_is_removed_only_while_it_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("package.json");
+        std::fs::write(&path, MINIMAL_PACKAGE_JSON).unwrap();
+        remove_created_manifest(dir.path());
+        assert!(!path.exists());
+
+        // Another writer's manifest stays.
+        std::fs::write(&path, r#"{ "name": "theirs" }"#).unwrap();
+        remove_created_manifest(dir.path());
+        assert!(path.exists());
+    }
 
     fn parse(args: &[&str]) -> Commands {
         Cli::try_parse_from(args)

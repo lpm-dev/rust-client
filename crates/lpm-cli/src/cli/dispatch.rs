@@ -28,8 +28,9 @@ use super::helpers::{
     cli_script_policy_override, command_allows_background_update, command_may_exchange_for_reads,
     command_needs_global_state, install_omit_policy_from_cli, maybe_emit_network_fs_warning,
     npmrc_project_dir, package_root_for, print_version_with_notice, project_relative_path,
-    project_root_for, project_root_for_state, resolve_install_project_dir, resolve_tunnel_bearer,
-    should_suppress_update_banner, spawn_background_update_check, tunnel_action_requires_session,
+    project_root_for, project_root_for_state, remove_created_manifest, resolve_install_project_dir,
+    resolve_tunnel_bearer, should_suppress_update_banner, spawn_background_update_check,
+    tunnel_action_requires_session,
 };
 
 pub(crate) fn run() -> Result<()> {
@@ -1010,7 +1011,6 @@ async fn async_main(cli: Cli) -> Result<()> {
             // add path doesn't crash on the missing file. Bare install
             // intentionally keeps the missing-manifest error — it has
             // nothing to install against.
-            let cwd = resolve_install_project_dir(&cwd, !packages.is_empty(), cli.json)?;
             let frozen_lockfile_mode = if frozen_lockfile {
                 commands::install::FrozenLockfileMode::Always
             } else if no_frozen_lockfile {
@@ -1022,14 +1022,35 @@ async fn async_main(cli: Cli) -> Result<()> {
                 packages.is_empty() || !frozen_lockfile,
                 "the parser rejects `--frozen-lockfile` with package specs"
             );
-            if !packages.is_empty()
+            // In CI, `Auto` refuses package specs for an install it freezes,
+            // before anything is written or authorized.
+            let refuses_frozen_specs = !packages.is_empty()
                 && frozen_lockfile_mode == commands::install::FrozenLockfileMode::Auto
-                && commands::install::install_running_in_ci()
-                && commands::install::auto_freezes_in_ci(&cwd)?
+                && commands::install::install_running_in_ci();
+            let (cwd, created_manifest) =
+                resolve_install_project_dir(&cwd, !packages.is_empty(), cli.json, |dir| {
+                    if refuses_frozen_specs {
+                        commands::install::refuse_package_specs_when_frozen(dir)?;
+                    }
+                    Ok(())
+                })?;
+            // A manifest this command created changes the answer only when it
+            // makes the pnpm-workspace.yaml beside it a workspace.
+            if refuses_frozen_specs
+                && (!created_manifest || cwd.join("pnpm-workspace.yaml").is_file())
+                && let Err(error) = commands::install::refuse_package_specs_when_frozen(&cwd)
             {
-                return Err(lpm_common::LpmError::Lockfile(
-                    "frozen installs do not accept package specs. Run `lpm install` locally to update package.json and lpm.lock, or pass --no-frozen-lockfile for a mutable install."
-                        .into(),
+                // Refused specs leave behind no manifest that this command
+                // created for them.
+                if created_manifest {
+                    remove_created_manifest(&cwd);
+                }
+                return Err(error);
+            }
+            if created_manifest && !cli.json {
+                crate::install_ui::phase_untrusted(&format!(
+                    "No package.json found in {}. Created a new one.",
+                    cwd.display(),
                 ));
             }
             let cfg = commands::config::GlobalConfig::load_checked()?;
@@ -1301,14 +1322,18 @@ async fn async_main(cli: Cli) -> Result<()> {
                     } else {
                         // A frozen install that can't keep lpm.lock fails
                         // before pnpm:devPreinstall, as a recursive one does.
-                        commands::install::validate_frozen_member_install(
-                            &cwd,
-                            frozen_lockfile_mode,
-                            omit_policy,
-                        )
-                        .await?;
                         let root_lifecycle =
                             commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
+                        commands::install::validate_frozen_member_install(
+                            &cwd,
+                            commands::install::FrozenPreflight {
+                                frozen_lockfile: frozen_lockfile_mode,
+                                omit_policy,
+                                force,
+                                dev_preinstall_follows: root_lifecycle.has_dev_preinstall(),
+                            },
+                        )
+                        .await?;
                         root_lifecycle.run_before_install(&cwd, cli.json)?;
                         if root_lifecycle.has_dev_preinstall() {
                             // It may have changed the manifest: check again.
@@ -3062,7 +3087,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
 
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            let cwd = resolve_install_project_dir(&cwd, false, cli.json)?;
+            let (cwd, _) = resolve_install_project_dir(&cwd, false, cli.json, |_| Ok(()))?;
             let cfg = commands::config::GlobalConfig::load_checked()?;
             let eff_allow_new = allow_new || cfg.get_bool("allowNew").unwrap_or(false);
             let lpm_skills_preference =
@@ -3207,13 +3232,17 @@ async fn async_main(cli: Cli) -> Result<()> {
             } else {
                 // `lpm ci` never updates lpm.lock: a member it can't keep
                 // fails before pnpm:devPreinstall, as the root's run does.
+                let root_lifecycle = commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
                 commands::install::validate_frozen_member_install(
                     &cwd,
-                    commands::install::FrozenLockfileMode::Always,
-                    omit_policy,
+                    commands::install::FrozenPreflight {
+                        frozen_lockfile: commands::install::FrozenLockfileMode::Always,
+                        omit_policy,
+                        force: false,
+                        dev_preinstall_follows: root_lifecycle.has_dev_preinstall(),
+                    },
                 )
                 .await?;
-                let root_lifecycle = commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
                 root_lifecycle.run_before_install(&cwd, cli.json)?;
                 if root_lifecycle.has_dev_preinstall() {
                     // It may have changed the manifest: check again.

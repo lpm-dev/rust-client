@@ -492,6 +492,15 @@ pub(super) fn validate_target_dir(
             target_dir.display()
         )));
     }
+    // On Windows `\` separates folders. Elsewhere it would be part of a
+    // folder name, which lpm-sources.json can't record and a Windows checkout
+    // can't create, so refuse it before anything is written.
+    if !cfg!(windows) && relative.to_string_lossy().contains('\\') {
+        return Err(lpm_common::LpmError::SourcePackage(format!(
+            "target path '{}' has a `\\` in a folder name; use `/` between folders",
+            target_dir.display()
+        )));
+    }
 
     let project_canonical = project_dir
         .canonicalize()

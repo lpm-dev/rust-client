@@ -27,5 +27,6 @@ expression: body
       "section": "dependencies",
       "spec": "1.0.0"
     }
-  ]
+  ],
+  "warnings": []
 }

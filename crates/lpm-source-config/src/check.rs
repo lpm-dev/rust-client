@@ -666,11 +666,10 @@ fn normal_path(path: &str) -> String {
 
 /// Whether a path is absolute or climbs out of the folder it's read from.
 fn leaves_its_folder(path: &str) -> bool {
-    let path = path.replace('\\', "/");
-    let bytes = path.as_bytes();
+    let path = crate::files::with_forward_slashes(path);
     path.starts_with('/')
         || path.split('/').any(|segment| segment == "..")
-        || bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+        || crate::files::starts_with_drive(&path)
 }
 
 /// The answers `lpm add --yes` takes when nothing is saved: the defaults,

@@ -108,8 +108,9 @@ pub(crate) use manifest::{AddInstallOptions, run_add_packages, run_install_filte
 #[cfg(test)]
 pub(crate) use manifest::{StagedKind, stage_packages_to_manifest};
 pub(crate) use member_closure::{
-    auto_freezes_in_ci, copied_workspace_peer_names, forget_frozen_member_preflight,
-    validate_frozen_member_install, workspace_linked_dependency_names,
+    FrozenPreflight, copied_workspace_peer_names, forget_frozen_member_preflight,
+    refuse_package_specs_when_frozen, validate_frozen_member_install,
+    workspace_linked_dependency_names,
 };
 use package::*;
 use patches::*;
@@ -939,8 +940,17 @@ pub(crate) async fn run_with_options_with_lpm_root(
         verbose,
         audit_after_install,
     };
-    member_closure::validate_frozen_member_install(project_dir, frozen_lockfile, omit_policy)
-        .await?;
+    member_closure::validate_frozen_member_install(
+        project_dir,
+        FrozenPreflight {
+            frozen_lockfile,
+            omit_policy,
+            force,
+            // The caller runs the project's own hook, before this.
+            dev_preinstall_follows: false,
+        },
+    )
+    .await?;
     boxed_future(|| {
         member_closure::install_workspace_dependency_members(
             client,

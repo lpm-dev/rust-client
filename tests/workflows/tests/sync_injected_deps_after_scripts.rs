@@ -275,20 +275,9 @@ fn a_watched_listed_script_refreshes_the_copies_after_each_run() {
         .stdout(std::process::Stdio::null())
         .stderr(std::fs::File::create(&log).unwrap());
     let mut watcher = Watcher(command.spawn().unwrap());
-    let wait_for = |watcher: &mut Watcher, expected: &str| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while app_sees(&project) != expected {
-            assert!(
-                watcher.0.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline,
-                "the watch didn't refresh app's copy to {expected:?}: {}",
-                std::fs::read_to_string(&log).unwrap_or_default()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    };
-    wait_for(&mut watcher, "watched");
+    wait_until_app_sees(&project, &mut watcher, &log, "watched");
     project.write_file_and_sync("packages/lib/src.txt", "rebuilt");
-    wait_for(&mut watcher, "rebuilt");
+    wait_until_app_sees(&project, &mut watcher, &log, "rebuilt");
 }
 
 struct Watcher(std::process::Child);
@@ -791,15 +780,7 @@ fn a_watch_cycle_refreshes_the_copies_after_a_listed_dependency_though_the_watch
         .stdout(std::process::Stdio::null())
         .stderr(std::fs::File::create(&log).unwrap());
     let mut watcher = Watcher(command.spawn().unwrap());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while app_sees(&project) != "watched" {
-        assert!(
-            watcher.0.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline,
-            "the watch didn't refresh app's copy: {}",
-            std::fs::read_to_string(&log).unwrap_or_default()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    wait_until_app_sees(&project, &mut watcher, &log, "watched");
 }
 
 #[test]
@@ -871,18 +852,49 @@ fn a_listed_build_a_filtered_install_runs_refreshes_the_consumers_outside_its_se
 
 /// What `require(name)` gives inside app.
 fn app_sees_package(project: &TempProject, name: &str) -> String {
+    app_sees_package_now(project, name)
+        .unwrap_or_else(|error| panic!("require({name}) from app failed: {error}"))
+}
+
+/// What `require(name)` gives inside app right now, or node's error.
+fn app_sees_package_now(project: &TempProject, name: &str) -> Result<String, String> {
     let output = std::process::Command::new("node")
         .current_dir(project.path().join("packages/app"))
         .arg("-e")
         .arg(format!("process.stdout.write(require({name:?}))"))
         .output()
         .expect("run node");
-    assert!(
-        output.status.success(),
-        "require({name}) from app failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+}
+
+/// Polls until app's copy of lib gives `expected`, for up to 20 seconds
+/// while the watch keeps running. A refresh replaces the copy and its link,
+/// so a `require` during one can fail. Only the last result counts, at the
+/// deadline.
+fn wait_until_app_sees(
+    project: &TempProject,
+    watcher: &mut Watcher,
+    log: &std::path::Path,
+    expected: &str,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let last = match app_sees_package_now(project, "@fixture/lib") {
+            Ok(seen) if seen == expected => return,
+            Ok(seen) => format!("app sees {seen:?}"),
+            Err(error) => format!("require from app failed: {error}"),
+        };
+        assert!(
+            watcher.0.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline,
+            "the watch didn't refresh app's copy to {expected:?} ({last}): {}",
+            std::fs::read_to_string(log).unwrap_or_default()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 #[test]
