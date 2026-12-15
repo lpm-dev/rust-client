@@ -235,15 +235,6 @@ pub(super) fn resolve_safe_dest_validate_planned(
     dest_rel: &str,
     removed_by_preview: bool,
 ) -> Result<PathBuf, LpmError> {
-    // Source paths reach here with `/` between folders. A `\` or a drive
-    // left in one would hide a `..`, a root or a `.git` from the checks
-    // below on an OS that reads `\` as part of a name.
-    if dest_rel.contains('\\') || lpm_source_config::starts_with_drive(dest_rel) {
-        return Err(LpmError::SourcePackage(format!(
-            "destination '{}' holds a `\\` or a drive; source package paths use `/` between folders",
-            super::destination_for_display(dest_rel)
-        )));
-    }
     let rel_path = Path::new(dest_rel);
 
     // Reject absolute `dest_rel`. `Path::join(absolute)` would
@@ -251,6 +242,15 @@ pub(super) fn resolve_safe_dest_validate_planned(
     if rel_path.is_absolute() {
         return Err(LpmError::SourcePackage(format!(
             "destination '{dest_rel}' is absolute; only paths relative to the target are allowed"
+        )));
+    }
+    // Source paths reach here with `/` between folders. A `\` or a drive
+    // left in one would hide a `..`, a root or a `.git` from the checks
+    // below on an OS that reads `\` as part of a name.
+    if dest_rel.contains('\\') || lpm_source_config::starts_with_drive(dest_rel) {
+        return Err(LpmError::SourcePackage(format!(
+            "destination '{}' holds a `\\` or a drive; source package paths use `/` between folders",
+            super::destination_for_display(dest_rel)
         )));
     }
 
