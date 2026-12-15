@@ -59,10 +59,11 @@ impl From<SignalsEcosystem> for lpm_security::behavioral::release::Ecosystem {
 
 #[derive(Args)]
 pub(crate) struct ConfigArgs {
-    /// Action: get, set, delete, list, scripts, triage, sandbox,
-    /// sigstore, signatures, trust-policy, typosquat, firewall, integrity,
-    /// release-age, release-age-policy, release-age-exclude, source-analysis, lpm-dev,
-    /// lpm-skills, lpm-insights, socket.
+    /// Action: get, set, delete (alias: unset), list (alias: ls), scripts,
+    /// triage, sandbox, sigstore, signatures, trust-policy, typosquat,
+    /// firewall, integrity, release-age, release-age-policy,
+    /// release-age-exclude, source-analysis, skills, lpm-skills, npm-skills,
+    /// lpm-dev, lpm-insights, socket, vercel.
     /// Omit to open the guided configuration editor.
     pub(crate) action: Option<String>,
     /// Config key (for get/set/delete).
@@ -73,7 +74,7 @@ pub(crate) struct ConfigArgs {
     /// `sandbox` / `sigstore` / `signatures` / `trust-policy` /
     /// `typosquat` / `firewall` / `integrity` / `release-age` /
     /// `release-age-policy` / `source-analysis` / `lpm-skills` /
-    /// `lpm-insights` wizards. Required when stdin
+    /// `npm-skills` / `lpm-insights` wizards. Required when stdin
     /// is not a TTY. Examples:
     ///   `lpm config scripts --set triage`
     ///   `lpm config triage --set claude-cli`
@@ -89,6 +90,7 @@ pub(crate) struct ConfigArgs {
     ///   `lpm config release-age --set 3d`
     ///   `lpm config release-age-policy --set strict`
     ///   `lpm config lpm-skills --set false`
+    ///   `lpm config npm-skills --set true`
     ///   `lpm config source-analysis --set true`
     ///   `lpm config lpm-insights --set false`
     #[arg(long = "set", value_name = "VALUE")]

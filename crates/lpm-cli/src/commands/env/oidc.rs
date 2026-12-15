@@ -117,14 +117,14 @@ fn resolve_oidc_policy_id(explicit: Option<&str>) -> Result<String, LpmError> {
             }
             Err(std::env::VarError::NotUnicode(_)) => {
                 return Err(LpmError::Env(format!(
-                    "{OIDC_POLICY_ID_ENV} must contain a UTF-8 server-issued UUID."
+                    "{OIDC_POLICY_ID_ENV} must contain a UTF-8 server-issued version 4 UUID."
                 )));
             }
         }
     };
     crate::oidc::normalize_policy_id(&value).ok_or_else(|| {
         LpmError::Env(format!(
-            "OIDC policy ID must be a server-issued UUID. Check {OIDC_POLICY_ID_ENV}, \
+            "OIDC policy ID must be a server-issued version 4 UUID. Check {OIDC_POLICY_ID_ENV}, \
              --policy-id, or run `lpm env oidc list`."
         ))
     })
@@ -1656,6 +1656,28 @@ mod oidc_error_hint_tests {
     fn no_code_no_hint_yields_raw_error() {
         let msg = build_oidc_pull_error_message("Boom", "", "");
         assert_eq!(msg, "Boom");
+    }
+}
+
+#[cfg(test)]
+mod policy_id_tests {
+    use super::resolve_oidc_policy_id;
+
+    #[test]
+    fn a_policy_id_of_another_uuid_version_is_refused_as_not_version_4() {
+        let error = resolve_oidc_policy_id(Some("018f3b0c-6d2a-7c1e-9a4b-1f2e3d4c5b6a"))
+            .expect_err("a version 7 UUID is not a policy ID")
+            .to_string();
+
+        assert!(error.contains("version 4 UUID"), "{error}");
+    }
+
+    #[test]
+    fn a_version_4_policy_id_is_accepted_and_lowercased() {
+        let id = resolve_oidc_policy_id(Some(" 3F2B8C1E-9A4D-4C6B-8E21-5D7F0A9B1C23 "))
+            .expect("a version 4 UUID is a policy ID");
+
+        assert_eq!(id, "3f2b8c1e-9a4d-4c6b-8e21-5d7f0a9b1c23");
     }
 }
 

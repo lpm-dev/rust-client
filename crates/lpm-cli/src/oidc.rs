@@ -93,7 +93,7 @@ fn read_policy_id() -> Result<Option<String>, LpmError> {
     normalize_policy_id(&value).map(Some).ok_or_else(|| {
         LpmError::Oidc(format!(
             "{READ_POLICY_ID_ENV} must be the ID lpm.dev shows for the read policy under \
-             Settings, Tokens: a UUID"
+             Settings, Tokens: a version 4 UUID"
         ))
     })
 }
@@ -2357,6 +2357,28 @@ mod tests {
             .to_string();
 
         assert!(error.contains("must be the ID lpm.dev shows"), "{error}");
+        assert!(sent_bodies(&vercel).await.is_empty());
+        assert!(sent_bodies(&registry).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_read_policy_id_of_another_uuid_version_is_refused_as_not_version_4() {
+        let vercel = vercel_exchange_server(vercel_reissued("lpm-audience-jwt")).await;
+        let exchange_url = format!("{}/~token", vercel.uri());
+        let registry = registry_exchange_answering(ResponseTemplate::new(500)).await;
+        let _env = scoped(&[
+            ("VERCEL_OIDC_TOKEN", "vercel-build-jwt"),
+            (VERCEL_OIDC_TEST_URL_ENV, &exchange_url),
+            // A version 7 UUID: well formed, but not the version lpm.dev issues.
+            (READ_POLICY_ID_ENV, "018f3b0c-6d2a-7c1e-9a4b-1f2e3d4c5b6a"),
+        ]);
+
+        let error = read_exchange(&registry.uri())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("a version 4 UUID"), "{error}");
         assert!(sent_bodies(&vercel).await.is_empty());
         assert!(sent_bodies(&registry).await.is_empty());
     }

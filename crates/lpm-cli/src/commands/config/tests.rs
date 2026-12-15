@@ -1562,3 +1562,93 @@ fn firewall_policy_profile_after_delete_ignores_keys_outside_the_policy_table() 
         lpm_registry::client::NpmFirewallPolicyProfile::default()
     );
 }
+
+#[test]
+fn unknown_action_error_names_every_action_the_dispatcher_accepts() {
+    let message = unknown_action_error("nope").to_string();
+    for action in ACTIONS {
+        assert!(
+            message
+                .split(|character: char| !(character.is_ascii_alphanumeric() || character == '-'))
+                .any(|word| word == *action),
+            "the unknown-action error leaves out `{action}`: {message}"
+        );
+    }
+}
+
+#[test]
+fn every_set_setting_is_an_accepted_action() {
+    for action in SET_ACTIONS {
+        assert!(
+            ACTIONS.contains(action),
+            "`{action}` is missing from ACTIONS"
+        );
+    }
+}
+
+#[test]
+fn every_listed_action_runs_and_every_action_is_listed() {
+    let parsed: Vec<ConfigAction> = ACTIONS
+        .iter()
+        .map(|name| ConfigAction::parse(name).unwrap_or_else(|| panic!("`{name}` runs nothing")))
+        .collect();
+    for action in [
+        ConfigAction::Get,
+        ConfigAction::Set,
+        ConfigAction::Delete,
+        ConfigAction::List,
+        ConfigAction::Scripts,
+        ConfigAction::Triage,
+        ConfigAction::Sandbox,
+        ConfigAction::Sigstore,
+        ConfigAction::Signatures,
+        ConfigAction::TrustPolicy,
+        ConfigAction::Typosquat,
+        ConfigAction::Firewall,
+        ConfigAction::Integrity,
+        ConfigAction::ReleaseAge,
+        ConfigAction::ReleaseAgePolicy,
+        ConfigAction::ReleaseAgeExclude,
+        ConfigAction::SourceAnalysis,
+        ConfigAction::Skills,
+        ConfigAction::LpmSkills,
+        ConfigAction::NpmSkills,
+        ConfigAction::LpmDev,
+        ConfigAction::LpmInsights,
+        ConfigAction::Socket,
+        ConfigAction::Vercel,
+    ] {
+        assert!(
+            parsed.contains(&action),
+            "{action:?} has no name in ACTIONS"
+        );
+    }
+    assert_eq!(ConfigAction::parse("unset"), Some(ConfigAction::Delete));
+    assert_eq!(ConfigAction::parse("ls"), Some(ConfigAction::List));
+    assert_eq!(ConfigAction::parse("nope"), None);
+}
+
+#[test]
+fn unknown_action_error_names_each_alias_with_its_action() {
+    let message = unknown_action_error("nope").to_string();
+    assert!(message.contains("delete (alias: unset)"), "{message}");
+    assert!(message.contains("list (alias: ls)"), "{message}");
+}
+
+#[test]
+fn every_alias_takes_the_arguments_its_action_takes() {
+    for (alias, action) in ACTION_ALIASES {
+        assert_eq!(
+            ConfigAction::parse(alias),
+            ConfigAction::parse(action),
+            "{alias}"
+        );
+        for (key, value) in [(None, None), (Some("k"), None), (Some("k"), Some("v"))] {
+            assert_eq!(
+                validate_action_arguments(Some(alias), key, value, None).is_ok(),
+                validate_action_arguments(Some(action), key, value, None).is_ok(),
+                "{alias} with {key:?} {value:?}"
+            );
+        }
+    }
+}
