@@ -1345,3 +1345,22 @@ fn a_computer_s_phrases_name_only_what_it_has() {
             .contains(Device::CURRENT.this())
     );
 }
+
+#[test]
+fn history_pin_blocks_vault_lock_release_across_recording() {
+    crate::fallback::tests::with_temp_vault_home(|_home| {
+        crate::storage_transaction::with_vault_transaction(|_directory| {
+            let gen_before = crate::storage_transaction::vault_lock_release_generation();
+            let _pin = crate::storage_transaction::enter_vault_lock_pin();
+            let ran = crate::storage_transaction::with_vault_lock_released(|| 42u32)?;
+            assert_eq!(ran, 42);
+            assert_eq!(
+                crate::storage_transaction::vault_lock_release_generation(),
+                gen_before,
+                "pinned history section must not release `.vault-keychain.lock`"
+            );
+            Ok(())
+        })
+        .expect("transaction succeeds");
+    });
+}

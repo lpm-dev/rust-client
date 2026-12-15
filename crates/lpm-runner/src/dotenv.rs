@@ -1316,6 +1316,16 @@ fn classify_run_environment(
     let mut other_inputs: Vec<lpm_common::secret_mask::SecretInput> = Vec::new();
     let mut public_candidates: Vec<(&str, &str)> = Vec::new();
 
+    let cross_class_tainted_index: std::collections::HashSet<(&str, &str)> =
+        if raw.cross_class_tainted_keys.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            raw.cross_class_tainted_keys
+                .iter()
+                .map(|(env_name, tainted_key)| (env_name.as_str(), tainted_key.as_str()))
+                .collect()
+        };
+
     // Classify current environment's Vault values against the environment they
     // actually came from (`default` on fallback). Keys reported as tainted by
     // an excluded environment class during broker projection stay hidden even
@@ -1323,11 +1333,7 @@ fn classify_run_environment(
     for (key, value) in &raw.values {
         let forced = is_forced_secret(key);
         let cross_class_tainted =
-            raw.cross_class_tainted_keys
-                .iter()
-                .any(|(env_name, tainted_key)| {
-                    env_name == &raw.values_environment && tainted_key == key
-                });
+            cross_class_tainted_index.contains(&(raw.values_environment.as_str(), key.as_str()));
         if forced
             || cross_class_tainted
             || !raw.protection.is_key_public(&raw.values_environment, key)
@@ -1346,7 +1352,12 @@ fn classify_run_environment(
     // Personal overrides always belong to the requested environment.
     for (key, value) in &raw.overrides.set {
         let forced = is_forced_secret(key);
-        if forced || !raw.protection.is_key_public(requested_environment, key) {
+        let cross_class_tainted =
+            cross_class_tainted_index.contains(&(requested_environment, key.as_str()));
+        if forced
+            || cross_class_tainted
+            || !raw.protection.is_key_public(requested_environment, key)
+        {
             hidden_keys.insert(key.clone());
             current_inputs.push(if forced {
                 lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
@@ -3800,5 +3811,73 @@ mod tests {
         } else {
             assert!(lower.is_none());
         }
+    }
+
+    #[test]
+    fn cross_class_tainted_keys_hide_both_values_and_personal_overrides() {
+        let mut record = lpm_vault::ProtectionRecord::empty("proj-taint");
+        record.public.insert(
+            "default".into(),
+            std::collections::BTreeSet::from([
+                "PUBLIC_TEAM_URL".into(),
+                "PUBLIC_OVERRIDE_URL".into(),
+                "CLEAN_PUBLIC".into(),
+            ]),
+        );
+
+        let mut values = HashMap::new();
+        values.insert(
+            "PUBLIC_TEAM_URL".to_owned(),
+            "https://tainted-team-token-98765.example.com".to_owned(),
+        );
+        values.insert(
+            "CLEAN_PUBLIC".to_owned(),
+            "https://clean.example.com".to_owned(),
+        );
+
+        let mut overrides = lpm_vault::PersonalOverrides::default();
+        overrides.set.insert(
+            "PUBLIC_OVERRIDE_URL".to_owned(),
+            "https://tainted-override-token-54321.example.com".to_owned(),
+        );
+
+        let raw = lpm_vault::RunEnvironment {
+            values,
+            values_environment: "default".to_owned(),
+            overrides,
+            overrides_identity: None,
+            protection: lpm_vault::EffectiveProtection::Protected(record),
+            brokered: lpm_vault::EffectiveBrokered::None,
+            has_brokered_credentials: false,
+            other_env_values: HashMap::new(),
+            other_env_overrides: std::collections::BTreeMap::new(),
+            values_projected: true,
+            cross_class_tainted_keys: std::collections::BTreeSet::from([
+                ("default".to_owned(), "PUBLIC_TEAM_URL".to_owned()),
+                ("default".to_owned(), "PUBLIC_OVERRIDE_URL".to_owned()),
+            ]),
+        };
+
+        let classified = classify_run_environment("default", &raw, None, true);
+        assert!(classified.hidden_keys.contains("PUBLIC_TEAM_URL"));
+        assert!(classified.hidden_keys.contains("PUBLIC_OVERRIDE_URL"));
+        assert!(!classified.hidden_keys.contains("CLEAN_PUBLIC"));
+
+        let ps = classified.pattern_set.expect("patterns built");
+        assert_eq!(
+            lpm_common::secret_mask::mask_str(
+                &ps,
+                "https://tainted-override-token-54321.example.com"
+            ),
+            "[hidden:PUBLIC_OVERRIDE_URL]"
+        );
+        assert_eq!(
+            lpm_common::secret_mask::mask_str(&ps, "https://tainted-team-token-98765.example.com"),
+            "[hidden:PUBLIC_TEAM_URL]"
+        );
+        assert_eq!(
+            lpm_common::secret_mask::mask_str(&ps, "https://clean.example.com"),
+            "https://clean.example.com"
+        );
     }
 }

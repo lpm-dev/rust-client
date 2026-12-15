@@ -295,13 +295,31 @@ pub(crate) trait ProjectStorage {
         account: &str,
     ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String>;
     /// Reads multiple accounts with their claimed access in one batch when the
-    /// backend supports batched broker forwarding.
+    /// backend supports batched broker forwarding. When `accounts[0]` is
+    /// absent, skips any trailing personal-overrides record so runs never read
+    /// or apply overrides left without values.
     fn read_batch_with_access(
         &mut self,
         accounts: &[&str],
     ) -> Result<Vec<crate::macos_keychain::KeychainItemWithAccess>, String> {
         let mut out = Vec::with_capacity(accounts.len());
-        for account in accounts {
+        let Some((&first_account, rest)) = accounts.split_first() else {
+            return Ok(out);
+        };
+        let first = self.read_with_access(first_account)?;
+        let first_absent = first.is_none();
+        out.push(first);
+        for account in rest {
+            if first_absent
+                && matches!(
+                    CompanionAccount::parse(account),
+                    Some(CompanionAccount::Record { kind, .. })
+                        if kind == crate::companion::overrides::OVERRIDES_KIND
+                )
+            {
+                out.push(None);
+                continue;
+            }
             out.push(self.read_with_access(account)?);
         }
         Ok(out)
@@ -316,6 +334,17 @@ pub(crate) trait ProjectStorage {
     fn probe(&mut self, account: &str, open_accounts: &[&str]) -> ProbeOutcome;
     /// Give an existing item CLI approval and confirm it by probing.
     fn require_approval(&mut self, account: &str, open_accounts: &[&str]) -> Result<(), String>;
+
+    /// Atomically creates `account` only if it does not already exist, and
+    /// verifies the stored bytes. Returns `Ok(false)` without modifying
+    /// storage when `account` already exists.
+    fn add_new_verified(&mut self, account: &str, value: &[u8]) -> Result<bool, String> {
+        if self.read(account)?.is_some() {
+            return Ok(false);
+        }
+        self.write_verified(account, value)?;
+        Ok(true)
+    }
 
     fn write_verified(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
         self.write(account, value)?;
@@ -509,7 +538,19 @@ impl<S: ProjectStorage> ProjectStorage for ListedStorage<'_, S> {
         accounts: &[&str],
     ) -> Result<Vec<crate::macos_keychain::KeychainItemWithAccess>, String> {
         let reads = self.storage.read_batch_with_access(accounts)?;
-        for (account, read) in accounts.iter().zip(&reads) {
+        let first_absent = reads.first().is_some_and(Option::is_none);
+        for (idx, (account, read)) in accounts.iter().zip(&reads).enumerate() {
+            if idx > 0
+                && first_absent
+                && read.is_none()
+                && matches!(
+                    CompanionAccount::parse(account),
+                    Some(CompanionAccount::Record { kind, .. })
+                        if kind == crate::companion::overrides::OVERRIDES_KIND
+                )
+            {
+                continue;
+            }
             self.claims.insert(
                 (*account).to_owned(),
                 read.as_ref().map(|(_, claim)| *claim),
@@ -559,6 +600,18 @@ impl<S: ProjectStorage> ProjectStorage for ListedStorage<'_, S> {
         let approved = self.storage.require_approval(account, open_accounts);
         self.wrote(account, &approved);
         approved
+    }
+
+    fn add_new_verified(&mut self, account: &str, value: &[u8]) -> Result<bool, String> {
+        let added = self.storage.add_new_verified(account, value);
+        if !matches!(added, Ok(false)) {
+            let write_outcome = match &added {
+                Ok(_) => Ok(()),
+                Err(error) => Err(error.clone()),
+            };
+            self.wrote(account, &write_outcome);
+        }
+        added
     }
 
     fn write_verified(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
@@ -647,6 +700,11 @@ impl ProjectStorage for KeychainProjectStorage {
 
     fn write(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
         crate::macos_keychain::write_bytes(&service(), account, value)
+    }
+
+    fn add_new_verified(&mut self, account: &str, value: &[u8]) -> Result<bool, String> {
+        crate::macos_keychain::add_new_bytes(&service(), account, value)
+            .map(|outcome| outcome == crate::macos_keychain::AddNewOutcome::Added)
     }
 
     fn write_verified(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
@@ -841,14 +899,16 @@ fn apply_project_transaction_after_recovery(
     // journal so no other process can observe, discard, or roll forward an
     // in-progress transaction.
     let _journal_pin = crate::storage_transaction::enter_vault_lock_pin();
-    if storage.read(TRANSACTION_MARKER_ACCOUNT)?.is_some() {
-        return Err(
-            "another vault transaction journal is present; refusing to overwrite it".to_owned(),
-        );
-    }
+    let gen_at_journal = crate::storage_transaction::vault_lock_release_generation();
     let mut commit_was_verified = false;
+    let mut foreign_journal_present = false;
     let result = (|| {
-        write_journal(storage, &journal, false)?;
+        if !write_new_journal(storage, &journal)? {
+            foreign_journal_present = true;
+            return Err(
+                "another vault transaction journal is present; refusing to overwrite it".to_owned(),
+            );
+        }
         let mut values_access = HashMap::new();
         let mut staged_accesses = Vec::with_capacity(journal.operations.len());
         for (mutation, operation) in mutations.iter().zip(&journal.operations) {
@@ -874,10 +934,19 @@ fn apply_project_transaction_after_recovery(
         journal.state = TransactionState::Committed;
         write_journal(storage, &journal, true)?;
         commit_was_verified = true;
-        roll_forward_prepared_project_transaction(storage, &journal, &mutations, &staged_accesses)
+        roll_forward_prepared_project_transaction(
+            storage,
+            &journal,
+            &mutations,
+            &staged_accesses,
+            gen_at_journal,
+        )
     })();
 
     if let Err(error) = result {
+        if foreign_journal_present {
+            return Err(error);
+        }
         return match recover_project_transaction(storage) {
             Ok(TransactionRecovery::RolledForwardCommitted) => Ok(()),
             Ok(TransactionRecovery::None)
@@ -1091,6 +1160,18 @@ fn recover_project_transaction(
     }
 }
 
+fn write_new_journal(
+    storage: &mut impl ProjectStorage,
+    journal: &TransactionJournal,
+) -> Result<bool, String> {
+    let encoded = serde_json::to_vec(journal)
+        .map_err(|error| format!("failed to serialize vault transaction marker: {error}"))?;
+    if encoded.len() > MAX_TRANSACTION_MARKER_BYTES {
+        return Err("vault transaction marker exceeds its size limit".to_owned());
+    }
+    storage.add_new_verified(TRANSACTION_MARKER_ACCOUNT, &encoded)
+}
+
 fn write_journal(
     storage: &mut impl ProjectStorage,
     journal: &TransactionJournal,
@@ -1173,6 +1254,7 @@ fn roll_forward_prepared_project_transaction(
     journal: &TransactionJournal,
     mutations: &[ProjectStorageMutation],
     staged_accesses: &[Option<CliAccess>],
+    gen_at_journal: u64,
 ) -> Result<(), String> {
     if journal.operations.len() != mutations.len()
         || journal.operations.len() != staged_accesses.len()
@@ -1206,7 +1288,9 @@ fn roll_forward_prepared_project_transaction(
             _ => return Err("vault transaction mutation changed after preparation".to_owned()),
         }
     }
-    finish_project_transaction(storage, journal)
+    let verify_marker_owner =
+        crate::storage_transaction::vault_lock_release_generation() != gen_at_journal;
+    finish_project_transaction_checked(storage, journal, verify_marker_owner)
 }
 
 /// Replay a `committed` journal. When it changes companion records, the
@@ -1356,9 +1440,16 @@ fn finish_project_transaction(
     storage: &mut impl ProjectStorage,
     journal: &TransactionJournal,
 ) -> Result<(), String> {
+    finish_project_transaction_checked(storage, journal, true)
+}
+
+fn finish_project_transaction_checked(
+    storage: &mut impl ProjectStorage,
+    journal: &TransactionJournal,
+    verify_marker_owner: bool,
+) -> Result<(), String> {
     delete_stages(storage, journal)?;
-    // Verify the journal still belongs to this transaction_id before deleting.
-    if let Some(encoded) = storage.read(TRANSACTION_MARKER_ACCOUNT)? {
+    if verify_marker_owner && let Some(encoded) = storage.read(TRANSACTION_MARKER_ACCOUNT)? {
         let stored: TransactionJournal = serde_json::from_slice(&encoded)
             .map_err(|error| format!("vault transaction marker changed unexpectedly: {error}"))?;
         if stored.transaction_id != journal.transaction_id {
@@ -3775,6 +3866,14 @@ mod tests {
             Ok(self.values.get_bytes(account).map(<[u8]>::to_vec))
         }
 
+        fn add_new_verified(&mut self, account: &str, value: &[u8]) -> Result<bool, String> {
+            if self.values.contains_key(account) {
+                return Ok(false);
+            }
+            self.write_verified(account, value)?;
+            Ok(true)
+        }
+
         fn write_verified(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
             self.write(account, value)?;
             let verified = if self.verifies_writes_itself {
@@ -5450,5 +5549,78 @@ mod tests {
             drop(agent_a);
             drop(agent_b);
         });
+    }
+
+    #[test]
+    fn overrides_plan_records_protected_scope_and_existing_marker() {
+        use lpm_env_companion::account::{marker_account, record_account};
+        use lpm_env_companion::marker::{FeatureEntry, FeatureState, Level, Marker, ProjectState};
+        use lpm_env_companion::protection::{BROKERED_KIND, PROTECTION_FEATURE, PROTECTION_KIND};
+
+        let vault_id = "proj-ovr-scope";
+        let mut storage = MemoryProjectStorage::default();
+        storage
+            .write_verified(vault_id, br#"{"environments":{"default":{"A":"1"}}}"#)
+            .unwrap();
+        let mut marker = Marker::empty(vault_id, ProjectState::Active);
+        marker.features.insert(
+            PROTECTION_FEATURE.to_owned(),
+            FeatureEntry {
+                version: 1,
+                state: FeatureState::Active,
+                if_unsupported: Level::Refuse,
+                kinds: vec![PROTECTION_KIND.to_owned(), BROKERED_KIND.to_owned()],
+            },
+        );
+        let marker_bytes = marker.encode().unwrap();
+        storage
+            .write_verified(&marker_account(vault_id), &marker_bytes)
+            .unwrap();
+        let prot_bytes = lpm_env_companion::protection::ProtectionRecord::empty(vault_id)
+            .encode()
+            .unwrap();
+        storage
+            .write_verified(
+                &record_account(PROTECTION_KIND, vault_id, None),
+                &prot_bytes,
+            )
+            .unwrap();
+        crate::companion::forget_all();
+        crate::broker::clear_protected_vaults_in_scope();
+
+        crate::broker::with_operation_scope(
+            vault_id,
+            crate::broker::EnvironmentScope::AllProjectEnvironments,
+            || {
+                let mut listed = ListedStorage::new(&mut storage);
+                let _plan = super::overrides::plan_listed(
+                    &mut listed,
+                    vault_id,
+                    &[crate::companion::overrides::change::Edit::Set {
+                        environment: "default".to_owned(),
+                        key: "LOCAL_ONLY".to_owned(),
+                        value: zeroize::Zeroizing::new("val".to_owned()),
+                    }],
+                    crate::overrides::Expect::Nothing,
+                )
+                .expect("plan_listed should succeed on protected project");
+
+                let (is_protected, existing_marker) =
+                    crate::broker::with_current_operation_scope(|s| {
+                        (s.is_protected, s.existing_marker.clone())
+                    })
+                    .expect("operation scope active");
+                assert!(
+                    is_protected,
+                    "overrides::writable must mark the active broker scope protected"
+                );
+                assert_eq!(
+                    existing_marker,
+                    crate::broker::ExistingMarkerState::Present(marker_bytes.clone()),
+                    "overrides::writable must record the existing marker bytes in broker scope"
+                );
+            },
+        );
+        crate::broker::clear_protected_vaults_in_scope();
     }
 }

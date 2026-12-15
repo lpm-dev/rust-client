@@ -773,14 +773,14 @@ impl BrokerError {
     }
 }
 
-struct BoundedZeroizingWriter {
-    buf: Zeroizing<Vec<u8>>,
+pub(crate) struct BoundedZeroizingWriter {
+    pub(crate) buf: Zeroizing<Vec<u8>>,
     limit: usize,
-    exceeded: bool,
+    pub(crate) exceeded: bool,
 }
 
 impl BoundedZeroizingWriter {
-    fn with_capacity(initial_capacity: usize, limit: usize) -> Self {
+    pub(crate) fn with_capacity(initial_capacity: usize, limit: usize) -> Self {
         Self {
             buf: Zeroizing::new(Vec::with_capacity(initial_capacity.min(limit))),
             limit,

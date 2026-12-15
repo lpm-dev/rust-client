@@ -495,10 +495,21 @@ pub fn project_values_blob_for_classes(
     let out = ProjectedValuesEnvelope {
         environments: projected_map,
     };
-    let mut encoded = Zeroizing::new(Vec::with_capacity(estimated_len));
-    serde_json::to_writer(&mut *encoded, &out)
-        .map_err(|err| format!("failed to encode projected values blob: {err}"))?;
-    Ok((encoded, omitted_any))
+    let mut writer = crate::messages::BoundedZeroizingWriter::with_capacity(
+        estimated_len,
+        crate::MAX_MESSAGE_BYTES,
+    );
+    serde_json::to_writer(&mut writer, &out).map_err(|err| {
+        if writer.exceeded {
+            format!(
+                "projected values blob exceeds {} bytes",
+                crate::MAX_MESSAGE_BYTES
+            )
+        } else {
+            format!("failed to encode projected values blob: {err}")
+        }
+    })?;
+    Ok((writer.buf, omitted_any))
 }
 
 /// Returns every [`EnvironmentClass`] present in a stored JSON values blob
@@ -589,10 +600,21 @@ pub fn project_overrides_record_for_classes(
         vault_id: envelope.vault_id.as_ref(),
         environments: projected_map,
     };
-    let mut encoded = Zeroizing::new(Vec::with_capacity(estimated_len));
-    serde_json::to_writer(&mut *encoded, &out)
-        .map_err(|err| format!("failed to encode projected overrides record: {err}"))?;
-    Ok((encoded, omitted_any))
+    let mut writer = crate::messages::BoundedZeroizingWriter::with_capacity(
+        estimated_len,
+        crate::MAX_MESSAGE_BYTES,
+    );
+    serde_json::to_writer(&mut writer, &out).map_err(|err| {
+        if writer.exceeded {
+            format!(
+                "projected overrides record exceeds {} bytes",
+                crate::MAX_MESSAGE_BYTES
+            )
+        } else {
+            format!("failed to encode projected overrides record: {err}")
+        }
+    })?;
+    Ok((writer.buf, omitted_any))
 }
 
 /// Returns every [`EnvironmentClass`] present in a stored personal-overrides
@@ -991,6 +1013,19 @@ mod tests {
                 .is_err()
         );
         assert!(classes_present_in_overrides_record("other-proj", record, &sensitive).is_err());
+
+        // Control-character env names expand under JSON escaping and still
+        // encode cleanly through BoundedZeroizingWriter.
+        let escaped_values = br#"{"environments":{"dev\u0000\u0001\u0002\u0003\u0004\u0005":{"K":"val"},"production":{"P":"prod"}}}"#;
+        let (proj_vals, omitted_vals) =
+            project_values_blob_for_classes(escaped_values, &sensitive, &dev_only).unwrap();
+        assert!(omitted_vals);
+        let parsed: serde_json::Value = serde_json::from_slice(&proj_vals).unwrap();
+        assert_eq!(
+            parsed["environments"]["dev\x00\x01\x02\x03\x04\x05"]["K"],
+            "val"
+        );
+        assert!(parsed["environments"].get("production").is_none());
     }
 
     #[test]

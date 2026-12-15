@@ -117,6 +117,18 @@ pub(crate) fn observe_read(vault_id: &str, environments: Option<&EnvironmentMap>
     });
 }
 
+/// Clears a previously observed "before" snapshot for `vault_id` when a write
+/// path re-reads fresh base state after temporarily releasing the vault lock.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn reset_before(vault_id: &str) {
+    SCOPE.with_borrow_mut(|scope| {
+        if let Some(tracked) = scope.as_mut().and_then(|scope| scope.get_mut(vault_id)) {
+            tracked.before = None;
+            tracked.unreadable_before = None;
+        }
+    });
+}
+
 /// A values read only history needed: the values move into the scope.
 pub(crate) fn observe_owned_read(vault_id: &str, environments: Option<EnvironmentMap>) {
     SCOPE.with_borrow_mut(|scope| {
@@ -220,4 +232,45 @@ pub(crate) fn committed(recording: &Recording, after: Cow<'_, EnvironmentMap>) {
 #[cfg(test)]
 pub(crate) fn tracked(vault_id: &str) -> Option<Tracked> {
     SCOPE.with_borrow(|scope| scope.as_ref()?.get(vault_id).cloned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn reset_before_replaces_stale_pre_release_snapshot_on_reread() {
+        let _ = leave();
+        assert!(enter());
+        let _recording = begin("vault-reset", &Source::new(super::super::Action::Set));
+        let stale = HashMap::from([(
+            "default".to_owned(),
+            HashMap::from([("K".to_owned(), "stale-before".to_owned())]),
+        )]);
+        let fresh = HashMap::from([(
+            "default".to_owned(),
+            HashMap::from([
+                ("K".to_owned(), "fresh-after-peer".to_owned()),
+                ("PEER".to_owned(), "1".to_owned()),
+            ]),
+        )]);
+        observe_read("vault-reset", Some(&stale));
+        assert_eq!(
+            tracked("vault-reset")
+                .and_then(|t| t.before)
+                .as_deref()
+                .and_then(|m| m.get("default"))
+                .and_then(|m| m.get("K"))
+                .map(String::as_str),
+            Some("stale-before")
+        );
+
+        reset_before("vault-reset");
+        observe_read("vault-reset", Some(&fresh));
+        let updated = tracked("vault-reset").and_then(|t| t.before).unwrap();
+        assert_eq!(updated["default"]["K"], "fresh-after-peer");
+        assert_eq!(updated["default"]["PEER"], "1");
+        let _ = leave();
+    }
 }

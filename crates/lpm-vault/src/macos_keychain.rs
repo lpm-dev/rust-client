@@ -910,7 +910,20 @@ impl SecurityFrameworkBackend {
         if RUN_APPROVED.get() {
             let ctx = authentication_context();
             let mut out = Vec::with_capacity(accounts.len());
-            for account in accounts {
+            let first = Self::read_with_access_through(service, accounts[0], ctx.clone())?;
+            let first_absent = first.is_none();
+            out.push(first);
+            for account in &accounts[1..] {
+                if first_absent
+                    && matches!(
+                        crate::companion::account::CompanionAccount::parse(account),
+                        Some(crate::companion::account::CompanionAccount::Record { kind, .. })
+                            if kind == crate::companion::overrides::OVERRIDES_KIND
+                    )
+                {
+                    out.push(None);
+                    continue;
+                }
                 out.push(Self::read_with_access_through(
                     service,
                     account,
@@ -1026,7 +1039,20 @@ impl SecurityFrameworkBackend {
                 RUN_APPROVED.set(true);
                 let ctx = authentication_context();
                 let mut out = Vec::with_capacity(accounts.len());
-                for account in accounts {
+                let first = Self::read_with_access_through(service, accounts[0], ctx.clone())?;
+                let first_absent = first.is_none();
+                out.push(first);
+                for account in &accounts[1..] {
+                    if first_absent
+                        && matches!(
+                            crate::companion::account::CompanionAccount::parse(account),
+                            Some(crate::companion::account::CompanionAccount::Record { kind, .. })
+                                if kind == crate::companion::overrides::OVERRIDES_KIND
+                        )
+                    {
+                        out.push(None);
+                        continue;
+                    }
                     out.push(Self::read_with_access_through(
                         service,
                         account,
@@ -1703,6 +1729,26 @@ pub(crate) fn claimed_access(
     account: &str,
 ) -> Result<Option<ClaimedAccess>, String> {
     SecurityFrameworkBackend::claimed_access(service, account).map_err(|error| error.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddNewOutcome {
+    Added,
+    AlreadyExists,
+}
+
+pub(crate) fn add_new_bytes(
+    service: &str,
+    account: &str,
+    value: &[u8],
+) -> Result<AddNewOutcome, String> {
+    match SecurityFrameworkBackend::add(service, account, value) {
+        Ok(()) => verify_stored(service, account, value)
+            .map(|()| AddNewOutcome::Added)
+            .map_err(|error| error.to_string()),
+        Err(KeychainStorageError::DuplicateItem) => Ok(AddNewOutcome::AlreadyExists),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 pub(crate) fn write_bytes(service: &str, account: &str, value: &[u8]) -> Result<(), String> {

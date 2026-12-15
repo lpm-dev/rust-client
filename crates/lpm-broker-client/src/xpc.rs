@@ -375,7 +375,7 @@ impl BrokerTransport for MacosXpcTransport {
         {
             self.drop_connection();
             if !request.is_hello() {
-                return Err(TransportError::Interrupted);
+                return Err(TransportError::PreSendInterrupted);
             }
         }
 

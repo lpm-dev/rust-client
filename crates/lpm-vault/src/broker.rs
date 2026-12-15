@@ -34,7 +34,6 @@ pub struct EnvBrokerRefusal {
 
 /// Formats a [`BrokerError`] with an internal marker so `lpm-runner` /
 /// `lpm-cli` recover its exact `env_broker.*` error code and retry-after hint.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn format_env_broker_error(err: &BrokerError) -> String {
     let retry = err.retry_after_secs.unwrap_or(0);
     format!(
@@ -218,11 +217,13 @@ pub(crate) fn clear_protected_vaults_in_scope() {
 /// Marks the active [`OperationScope`] as protected once the project's marker
 /// or protection record indicates secret hiding is active.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn mark_current_scope_protected() {
+pub(crate) fn mark_current_scope_protected(vault_id: &str) {
+    note_vault_protected(vault_id);
     CURRENT_SCOPE.with_borrow_mut(|slot| {
-        if let Some(scope) = slot.as_mut() {
+        if let Some(scope) = slot.as_mut()
+            && scope.vault_id == vault_id
+        {
             scope.is_protected = true;
-            note_vault_protected(&scope.vault_id);
         }
     });
 }
@@ -1367,6 +1368,42 @@ mod tests {
                 drop(st);
                 drop(agent);
             });
+        }
+
+        #[test]
+        fn mark_current_scope_protected_checks_vault_id_and_nested_scope_propagates_overrides_projection()
+         {
+            clear_protected_vaults_in_scope();
+            with_operation_scope("vault-a", EnvironmentScope::AllProjectEnvironments, || {
+                mark_current_scope_protected("vault-b");
+                assert!(
+                    !with_current_operation_scope(|s| s.is_protected).unwrap_or(false),
+                    "marking vault-b protected must not mark vault-a's active scope protected"
+                );
+                assert!(was_vault_protected_in_scope("vault-b"));
+                assert!(!was_vault_protected_in_scope("vault-a"));
+
+                with_operation_scope("vault-a", EnvironmentScope::AllProjectEnvironments, || {
+                    mark_current_scope_protected("vault-a");
+                    note_current_scope_overrides_projection(
+                        true,
+                        vec![("default".to_owned(), "OVERRIDE_PUB".to_owned())],
+                    );
+                });
+
+                assert!(
+                    with_current_operation_scope(|s| s.is_protected).unwrap_or(false),
+                    "matching vault-a protection must propagate out of nested scope"
+                );
+                assert!(
+                    take_current_scope_overrides_projection(),
+                    "nested overrides projection flag must propagate to enclosing scope"
+                );
+                let (vals_proj, tainted) = take_current_scope_values_projection();
+                assert!(!vals_proj);
+                assert!(tainted.contains(&("default".to_owned(), "OVERRIDE_PUB".to_owned())));
+            });
+            clear_protected_vaults_in_scope();
         }
     }
 }

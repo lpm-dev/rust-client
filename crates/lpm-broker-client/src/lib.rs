@@ -36,6 +36,10 @@ pub const ACCEPTANCE_BROKER_SOCKET_ENV: &str = "LPM_ACCEPTANCE_BROKER_SOCKET";
 /// [`BrokerError`] failures.
 #[derive(Debug)]
 pub enum TransportError {
+    /// Connection was already interrupted or invalidated while idle BEFORE any
+    /// bytes of the current request were sent. Re-establishing `hello` fails
+    /// with its real error (never `outcome_unknown` on mutations).
+    PreSendInterrupted,
     /// XPC `XPC_ERROR_CONNECTION_INTERRUPTED` or peer disconnect mid-flight.
     Interrupted,
     /// Classified terminal broker error.
@@ -254,7 +258,7 @@ impl BrokerClient {
                     "LPM Vault helper returned an unexpected reply to hello",
                 ))
             }
-            Err(TransportError::Interrupted) => {
+            Err(TransportError::PreSendInterrupted | TransportError::Interrupted) => {
                 self.transport.reset();
                 match self.transport.round_trip(req, self.retry_hello_timeout) {
                     Ok(BrokerWireResponse::Hello(resp)) => {
@@ -268,7 +272,7 @@ impl BrokerClient {
                             "LPM Vault helper returned an unexpected reply to hello",
                         ))
                     }
-                    Err(TransportError::Interrupted) => {
+                    Err(TransportError::PreSendInterrupted | TransportError::Interrupted) => {
                         self.transport.reset();
                         Err(BrokerError::default_for(
                             BrokerErrorCode::HelperUnresponsive,
@@ -334,7 +338,8 @@ impl BrokerClient {
                     )
                 })
             }
-            Err(TransportError::Interrupted) => {
+            Err(err @ (TransportError::PreSendInterrupted | TransportError::Interrupted)) => {
+                let sent_before_interrupt = matches!(err, TransportError::Interrupted);
                 // Re-establish via secret-free hello (12 s deadline) and retry
                 // once with the exact same OperationIds for replay safety.
                 self.hello = None;
@@ -342,17 +347,20 @@ impl BrokerClient {
                 let resp = match self.send_hello_strict(self.retry_hello_timeout) {
                     Ok(resp) => resp,
                     Err(err) => {
-                        return Err(if has_mutation && err.allows_direct_fallback() {
-                            BrokerError::mutation_outcome_unknown(format!(
-                                "LPM Vault helper disconnected while a write was in flight and could not be reached to confirm completion ({err}); verify project state before retrying"
-                            ))
-                        } else {
-                            err
-                        });
+                        return Err(
+                            if sent_before_interrupt && has_mutation && err.allows_direct_fallback()
+                            {
+                                BrokerError::mutation_outcome_unknown(format!(
+                                    "LPM Vault helper disconnected while a write was in flight and could not be reached to confirm completion ({err}); verify project state before retrying"
+                                ))
+                            } else {
+                                err
+                            },
+                        );
                     }
                 };
                 if !resp.capabilities.keychain_proxy {
-                    return Err(if has_mutation {
+                    return Err(if sent_before_interrupt && has_mutation {
                         BrokerError::mutation_outcome_unknown(
                             "LPM Vault helper reconnected without Keychain proxy capability after a write was sent; verify project state before retrying",
                         )
@@ -385,6 +393,17 @@ impl BrokerClient {
                                 BrokerErrorCode::HelperIncompatible,
                                 "LPM Vault helper returned an unexpected reply to keychain batch",
                             )
+                        })
+                    }
+                    Err(TransportError::PreSendInterrupted) => {
+                        self.hello = None;
+                        self.transport.reset();
+                        Err(if sent_before_interrupt && has_mutation {
+                            BrokerError::mutation_outcome_unknown(
+                                "LPM Vault helper disconnected again before confirming an in-flight write; verify project state before retrying",
+                            )
+                        } else {
+                            BrokerError::default_for(BrokerErrorCode::HelperUnresponsive)
                         })
                     }
                     Err(TransportError::Interrupted) => {
@@ -446,7 +465,7 @@ impl BrokerClient {
                     "LPM Vault helper returned an unexpected reply to hello",
                 ))
             }
-            Err(TransportError::Interrupted) => {
+            Err(TransportError::PreSendInterrupted | TransportError::Interrupted) => {
                 self.transport.reset();
                 Err(BrokerError::default_for(
                     BrokerErrorCode::HelperUnresponsive,
@@ -553,6 +572,7 @@ mod tests {
         idle_interrupted: Arc<Mutex<bool>>,
         hello_timeouts: Arc<Mutex<Vec<Duration>>>,
         next_hello_caps: Arc<Mutex<Option<AgentCapabilities>>>,
+        next_hello_error: Arc<Mutex<Option<TransportError>>>,
         log: Arc<Mutex<Vec<LogEntry>>>,
         next_batch_error: Arc<Mutex<Option<TransportError>>>,
         next_batch_response: Arc<Mutex<Option<KeychainBatchResponse>>>,
@@ -567,6 +587,7 @@ mod tests {
                 idle_interrupted: Arc::new(Mutex::new(false)),
                 hello_timeouts: Arc::new(Mutex::new(Vec::new())),
                 next_hello_caps: Arc::new(Mutex::new(None)),
+                next_hello_error: Arc::new(Mutex::new(None)),
                 log,
                 next_batch_error: Arc::new(Mutex::new(None)),
                 next_batch_response: Arc::new(Mutex::new(None)),
@@ -597,6 +618,11 @@ mod tests {
                 BrokerWireRequestRef::Hello(_) => {
                     self.log.lock().unwrap().push(LogEntry::Hello);
                     self.hello_timeouts.lock().unwrap().push(timeout);
+                    if let Some(err) = self.next_hello_error.lock().unwrap().take() {
+                        self.connected = false;
+                        self.hello_verified = false;
+                        return Err(err);
+                    }
                     self.hello_verified = true;
                     let capabilities =
                         self.next_hello_caps
@@ -980,5 +1006,48 @@ mod tests {
             .execute_batch(&req, &ctx)
             .expect_err("re-hello without locked_screen_cache must return MacLocked");
         assert_eq!(err.code, BrokerErrorCode::MacLocked);
+    }
+
+    #[test]
+    fn pre_send_interrupted_on_mutation_returns_real_hello_error_instead_of_outcome_unknown() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport::new(log);
+        let next_batch_err = Arc::clone(&transport.next_batch_error);
+        let next_hello_err = Arc::clone(&transport.next_hello_error);
+        let mut client = BrokerClient::with_transport(Box::new(transport), "0.90.0");
+
+        client.ensure_hello().expect("initial hello succeeds");
+        *next_batch_err.lock().unwrap() = Some(TransportError::PreSendInterrupted);
+        *next_hello_err.lock().unwrap() = Some(TransportError::Broker(BrokerError::default_for(
+            BrokerErrorCode::HelperOff,
+        )));
+
+        let write_req = KeychainBatchRequest {
+            home: sample_read_batch("proj-1", "proj-1").home,
+            vault_id: "proj-1".to_owned(),
+            mode: RequestMode::Normal,
+            allowed_stage_accounts: Vec::new(),
+            operations: vec![TypedKeychainOp::Update {
+                operation_id: OperationId::new("op-presend").unwrap(),
+                account: "proj-1".to_owned(),
+                data: Zeroizing::new(br#"{"environments":{"default":{"A":"1"}}}"#.to_vec()),
+                access: WriteAccessIntent::KeepExisting,
+                environments: EnvironmentScope::AllProjectEnvironments,
+            }],
+        };
+        let ctx = AccountScopeContext {
+            vault_id: "proj-1".to_owned(),
+            ..Default::default()
+        };
+
+        let err = client
+            .execute_batch(&write_req, &ctx)
+            .expect_err("re-hello failure after pre-send interruption must surface HelperOff");
+        assert_eq!(err.code, BrokerErrorCode::HelperOff);
+        assert!(
+            !err.outcome_unknown,
+            "nothing was sent before interruption, so outcome_unknown must stay false"
+        );
+        assert!(err.allows_direct_fallback());
     }
 }

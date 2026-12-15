@@ -160,6 +160,7 @@ fn writable<S: ProjectStorage>(
         vault_id,
         Operation::Write,
     )?;
+    super::companion_gate::note_authorized_gate(vault_id, &gate, Operation::Write);
     Ok(match values_demand_approval(listed, vault_id)? {
         None => Writable::WithoutValues(gate),
         Some(protected_values) => Writable::WithValues {

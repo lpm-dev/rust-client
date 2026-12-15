@@ -223,6 +223,7 @@ pub(crate) fn finish_scope(directory: &VaultStorageDirectory) {
             &vault_id,
             crate::broker::EnvironmentScope::AllProjectEnvironments,
             || {
+                let _pin = crate::storage_transaction::enter_vault_lock_pin();
                 with_history_store!(directory, |store| record::record(
                     store, &vault_id, &tracked
                 ))

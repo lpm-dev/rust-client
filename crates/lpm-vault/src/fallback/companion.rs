@@ -1047,12 +1047,7 @@ pub(crate) fn authorize_unlocked(
     vault_id: &str,
     operation: Operation,
 ) -> Result<ProjectGate, String> {
-    let gate = authorize_with(&mut FileCompanion::open(directory)?, vault_id, operation)?;
-    if crate::companion::protection::is_protected_marker(gate.marker()) {
-        crate::broker::note_vault_protected(vault_id);
-        crate::broker::mark_current_scope_protected();
-    }
-    Ok(gate)
+    authorize_with(&mut FileCompanion::open(directory)?, vault_id, operation)
 }
 
 fn authorize_with(
@@ -1065,7 +1060,11 @@ fn authorize_with(
             .recover(vault_id)
             .map_err(RecoveryError::into_message)?;
     }
-    crate::companion::authorize(companion, vault_id, operation)
+    let gate = crate::companion::authorize(companion, vault_id, operation)?;
+    if crate::companion::protection::is_protected_marker(gate.marker()) {
+        crate::broker::mark_current_scope_protected(vault_id);
+    }
+    Ok(gate)
 }
 
 /// A record's bytes, wiped when dropped; `None` when it's absent.
@@ -1701,6 +1700,7 @@ pub(crate) fn write_values_following_unlocked(
     companion.commit_changes(vault_id, changes, true)?;
     crate::history::scope::committed(recording, std::borrow::Cow::Borrowed(environments));
     crate::companion::remember(vault_id, &plan.gate);
+    crate::broker::notify_project_changed_if_protected_in_scope(vault_id);
     Ok(())
 }
 

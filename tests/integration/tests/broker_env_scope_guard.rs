@@ -219,6 +219,21 @@ fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
         "multi-env CLI views (diff / print --all / list) must use `try_get_all_environments_with_protection`"
     );
 
+    for rel in [
+        "crates/lpm-cli/src/commands/env/push.rs",
+        "crates/lpm-cli/src/commands/env/remote.rs",
+    ] {
+        let src = std::fs::read_to_string(workspace_root().join(rel)).unwrap();
+        assert!(
+            src.contains("try_get_all_environments_for_vault_id"),
+            "{rel} must read full project maps through the fail-closed `try_get_all_environments_for_vault_id`"
+        );
+        assert!(
+            !src.contains("try_get_all_environments_with_protection"),
+            "{rel} must not use projection-tolerant `try_get_all_environments_with_protection` for cloud push/share"
+        );
+    }
+
     let schema_src =
         std::fs::read_to_string(workspace_root().join("crates/lpm-cli/src/commands/env/schema.rs"))
             .unwrap();

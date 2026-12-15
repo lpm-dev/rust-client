@@ -92,16 +92,7 @@ pub(super) fn storage_mutation(mutation: Mutation) -> ProjectStorageMutation {
     }
 }
 
-pub(super) fn authorize(
-    storage: &mut impl ProjectStorage,
-    vault_id: &str,
-    operation: Operation,
-) -> Result<ProjectGate, String> {
-    let gate = crate::companion::authorize(
-        &mut KeychainCompanion(&mut super::ListedStorage::new(storage)),
-        vault_id,
-        operation,
-    )?;
+pub(super) fn note_authorized_gate(vault_id: &str, gate: &ProjectGate, operation: Operation) {
     if matches!(operation, Operation::Write) {
         let marker_state = match gate.marker() {
             Some(marker) => match marker.encode() {
@@ -113,8 +104,21 @@ pub(super) fn authorize(
         crate::broker::note_current_scope_marker(vault_id, marker_state);
     }
     if crate::companion::protection::is_protected_marker(gate.marker()) {
-        crate::broker::mark_current_scope_protected();
+        crate::broker::mark_current_scope_protected(vault_id);
     }
+}
+
+pub(super) fn authorize(
+    storage: &mut impl ProjectStorage,
+    vault_id: &str,
+    operation: Operation,
+) -> Result<ProjectGate, String> {
+    let gate = crate::companion::authorize(
+        &mut KeychainCompanion(&mut super::ListedStorage::new(storage)),
+        vault_id,
+        operation,
+    )?;
+    note_authorized_gate(vault_id, &gate, operation);
     Ok(gate)
 }
 

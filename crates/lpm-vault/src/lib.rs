@@ -1151,6 +1151,12 @@ fn try_get_all_environments_excluding_overrides_full(
     validate_explicit_vault_id(&vault_id)?;
     with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
         let read = read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
+        if read.values_projected {
+            return Err(broker::format_env_broker_error(&broker::BrokerError::new(
+                broker::BrokerErrorCode::ScopeDenied,
+                "refusing to return an incomplete environment map from a partial approval window; approve all environment classes in LPM Vault",
+            )));
+        }
         Ok((
             read.values.unwrap_or_default(),
             read.protection,
@@ -1247,26 +1253,42 @@ pub fn try_get_all_environments_with_protection(
     };
     validate_explicit_vault_id(&vault_id)?;
     with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
-        let read = read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
-        let overrides = if matches!(read.protection, EffectiveProtection::Protected(_)) {
-            let (all_overrides, identity, _) = read_all_overrides_for_effective_store_unlocked(
-                directory,
-                &vault_id,
-                read.used_file_fallback,
-            )?;
-            overrides::report_protected_overrides_access_unlocked(directory, &vault_id, identity)?;
-            all_overrides
-        } else {
-            std::collections::BTreeMap::new()
-        };
-        Ok(StoredEnvironmentsWithProtection {
-            values: read.values.unwrap_or_default(),
-            overrides,
-            protection: read.protection,
-            brokered: read.brokered,
-            values_projected: read.values_projected,
-            cross_class_tainted_keys: read.cross_class_tainted_keys,
-        })
+        broker::with_operation_scope(
+            &vault_id,
+            broker::EnvironmentScope::AllProjectEnvironments,
+            || {
+                let read =
+                    read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
+                let mut values_projected = read.values_projected;
+                let mut cross_class_tainted_keys = read.cross_class_tainted_keys;
+                let overrides = if matches!(read.protection, EffectiveProtection::Protected(_)) {
+                    let (all_overrides, identity, _) =
+                        read_all_overrides_for_effective_store_unlocked(
+                            directory,
+                            &vault_id,
+                            read.used_file_fallback,
+                        )?;
+                    let overrides_projected = broker::take_current_scope_overrides_projection();
+                    let (_, extra_tainted) = broker::take_current_scope_values_projection();
+                    values_projected |= overrides_projected;
+                    cross_class_tainted_keys.extend(extra_tainted);
+                    overrides::report_protected_overrides_access_unlocked(
+                        directory, &vault_id, identity,
+                    )?;
+                    all_overrides
+                } else {
+                    std::collections::BTreeMap::new()
+                };
+                Ok(StoredEnvironmentsWithProtection {
+                    values: read.values.unwrap_or_default(),
+                    overrides,
+                    protection: read.protection,
+                    brokered: read.brokered,
+                    values_projected,
+                    cross_class_tainted_keys,
+                })
+            },
+        )
     })
 }
 
@@ -2572,6 +2594,7 @@ pub fn copy_environment_with_schema_secrets(
                     if !force_file_vault_backend() {
                         keychain::recover_project_transaction_unlocked()?;
                     }
+                    history::scope::reset_before(&vault_id);
                     read =
                         read_all_environments_excluding_overrides_unlocked(directory, &vault_id)?;
                 }
@@ -2599,6 +2622,15 @@ pub fn copy_environment_with_schema_secrets(
                     let mut sorted_keys: Vec<&str> =
                         source_map.keys().map(String::as_str).collect();
                     sorted_keys.sort_unstable();
+                    let cross_class_tainted_index: std::collections::HashSet<(&str, &str)> =
+                        if cross_class_tainted_keys.is_empty() {
+                            std::collections::HashSet::new()
+                        } else {
+                            cross_class_tainted_keys
+                                .iter()
+                                .map(|(env, k)| (env.as_str(), k.as_str()))
+                                .collect()
+                        };
                     let mut public_candidates: Vec<&str> = Vec::new();
                     for key in sorted_keys {
                         let will_copy =
@@ -2608,9 +2640,7 @@ pub fn copy_environment_with_schema_secrets(
                         }
                         let statically_hidden = schema_secret_keys.contains(key)
                             || !protection.is_key_public(source, key)
-                            || cross_class_tainted_keys
-                                .iter()
-                                .any(|(env, k)| env == source && k == key);
+                            || cross_class_tainted_index.contains(&(source, key));
                         if statically_hidden {
                             return Err(format_copy_over_public_refusal(key, source, target));
                         }
@@ -3222,6 +3252,7 @@ fn read_all_environments_for_write_unlocked(
                 let pin = storage_transaction::enter_vault_lock_pin();
                 if storage_transaction::vault_lock_release_generation() != gen_before {
                     keychain::recover_project_transaction_unlocked()?;
+                    history::scope::reset_before(vault_id);
                     read = keychain::try_read_all_environments_with_digest_unlocked(vault_id)?;
                 }
                 let (projected, _) = broker::take_current_scope_values_projection();
@@ -3287,7 +3318,7 @@ fn write_all_environments_unlocked(
         vault_id,
         broker::EnvironmentScope::AllProjectEnvironments,
         || {
-            let result = if force_file_vault_backend() {
+            if force_file_vault_backend() {
                 fallback::write_all_environments_unlocked(
                     directory,
                     vault_id,
@@ -3315,19 +3346,7 @@ fn write_all_environments_unlocked(
                         recording,
                     )
                 }
-            };
-            if result.is_ok() {
-                let is_protected = broker::was_vault_protected_in_scope(vault_id)
-                    || companion::known_gate(vault_id).is_some_and(|gate| {
-                        companion::protection::is_protected_marker(gate.marker())
-                    });
-                broker::notify_project_changed(
-                    vault_id,
-                    broker::EnvironmentScope::AllProjectEnvironments,
-                    is_protected,
-                );
             }
-            result
         },
     )
 }
@@ -3368,7 +3387,7 @@ fn write_all_environments_following_unlocked(
         vault_id,
         broker::EnvironmentScope::AllProjectEnvironments,
         || {
-            let result = if force_file_vault_backend() {
+            if force_file_vault_backend() {
                 fallback::companion::write_values_following_unlocked(
                     directory,
                     vault_id,
@@ -3399,19 +3418,7 @@ fn write_all_environments_following_unlocked(
                         &edits,
                     )
                 }
-            };
-            if result.is_ok() {
-                let is_protected = broker::was_vault_protected_in_scope(vault_id)
-                    || companion::known_gate(vault_id).is_some_and(|gate| {
-                        companion::protection::is_protected_marker(gate.marker())
-                    });
-                broker::notify_project_changed(
-                    vault_id,
-                    broker::EnvironmentScope::AllProjectEnvironments,
-                    is_protected,
-                );
             }
-            result
         },
     )
 }
