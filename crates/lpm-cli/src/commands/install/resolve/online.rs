@@ -1141,6 +1141,9 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         && !npm_firewall_mode.disables_tarball_prefetch()
         && !tarball_prefetch_held
         && !socket_active
+        && !store_v2_handle
+            .as_deref()
+            .is_some_and(|store_v2| top_registry_packages_present_in_store_v2(&packages, store_v2))
     {
         // Only registry packages reachable without passing through an optional
         // engine-constrained ancestor download while Node is probed.
@@ -1293,4 +1296,175 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         linker_mode,
         deferred_engine_check,
     })
+}
+
+fn top_registry_packages_present_in_store_v2(
+    packages: &[InstallPackage],
+    store_v2: &lpm_store::v2::Store,
+) -> bool {
+    const TOP_PROBE_LIMIT: usize = 3;
+    const SPREAD_PROBE_LIMIT: usize = 5;
+    let mut top: [Option<&InstallPackage>; TOP_PROBE_LIMIT] = [None; TOP_PROBE_LIMIT];
+    let mut top_len = 0usize;
+    let mut eligible: Vec<&InstallPackage> = Vec::new();
+    let mut saw_unprobed_registry = false;
+    for package in packages {
+        if !matches!(
+            package.source_kind(),
+            Ok(lpm_lockfile::Source::Registry { .. })
+        ) {
+            continue;
+        }
+        if package.integrity.as_deref().is_none_or(str::is_empty) {
+            saw_unprobed_registry = true;
+            continue;
+        }
+        eligible.push(package);
+        if top[..top_len].iter().flatten().any(|existing| {
+            existing.name == package.name
+                && existing.version == package.version
+                && existing.source == package.source
+                && existing.integrity == package.integrity
+        }) {
+            continue;
+        }
+        if top_len < TOP_PROBE_LIMIT {
+            top[top_len] = Some(package);
+            top_len += 1;
+            top[..top_len].sort_by(|left, right| {
+                super::fetch_schedule_order(
+                    left.expect("filled top slot"),
+                    right.expect("filled top slot"),
+                )
+            });
+        } else if let Some(worst) = top[TOP_PROBE_LIMIT - 1]
+            && super::fetch_schedule_order(package, worst) == std::cmp::Ordering::Less
+        {
+            top[TOP_PROBE_LIMIT - 1] = Some(package);
+            top.sort_by(|left, right| {
+                super::fetch_schedule_order(
+                    left.expect("filled top slot"),
+                    right.expect("filled top slot"),
+                )
+            });
+        }
+    }
+    if top_len == 0 {
+        return !saw_unprobed_registry;
+    }
+    let is_present = |package: &InstallPackage| {
+        package.integrity.as_deref().is_some_and(|integrity| {
+            let checked = store_v2.checked_pin(&package.name, &package.version, integrity);
+            store_v2
+                .paths()
+                .object_dir(checked.as_deref().unwrap_or(integrity))
+                .is_ok_and(|dir| dir.exists())
+        })
+    };
+    if !top[..top_len].iter().flatten().all(|pkg| is_present(pkg)) {
+        return false;
+    }
+    if eligible.len() > TOP_PROBE_LIMIT {
+        let step = (eligible.len() / SPREAD_PROBE_LIMIT).max(1);
+        for pkg in eligible.iter().step_by(step).take(SPREAD_PROBE_LIMIT) {
+            if !is_present(pkg) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_registry_package(name: &str, version: &str, integrity: Option<&str>) -> InstallPackage {
+        InstallPackage {
+            instance_id: Some(lpm_common::PackageInstanceId::derive(
+                name,
+                version,
+                "registry+https://registry.npmjs.org",
+                name,
+            )),
+            name: name.to_string(),
+            version: version.to_string(),
+            source: "registry+https://registry.npmjs.org".to_string(),
+            dependencies: Vec::new(),
+            dependency_targets: HashMap::new(),
+            aliases: HashMap::new(),
+            optional_dependencies: None,
+            is_direct: false,
+            root_link_names: None,
+            is_lpm: false,
+            optional: false,
+            integrity: integrity.map(str::to_string),
+            unpacked_size: None,
+            manifest_fingerprint: None,
+            registry_signatures: Vec::new(),
+            registry_published_at: None,
+            tarball_url: None,
+            metadata_checked_for_tarball: false,
+            peers: Vec::new(),
+            peer_targets: HashMap::new(),
+            platform: None,
+            node_engine: None,
+        }
+    }
+
+    #[test]
+    fn online_warm_probe_deduplicates_peer_instances_and_rejects_missing_integrity() {
+        let lpm_dir = tempfile::tempdir().unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(lpm_dir.path());
+        let store_v2 = lpm_store::v2::Store::from_lpm_root(&lpm_root);
+        let sri_a = lpm_common::integrity::Integrity::from_bytes(
+            lpm_common::integrity::HashAlgorithm::Sha512,
+            b"pkg-a",
+        )
+        .to_string();
+        let sri_b = lpm_common::integrity::Integrity::from_bytes(
+            lpm_common::integrity::HashAlgorithm::Sha512,
+            b"pkg-b",
+        )
+        .to_string();
+        std::fs::create_dir_all(store_v2.paths().object_dir(&sri_a).unwrap()).unwrap();
+
+        // Missing integrity on all registry packages must not be treated as warm.
+        let missing_integrity = vec![test_registry_package("a", "1.0.0", None)];
+        assert!(!top_registry_packages_present_in_store_v2(
+            &missing_integrity,
+            &store_v2
+        ));
+
+        // Three peer-duplicated instances of cached pkg-a must not hide uncached pkg-b.
+        let mut dup_a1 = test_registry_package("a", "1.0.0", Some(&sri_a));
+        dup_a1.is_direct = true;
+        let mut dup_a2 = dup_a1.clone();
+        dup_a2.instance_id = Some(lpm_common::PackageInstanceId::derive(
+            "a",
+            "1.0.0",
+            "registry+https://registry.npmjs.org",
+            "ctx-2",
+        ));
+        let mut dup_a3 = dup_a1.clone();
+        dup_a3.instance_id = Some(lpm_common::PackageInstanceId::derive(
+            "a",
+            "1.0.0",
+            "registry+https://registry.npmjs.org",
+            "ctx-3",
+        ));
+        let missing_b = test_registry_package("b", "1.0.0", Some(&sri_b));
+        assert!(!top_registry_packages_present_in_store_v2(
+            &[dup_a1.clone(), dup_a2.clone(), dup_a3.clone(), missing_b],
+            &store_v2
+        ));
+
+        // When every probed package exists in store_v2, the probe reports warm.
+        std::fs::create_dir_all(store_v2.paths().object_dir(&sri_b).unwrap()).unwrap();
+        let present_b = test_registry_package("b", "1.0.0", Some(&sri_b));
+        assert!(top_registry_packages_present_in_store_v2(
+            &[dup_a1, dup_a2, dup_a3, present_b],
+            &store_v2
+        ));
+    }
 }

@@ -1410,7 +1410,7 @@ fn check_recorded_install_state(
     // Read lockfile — empty string if missing (hash will mismatch → needs install)
     let lock_content = paths.lockfile.map_or_else(
         || crate::commands::install::workspace_lockfile::active_lockfile_content(project_dir),
-        |project| std::sync::Arc::from(project.lockfile.to_toml().unwrap_or_default()),
+        |project| std::sync::Arc::new(project.lockfile.to_toml().unwrap_or_default()),
     );
     // Local directory source manifests participate in freshness. Empty
     // bytes for projects without local-source deps preserve the common
@@ -3253,7 +3253,7 @@ mod tests {
         ])
     }
 
-    fn write_test_lockfile(project_dir: &Path) -> std::sync::Arc<str> {
+    fn write_test_lockfile(project_dir: &Path) -> std::sync::Arc<String> {
         lpm_lockfile::Lockfile::default()
             .write_all(&project_dir.join(lpm_lockfile::LOCKFILE_NAME))
             .unwrap();

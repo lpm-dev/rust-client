@@ -5,10 +5,18 @@
 //! bytes shares the first result instead of parsing again. Entries are keyed
 //! by exact length plus SHA-256 digest so raw multi-MB TOML text is not
 //! retained in memory after parsing, while edited files always parse afresh.
+//!
+//! Disk reads via [`Lockfile::read_shared`] also consult a weak-referenced
+//! `(file-stamp, libc-generation)` fast path when the file's modification and
+//! status-change timestamps are strictly older than a coarse-granularity racy
+//! window, avoiding redundant multi-MB file reads and SHA-256 passes on
+//! unchanged lockfiles without retaining extra parsed documents.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -53,11 +61,207 @@ pub fn parse_cache_stats() -> ParseCacheStats {
 }
 
 pub(crate) fn parse_shared(text: &str) -> Result<Arc<Lockfile>, LockfileError> {
-    GLOBAL.parse(
-        text,
-        crate::libc_verification::generation(),
-        Lockfile::parse_uncached,
-    )
+    parse_shared_with_generation(text, crate::libc_verification::generation())
+}
+
+pub(crate) fn parse_shared_with_generation(
+    text: &str,
+    libc_generation: u64,
+) -> Result<Arc<Lockfile>, LockfileError> {
+    GLOBAL.parse(text, libc_generation, Lockfile::parse_uncached)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    len: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(windows)]
+    stamp: lpm_common::WindowsFileStamp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PathCacheKey {
+    stamp: FileStamp,
+    libc_generation: u64,
+}
+
+struct PathEntry {
+    key: PathCacheKey,
+    lockfile: Weak<Lockfile>,
+}
+
+/// Racy-window guard for sub-second timestamps (ext4, APFS, NTFS).
+const STAT_CACHE_RACY_WINDOW_SUBSECOND_NANOS: u128 = 1_000_000_000;
+
+/// Racy-window guard when either timestamp has zero sub-second component,
+/// covering 1-second (ext2/ext3/HFS+/NFSv3) and 2-second (FAT/exFAT) filesystems.
+const STAT_CACHE_RACY_WINDOW_COARSE_NANOS: u128 = 2_100_000_000;
+
+fn is_timestamp_past_racy_window(mtime_nanos: u128, ctime_nanos: u128, now_nanos: u128) -> bool {
+    let window =
+        if mtime_nanos.is_multiple_of(1_000_000_000) || ctime_nanos.is_multiple_of(1_000_000_000) {
+            STAT_CACHE_RACY_WINDOW_COARSE_NANOS
+        } else {
+            STAT_CACHE_RACY_WINDOW_SUBSECOND_NANOS
+        };
+    mtime_nanos.saturating_add(window) <= now_nanos
+        && ctime_nanos.saturating_add(window) <= now_nanos
+}
+
+#[cfg(unix)]
+fn unix_timestamp_nanos(sec: i64, nsec: i64) -> Option<u128> {
+    let sec = u128::try_from(sec).ok()?;
+    let nsec = u128::try_from(nsec).ok()?;
+    sec.checked_mul(1_000_000_000)?.checked_add(nsec)
+}
+
+#[cfg(unix)]
+fn safe_file_stamp_from_metadata_at(
+    metadata: &std::fs::Metadata,
+    now_nanos: u128,
+) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if !metadata.is_file() || metadata.len() > crate::TOML_LOCKFILE_SIZE_CAP_BYTES {
+        return None;
+    }
+    let mtime_nanos = unix_timestamp_nanos(metadata.mtime(), metadata.mtime_nsec())?;
+    let ctime_nanos = unix_timestamp_nanos(metadata.ctime(), metadata.ctime_nsec())?;
+    if !is_timestamp_past_racy_window(mtime_nanos, ctime_nanos, now_nanos) {
+        return None;
+    }
+    Some(FileStamp {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        len: metadata.len(),
+        mtime_sec: metadata.mtime(),
+        mtime_nsec: metadata.mtime_nsec(),
+        ctime_sec: metadata.ctime(),
+        ctime_nsec: metadata.ctime_nsec(),
+    })
+}
+
+#[cfg(unix)]
+fn safe_file_stamp_from_metadata(metadata: &std::fs::Metadata) -> Option<FileStamp> {
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    safe_file_stamp_from_metadata_at(metadata, now_nanos)
+}
+
+#[cfg(unix)]
+fn safe_file_stamp_from_path(path: &Path) -> Option<FileStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    safe_file_stamp_from_metadata(&metadata)
+}
+
+#[cfg(windows)]
+fn safe_file_stamp_from_path(path: &Path) -> Option<FileStamp> {
+    let stamp = lpm_common::windows_regular_file_stamp_from_path(path)?;
+    if stamp.len > crate::TOML_LOCKFILE_SIZE_CAP_BYTES {
+        return None;
+    }
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    if !is_timestamp_past_racy_window(
+        u128::from(stamp.mtime_ns),
+        u128::from(stamp.ctime_ns),
+        now_nanos,
+    ) {
+        return None;
+    }
+    Some(FileStamp { stamp })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn safe_file_stamp_from_path(_path: &Path) -> Option<FileStamp> {
+    None
+}
+
+pub(crate) enum PathLookup {
+    Hit(Arc<Lockfile>),
+    Miss(Option<FileStamp>),
+}
+
+pub(crate) fn lookup_path_shared_or_stamp(path: &Path, libc_generation: u64) -> PathLookup {
+    let Some(stamp) = safe_file_stamp_from_path(path) else {
+        return PathLookup::Miss(None);
+    };
+    let key = PathCacheKey {
+        stamp,
+        libc_generation,
+    };
+    if let Some(lockfile) = GLOBAL.lookup_path(key) {
+        GLOBAL.reuses.fetch_add(1, Ordering::Relaxed);
+        return PathLookup::Hit(lockfile);
+    }
+    PathLookup::Miss(Some(stamp))
+}
+
+#[cfg(unix)]
+pub(crate) fn record_path_shared_with_metadata(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    content_len: usize,
+    libc_generation: u64,
+    lockfile: &Arc<Lockfile>,
+) {
+    if content_len as u64 != metadata.len()
+        || crate::libc_verification::generation() != libc_generation
+    {
+        return;
+    }
+    let (Some(pre_stamp), Some(post_stamp)) = (
+        safe_file_stamp_from_metadata(metadata),
+        safe_file_stamp_from_path(path),
+    ) else {
+        return;
+    };
+    if pre_stamp != post_stamp {
+        return;
+    }
+    let key = PathCacheKey {
+        stamp: post_stamp,
+        libc_generation,
+    };
+    GLOBAL.insert_path(key, lockfile);
+}
+
+#[cfg(not(unix))]
+pub(crate) fn record_path_shared_from_path(
+    path: &Path,
+    before: Option<FileStamp>,
+    libc_generation: u64,
+    lockfile: &Arc<Lockfile>,
+) {
+    if crate::libc_verification::generation() != libc_generation {
+        return;
+    }
+    let (Some(before), Some(after)) = (before, safe_file_stamp_from_path(path)) else {
+        return;
+    };
+    if before == after {
+        let key = PathCacheKey {
+            stamp: after,
+            libc_generation,
+        };
+        GLOBAL.insert_path(key, lockfile);
+    }
 }
 
 struct Entry {
@@ -113,6 +317,7 @@ impl Drop for InFlightGuard<'_> {
 struct ParseCache {
     /// Most recently used first.
     entries: Mutex<Vec<Entry>>,
+    path_entries: Mutex<Vec<PathEntry>>,
     in_flight: Mutex<Option<HashMap<CacheKey, Arc<InFlightParse>>>>,
     parses: AtomicU64,
     reuses: AtomicU64,
@@ -122,6 +327,7 @@ impl ParseCache {
     const fn new() -> Self {
         Self {
             entries: Mutex::new(Vec::new()),
+            path_entries: Mutex::new(Vec::new()),
             in_flight: Mutex::new(None),
             parses: AtomicU64::new(0),
             reuses: AtomicU64::new(0),
@@ -238,6 +444,34 @@ impl ParseCache {
             Entry {
                 key,
                 lockfile: Arc::clone(lockfile),
+            },
+        );
+        entries.truncate(CAPACITY);
+    }
+
+    fn lookup_path(&self, key: PathCacheKey) -> Option<Arc<Lockfile>> {
+        let mut entries = self
+            .path_entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let index = entries.iter().position(|entry| entry.key == key)?;
+        let entry = entries.remove(index);
+        let lockfile = entry.lockfile.upgrade()?;
+        entries.insert(0, entry);
+        Some(lockfile)
+    }
+
+    fn insert_path(&self, key: PathCacheKey, lockfile: &Arc<Lockfile>) {
+        let mut entries = self
+            .path_entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|entry| entry.lockfile.strong_count() > 0 && entry.key != key);
+        entries.insert(
+            0,
+            PathEntry {
+                key,
+                lockfile: Arc::downgrade(lockfile),
             },
         );
         entries.truncate(CAPACITY);
@@ -485,5 +719,121 @@ mod tests {
 
         let valid = lockfile_text("3.0.0");
         assert!(cache.parse(&valid, 0, Lockfile::parse_uncached).is_ok());
+    }
+
+    #[test]
+    fn racy_window_requires_over_two_seconds_for_coarse_timestamps_and_one_second_for_subsecond() {
+        let sec = 1_000_000_000u128;
+        // Whole-second timestamps (nsec == 0): 300ms and 2.0s are still racy; 2.1s is safe.
+        assert!(!is_timestamp_past_racy_window(
+            10 * sec,
+            10 * sec,
+            10 * sec + 300_000_000
+        ));
+        assert!(!is_timestamp_past_racy_window(10 * sec, 10 * sec, 12 * sec));
+        assert!(is_timestamp_past_racy_window(
+            10 * sec,
+            10 * sec,
+            12 * sec + 100_000_000
+        ));
+        // Mixed: one coarse timestamp triggers the coarse window.
+        assert!(!is_timestamp_past_racy_window(
+            10 * sec + 123,
+            10 * sec,
+            11 * sec + 500_000_000
+        ));
+        // Sub-second timestamps: 999ms is racy; 1.0s is safe.
+        assert!(!is_timestamp_past_racy_window(
+            10 * sec + 5,
+            10 * sec + 5,
+            10 * sec + 999_999_999
+        ));
+        assert!(is_timestamp_past_racy_window(
+            10 * sec + 5,
+            10 * sec + 5,
+            11 * sec + 5
+        ));
+    }
+
+    #[test]
+    fn freshly_written_lockfile_bypasses_stat_cache_until_past_racy_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lpm.lock");
+        let first_text = lockfile_text("1.0.0");
+        let second_text = lockfile_text("2.0.0");
+        assert_eq!(first_text.len(), second_text.len());
+        std::fs::write(&path, &first_text).unwrap();
+
+        let first = Lockfile::read_shared(&path).unwrap();
+        assert_eq!(first.packages[0].version, "1.0.0");
+
+        // Same-length immediate in-place overwrite must never return a stale stat-cached copy.
+        std::fs::write(&path, &second_text).unwrap();
+        let second = Lockfile::read_shared(&path).unwrap();
+        assert_eq!(second.packages[0].version, "2.0.0");
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_cache_respects_libc_generation_and_weak_eviction_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lpm.lock");
+        let text_a = lockfile_text("4.0.0");
+        std::fs::write(&path, &text_a).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let now_far_future = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            + 10_000_000_000;
+        let stamp = safe_file_stamp_from_metadata_at(&metadata, now_far_future)
+            .expect("aged stamp should be cacheable");
+
+        let cache = ParseCache::new();
+        let parsed = cache.parse(&text_a, 7, Lockfile::parse_uncached).unwrap();
+        let key_g7 = PathCacheKey {
+            stamp,
+            libc_generation: 7,
+        };
+        let key_g8 = PathCacheKey {
+            stamp,
+            libc_generation: 8,
+        };
+        cache.insert_path(key_g7, &parsed);
+        assert!(Arc::ptr_eq(&cache.lookup_path(key_g7).unwrap(), &parsed));
+        assert!(
+            cache.lookup_path(key_g8).is_none(),
+            "advancing libc_generation must invalidate path cache entries"
+        );
+
+        // Evicting from the strong content cache must allow the Weak path entry to drop.
+        let weak = Arc::downgrade(&parsed);
+        drop(parsed);
+        for version in ["5.0.0", "6.0.0", "7.0.0", "8.0.0"] {
+            cache
+                .parse(&lockfile_text(version), 7, Lockfile::parse_uncached)
+                .unwrap();
+        }
+        assert!(
+            weak.upgrade().is_none(),
+            "path cache must not retain strong references past content cache eviction"
+        );
+        assert!(cache.lookup_path(key_g7).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_shared_does_not_cache_parse_errors_and_follows_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.lock");
+        let link = dir.path().join("lpm.lock");
+        std::fs::write(&target, "not valid toml = [[[").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(Lockfile::read_shared(&link).is_err());
+        std::fs::write(&target, lockfile_text("9.0.0")).unwrap();
+        let ok = Lockfile::read_shared(&link).unwrap();
+        assert_eq!(ok.packages[0].version, "9.0.0");
     }
 }

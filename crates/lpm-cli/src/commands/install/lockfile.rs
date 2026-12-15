@@ -2935,31 +2935,51 @@ pub(super) fn package_platform_compatible(package: &InstallPackage) -> bool {
         .is_none_or(lpm_resolver::is_platform_compatible)
 }
 
-pub(super) struct PackageTraversalIndex {
+pub(super) struct PackageTraversalIndex<'a> {
     by_instance: HashMap<lpm_common::PackageInstanceId, usize>,
-    registry_by_coordinate: HashMap<String, usize>,
+    registry_by_coordinate: HashMap<(&'a str, &'a str), usize>,
     source_by_wrapper: HashMap<String, usize>,
 }
 
-impl PackageTraversalIndex {
-    pub(super) fn new(packages: &[InstallPackage]) -> Self {
+fn packages_need_fallback_edge_index(packages: &[InstallPackage]) -> bool {
+    packages.iter().any(|package| {
+        package
+            .dependencies
+            .iter()
+            .any(|(local_name, _)| !package.dependency_targets.contains_key(local_name))
+            || package
+                .peers
+                .iter()
+                .any(|peer| !package.peer_targets.contains_key(&peer.local_name))
+    })
+}
+
+impl<'a> PackageTraversalIndex<'a> {
+    pub(super) fn new(packages: &'a [InstallPackage]) -> Self {
         let mut by_instance = HashMap::with_capacity(packages.len());
-        let mut registry_by_coordinate = HashMap::with_capacity(packages.len());
-        let mut source_by_wrapper = HashMap::with_capacity(packages.len());
+        let needs_fallback = packages_need_fallback_edge_index(packages);
+        let mut registry_by_coordinate = if needs_fallback {
+            HashMap::with_capacity(packages.len())
+        } else {
+            HashMap::new()
+        };
+        let mut source_by_wrapper = HashMap::new();
         for (index, package) in packages.iter().enumerate() {
             if let Some(instance_id) = package.instance_id {
                 by_instance.insert(instance_id, index);
             }
-            if matches!(
-                package.source_kind(),
-                Ok(lpm_lockfile::Source::Registry { .. })
-            ) {
-                registry_by_coordinate
-                    .entry(link_target_lookup_key(&package.name, &package.version))
-                    .or_insert(index);
-            }
-            if let Some(wrapper_id) = package.wrapper_id_for_source() {
-                source_by_wrapper.entry(wrapper_id).or_insert(index);
+            if needs_fallback {
+                if matches!(
+                    package.source_kind(),
+                    Ok(lpm_lockfile::Source::Registry { .. })
+                ) {
+                    registry_by_coordinate
+                        .entry((package.name.as_str(), package.version.as_str()))
+                        .or_insert(index);
+                }
+                if let Some(wrapper_id) = package.wrapper_id_for_source() {
+                    source_by_wrapper.entry(wrapper_id).or_insert(index);
+                }
             }
         }
         Self {
@@ -2984,10 +3004,7 @@ impl PackageTraversalIndex {
             .map_or(local_name, String::as_str);
         self.source_by_wrapper
             .get(version)
-            .or_else(|| {
-                self.registry_by_coordinate
-                    .get(&link_target_lookup_key(target, version))
-            })
+            .or_else(|| self.registry_by_coordinate.get(&(target, version)))
             .copied()
     }
 
@@ -3003,10 +3020,8 @@ impl PackageTraversalIndex {
             .as_ref()
             .and_then(|wrapper_id| self.source_by_wrapper.get(wrapper_id))
             .or_else(|| {
-                self.registry_by_coordinate.get(&link_target_lookup_key(
-                    &peer.target_name,
-                    &peer.target_version,
-                ))
+                self.registry_by_coordinate
+                    .get(&(peer.target_name.as_str(), peer.target_version.as_str()))
             })
             .copied()
     }
@@ -3365,35 +3380,59 @@ pub(super) fn leave_linked_members_bare(
 /// Keep the packages `retained` marks, with no edge to a package it drops.
 pub(super) fn retain_packages(packages: &mut Vec<InstallPackage>, retained: &[bool]) {
     let kept_count = retained.iter().filter(|kept| **kept).count();
+    let needs_fallback = packages
+        .iter()
+        .zip(retained)
+        .filter(|(_, kept)| **kept)
+        .any(|(package, _)| {
+            package
+                .dependencies
+                .iter()
+                .any(|(local_name, _)| !package.dependency_targets.contains_key(local_name))
+                || package
+                    .peers
+                    .iter()
+                    .any(|peer| !package.peer_targets.contains_key(&peer.local_name))
+        });
     let mut retained_instances = HashSet::with_capacity(kept_count);
-    let mut retained_registry_keys = HashSet::with_capacity(kept_count);
-    let mut retained_source_ids = HashSet::with_capacity(kept_count);
+    let mut retained_registry_keys = if needs_fallback {
+        HashSet::with_capacity(kept_count)
+    } else {
+        HashSet::new()
+    };
+    let mut retained_source_ids = HashSet::new();
     for (package, _) in packages.iter().zip(retained).filter(|(_, kept)| **kept) {
         if let Some(instance_id) = package.instance_id {
             retained_instances.insert(instance_id);
         }
-        if matches!(
-            package.source_kind(),
-            Ok(lpm_lockfile::Source::Registry { .. })
-        ) {
-            retained_registry_keys.insert(link_target_lookup_key(&package.name, &package.version));
-        }
-        if let Some(source_id) = package.wrapper_id_for_source() {
-            retained_source_ids.insert(source_id);
+        if needs_fallback {
+            if matches!(
+                package.source_kind(),
+                Ok(lpm_lockfile::Source::Registry { .. })
+            ) {
+                retained_registry_keys
+                    .insert(link_target_lookup_key(&package.name, &package.version));
+            }
+            if let Some(source_id) = package.wrapper_id_for_source() {
+                retained_source_ids.insert(source_id);
+            }
         }
     }
 
-    let mut kept = Vec::with_capacity(kept_count);
-    for (mut package, _) in packages.drain(..).zip(retained).filter(|(_, kept)| **kept) {
+    let mut idx = 0usize;
+    packages.retain(|_| {
+        let keep = retained.get(idx).copied().unwrap_or(false);
+        idx += 1;
+        keep
+    });
+    for package in packages.iter_mut() {
         retain_reachable_edges(
-            &mut package,
+            package,
             &retained_instances,
             &retained_registry_keys,
             &retained_source_ids,
         );
-        kept.push(package);
     }
-    *packages = kept;
 }
 
 #[cfg(test)]

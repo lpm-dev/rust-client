@@ -21,88 +21,29 @@ pub struct KeyMap {
     by_instance: HashMap<PackageInstanceId, Arc<GraphKey>>,
 }
 
-struct GraphKeyCacheInput {
-    name: Box<str>,
-    version: Box<str>,
-    platform: PlatformTuple,
-    dependencies: Box<[LinkDependency]>,
-    aliases: Box<[(Box<str>, Box<str>)]>,
-    peers: Box<[lpm_common::PeerEdge]>,
-    wrapper_id: Option<Box<str>>,
-    patch_fingerprint: Option<Box<str>>,
-}
-
-impl GraphKeyCacheInput {
-    fn from_target(target: &V2Target, platform: &PlatformTuple) -> Self {
-        let link_target = &target.target;
-        let mut aliases: Vec<(Box<str>, Box<str>)> = link_target
-            .aliases
-            .iter()
-            .map(|(k, v)| (k.as_str().into(), v.as_str().into()))
-            .collect();
-        aliases.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        Self {
-            name: link_target.name.as_str().into(),
-            version: link_target.version.as_str().into(),
-            platform: platform.clone(),
-            dependencies: link_target.dependencies.clone().into_boxed_slice(),
-            aliases: aliases.into_boxed_slice(),
-            peers: link_target.peers.clone().into_boxed_slice(),
-            wrapper_id: link_target.wrapper_id.as_deref().map(Into::into),
-            patch_fingerprint: link_target.patch_fingerprint.as_deref().map(Into::into),
-        }
-    }
-
-    fn matches(&self, target: &V2Target, platform: &PlatformTuple) -> bool {
-        let link_target = &target.target;
-        self.name.as_ref() == link_target.name.as_str()
-            && self.version.as_ref() == link_target.version.as_str()
-            && &self.platform == platform
-            && self.dependencies.as_ref() == link_target.dependencies.as_slice()
-            && self.aliases.len() == link_target.aliases.len()
-            && self.aliases.iter().all(|(k, v)| {
-                link_target.aliases.get(k.as_ref()).map(String::as_str) == Some(v.as_ref())
-            })
-            && self.peers.len() == link_target.peers.len()
-            && self
-                .peers
-                .iter()
-                .zip(&link_target.peers)
-                .all(|(cached, peer)| cached.links_same_provider(peer))
-            && self.wrapper_id.as_deref() == link_target.wrapper_id.as_deref()
-            && self.patch_fingerprint.as_deref() == link_target.patch_fingerprint.as_deref()
-    }
-}
-
-struct CachedOwnDigest {
-    input: GraphKeyCacheInput,
-    own: [u8; 32],
-}
-
 #[derive(Clone, Eq, Hash, PartialEq)]
-enum EncodedSource {
+enum EncodedSource<'a> {
     Parsed { alg: u8, len: u8, hash: [u8; 64] },
-    Raw(Box<str>),
+    Raw(&'a str),
 }
 
-impl EncodedSource {
-    fn from_sri(source_sri: &str) -> Self {
-        match lpm_common::integrity::Integrity::parse(source_sri) {
-            Ok(integrity) if integrity.hash.len() <= 64 => {
-                let mut hash = [0u8; 64];
-                hash[..integrity.hash.len()].copy_from_slice(&integrity.hash);
-                let alg = match integrity.algorithm {
+impl<'a> EncodedSource<'a> {
+    fn from_sri(source_sri: &'a str) -> Self {
+        let mut hash = [0u8; 64];
+        match lpm_common::integrity::Integrity::decode_into(source_sri, &mut hash) {
+            Some((algorithm, len)) => {
+                let alg = match algorithm {
                     lpm_common::integrity::HashAlgorithm::Sha1 => 1,
                     lpm_common::integrity::HashAlgorithm::Sha256 => 2,
                     lpm_common::integrity::HashAlgorithm::Sha512 => 3,
                 };
                 Self::Parsed {
                     alg,
-                    len: integrity.hash.len() as u8,
+                    len: len as u8,
                     hash,
                 }
             }
-            _ => Self::Raw(source_sri.into()),
+            None => Self::Raw(source_sri),
         }
     }
 
@@ -121,13 +62,8 @@ impl EncodedSource {
     }
 }
 
-type LeafDigestKey = ([u8; 32], EncodedSource);
-
 #[derive(Default)]
 struct CachedKeys {
-    own_digests: HashMap<u64, Vec<CachedOwnDigest>>,
-    encoded_sources: HashMap<Box<str>, EncodedSource>,
-    leaf_digests: HashMap<LeafDigestKey, [u8; 32]>,
     by_digest: HashMap<[u8; 32], Arc<GraphKey>>,
 }
 
@@ -143,128 +79,25 @@ impl GraphKeyCache {
         platform: &PlatformTuple,
         linker_tag: LinkerModeTag,
     ) -> Vec<Arc<GraphKey>> {
-        let fingerprints: Vec<u64> = targets
-            .iter()
-            .map(|target| graph_key_input_fingerprint(target, platform))
-            .collect();
-        let mut precomputed_leaves: Vec<Option<[u8; 32]>> = vec![None; targets.len()];
-        let (mut own_digests, mut encoded_sources): (
-            Vec<Option<[u8; 32]>>,
-            Vec<Option<EncodedSource>>,
-        ) = {
-            let entries = self.lock();
-            let own: Vec<Option<[u8; 32]>> = targets
-                .iter()
-                .zip(fingerprints.iter().copied())
-                .map(|(target, fingerprint)| {
-                    entries.own_digests.get(&fingerprint).and_then(|bucket| {
-                        bucket
-                            .iter()
-                            .find(|cached| cached.input.matches(target, platform))
-                            .map(|cached| cached.own)
-                    })
-                })
-                .collect();
-            let sources: Vec<Option<EncodedSource>> = targets
-                .iter()
-                .map(|target| {
-                    entries
-                        .encoded_sources
-                        .get(target.source_sri.as_str())
-                        .cloned()
-                })
-                .collect();
-            for index in 0..targets.len() {
-                if targets[index].dependency_targets.is_empty()
-                    && targets[index].peer_targets.is_empty()
-                    && let (Some(own), Some(source)) = (own[index], sources[index].as_ref())
-                {
-                    let key = (own, source.clone());
-                    if let Some(&digest) = entries.leaf_digests.get(&key) {
-                        precomputed_leaves[index] = Some(digest);
-                    }
-                }
-            }
-            (own, sources)
-        };
-        let mut own_misses: Vec<(u64, CachedOwnDigest)> = Vec::new();
         let mut borrowed_deps_scratch: Vec<(&str, &str)> = Vec::new();
-        for ((slot, target), fingerprint) in
-            own_digests.iter_mut().zip(targets.iter()).zip(fingerprints)
-        {
-            if slot.is_none() {
-                let own = own_digest_with_scratch(
-                    target,
-                    platform,
-                    linker_tag,
-                    &mut borrowed_deps_scratch,
-                );
-                *slot = Some(own);
-                own_misses.push((
-                    fingerprint,
-                    CachedOwnDigest {
-                        input: GraphKeyCacheInput::from_target(target, platform),
-                        own,
-                    },
-                ));
-            }
-        }
-        let mut source_misses: Vec<(Box<str>, EncodedSource)> = Vec::new();
-        for (slot, target) in encoded_sources.iter_mut().zip(targets.iter()) {
-            if slot.is_none() {
-                let encoded = EncodedSource::from_sri(&target.source_sri);
-                *slot = Some(encoded.clone());
-                source_misses.push((target.source_sri.as_str().into(), encoded));
-            }
-        }
-        let own_digests: Vec<[u8; 32]> = own_digests
-            .into_iter()
-            .map(|slot| slot.expect("every target digest is computed"))
-            .collect();
-        let encoded_sources: Vec<EncodedSource> = encoded_sources
-            .into_iter()
-            .map(|slot| slot.expect("every target source is encoded"))
-            .collect();
-
-        // Only re-acquire the cache lock here when misses need recording or a
-        // newly-computed leaf might still hit an existing cached leaf digest.
-        if !own_misses.is_empty() || !source_misses.is_empty() {
-            let mut entries = self.lock();
-            for (fingerprint, item) in own_misses {
-                let bucket = entries.own_digests.entry(fingerprint).or_default();
-                if !bucket.iter().any(|existing| existing.own == item.own) {
-                    bucket.push(item);
-                }
-            }
-            for (raw_sri, encoded) in source_misses {
-                entries.encoded_sources.entry(raw_sri).or_insert(encoded);
-            }
-            for index in 0..targets.len() {
-                if precomputed_leaves[index].is_none()
-                    && targets[index].dependency_targets.is_empty()
-                    && targets[index].peer_targets.is_empty()
-                {
-                    let key = (own_digests[index], encoded_sources[index].clone());
-                    if let Some(&digest) = entries.leaf_digests.get(&key) {
-                        precomputed_leaves[index] = Some(digest);
-                    }
-                }
-            }
+        let mut own_digests: Vec<[u8; 32]> = Vec::with_capacity(targets.len());
+        let mut encoded_sources: Vec<EncodedSource<'_>> = Vec::with_capacity(targets.len());
+        for target in targets {
+            own_digests.push(own_digest_with_scratch(
+                target,
+                platform,
+                linker_tag,
+                &mut borrowed_deps_scratch,
+            ));
+            encoded_sources.push(EncodedSource::from_sri(&target.source_sri));
         }
 
         // Workspace members derive their keys at once, so the walk over the
         // graph stays outside the lock.
-        let mut new_leaves: Vec<(LeafDigestKey, [u8; 32])> = Vec::new();
-        let digests = linked_digests_with_sources(
-            targets,
-            &own_digests,
-            &encoded_sources,
-            Some(&precomputed_leaves),
-            Some(&mut new_leaves),
-        );
+        let digests = linked_digests_with_sources(targets, &own_digests, &encoded_sources);
         let mut entries = self.lock();
-        for (leaf_key, digest) in new_leaves {
-            entries.leaf_digests.entry(leaf_key).or_insert(digest);
+        if entries.by_digest.is_empty() {
+            entries.by_digest.reserve(targets.len());
         }
         targets
             .iter()
@@ -288,68 +121,8 @@ impl GraphKeyCache {
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.lock().own_digests.values().map(Vec::len).sum()
+        self.lock().by_digest.len()
     }
-}
-
-fn fingerprint_bytes(fingerprint: &mut u64, bytes: &[u8]) {
-    *fingerprint ^= bytes.len() as u64;
-    *fingerprint = fingerprint.wrapping_mul(0x100000001b3);
-    for byte in bytes {
-        *fingerprint ^= u64::from(*byte);
-        *fingerprint = fingerprint.wrapping_mul(0x100000001b3);
-    }
-}
-
-fn fingerprint_optional(fingerprint: &mut u64, value: Option<&str>) {
-    match value {
-        Some(value) => {
-            fingerprint_bytes(fingerprint, b"1");
-            fingerprint_bytes(fingerprint, value.as_bytes());
-        }
-        None => fingerprint_bytes(fingerprint, b"0"),
-    }
-}
-
-fn graph_key_input_fingerprint(target: &V2Target, platform: &PlatformTuple) -> u64 {
-    let link_target = &target.target;
-    let mut fingerprint = 0xcbf29ce484222325u64;
-    for value in [
-        link_target.name.as_str(),
-        link_target.version.as_str(),
-        platform.os.as_str(),
-        platform.cpu.as_str(),
-    ] {
-        fingerprint_bytes(&mut fingerprint, value.as_bytes());
-    }
-    fingerprint_optional(&mut fingerprint, platform.libc.as_deref());
-    for dependency in &link_target.dependencies {
-        for value in [
-            dependency.local.as_str(),
-            dependency.target_name.as_str(),
-            dependency.target_version.as_str(),
-        ] {
-            fingerprint_bytes(&mut fingerprint, value.as_bytes());
-        }
-        fingerprint_optional(&mut fingerprint, dependency.target_wrapper_id.as_deref());
-    }
-    let mut aliases_fingerprint = 0u64;
-    for (local, canonical) in &link_target.aliases {
-        let mut entry_fingerprint = 0xcbf29ce484222325u64;
-        fingerprint_bytes(&mut entry_fingerprint, local.as_bytes());
-        fingerprint_bytes(&mut entry_fingerprint, canonical.as_bytes());
-        aliases_fingerprint ^= entry_fingerprint;
-    }
-    fingerprint_bytes(&mut fingerprint, &aliases_fingerprint.to_le_bytes());
-    for peer in &link_target.peers {
-        fingerprint_bytes(&mut fingerprint, peer.local_name.as_bytes());
-        fingerprint_bytes(&mut fingerprint, peer.target_name.as_bytes());
-        fingerprint_bytes(&mut fingerprint, peer.target_version.as_bytes());
-        fingerprint_optional(&mut fingerprint, peer.target_wrapper_id.as_deref());
-    }
-    fingerprint_optional(&mut fingerprint, link_target.wrapper_id.as_deref());
-    fingerprint_optional(&mut fingerprint, link_target.patch_fingerprint.as_deref());
-    fingerprint
 }
 
 fn own_digest_with_scratch<'a>(
@@ -412,19 +185,17 @@ fn graph_key(target: &V2Target, digest: [u8; 32]) -> Arc<GraphKey> {
 /// itself. A target on no cycle leaves its instance id out, which lets two
 /// instances of the same materialization keep one entry.
 fn linked_digests(targets: &[Arc<V2Target>], own_digests: &[[u8; 32]]) -> Vec<[u8; 32]> {
-    let encoded_sources: Vec<EncodedSource> = targets
+    let encoded_sources: Vec<EncodedSource<'_>> = targets
         .iter()
         .map(|target| EncodedSource::from_sri(&target.source_sri))
         .collect();
-    linked_digests_with_sources(targets, own_digests, &encoded_sources, None, None)
+    linked_digests_with_sources(targets, own_digests, &encoded_sources)
 }
 
 fn linked_digests_with_sources(
     targets: &[Arc<V2Target>],
     own_digests: &[[u8; 32]],
-    encoded_sources: &[EncodedSource],
-    precomputed_leaves: Option<&[Option<[u8; 32]>]>,
-    mut new_leaves: Option<&mut Vec<(LeafDigestKey, [u8; 32])>>,
+    encoded_sources: &[EncodedSource<'_>],
 ) -> Vec<[u8; 32]> {
     const UNSEEN: usize = usize::MAX;
 
@@ -438,20 +209,12 @@ fn linked_digests_with_sources(
     let mut remaining_non_leaves = 0usize;
     for index in 0..targets.len() {
         if targets[index].dependency_targets.is_empty() && targets[index].peer_targets.is_empty() {
-            let digest = if let Some(cached) = precomputed_leaves.and_then(|leaves| leaves[index]) {
-                cached
-            } else {
-                let mut hasher = Sha256::new();
-                hasher.update(b"lpm-link-closure-v2\0");
-                hasher.update([0]);
-                encoded_sources[index].hash_into(&mut hasher);
-                let closure: [u8; 32] = hasher.finalize().into();
-                let digest = GraphKey::linked_digest(&own_digests[index], &closure);
-                if let Some(record) = new_leaves.as_deref_mut() {
-                    record.push(((own_digests[index], encoded_sources[index].clone()), digest));
-                }
-                digest
-            };
+            let mut hasher = Sha256::new();
+            hasher.update(b"lpm-link-closure-v2\0");
+            hasher.update([0]);
+            encoded_sources[index].hash_into(&mut hasher);
+            let closure: [u8; 32] = hasher.finalize().into();
+            let digest = GraphKey::linked_digest(&own_digests[index], &closure);
             discovered[index] = 0;
             completed[index] = true;
             digests[index] = digest;
@@ -903,9 +666,15 @@ mod tests {
             &platform,
             LinkerModeTag::Isolated,
         );
+        let cap_after_first = cache.lock().by_digest.capacity();
         cache.derive_many(&[Arc::new(target)], &platform, LinkerModeTag::Isolated);
 
         assert_eq!(cache.len(), 1);
+        assert_eq!(
+            cache.lock().by_digest.capacity(),
+            cap_after_first,
+            "fully cached second derivation must not grow by_digest capacity"
+        );
     }
 
     #[test]
@@ -918,14 +687,14 @@ mod tests {
             edge.optional = true;
         }
 
-        assert!(
-            GraphKeyCacheInput::from_target(&required, &platform).matches(&optional, &platform),
-            "an optional edge links the same provider, so the cached derivation applies"
-        );
         let keys = [required, optional].map(|target| {
             cache.derive_many(&[Arc::new(target)], &platform, LinkerModeTag::Isolated)
         });
         assert_eq!(keys[0], keys[1]);
+        assert!(
+            Arc::ptr_eq(&keys[0][0], &keys[1][0]),
+            "an optional edge links the same provider, so the cached GraphKey Arc is shared"
+        );
         assert_eq!(cache.len(), 1);
     }
 

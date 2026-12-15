@@ -29,6 +29,12 @@ pub fn link_packages(
     // independently (stale cleanup up front, per-pkg link as each tarball
     // lands, finalize once everything is materialized). The single-shot
     // path still calls them serially so existing callers are unaffected.
+    debug_assert!(
+        packages
+            .iter()
+            .all(|pkg| !pkg.store_path.as_os_str().is_empty()),
+        "v1 isolated linker requires non-empty store_path on every LinkTarget"
+    );
     cleanup_stale_entries(project_dir, packages)?;
 
     // Stage 1 + Stage 2 per package, in a parallel pass. `link_one_package`
