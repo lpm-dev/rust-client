@@ -114,16 +114,35 @@ pub fn fallback_copies(path: &str) -> bool {
 /// copying it as source.
 const AUTHORED_SKILLS_DIR: &str = "lpm-skills";
 
+/// `path` with `/` between folders, as a source package path reads on every
+/// OS: Windows reads `\` as a separator. Borrows `path` when it has none.
+pub fn with_forward_slashes(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.contains('\\') {
+        std::borrow::Cow::Owned(path.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
+/// Whether `path` starts with a Windows drive, such as `C:`.
+pub fn starts_with_drive(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 /// Where `lpm add` puts a file a rule's `src` selected, relative to the
 /// install directory: under `dest` without the pattern's folder for a
 /// pattern, inside `dest` for one ending in `/`, at `dest` otherwise, and
-/// at the file's own path without a `dest`.
+/// at the file's own path without a `dest`. A `\` in any of them separates
+/// folders, as Windows reads it, so the result uses `/` on every OS.
 pub fn destination(selector: &str, dest: Option<&str>, source: &str) -> String {
     let Some(dest) = dest else {
-        return source.to_string();
+        return with_forward_slashes(source).into_owned();
     };
-    let selector = selector.replace('\\', "/");
+    let dest = with_forward_slashes(dest);
+    let selector = with_forward_slashes(selector);
     if selector.contains('*') {
+        let source = with_forward_slashes(source);
         let base = selector
             .split('/')
             .take_while(|part| !part.contains('*'))
@@ -132,13 +151,14 @@ pub fn destination(selector: &str, dest: Option<&str>, source: &str) -> String {
         let rest = source
             .strip_prefix(&base)
             .and_then(|rest| rest.strip_prefix('/'))
-            .unwrap_or(source);
+            .unwrap_or(&source);
         format!("{}/{rest}", dest.trim_end_matches('/'))
     } else if dest.ends_with('/') {
-        let name = source.rsplit_once('/').map_or(source, |(_, name)| name);
+        let source = with_forward_slashes(source);
+        let name = source.rsplit_once('/').map_or(&*source, |(_, name)| name);
         format!("{dest}{name}")
     } else {
-        dest.to_string()
+        dest.into_owned()
     }
 }
 
@@ -229,5 +249,22 @@ mod tests {
             destination("src/*.ts", Some("lib/"), "src/a.ts"),
             "lib/a.ts"
         );
+    }
+
+    #[test]
+    fn destinations_read_a_backslash_as_a_folder_separator() {
+        assert_eq!(
+            destination("src/button.tsx", Some("ui\\button.tsx"), "src/button.tsx"),
+            "ui/button.tsx"
+        );
+        assert_eq!(
+            destination("src/index.ts", Some("lib\\"), "src/index.ts"),
+            "lib/index.ts"
+        );
+        assert_eq!(
+            destination("src\\ui\\**", Some("ui\\"), "src/ui/deep/c.tsx"),
+            "ui/deep/c.tsx"
+        );
+        assert_eq!(destination("src\\a.ts", None, "src\\a.ts"), "src/a.ts");
     }
 }

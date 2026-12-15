@@ -146,6 +146,21 @@ fn is_url_or_scheme(specifier: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
+/// The warning for entries left out of a source package because their
+/// names hold `\`, which `lpm add` reads as a folder separator.
+fn left_out_warning(package: &str, version: &str, left_out: &BTreeSet<PathBuf>) -> Option<String> {
+    let (names, those) = match left_out.len() {
+        0 => return None,
+        1 => ("name", "that entry"),
+        _ => ("names", "those entries"),
+    };
+    Some(format!(
+        "{package}@{version} has {} file or folder {names} with `\\`. `lpm add` reads `\\` \
+         as a folder separator, so it skipped {those}",
+        left_out.len()
+    ))
+}
+
 fn ensure_unique_destinations(files: &[(String, String)]) -> Result<(), LpmError> {
     let mut destinations = HashSet::with_capacity(files.len());
     for (_, destination) in files {
@@ -205,7 +220,7 @@ fn unportable_name_reason(name: &str) -> Option<String> {
 /// URL there: a URL's userinfo, query and fragment left out, and elsewhere a
 /// `user:password@` before a name and everything after a `?`, which no
 /// portable destination holds.
-fn destination_for_display(destination: &str) -> String {
+pub(super) fn destination_for_display(destination: &str) -> String {
     let redacted = lpm_http::redact_urls_in_text(destination);
     let (path, query) = match redacted.split_once('?') {
         Some((path, _)) => (path, true),
@@ -1257,11 +1272,25 @@ async fn run_locked(
             )
         }
         _ => (
-            collect_source_with_fallback(temp_dir.path())?,
+            collect_source_with_fallback(temp_dir.path(), &mut source_index.left_out)?,
             Vec::new(),
             HashSet::new(),
         ),
     };
+    let skipped = left_out_warning(&target.display(), &version, &source_index.left_out);
+    // With nothing left to copy, the error says why instead.
+    if files.is_empty() {
+        return Err(LpmError::SourcePackage(match skipped {
+            Some(skipped) => format!("no files to install: {skipped}"),
+            None => "no files to install".into(),
+        }));
+    }
+    if let Some(warning) = skipped {
+        if !json_output {
+            output::warn(&warning);
+        }
+        swift_traversal.push_warning(warning);
+    }
     for (fields, _) in template_scan
         .fields_by_rule
         .iter()
@@ -1281,9 +1310,6 @@ async fn run_locked(
         }
     }
 
-    if files.is_empty() {
-        return Err(LpmError::SourcePackage("no files to install".into()));
-    }
     ensure_unique_destinations(&files)?;
     ensure_portable_destinations(&files)?;
     let project_root_canonical = project_dir.canonicalize().map_err(LpmError::Io)?;

@@ -235,6 +235,15 @@ pub(super) fn resolve_safe_dest_validate_planned(
     dest_rel: &str,
     removed_by_preview: bool,
 ) -> Result<PathBuf, LpmError> {
+    // Source paths reach here with `/` between folders. A `\` or a drive
+    // left in one would hide a `..`, a root or a `.git` from the checks
+    // below on an OS that reads `\` as part of a name.
+    if dest_rel.contains('\\') || lpm_source_config::starts_with_drive(dest_rel) {
+        return Err(LpmError::SourcePackage(format!(
+            "destination '{}' holds a `\\` or a drive; source package paths use `/` between folders",
+            super::destination_for_display(dest_rel)
+        )));
+    }
     let rel_path = Path::new(dest_rel);
 
     // Reject absolute `dest_rel`. `Path::join(absolute)` would
@@ -1033,6 +1042,26 @@ fn open_destination_root(path: &Path) -> std::io::Result<Dir> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_destination_with_a_backslash_or_a_drive_never_reaches_the_file_system() {
+        let project = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        for destination in [
+            "..\\outside.ts",
+            "ui\\button.tsx",
+            "\\abs.ts",
+            "C:\\x.ts",
+            "C:/x.ts",
+            ".git\\hooks\\pre-commit",
+        ] {
+            assert!(
+                resolve_safe_dest_validate(&root, &root, destination).is_err(),
+                "{destination}"
+            );
+        }
+        resolve_safe_dest_validate(&root, &root, "ui/button.tsx").unwrap();
+    }
 
     #[test]
     fn source_delivery_never_writes_into_a_git_directory() {

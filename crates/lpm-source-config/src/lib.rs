@@ -22,7 +22,9 @@ pub use config::{
     ConditionValue, ConfigValue, DependencyMap, Ecosystem, Field, FieldKind, FileRule, Include,
     NEW_RULES_MINIMUM_CLI, PackageType, SelectOption, SourceConfig, import_alias_prefix,
 };
-pub use files::{destination, fallback_copies, select_sources};
+pub use files::{
+    destination, fallback_copies, select_sources, starts_with_drive, with_forward_slashes,
+};
 pub use schema::{SCHEMA_TEXT, SchemaError, validate};
 pub use template::{
     Case, MAX_TEMPLATE_FILE_BYTES, MAX_TEMPLATE_VALUE, Token, Tokens, is_template_value, tokens,

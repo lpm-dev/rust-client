@@ -157,6 +157,11 @@ pub(super) struct ScopedSourceIndex<'a> {
     dir_entries: HashMap<String, Option<Vec<(String, PathBuf)>>>,
     subtree_files: HashMap<String, Vec<(PathBuf, String)>>,
     full_index: Option<BTreeMap<String, PathBuf>>,
+    /// Entries skipped because their names hold `\` that a pattern would
+    /// have selected, by full path.
+    pub(super) left_out: BTreeSet<PathBuf>,
+    /// Built on first use by [`skipped_files`].
+    skipped_files: Option<BTreeMap<String, PathBuf>>,
     /// Each folder's entry names as the disk spells them, by its path,
     /// read once for every exact-case check under it.
     #[cfg(any(target_os = "macos", windows))]
@@ -170,6 +175,8 @@ impl<'a> ScopedSourceIndex<'a> {
             dir_entries: HashMap::new(),
             subtree_files: HashMap::new(),
             full_index: None,
+            left_out: BTreeSet::new(),
+            skipped_files: None,
             #[cfg(any(target_os = "macos", windows))]
             exact_names: HashMap::new(),
         }
@@ -187,6 +194,15 @@ impl<'a> ScopedSourceIndex<'a> {
         for segment in trimmed.split('/') {
             if segment.is_empty() || segment == "." {
                 continue;
+            }
+            // Never above the package, whatever the file system's names; and
+            // only normalized paths, so a `\` or a drive can't step out on
+            // a file system that reads them.
+            if segment == ".."
+                || segment.contains('\\')
+                || lpm_source_config::starts_with_drive(segment)
+            {
+                return Ok(None);
             }
             let next_path = current_path.join(segment);
             let metadata = match std::fs::symlink_metadata(&next_path) {
@@ -238,6 +254,9 @@ impl<'a> ScopedSourceIndex<'a> {
                     entries.sort_unstable_by_key(std::fs::DirEntry::file_name);
                     let mut files = Vec::new();
                     for entry in entries {
+                        if names_more_than_one_folder(&entry.file_name()) {
+                            continue;
+                        }
                         let path = entry.path();
                         let metadata = std::fs::symlink_metadata(&path)?;
                         if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -257,6 +276,37 @@ impl<'a> ScopedSourceIndex<'a> {
     }
 
     fn expand_pattern(&mut self, pattern: &str) -> Result<Vec<(PathBuf, String)>, LpmError> {
+        if pattern.contains('\\')
+            || pattern.starts_with('/')
+            || lpm_source_config::starts_with_drive(pattern)
+            || pattern.split('/').any(|segment| segment == "..")
+        {
+            return Ok(Vec::new());
+        }
+        let files = self.expand_listed_pattern(pattern)?;
+        self.note_left_out(pattern)?;
+        Ok(files)
+    }
+
+    /// Notes in `left_out` each entry skipped for a `\` in its name that
+    /// `pattern` would have selected, read with `\` as a folder separator.
+    fn note_left_out(&mut self, pattern: &str) -> Result<(), LpmError> {
+        if cfg!(windows) {
+            return Ok(());
+        }
+        if self.skipped_files.is_none() {
+            self.skipped_files = Some(skipped_files(self.extract_dir)?);
+        }
+        let skipped = self.skipped_files.as_ref().expect("populated above");
+        if !skipped.is_empty() {
+            for (entry, _) in expand_src_pattern(skipped, pattern) {
+                self.left_out.insert(entry.to_path_buf());
+            }
+        }
+        Ok(())
+    }
+
+    fn expand_listed_pattern(&mut self, pattern: &str) -> Result<Vec<(PathBuf, String)>, LpmError> {
         if !pattern.contains('*') {
             let trimmed = pattern.trim_start_matches("./");
             let (dir_part, file_part) = match trimmed.rfind('/') {
@@ -346,21 +396,91 @@ fn normalize_logical_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
+/// Whether `name`, a file or folder name in an extracted package, holds a
+/// `\`. Windows can't create one; elsewhere its source path, read with `\`
+/// as a separator, would name a different file, so such entries are left
+/// out.
+fn names_more_than_one_folder(name: &std::ffi::OsStr) -> bool {
+    !cfg!(windows) && name.to_string_lossy().contains('\\')
+}
+
+/// Whether `entry` is left out by [`names_more_than_one_folder`], noting
+/// its path in `left_out` so `lpm add` can say how many it skipped.
+fn leaves_out(
+    entry: &std::fs::DirEntry,
+    name: &std::ffi::OsStr,
+    left_out: &mut BTreeSet<PathBuf>,
+) -> bool {
+    let skip = names_more_than_one_folder(name);
+    if skip {
+        left_out.insert(entry.path());
+    }
+    skip
+}
+
+/// Each file at or under an entry that [`names_more_than_one_folder`]
+/// leaves out, by its source path read with `\` as a folder separator,
+/// with the path of that entry. Symlinks are left out, as everywhere.
+fn skipped_files(extract_dir: &Path) -> Result<BTreeMap<String, PathBuf>, LpmError> {
+    fn visit(
+        root: &Path,
+        dir: &Path,
+        skipped_entry: Option<&Path>,
+        files: &mut BTreeMap<String, PathBuf>,
+    ) -> Result<(), LpmError> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            let skipped = match skipped_entry {
+                Some(skipped) => Some(skipped.to_path_buf()),
+                None => names_more_than_one_folder(&entry.file_name()).then(|| path.clone()),
+            };
+            if metadata.is_dir() {
+                visit(root, &path, skipped.as_deref(), files)?;
+            } else if metadata.is_file()
+                && let Some(skipped) = skipped
+                && let Ok(relative) = path.strip_prefix(root)
+            {
+                files.insert(normalize_logical_path(&relative.to_string_lossy()), skipped);
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = BTreeMap::new();
+    visit(extract_dir, extract_dir, None, &mut files)?;
+    Ok(files)
+}
+
+/// Checks a selector as [`normalize_logical_path`] reads it, with `\` as a
+/// folder separator on every OS, so a `..` or a root written with `\` is
+/// refused here too.
 fn validate_source_selector(pattern: &str) -> Result<(), LpmError> {
-    let path = Path::new(pattern);
-    if pattern.is_empty() || path.is_absolute() {
+    let normalized = lpm_source_config::with_forward_slashes(pattern);
+    let path = Path::new(&*normalized);
+    if normalized.is_empty()
+        || path.is_absolute()
+        || normalized.starts_with('/')
+        || lpm_source_config::starts_with_drive(&normalized)
+    {
         return Err(LpmError::SourcePackage(format!(
             "source selector '{pattern}' must be a non-empty relative path"
         )));
     }
-    if path.components().any(|component| {
-        matches!(
-            component,
-            std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
-        )
-    }) {
+    if normalized.split('/').any(|segment| segment == "..")
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
         return Err(LpmError::SourcePackage(format!(
             "source selector '{pattern}' contains a parent, root, or drive component"
         )));
@@ -380,6 +500,9 @@ fn index_source_files_under(
         let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
         entries.sort_unstable_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
+            if names_more_than_one_folder(&entry.file_name()) {
+                continue;
+            }
             let path = entry.path();
             let metadata = std::fs::symlink_metadata(&path)?;
             if metadata.file_type().is_symlink() {
@@ -480,9 +603,11 @@ fn glob_simple_match(pattern: &str, name: &str) -> bool {
 }
 
 /// Collect source files, checking package.json#lpm.source first (legacy fallback),
-/// then falling back to all files in the extraction directory.
+/// then falling back to all files in the extraction directory. Entries
+/// skipped for a `\` in their names are noted in `left_out`.
 pub(super) fn collect_source_with_fallback(
     extract_dir: &Path,
+    left_out: &mut BTreeSet<PathBuf>,
 ) -> Result<Vec<(String, String)>, LpmError> {
     let pkg_json_path = extract_dir.join("package.json");
     if let Ok(content) =
@@ -494,7 +619,7 @@ pub(super) fn collect_source_with_fallback(
             LpmError::SourcePackage("package.json lpm.source must be a string".to_string())
         })?;
         validate_source_selector(source_dir)?;
-        let source_path = extract_dir.join(source_dir);
+        let source_path = extract_dir.join(normalize_logical_path(source_dir));
         let source_path = source_path.canonicalize().map_err(|error| {
             LpmError::SourcePackage(format!("invalid lpm.source '{source_dir}': {error}"))
         })?;
@@ -506,7 +631,13 @@ pub(super) fn collect_source_with_fallback(
         }
         if source_path.is_dir() {
             let mut files = Vec::new();
-            collect_dir_no_skip(&source_path, &extract_canonical, &source_path, &mut files)?;
+            collect_dir_no_skip(
+                &source_path,
+                &extract_canonical,
+                &source_path,
+                &mut files,
+                left_out,
+            )?;
             files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
             return Ok(files);
         } else if source_path.is_file() {
@@ -526,7 +657,7 @@ pub(super) fn collect_source_with_fallback(
         )));
     }
 
-    collect_all_source_files(extract_dir)
+    collect_all_source_files(extract_dir, left_out)
 }
 
 /// Collect files from a directory without the node_modules/test skip list.
@@ -536,16 +667,20 @@ fn collect_dir_no_skip(
     extract_root: &Path,
     dest_root: &Path,
     files: &mut Vec<(String, String)>,
+    left_out: &mut BTreeSet<PathBuf>,
 ) -> Result<(), LpmError> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        if leaves_out(&entry, &entry.file_name(), left_out) {
+            continue;
+        }
         let path = entry.path();
         let metadata = std::fs::symlink_metadata(&path)?;
         if metadata.file_type().is_symlink() {
             continue;
         }
         if metadata.is_dir() {
-            collect_dir_no_skip(&path, extract_root, dest_root, files)?;
+            collect_dir_no_skip(&path, extract_root, dest_root, files, left_out)?;
         } else if metadata.is_file()
             && let (Ok(src_rel), Ok(dest_rel)) = (
                 path.strip_prefix(extract_root),
@@ -562,9 +697,12 @@ fn collect_dir_no_skip(
 }
 
 /// Collect all files from extracted package (fallback when no config).
-fn collect_all_source_files(extract_dir: &Path) -> Result<Vec<(String, String)>, LpmError> {
+fn collect_all_source_files(
+    extract_dir: &Path,
+    left_out: &mut BTreeSet<PathBuf>,
+) -> Result<Vec<(String, String)>, LpmError> {
     let mut files = Vec::new();
-    collect_dir(extract_dir, extract_dir, &mut files)?;
+    collect_dir(extract_dir, extract_dir, &mut files, left_out)?;
     files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     Ok(files)
 }
@@ -573,7 +711,12 @@ fn collect_all_source_files(extract_dir: &Path) -> Result<Vec<(String, String)>,
 /// describes the package rather than being its source: its manifests, its
 /// authored skills, which `lpm add` installs as skills, its LPM records and
 /// LPM state.
-fn collect_dir(dir: &Path, root: &Path, files: &mut Vec<(String, String)>) -> Result<(), LpmError> {
+fn collect_dir(
+    dir: &Path,
+    root: &Path,
+    files: &mut Vec<(String, String)>,
+    left_out: &mut BTreeSet<PathBuf>,
+) -> Result<(), LpmError> {
     /// Left out under any spelling the disk takes for them, as is any name
     /// git reads as `.git`.
     static STATE: &[&str] = &["node_modules", lpm_common::PROJECT_STATE_DIR];
@@ -584,6 +727,9 @@ fn collect_dir(dir: &Path, root: &Path, files: &mut Vec<(String, String)>) -> Re
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name();
+        if leaves_out(&entry, &name, left_out) {
+            continue;
+        }
         let name_str = name.to_string_lossy();
 
         // The project's records take these names at its root, as files or
@@ -609,7 +755,7 @@ fn collect_dir(dir: &Path, root: &Path, files: &mut Vec<(String, String)>) -> Re
             {
                 continue;
             }
-            collect_dir(&path, root, files)?;
+            collect_dir(&path, root, files, left_out)?;
         } else if path.is_file() {
             if listed_in(&name_str, &["package.json", "lpm.config.json"]) || is_record() {
                 continue;
@@ -655,13 +801,140 @@ mod tests {
             std::fs::write(path, "x").unwrap();
         }
 
-        let files: Vec<_> = collect_all_source_files(extract.path())
+        let files: Vec<_> = collect_all_source_files(extract.path(), &mut BTreeSet::new())
             .unwrap()
             .into_iter()
             .map(|(source, _)| source)
             .collect();
 
         assert_eq!(files, ["index.js", "lib/lpm-sources.json"]);
+    }
+
+    #[test]
+    fn a_source_selector_reads_a_backslash_as_a_separator_and_refuses_parents_and_drives() {
+        for selector in [
+            "..\\secret.txt",
+            "a\\..\\..\\secret.txt",
+            "src/..\\..\\secret.txt",
+            "\\secret.txt",
+            "C:\\secret.txt",
+            "C:/secret.txt",
+            "c:secret.txt",
+        ] {
+            assert!(validate_source_selector(selector).is_err(), "{selector}");
+        }
+        validate_source_selector("src\\ui\\button.tsx").unwrap();
+        validate_source_selector("src/ui/**").unwrap();
+    }
+
+    #[test]
+    fn a_source_index_never_lists_files_outside_the_extract_directory() {
+        let outer = tempfile::tempdir().unwrap();
+        let extract = outer.path().join("package");
+        std::fs::create_dir_all(extract.join("src")).unwrap();
+        std::fs::write(extract.join("src/index.ts"), "x").unwrap();
+        std::fs::write(extract.join("secret.txt"), "inside").unwrap();
+        std::fs::write(outer.path().join("secret.txt"), "secret").unwrap();
+        let mut index = ScopedSourceIndex::new(&extract);
+
+        for pattern in [
+            "/secret.txt",
+            "//secret.txt",
+            "/src/**",
+            "../secret.txt",
+            "src/../../secret.txt",
+            "../**",
+            "../*.txt",
+            "..\\secret.txt",
+            "a\\..\\..\\secret.txt",
+            "C:\\secret.txt",
+            "C:/secret.txt",
+        ] {
+            assert!(
+                index.expand_pattern(pattern).unwrap().is_empty(),
+                "{pattern} reached outside the package"
+            );
+        }
+        assert_eq!(index.expand_pattern("src/index.ts").unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_whose_name_holds_a_backslash_is_never_indexed_as_a_path() {
+        let outer = tempfile::tempdir().unwrap();
+        let extract = outer.path().join("package");
+        std::fs::create_dir_all(extract.join("dir")).unwrap();
+        std::fs::write(extract.join("dir/..\\..\\outside.txt"), "x").unwrap();
+        std::fs::write(extract.join("dir/a\\b.ts"), "x").unwrap();
+        std::fs::write(extract.join("dir/kept.ts"), "x").unwrap();
+        std::fs::write(outer.path().join("outside.txt"), "secret").unwrap();
+
+        let mut index = ScopedSourceIndex::new(&extract);
+        let indexed: Vec<String> = index
+            .expand_pattern("dir/**")
+            .unwrap()
+            .into_iter()
+            .map(|(_, logical)| logical)
+            .collect();
+        let mut left_out = BTreeSet::new();
+        let collected: Vec<String> = collect_all_source_files(&extract, &mut left_out)
+            .unwrap()
+            .into_iter()
+            .map(|(source, _)| source)
+            .collect();
+
+        assert_eq!(indexed, ["dir/kept.ts"]);
+        assert_eq!(collected, ["dir/kept.ts"]);
+        let skipped = BTreeSet::from([
+            extract.join("dir/..\\..\\outside.txt"),
+            extract.join("dir/a\\b.ts"),
+        ]);
+        assert_eq!(index.left_out, skipped);
+        assert_eq!(left_out, skipped);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_skipped_entries_a_pattern_would_select_are_counted() {
+        let extract = tempfile::tempdir().unwrap();
+        let extract = extract.path();
+        std::fs::create_dir_all(extract.join("docs")).unwrap();
+        std::fs::create_dir_all(extract.join("src/ui\\kit")).unwrap();
+        std::fs::write(extract.join("docs/a\\b.md"), "x").unwrap();
+        std::fs::write(extract.join("src/x.ts"), "x").unwrap();
+        std::fs::write(extract.join("src/lib\\y.ts"), "x").unwrap();
+        std::fs::write(extract.join("src/ui\\kit/button.ts"), "x").unwrap();
+        let counted = |pattern: &str| {
+            let mut index = ScopedSourceIndex::new(extract);
+            index.expand_pattern(pattern).unwrap();
+            index
+                .left_out
+                .iter()
+                .map(|path| {
+                    path.strip_prefix(extract)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert!(
+            counted("src/**/*.ts").is_empty(),
+            "the pattern selects no file, so it counts none"
+        );
+        assert_eq!(counted("src/**"), ["src/lib\\y.ts", "src/ui\\kit"]);
+        assert_eq!(counted("src/ui/kit/button.ts"), ["src/ui\\kit"]);
+        assert!(
+            counted("src/*.ts").is_empty(),
+            "no `\\` name is a file directly in src"
+        );
+        assert!(counted("docs/*.txt").is_empty());
+        assert_eq!(counted("docs/**"), ["docs/a\\b.md"]);
+        assert!(
+            counted("../docs/**").is_empty(),
+            "a refused pattern counts nothing"
+        );
     }
 
     #[test]
@@ -706,7 +979,7 @@ mod tests {
         std::fs::create_dir(extract.path().join("a-dir")).unwrap();
         std::fs::write(extract.path().join("a-dir/c.ts"), "c").unwrap();
 
-        let files = collect_all_source_files(extract.path()).unwrap();
+        let files = collect_all_source_files(extract.path(), &mut BTreeSet::new()).unwrap();
         let paths = files
             .into_iter()
             .map(|(source, _)| source)
@@ -730,7 +1003,7 @@ mod tests {
             std::fs::write(path, "content").unwrap();
         }
 
-        let files = collect_all_source_files(extract.path()).unwrap();
+        let files = collect_all_source_files(extract.path(), &mut BTreeSet::new()).unwrap();
         let paths = files
             .into_iter()
             .map(|(source, _)| source)
@@ -773,7 +1046,7 @@ mod tests {
             std::fs::write(path, "content").unwrap();
         }
 
-        let walked: Vec<String> = collect_all_source_files(extract.path())
+        let walked: Vec<String> = collect_all_source_files(extract.path(), &mut BTreeSet::new())
             .unwrap()
             .into_iter()
             .map(|(source, _)| source)
@@ -798,7 +1071,7 @@ mod tests {
         .unwrap();
         std::fs::write(extract.path().join("unrelated.ts"), "unrelated").unwrap();
 
-        let error = collect_source_with_fallback(extract.path()).unwrap_err();
+        let error = collect_source_with_fallback(extract.path(), &mut BTreeSet::new()).unwrap_err();
 
         assert!(error.to_string().contains("lpm.source"));
     }
@@ -814,7 +1087,7 @@ mod tests {
         .unwrap();
         std::fs::write(extract.path().join("unrelated.ts"), "unrelated").unwrap();
 
-        let files = collect_source_with_fallback(extract.path()).unwrap();
+        let files = collect_source_with_fallback(extract.path(), &mut BTreeSet::new()).unwrap();
 
         assert!(files.is_empty());
     }
@@ -855,7 +1128,7 @@ mod tests {
         std::fs::write(extract.path().join("src/components/Button.tsx"), "button").unwrap();
 
         assert_eq!(
-            collect_source_with_fallback(extract.path()).unwrap(),
+            collect_source_with_fallback(extract.path(), &mut BTreeSet::new()).unwrap(),
             vec![("src/components/Button.tsx".into(), "Button.tsx".into())]
         );
     }
@@ -872,7 +1145,7 @@ mod tests {
         std::fs::write(extract.path().join("src/components/Button.tsx"), "button").unwrap();
 
         assert_eq!(
-            collect_source_with_fallback(extract.path()).unwrap(),
+            collect_source_with_fallback(extract.path(), &mut BTreeSet::new()).unwrap(),
             vec![("src/components/Button.tsx".into(), "Button.tsx".into())]
         );
     }

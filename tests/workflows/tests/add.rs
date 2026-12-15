@@ -88,6 +88,359 @@ async fn source_add_and_remove_use_in_project_paths_on_native_platforms() {
     assert_eq!(project.read_file("keep.txt"), "unrelated work");
 }
 
+#[tokio::test]
+async fn a_source_package_dest_written_with_backslashes_lands_in_folders_and_removes_cleanly() {
+    let mock = MockRegistry::start().await;
+    let package = "backslash-dest-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [
+            {"src": "button.tsx", "dest": "ui\\button.tsx"},
+            {"src": "index.ts", "dest": "lib\\"}
+        ]}),
+        &[
+            ("button.tsx", b"export const Button = 1;"),
+            ("index.ts", b"export {};"),
+        ],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    let add = || {
+        lpm_with_registry(&project, &mock.url())
+            .args(["add", package, "--path", "src", "--yes", "--no-skills"])
+            .assert()
+            .success();
+    };
+
+    let preview = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            package,
+            "--path",
+            "src",
+            "--yes",
+            "--no-skills",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("run lpm add --dry-run");
+    let preview_text = String::from_utf8_lossy(&preview.stdout);
+    assert!(preview.status.success(), "{preview_text}");
+    assert!(
+        preview_text.contains("ui/button.tsx") && !preview_text.contains("ui\\\\button"),
+        "the preview plans folders: {preview_text}"
+    );
+
+    add();
+    assert_eq!(
+        project.read_file("src/ui/button.tsx"),
+        "export const Button = 1;"
+    );
+    assert_eq!(project.read_file("src/lib/index.ts"), "export {};");
+    // Windows reads the same `\` as a separator, so only elsewhere can a
+    // file with that literal name exist.
+    #[cfg(unix)]
+    assert!(!project.file_exists("src/ui\\button.tsx"));
+    let record = project.read_file("lpm-sources.json");
+    assert!(
+        record.contains("src/ui/button.tsx") && record.contains("src/lib/index.ts"),
+        "{record}"
+    );
+
+    add();
+    lpm(&project).args(["remove", package]).assert().success();
+    assert!(!project.file_exists("src/ui/button.tsx"));
+    assert!(!project.file_exists("src/lib/index.ts"));
+    assert!(
+        !project.path().join("src/ui").exists(),
+        "remove prunes the empty folder"
+    );
+}
+
+#[tokio::test]
+async fn a_source_package_path_with_backslashes_gets_the_checks_a_path_with_slashes_gets() {
+    let mock = MockRegistry::start().await;
+    let cases = [
+        (
+            "backslash-parent-src",
+            json!({"files": [{"src": "..\\secret.txt", "dest": "secret.txt"}]}),
+            "contains a parent, root, or drive component",
+        ),
+        (
+            "backslash-parent-dest",
+            json!({"files": [{"src": "a.ts", "dest": "..\\outside.ts"}]}),
+            "contains '..'",
+        ),
+        (
+            "backslash-git-dest",
+            json!({"files": [{"src": "a.ts", "dest": ".git\\hooks\\pre-commit"}]}),
+            "cannot write into a git directory",
+        ),
+    ];
+    for (package, config, _) in &cases {
+        let tarball = make_source_pkg_tarball(package, "1.0.0", config.clone(), &[("a.ts", b"x")]);
+        mock.with_package(package, "1.0.0", &tarball).await;
+    }
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    // The package is extracted into a folder of its own under TMPDIR, so
+    // `..\secret.txt` names this file. Its text must never show up.
+    let temp_root = tempfile::tempdir().unwrap();
+    std::fs::write(temp_root.path().join("secret.txt"), "top secret").unwrap();
+
+    for (package, _, refusal) in &cases {
+        let output = lpm_with_registry(&project, &mock.url())
+            .env("TMPDIR", temp_root.path())
+            .args([
+                "add",
+                package,
+                "--path",
+                "vendor",
+                "--yes",
+                "--no-skills",
+                "--json",
+            ])
+            .output()
+            .expect("run lpm add");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "{package} was delivered: {text}");
+        assert!(text.contains("source_package"), "{package}: {text}");
+        assert!(
+            text.contains(refusal),
+            "{package}: expected {refusal:?}: {text}"
+        );
+        assert!(!text.contains("top secret"), "{package}: {text}");
+    }
+    assert!(!project.file_exists("vendor/secret.txt"));
+    assert!(
+        !project.file_exists("outside.ts"),
+        "vendor/../outside.ts is the project root"
+    );
+    assert!(!project.file_exists("vendor/.git/hooks/pre-commit"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_path_with_a_backslash_is_refused_before_anything_is_written() {
+    let mock = MockRegistry::start().await;
+    let package = "backslash-path-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [{"src": "a.ts", "dest": "a.ts"}]}),
+        &[("a.ts", b"x")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["add", package, "--path", "src\\ui", "--yes", "--no-skills"])
+        .output()
+        .expect("run lpm add");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("in a folder name; use `/` between folders"),
+        "{stderr}"
+    );
+    assert!(!project.path().join("src\\ui").exists());
+    assert!(!project.file_exists("lpm-sources.json"));
+}
+
+#[tokio::test]
+async fn a_legacy_lpm_source_reads_a_backslash_as_a_folder_separator() {
+    let mock = MockRegistry::start().await;
+    let delivered = "legacy-source-backslash";
+    let tarball = make_tarball_from_pkg_json(
+        json!({"name": delivered, "version": "1.0.0", "lpm": {"source": "src\\lib"}}),
+        &[("src/lib/a.ts", b"export const a = 1;")],
+    );
+    mock.with_package(delivered, "1.0.0", &tarball).await;
+    let refused = "legacy-source-parent";
+    let tarball = make_tarball_from_pkg_json(
+        json!({"name": refused, "version": "1.0.0", "lpm": {"source": "..\\outside"}}),
+        &[("a.ts", b"x")],
+    );
+    mock.with_package(refused, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", delivered, "--path", "vendor", "--yes", "--no-skills"])
+        .assert()
+        .success();
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["add", refused, "--path", "other", "--yes", "--no-skills"])
+        .output()
+        .expect("run lpm add");
+
+    assert_eq!(project.read_file("vendor/a.ts"), "export const a = 1;");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("contains a parent, root, or drive component"),
+        "{stderr}"
+    );
+    assert!(!project.path().join("other").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_source_package_file_whose_name_holds_a_backslash_is_skipped_with_a_warning() {
+    let mock = MockRegistry::start().await;
+    let package = "backslash-name-source";
+    let tarball = make_tarball_from_pkg_json(
+        json!({"name": package, "version": "1.0.0"}),
+        &[
+            ("lib/kept.ts", b"export const kept = 1;"),
+            ("lib/a\\b.ts", b"x"),
+        ],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    let warning = "has 1 file or folder name with `\\`. `lpm add` reads `\\` as a folder \
+                   separator, so it skipped that entry";
+
+    let human = lpm_with_registry(&project, &mock.url())
+        .args(["add", package, "--path", "vendor", "--yes", "--no-skills"])
+        .output()
+        .expect("run lpm add");
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(human.status.success(), "{stderr}");
+    assert!(stderr.contains(warning), "{stderr}");
+    assert_eq!(
+        project.read_file("vendor/lib/kept.ts"),
+        "export const kept = 1;"
+    );
+    assert!(!project.file_exists("vendor/lib/a\\b.ts"));
+    assert!(!project.file_exists("vendor/lib/a/b.ts"));
+
+    let json = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            package,
+            "--path",
+            "other",
+            "--yes",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .expect("run lpm add --json");
+    let stdout = String::from_utf8_lossy(&json.stdout);
+    assert!(json.status.success(), "{stdout}");
+    let document: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
+    let warnings = document["warnings"].as_array().expect(&stdout);
+    assert!(
+        warnings
+            .iter()
+            .any(|entry| entry.as_str().is_some_and(|text| text.contains(warning))),
+        "{stdout}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&json.stderr).contains(warning),
+        "JSON mode keeps the warning in the document"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_rule_over_a_folder_skips_an_entry_whose_name_holds_a_backslash() {
+    let mock = MockRegistry::start().await;
+    let package = "backslash-entry-rule";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [{"src": "dir/**", "dest": "lib"}]}),
+        &[
+            ("dir/kept.ts", b"export const kept = 1;"),
+            ("dir/..\\..\\secret.txt", b"x"),
+        ],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    // The package is extracted into a folder of its own under TMPDIR, so
+    // `dir/..\..\secret.txt` names this file. Its text must never show up.
+    let temp_root = tempfile::tempdir().unwrap();
+    std::fs::write(temp_root.path().join("secret.txt"), "top secret").unwrap();
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("TMPDIR", temp_root.path())
+        .args(["add", package, "--path", "vendor", "--yes", "--no-skills"])
+        .output()
+        .expect("run lpm add");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("has 1 file or folder name with `\\`"),
+        "{stderr}"
+    );
+    let mut delivered = Vec::new();
+    let mut folders = vec![project.path().join("vendor")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                delivered.push(std::fs::read_to_string(&path).unwrap_or_default());
+            }
+        }
+    }
+    assert_eq!(
+        delivered,
+        ["export const kept = 1;"],
+        "only kept.ts is delivered"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_package_whose_every_file_is_skipped_says_why_in_its_error() {
+    let mock = MockRegistry::start().await;
+    let package = "backslash-only-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [{"src": "lib/**", "dest": "lib"}]}),
+        &[("lib/a\\b.ts", b"x")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            package,
+            "--path",
+            "vendor",
+            "--yes",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .expect("run lpm add --json");
+
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("source_package"), "{text}");
+    assert!(
+        text.contains("no files to install: backslash-only-source@1.0.0 has 1 file or folder name"),
+        "{text}"
+    );
+    assert!(!project.path().join("vendor").exists());
+}
+
 #[cfg(unix)]
 fn run_under_umask_002(mut command: std::process::Command) {
     use std::os::unix::process::CommandExt as _;
