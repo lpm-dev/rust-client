@@ -420,16 +420,15 @@ pub(super) fn adds_no_secrets_to_the_lpm_home(cmd: &Commands) -> bool {
         Commands::Logout(_) | Commands::Sessions(_) | Commands::InternalCronTick(_) => true,
         Commands::Cron(args) => matches!(
             args.action,
-            None
-                | Some(
-                    crate::cli::args::cron::CronAction::List(_)
-                        | crate::cli::args::cron::CronAction::Show(_)
-                        | crate::cli::args::cron::CronAction::Next(_)
-                        | crate::cli::args::cron::CronAction::Remove(_)
-                        | crate::cli::args::cron::CronAction::Pause(_)
-                        | crate::cli::args::cron::CronAction::Resume(_)
-                        | crate::cli::args::cron::CronAction::Repair(_)
-                )
+            None | Some(
+                crate::cli::args::cron::CronAction::List(_)
+                    | crate::cli::args::cron::CronAction::Show(_)
+                    | crate::cli::args::cron::CronAction::Next(_)
+                    | crate::cli::args::cron::CronAction::Remove(_)
+                    | crate::cli::args::cron::CronAction::Pause(_)
+                    | crate::cli::args::cron::CronAction::Resume(_)
+                    | crate::cli::args::cron::CronAction::Repair(_)
+            )
         ),
         Commands::Cert(args) => matches!(args.action.as_str(), "status" | "uninstall"),
         _ => false,

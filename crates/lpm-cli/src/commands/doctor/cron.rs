@@ -61,10 +61,10 @@ pub(super) fn check_cron_health() -> Vec<Check> {
                     &doctor_catalog::CRON_ENTRY_STALE_BINARY,
                     &format!(
                         "OS cron dispatcher points to {} — run `lpm cron repair`",
-                        inspection
-                            .registered_exe
-                            .as_ref()
-                            .map_or_else(|| "missing binary".to_string(), |p| p.display().to_string())
+                        inspection.registered_exe.as_ref().map_or_else(
+                            || "missing binary".to_string(),
+                            |p| p.display().to_string()
+                        )
                     ),
                 ));
             } else if snapshot.dispatcher_stalled {

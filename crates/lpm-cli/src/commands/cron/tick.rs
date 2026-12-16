@@ -99,7 +99,8 @@ pub(crate) fn run_tick_sync(lpm_home: &Path, injected_now: Option<i64>) -> i32 {
             lpm_cron::RunTrigger::CatchUp => "catch_up",
             lpm_cron::RunTrigger::Manual => "manual",
         };
-        if let Err(error) = spawn_detached_runner(&exe, lpm_home, &due.job_id, due.slot_utc, trigger)
+        if let Err(error) =
+            spawn_detached_runner(&exe, lpm_home, &due.job_id, due.slot_utc, trigger)
         {
             eprintln!(
                 "lpm internal-cron-tick: failed to spawn runner for {}: {error}",
@@ -124,7 +125,14 @@ fn spawn_detached_runner(
         cmd.arg("internal-cron-run")
             .arg("--home")
             .arg(lpm_home)
-            .args(["--id", job_id, "--slot", &slot_utc.to_string(), "--trigger", trigger])
+            .args([
+                "--id",
+                job_id,
+                "--slot",
+                &slot_utc.to_string(),
+                "--trigger",
+                trigger,
+            ])
             .env("LPM_HOME", lpm_home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -213,7 +221,10 @@ mod tests {
             Some((PathBuf::from("/tmp/home"), Some(1_781_517_600)))
         );
         assert_eq!(argv_fast_internal_cron_tick(["lpm", "cron", "list"]), None);
-        assert_eq!(argv_fast_internal_cron_tick(["lpm", "internal-cron-tick"]), None);
+        assert_eq!(
+            argv_fast_internal_cron_tick(["lpm", "internal-cron-tick"]),
+            None
+        );
     }
 
     #[test]

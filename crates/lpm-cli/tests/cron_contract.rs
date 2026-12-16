@@ -133,7 +133,11 @@ fn cron_add_list_show_update_pause_resume_remove_lifecycle_and_json_contract() {
     assert_eq!(updated["job"]["schedule"], "*/15 * * * *");
     assert_eq!(updated["job"]["timeout_secs"], 300);
 
-    let (ok, resumed) = run_json(lpm_home.path(), proj_b.path(), &["cron", "resume", "sync-b"]);
+    let (ok, resumed) = run_json(
+        lpm_home.path(),
+        proj_b.path(),
+        &["cron", "resume", "sync-b"],
+    );
     assert!(ok, "resume failed: {resumed}");
     assert_eq!(resumed["job"]["enabled"], true);
 
@@ -180,7 +184,11 @@ fn cron_run_captures_logs_injects_metadata_and_redacts_schema_secrets() {
     let project = TempDir::new().unwrap();
     let secret = "cron-secret-value-abcdef123456";
 
-    std::fs::write(project.path().join("package.json"), r#"{"name":"secret-app"}"#).unwrap();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"secret-app"}"#,
+    )
+    .unwrap();
     std::fs::write(
         project.path().join("lpm.json"),
         r#"{"envSchema":{"vars":{"SECRET_TOKEN":{"required":true,"secret":true}}}}"#,
@@ -222,15 +230,26 @@ fn cron_run_captures_logs_injects_metadata_and_redacts_schema_secrets() {
     let (ok, added) = run_json(lpm_home.path(), project.path(), &exec_args);
     assert!(ok, "add env-echo failed: {added}");
 
-    let (ok, run_res) = run_json(lpm_home.path(), project.path(), &["cron", "run", "env-echo"]);
+    let (ok, run_res) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "run", "env-echo"],
+    );
     assert!(ok, "cron run failed: {run_res}");
     assert_eq!(run_res["run"]["status"], "succeeded");
     assert_eq!(run_res["run"]["exit_code"], 0);
 
-    let (ok, logs) = run_json(lpm_home.path(), project.path(), &["cron", "logs", "env-echo"]);
+    let (ok, logs) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "logs", "env-echo"],
+    );
     assert!(ok, "cron logs failed: {logs}");
     let content = logs["content"].as_str().unwrap();
-    assert!(content.contains("cron=1"), "missing LPM_CRON=1 in {content}");
+    assert!(
+        content.contains("cron=1"),
+        "missing LPM_CRON=1 in {content}"
+    );
     assert!(
         content.contains("name=env-echo"),
         "missing LPM_CRON_NAME in {content}"
@@ -253,7 +272,11 @@ fn cron_run_captures_logs_injects_metadata_and_redacts_schema_secrets() {
 fn cron_metadata_only_log_policy_omits_child_output_file() {
     let lpm_home = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
-    std::fs::write(project.path().join("package.json"), r#"{"name":"meta-app"}"#).unwrap();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"meta-app"}"#,
+    )
+    .unwrap();
 
     #[cfg(unix)]
     let cmd = [
@@ -284,12 +307,20 @@ fn cron_metadata_only_log_policy_omits_child_output_file() {
     let (ok, added) = run_json(lpm_home.path(), project.path(), &cmd);
     assert!(ok, "add failed: {added}");
 
-    let (ok, ran) = run_json(lpm_home.path(), project.path(), &["cron", "run", "quiet-job"]);
+    let (ok, ran) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "run", "quiet-job"],
+    );
     assert!(ok, "run failed: {ran}");
     assert_eq!(ran["run"]["status"], "succeeded");
     assert!(ran["run"]["log_file"].is_null());
 
-    let (ok, logs) = run_json(lpm_home.path(), project.path(), &["cron", "logs", "quiet-job"]);
+    let (ok, logs) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "logs", "quiet-job"],
+    );
     assert!(ok);
     assert_eq!(logs["content"], "");
 }
@@ -306,7 +337,16 @@ fn cron_add_refused_inside_lpm_script_child_and_invalid_schedule_returns_stable_
         .env("LPM_HOME", lpm_home.path())
         .env("LPM_CRON_SKIP_OS_SYNC", "1")
         .env("LPM_SCRIPT_CHILD", "1")
-        .args(["--json", "cron", "add", "evil", "* * * * *", "--", "echo", "pwn"])
+        .args([
+            "--json",
+            "cron",
+            "add",
+            "evil",
+            "* * * * *",
+            "--",
+            "echo",
+            "pwn",
+        ])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -337,7 +377,11 @@ fn cron_add_refused_inside_lpm_script_child_and_invalid_schedule_returns_stable_
 fn internal_cron_tick_fast_noop_and_due_dispatch_with_injected_clock() {
     let lpm_home = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
-    std::fs::write(project.path().join("package.json"), r#"{"name":"tick-app"}"#).unwrap();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"tick-app"}"#,
+    )
+    .unwrap();
     let marker = project.path().join("tick-ran.txt");
 
     #[cfg(unix)]
@@ -392,15 +436,29 @@ fn internal_cron_tick_fast_noop_and_due_dispatch_with_injected_clock() {
 
     // Wait up to 5s for the detached worker to write the marker file and record history.
     let job_id = added["job"]["id"].as_str().unwrap();
-    let runs_file = lpm_home.path().join("cron").join("runs").join(format!("{job_id}.jsonl"));
+    let runs_file = lpm_home
+        .path()
+        .join("cron")
+        .join("runs")
+        .join(format!("{job_id}.jsonl"));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while (!marker.exists() || !runs_file.exists()) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(marker.exists(), "detached internal-cron-run worker never ran");
-    assert!(runs_file.exists(), "detached internal-cron-run worker never recorded history");
+    assert!(
+        marker.exists(),
+        "detached internal-cron-run worker never ran"
+    );
+    assert!(
+        runs_file.exists(),
+        "detached internal-cron-run worker never recorded history"
+    );
 
-    let (ok, shown) = run_json(lpm_home.path(), project.path(), &["cron", "show", "tick-job"]);
+    let (ok, shown) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "show", "tick-job"],
+    );
     assert!(ok);
     assert!(
         shown["recent_runs_count"].as_u64().unwrap() >= 1,
@@ -515,7 +573,11 @@ fn cron_doctor_reports_corrupt_registry_instead_of_silently_passing() {
 fn cron_json_contract_snapshots_cover_all_subcommands() {
     let lpm_home = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
-    std::fs::write(project.path().join("package.json"), r#"{"name":"snap-app"}"#).unwrap();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"snap-app"}"#,
+    )
+    .unwrap();
 
     fn redact_job(job: &mut Value) {
         if let Some(obj) = job.as_object_mut() {
@@ -523,7 +585,10 @@ fn cron_json_contract_snapshots_cover_all_subcommands() {
                 obj.insert("id".into(), Value::String("[job_id]".into()));
             }
             if obj.get("project_root").is_some_and(|v| !v.is_null()) {
-                obj.insert("project_root".into(), Value::String("[project_root]".into()));
+                obj.insert(
+                    "project_root".into(),
+                    Value::String("[project_root]".into()),
+                );
             }
             if obj.contains_key("created_at") {
                 obj.insert("created_at".into(), Value::String("[ts]".into()));
@@ -536,7 +601,16 @@ fn cron_json_contract_snapshots_cover_all_subcommands() {
 
     fn redact_run(run: &mut Value) {
         if let Some(obj) = run.as_object_mut() {
-            for k in ["run_id", "job_id", "slot_utc", "started_at_utc", "ended_at_utc", "duration_ms", "log_file", "lpm_version"] {
+            for k in [
+                "run_id",
+                "job_id",
+                "slot_utc",
+                "started_at_utc",
+                "ended_at_utc",
+                "duration_ms",
+                "log_file",
+                "lpm_version",
+            ] {
                 if obj.get(k).is_some_and(|v| !v.is_null()) {
                     obj.insert(k.into(), Value::String(format!("[{k}]")));
                 }
@@ -545,9 +619,30 @@ fn cron_json_contract_snapshots_cover_all_subcommands() {
     }
 
     #[cfg(unix)]
-    let add_args = ["cron", "add", "snap-job", "0 9 * * MON-FRI", "--tz", "UTC", "--", "/bin/echo", "hi"];
+    let add_args = [
+        "cron",
+        "add",
+        "snap-job",
+        "0 9 * * MON-FRI",
+        "--tz",
+        "UTC",
+        "--",
+        "/bin/echo",
+        "hi",
+    ];
     #[cfg(windows)]
-    let add_args = ["cron", "add", "snap-job", "0 9 * * MON-FRI", "--tz", "UTC", "--", "cmd", "/C", "echo hi"];
+    let add_args = [
+        "cron",
+        "add",
+        "snap-job",
+        "0 9 * * MON-FRI",
+        "--tz",
+        "UTC",
+        "--",
+        "cmd",
+        "/C",
+        "echo hi",
+    ];
 
     let (ok, mut added) = run_json(lpm_home.path(), project.path(), &add_args);
     assert!(ok, "add failed: {added}");
@@ -558,13 +653,21 @@ fn cron_json_contract_snapshots_cover_all_subcommands() {
     added["warnings"] = Value::Array(vec![]);
     insta::assert_json_snapshot!("cron_add_envelope", added);
 
-    let (ok, mut paused) = run_json(lpm_home.path(), project.path(), &["cron", "pause", "snap-job"]);
+    let (ok, mut paused) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "pause", "snap-job"],
+    );
     assert!(ok);
     redact_job(&mut paused["job"]);
     paused["job"]["target_summary"] = Value::String("[cmd]".into());
     insta::assert_json_snapshot!("cron_pause_envelope", paused);
 
-    let (ok, mut resumed) = run_json(lpm_home.path(), project.path(), &["cron", "resume", "snap-job"]);
+    let (ok, mut resumed) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "resume", "snap-job"],
+    );
     assert!(ok);
     redact_job(&mut resumed["job"]);
     resumed["job"]["target_summary"] = Value::String("[cmd]".into());
@@ -580,14 +683,22 @@ fn cron_json_contract_snapshots_cover_all_subcommands() {
     updated["job"]["target_summary"] = Value::String("[cmd]".into());
     insta::assert_json_snapshot!("cron_update_envelope", updated);
 
-    let (ok, mut ran) = run_json(lpm_home.path(), project.path(), &["cron", "run", "snap-job"]);
+    let (ok, mut ran) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "run", "snap-job"],
+    );
     assert!(ok, "run failed: {ran}");
     redact_job(&mut ran["job"]);
     ran["job"]["target_summary"] = Value::String("[cmd]".into());
     redact_run(&mut ran["run"]);
     insta::assert_json_snapshot!("cron_run_envelope", ran);
 
-    let (ok, mut shown) = run_json(lpm_home.path(), project.path(), &["cron", "show", "snap-job"]);
+    let (ok, mut shown) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "show", "snap-job"],
+    );
     assert!(ok);
     redact_job(&mut shown["job"]);
     shown["job"]["target_summary"] = Value::String("[cmd]".into());
@@ -597,7 +708,11 @@ fn cron_json_contract_snapshots_cover_all_subcommands() {
     }
     insta::assert_json_snapshot!("cron_show_envelope", shown);
 
-    let (ok, mut logs) = run_json(lpm_home.path(), project.path(), &["cron", "logs", "snap-job"]);
+    let (ok, mut logs) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "logs", "snap-job"],
+    );
     assert!(ok);
     logs["job_id"] = Value::String("[job_id]".into());
     redact_run(&mut logs["run"]);
@@ -620,7 +735,11 @@ fn cron_json_contract_snapshots_cover_all_subcommands() {
     repaired["executable"] = Value::String("[exe]".into());
     insta::assert_json_snapshot!("cron_repair_envelope", repaired);
 
-    let (ok, mut removed) = run_json(lpm_home.path(), project.path(), &["cron", "remove", "snap-job"]);
+    let (ok, mut removed) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "remove", "snap-job"],
+    );
     assert!(ok);
     for j in removed["removed"].as_array_mut().unwrap() {
         redact_job(j);
@@ -693,8 +812,7 @@ fn cron_overlap_replace_records_replaced_status_and_message() {
         .expect("spawn run 1");
 
     let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while (!first_flag.exists() || !pid_file.exists())
-        && std::time::Instant::now() < wait_deadline
+    while (!first_flag.exists() || !pid_file.exists()) && std::time::Instant::now() < wait_deadline
     {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -727,7 +845,11 @@ fn cron_overlap_replace_records_replaced_status_and_message() {
         "expected replace message naming `{run2_id}`, got `{msg}`"
     );
 
-    let (ok_show, shown) = run_json(lpm_home.path(), project.path(), &["cron", "show", "rep-job"]);
+    let (ok_show, shown) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "show", "rep-job"],
+    );
     assert!(ok_show);
     let statuses: Vec<&str> = shown["recent_runs"]
         .as_array()

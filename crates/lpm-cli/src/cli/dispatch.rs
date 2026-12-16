@@ -97,7 +97,8 @@ pub(crate) fn run() -> Result<()> {
         std::process::exit(commands::sessions::run_menu_process());
     }
 
-    if let Some((home, now)) = commands::cron::tick::argv_fast_internal_cron_tick(std::env::args_os())
+    if let Some((home, now)) =
+        commands::cron::tick::argv_fast_internal_cron_tick(std::env::args_os())
     {
         if let Err(error) = privilege::ensure_user_invocation_allowed() {
             exit_with_lpm_error(&error, false);

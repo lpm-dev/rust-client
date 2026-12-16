@@ -28,8 +28,7 @@ const CRONTAB_END_MARKER: &str = "# <<< lpm cron <<<";
 fn home_dispatcher_suffix(lpm_home: &Path) -> Option<String> {
     let canonical = std::fs::canonicalize(lpm_home).unwrap_or_else(|_| lpm_home.to_path_buf());
     if let Some(default_home) = dirs::home_dir().map(|h| h.join(".lpm")) {
-        let default_canonical =
-            std::fs::canonicalize(&default_home).unwrap_or(default_home);
+        let default_canonical = std::fs::canonicalize(&default_home).unwrap_or(default_home);
         if canonical == default_canonical {
             return None;
         }
@@ -193,8 +192,7 @@ pub(crate) fn macos_tcc_protected_folder(path: &Path) -> Option<&'static str> {
         ("Downloads", "~/Downloads"),
     ] {
         let protected = home.join(folder);
-        let protected_canonical =
-            std::fs::canonicalize(&protected).unwrap_or(protected);
+        let protected_canonical = std::fs::canonicalize(&protected).unwrap_or(protected);
         if canonical.starts_with(&protected_canonical) {
             return Some(label);
         }
@@ -295,14 +293,7 @@ fn sync_os_dispatcher_platform(
     let stdout_log = cron_dir.join("dispatcher.out.log");
     let stderr_log = cron_dir.join("dispatcher.err.log");
 
-    let plist = render_macos_cron_plist(
-        &label,
-        exe,
-        lpm_home,
-        &stdout_log,
-        &stderr_log,
-        hints,
-    );
+    let plist = render_macos_cron_plist(&label, exe, lpm_home, &stdout_log, &stderr_log, hints);
     std::fs::write(&plist_path, plist).map_err(LpmError::Io)?;
 
     user_service::run_macos_bootout(Command::new("launchctl").args(["bootout", &target]))
@@ -516,7 +507,8 @@ fn cleanup_linux_systemd_artifacts(lpm_home: &Path) {
         }
     }
     if linux_systemd_user_available() {
-        let _ = user_service::run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]));
+        let _ =
+            user_service::run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]));
     }
 }
 
@@ -864,7 +856,9 @@ pub(crate) fn replace_crontab_block(
             if in_block {
                 return Err(LpmError::Cron {
                     code: "cron.backend_unavailable",
-                    message: "crontab contains nested LPM cron markers; fix `crontab -e` before retrying".into(),
+                    message:
+                        "crontab contains nested LPM cron markers; fix `crontab -e` before retrying"
+                            .into(),
                 });
             }
             in_block = true;
@@ -964,12 +958,11 @@ fn sync_os_dispatcher_platform(
         .map_err(user_service::UserServiceError::into_cron_error)?;
     let plain_home = user_service::windows_plain_path(lpm_home, "schedule cron jobs")
         .map_err(user_service::UserServiceError::into_cron_error)?;
-    let system_dir = lpm_common::platform::windows_system_directory().map_err(|error| {
-        LpmError::Cron {
+    let system_dir =
+        lpm_common::platform::windows_system_directory().map_err(|error| LpmError::Cron {
             code: "cron.backend_unavailable",
             message: format!("couldn't locate Windows system directory: {error}"),
-        }
-    })?;
+        })?;
 
     let cron_dir = lpm_home.join("cron");
     lpm_cron::ensure_private_directory(&cron_dir).map_err(cron_err_to_lpm)?;
@@ -1054,7 +1047,10 @@ pub(crate) fn render_windows_cron_task_xml(
         "--home".to_string(),
         lpm_home.display().to_string(),
     ];
-    let arguments = format!("--headless {}", user_service::quote_windows_command(&command));
+    let arguments = format!(
+        "--headless {}",
+        user_service::quote_windows_command(&command)
+    );
 
     let mut triggers = format!(
         "    <LogonTrigger>\r\n\
@@ -1239,7 +1235,8 @@ mod tests {
         assert!(service.contains("KillMode=process"));
         assert!(service.contains("internal-cron-tick"));
 
-        let timer = render_linux_cron_timer(LINUX_CRON_UNIT_BASE, &WakeHints::HourlyMinutes(vec![0, 30]));
+        let timer =
+            render_linux_cron_timer(LINUX_CRON_UNIT_BASE, &WakeHints::HourlyMinutes(vec![0, 30]));
         assert!(timer.contains("OnCalendar=*-*-* *:00:00"));
         assert!(timer.contains("OnCalendar=*-*-* *:30:00"));
         assert!(timer.contains("Persistent=true"));
@@ -1255,9 +1252,13 @@ mod tests {
             &WakeHints::DailyPairs(vec![(2, 30)]),
         );
         assert!(!block.contains("MAILTO="));
-        let merged =
-            replace_crontab_block(existing, CRONTAB_BEGIN_MARKER, CRONTAB_END_MARKER, Some(&block))
-                .unwrap();
+        let merged = replace_crontab_block(
+            existing,
+            CRONTAB_BEGIN_MARKER,
+            CRONTAB_END_MARKER,
+            Some(&block),
+        )
+        .unwrap();
         assert!(merged.contains("MAILTO=ops@example.com"));
         assert!(merged.contains("0 4 * * * /usr/local/bin/backup.sh"));
         assert!(merged.contains("30 2 * * * /home/alice/.lpm/cron/tick-launcher.sh"));
@@ -1294,10 +1295,7 @@ mod tests {
             macos_cron_service_label(custom_b)
         );
         assert_ne!(linux_cron_unit_base(custom_a), LINUX_CRON_UNIT_BASE);
-        assert_ne!(
-            linux_crontab_markers(custom_a).0,
-            CRONTAB_BEGIN_MARKER
-        );
+        assert_ne!(linux_crontab_markers(custom_a).0, CRONTAB_BEGIN_MARKER);
         assert_ne!(
             windows_cron_task_name("S-1-5-21-1001", custom_a),
             windows_cron_task_name("S-1-5-21-1001", custom_b)

@@ -900,10 +900,7 @@ pub enum LpmError {
     /// Scheduled cron job error with a stable machine-readable code.
     #[error("cron error: {message}")]
     #[diagnostic(code(lpm::cron))]
-    Cron {
-        code: &'static str,
-        message: String,
-    },
+    Cron { code: &'static str, message: String },
 
     /// The relay refused a tunnel because the account can't run one, such
     /// as a plan without tunnels. Retrying doesn't help until the account changes.

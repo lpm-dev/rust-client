@@ -79,9 +79,7 @@ fn parse_timeout_secs(raw: &str) -> Result<u64, LpmError> {
     if secs == 0 || secs > MAX_TIMEOUT_SECS {
         return Err(LpmError::Cron {
             code: "cron.schedule_invalid",
-            message: format!(
-                "timeout `{raw}` must be between 1s and 7d ({MAX_TIMEOUT_SECS}s)"
-            ),
+            message: format!("timeout `{raw}` must be between 1s and 7d ({MAX_TIMEOUT_SECS}s)"),
         });
     }
     Ok(secs)
@@ -99,10 +97,7 @@ fn parse_jitter_secs(raw: &str) -> Result<u64, LpmError> {
 }
 
 fn normalize_project_path(path: PathBuf) -> PathBuf {
-    if let Some(plain) = path
-        .to_str()
-        .and_then(crate::project_fs::plain_drive_path)
-    {
+    if let Some(plain) = path.to_str().and_then(crate::project_fs::plain_drive_path) {
         PathBuf::from(plain)
     } else {
         path
@@ -118,9 +113,7 @@ pub(crate) fn detect_current_project() -> Option<PathBuf> {
     let mut cur = cwd.as_path();
     loop {
         if cur.join("package.json").is_file() || cur.join("lpm.json").is_file() {
-            return Some(
-                canonicalize_project_path(cur).unwrap_or_else(|_| cur.to_path_buf()),
-            );
+            return Some(canonicalize_project_path(cur).unwrap_or_else(|_| cur.to_path_buf()));
         }
         cur = cur.parent()?;
     }
@@ -199,15 +192,8 @@ pub(crate) fn cmd_add(args: CronAddArgs, json_output: bool) -> Result<(), LpmErr
         }
     }
 
-    let mut job = CronJob::new(
-        name,
-        scope,
-        schedule,
-        args.tz.clone(),
-        target,
-        now_utc,
-    )
-    .map_err(cron_err_to_lpm)?;
+    let mut job = CronJob::new(name, scope, schedule, args.tz.clone(), target, now_utc)
+        .map_err(cron_err_to_lpm)?;
     job.env_profile = args.env.clone();
     job.vault_confirmed = vault_confirmed;
     job.approved_vault_keys = approved_vault_keys;
@@ -394,14 +380,11 @@ pub(crate) fn cmd_list(args: CronListArgs, json_output: bool) -> Result<(), LpmE
             other_header_printed = true;
         }
 
-        let last = view.last_run.as_ref().map_or_else(
-            || "never".to_string(),
-            |r| r.status.as_str().to_string(),
-        );
-        let next = view
-            .next_fire_rfc3339
-            .as_deref()
-            .unwrap_or("paused");
+        let last = view
+            .last_run
+            .as_ref()
+            .map_or_else(|| "never".to_string(), |r| r.status.as_str().to_string());
+        let next = view.next_fire_rfc3339.as_deref().unwrap_or("paused");
         println!(
             "  {:<20} {:<15} {:<24} next={}  last={}  [{}]",
             view.job.name,
@@ -515,7 +498,11 @@ pub(crate) fn cmd_update(args: CronUpdateArgs, json_output: bool) -> Result<(), 
     {
         resolve_timezone(Some(tz_name)).map_err(cron_err_to_lpm)?;
     }
-    let parsed_timeout = args.timeout.as_deref().map(parse_timeout_secs).transpose()?;
+    let parsed_timeout = args
+        .timeout
+        .as_deref()
+        .map(parse_timeout_secs)
+        .transpose()?;
     let parsed_jitter = args.jitter.as_deref().map(parse_jitter_secs).transpose()?;
     let resolved_new_cwd = match args.cwd.as_ref() {
         Some(new_cwd) => {
@@ -656,7 +643,10 @@ pub(crate) fn cmd_update(args: CronUpdateArgs, json_output: bool) -> Result<(), 
                 "job": job_to_json(&preview_updated),
             }))?;
         } else {
-            install_ui::done_untrusted(&format!("Dry run: would update `{}`", preview_updated.name));
+            install_ui::done_untrusted(&format!(
+                "Dry run: would update `{}`",
+                preview_updated.name
+            ));
         }
         return Ok(());
     }
@@ -682,10 +672,13 @@ pub(crate) fn cmd_update(args: CronUpdateArgs, json_output: bool) -> Result<(), 
         let (_, new_reg) = store
             .update_registry(now_utc, |reg| {
                 if new_id != old_id
-                    && reg
-                        .jobs
-                        .iter()
-                        .any(|j| j.id != old_id && (j.id == new_id || (j.name == patched_clone.name && j.scope.project_root() == patched_clone.scope.project_root())))
+                    && reg.jobs.iter().any(|j| {
+                        j.id != old_id
+                            && (j.id == new_id
+                                || (j.name == patched_clone.name
+                                    && j.scope.project_root()
+                                        == patched_clone.scope.project_root()))
+                    })
                 {
                     return Err(lpm_cron::CronError::JobExists {
                         name: patched_clone.name,
@@ -795,11 +788,9 @@ pub(crate) fn cmd_set_enabled(
             .map_err(cron_err_to_lpm)?;
 
         let new_hints = compile_wake_hints(&new_reg.jobs, &local_tz);
-        let needs_sync = new_hints != old_hints
-            || (enabled && !inspect_os_dispatcher(root.root()).installed);
-        if needs_sync
-            && let Err(error) = sync_os_dispatcher(root.root(), &new_hints)
-        {
+        let needs_sync =
+            new_hints != old_hints || (enabled && !inspect_os_dispatcher(root.root()).installed);
+        if needs_sync && let Err(error) = sync_os_dispatcher(root.root(), &new_hints) {
             let rollback = previous;
             let _ = store.update_registry(now_utc, |reg| {
                 if let Some(slot) = reg.jobs.iter_mut().find(|j| j.id == target_id) {
@@ -984,7 +975,14 @@ pub(crate) fn cmd_run(args: CronRunArgs, json_output: bool) -> Result<(), LpmErr
 
     let now_utc = current_utc_secs();
     let follow = args.follow && !json_output;
-    let record = execute_job(&store, root.root(), &job, now_utc, RunTrigger::Manual, follow)?;
+    let record = execute_job(
+        &store,
+        root.root(),
+        &job,
+        now_utc,
+        RunTrigger::Manual,
+        follow,
+    )?;
 
     let run_failed = record.status.is_failure()
         || matches!(
@@ -1184,10 +1182,7 @@ pub(crate) fn cmd_next(args: CronNextArgs, json_output: bool) -> Result<(), LpmE
     }
 
     println!("Schedule: {} ({})", expr.raw(), expr.describe());
-    println!(
-        "Timezone: {}",
-        tz.iana_name().unwrap_or("system local")
-    );
+    println!("Timezone: {}", tz.iana_name().unwrap_or("system local"));
     for (idx, fire) in formatted.iter().enumerate() {
         println!("  {}. {fire}", idx + 1);
     }
@@ -1322,13 +1317,21 @@ fn interactive_add_wizard(args: &CronAddArgs) -> Result<(String, String, CronTar
 
     let schedule: String = cliclack::select("Schedule")
         .item("@hourly".to_string(), "Every hour (@hourly)", "0 * * * *")
-        .item("@daily".to_string(), "Every day at midnight (@daily)", "0 0 * * *")
+        .item(
+            "@daily".to_string(),
+            "Every day at midnight (@daily)",
+            "0 0 * * *",
+        )
         .item(
             "0 9 * * MON-FRI".to_string(),
             "Weekdays at 09:00",
             "0 9 * * MON-FRI",
         )
-        .item("@weekly".to_string(), "Every Sunday at midnight (@weekly)", "0 0 * * 0")
+        .item(
+            "@weekly".to_string(),
+            "Every Sunday at midnight (@weekly)",
+            "0 0 * * 0",
+        )
         .item("custom".to_string(), "Custom 5-field cron expression", "")
         .interact()
         .map_err(|e| LpmError::Cron {
@@ -1338,7 +1341,11 @@ fn interactive_add_wizard(args: &CronAddArgs) -> Result<(String, String, CronTar
 
     let schedule = if schedule == "custom" {
         cliclack::input("Cron expression (min hour dom month dow)")
-            .validate(|input: &String| CronExpr::parse(input).map(|_| ()).map_err(|e| e.to_string()))
+            .validate(|input: &String| {
+                CronExpr::parse(input)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
             .interact()
             .map_err(|e| LpmError::Cron {
                 code: "cron.schedule_invalid",
@@ -1392,12 +1399,13 @@ fn interactive_add_wizard(args: &CronAddArgs) -> Result<(String, String, CronTar
                 CronTarget::Lpm { args: parsed }
             }
             _ => {
-                let program: String = cliclack::input("Program executable")
-                    .interact()
-                    .map_err(|e| LpmError::Cron {
-                        code: "cron.schedule_invalid",
-                        message: e.to_string(),
-                    })?;
+                let program: String =
+                    cliclack::input("Program executable")
+                        .interact()
+                        .map_err(|e| LpmError::Cron {
+                            code: "cron.schedule_invalid",
+                            message: e.to_string(),
+                        })?;
                 CronTarget::Exec {
                     program,
                     args: Vec::new(),

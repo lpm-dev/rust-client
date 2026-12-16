@@ -42,12 +42,11 @@ pub(crate) fn resolve_unattended_env(
     project_dir: &Path,
     env_profile: Option<&str>,
 ) -> Result<ResolvedCronEnv, LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(|message| {
-        LpmError::Cron {
+    let config =
+        lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(|message| LpmError::Cron {
             code: "cron.env_unresolvable",
             message: format!("failed to parse lpm.json: {message}"),
-        }
-    })?;
+        })?;
     let Some(profile) = env_profile else {
         return Ok(ResolvedCronEnv {
             vars: HashMap::new(),
@@ -511,7 +510,9 @@ fn build_unattended_environment(
             "PROGRAMFILES(X86)",
         ]
     } else {
-        &["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "SHELL"]
+        &[
+            "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "SHELL",
+        ]
     };
     for key in base_keys {
         if let Ok(val) = std::env::var(key)
@@ -786,10 +787,7 @@ fn resolve_exec_program(
 }
 
 #[cfg(windows)]
-fn resolve_windows_pathext(
-    program: &str,
-    child_env: &BTreeMap<String, String>,
-) -> Option<PathBuf> {
+fn resolve_windows_pathext(program: &str, child_env: &BTreeMap<String, String>) -> Option<PathBuf> {
     let path_var = child_env.get("PATH")?;
     let pathext_raw = child_env
         .get("PATHEXT")
@@ -841,7 +839,10 @@ fn build_direct_package_script_invocation(
     #[cfg(unix)]
     {
         if args.is_empty() {
-            Ok(("/bin/sh".to_string(), vec!["-c".to_string(), script_body.to_string()]))
+            Ok((
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), script_body.to_string()],
+            ))
         } else {
             let quoted_args: Vec<String> = args
                 .iter()
@@ -857,9 +858,15 @@ fn build_direct_package_script_invocation(
         let full = if args.is_empty() {
             script_body.to_string()
         } else {
-            format!("{script_body} {}", crate::user_service::quote_windows_command(args))
+            format!(
+                "{script_body} {}",
+                crate::user_service::quote_windows_command(args)
+            )
         };
-        Ok((comspec, vec!["/d".to_string(), "/s".to_string(), "/c".to_string(), full]))
+        Ok((
+            comspec,
+            vec!["/d".to_string(), "/s".to_string(), "/c".to_string(), full],
+        ))
     }
 }
 
@@ -954,7 +961,9 @@ fn run_child_with_timeout_and_logs(
     let mut active_pumps = 0usize;
 
     let make_masker = || match (log_policy, pattern_set.as_ref()) {
-        (LogPolicy::Redacted, Some(ps)) => Some(ActiveStreamMasker::from_pattern_set(Arc::clone(ps))),
+        (LogPolicy::Redacted, Some(ps)) => {
+            Some(ActiveStreamMasker::from_pattern_set(Arc::clone(ps)))
+        }
         _ => None,
     };
 
@@ -980,9 +989,9 @@ fn run_child_with_timeout_and_logs(
     }
     drop(done_tx);
 
-    let deadline = Instant::now().checked_add(timeout).unwrap_or_else(|| {
-        Instant::now() + Duration::from_secs(7 * 86_400)
-    });
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(7 * 86_400));
     let mut timed_out = false;
     let status = loop {
         match child.try_wait().map_err(LpmError::Io)? {
@@ -1100,11 +1109,7 @@ struct BoundedLogWriter {
 }
 
 impl BoundedLogWriter {
-    fn new(
-        path: Option<&Path>,
-        policy: LogPolicy,
-        follow_stdout: bool,
-    ) -> Result<Self, LpmError> {
+    fn new(path: Option<&Path>, policy: LogPolicy, follow_stdout: bool) -> Result<Self, LpmError> {
         let file = match (path, policy) {
             (Some(p), LogPolicy::Redacted | LogPolicy::Full) => {
                 let mut opts = OpenOptions::new();
@@ -1289,7 +1294,10 @@ mod tests {
         writer.lock().unwrap().finish().unwrap();
 
         let text = std::fs::read_to_string(&log_path).unwrap();
-        assert!(!text.contains(secret), "secret leaked into cron log: {text}");
+        assert!(
+            !text.contains(secret),
+            "secret leaked into cron log: {text}"
+        );
         assert!(text.contains("[hidden:API_TOKEN]"));
 
         #[cfg(unix)]
@@ -1333,7 +1341,10 @@ mod tests {
         writer.lock().unwrap().finish().unwrap();
 
         let text = std::fs::read_to_string(&log_path).unwrap();
-        assert!(!text.contains(secret), "secret leaked across streams: {text}");
+        assert!(
+            !text.contains(secret),
+            "secret leaked across streams: {text}"
+        );
         assert!(text.contains("[hidden:VAULT_SECRET]"));
     }
 
@@ -1341,8 +1352,7 @@ mod tests {
     fn bounded_log_writer_preserves_tail_between_head_cap_and_total_cap() {
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("mid.log");
-        let mut writer =
-            BoundedLogWriter::new(Some(&log_path), LogPolicy::Full, false).unwrap();
+        let mut writer = BoundedLogWriter::new(Some(&log_path), LogPolicy::Full, false).unwrap();
 
         let head = vec![b'A'; writer.head_cap];
         let tail = vec![b'B'; 1024];
