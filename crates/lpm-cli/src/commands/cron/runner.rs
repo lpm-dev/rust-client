@@ -738,10 +738,11 @@ fn resolve_exec_program(
     }
     #[cfg(windows)]
     {
-        if !p.is_absolute() && p.extension().is_none() {
-            if let Some(found) = resolve_windows_pathext(program, child_env) {
-                return found.display().to_string();
-            }
+        if !p.is_absolute()
+            && p.extension().is_none()
+            && let Some(found) = resolve_windows_pathext(program, child_env)
+        {
+            return found.display().to_string();
         }
     }
     let _ = child_env;
@@ -756,8 +757,7 @@ fn resolve_windows_pathext(
     let path_var = child_env.get("PATH")?;
     let pathext_raw = child_env
         .get("PATHEXT")
-        .map(String::as_str)
-        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+        .map_or(".COM;.EXE;.BAT;.CMD", String::as_str);
     let exts: Vec<&str> = pathext_raw
         .split(';')
         .map(str::trim)
@@ -837,8 +837,9 @@ struct ChildOutcome {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn windows_job_object_name(lpm_home: &Path, job_id: &str) -> String {
     use sha2::{Digest, Sha256};
+    let canonical = std::fs::canonicalize(lpm_home).unwrap_or_else(|_| lpm_home.to_path_buf());
     let mut hasher = Sha256::new();
-    hasher.update(lpm_home.to_string_lossy().as_bytes());
+    hasher.update(canonical.to_string_lossy().as_bytes());
     let home_hash = hex::encode(hasher.finalize());
     format!(r"Local\lpm-cron-{}-{job_id}", &home_hash[..8])
 }
@@ -1415,6 +1416,18 @@ mod tests {
             started.elapsed() < Duration::from_secs(6),
             "runner hung waiting on background grandchild pipe: {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn windows_job_object_name_uses_canonical_lpm_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let dot_variant = home.join(".");
+        assert_eq!(
+            windows_job_object_name(&home, "job-1"),
+            windows_job_object_name(&dot_variant, "job-1")
         );
     }
 }

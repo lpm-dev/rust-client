@@ -145,9 +145,8 @@ impl ProcessJob {
 /// [`ProcessJob::new_named`]. Returns `Ok(false)` if no Job with `name` exists.
 pub fn terminate_named(name: &str) -> io::Result<bool> {
     use std::os::windows::ffi::OsStrExt as _;
-    use windows_sys::Win32::System::JobObjects::{
-        JOB_OBJECT_TERMINATE, OpenJobObjectW, TerminateJobObject,
-    };
+    use windows_sys::Win32::System::JobObjects::{OpenJobObjectW, TerminateJobObject};
+    use windows_sys::Win32::System::SystemServices::JOB_OBJECT_TERMINATE;
     let wide: Vec<u16> = std::ffi::OsStr::new(name)
         .encode_wide()
         .chain(std::iter::once(0))
