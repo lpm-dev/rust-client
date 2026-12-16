@@ -607,15 +607,15 @@ pub fn has_method_override(headers: &HeaderMap, query: Option<&str>) -> bool {
 }
 
 /// Checks whether a request body carries a `_method` override parameter in
-/// `application/x-www-form-urlencoded`, `multipart/form-data`, or an untyped
-/// body. Operates directly on raw bytes so non-UTF-8 bytes or chunk boundaries
-/// can never make the check fail open.
+/// `application/x-www-form-urlencoded`, any `multipart/*` type (`form-data`,
+/// `mixed`, `related`), or an untyped body. Operates directly on raw bytes so
+/// non-UTF-8 bytes or chunk boundaries can never make the check fail open.
 pub fn body_has_form_method_override(content_type: Option<&str>, body: &[u8]) -> bool {
     if body.is_empty() {
         return false;
     }
-    let media_type = content_type.map_or("", |ct| ct.split(';').next().unwrap_or("").trim());
-    if media_type.eq_ignore_ascii_case("multipart/form-data") {
+    let media_type = extract_media_type(content_type);
+    if is_multipart_media_type(media_type) {
         return multipart_bytes_have_method_override(body);
     }
     if media_type.is_empty() || media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded")
@@ -625,13 +625,25 @@ pub fn body_has_form_method_override(content_type: Option<&str>, body: &[u8]) ->
     false
 }
 
-/// Returns true if `content_type` is a form or multipart type (or missing)
+/// Returns true if `content_type` is a form or `multipart/*` type (or missing)
 /// where a `_method` override could appear past the pre-buffered body prefix.
 pub fn content_type_may_carry_method_override(content_type: Option<&str>) -> bool {
-    let media_type = content_type.map_or("", |ct| ct.split(';').next().unwrap_or("").trim());
+    let media_type = extract_media_type(content_type);
     media_type.is_empty()
         || media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded")
-        || media_type.eq_ignore_ascii_case("multipart/form-data")
+        || is_multipart_media_type(media_type)
+}
+
+#[inline]
+pub fn is_multipart_media_type(media_type: &str) -> bool {
+    media_type
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("multipart/"))
+}
+
+#[inline]
+pub fn extract_media_type(content_type: Option<&str>) -> &str {
+    content_type.map_or("", |ct| ct.split([';', ',']).next().unwrap_or("").trim())
 }
 
 fn form_pairs_have_method_override(pairs: &str) -> bool {
@@ -641,27 +653,72 @@ fn form_pairs_have_method_override(pairs: &str) -> bool {
 fn form_bytes_have_method_override(bytes: &[u8]) -> bool {
     for pair in bytes.split(|&b| b == b'&' || b == b';') {
         let raw_key = pair.split(|&b| b == b'=').next().unwrap_or(b"");
-        let trimmed = trim_ascii_bytes(raw_key);
-        if trimmed.eq_ignore_ascii_case(b"_method") {
+        if decoded_form_key_is_method_override(raw_key) {
             return true;
-        }
-        if trimmed.contains(&b'%') {
-            let decoded: Vec<u8> = percent_encoding::percent_decode(trimmed).collect();
-            if trim_ascii_bytes(&decoded).eq_ignore_ascii_case(b"_method") {
-                return true;
-            }
         }
     }
     false
 }
 
+/// Zero-allocation comparison of a raw form key (decoding `+` as space and
+/// `%HH` escapes on the fly, trimming leading/trailing ASCII whitespace)
+/// against `_method` and PHP's `.method` alias.
+fn decoded_form_key_is_method_override(raw_key: &[u8]) -> bool {
+    let mut buf = [0u8; 8];
+    let mut len = 0usize;
+    let mut started = false;
+    let mut trailing_ws = false;
+
+    let mut i = 0usize;
+    while i < raw_key.len() {
+        let b = if raw_key[i] == b'%'
+            && i + 2 < raw_key.len()
+            && let Some(dec) = decode_hex_pair(raw_key[i + 1], raw_key[i + 2])
+        {
+            i += 3;
+            dec
+        } else if raw_key[i] == b'+' {
+            i += 1;
+            b' '
+        } else {
+            let v = raw_key[i];
+            i += 1;
+            v
+        };
+        if b.is_ascii_whitespace() {
+            if started {
+                trailing_ws = true;
+            }
+            continue;
+        }
+        if trailing_ws {
+            return false;
+        }
+        started = true;
+        if len >= 7 {
+            return false;
+        }
+        buf[len] = b.to_ascii_lowercase();
+        len += 1;
+    }
+
+    len == 7 && (&buf[..7] == b"_method" || &buf[..7] == b".method")
+}
+
 fn multipart_bytes_have_method_override(bytes: &[u8]) -> bool {
-    // Match `name="_method"`, `name='_method'`, or `name=_method` case-insensitively
+    // Match `name="_method"`, `name='_method'`, `name=_method`, escaped
+    // `name="_meth\od"`, and RFC 2231 `name*=utf-8''_method` case-insensitively
     // across raw multipart headers without requiring whole-body UTF-8 validity.
     let mut i = 0;
     while i + 5 < bytes.len() {
         if bytes[i..i + 4].eq_ignore_ascii_case(b"name") {
             let mut j = i + 4;
+            let is_ext = if j < bytes.len() && bytes[j] == b'*' {
+                j += 1;
+                true
+            } else {
+                false
+            };
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
@@ -670,23 +727,75 @@ fn multipart_bytes_have_method_override(bytes: &[u8]) -> bool {
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                let quote = if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                    let q = bytes[j];
-                    j += 1;
-                    Some(q)
-                } else {
-                    None
-                };
-                if j + 7 <= bytes.len() && bytes[j..j + 7].eq_ignore_ascii_case(b"_method") {
-                    let after = j + 7;
-                    let valid_end = match quote {
-                        Some(q) => after < bytes.len() && bytes[after] == q,
-                        None => {
-                            after == bytes.len()
-                                || matches!(bytes[after], b';' | b'\r' | b'\n' | b' ' | b'\t')
+                if is_ext {
+                    // RFC 2231 `charset'lang'value`
+                    if let Some(first_sq) = bytes[j..].iter().position(|&b| b == b'\'') {
+                        let after_first = j + first_sq + 1;
+                        if let Some(second_sq) =
+                            bytes[after_first..].iter().position(|&b| b == b'\'')
+                        {
+                            let val_start = after_first + second_sq + 1;
+                            let val_end = bytes[val_start..]
+                                .iter()
+                                .position(|&b| matches!(b, b';' | b'\r' | b'\n' | b' ' | b'\t'))
+                                .map_or(bytes.len(), |off| val_start + off);
+                            if decoded_form_key_is_method_override(&bytes[val_start..val_end]) {
+                                return true;
+                            }
                         }
+                    }
+                } else {
+                    let quote = if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let q = bytes[j];
+                        j += 1;
+                        Some(q)
+                    } else {
+                        None
                     };
-                    if valid_end {
+                    let mut unescaped = [0u8; 8];
+                    let mut ulen = 0usize;
+                    let mut too_long = false;
+                    let mut k = j;
+                    let mut valid_end = false;
+                    while k < bytes.len() {
+                        let b = bytes[k];
+                        if let Some(q) = quote {
+                            if b == q {
+                                valid_end = true;
+                                break;
+                            }
+                            if b == b'\\' && k + 1 < bytes.len() {
+                                k += 1;
+                                let esc = bytes[k];
+                                if ulen < 7 {
+                                    unescaped[ulen] = esc.to_ascii_lowercase();
+                                    ulen += 1;
+                                } else {
+                                    too_long = true;
+                                }
+                                k += 1;
+                                continue;
+                            }
+                        } else if matches!(b, b';' | b'\r' | b'\n' | b' ' | b'\t') {
+                            valid_end = true;
+                            break;
+                        }
+                        if ulen < 7 {
+                            unescaped[ulen] = b.to_ascii_lowercase();
+                            ulen += 1;
+                        } else {
+                            too_long = true;
+                        }
+                        k += 1;
+                    }
+                    if quote.is_none() && k == bytes.len() {
+                        valid_end = true;
+                    }
+                    if valid_end
+                        && !too_long
+                        && ulen == 7
+                        && (&unescaped[..7] == b"_method" || &unescaped[..7] == b".method")
+                    {
                         return true;
                     }
                 }
@@ -695,25 +804,6 @@ fn multipart_bytes_have_method_override(bytes: &[u8]) -> bool {
         i += 1;
     }
     false
-}
-
-#[inline]
-fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = s.split_first() {
-        if first.is_ascii_whitespace() {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = s.split_last() {
-        if last.is_ascii_whitespace() {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s
 }
 
 /// Evaluates `HttpPathPolicy` against `(method_upper, parsed_path)`.
@@ -1751,6 +1841,26 @@ mod tests {
         assert!(body_has_form_method_override(
             Some("multipart/form-data; boundary=abc"),
             b"--abc\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nDELETE\r\n--abc--"
+        ));
+        assert!(body_has_form_method_override(
+            Some("multipart/mixed; boundary=abc"),
+            b"--abc\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nDELETE\r\n--abc--"
+        ));
+        assert!(body_has_form_method_override(
+            Some("multipart/related; boundary=abc"),
+            b"--abc\r\nContent-Disposition: form-data; name=\"_meth\\od\"\r\n\r\nDELETE\r\n--abc--"
+        ));
+        assert!(body_has_form_method_override(
+            Some("multipart/form-data; boundary=abc"),
+            b"--abc\r\nContent-Disposition: form-data; name*=UTF-8''_method\r\n\r\nDELETE\r\n--abc--"
+        ));
+        assert!(body_has_form_method_override(
+            Some("application/x-www-form-urlencoded, text/plain"),
+            b"a=1&+_method=DELETE"
+        ));
+        assert!(body_has_form_method_override(
+            Some("application/x-www-form-urlencoded"),
+            b"a=1&.method=DELETE"
         ));
         assert!(!body_has_form_method_override(
             Some("application/json"),

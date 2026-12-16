@@ -52,9 +52,9 @@ use crate::decode::{
 use crate::matching::{
     ActiveHttpBinding, BROKER_PORT_BLOCK_END, BROKER_PORT_BLOCK_START, RequestRejection,
     StandinScanner, binding_matches_host, body_has_form_method_override,
-    content_type_may_carry_method_override, inspect_and_substitute_request, normalize_host,
-    validate_chained_proxy_target, validate_connect_target, validate_resolved_chained_proxy_addr,
-    validate_resolved_connect_addr,
+    content_type_may_carry_method_override, extract_media_type, inspect_and_substitute_request,
+    is_multipart_media_type, normalize_host, validate_chained_proxy_target,
+    validate_connect_target, validate_resolved_chained_proxy_addr, validate_resolved_connect_addr,
 };
 use crate::placeholder::{InjectedForms, PlaceholderError, generate_placeholder};
 use crate::scrub::{JsonRedactError, ResponseScrubber, StreamScrubber, redact_json_fields};
@@ -1595,7 +1595,7 @@ fn classify_redaction_mode(headers: &HeaderMap) -> RedactionMode {
         return RedactionMode::SingleJsonDocument;
     };
     let mt = raw_ct
-        .split(';')
+        .split([';', ','])
         .next()
         .unwrap_or("")
         .trim()
@@ -1609,17 +1609,17 @@ fn classify_redaction_mode(headers: &HeaderMap) -> RedactionMode {
     ) {
         return RedactionMode::StreamingNdjson;
     }
-    if mt.starts_with("image/")
+    // Only unambiguous non-JSON binary formats use `BinaryByteScrub` (with an
+    // additional first-byte JSON sniff guard). `application/octet-stream` and
+    // `image/svg+xml` stay on `SingleJsonDocument` so JSON/text downloads cannot
+    // bypass mandatory field redaction.
+    if (mt.starts_with("image/") && mt != "image/svg+xml")
         || mt.starts_with("audio/")
         || mt.starts_with("video/")
         || mt.starts_with("font/")
         || matches!(
             mt.as_str(),
-            "application/octet-stream"
-                | "application/pdf"
-                | "application/zip"
-                | "application/gzip"
-                | "application/wasm"
+            "application/pdf" | "application/zip" | "application/gzip" | "application/wasm"
         )
     {
         return RedactionMode::BinaryByteScrub;
@@ -1627,18 +1627,26 @@ fn classify_redaction_mode(headers: &HeaderMap) -> RedactionMode {
     RedactionMode::SingleJsonDocument
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum StreamLineMode {
     Ndjson,
     Sse,
+    /// Verifies the first non-whitespace/non-BOM bytes of a binary response on a
+    /// redaction-required host do not begin a JSON value (`{`, `[`, `"`), then
+    /// switches to zero-copy passthrough.
+    BinaryGuard,
 }
 
-/// Fail-closed line-by-line JSON field redactor for streaming NDJSON and SSE
-/// responses on redaction-required hosts.
+/// Fail-closed streaming guard / line-by-line JSON field redactor for NDJSON,
+/// SSE, and binary responses on redaction-required hosts.
 struct StreamLineRedactor {
     mode: StreamLineMode,
     redact_fields: Arc<Vec<String>>,
     pending: Vec<u8>,
+    bom_buf: Vec<u8>,
+    bom_checked: bool,
+    pending_cr: bool,
+    binary_verified: bool,
 }
 
 impl StreamLineRedactor {
@@ -1647,31 +1655,177 @@ impl StreamLineRedactor {
             mode,
             redact_fields,
             pending: Vec::new(),
+            bom_buf: Vec::new(),
+            bom_checked: false,
+            pending_cr: false,
+            binary_verified: false,
         }
+    }
+
+    #[inline]
+    fn is_zero_copy_passthrough(&self) -> bool {
+        self.mode == StreamLineMode::BinaryGuard && self.binary_verified
     }
 
     fn push(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> Result<(), io::Error> {
         if chunk.is_empty() {
             return Ok(());
         }
-        let mut rest = chunk;
-        while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
-            let segment = &rest[..=nl];
-            if self.pending.len().saturating_add(segment.len()) > MAX_STREAM_REDACT_LINE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "streaming JSON redaction line exceeded 256 KiB cap",
-                ));
+        if self.mode == StreamLineMode::BinaryGuard {
+            if self.binary_verified {
+                out.extend_from_slice(chunk);
+                return Ok(());
             }
-            if self.pending.is_empty() {
-                self.process_line(segment, true, out)?;
+            if !self.bom_checked {
+                self.bom_buf.extend_from_slice(chunk);
+                if self.bom_buf.len() < 3 && b"\xEF\xBB\xBF".starts_with(&self.bom_buf) {
+                    return Ok(());
+                }
+                self.bom_checked = true;
+                let buf = std::mem::take(&mut self.bom_buf);
+                let after_bom = buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&buf);
+                if let Some(&first_non_ws) = after_bom.iter().find(|&&b| !b.is_ascii_whitespace()) {
+                    if matches!(first_non_ws, b'{' | b'[' | b'"') {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "binary response on redaction-required host begins with JSON token",
+                        ));
+                    }
+                    self.binary_verified = true;
+                    out.extend_from_slice(&buf);
+                } else {
+                    self.pending.extend_from_slice(&buf);
+                    if self.pending.len() > MAX_STREAM_REDACT_LINE_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "leading whitespace on binary response exceeded cap",
+                        ));
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(&first_non_ws) = chunk.iter().find(|&&b| !b.is_ascii_whitespace()) {
+                if matches!(first_non_ws, b'{' | b'[' | b'"') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "binary response on redaction-required host begins with JSON token",
+                    ));
+                }
+                self.binary_verified = true;
+                if !self.pending.is_empty() {
+                    out.extend_from_slice(&self.pending);
+                    self.pending.clear();
+                }
+                out.extend_from_slice(chunk);
             } else {
-                self.pending.extend_from_slice(segment);
-                let line = std::mem::take(&mut self.pending);
-                self.process_line(&line, true, out)?;
+                self.pending.extend_from_slice(chunk);
+                if self.pending.len() > MAX_STREAM_REDACT_LINE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "leading whitespace on binary response exceeded cap",
+                    ));
+                }
             }
-            rest = &rest[nl + 1..];
+            return Ok(());
         }
+
+        // Strip optional UTF-8 BOM at start of SSE streams per the WHATWG EventSource spec.
+        let owned_first: Vec<u8>;
+        let mut rest: &[u8] = if self.mode == StreamLineMode::Sse && !self.bom_checked {
+            self.bom_buf.extend_from_slice(chunk);
+            if self.bom_buf.len() < 3 && b"\xEF\xBB\xBF".starts_with(&self.bom_buf) {
+                return Ok(());
+            }
+            self.bom_checked = true;
+            owned_first = std::mem::take(&mut self.bom_buf);
+            owned_first
+                .strip_prefix(b"\xEF\xBB\xBF")
+                .unwrap_or(&owned_first)
+        } else {
+            chunk
+        };
+
+        if self.mode == StreamLineMode::Sse {
+            // Handle a trailing `\r` from the previous chunk: `\r\n` is one CRLF
+            // terminator; `\r` followed by anything else ends the line immediately.
+            if self.pending_cr {
+                self.pending_cr = false;
+                if let Some(after_lf) = rest.strip_prefix(b"\n") {
+                    self.flush_pending_line(b"\r\n", out)?;
+                    rest = after_lf;
+                } else {
+                    self.flush_pending_line(b"\r", out)?;
+                }
+            }
+            while let Some(pos) = rest.iter().position(|&b| b == b'\n' || b == b'\r') {
+                let line_part = &rest[..pos];
+                if self.pending.len().saturating_add(line_part.len()) > MAX_STREAM_REDACT_LINE_BYTES
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "streaming JSON redaction line exceeded 256 KiB cap",
+                    ));
+                }
+                if rest[pos] == b'\r' {
+                    if pos + 1 == rest.len() {
+                        self.pending.extend_from_slice(line_part);
+                        self.pending_cr = true;
+                        return Ok(());
+                    }
+                    let (ending, advance): (&[u8], usize) = if rest[pos + 1] == b'\n' {
+                        (b"\r\n", pos + 2)
+                    } else {
+                        (b"\r", pos + 1)
+                    };
+                    if self.pending.is_empty() {
+                        self.process_line_content(line_part, ending, out)?;
+                    } else {
+                        self.pending.extend_from_slice(line_part);
+                        self.flush_pending_line(ending, out)?;
+                    }
+                    rest = &rest[advance..];
+                } else {
+                    if self.pending.is_empty() {
+                        self.process_line_content(line_part, b"\n", out)?;
+                    } else {
+                        self.pending.extend_from_slice(line_part);
+                        self.flush_pending_line(b"\n", out)?;
+                    }
+                    rest = &rest[pos + 1..];
+                }
+            }
+        } else {
+            while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                let line_part = &rest[..nl];
+                if self.pending.len().saturating_add(line_part.len()) > MAX_STREAM_REDACT_LINE_BYTES
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "streaming JSON redaction line exceeded 256 KiB cap",
+                    ));
+                }
+                let (content, ending): (&[u8], &[u8]) =
+                    if let Some(stripped) = line_part.strip_suffix(b"\r") {
+                        (stripped, b"\r\n")
+                    } else {
+                        (line_part, b"\n")
+                    };
+                if self.pending.is_empty() {
+                    self.process_line_content(content, ending, out)?;
+                } else {
+                    self.pending.extend_from_slice(line_part);
+                    let had_cr = self.pending.last() == Some(&b'\r');
+                    if had_cr {
+                        self.pending.pop();
+                        self.flush_pending_line(b"\r\n", out)?;
+                    } else {
+                        self.flush_pending_line(b"\n", out)?;
+                    }
+                }
+                rest = &rest[nl + 1..];
+            }
+        }
+
         if !rest.is_empty() {
             if self.pending.len().saturating_add(rest.len()) > MAX_STREAM_REDACT_LINE_BYTES {
                 return Err(io::Error::new(
@@ -1685,46 +1839,87 @@ impl StreamLineRedactor {
     }
 
     fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), io::Error> {
+        if self.mode == StreamLineMode::BinaryGuard {
+            if !self.bom_buf.is_empty() {
+                let buf = std::mem::take(&mut self.bom_buf);
+                let after_bom = buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&buf);
+                if let Some(&first_non_ws) = after_bom.iter().find(|&&b| !b.is_ascii_whitespace())
+                    && matches!(first_non_ws, b'{' | b'[' | b'"')
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "binary response on redaction-required host begins with JSON token",
+                    ));
+                }
+                out.extend_from_slice(&buf);
+            }
+            if !self.pending.is_empty() {
+                out.extend_from_slice(&self.pending);
+                self.pending.clear();
+            }
+            return Ok(());
+        }
+        if !self.bom_buf.is_empty() {
+            let buf = std::mem::take(&mut self.bom_buf);
+            self.bom_checked = true;
+            let after_bom = buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&buf);
+            self.pending.extend_from_slice(after_bom);
+        }
+        if self.pending_cr {
+            self.pending_cr = false;
+            return self.flush_pending_line(b"\r", out);
+        }
         if self.pending.is_empty() {
             return Ok(());
         }
-        let line = std::mem::take(&mut self.pending);
-        self.process_line(&line, false, out)
+        self.flush_pending_line(b"", out)
     }
 
-    fn process_line(
+    fn flush_pending_line(&mut self, ending: &[u8], out: &mut Vec<u8>) -> Result<(), io::Error> {
+        let res = Self::process_line_content_inner(
+            self.mode,
+            &self.redact_fields,
+            &self.pending,
+            ending,
+            out,
+        );
+        self.pending.clear();
+        res
+    }
+
+    fn process_line_content(
         &self,
-        raw_line: &[u8],
-        had_newline: bool,
+        content: &[u8],
+        ending: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), io::Error> {
-        let (content, ending): (&[u8], &[u8]) = if had_newline {
-            if let Some(stripped) = raw_line.strip_suffix(b"\r\n") {
-                (stripped, b"\r\n")
-            } else if let Some(stripped) = raw_line.strip_suffix(b"\n") {
-                (stripped, b"\n")
-            } else {
-                (raw_line, b"")
-            }
-        } else {
-            (raw_line, b"")
-        };
+        Self::process_line_content_inner(self.mode, &self.redact_fields, content, ending, out)
+    }
 
-        match self.mode {
+    fn process_line_content_inner(
+        mode: StreamLineMode,
+        redact_fields: &[String],
+        content: &[u8],
+        ending: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), io::Error> {
+        match mode {
             StreamLineMode::Ndjson => {
                 let trimmed = trim_ws(content);
                 if trimmed.is_empty() {
-                    out.extend_from_slice(raw_line);
+                    out.extend_from_slice(content);
+                    out.extend_from_slice(ending);
                     return Ok(());
                 }
-                match redact_json_fields(trimmed, &self.redact_fields) {
+                match redact_json_fields(trimmed, redact_fields) {
                     Ok(Some(redacted)) => {
                         out.extend_from_slice(&redacted);
                         out.extend_from_slice(ending);
                         Ok(())
                     }
                     Ok(None) => {
-                        out.extend_from_slice(raw_line);
+                        out.extend_from_slice(content);
+                        out.extend_from_slice(ending);
                         Ok(())
                     }
                     Err(_) => Err(io::Error::new(
@@ -1734,32 +1929,55 @@ impl StreamLineRedactor {
                 }
             }
             StreamLineMode::Sse => {
+                if content.is_empty() || content.starts_with(b":") {
+                    out.extend_from_slice(content);
+                    out.extend_from_slice(ending);
+                    return Ok(());
+                }
                 if let Some(payload) = content.strip_prefix(b"data:") {
                     let trimmed = trim_ws(payload);
-                    if trimmed != b"[DONE]"
-                        && (trimmed.starts_with(b"{") || trimmed.starts_with(b"["))
-                    {
-                        return match redact_json_fields(trimmed, &self.redact_fields) {
-                            Ok(Some(redacted)) => {
-                                out.extend_from_slice(b"data: ");
-                                out.extend_from_slice(&redacted);
-                                out.extend_from_slice(ending);
-                                Ok(())
-                            }
-                            Ok(None) => {
-                                out.extend_from_slice(raw_line);
-                                Ok(())
-                            }
-                            Err(_) => Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "SSE JSON data line could not be parsed for mandatory field redaction",
-                            )),
-                        };
+                    if trimmed.is_empty() || trimmed == b"[DONE]" {
+                        out.extend_from_slice(content);
+                        out.extend_from_slice(ending);
+                        return Ok(());
                     }
+                    return match redact_json_fields(trimmed, redact_fields) {
+                        Ok(Some(redacted)) => {
+                            out.extend_from_slice(b"data: ");
+                            out.extend_from_slice(&redacted);
+                            out.extend_from_slice(ending);
+                            Ok(())
+                        }
+                        Ok(None) => {
+                            out.extend_from_slice(content);
+                            out.extend_from_slice(ending);
+                            Ok(())
+                        }
+                        Err(_) => Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "SSE data line could not be parsed as JSON for mandatory field redaction",
+                        )),
+                    };
                 }
-                out.extend_from_slice(raw_line);
-                Ok(())
+                // Strict SSE grammar: only known EventSource metadata fields
+                // (`event:`, `id:`, `retry:`, or bare field names) are allowed;
+                // arbitrary lines (e.g. pretty-printed JSON labeled `text/event-stream`)
+                // fail closed.
+                let is_sse_meta = content.starts_with(b"event:")
+                    || content.starts_with(b"id:")
+                    || content.starts_with(b"retry:")
+                    || matches!(content, b"data" | b"event" | b"id" | b"retry");
+                if is_sse_meta {
+                    out.extend_from_slice(content);
+                    out.extend_from_slice(ending);
+                    return Ok(());
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-SSE line rejected on redaction-required host",
+                ))
             }
+            StreamLineMode::BinaryGuard => unreachable!("handled in push/finish"),
         }
     }
 }
@@ -1962,8 +2180,10 @@ impl Body for ScrubbedResponseBody {
                                 }
                             };
                             if let Some(scrubbed_bytes) = scrubbed_opt {
-                                if let Some(ref mut lr) = this.line_redactor {
-                                    let mut redacted_out = Vec::with_capacity(scrubbed_bytes.len());
+                                if let Some(ref mut lr) = this.line_redactor
+                                    && !lr.is_zero_copy_passthrough()
+                                {
+                                    let mut redacted_out = Vec::new();
                                     if let Err(e) = lr.push(&scrubbed_bytes, &mut redacted_out) {
                                         this.finished = true;
                                         this.up_body = None;
@@ -2194,6 +2414,28 @@ async fn handle_bound_http_request(
             started,
         )
         .await);
+    }
+
+    // Refuse duplicate `Content-Type` headers on authenticated requests so a
+    // second form-urlencoded header cannot evade `_method` override detection.
+    if !sub_outcome.substituted_keys.is_empty()
+        && parts.headers.get_all(CONTENT_TYPE).iter().count() > 1
+    {
+        ctx.session.log.record_request(
+            primary_binding_key,
+            &ctx.connect_host,
+            method.as_str(),
+            &sub_outcome.canonical_path,
+            Some(400),
+            0,
+            started.elapsed().as_millis() as u64,
+            SessionOutcome::MethodOverrideRefused,
+        );
+        return Ok(json_error_response(
+            StatusCode::BAD_REQUEST,
+            "credential_method_override_refused",
+            "duplicate Content-Type header is refused on authenticated requests",
+        ));
     }
 
     // Inspect request body BEFORE registering dynamic Basic scrub forms or
@@ -2431,7 +2673,7 @@ async fn handle_bound_http_request(
                     }
                 }
             };
-        let Ok(_json_permit) = json_permit_res else {
+        let Ok(json_permit) = json_permit_res else {
             ctx.session.log.record_request(
                 primary_binding_key,
                 &ctx.connect_host,
@@ -2488,7 +2730,7 @@ async fn handle_bound_http_request(
                 "JSON redaction memory budget exhausted",
             ));
         };
-        let mut held_byte_permits = vec![first_unit];
+        let mut held_byte_permit = first_unit;
         let mut reserved_units: usize = 1;
 
         let json_caps = DecodeCaps {
@@ -2618,7 +2860,7 @@ async fn handle_bound_http_request(
                                 .try_acquire_many_owned(extra)
                             {
                                 Ok(p) => {
-                                    held_byte_permits.push(p);
+                                    held_byte_permit.merge(p);
                                     reserved_units = needed_units;
                                 }
                                 Err(_) => {
@@ -2717,17 +2959,19 @@ async fn handle_bound_http_request(
         let redact_res = if scrubbed_buf.len() >= JSON_REDACT_BLOCKING_THRESHOLD {
             let fields = Arc::clone(redact_list);
             tokio::task::spawn_blocking(move || {
-                let res = redact_json_fields(&scrubbed_buf, &fields);
-                (scrubbed_buf, res)
+                // Keep permits owned on the blocking thread so client disconnect
+                // cancellation cannot free the budget while DOM parsing is still live.
+                let _hold = (json_permit, held_byte_permit);
+                redact_json_fields(&scrubbed_buf, &fields).map(|opt| opt.unwrap_or(scrubbed_buf))
             })
             .await
-            .map_or(Err(JsonRedactError::SerializeFailed), |(orig, res)| {
-                res.map(|opt| opt.unwrap_or(orig))
-            })
+            .unwrap_or(Err(JsonRedactError::SerializeFailed))
         } else {
-            redact_json_fields(&scrubbed_buf, redact_list).map(|opt| opt.unwrap_or(scrubbed_buf))
+            let res = redact_json_fields(&scrubbed_buf, redact_list)
+                .map(|opt| opt.unwrap_or(scrubbed_buf));
+            drop((json_permit, held_byte_permit));
+            res
         };
-        drop(held_byte_permits);
 
         let final_bytes = match redact_res {
             Ok(bytes) => bytes,
@@ -2798,6 +3042,9 @@ async fn handle_bound_http_request(
         }
         (Some(fields), Some(RedactionMode::StreamingSse)) => {
             Some(StreamLineRedactor::new(StreamLineMode::Sse, fields))
+        }
+        (Some(fields), Some(RedactionMode::BinaryByteScrub)) => {
+            Some(StreamLineRedactor::new(StreamLineMode::BinaryGuard, fields))
         }
         _ => None,
     };
@@ -3163,8 +3410,8 @@ async fn prepare_inspected_request_body(
     } else {
         let method_override_mode =
             if has_substituted_keys && content_type_may_carry_method_override(content_type) {
-                let mt = content_type.map_or("", |ct| ct.split(';').next().unwrap_or("").trim());
-                if mt.eq_ignore_ascii_case("multipart/form-data") {
+                let mt = extract_media_type(content_type);
+                if is_multipart_media_type(mt) {
                     StreamMethodOverrideMode::Multipart
                 } else {
                     StreamMethodOverrideMode::FormUrlEncoded

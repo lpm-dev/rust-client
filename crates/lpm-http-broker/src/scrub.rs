@@ -550,8 +550,10 @@ pub enum JsonRedactError {
 /// `auth_token` / `authToken`) to `"[redacted]"`.
 ///
 /// Fails closed (`Err(JsonRedactError::InvalidJson)`) if `body` is non-empty and
-/// does not parse as a single JSON value. Returns `Ok(None)` when valid JSON
-/// contained no matching fields.
+/// does not parse as a single JSON value. Always re-serializes non-empty valid
+/// JSON when `redact_fields` is non-empty so shadowed duplicate keys at any
+/// nesting level are stripped from wire bytes. Returns `Ok(None)` only when
+/// `redact_fields` or `body` is empty.
 pub fn redact_json_fields(
     body: &[u8],
     redact_fields: &[String],

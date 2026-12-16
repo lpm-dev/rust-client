@@ -433,6 +433,50 @@ async fn spawn_fake_http_upstream(
                                     .body(make_box_body(raw))
                                     .unwrap()
                             }
+                            "/2010-04-01/Accounts/AC1/OctetJson.bin" => {
+                                let body = r#"{"sid":"SM1","auth_token":"octet_leaked_token"}"#;
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/octet-stream")
+                                    .body(make_box_body(body))
+                                    .unwrap()
+                            }
+                            "/2010-04-01/Accounts/AC1/FakeAudioJson.mp3" => {
+                                let body = r#"{"sid":"SM1","auth_token":"fake_audio_token"}"#;
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "audio/mpeg")
+                                    .body(make_box_body(body))
+                                    .unwrap()
+                            }
+                            "/2010-04-01/Accounts/AC1/PrettySse.sse" => {
+                                let body = "{\n  \"auth_token\": \"pretty_sse_leaked\"\n}\n";
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "text/event-stream")
+                                    .body(make_box_body(body))
+                                    .unwrap()
+                            }
+                            "/2010-04-01/Accounts/AC1/CrBomSse.sse" => {
+                                let mut raw = Vec::new();
+                                raw.extend_from_slice(b"\xEF\xBB\xBF");
+                                raw.extend_from_slice(
+                                    b"event: ready\rdata: {\"auth_token\":\"cr_bom_secret\"}\r\r",
+                                );
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "text/event-stream")
+                                    .body(make_box_body(raw))
+                                    .unwrap()
+                            }
+                            "/2010-04-01/Accounts/AC1/BadStream.ndjson" => {
+                                let body = "{\"ok\":1}\nnot-json-at-all\n";
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/x-ndjson")
+                                    .body(make_box_body(body))
+                                    .unwrap()
+                            }
                             "/v1/ws-reject" => {
                                 let raw = format!(
                                     r#"{{"auth_token":"leaked_ws_auth_token","raw":"{secret}"}}"#
@@ -2295,6 +2339,82 @@ async fn redaction_required_host_fails_closed_on_jsonp_and_handles_concurrent_re
             .any(|w| w == real_twilio.as_bytes())
     );
 
+    // 1e. JSON labeled `application/octet-stream` is still field-redacted (never raw).
+    let oct_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://api.twilio.com/2010-04-01/Accounts/AC1/OctetJson.bin")
+        .header(AUTHORIZATION, format!("Basic {basic}"))
+        .body(make_box_body(Bytes::new()))
+        .unwrap();
+    let oct_resp = sender.send_request(oct_req).await.unwrap();
+    assert_eq!(oct_resp.status(), StatusCode::OK);
+    let oct_body = oct_resp.into_body().collect().await.unwrap().to_bytes();
+    let oct_text = std::str::from_utf8(&oct_body).unwrap();
+    assert!(!oct_text.contains("octet_leaked_token"));
+    assert!(oct_text.contains("[redacted]"));
+
+    // 1f. JSON disguised as `audio/mpeg` fails closed on the first-byte JSON sniff guard.
+    let fake_audio_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://api.twilio.com/2010-04-01/Accounts/AC1/FakeAudioJson.mp3")
+        .header(AUTHORIZATION, format!("Basic {basic}"))
+        .body(make_box_body(Bytes::new()))
+        .unwrap();
+    let fake_audio_failed = match sender.send_request(fake_audio_req).await {
+        Err(_) => true,
+        Ok(resp) => resp.into_body().collect().await.is_err(),
+    };
+    assert!(
+        fake_audio_failed,
+        "JSON disguised as audio/mpeg must abort fail-closed"
+    );
+
+    // 1g. Pretty-printed JSON labeled `text/event-stream` fails closed (non-SSE lines rejected).
+    let pretty_sse_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://api.twilio.com/2010-04-01/Accounts/AC1/PrettySse.sse")
+        .header(AUTHORIZATION, format!("Basic {basic}"))
+        .body(make_box_body(Bytes::new()))
+        .unwrap();
+    let pretty_sse_failed = match sender.send_request(pretty_sse_req).await {
+        Err(_) => true,
+        Ok(resp) => resp.into_body().collect().await.is_err(),
+    };
+    assert!(
+        pretty_sse_failed,
+        "pretty-printed JSON labeled text/event-stream must abort fail-closed"
+    );
+
+    // 1h. Leading UTF-8 BOM + bare `\r` SSE stream redacts `auth_token`.
+    let cr_sse_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://api.twilio.com/2010-04-01/Accounts/AC1/CrBomSse.sse")
+        .header(AUTHORIZATION, format!("Basic {basic}"))
+        .body(make_box_body(Bytes::new()))
+        .unwrap();
+    let cr_sse_resp = sender.send_request(cr_sse_req).await.unwrap();
+    assert_eq!(cr_sse_resp.status(), StatusCode::OK);
+    let cr_sse_body = cr_sse_resp.into_body().collect().await.unwrap().to_bytes();
+    let cr_sse_text = std::str::from_utf8(&cr_sse_body).unwrap();
+    assert!(!cr_sse_text.contains("cr_bom_secret"));
+    assert!(cr_sse_text.contains("[redacted]"));
+
+    // 1i. Malformed NDJSON line aborts the stream fail-closed.
+    let bad_nd_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://api.twilio.com/2010-04-01/Accounts/AC1/BadStream.ndjson")
+        .header(AUTHORIZATION, format!("Basic {basic}"))
+        .body(make_box_body(Bytes::new()))
+        .unwrap();
+    let bad_nd_failed = match sender.send_request(bad_nd_req).await {
+        Err(_) => true,
+        Ok(resp) => resp.into_body().collect().await.is_err(),
+    };
+    assert!(
+        bad_nd_failed,
+        "malformed NDJSON line must abort stream fail-closed"
+    );
+
     // 2. 8 concurrent JSON redactions on the same host all succeed with 200 and
     //    redacted `auth_token`.
     let mut futs = Vec::new();
@@ -2458,6 +2578,53 @@ async fn streaming_body_standin_past_256kib_returns_403_and_strips_range_and_for
             .contains("credential_method_override_refused")
     );
     assert_eq!(hits.load(Ordering::SeqCst), hits_before_form);
+
+    // 2b. Duplicate Content-Type headers on authenticated request are refused with 400.
+    let dup_ct_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.openai.com/v1/upload")
+        .header(AUTHORIZATION, format!("Bearer {standin}"))
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(make_box_body("_method=DELETE"))
+        .unwrap();
+    let dup_ct_resp = sender.send_request(dup_ct_req).await.unwrap();
+    assert_eq!(dup_ct_resp.status(), StatusCode::BAD_REQUEST);
+    let _ = dup_ct_resp.into_body().collect().await.unwrap();
+
+    // 2c. Streamed authenticated form body > 256 KiB with `_method=DELETE` past 256 KiB
+    //     is refused with 400 credential_method_override_refused.
+    let (ftx, frx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        for _ in 0..7 {
+            let _ = ftx
+                .send(Ok(Frame::data(Bytes::from(vec![b'x'; 40 * 1024]))))
+                .await;
+        }
+        let _ = ftx
+            .send(Ok(Frame::data(Bytes::from_static(b"&_method=DELETE"))))
+            .await;
+    });
+    let big_form_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.openai.com/v1/upload")
+        .header(AUTHORIZATION, format!("Bearer {standin}"))
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(BodyExt::boxed(StreamBody::new(ReceiverStream(frx))))
+        .unwrap();
+    let big_form_resp = sender.send_request(big_form_req).await.unwrap();
+    assert_eq!(big_form_resp.status(), StatusCode::BAD_REQUEST);
+    let big_form_body = big_form_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert!(
+        std::str::from_utf8(&big_form_body)
+            .unwrap()
+            .contains("credential_method_override_refused")
+    );
 
     // 3. Stand-in appearing past 256 KiB and split across two streamed chunks must
     //    return `403 credential_placement_mismatch` (not 502).
