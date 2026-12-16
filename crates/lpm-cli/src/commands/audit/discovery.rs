@@ -105,6 +105,33 @@ impl DiscoveredPackage {
     }
 }
 
+/// Whether a package's installation status is absent or uncertain for graph
+/// traversal (`>`, `>>`, `:has()`, `:depends-on()`).
+pub(crate) fn is_uncertain_or_absent_for_graph(
+    manager: ManagerKind,
+    pkg: &DiscoveredPackage,
+) -> bool {
+    if manager == ManagerKind::Lpm {
+        pkg.installed == Some(Installation::Unknown)
+            || (pkg.platform_skipped && pkg.installed == Some(Installation::Absent))
+    } else {
+        matches!(
+            pkg.scan_mode,
+            ScanMode::LocalMissing | ScanMode::NotInstalled
+        )
+    }
+}
+
+/// Whether discovery resolved an exact on-disk installation path for this
+/// package rather than a speculative top-level `node_modules/<name>` probe.
+pub(crate) fn has_exact_install_path(manager: ManagerKind, pkg: &DiscoveredPackage) -> bool {
+    match manager {
+        ManagerKind::Lpm | ManagerKind::Npm => true,
+        ManagerKind::Pnpm => pkg.path.starts_with("node_modules/.pnpm/"),
+        ManagerKind::Yarn | ManagerKind::Bun | ManagerKind::FallbackNodeModules => false,
+    }
+}
+
 /// Which package manager produced the inventory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagerKind {
@@ -216,6 +243,10 @@ impl DiscoveryResult {
         self.lpm_lockfile.as_deref()
     }
 
+    pub(crate) fn retained_lpm_lockfile_arc(&self) -> Option<Arc<lpm_lockfile::Lockfile>> {
+        self.lpm_lockfile.as_ref().map(Arc::clone)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_lpm_lockfile_for_test(&mut self, lockfile: Arc<lpm_lockfile::Lockfile>) {
         self.lpm_lockfile = Some(lockfile);
@@ -250,13 +281,14 @@ impl DiscoveryResult {
     /// rows stay aligned for [`Self::remove_packages`] and the query graph.
     #[cfg(test)]
     pub(crate) fn include_workspace_root_graph(&mut self) {
-        self.include_workspace_root_graph_with_options(false, true);
+        self.include_workspace_root_graph_with_options(false, true, Reachability::Skip);
     }
 
     pub(crate) fn include_workspace_root_graph_with_options(
         &mut self,
         lockfile_only: bool,
         populate_lpm_dependencies: bool,
+        reachability: Reachability,
     ) {
         let Some(workspace) = self.workspace_root.as_ref() else {
             return;
@@ -285,7 +317,11 @@ impl DiscoveryResult {
         let discovered = lpm_discovered_packages_with_options(
             &workspace.project_root,
             &workspace.lockfile,
-            Reachability::Skip,
+            if lockfile_only {
+                Reachability::Skip
+            } else {
+                reachability
+            },
             lockfile_only,
             false,
             populate_lpm_dependencies,
@@ -374,11 +410,13 @@ pub(super) fn discover_packages_for_query(
     start_dir: &Path,
     include_workspace_root: bool,
     populate_lpm_dependencies: bool,
+    reachability: Reachability,
 ) -> Result<DiscoveryResult, LpmError> {
     discover_packages_with_options(
         start_dir,
         DiscoveryOptions {
             retain_lockfile: true,
+            reachability,
             include_workspace_root,
             populate_lpm_dependencies,
             ..DiscoveryOptions::default()
@@ -473,9 +511,11 @@ impl Default for DiscoveryOptions<'_> {
 /// Whether discovery works out which `lpm.lock` instances the install tree
 /// holds, as [`DiscoveredPackage::installed`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Reachability {
+pub(crate) enum Reachability {
     #[default]
     Skip,
+    /// Only run reachability when at least one lockfile row is platform-skipped.
+    TrackPlatformSkipped,
     Track,
 }
 
@@ -818,6 +858,15 @@ fn lpm_discovered_packages_with_options(
     compute_lpm_scopes: bool,
     populate_lpm_dependencies: bool,
 ) -> Vec<DiscoveredPackage> {
+    let by_instance: HashMap<_, _> = if !lockfile_only {
+        lockfile
+            .packages
+            .iter()
+            .filter_map(|package| package.instance_id.map(|id| (id, package)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let ProjectPackagePaths {
         paths: project_paths,
         unverified,
@@ -827,18 +876,7 @@ fn lpm_discovered_packages_with_options(
             unverified: HashSet::new(),
         }
     } else {
-        resolve_lpm_project_paths(project_root, lockfile)
-    };
-    let needs_by_instance = !lockfile_only
-        && (populate_lpm_dependencies || matches!(reachability, Reachability::Track));
-    let by_instance: HashMap<_, _> = if needs_by_instance {
-        lockfile
-            .packages
-            .iter()
-            .filter_map(|package| package.instance_id.map(|id| (id, package)))
-            .collect()
-    } else {
-        HashMap::new()
+        resolve_lpm_project_paths_with_index(project_root, lockfile, &by_instance)
     };
     let platform_skipped = if lockfile_only {
         vec![false; lockfile.packages.len()]
@@ -859,6 +897,11 @@ fn lpm_discovered_packages_with_options(
     };
     let reach = match reachability {
         Reachability::Track if !lockfile_only => {
+            installed_lpm_instances(project_root, lockfile, &by_instance)
+        }
+        Reachability::TrackPlatformSkipped
+            if !lockfile_only && platform_skipped.iter().any(|&skipped| skipped) =>
+        {
             installed_lpm_instances(project_root, lockfile, &by_instance)
         }
         _ => None,
@@ -1607,9 +1650,10 @@ struct ProjectPackagePaths {
     unverified: HashSet<lpm_common::PackageInstanceId>,
 }
 
-fn resolve_lpm_project_paths(
+fn resolve_lpm_project_paths_with_index(
     project_root: &Path,
     lockfile: &lpm_lockfile::Lockfile,
+    packages_by_instance: &HashMap<lpm_common::PackageInstanceId, &lpm_lockfile::LockedPackage>,
 ) -> ProjectPackagePaths {
     let mut unverified = HashSet::new();
     let Ok(canonical_root) = project_root.canonicalize() else {
@@ -1618,15 +1662,6 @@ fn resolve_lpm_project_paths(
             unverified,
         };
     };
-    let packages_by_instance: HashMap<_, _> = lockfile
-        .packages
-        .iter()
-        .filter_map(|package| {
-            package
-                .instance_id
-                .map(|instance_id| (instance_id, package))
-        })
-        .collect();
     let mut absolute_paths = HashMap::with_capacity(packages_by_instance.len());
     let mut to_visit = VecDeque::new();
     let mut candidate = PathBuf::with_capacity(canonical_root.as_os_str().len() + 64);

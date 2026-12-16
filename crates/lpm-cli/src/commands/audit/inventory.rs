@@ -355,11 +355,13 @@ impl PackageInventory {
         project_dir: &Path,
         include_workspace_root: bool,
         populate_lpm_dependencies: bool,
+        reachability: discovery::Reachability,
     ) -> Result<discovery::DiscoveryResult, lpm_common::LpmError> {
         discovery::discover_packages_for_query(
             project_dir,
             include_workspace_root,
             populate_lpm_dependencies,
+            reachability,
         )
     }
 

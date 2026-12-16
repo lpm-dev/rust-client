@@ -2218,6 +2218,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 expect,
                 format,
                 from_lockfile,
+                explain,
+                against,
             } = args;
             let expectation = expect.or_else(|| {
                 assert_none.then_some(lpm_security::query::ExpectConstraint::Eq(0))
@@ -2233,6 +2235,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 expectation,
                 format,
                 from_lockfile,
+                explain,
+                against.as_deref(),
             )
             .await
         }

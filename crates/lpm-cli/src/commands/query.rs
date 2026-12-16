@@ -24,10 +24,11 @@ use lpm_common::color::Painted;
 use lpm_registry::RegistryClient;
 use lpm_security::behavioral::PackageAnalysis;
 use lpm_security::query::{
-    self, DepGraph, DepGraphEntry, EvalCache, ExpectConstraint, PackageContext,
-    PackageLockfileFacts, PackageManifestFacts, PackagePlatformFacts, PackageProvenanceFact,
-    PackageScopeFacts, PseudoClass, QueryCapabilities, Selector, Severity, SourceKind, Truth,
-    UnsupportedSelector, count_all_tags, evaluate_with_cache, evaluate_with_key, parse_selector,
+    self, DepGraph, DepGraphEntry, EvalCache, ExpectConstraint, PackageContext, PackageDiffFacts,
+    PackageInventoryFacts, PackageLockfileFacts, PackageManifestFacts, PackagePlatformFacts,
+    PackageProvenanceFact, PackageScopeFacts, PseudoClass, QueryCapabilities, RootPathTree,
+    Selector, Severity, SourceKind, Truth, UnsupportedSelector, count_all_tags,
+    evaluate_with_cache, evaluate_with_key, explain_with_cache, parse_selector,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -39,6 +40,12 @@ const LIFECYCLE_SCRIPTS: &[&str] = &["preinstall", "install", "postinstall", "pr
 
 /// Build state marker filename (must match build.rs).
 const BUILD_MARKER: &str = ".lpm-built";
+
+/// Maximum lockfile size read from disk or `git show` for `--against`.
+const MAX_BASELINE_LOCKFILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum per-tag file paths rendered by `--explain`.
+const EXPLAIN_TAG_FILES_LIMIT: usize = 5;
 
 const QUERY_CLI_CAPABILITIES: QueryCapabilities = QueryCapabilities::IDENTITY
     .union(QueryCapabilities::BEHAVIORAL)
@@ -54,13 +61,16 @@ const QUERY_CLI_CAPABILITIES: QueryCapabilities = QueryCapabilities::IDENTITY
     .union(QueryCapabilities::ATTRIBUTES)
     .union(QueryCapabilities::LOCKFILE_METADATA)
     .union(QueryCapabilities::MANIFEST_METADATA)
-    .union(QueryCapabilities::TRUST);
+    .union(QueryCapabilities::TRUST)
+    .union(QueryCapabilities::DIFF)
+    .union(QueryCapabilities::INVENTORY);
 
 const FROM_LOCKFILE_CAPABILITIES: QueryCapabilities = QueryCapabilities::IDENTITY
     .union(QueryCapabilities::ATTRIBUTES)
     .union(QueryCapabilities::SCOPE)
     .union(QueryCapabilities::LOCKFILE_METADATA)
     .union(QueryCapabilities::TRUST)
+    .union(QueryCapabilities::DIFF)
     .union(QueryCapabilities::DEPENDENCY_GRAPH)
     .union(QueryCapabilities::ROOT)
     .union(QueryCapabilities::WORKSPACE_ROOT);
@@ -96,6 +106,7 @@ struct LockfileFieldRequirements {
     multi_version: bool,
     multi_instance: bool,
     multi_source: bool,
+    overridden: bool,
 }
 
 impl LockfileFieldRequirements {
@@ -116,6 +127,7 @@ impl LockfileFieldRequirements {
                 PseudoClass::MultiVersion => self.multi_version = true,
                 PseudoClass::MultiInstance => self.multi_instance = true,
                 PseudoClass::MultiSource => self.multi_source = true,
+                PseudoClass::Overridden => self.overridden = true,
                 _ => {}
             },
             Selector::SourceType(_) => self.source_kind = true,
@@ -129,8 +141,14 @@ impl LockfileFieldRequirements {
                     self.collect(part);
                 }
             }
-            Selector::Not(inner) => self.collect(inner),
-            Selector::DirectChild { parent, child } => {
+            Selector::Not(inner) | Selector::Has(inner) | Selector::DependsOn(inner) => {
+                self.collect(inner);
+            }
+            Selector::DirectChild { parent, child }
+            | Selector::Descendant {
+                ancestor: parent,
+                descendant: child,
+            } => {
                 self.collect(parent);
                 self.collect(child);
             }
@@ -140,7 +158,8 @@ impl LockfileFieldRequirements {
             | Selector::Script(_)
             | Selector::Domain(_)
             | Selector::TestOnly(_)
-            | Selector::Skill(_) => {}
+            | Selector::Skill(_)
+            | Selector::Changed(_) => {}
         }
     }
 
@@ -157,6 +176,7 @@ impl LockfileFieldRequirements {
             || self.multi_version
             || self.multi_instance
             || self.multi_source
+            || self.overridden
     }
 
     fn without(self, already: Self) -> Self {
@@ -173,6 +193,7 @@ impl LockfileFieldRequirements {
             multi_version: self.multi_version && !already.multi_version,
             multi_instance: self.multi_instance && !already.multi_instance,
             multi_source: self.multi_source && !already.multi_source,
+            overridden: self.overridden && !already.overridden,
         }
     }
 }
@@ -205,8 +226,14 @@ impl ScopeFieldRequirements {
                     self.collect(part);
                 }
             }
-            Selector::Not(inner) => self.collect(inner),
-            Selector::DirectChild { parent, child } => {
+            Selector::Not(inner) | Selector::Has(inner) | Selector::DependsOn(inner) => {
+                self.collect(inner);
+            }
+            Selector::DirectChild { parent, child }
+            | Selector::Descendant {
+                ancestor: parent,
+                descendant: child,
+            } => {
                 self.collect(parent);
                 self.collect(child);
             }
@@ -270,8 +297,14 @@ impl ManifestFieldRequirements {
                     self.collect(part);
                 }
             }
-            Selector::Not(inner) => self.collect(inner),
-            Selector::DirectChild { parent, child } => {
+            Selector::Not(inner) | Selector::Has(inner) | Selector::DependsOn(inner) => {
+                self.collect(inner);
+            }
+            Selector::DirectChild { parent, child }
+            | Selector::Descendant {
+                ancestor: parent,
+                descendant: child,
+            } => {
                 self.collect(parent);
                 self.collect(child);
             }
@@ -295,6 +328,146 @@ impl ManifestFieldRequirements {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct DiffFieldRequirements {
+    added: bool,
+    any_changed: bool,
+    version: bool,
+    integrity: bool,
+    provenance: bool,
+    source: bool,
+    patch: bool,
+    dependencies: bool,
+}
+
+impl DiffFieldRequirements {
+    fn from_selector(selector: &Selector) -> Self {
+        let mut req = Self::default();
+        req.collect(selector);
+        req
+    }
+
+    fn collect(&mut self, selector: &Selector) {
+        use lpm_security::query::DiffField;
+        match selector {
+            Selector::PseudoClass(PseudoClass::Added) => self.added = true,
+            Selector::PseudoClass(PseudoClass::Changed) => self.any_changed = true,
+            Selector::Changed(fields) => {
+                for &field in fields {
+                    match field {
+                        DiffField::Version => self.version = true,
+                        DiffField::Integrity => self.integrity = true,
+                        DiffField::Provenance => self.provenance = true,
+                        DiffField::Source => self.source = true,
+                        DiffField::Patch => self.patch = true,
+                        DiffField::Dependencies => self.dependencies = true,
+                    }
+                }
+            }
+            Selector::And(parts) | Selector::Or(parts) | Selector::Is(parts) => {
+                for part in parts {
+                    self.collect(part);
+                }
+            }
+            Selector::Not(inner) | Selector::Has(inner) | Selector::DependsOn(inner) => {
+                self.collect(inner);
+            }
+            Selector::DirectChild { parent, child }
+            | Selector::Descendant {
+                ancestor: parent,
+                descendant: child,
+            } => {
+                self.collect(parent);
+                self.collect(child);
+            }
+            _ => {}
+        }
+    }
+
+    fn any(self) -> bool {
+        self.added
+            || self.any_changed
+            || self.version
+            || self.integrity
+            || self.provenance
+            || self.source
+            || self.patch
+            || self.dependencies
+    }
+
+    fn needs_change_fields(self) -> bool {
+        self.any_changed
+            || self.version
+            || self.integrity
+            || self.provenance
+            || self.source
+            || self.patch
+            || self.dependencies
+    }
+
+    fn without(self, already: Self) -> Self {
+        Self {
+            added: self.added && !already.added,
+            any_changed: self.any_changed && !already.any_changed,
+            version: self.version && !already.version,
+            integrity: self.integrity && !already.integrity,
+            provenance: self.provenance && !already.provenance,
+            source: self.source && !already.source,
+            patch: self.patch && !already.patch,
+            dependencies: self.dependencies && !already.dependencies,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct InventoryFieldRequirements {
+    missing: bool,
+    platform_skipped: bool,
+}
+
+impl InventoryFieldRequirements {
+    fn from_selector(selector: &Selector) -> Self {
+        let mut req = Self::default();
+        req.collect(selector);
+        req
+    }
+
+    fn collect(&mut self, selector: &Selector) {
+        match selector {
+            Selector::PseudoClass(PseudoClass::Missing) => self.missing = true,
+            Selector::PseudoClass(PseudoClass::PlatformSkipped) => self.platform_skipped = true,
+            Selector::And(parts) | Selector::Or(parts) | Selector::Is(parts) => {
+                for part in parts {
+                    self.collect(part);
+                }
+            }
+            Selector::Not(inner) | Selector::Has(inner) | Selector::DependsOn(inner) => {
+                self.collect(inner);
+            }
+            Selector::DirectChild { parent, child }
+            | Selector::Descendant {
+                ancestor: parent,
+                descendant: child,
+            } => {
+                self.collect(parent);
+                self.collect(child);
+            }
+            _ => {}
+        }
+    }
+
+    fn any(self) -> bool {
+        self.missing || self.platform_skipped
+    }
+
+    fn without(self, already: Self) -> Self {
+        Self {
+            missing: self.missing && !already.missing,
+            platform_skipped: self.platform_skipped && !already.platform_skipped,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct QueryDataRequirements {
     analysis: bool,
     scripts: bool,
@@ -306,6 +479,8 @@ struct QueryDataRequirements {
     lockfile_fields: LockfileFieldRequirements,
     manifest_fields: ManifestFieldRequirements,
     trust: bool,
+    diff_fields: DiffFieldRequirements,
+    inventory_fields: InventoryFieldRequirements,
 }
 
 impl QueryDataRequirements {
@@ -323,6 +498,8 @@ impl QueryDataRequirements {
                 lockfile_fields: LockfileFieldRequirements::default(),
                 manifest_fields: ManifestFieldRequirements::default(),
                 trust: false,
+                diff_fields: DiffFieldRequirements::default(),
+                inventory_fields: InventoryFieldRequirements::default(),
             };
         }
         let Some(selector) = selector else {
@@ -352,6 +529,16 @@ impl QueryDataRequirements {
                 ManifestFieldRequirements::default()
             },
             trust: caps.contains(QueryCapabilities::TRUST),
+            diff_fields: if caps.contains(QueryCapabilities::DIFF) {
+                DiffFieldRequirements::from_selector(selector)
+            } else {
+                DiffFieldRequirements::default()
+            },
+            inventory_fields: if caps.contains(QueryCapabilities::INVENTORY) {
+                InventoryFieldRequirements::from_selector(selector)
+            } else {
+                InventoryFieldRequirements::default()
+            },
         }
     }
 
@@ -376,6 +563,8 @@ impl QueryDataRequirements {
             lockfile_fields: LockfileFieldRequirements::default(),
             manifest_fields: ManifestFieldRequirements::default(),
             trust: false,
+            diff_fields: DiffFieldRequirements::default(),
+            inventory_fields: InventoryFieldRequirements::default(),
         }
     }
 
@@ -392,6 +581,8 @@ impl QueryDataRequirements {
             lockfile_fields: self.lockfile_fields.without(already.lockfile_fields),
             manifest_fields: self.manifest_fields.without(already.manifest_fields),
             trust: self.trust && !already.trust,
+            diff_fields: self.diff_fields.without(already.diff_fields),
+            inventory_fields: self.inventory_fields.without(already.inventory_fields),
         }
     }
 
@@ -450,12 +641,19 @@ pub(crate) async fn run(
     expectation: Option<ExpectConstraint>,
     format: QueryFormat,
     from_lockfile: bool,
+    explain: bool,
+    against: Option<&str>,
 ) -> Result<(), LpmError> {
     debug_assert_ne!(
         count_mode,
         selector.is_some(),
         "clap requires a selector unless --count, and rejects both"
     );
+    if explain && format != QueryFormat::List {
+        return Err(LpmError::Query(
+            "`--explain` is only supported with `--format list`.".into(),
+        ));
+    }
     let store_version = lpm_store::StoreVersion::from_env();
     let (selector_raw, selector) = selector.map(QuerySelector::into_parts).unzip();
     let selector_str = selector_raw.as_deref();
@@ -469,6 +667,16 @@ pub(crate) async fn run(
         )));
     }
     let filter_requirements = QueryDataRequirements::for_filter(selector.as_ref(), count_mode);
+    if filter_requirements.diff_fields.any() && against.is_none() {
+        return Err(LpmError::Query(
+            "`:added` and `:changed` selectors require `--against <lockfile|git-ref>`.".into(),
+        ));
+    }
+    if against.is_some() && !filter_requirements.diff_fields.any() {
+        return Err(LpmError::Query(
+            "`--against` requires a diff selector (`:added` or `:changed`).".into(),
+        ));
+    }
     let display_requirements = if from_lockfile {
         QueryDataRequirements::default()
     } else {
@@ -479,6 +687,19 @@ pub(crate) async fn run(
         .is_some_and(|selector| selector.uses_workspace_root());
     let populate_lpm_dependencies =
         filter_requirements.vulnerabilities || display_requirements.vulnerabilities;
+    let keep_inventory_absent = filter_requirements.inventory_fields.any() && !from_lockfile;
+    let needs_dependency_graph = selector
+        .as_ref()
+        .is_some_and(Selector::needs_dependency_graph);
+    let reachability = if from_lockfile {
+        crate::commands::audit::discovery::Reachability::Skip
+    } else if filter_requirements.inventory_fields.missing {
+        crate::commands::audit::discovery::Reachability::Track
+    } else if filter_requirements.inventory_fields.platform_skipped {
+        crate::commands::audit::discovery::Reachability::TrackPlatformSkipped
+    } else {
+        crate::commands::audit::discovery::Reachability::Skip
+    };
     let mut pre_discovery = if from_lockfile {
         PackageInventory::discover_from_lockfile_only(project_dir, include_workspace_root)?
     } else {
@@ -486,22 +707,46 @@ pub(crate) async fn run(
             project_dir,
             include_workspace_root,
             populate_lpm_dependencies,
+            reachability,
         )?
     };
     if include_workspace_root {
         pre_discovery.include_workspace_root_graph_with_options(
             from_lockfile,
             !from_lockfile && populate_lpm_dependencies,
+            reachability,
         );
     }
     let is_lpm_project =
         pre_discovery.manager == crate::commands::audit::discovery::ManagerKind::Lpm;
 
-    if format == QueryFormat::Mermaid && !is_lpm_project {
+    if against.is_some()
+        && pre_discovery.manager
+            == crate::commands::audit::discovery::ManagerKind::FallbackNodeModules
+    {
         return Err(LpmError::Query(
-            "Mermaid output is only supported for LPM-managed projects.".into(),
+            "`--against` requires a lockfile in the current project.".into(),
         ));
     }
+
+    // Load and parse the baseline (file read or `git show`) and capture the
+    // complete pre-`retain_installed()` lockfile snapshot OUTSIDE the global
+    // store lock so external subprocesses never hold the lock, omitted rows
+    // stay resolvable during dependency-set diffing, and malformed baselines
+    // fail even when the current inventory is empty.
+    let pre_retain_lpm_lockfile = (!from_lockfile
+        && !keep_inventory_absent
+        && (filter_requirements.diff_fields.dependencies
+            || filter_requirements.diff_fields.any_changed))
+        .then(|| pre_discovery.retained_lpm_lockfile_arc())
+        .flatten();
+    let parsed_baseline = if filter_requirements.diff_fields.any() {
+        let ref_or_path = against.expect("checked above");
+        let input = load_baseline_lockfile_input(&pre_discovery, ref_or_path)?;
+        Some(parse_baseline_lockfile(&pre_discovery, ref_or_path, input)?)
+    } else {
+        None
+    };
 
     let lpm_root = if is_lpm_project && !from_lockfile {
         Some(lpm_common::LpmRoot::from_env()?)
@@ -512,13 +757,11 @@ pub(crate) async fn run(
     let extra_display = display_requirements.without(filter_requirements);
     let needs_network_filter =
         filter_requirements.vulnerabilities || filter_requirements.deprecations;
-    let needs_dependency_graph = selector
-        .as_ref()
-        .is_some_and(Selector::needs_dependency_graph);
-    let uses_root_anchor = selector.as_ref().is_some_and(|selector| {
+    let selector_uses_root = selector.as_ref().is_some_and(|selector| {
         let caps = selector.capabilities();
         caps.contains(QueryCapabilities::ROOT) || caps.contains(QueryCapabilities::WORKSPACE_ROOT)
     });
+    let collect_mermaid = format == QueryFormat::Mermaid;
 
     // When no network call is needed during filtering, keep initial loading,
     // evaluation, and matched-row display enrichment under a single shared store
@@ -528,7 +771,7 @@ pub(crate) async fn run(
     let mut disk_state = PackageDiskState::default();
     let mut metadata_state = QueryMetadataState::default();
     let mut external_state = ExternalPackageState::default();
-    let mut precomputed_eval: Option<(Vec<usize>, usize)> = None;
+    let mut precomputed_eval: Option<QueryEvaluation> = None;
 
     let mut inv: PackageInventory = if from_lockfile {
         let selector_ref = selector
@@ -542,8 +785,11 @@ pub(crate) async fn run(
                 filter_requirements,
                 None,
                 true,
+                parsed_baseline.as_ref(),
+                pre_retain_lpm_lockfile.as_deref(),
             )?;
-            let root_dep_names = if needs_dependency_graph && uses_root_anchor && !is_lpm_project {
+            let root_dep_names = if needs_dependency_graph && selector_uses_root && !is_lpm_project
+            {
                 read_root_dependencies(&inv.discovery.project_root)?
             } else {
                 HashSet::new()
@@ -561,6 +807,8 @@ pub(crate) async fn run(
                 is_lpm_project,
                 selector_ref,
                 needs_dependency_graph,
+                explain,
+                collect_mermaid,
                 filter_requirements,
                 &disk_state,
                 &metadata_state,
@@ -568,7 +816,7 @@ pub(crate) async fn run(
                 &root_dep_names,
                 &workspace_root_dep_names,
                 true,
-            ));
+            )?);
         }
         inv
     } else if run_single_lock_local {
@@ -583,7 +831,9 @@ pub(crate) async fn run(
                     root,
                     filter_requirements.analysis,
                 );
-                inv.retain_installed();
+                if !keep_inventory_absent {
+                    inv.retain_installed();
+                }
                 if inv.discovery.packages.is_empty() {
                     return Ok(inv);
                 }
@@ -593,10 +843,11 @@ pub(crate) async fn run(
                         root,
                         inv.baseline_index.as_ref(),
                         filter_requirements,
+                        keep_inventory_absent,
                     )?;
                 }
                 if filter_requirements.analysis {
-                    require_complete_analysis(&inv)?;
+                    require_complete_analysis(&inv, keep_inventory_absent)?;
                 }
                 metadata_state = QueryMetadataState::load(
                     &mut inv,
@@ -604,9 +855,11 @@ pub(crate) async fn run(
                     filter_requirements,
                     root,
                     false,
+                    parsed_baseline.as_ref(),
+                    pre_retain_lpm_lockfile.as_deref(),
                 )?;
                 let root_dep_names =
-                    if needs_dependency_graph && uses_root_anchor && !is_lpm_project {
+                    if needs_dependency_graph && selector_uses_root && !is_lpm_project {
                         read_root_dependencies(&inv.discovery.project_root)?
                     } else {
                         HashSet::new()
@@ -619,11 +872,13 @@ pub(crate) async fn run(
                 } else {
                     HashSet::new()
                 };
-                let (matched, undecided) = evaluate_selector_matches(
+                let eval = evaluate_selector_matches(
                     &inv,
                     is_lpm_project,
                     selector_ref,
                     needs_dependency_graph,
+                    explain,
+                    collect_mermaid,
                     filter_requirements,
                     &disk_state,
                     &metadata_state,
@@ -631,21 +886,21 @@ pub(crate) async fn run(
                     &root_dep_names,
                     &workspace_root_dep_names,
                     false,
-                );
-                if format == QueryFormat::List && !matched.is_empty() {
+                )?;
+                if format == QueryFormat::List && !eval.matched_indices.is_empty() {
                     if extra_display.analysis || extra_display.needs_disk_state() {
                         enrich_local_display(
                             &mut inv,
                             &mut disk_state,
-                            &matched,
+                            &eval.matched_indices,
                             root,
                             extra_display,
                         );
                     } else if !filter_requirements.analysis {
-                        inv.resolve_source_paths_for(&matched, root);
+                        inv.resolve_source_paths_for(&eval.matched_indices, root);
                     }
                 }
-                precomputed_eval = Some((matched, undecided));
+                precomputed_eval = Some(eval);
                 Ok(inv)
             };
 
@@ -663,13 +918,16 @@ pub(crate) async fn run(
                 Some(root),
                 filter_requirements.analysis,
             );
-            inv.retain_installed();
+            if !keep_inventory_absent {
+                inv.retain_installed();
+            }
             if filter_requirements.needs_disk_state() {
                 disk_state = load_package_disk_state(
                     &inv,
                     Some(root),
                     inv.baseline_index.as_ref(),
                     filter_requirements,
+                    keep_inventory_absent,
                 )?;
             }
             if !count_mode {
@@ -679,6 +937,8 @@ pub(crate) async fn run(
                     filter_requirements,
                     Some(root),
                     false,
+                    parsed_baseline.as_ref(),
+                    pre_retain_lpm_lockfile.as_deref(),
                 )?;
             }
             Ok(inv)
@@ -690,9 +950,17 @@ pub(crate) async fn run(
             None,
             filter_requirements.analysis,
         );
-        inv.retain_installed();
+        if !keep_inventory_absent {
+            inv.retain_installed();
+        }
         if filter_requirements.needs_disk_state() {
-            disk_state = load_package_disk_state(&inv, None, None, filter_requirements)?;
+            disk_state = load_package_disk_state(
+                &inv,
+                None,
+                None,
+                filter_requirements,
+                keep_inventory_absent,
+            )?;
         }
         if !count_mode {
             metadata_state = QueryMetadataState::load(
@@ -701,6 +969,8 @@ pub(crate) async fn run(
                 filter_requirements,
                 None,
                 false,
+                parsed_baseline.as_ref(),
+                pre_retain_lpm_lockfile.as_deref(),
             )?;
         }
         inv
@@ -715,7 +985,7 @@ pub(crate) async fn run(
         let expectation_passed = expectation.is_none_or(|c| c.is_satisfied(0, 0));
         match format {
             QueryFormat::Mermaid => {
-                output_mermaid(&[], &[], selector_str);
+                output_mermaid_edges(&[], &[], &[], &[], selector_str);
                 return query_assertion_result(expectation, 0, 0, selector_str, false);
             }
             QueryFormat::Count => {
@@ -728,7 +998,14 @@ pub(crate) async fn run(
             }
             QueryFormat::List => {
                 if json_output {
-                    emit_list_json(expectation_passed, selector_str, 0, Vec::new(), expectation);
+                    emit_list_json(
+                        expectation_passed,
+                        selector_str,
+                        0,
+                        Vec::new(),
+                        expectation,
+                        None,
+                    );
                 } else {
                     install_ui::warn("No packages found");
                 }
@@ -741,7 +1018,7 @@ pub(crate) async fn run(
 
     if !run_single_lock_local {
         if filter_requirements.analysis {
-            require_complete_analysis(&inv)?;
+            require_complete_analysis(&inv, keep_inventory_absent)?;
         }
         if needs_network_filter {
             external_state = load_external_package_state(
@@ -792,10 +1069,10 @@ pub(crate) async fn run(
         .as_ref()
         .expect("clap requires a selector unless --count");
 
-    let (matched_indices, undecided_count) = if let Some(precomputed) = precomputed_eval {
+    let eval = if let Some(precomputed) = precomputed_eval {
         precomputed
     } else {
-        let root_dep_names = if needs_dependency_graph && uses_root_anchor && !is_lpm_project {
+        let root_dep_names = if needs_dependency_graph && selector_uses_root && !is_lpm_project {
             read_root_dependencies(&project_root)?
         } else {
             HashSet::new()
@@ -813,6 +1090,8 @@ pub(crate) async fn run(
             is_lpm_project,
             selector,
             needs_dependency_graph,
+            explain,
+            collect_mermaid,
             filter_requirements,
             &disk_state,
             &metadata_state,
@@ -820,29 +1099,33 @@ pub(crate) async fn run(
             &root_dep_names,
             &workspace_root_dep_names,
             false,
-        )
+        )?
     };
+    let matched_indices = eval.matched_indices;
+    let undecided_count = eval.undecided_count;
+    let matched_explanations = eval.matched_explanations;
+    let undecided_explanations = eval.undecided_explanations;
+    let mermaid_subgraph = eval.mermaid_subgraph;
 
     let expectation_passed =
         expectation.is_none_or(|c| c.is_satisfied(matched_indices.len(), undecided_count));
 
     if format == QueryFormat::Mermaid {
-        let lockfile = is_lpm_project
-            .then(|| inv.discovery.retained_lpm_lockfile())
-            .flatten();
-        if let Some(lf) = lockfile {
-            output_mermaid(&matched_indices, &lf.packages, selector_str);
-            return query_assertion_result(
-                expectation,
-                matched_indices.len(),
-                undecided_count,
-                selector_str,
-                false,
-            );
-        }
-        return Err(LpmError::Query(
-            "Mermaid output is only supported for LPM-managed projects.".into(),
-        ));
+        let subgraph = mermaid_subgraph.unwrap_or_default();
+        output_mermaid_edges(
+            &matched_indices,
+            &inv.discovery.packages,
+            &subgraph.nodes,
+            &subgraph.edges,
+            selector_str,
+        );
+        return query_assertion_result(
+            expectation,
+            matched_indices.len(),
+            undecided_count,
+            selector_str,
+            false,
+        );
     }
 
     if format == QueryFormat::Count {
@@ -952,7 +1235,8 @@ pub(crate) async fn run(
     if json_output {
         let json_results: Vec<serde_json::Value> = matched_indices
             .iter()
-            .map(|&index| {
+            .enumerate()
+            .map(|(match_pos, &index)| {
                 let pkg = &inv.discovery.packages[index];
                 let path = inv.source_paths[index]
                     .as_deref()
@@ -988,9 +1272,36 @@ pub(crate) async fn run(
                         ));
                     }
                 }
+                if explain && let Some(exp) = matched_explanations.get(match_pos) {
+                    obj["explanation"] = explanation_to_json(exp, inv.analyses[index].as_deref());
+                }
                 obj
             })
             .collect();
+
+        let undecided_json = (explain && !undecided_explanations.is_empty()).then(|| {
+            undecided_explanations
+                .iter()
+                .map(|entry| {
+                    let pkg = &inv.discovery.packages[entry.package_index];
+                    let path = inv.source_paths[entry.package_index]
+                        .as_deref()
+                        .map_or_else(|| Cow::Borrowed(pkg.path.as_str()), Path::to_string_lossy);
+                    let mut obj = serde_json::json!({
+                        "name": pkg.name,
+                        "version": pkg.version,
+                    });
+                    if let Some(instance_id) = pkg.instance_id {
+                        obj["instance_id"] = serde_json::json!(instance_id.to_string());
+                    }
+                    if !path.is_empty() {
+                        obj["path"] = serde_json::json!(path.as_ref());
+                    }
+                    obj["reasons"] = serde_json::json!(entry.reasons);
+                    obj
+                })
+                .collect::<Vec<_>>()
+        });
 
         emit_list_json(
             expectation_passed,
@@ -998,6 +1309,7 @@ pub(crate) async fn run(
             undecided_count,
             json_results,
             expectation,
+            undecided_json,
         );
     } else if matched_indices.is_empty() {
         install_ui::warn_untrusted(&format!("No packages match {selector_str}"));
@@ -1010,9 +1322,12 @@ pub(crate) async fn run(
                     "packages"
                 }
             ));
+            if explain {
+                print_human_undecided_explanations(&inv, &undecided_explanations);
+            }
         }
     } else {
-        for &index in &matched_indices {
+        for (match_pos, &index) in matched_indices.iter().enumerate() {
             let pkg = &inv.discovery.packages[index];
             let path = inv.source_paths[index]
                 .as_deref()
@@ -1067,6 +1382,9 @@ pub(crate) async fn run(
                     install_ui::dim(&tags.join(", "))
                 );
             }
+            if explain && let Some(exp) = matched_explanations.get(match_pos) {
+                print_human_match_explanation(exp, inv.analyses[index].as_deref());
+            }
         }
         println!();
         let summary = if undecided_count > 0 {
@@ -1091,6 +1409,9 @@ pub(crate) async fn run(
             )
         };
         install_ui::warn_untrusted(&summary);
+        if explain && !undecided_explanations.is_empty() {
+            print_human_undecided_explanations(&inv, &undecided_explanations);
+        }
     }
 
     query_assertion_result(
@@ -1102,12 +1423,210 @@ pub(crate) async fn run(
     )
 }
 
+#[derive(Default)]
+struct MermaidSubgraph {
+    nodes: Vec<usize>,
+    edges: Vec<(usize, usize)>,
+}
+
+struct QueryEvaluation {
+    matched_indices: Vec<usize>,
+    undecided_count: usize,
+    matched_explanations: Vec<MatchedExplanation>,
+    undecided_explanations: Vec<UndecidedExplanation>,
+    mermaid_subgraph: Option<MermaidSubgraph>,
+}
+
+struct MatchedExplanation {
+    path_from_root: Option<Vec<String>>,
+    matched_predicates: Vec<String>,
+    matched_behavioral_tags: Vec<PseudoClass>,
+}
+
+struct UndecidedExplanation {
+    package_index: usize,
+    reasons: Vec<String>,
+}
+
+fn is_confirmed_absent_package(inv: &PackageInventory, index: usize) -> bool {
+    use crate::commands::audit::discovery::{Installation, ManagerKind, ScanMode};
+    let pkg = &inv.discovery.packages[index];
+    if inv.discovery.manager == ManagerKind::Lpm {
+        pkg.installed == Some(Installation::Absent)
+            || inv.not_installed.get(index).copied().unwrap_or(false)
+    } else {
+        matches!(
+            pkg.scan_mode,
+            ScanMode::LocalMissing | ScanMode::NotInstalled
+        ) || inv.not_installed.get(index).copied().unwrap_or(false)
+    }
+}
+
+fn is_uncertain_or_absent_for_graph(inv: &PackageInventory, index: usize) -> bool {
+    let pkg = &inv.discovery.packages[index];
+    crate::commands::audit::discovery::is_uncertain_or_absent_for_graph(inv.discovery.manager, pkg)
+        || inv.not_installed.get(index).copied().unwrap_or(false)
+}
+
+fn compute_owned_graph_keys(inv: &PackageInventory, is_lpm_project: bool) -> Vec<String> {
+    if is_lpm_project {
+        return inv
+            .discovery
+            .packages
+            .iter()
+            .map(|package| package.analysis_key())
+            .collect();
+    }
+    let mut path_counts: HashMap<&str, usize> = HashMap::new();
+    for pkg in &inv.discovery.packages {
+        *path_counts.entry(pkg.path.as_str()).or_insert(0) += 1;
+    }
+    if !path_counts.values().any(|&count| count > 1) {
+        return Vec::new();
+    }
+    inv.discovery
+        .packages
+        .iter()
+        .enumerate()
+        .map(|(index, package)| {
+            if path_counts.get(package.path.as_str()).copied().unwrap_or(0) > 1 {
+                format!("{}#{index}", package.path)
+            } else {
+                package.path.clone()
+            }
+        })
+        .collect()
+}
+
+fn borrow_graph_keys<'a>(inv: &'a PackageInventory, owned: &'a [String]) -> Vec<&'a str> {
+    if !owned.is_empty() {
+        owned.iter().map(String::as_str).collect()
+    } else {
+        inv.discovery
+            .packages
+            .iter()
+            .map(|package| package.path.as_str())
+            .collect()
+    }
+}
+
+fn build_query_dep_graph<'a>(
+    inv: &'a PackageInventory,
+    is_lpm_project: bool,
+    graph_keys: &[&'a str],
+    root_dep_names: &HashSet<String>,
+    workspace_root_dep_names: &'a HashSet<String>,
+) -> DepGraph<'a> {
+    let lockfile = is_lpm_project
+        .then(|| inv.discovery.retained_lpm_lockfile())
+        .flatten();
+    let mut dep_graph = if let Some(lf) = lockfile {
+        DepGraph::from_lpm_instances(&lf.packages, graph_keys, &lf.root_resolutions)
+    } else {
+        let dep_graph_entries: Vec<DepGraphEntry<'a>> = inv
+            .discovery
+            .packages
+            .iter()
+            .zip(graph_keys.iter().copied())
+            .map(|(pkg, key)| DepGraphEntry {
+                name: &pkg.name,
+                version: &pkg.version,
+                path: key,
+                dependencies: &pkg.dependencies,
+            })
+            .collect();
+        let snapshot_key_refs: Vec<Option<&'a str>> = inv
+            .discovery
+            .pnpm_snapshot_keys
+            .iter()
+            .map(Option::as_deref)
+            .collect();
+        let mut graph = DepGraph::from_instances_with_snapshot_keys(
+            &dep_graph_entries,
+            &snapshot_key_refs,
+            root_dep_names,
+        );
+        if !root_dep_names.is_empty() {
+            let (definite_roots, uncertain_roots) =
+                classify_foreign_root_membership(inv, root_dep_names, graph_keys);
+            graph.set_root_deps(definite_roots);
+            graph.set_uncertain_root_deps(uncertain_roots);
+        }
+        graph
+    };
+
+    let is_workspace = inv.discovery.workspace_root.is_some();
+    let workspace_root_instances: HashSet<_> = inv
+        .discovery
+        .workspace_root
+        .as_ref()
+        .into_iter()
+        .flat_map(|workspace| workspace.lockfile.root_resolutions.values())
+        .filter_map(|resolution| resolution.instance_id)
+        .collect();
+
+    if is_workspace
+        && (!workspace_root_dep_names.is_empty() || !workspace_root_instances.is_empty())
+    {
+        match dep_graph.key_mode {
+            query::GraphKeyMode::Name => {
+                dep_graph.set_workspace_root_deps(
+                    workspace_root_dep_names
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect(),
+                );
+            }
+            query::GraphKeyMode::Path => {
+                let (definite_ws, uncertain_ws) =
+                    classify_foreign_root_membership(inv, workspace_root_dep_names, graph_keys);
+                dep_graph.set_workspace_root_deps(definite_ws);
+                dep_graph.set_uncertain_workspace_root_deps(uncertain_ws);
+            }
+            query::GraphKeyMode::Instance => {
+                let ws_deps: HashSet<&str> = inv
+                    .discovery
+                    .packages
+                    .iter()
+                    .zip(graph_keys.iter().copied())
+                    .filter(|(package, _)| {
+                        package.instance_id.map_or_else(
+                            || workspace_root_dep_names.contains(&package.name),
+                            |instance_id| workspace_root_instances.contains(&instance_id),
+                        )
+                    })
+                    .map(|(_, key)| key)
+                    .collect();
+                dep_graph.set_workspace_root_deps(ws_deps);
+            }
+        }
+    } else if !is_workspace {
+        dep_graph.set_workspace_root_deps(dep_graph.root_deps.clone());
+        dep_graph.set_uncertain_workspace_root_deps(dep_graph.uncertain_root_deps.clone());
+    }
+
+    let uncertain_installs: HashSet<&'a str> = graph_keys
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(index, _)| is_uncertain_or_absent_for_graph(inv, index))
+        .map(|(_, key)| key)
+        .collect();
+    if !uncertain_installs.is_empty() {
+        dep_graph.set_uncertain_installs(uncertain_installs);
+    }
+
+    dep_graph
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_selector_matches(
     inv: &PackageInventory,
     is_lpm_project: bool,
     selector: &Selector,
     needs_dependency_graph: bool,
+    explain: bool,
+    collect_mermaid: bool,
     filter_requirements: QueryDataRequirements,
     disk_state: &PackageDiskState,
     metadata_state: &QueryMetadataState,
@@ -1115,7 +1634,7 @@ fn evaluate_selector_matches(
     root_dep_names: &HashSet<String>,
     workspace_root_dep_names: &HashSet<String>,
     from_lockfile: bool,
-) -> (Vec<usize>, usize) {
+) -> Result<QueryEvaluation, LpmError> {
     let lockfile_facts = if filter_requirements.lockfile_fields.any() {
         build_lockfile_facts(
             inv,
@@ -1160,6 +1679,8 @@ fn evaluate_selector_matches(
             manifest: manifest_facts.get(index).and_then(Option::as_ref),
             is_trusted: metadata_state.is_trusted(index),
             now_unix_secs: metadata_state.now_unix_secs,
+            diff: metadata_state.diff(index),
+            inventory: metadata_state.inventory(index),
         }
     };
 
@@ -1167,162 +1688,120 @@ fn evaluate_selector_matches(
         let empty_graph = DepGraph::empty();
         let empty_all = HashMap::new();
         let mut matched_indices = Vec::new();
-        let mut undecided = 0usize;
-        if filter_requirements.lockfile_fields.engine {
-            let mut cache = EvalCache::new();
-            for index in 0..inv.discovery.packages.len() {
-                let pkg = make_context(index);
-                match evaluate_with_cache(selector, &pkg, "", &empty_graph, &empty_all, &mut cache)
-                {
-                    Truth::True => matched_indices.push(index),
-                    Truth::Unknown => undecided += 1,
-                    Truth::False => {}
-                }
-            }
-        } else {
-            for index in 0..inv.discovery.packages.len() {
-                let pkg = make_context(index);
-                match evaluate_with_key(selector, &pkg, "", &empty_graph, &empty_all) {
-                    Truth::True => matched_indices.push(index),
-                    Truth::Unknown => undecided += 1,
-                    Truth::False => {}
-                }
+        let mut undecided_indices = Vec::new();
+        let mut cache = EvalCache::new();
+        let use_cache = filter_requirements.lockfile_fields.engine || explain;
+        for index in 0..inv.discovery.packages.len() {
+            let pkg = make_context(index);
+            let truth = if use_cache {
+                evaluate_with_cache(selector, &pkg, "", &empty_graph, &empty_all, &mut cache)
+            } else {
+                evaluate_with_key(selector, &pkg, "", &empty_graph, &empty_all)
+            };
+            match truth {
+                Truth::True => matched_indices.push(index),
+                Truth::Unknown => undecided_indices.push(index),
+                Truth::False => {}
             }
         }
-        return (matched_indices, undecided);
-    }
 
-    let mut path_counts: HashMap<&str, usize> = HashMap::new();
-    let has_duplicate_paths = if !is_lpm_project {
-        for pkg in &inv.discovery.packages {
-            *path_counts.entry(pkg.path.as_str()).or_insert(0) += 1;
-        }
-        path_counts.values().any(|&count| count > 1)
-    } else {
-        false
-    };
+        let mut matched_explanations = Vec::new();
+        let mut undecided_explanations = Vec::new();
+        let mut mermaid_subgraph = None;
 
-    let owned_graph_keys: Vec<String> = if is_lpm_project {
-        inv.discovery
-            .packages
-            .iter()
-            .map(|package| package.analysis_key())
-            .collect()
-    } else if has_duplicate_paths {
-        inv.discovery
-            .packages
-            .iter()
-            .enumerate()
-            .map(|(index, package)| {
-                if path_counts.get(package.path.as_str()).copied().unwrap_or(0) > 1 {
-                    format!("{}#{index}", package.path)
+        if explain && (!matched_indices.is_empty() || !undecided_indices.is_empty()) {
+            let (owned_keys, dep_graph_opt) = if !matched_indices.is_empty() {
+                let explain_roots = if is_lpm_project {
+                    HashSet::new()
                 } else {
-                    package.path.clone()
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let graph_keys: Vec<&str> = if is_lpm_project || has_duplicate_paths {
-        owned_graph_keys.iter().map(String::as_str).collect()
-    } else {
-        inv.discovery
-            .packages
-            .iter()
-            .map(|package| package.path.as_str())
-            .collect()
-    };
+                    read_root_dependencies_optional(&inv.discovery.project_root)?
+                };
+                let explain_ws_roots =
+                    if let Some(workspace) = inv.discovery.workspace_root.as_ref() {
+                        read_root_dependencies_optional(&workspace.project_root)?
+                    } else {
+                        HashSet::new()
+                    };
+                let owned = compute_owned_graph_keys(inv, is_lpm_project);
+                (owned, Some((explain_roots, explain_ws_roots)))
+            } else {
+                (Vec::new(), None)
+            };
 
-    let lockfile = is_lpm_project
-        .then(|| inv.discovery.retained_lpm_lockfile())
-        .flatten();
-    let dep_graph_entries: Vec<DepGraphEntry<'_>>;
-    let snapshot_key_refs: Vec<Option<&str>>;
-    let mut dep_graph = if let Some(lf) = lockfile {
-        DepGraph::from_lpm_instances(&lf.packages, &graph_keys, &lf.root_resolutions)
-    } else {
-        dep_graph_entries = inv
-            .discovery
-            .packages
-            .iter()
-            .zip(graph_keys.iter().copied())
-            .map(|(pkg, key)| DepGraphEntry {
-                name: &pkg.name,
-                version: &pkg.version,
-                path: key,
-                dependencies: &pkg.dependencies,
-            })
-            .collect();
-        snapshot_key_refs = inv
-            .discovery
-            .pnpm_snapshot_keys
-            .iter()
-            .map(Option::as_deref)
-            .collect();
-        let mut graph = DepGraph::from_instances_with_snapshot_keys(
-            &dep_graph_entries,
-            &snapshot_key_refs,
-            root_dep_names,
-        );
-        if !root_dep_names.is_empty() {
-            let (definite_roots, uncertain_roots) =
-                classify_foreign_root_membership(inv, root_dep_names, &graph_keys);
-            graph.set_root_deps(definite_roots);
-            graph.set_uncertain_root_deps(uncertain_roots);
-        }
-        graph
-    };
-
-    let is_workspace = inv.discovery.workspace_root.is_some();
-    let workspace_root_instances: HashSet<_> = inv
-        .discovery
-        .workspace_root
-        .as_ref()
-        .into_iter()
-        .flat_map(|workspace| workspace.lockfile.root_resolutions.values())
-        .filter_map(|resolution| resolution.instance_id)
-        .collect();
-
-    if is_workspace
-        && (!workspace_root_dep_names.is_empty() || !workspace_root_instances.is_empty())
-    {
-        match dep_graph.key_mode {
-            query::GraphKeyMode::Name => {
-                dep_graph.set_workspace_root_deps(
-                    workspace_root_dep_names
-                        .iter()
-                        .map(|s| s.as_str())
-                        .collect(),
-                );
-            }
-            query::GraphKeyMode::Path => {
-                let (definite_ws, uncertain_ws) =
-                    classify_foreign_root_membership(inv, workspace_root_dep_names, &graph_keys);
-                dep_graph.set_workspace_root_deps(definite_ws);
-                dep_graph.set_uncertain_workspace_root_deps(uncertain_ws);
-            }
-            query::GraphKeyMode::Instance => {
-                let ws_deps: HashSet<&str> = inv
-                    .discovery
-                    .packages
+            let path_data = dep_graph_opt.as_ref().map(|(roots, ws_roots)| {
+                let graph_keys = borrow_graph_keys(inv, &owned_keys);
+                let dep_graph =
+                    build_query_dep_graph(inv, is_lpm_project, &graph_keys, roots, ws_roots);
+                let tree = RootPathTree::build(&dep_graph);
+                let key_to_index: HashMap<&str, usize> = graph_keys
                     .iter()
-                    .zip(graph_keys.iter().copied())
-                    .filter(|(package, _)| {
-                        package.instance_id.map_or_else(
-                            || workspace_root_dep_names.contains(&package.name),
-                            |instance_id| workspace_root_instances.contains(&instance_id),
-                        )
-                    })
-                    .map(|(_, key)| key)
+                    .copied()
+                    .enumerate()
+                    .map(|(i, k)| (k, i))
                     .collect();
-                dep_graph.set_workspace_root_deps(ws_deps);
+                (graph_keys, tree, key_to_index)
+            });
+
+            matched_explanations.reserve(matched_indices.len());
+            for &index in &matched_indices {
+                let pkg = make_context(index);
+                let exp =
+                    explain_with_cache(selector, &pkg, "", &empty_graph, &empty_all, &mut cache);
+                let path_from_root =
+                    path_data
+                        .as_ref()
+                        .and_then(|(graph_keys, tree, key_to_index)| {
+                            format_root_path(inv, tree, key_to_index, graph_keys[index])
+                        });
+                matched_explanations.push(MatchedExplanation {
+                    path_from_root,
+                    matched_predicates: exp.matched_predicates,
+                    matched_behavioral_tags: exp.matched_behavioral_tags,
+                });
+            }
+            undecided_explanations.reserve(undecided_indices.len());
+            for &index in &undecided_indices {
+                let pkg = make_context(index);
+                let exp =
+                    explain_with_cache(selector, &pkg, "", &empty_graph, &empty_all, &mut cache);
+                undecided_explanations.push(UndecidedExplanation {
+                    package_index: index,
+                    reasons: exp.unknown_reasons,
+                });
             }
         }
-    } else if !is_workspace {
-        dep_graph.set_workspace_root_deps(dep_graph.root_deps.clone());
-        dep_graph.set_uncertain_workspace_root_deps(dep_graph.uncertain_root_deps.clone());
+
+        if collect_mermaid && !matched_indices.is_empty() {
+            let empty_roots = HashSet::new();
+            let owned_keys = compute_owned_graph_keys(inv, is_lpm_project);
+            let graph_keys = borrow_graph_keys(inv, &owned_keys);
+            let dep_graph =
+                build_query_dep_graph(inv, is_lpm_project, &graph_keys, &empty_roots, &empty_roots);
+            mermaid_subgraph = Some(mermaid_graph_from_dep_graph(
+                &matched_indices,
+                &graph_keys,
+                &dep_graph,
+            ));
+        }
+
+        return Ok(QueryEvaluation {
+            matched_indices,
+            undecided_count: undecided_indices.len(),
+            matched_explanations,
+            undecided_explanations,
+            mermaid_subgraph,
+        });
     }
+
+    let owned_graph_keys = compute_owned_graph_keys(inv, is_lpm_project);
+    let graph_keys = borrow_graph_keys(inv, &owned_graph_keys);
+    let mut dep_graph = build_query_dep_graph(
+        inv,
+        is_lpm_project,
+        &graph_keys,
+        root_dep_names,
+        workspace_root_dep_names,
+    );
 
     let all_packages: HashMap<&str, PackageContext<'_>> = graph_keys
         .iter()
@@ -1333,7 +1812,8 @@ fn evaluate_selector_matches(
 
     let mut cache = EvalCache::new();
     let mut matched_indices = Vec::new();
-    let mut undecided = 0usize;
+    let mut undecided_indices = Vec::new();
+
     for (index, &graph_key) in graph_keys.iter().enumerate() {
         let pkg = make_context(index);
         match evaluate_with_cache(
@@ -1345,11 +1825,239 @@ fn evaluate_selector_matches(
             &mut cache,
         ) {
             Truth::True => matched_indices.push(index),
-            Truth::Unknown => undecided += 1,
+            Truth::Unknown => undecided_indices.push(index),
             Truth::False => {}
         }
     }
-    (matched_indices, undecided)
+
+    let mut matched_explanations = Vec::new();
+    let mut undecided_explanations = Vec::new();
+    if explain && (!matched_indices.is_empty() || !undecided_indices.is_empty()) {
+        matched_explanations.reserve(matched_indices.len());
+        for &index in &matched_indices {
+            let graph_key = graph_keys[index];
+            let pkg = make_context(index);
+            let exp = explain_with_cache(
+                selector,
+                &pkg,
+                graph_key,
+                &dep_graph,
+                &all_packages,
+                &mut cache,
+            );
+            matched_explanations.push(MatchedExplanation {
+                path_from_root: None,
+                matched_predicates: exp.matched_predicates,
+                matched_behavioral_tags: exp.matched_behavioral_tags,
+            });
+        }
+        undecided_explanations.reserve(undecided_indices.len());
+        for &index in &undecided_indices {
+            let graph_key = graph_keys[index];
+            let pkg = make_context(index);
+            let exp = explain_with_cache(
+                selector,
+                &pkg,
+                graph_key,
+                &dep_graph,
+                &all_packages,
+                &mut cache,
+            );
+            undecided_explanations.push(UndecidedExplanation {
+                package_index: index,
+                reasons: exp.unknown_reasons,
+            });
+        }
+
+        if !matched_indices.is_empty() {
+            let key_to_index: HashMap<&str, usize> = graph_keys
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, k)| (k, i))
+                .collect();
+            if !is_lpm_project && root_dep_names.is_empty() {
+                let extra_roots = read_root_dependencies_optional(&inv.discovery.project_root)?;
+                let extra_ws_roots = if workspace_root_dep_names.is_empty()
+                    && let Some(workspace) = inv.discovery.workspace_root.as_ref()
+                {
+                    read_root_dependencies_optional(&workspace.project_root)?
+                } else {
+                    workspace_root_dep_names.clone()
+                };
+                if !extra_roots.is_empty() {
+                    let (definite_roots, uncertain_roots) =
+                        classify_foreign_root_membership(inv, &extra_roots, &graph_keys);
+                    dep_graph.set_root_deps(definite_roots);
+                    dep_graph.set_uncertain_root_deps(uncertain_roots);
+                }
+                if inv.discovery.workspace_root.is_some() {
+                    if !extra_ws_roots.is_empty() {
+                        let (definite_ws, uncertain_ws) =
+                            classify_foreign_root_membership(inv, &extra_ws_roots, &graph_keys);
+                        dep_graph.set_workspace_root_deps(definite_ws);
+                        dep_graph.set_uncertain_workspace_root_deps(uncertain_ws);
+                    }
+                } else {
+                    dep_graph.set_workspace_root_deps(dep_graph.root_deps.clone());
+                    dep_graph
+                        .set_uncertain_workspace_root_deps(dep_graph.uncertain_root_deps.clone());
+                }
+            }
+            let root_paths = RootPathTree::build(&dep_graph);
+            for (exp, &index) in matched_explanations.iter_mut().zip(&matched_indices) {
+                exp.path_from_root =
+                    format_root_path(inv, &root_paths, &key_to_index, graph_keys[index]);
+            }
+        }
+    }
+
+    let mermaid_subgraph = (collect_mermaid && !matched_indices.is_empty())
+        .then(|| mermaid_graph_from_dep_graph(&matched_indices, &graph_keys, &dep_graph));
+
+    Ok(QueryEvaluation {
+        matched_indices,
+        undecided_count: undecided_indices.len(),
+        matched_explanations,
+        undecided_explanations,
+        mermaid_subgraph,
+    })
+}
+
+fn format_root_path<'a>(
+    inv: &PackageInventory,
+    tree: &RootPathTree<'a>,
+    key_to_index: &HashMap<&'a str, usize>,
+    target_key: &'a str,
+) -> Option<Vec<String>> {
+    let (origin, chain) = tree.shortest_path(target_key)?;
+    let mut rendered = Vec::with_capacity(chain.len() + 1);
+    rendered.push(origin.display_label().to_owned());
+    for key in chain {
+        if let Some(&idx) = key_to_index.get(key) {
+            let pkg = &inv.discovery.packages[idx];
+            rendered.push(format!("{}@{}", pkg.name, pkg.version));
+        }
+    }
+    Some(rendered)
+}
+
+fn explanation_to_json(
+    exp: &MatchedExplanation,
+    analysis: Option<&PackageAnalysis>,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(path) = exp.path_from_root.as_ref() {
+        obj.insert("path_from_root".to_owned(), serde_json::json!(path));
+    }
+    obj.insert(
+        "matched_predicates".to_owned(),
+        serde_json::json!(exp.matched_predicates),
+    );
+    if let Some(analysis) = analysis
+        && !exp.matched_behavioral_tags.is_empty()
+    {
+        let mut tag_files = serde_json::Map::new();
+        for &tag in &exp.matched_behavioral_tags {
+            if let Some(tag_key) = tag.tag_key()
+                && let Some(info) = analysis.meta.tag_files.get(tag_key)
+            {
+                let files: Vec<&str> = info
+                    .files
+                    .iter()
+                    .take(EXPLAIN_TAG_FILES_LIMIT)
+                    .map(String::as_str)
+                    .collect();
+                let mut entry = serde_json::json!({
+                    "files": files,
+                    "file_count": info.file_count,
+                });
+                if info.tests_only {
+                    entry["tests_only"] = serde_json::json!(true);
+                }
+                tag_files.insert(tag.display_name().to_owned(), entry);
+            }
+        }
+        if !tag_files.is_empty() {
+            obj.insert("tag_files".to_owned(), serde_json::Value::Object(tag_files));
+        }
+    }
+    serde_json::Value::Object(obj)
+}
+
+fn print_human_match_explanation(exp: &MatchedExplanation, analysis: Option<&PackageAnalysis>) {
+    if let Some(path) = exp.path_from_root.as_ref() {
+        println!(
+            "      {} {}",
+            install_ui::dim("path:"),
+            install_ui::dim(&path.join(" -> "))
+        );
+    }
+    if !exp.matched_predicates.is_empty() {
+        println!(
+            "      {} {}",
+            install_ui::dim("matched:"),
+            install_ui::dim(&exp.matched_predicates.join(", "))
+        );
+    }
+    if let Some(analysis) = analysis {
+        for &tag in &exp.matched_behavioral_tags {
+            if let Some(tag_key) = tag.tag_key()
+                && let Some(info) = analysis.meta.tag_files.get(tag_key)
+                && !info.files.is_empty()
+            {
+                let shown: Vec<&str> = info
+                    .files
+                    .iter()
+                    .take(EXPLAIN_TAG_FILES_LIMIT)
+                    .map(String::as_str)
+                    .collect();
+                let extra = info.file_count.saturating_sub(shown.len());
+                let suffix = if extra > 0 {
+                    format!(" (+{extra} more)")
+                } else {
+                    String::new()
+                };
+                println!(
+                    "      {} {}: {}{}",
+                    install_ui::dim("evidence:"),
+                    install_ui::dim(tag.display_name()),
+                    install_ui::dim(&shown.join(", ")),
+                    install_ui::dim(&suffix),
+                );
+            }
+        }
+    }
+}
+
+fn print_human_undecided_explanations(inv: &PackageInventory, undecided: &[UndecidedExplanation]) {
+    const MAX_SHOWN: usize = 10;
+    for entry in undecided.iter().take(MAX_SHOWN) {
+        let pkg = &inv.discovery.packages[entry.package_index];
+        let reason = if entry.reasons.is_empty() {
+            "missing required metadata".to_owned()
+        } else {
+            entry.reasons.join("; ")
+        };
+        println!(
+            "{}",
+            crate::install_ui::terminal_line!(
+                "    {}@{}: {}",
+                &pkg.name,
+                &pkg.version,
+                install_ui::dim(&reason)
+            )
+        );
+    }
+    if undecided.len() > MAX_SHOWN {
+        println!(
+            "    {}",
+            install_ui::dim(&format!(
+                "... and {} more undecided packages",
+                undecided.len() - MAX_SHOWN
+            ))
+        );
+    }
 }
 
 fn enrich_local_display(
@@ -1532,6 +2240,7 @@ fn emit_list_json(
     undecided: usize,
     packages: Vec<serde_json::Value>,
     expectation: Option<ExpectConstraint>,
+    undecided_packages: Option<Vec<serde_json::Value>>,
 ) {
     let mut envelope = serde_json::json!({
         "success": success,
@@ -1540,6 +2249,9 @@ fn emit_list_json(
         "undecided": undecided,
         "packages": packages,
     });
+    if let Some(undecided_list) = undecided_packages {
+        envelope["undecided_packages"] = serde_json::Value::Array(undecided_list);
+    }
     if let Some(constraint) = expectation {
         envelope["expect"] = serde_json::json!(constraint.to_string());
     }
@@ -1603,8 +2315,20 @@ fn query_assertion_result(
     )))
 }
 
-fn require_complete_analysis(inventory: &PackageInventory) -> Result<(), LpmError> {
-    for (package, analysis) in inventory.discovery.packages.iter().zip(&inventory.analyses) {
+fn require_complete_analysis(
+    inventory: &PackageInventory,
+    allow_absent_inventory: bool,
+) -> Result<(), LpmError> {
+    for (index, (package, analysis)) in inventory
+        .discovery
+        .packages
+        .iter()
+        .zip(&inventory.analyses)
+        .enumerate()
+    {
+        if allow_absent_inventory && is_confirmed_absent_package(inventory, index) {
+            continue;
+        }
         let reason = match analysis {
             None => Some("package source is missing or unreadable"),
             Some(analysis) if analysis.meta.limit_reached => Some("source scan limit was reached"),
@@ -2066,12 +2790,23 @@ fn read_root_dependencies(project_dir: &Path) -> Result<HashSet<String>, LpmErro
     Ok(dependencies)
 }
 
-/// Scope, trust, and clock metadata loaded lazily for query selectors.
+fn read_root_dependencies_optional(project_dir: &Path) -> Result<HashSet<String>, LpmError> {
+    match read_root_dependencies(project_dir) {
+        Ok(deps) => Ok(deps),
+        Err(LpmError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+        Err(LpmError::NotFound(_)) => Ok(HashSet::new()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Scope, trust, diff, inventory, and clock metadata loaded lazily for query selectors.
 #[derive(Default)]
 struct QueryMetadataState {
     scopes: Vec<PackageScopeFacts>,
     trusted: Vec<Option<bool>>,
     now_unix_secs: Option<i64>,
+    diff: Vec<PackageDiffFacts>,
+    inventory: Vec<PackageInventoryFacts>,
 }
 
 impl QueryMetadataState {
@@ -2081,9 +2816,15 @@ impl QueryMetadataState {
         requirements: QueryDataRequirements,
         lpm_root: Option<&lpm_common::LpmRoot>,
         from_lockfile: bool,
+        parsed_baseline: Option<&ParsedBaselineLockfile>,
+        pre_retain_lpm_lockfile: Option<&lpm_lockfile::Lockfile>,
     ) -> Result<Self, LpmError> {
-        let scopes = if requirements.scope_fields.any() {
-            build_scope_facts(inv, is_lpm_project, requirements.scope_fields)
+        let mut scope_fields = requirements.scope_fields;
+        if requirements.inventory_fields.missing {
+            scope_fields.prod_dev = true;
+        }
+        let scopes = if scope_fields.any() {
+            build_scope_facts(inv, is_lpm_project, scope_fields)
         } else {
             Vec::new()
         };
@@ -2102,10 +2843,34 @@ impl QueryMetadataState {
                     .and_then(|d| i64::try_from(d.as_secs()).ok())
             })
             .flatten();
+        let diff = if requirements.diff_fields.any() {
+            let baseline = parsed_baseline.ok_or_else(|| {
+                LpmError::Query(
+                    "`:added` and `:changed` selectors require `--against <lockfile|git-ref>`."
+                        .into(),
+                )
+            })?;
+            load_diff_facts(
+                inv,
+                is_lpm_project,
+                baseline,
+                requirements.diff_fields,
+                pre_retain_lpm_lockfile,
+            )?
+        } else {
+            Vec::new()
+        };
+        let inventory = if requirements.inventory_fields.any() {
+            build_inventory_facts(inv, is_lpm_project, &scopes)
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             scopes,
             trusted,
             now_unix_secs,
+            diff,
+            inventory,
         })
     }
 
@@ -2115,6 +2880,14 @@ impl QueryMetadataState {
 
     fn is_trusted(&self, index: usize) -> Option<bool> {
         self.trusted.get(index).copied().flatten()
+    }
+
+    fn diff(&self, index: usize) -> Option<&PackageDiffFacts> {
+        self.diff.get(index)
+    }
+
+    fn inventory(&self, index: usize) -> Option<&PackageInventoryFacts> {
+        self.inventory.get(index)
     }
 }
 
@@ -2156,7 +2929,7 @@ fn foreign_direct_root_status(
 /// Partition foreign packages into definite vs. uncertain direct dependencies
 /// of `root_names`, keeping `:root >` and `:direct` consistent when a foreign
 /// lockfile has multiple instances of a root-declared package name.
-fn classify_foreign_root_membership<'a>(
+pub(crate) fn classify_foreign_root_membership<'a>(
     inv: &PackageInventory,
     root_names: &HashSet<String>,
     graph_keys: &[&'a str],
@@ -2698,11 +3471,65 @@ fn build_lockfile_facts<'a>(
                 HashMap::new()
             };
         let mut source_id_cache: HashMap<Option<&str>, String> = HashMap::new();
+        let ws_added_indices: HashSet<usize> = if fields.overridden {
+            inv.discovery
+                .workspace_root
+                .as_ref()
+                .filter(|ws| !ws.added_keys.is_empty())
+                .map(|ws| {
+                    packages
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, pkg)| ws.added_keys.contains(&pkg.analysis_key()))
+                        .map(|(idx, _)| idx)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+        let override_lookup = fields.overridden.then(|| {
+            build_lpm_override_lookup(
+                lf,
+                (!ws_added_indices.is_empty()).then_some(&ws_added_indices),
+            )
+        });
+        let ws_override_lookup = fields
+            .overridden
+            .then(|| {
+                inv.discovery
+                    .workspace_root
+                    .as_ref()
+                    .filter(|_| !ws_added_indices.is_empty())
+                    .map(|ws| {
+                        let lookup = build_lpm_override_lookup(&ws.lockfile, None);
+                        let row_index: HashMap<_, usize> = ws
+                            .lockfile
+                            .packages
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, p)| {
+                                (
+                                    (
+                                        p.instance_id,
+                                        p.name.as_str(),
+                                        p.version.as_str(),
+                                        p.source.as_deref(),
+                                    ),
+                                    idx,
+                                )
+                            })
+                            .collect();
+                        (lookup, row_index)
+                    })
+            })
+            .flatten();
 
         return packages
             .iter()
             .zip(&lf.packages)
-            .map(|(pkg, lp)| {
+            .enumerate()
+            .map(|(pkg_index, (pkg, lp))| {
                 let source_kind = if fields.source_kind {
                     lp.source.as_deref().and_then(|raw| {
                         source_ctx.classify_lpm_source_kind(
@@ -2806,6 +3633,25 @@ fn build_lockfile_facts<'a>(
                 } else {
                     None
                 };
+                let is_overridden = if let Some((ws_lookup, ws_row_index)) =
+                    ws_override_lookup.as_ref()
+                    && ws_added_indices.contains(&pkg_index)
+                {
+                    let ws_idx = ws_row_index
+                        .get(&(
+                            lp.instance_id,
+                            lp.name.as_str(),
+                            lp.version.as_str(),
+                            lp.source.as_deref(),
+                        ))
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    ws_lookup.is_overridden(ws_idx, lp)
+                } else {
+                    override_lookup
+                        .as_ref()
+                        .and_then(|lookup| lookup.is_overridden(pkg_index, lp))
+                };
 
                 PackageLockfileFacts {
                     source_kind,
@@ -2843,6 +3689,7 @@ fn build_lockfile_facts<'a>(
                             .is_some_and(|&n| n > 1)
                     }),
                     is_multi_source,
+                    is_overridden,
                 }
             })
             .collect();
@@ -2893,9 +3740,1432 @@ fn build_lockfile_facts<'a>(
                         .is_some_and(|&n| n > 1)
                 }),
                 is_multi_source,
+                is_overridden: None,
             }
         })
         .collect()
+}
+
+struct LpmOverrideLookup<'a> {
+    known: bool,
+    entries_by_target: HashMap<String, Vec<lpm_resolver::OverrideEntry>>,
+    parent_names_by_index: HashMap<usize, HashSet<&'a str>>,
+}
+
+fn build_lpm_override_lookup<'a>(
+    lf: &'a lpm_lockfile::Lockfile,
+    excluded_parent_indices: Option<&HashSet<usize>>,
+) -> LpmOverrideLookup<'a> {
+    if lf.metadata.lockfile_version < lpm_lockfile::LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS
+        && lf.importers.is_empty()
+    {
+        return LpmOverrideLookup {
+            known: false,
+            entries_by_target: HashMap::new(),
+            parent_names_by_index: HashMap::new(),
+        };
+    }
+
+    let mut lpm_overrides: HashMap<String, String> = HashMap::new();
+    let mut npm_overrides: HashMap<String, String> = HashMap::new();
+    let mut resolutions: HashMap<String, String> = HashMap::new();
+    if let Some(root_importer) = lf.importers.get(".") {
+        for (k, v) in &root_importer.lpm_overrides {
+            lpm_overrides.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &root_importer.overrides {
+            npm_overrides.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &root_importer.resolutions {
+            resolutions.insert(k.clone(), v.clone());
+        }
+    }
+    let Ok(parsed) = lpm_resolver::OverrideSet::parse(&lpm_overrides, &npm_overrides, &resolutions)
+    else {
+        return LpmOverrideLookup {
+            known: false,
+            entries_by_target: HashMap::new(),
+            parent_names_by_index: HashMap::new(),
+        };
+    };
+
+    let mut entries_by_target: HashMap<String, Vec<lpm_resolver::OverrideEntry>> = HashMap::new();
+    let mut has_path_selectors = false;
+    for entry in parsed.entries() {
+        entries_by_target
+            .entry(entry.selector.target_name().to_owned())
+            .or_default()
+            .push(entry.clone());
+        if matches!(entry.selector, lpm_resolver::OverrideSelector::Path { .. }) {
+            has_path_selectors = true;
+        }
+    }
+
+    let mut parent_names_by_index: HashMap<usize, HashSet<&str>> = HashMap::new();
+    if has_path_selectors {
+        let target_names = parsed.target_names();
+        let target_indices: HashSet<usize> = lf
+            .packages
+            .iter()
+            .enumerate()
+            .filter(|(_, pkg)| target_names.contains(&pkg.name))
+            .map(|(idx, _)| idx)
+            .collect();
+        if !target_indices.is_empty() {
+            let index_by_instance: HashMap<_, usize> = lf
+                .packages
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| target_indices.contains(idx))
+                .filter_map(|(idx, pkg)| pkg.instance_id.map(|id| (id, idx)))
+                .collect();
+            let needs_coord_fallback = lf.packages.iter().any(|p| {
+                p.dependency_targets.is_empty()
+                    && p.peer_targets.is_empty()
+                    && !p.dependencies.is_empty()
+            });
+            let mut indices_by_coords: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+            if needs_coord_fallback {
+                for &idx in &target_indices {
+                    let pkg = &lf.packages[idx];
+                    indices_by_coords
+                        .entry((pkg.name.as_str(), pkg.version.as_str()))
+                        .or_default()
+                        .push(idx);
+                }
+            }
+            for (parent_idx, pkg) in lf.packages.iter().enumerate() {
+                if excluded_parent_indices.is_some_and(|excluded| excluded.contains(&parent_idx)) {
+                    continue;
+                }
+                if !pkg.dependency_targets.is_empty() || !pkg.peer_targets.is_empty() {
+                    for target_id in pkg
+                        .dependency_targets
+                        .values()
+                        .chain(pkg.peer_targets.values())
+                    {
+                        if let Some(&child_idx) = index_by_instance.get(target_id) {
+                            parent_names_by_index
+                                .entry(child_idx)
+                                .or_default()
+                                .insert(pkg.name.as_str());
+                        }
+                    }
+                } else if needs_coord_fallback {
+                    for dep_ref in &pkg.dependencies {
+                        if let Some(at) = dep_ref.rfind('@')
+                            && let Some(children) =
+                                indices_by_coords.get(&(&dep_ref[..at], &dep_ref[at + 1..]))
+                        {
+                            for &child_idx in children {
+                                parent_names_by_index
+                                    .entry(child_idx)
+                                    .or_default()
+                                    .insert(pkg.name.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    LpmOverrideLookup {
+        known: true,
+        entries_by_target,
+        parent_names_by_index,
+    }
+}
+
+impl LpmOverrideLookup<'_> {
+    fn is_overridden(&self, pkg_index: usize, lp: &lpm_lockfile::LockedPackage) -> Option<bool> {
+        if !self.known {
+            return None;
+        }
+        let Some(entries) = self.entries_by_target.get(&lp.name) else {
+            return Some(false);
+        };
+        let parsed_version = lpm_resolver::NpmVersion::parse(&lp.version).ok();
+        let parents = self.parent_names_by_index.get(&pkg_index);
+        let mut saw_uncertain = false;
+
+        for entry in entries {
+            let target_matches = match &entry.target {
+                lpm_resolver::OverrideTarget::PinnedVersion { version, .. } => {
+                    parsed_version.as_ref() == Some(version)
+                }
+                lpm_resolver::OverrideTarget::Range { range, .. } => {
+                    parsed_version.as_ref().is_some_and(|v| range.satisfies(v))
+                }
+            };
+            if !target_matches {
+                continue;
+            }
+            match &entry.selector {
+                lpm_resolver::OverrideSelector::Name { .. } => return Some(true),
+                lpm_resolver::OverrideSelector::NameRange { .. } => {
+                    saw_uncertain = true;
+                }
+                lpm_resolver::OverrideSelector::Path { parent, range, .. } => {
+                    if parents.is_some_and(|set| set.contains(parent.as_str())) {
+                        if range.is_none() {
+                            return Some(true);
+                        }
+                        saw_uncertain = true;
+                    }
+                }
+            }
+        }
+        if saw_uncertain { None } else { Some(false) }
+    }
+}
+
+fn build_inventory_facts(
+    inv: &PackageInventory,
+    is_lpm_project: bool,
+    scopes: &[PackageScopeFacts],
+) -> Vec<PackageInventoryFacts> {
+    use crate::commands::audit::discovery::{Installation, ManagerKind, ScanMode};
+
+    if inv.discovery.manager == ManagerKind::FallbackNodeModules || inv.discovery.is_yarn_pnp {
+        return vec![
+            PackageInventoryFacts {
+                is_missing: None,
+                is_platform_skipped: None,
+            };
+            inv.discovery.packages.len()
+        ];
+    }
+
+    inv.discovery
+        .packages
+        .iter()
+        .enumerate()
+        .map(|(index, pkg)| {
+            if is_lpm_project {
+                let is_platform_skipped = if pkg.instance_id.is_none() {
+                    None
+                } else if !pkg.platform_skipped {
+                    Some(false)
+                } else {
+                    match pkg.installed {
+                        Some(Installation::Absent) => Some(true),
+                        Some(Installation::Installed) => Some(false),
+                        Some(Installation::Unknown) | None => None,
+                    }
+                };
+                let is_missing = match is_platform_skipped {
+                    Some(true) => Some(false),
+                    None => None,
+                    Some(false) => match pkg.installed {
+                        Some(Installation::Absent) => {
+                            let is_prod = scopes.get(index).and_then(|scope| scope.is_prod);
+                            if pkg.is_optional || is_prod != Some(true) {
+                                None
+                            } else {
+                                Some(true)
+                            }
+                        }
+                        Some(Installation::Installed) => Some(false),
+                        Some(Installation::Unknown) | None => None,
+                    },
+                };
+                PackageInventoryFacts {
+                    is_missing,
+                    is_platform_skipped,
+                }
+            } else {
+                if !crate::commands::audit::discovery::has_exact_install_path(
+                    inv.discovery.manager,
+                    pkg,
+                ) {
+                    return PackageInventoryFacts {
+                        is_missing: None,
+                        is_platform_skipped: None,
+                    };
+                }
+                // For foreign lockfiles with exact recorded paths, `LocalMissing`
+                // confirms absence only when the package is a required production
+                // dependency; optional rows and managers without authoritative
+                // prod/dev scope (e.g. pnpm v9) fail closed to `Unknown`.
+                let is_missing = match pkg.scan_mode {
+                    ScanMode::LocalMissing => {
+                        let is_prod = scopes.get(index).and_then(|scope| scope.is_prod);
+                        if pkg.is_optional || is_prod != Some(true) {
+                            None
+                        } else {
+                            Some(true)
+                        }
+                    }
+                    ScanMode::FullLocal | ScanMode::NotInstalled => Some(false),
+                    ScanMode::OsvOnly | ScanMode::RegistryAndStore => None,
+                };
+                PackageInventoryFacts {
+                    is_missing,
+                    is_platform_skipped: None,
+                }
+            }
+        })
+        .collect()
+}
+
+enum BaselineLockfileInput {
+    Text(String),
+    FilePath(PathBuf),
+}
+
+fn validate_git_ref_for_against(ref_spec: &str) -> Result<(), LpmError> {
+    if ref_spec.is_empty() || ref_spec.len() > 256 {
+        return Err(LpmError::Query(format!(
+            "invalid `--against` reference '{ref_spec}': must be 1..=256 bytes"
+        )));
+    }
+    if ref_spec.starts_with('-') {
+        return Err(LpmError::Query(format!(
+            "invalid `--against` git reference '{ref_spec}': references cannot start with '-'"
+        )));
+    }
+    if ref_spec
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b':')
+    {
+        return Err(LpmError::Query(format!(
+            "invalid `--against` git reference '{ref_spec}': contains forbidden characters"
+        )));
+    }
+    Ok(())
+}
+
+fn load_baseline_lockfile_input(
+    discovery: &crate::commands::audit::discovery::DiscoveryResult,
+    against: &str,
+) -> Result<BaselineLockfileInput, LpmError> {
+    use crate::commands::audit::discovery::ManagerKind;
+
+    let raw_path = Path::new(against);
+    let candidate = if raw_path.is_file() {
+        Some(raw_path.to_path_buf())
+    } else if raw_path.is_relative() {
+        let under_project = discovery.project_root.join(raw_path);
+        under_project.is_file().then_some(under_project)
+    } else {
+        None
+    };
+
+    if let Some(path) = candidate {
+        if discovery.manager == ManagerKind::Bun
+            && path.extension().is_some_and(|ext| ext == "lockb")
+        {
+            return Ok(BaselineLockfileInput::FilePath(path));
+        }
+        let (content, _) = lpm_common::read_text_regular_file_capped_with_metadata(
+            &path,
+            MAX_BASELINE_LOCKFILE_BYTES,
+        )?;
+        return Ok(BaselineLockfileInput::Text(content));
+    }
+
+    validate_git_ref_for_against(against)?;
+    let lockfile_path = discovery.lockfile_path.as_deref().ok_or_else(|| {
+        LpmError::Query("`--against` requires a lockfile in the current project.".into())
+    })?;
+    if discovery.manager == ManagerKind::Bun
+        && lockfile_path.extension().is_some_and(|ext| ext == "lockb")
+    {
+        return Err(LpmError::Query(
+            "`--against <git-ref>` is not supported for binary `bun.lockb`; pass a file path instead."
+                .into(),
+        ));
+    }
+    let lockfile_dir = lockfile_path.parent().unwrap_or(&discovery.project_root);
+
+    let toplevel_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(lockfile_dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|error| {
+            LpmError::Query(format!(
+                "failed to invoke `git` for `--against {against}`: {error}"
+            ))
+        })?;
+    if !toplevel_out.status.success() {
+        return Err(LpmError::Query(format!(
+            "`--against {against}` is neither a readable lockfile path nor inside a git repository"
+        )));
+    }
+    let toplevel = PathBuf::from(String::from_utf8_lossy(&toplevel_out.stdout).trim());
+    let canonical_top = toplevel.canonicalize().unwrap_or(toplevel);
+    let canonical_lock = lockfile_path
+        .canonicalize()
+        .unwrap_or_else(|_| lockfile_path.to_path_buf());
+    let rel_lock = canonical_lock.strip_prefix(&canonical_top).map_err(|_| {
+        LpmError::Query(format!(
+            "lockfile {} is outside git repository {}",
+            lockfile_path.display(),
+            canonical_top.display()
+        ))
+    })?;
+    let rel_unix = rel_lock.to_string_lossy().replace('\\', "/");
+    let git_object = format!("{against}:{rel_unix}");
+
+    // `validate_git_ref_for_against` guarantees `against` does not start with
+    // `-`, so `git_object` cannot be parsed as a git option flag. Resolve the
+    // immutable object ID first so type, size, and content reads all target the
+    // exact same blob without TOCTOU or unbounded buffering.
+    let run_git_query = |args: &[&str]| -> Result<std::process::Output, LpmError> {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&canonical_top)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| {
+                LpmError::Query(format!(
+                    "failed to invoke `git` for `--against {against}`: {error}"
+                ))
+            })
+    };
+    let git_error = |stderr: &[u8]| -> LpmError {
+        let stderr = String::from_utf8_lossy(stderr);
+        let detail = stderr.trim();
+        LpmError::Query(format!(
+            "cannot read baseline lockfile `{git_object}` via git: {}",
+            if detail.is_empty() {
+                "unknown git error"
+            } else {
+                detail
+            }
+        ))
+    };
+
+    let oid_out = run_git_query(&["rev-parse", "--verify", &git_object])?;
+    if !oid_out.status.success() {
+        return Err(git_error(&oid_out.stderr));
+    }
+    let oid = String::from_utf8_lossy(&oid_out.stdout).trim().to_string();
+    if oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(LpmError::Query(format!(
+            "cannot read baseline lockfile `{git_object}` via git: unexpected object id"
+        )));
+    }
+
+    let type_out = run_git_query(&["cat-file", "-t", &oid])?;
+    if !type_out.status.success() {
+        return Err(git_error(&type_out.stderr));
+    }
+    let object_type = String::from_utf8_lossy(&type_out.stdout);
+    if object_type.trim() != "blob" {
+        return Err(LpmError::Query(format!(
+            "baseline lockfile `{git_object}` is a git {}, not a file blob",
+            object_type.trim()
+        )));
+    }
+
+    let size_out = run_git_query(&["cat-file", "-s", &oid])?;
+    if !size_out.status.success() {
+        return Err(git_error(&size_out.stderr));
+    }
+    let size_bytes: u64 = String::from_utf8_lossy(&size_out.stdout)
+        .trim()
+        .parse()
+        .map_err(|_| {
+            LpmError::Query(format!(
+                "cannot determine baseline lockfile size for `{git_object}`"
+            ))
+        })?;
+    if size_bytes > MAX_BASELINE_LOCKFILE_BYTES {
+        return Err(LpmError::Query(format!(
+            "baseline lockfile at `{git_object}` exceeds the {MAX_BASELINE_LOCKFILE_BYTES}-byte safety limit"
+        )));
+    }
+
+    let blob_out = run_git_query(&["cat-file", "blob", &oid])?;
+    if !blob_out.status.success() {
+        return Err(git_error(&blob_out.stderr));
+    }
+    if blob_out.stdout.len() as u64 > MAX_BASELINE_LOCKFILE_BYTES {
+        return Err(LpmError::Query(format!(
+            "baseline lockfile at `{git_object}` exceeds the {MAX_BASELINE_LOCKFILE_BYTES}-byte safety limit"
+        )));
+    }
+    let content = String::from_utf8(blob_out.stdout).map_err(|_| {
+        LpmError::Query(format!(
+            "baseline lockfile `{git_object}` is not valid UTF-8"
+        ))
+    })?;
+    Ok(BaselineLockfileInput::Text(content))
+}
+
+type BorrowedProvenanceFingerprint<'a> = (Option<&'a str>, &'a str, &'a str);
+
+fn lpm_provenance_fingerprint_map(
+    lf: &lpm_lockfile::Lockfile,
+) -> HashMap<(&str, &str, &str), BorrowedProvenanceFingerprint<'_>> {
+    let mut map = HashMap::new();
+    if lf.metadata.lockfile_version < lpm_lockfile::LOCKFILE_VERSION_WITH_PROVENANCE
+        || lf.provenance.is_empty()
+    {
+        return map;
+    }
+    for (key, evidence) in &lf.provenance {
+        if let Some((coord, source_id)) = key.rsplit_once('#')
+            && let Some((name, ver)) = coord.rsplit_once('@')
+        {
+            map.insert(
+                (name, ver, source_id),
+                (
+                    evidence.snapshot.publisher.as_deref(),
+                    evidence.subject_sha512.as_str(),
+                    evidence.bundle_sha256.as_str(),
+                ),
+            );
+        }
+    }
+    map
+}
+
+fn lpm_package_uses_targets(lp: &lpm_lockfile::LockedPackage) -> bool {
+    !lp.dependency_targets.is_empty() || !lp.peer_targets.is_empty()
+}
+
+fn lpm_package_dep_tuples<'a>(
+    lp: &'a lpm_lockfile::LockedPackage,
+    by_instance: &HashMap<lpm_common::PackageInstanceId, &'a lpm_lockfile::LockedPackage>,
+    include_aliases: bool,
+) -> Option<Vec<DepEdgeTuple<'a>>> {
+    let mut edges = Vec::new();
+    if lpm_package_uses_targets(lp) {
+        edges.reserve(lp.dependency_targets.len() + lp.peer_targets.len());
+        for (local, id) in lp.dependency_targets.iter().chain(lp.peer_targets.iter()) {
+            let target = by_instance.get(id)?;
+            let alias = if include_aliases { local.as_str() } else { "" };
+            edges.push((alias, target.name.as_str(), target.version.as_str()));
+        }
+    } else {
+        let alias_map: HashMap<&str, &str> = if lp.alias_dependencies.is_empty() {
+            HashMap::new()
+        } else {
+            lp.alias_dependencies
+                .iter()
+                .map(|pair| (pair[0].as_str(), pair[1].as_str()))
+                .collect()
+        };
+        edges.reserve(lp.dependencies.len() + lp.peer_edges.len().max(lp.peers.len()));
+        for dep in &lp.dependencies {
+            let (local_name, version) = match dep.rfind('@') {
+                Some(at) => (&dep[..at], &dep[at + 1..]),
+                None => (dep.as_str(), ""),
+            };
+            let canonical_name = alias_map.get(local_name).copied().unwrap_or(local_name);
+            edges.push(("", canonical_name, version));
+        }
+        if !lp.peer_edges.is_empty() {
+            for peer in &lp.peer_edges {
+                edges.push(("", peer.target_name.as_str(), peer.target_version.as_str()));
+            }
+        } else {
+            for peer in &lp.peers {
+                let (peer_name, version) = match peer.rfind('@') {
+                    Some(at) => (&peer[..at], &peer[at + 1..]),
+                    None => (peer.as_str(), ""),
+                };
+                edges.push(("", peer_name, version));
+            }
+        }
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    Some(edges)
+}
+
+fn foreign_package_dep_tuples(deps: &[(String, String)]) -> Vec<(&str, &str)> {
+    let mut edges: Vec<(&str, &str)> = deps.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    edges
+}
+
+fn compare_optional_str_single(
+    current: Option<&str>,
+    baseline: Option<&str>,
+    missing_is_unknown: bool,
+) -> Option<bool> {
+    if missing_is_unknown {
+        let cur = current?;
+        let base = baseline?;
+        Some(cur != base)
+    } else {
+        Some(current != baseline)
+    }
+}
+
+fn compare_field_across_candidates<T: PartialEq>(
+    current: T,
+    mut candidates: impl Iterator<Item = Option<T>>,
+) -> Option<bool> {
+    let first = candidates.next()??;
+    for next in candidates {
+        let next_val = next?;
+        if next_val != first {
+            return None;
+        }
+    }
+    Some(current != first)
+}
+
+fn kleene_or_fields(fields: &[Option<bool>]) -> Option<bool> {
+    let mut saw_unknown = false;
+    for &field in fields {
+        match field {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => saw_unknown = true,
+        }
+    }
+    if saw_unknown { None } else { Some(false) }
+}
+
+fn resolve_lpm_importer_key(project_root: &Path, lockfile_dir: &Path) -> Result<String, LpmError> {
+    let canonical_project = project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf());
+    let canonical_lockfile_dir = lockfile_dir
+        .canonicalize()
+        .unwrap_or_else(|_| lockfile_dir.to_path_buf());
+    let rel = canonical_project
+        .strip_prefix(&canonical_lockfile_dir)
+        .map_err(|_| {
+            LpmError::Query(format!(
+                "project root {} is outside lockfile directory {}",
+                project_root.display(),
+                lockfile_dir.display()
+            ))
+        })?;
+    let rel_str = rel.to_str().ok_or_else(|| {
+        LpmError::Query(format!(
+            "project root path relative to {} is not valid UTF-8",
+            lockfile_dir.display()
+        ))
+    })?;
+    Ok(if rel_str.is_empty() {
+        ".".to_owned()
+    } else {
+        rel_str.replace('\\', "/")
+    })
+}
+
+fn provenance_for_locked<'a>(
+    lp: &lpm_lockfile::LockedPackage,
+    prov_map: &HashMap<(&str, &str, &str), BorrowedProvenanceFingerprint<'a>>,
+    cache: &mut HashMap<String, String>,
+) -> Option<BorrowedProvenanceFingerprint<'a>> {
+    if prov_map.is_empty() {
+        return None;
+    }
+    let key_str = lp.source.as_deref().unwrap_or("");
+    let source_id = if let Some(cached) = cache.get(key_str) {
+        cached.as_str()
+    } else {
+        let computed = lp.package_key().source_id;
+        cache.entry(key_str.to_owned()).or_insert(computed).as_str()
+    };
+    prov_map
+        .get(&(lp.name.as_str(), lp.version.as_str(), source_id))
+        .copied()
+}
+
+type DepEdgeTuple<'a> = (&'a str, &'a str, &'a str);
+
+enum ParsedBaselineLockfile {
+    Lpm(Box<lpm_lockfile::Lockfile>),
+    Foreign(Vec<lpm_migrate::MigratedPackage>),
+}
+
+fn parse_baseline_lockfile(
+    discovery: &crate::commands::audit::discovery::DiscoveryResult,
+    against: &str,
+    input: BaselineLockfileInput,
+) -> Result<ParsedBaselineLockfile, LpmError> {
+    use crate::commands::audit::discovery::ManagerKind;
+
+    if discovery.manager == ManagerKind::Lpm {
+        let BaselineLockfileInput::Text(baseline_text) = input else {
+            return Err(LpmError::Query(
+                "expected UTF-8 `lpm.lock` baseline for `--against`.".into(),
+            ));
+        };
+        let parsed_baseline =
+            lpm_lockfile::Lockfile::from_toml(&baseline_text).map_err(|error| {
+                LpmError::Query(format!(
+                    "failed to parse baseline `lpm.lock` from `--against {against}`: {error}"
+                ))
+            })?;
+
+        let lockfile_dir = discovery
+            .lockfile_path
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(&discovery.project_root);
+        let importer_key = resolve_lpm_importer_key(&discovery.project_root, lockfile_dir)?;
+        let has_root_importer = parsed_baseline.importers.contains_key(".");
+
+        let mut baseline_lf = if !parsed_baseline.importers.is_empty() {
+            if parsed_baseline.importers.contains_key(&importer_key) {
+                parsed_baseline
+                    .project_importer(&importer_key)
+                    .map_err(|error| {
+                        LpmError::Query(format!(
+                            "failed to project baseline importer '{importer_key}': {error}"
+                        ))
+                    })?
+            } else {
+                lpm_lockfile::Lockfile {
+                    metadata: parsed_baseline.metadata.clone(),
+                    ..Default::default()
+                }
+            }
+        } else if importer_key != "." {
+            return Err(LpmError::Query(format!(
+                "baseline `lpm.lock` from `--against {against}` has no workspace importer projections for '{importer_key}'"
+            )));
+        } else {
+            return Ok(ParsedBaselineLockfile::Lpm(Box::new(parsed_baseline)));
+        };
+
+        // Mirror workspace-root augmentation performed on the current graph when
+        // `:workspace-root` is queried from a workspace member, preserving
+        // distinct `instance_id`s at identical coordinates.
+        if discovery.workspace_root.is_some() && importer_key != "." && has_root_importer {
+            let root_proj = parsed_baseline.project_importer(".").map_err(|error| {
+                LpmError::Query(format!(
+                    "failed to project baseline workspace root importer: {error}"
+                ))
+            })?;
+            let existing_ids: HashSet<_> = baseline_lf
+                .packages
+                .iter()
+                .filter_map(|p| p.instance_id)
+                .collect();
+            let existing_legacy: HashSet<_> = baseline_lf
+                .packages
+                .iter()
+                .filter(|p| p.instance_id.is_none())
+                .map(|p| (p.name.clone(), p.version.clone(), p.source.clone()))
+                .collect();
+            for row in root_proj.packages {
+                let already_present = match row.instance_id {
+                    Some(id) => existing_ids.contains(&id),
+                    None => existing_legacy.contains(&(
+                        row.name.clone(),
+                        row.version.clone(),
+                        row.source.clone(),
+                    )),
+                };
+                if !already_present {
+                    baseline_lf.packages.push(row);
+                }
+            }
+            for (k, v) in root_proj.patches {
+                baseline_lf.patches.entry(k).or_insert(v);
+            }
+            for (k, v) in root_proj.provenance {
+                baseline_lf.provenance.entry(k).or_insert(v);
+            }
+        }
+
+        return Ok(ParsedBaselineLockfile::Lpm(Box::new(baseline_lf)));
+    }
+
+    let baseline_migrated: Vec<lpm_migrate::MigratedPackage> = match (discovery.manager, input) {
+        (ManagerKind::Npm, BaselineLockfileInput::Text(text)) => {
+            lpm_migrate::npm::parse_snapshot_for_inventory(&text)
+                .map_err(|e| {
+                    LpmError::Query(format!(
+                        "failed to parse baseline npm lockfile from `--against {against}`: {e}"
+                    ))
+                })?
+                .packages
+        }
+        (ManagerKind::Pnpm, BaselineLockfileInput::Text(text)) => {
+            lpm_migrate::pnpm::parse_str(&text).map_err(|e| {
+                LpmError::Query(format!(
+                    "failed to parse baseline pnpm lockfile from `--against {against}`: {e}"
+                ))
+            })?
+        }
+        (ManagerKind::Yarn, BaselineLockfileInput::Text(text)) => {
+            lpm_migrate::yarn::parse_str(&text).map_err(|e| {
+                LpmError::Query(format!(
+                    "failed to parse baseline yarn lockfile from `--against {against}`: {e}"
+                ))
+            })?
+        }
+        (ManagerKind::Bun, BaselineLockfileInput::Text(text)) => {
+            lpm_migrate::bun::parse_json_str(&text).map_err(|e| {
+                LpmError::Query(format!(
+                    "failed to parse baseline bun lockfile from `--against {against}`: {e}"
+                ))
+            })?
+        }
+        (ManagerKind::Bun, BaselineLockfileInput::FilePath(path)) => {
+            lpm_migrate::bun::parse_selected(&path).map_err(|e| {
+                LpmError::Query(format!(
+                    "failed to parse baseline bun lockfile from `--against {against}`: {e}"
+                ))
+            })?
+        }
+        _ => {
+            return Err(LpmError::Query(
+                "`--against` requires a lockfile in the current project.".into(),
+            ));
+        }
+    };
+    Ok(ParsedBaselineLockfile::Foreign(baseline_migrated))
+}
+
+fn load_diff_facts(
+    inv: &PackageInventory,
+    is_lpm_project: bool,
+    parsed_baseline: &ParsedBaselineLockfile,
+    fields: DiffFieldRequirements,
+    pre_retain_lpm_lockfile: Option<&lpm_lockfile::Lockfile>,
+) -> Result<Vec<PackageDiffFacts>, LpmError> {
+    use crate::commands::audit::discovery::ManagerKind;
+
+    if is_lpm_project {
+        let current_lf = inv.discovery.retained_lpm_lockfile().ok_or_else(|| {
+            LpmError::Query("current LPM lockfile could not be retained for diffing.".into())
+        })?;
+        let full_current_lf = pre_retain_lpm_lockfile.unwrap_or(current_lf);
+        let ParsedBaselineLockfile::Lpm(baseline_lf) = parsed_baseline else {
+            return Err(LpmError::Query(
+                "expected `lpm.lock` baseline for LPM project diff.".into(),
+            ));
+        };
+        let baseline_lf = baseline_lf.as_ref();
+
+        // Fast path for `:added`-only selectors: only check baseline name membership.
+        if fields.added && !fields.needs_change_fields() {
+            let baseline_names: HashSet<&str> = baseline_lf
+                .packages
+                .iter()
+                .map(|bp| bp.name.as_str())
+                .collect();
+            return Ok(inv
+                .discovery
+                .packages
+                .iter()
+                .map(|pkg| PackageDiffFacts {
+                    is_added: Some(!baseline_names.contains(pkg.name.as_str())),
+                    ..Default::default()
+                })
+                .collect());
+        }
+
+        let need_provenance = fields.provenance || fields.any_changed;
+        let need_patch = fields.patch || fields.any_changed;
+        let need_deps = fields.dependencies || fields.any_changed;
+
+        let compare_provenance = need_provenance
+            && baseline_lf.metadata.lockfile_version
+                >= lpm_lockfile::LOCKFILE_VERSION_WITH_PROVENANCE
+            && current_lf.metadata.lockfile_version
+                >= lpm_lockfile::LOCKFILE_VERSION_WITH_PROVENANCE;
+        let has_any_provenance = compare_provenance
+            && (!baseline_lf.provenance.is_empty() || !current_lf.provenance.is_empty());
+
+        let baseline_by_instance: HashMap<_, &lpm_lockfile::LockedPackage> = baseline_lf
+            .packages
+            .iter()
+            .filter_map(|p| p.instance_id.map(|id| (id, p)))
+            .collect();
+        let current_by_instance: HashMap<_, &lpm_lockfile::LockedPackage> = if need_deps {
+            full_current_lf
+                .packages
+                .iter()
+                .filter_map(|p| p.instance_id.map(|id| (id, p)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let baseline_prov = if has_any_provenance {
+            lpm_provenance_fingerprint_map(baseline_lf)
+        } else {
+            HashMap::new()
+        };
+        let current_prov = if has_any_provenance {
+            lpm_provenance_fingerprint_map(current_lf)
+        } else {
+            HashMap::new()
+        };
+        let mut source_id_cache: HashMap<String, String> = HashMap::new();
+        let baseline_patches: HashMap<(&str, &str), &str> =
+            if need_patch && !baseline_lf.patches.is_empty() {
+                baseline_lf
+                    .patches
+                    .iter()
+                    .filter_map(|(k, v)| k.rsplit_once('@').map(|nv| (nv, v.sha256.as_str())))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+
+        let mut baseline_by_name: HashMap<&str, Vec<(usize, &lpm_lockfile::LockedPackage)>> =
+            HashMap::with_capacity(baseline_lf.packages.len());
+        for (bp_idx, bp) in baseline_lf.packages.iter().enumerate() {
+            baseline_by_name
+                .entry(bp.name.as_str())
+                .or_default()
+                .push((bp_idx, bp));
+        }
+
+        let baseline_patch_for = |bp: &lpm_lockfile::LockedPackage| -> Option<&str> {
+            if baseline_patches.is_empty() {
+                return None;
+            }
+            baseline_patches
+                .get(&(bp.name.as_str(), bp.version.as_str()))
+                .copied()
+        };
+
+        let mut base_dep_cache: HashMap<(usize, bool), Option<Vec<DepEdgeTuple<'_>>>> =
+            HashMap::new();
+
+        return Ok(inv
+            .discovery
+            .packages
+            .iter()
+            .zip(&current_lf.packages)
+            .map(|(pkg, lp)| {
+                let Some(baseline_entries) = baseline_by_name.get(pkg.name.as_str()) else {
+                    return PackageDiffFacts {
+                        is_added: Some(true),
+                        any_changed: Some(false),
+                        version_changed: Some(false),
+                        integrity_changed: Some(false),
+                        provenance_changed: Some(false),
+                        source_changed: Some(false),
+                        patch_changed: Some(false),
+                        dependencies_changed: Some(false),
+                    };
+                };
+
+                let compare_single_row = |bp: &lpm_lockfile::LockedPackage,
+                                          cache: &mut HashMap<String, String>|
+                 -> PackageDiffFacts {
+                    let same_ver = bp.version == lp.version;
+                    let ver_c = Some(!same_ver);
+                    // `:changed(integrity)` is a same-version tamper signal; version bumps
+                    // naturally change the tarball hash and match `:changed(version)`.
+                    let int_c = if same_ver {
+                        compare_optional_str_single(
+                            lp.integrity.as_deref(),
+                            bp.integrity.as_deref(),
+                            false,
+                        )
+                    } else {
+                        Some(false)
+                    };
+                    let src_c = compare_optional_str_single(
+                        lp.source.as_deref(),
+                        bp.source.as_deref(),
+                        false,
+                    );
+                    let pat_c = if need_patch {
+                        compare_optional_str_single(
+                            pkg.patch_sha256.as_deref(),
+                            baseline_patch_for(bp),
+                            false,
+                        )
+                    } else {
+                        None
+                    };
+                    let prov_c = if compare_provenance {
+                        let cur_p = provenance_for_locked(lp, &current_prov, cache);
+                        let base_p = provenance_for_locked(bp, &baseline_prov, cache);
+                        Some(cur_p != base_p)
+                    } else {
+                        None
+                    };
+                    let cheaper_changed = kleene_or_fields(&[ver_c, int_c, src_c, pat_c, prov_c]);
+                    let dep_c = if fields.dependencies
+                        || (fields.any_changed && cheaper_changed != Some(true))
+                    {
+                        let use_aliases =
+                            lpm_package_uses_targets(lp) && lpm_package_uses_targets(bp);
+                        match (
+                            lpm_package_dep_tuples(lp, &current_by_instance, use_aliases),
+                            lpm_package_dep_tuples(bp, &baseline_by_instance, use_aliases),
+                        ) {
+                            (Some(cur_deps), Some(base_deps)) => Some(cur_deps != base_deps),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let any_c = if fields.any_changed {
+                        kleene_or_fields(&[ver_c, int_c, prov_c, src_c, pat_c, dep_c])
+                    } else {
+                        None
+                    };
+                    PackageDiffFacts {
+                        is_added: Some(false),
+                        any_changed: any_c,
+                        version_changed: ver_c,
+                        integrity_changed: int_c,
+                        provenance_changed: prov_c,
+                        source_changed: src_c,
+                        patch_changed: pat_c,
+                        dependencies_changed: dep_c,
+                    }
+                };
+
+                // 1. Fast path: exact `instance_id` match or single baseline entry (zero Vec alloc).
+                if let Some(bp) = lp
+                    .instance_id
+                    .and_then(|id| baseline_by_instance.get(&id).copied())
+                    .filter(|bp| bp.name == lp.name)
+                {
+                    return compare_single_row(bp, &mut source_id_cache);
+                }
+                if baseline_entries.len() == 1 {
+                    return compare_single_row(baseline_entries[0].1, &mut source_id_cache);
+                }
+
+                let same_version: Vec<(usize, &lpm_lockfile::LockedPackage)> = baseline_entries
+                    .iter()
+                    .copied()
+                    .filter(|(_, bp)| bp.version == lp.version)
+                    .collect();
+                if same_version.len() == 1 {
+                    return compare_single_row(same_version[0].1, &mut source_id_cache);
+                }
+
+                let (version_changed, candidates): (
+                    Option<bool>,
+                    &[(usize, &lpm_lockfile::LockedPackage)],
+                ) = if !same_version.is_empty() {
+                    (Some(false), same_version.as_slice())
+                } else {
+                    (Some(true), baseline_entries.as_slice())
+                };
+
+                // Multiple candidate baseline rows (no exact `instance_id` match).
+                // First check if ANY single candidate matches all fields simultaneously.
+                let use_aliases = lpm_package_uses_targets(lp)
+                    && candidates
+                        .iter()
+                        .all(|(_, bp)| lpm_package_uses_targets(bp));
+                let mut cur_deps_lazy: Option<Option<Vec<DepEdgeTuple<'_>>>> = None;
+                let cur_prov = if compare_provenance {
+                    Some(provenance_for_locked(
+                        lp,
+                        &current_prov,
+                        &mut source_id_cache,
+                    ))
+                } else {
+                    None
+                };
+                if version_changed == Some(false) {
+                    let cur_deps = if need_deps {
+                        Some(
+                            cur_deps_lazy
+                                .get_or_insert_with(|| {
+                                    lpm_package_dep_tuples(lp, &current_by_instance, use_aliases)
+                                })
+                                .as_ref(),
+                        )
+                    } else {
+                        None
+                    };
+                    let exact_row_match = candidates.iter().any(|&(bp_idx, bp)| {
+                        bp.integrity.as_deref() == lp.integrity.as_deref()
+                            && bp.source.as_deref() == lp.source.as_deref()
+                            && (!need_patch
+                                || baseline_patch_for(bp) == pkg.patch_sha256.as_deref())
+                            && (!compare_provenance
+                                || Some(provenance_for_locked(
+                                    bp,
+                                    &baseline_prov,
+                                    &mut source_id_cache,
+                                )) == cur_prov)
+                            && match cur_deps {
+                                None => true,
+                                Some(None) => false,
+                                Some(Some(cd)) => {
+                                    let base_deps = base_dep_cache
+                                        .entry((bp_idx, use_aliases))
+                                        .or_insert_with(|| {
+                                            lpm_package_dep_tuples(
+                                                bp,
+                                                &baseline_by_instance,
+                                                use_aliases,
+                                            )
+                                        });
+                                    base_deps.as_ref().is_some_and(|bd| cd == bd)
+                                }
+                            }
+                    });
+                    if exact_row_match {
+                        return PackageDiffFacts {
+                            is_added: Some(false),
+                            any_changed: Some(false),
+                            version_changed: Some(false),
+                            integrity_changed: Some(false),
+                            provenance_changed: compare_provenance.then_some(false),
+                            source_changed: Some(false),
+                            patch_changed: need_patch.then_some(false),
+                            dependencies_changed: need_deps.then_some(false),
+                        };
+                    }
+                }
+
+                let integrity_changed = if version_changed == Some(true) {
+                    Some(false)
+                } else {
+                    compare_field_across_candidates(
+                        lp.integrity.as_deref(),
+                        candidates
+                            .iter()
+                            .map(|(_, bp)| Some(bp.integrity.as_deref())),
+                    )
+                };
+                let source_changed = compare_field_across_candidates(
+                    lp.source.as_deref(),
+                    candidates.iter().map(|(_, bp)| Some(bp.source.as_deref())),
+                );
+                let patch_changed = if need_patch {
+                    compare_field_across_candidates(
+                        pkg.patch_sha256.as_deref(),
+                        candidates
+                            .iter()
+                            .map(|(_, bp)| Some(baseline_patch_for(bp))),
+                    )
+                } else {
+                    None
+                };
+                let provenance_changed = if compare_provenance {
+                    let cur_p = cur_prov.unwrap_or(None);
+                    let base_vals: Vec<_> = candidates
+                        .iter()
+                        .map(|(_, bp)| {
+                            Some(provenance_for_locked(
+                                bp,
+                                &baseline_prov,
+                                &mut source_id_cache,
+                            ))
+                        })
+                        .collect();
+                    compare_field_across_candidates(cur_p, base_vals.into_iter())
+                } else {
+                    None
+                };
+                let dependencies_changed = if need_deps {
+                    let cur_deps = cur_deps_lazy
+                        .get_or_insert_with(|| {
+                            lpm_package_dep_tuples(lp, &current_by_instance, use_aliases)
+                        })
+                        .as_ref();
+                    if let Some(cur_deps) = cur_deps {
+                        for &(bp_idx, bp) in candidates {
+                            base_dep_cache
+                                .entry((bp_idx, use_aliases))
+                                .or_insert_with(|| {
+                                    lpm_package_dep_tuples(bp, &baseline_by_instance, use_aliases)
+                                });
+                        }
+                        let mut iter = candidates
+                            .iter()
+                            .map(|&(bp_idx, _)| base_dep_cache[&(bp_idx, use_aliases)].as_ref());
+                        match iter.next() {
+                            Some(Some(first)) => {
+                                if iter.all(|other| other == Some(first)) {
+                                    Some(cur_deps != first)
+                                } else {
+                                    None
+                                }
+                            }
+                            Some(None) => None,
+                            None => Some(false),
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let any_changed = if fields.any_changed {
+                    kleene_or_fields(&[
+                        version_changed,
+                        integrity_changed,
+                        provenance_changed,
+                        source_changed,
+                        patch_changed,
+                        dependencies_changed,
+                    ])
+                } else {
+                    None
+                };
+                PackageDiffFacts {
+                    is_added: Some(false),
+                    any_changed,
+                    version_changed,
+                    integrity_changed,
+                    provenance_changed,
+                    source_changed,
+                    patch_changed,
+                    dependencies_changed,
+                }
+            })
+            .collect());
+    }
+
+    let ParsedBaselineLockfile::Foreign(baseline_migrated) = parsed_baseline else {
+        return Err(LpmError::Query(
+            "expected foreign lockfile baseline for non-LPM project diff.".into(),
+        ));
+    };
+
+    if fields.added && !fields.needs_change_fields() {
+        let baseline_names: HashSet<&str> = baseline_migrated
+            .iter()
+            .map(|bp| bp.name.as_str())
+            .collect();
+        return Ok(inv
+            .discovery
+            .packages
+            .iter()
+            .map(|pkg| PackageDiffFacts {
+                is_added: Some(!baseline_names.contains(pkg.name.as_str())),
+                ..Default::default()
+            })
+            .collect());
+    }
+
+    let need_deps = fields.dependencies || fields.any_changed;
+    let use_exact_lockfile_keys =
+        matches!(inv.discovery.manager, ManagerKind::Npm | ManagerKind::Pnpm);
+    let mut baseline_by_key: HashMap<&str, Option<usize>> = if use_exact_lockfile_keys {
+        HashMap::with_capacity(baseline_migrated.len())
+    } else {
+        HashMap::new()
+    };
+    let mut baseline_by_name: HashMap<&str, Vec<(usize, &lpm_migrate::MigratedPackage)>> =
+        HashMap::with_capacity(baseline_migrated.len());
+    for (bp_idx, bp) in baseline_migrated.iter().enumerate() {
+        if use_exact_lockfile_keys && let Some(key) = bp.lockfile_key.as_deref() {
+            baseline_by_key
+                .entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(bp_idx));
+        }
+        baseline_by_name
+            .entry(bp.name.as_str())
+            .or_default()
+            .push((bp_idx, bp));
+    }
+
+    let mut base_dep_cache: HashMap<usize, Vec<(&str, &str)>> = HashMap::new();
+
+    Ok(inv
+        .discovery
+        .packages
+        .iter()
+        .enumerate()
+        .map(|(pkg_index, pkg)| {
+            let Some(baseline_entries) = baseline_by_name.get(pkg.name.as_str()) else {
+                return PackageDiffFacts {
+                    is_added: Some(true),
+                    any_changed: Some(false),
+                    version_changed: Some(false),
+                    integrity_changed: Some(false),
+                    provenance_changed: None,
+                    source_changed: Some(false),
+                    patch_changed: None,
+                    dependencies_changed: Some(false),
+                };
+            };
+
+            let compare_single_foreign = |bp: &lpm_migrate::MigratedPackage| -> PackageDiffFacts {
+                let same_ver = bp.version == pkg.version;
+                let version_changed = Some(!same_ver);
+                let integrity_changed = if same_ver {
+                    compare_optional_str_single(
+                        pkg.integrity.as_deref(),
+                        bp.integrity.as_deref(),
+                        true,
+                    )
+                } else {
+                    Some(false)
+                };
+                let source_changed = compare_optional_str_single(
+                    pkg.resolved_url.as_deref(),
+                    bp.resolved.as_deref(),
+                    true,
+                );
+                let cheaper =
+                    kleene_or_fields(&[version_changed, integrity_changed, source_changed]);
+                let dependencies_changed =
+                    if fields.dependencies || (fields.any_changed && cheaper != Some(true)) {
+                        let cur_deps = foreign_package_dep_tuples(&pkg.dependencies);
+                        let base_deps = foreign_package_dep_tuples(&bp.dependencies);
+                        Some(cur_deps != base_deps)
+                    } else {
+                        None
+                    };
+                let any_changed = if fields.any_changed {
+                    kleene_or_fields(&[
+                        version_changed,
+                        integrity_changed,
+                        source_changed,
+                        dependencies_changed,
+                    ])
+                } else {
+                    None
+                };
+                PackageDiffFacts {
+                    is_added: Some(false),
+                    any_changed,
+                    version_changed,
+                    integrity_changed,
+                    provenance_changed: None,
+                    source_changed,
+                    patch_changed: None,
+                    dependencies_changed,
+                }
+            };
+
+            // 1. Prefer exact npm lockfile path or pnpm snapshot key before
+            // falling back to name/version correlation.
+            let exact_key = match inv.discovery.manager {
+                ManagerKind::Npm => Some(pkg.path.as_str()),
+                ManagerKind::Pnpm => inv
+                    .discovery
+                    .pnpm_snapshot_keys
+                    .get(pkg_index)
+                    .and_then(Option::as_deref),
+                _ => None,
+            };
+            if let Some(key) = exact_key
+                && let Some(&Some(bp_idx)) = baseline_by_key.get(key)
+            {
+                let bp = &baseline_migrated[bp_idx];
+                if bp.name == pkg.name {
+                    return compare_single_foreign(bp);
+                }
+            }
+            if baseline_entries.len() == 1 {
+                return compare_single_foreign(baseline_entries[0].1);
+            }
+
+            let same_version: Vec<(usize, &lpm_migrate::MigratedPackage)> = baseline_entries
+                .iter()
+                .copied()
+                .filter(|(_, bp)| bp.version == pkg.version)
+                .collect();
+            if same_version.len() == 1 {
+                return compare_single_foreign(same_version[0].1);
+            }
+
+            let (version_changed, candidates): (
+                Option<bool>,
+                &[(usize, &lpm_migrate::MigratedPackage)],
+            ) = if !same_version.is_empty() {
+                (Some(false), same_version.as_slice())
+            } else {
+                (Some(true), baseline_entries.as_slice())
+            };
+
+            let cur_deps_opt = need_deps.then(|| foreign_package_dep_tuples(&pkg.dependencies));
+            if version_changed == Some(false) {
+                let exact_row_match = candidates.iter().any(|&(bp_idx, bp)| {
+                    pkg.integrity.is_some()
+                        && bp.integrity.as_deref() == pkg.integrity.as_deref()
+                        && pkg.resolved_url.is_some()
+                        && bp.resolved.as_deref() == pkg.resolved_url.as_deref()
+                        && cur_deps_opt.as_ref().is_none_or(|cd| {
+                            let base_deps = base_dep_cache
+                                .entry(bp_idx)
+                                .or_insert_with(|| foreign_package_dep_tuples(&bp.dependencies));
+                            *cd == *base_deps
+                        })
+                });
+                if exact_row_match {
+                    return PackageDiffFacts {
+                        is_added: Some(false),
+                        any_changed: Some(false),
+                        version_changed: Some(false),
+                        integrity_changed: Some(false),
+                        provenance_changed: None,
+                        source_changed: Some(false),
+                        patch_changed: None,
+                        dependencies_changed: need_deps.then_some(false),
+                    };
+                }
+            }
+
+            let integrity_changed = if version_changed == Some(true) {
+                Some(false)
+            } else {
+                pkg.integrity.as_deref().and_then(|cur| {
+                    compare_field_across_candidates(
+                        cur,
+                        candidates.iter().map(|(_, bp)| bp.integrity.as_deref()),
+                    )
+                })
+            };
+            let source_changed = pkg.resolved_url.as_deref().and_then(|cur| {
+                compare_field_across_candidates(
+                    cur,
+                    candidates.iter().map(|(_, bp)| bp.resolved.as_deref()),
+                )
+            });
+            let dependencies_changed = if let Some(cur_deps) = cur_deps_opt.as_ref() {
+                for &(bp_idx, bp) in candidates {
+                    base_dep_cache
+                        .entry(bp_idx)
+                        .or_insert_with(|| foreign_package_dep_tuples(&bp.dependencies));
+                }
+                let mut iter = candidates
+                    .iter()
+                    .map(|&(bp_idx, _)| &base_dep_cache[&bp_idx]);
+                match iter.next() {
+                    Some(first) => {
+                        if iter.all(|other| other == first) {
+                            Some(*cur_deps != *first)
+                        } else {
+                            None
+                        }
+                    }
+                    None => Some(false),
+                }
+            } else {
+                None
+            };
+            let any_changed = if fields.any_changed {
+                kleene_or_fields(&[
+                    version_changed,
+                    integrity_changed,
+                    source_changed,
+                    dependencies_changed,
+                ])
+            } else {
+                None
+            };
+            PackageDiffFacts {
+                is_added: Some(false),
+                any_changed,
+                version_changed,
+                integrity_changed,
+                provenance_changed: None,
+                source_changed,
+                patch_changed: None,
+                dependencies_changed,
+            }
+        })
+        .collect())
 }
 
 fn read_project_trusted_dependencies(
@@ -3126,7 +5396,7 @@ struct OwnedManifestFact {
 struct PackageDiskState {
     has_scripts: Vec<Option<bool>>,
     is_built: Vec<Option<bool>>,
-    skill_names: Vec<Vec<String>>,
+    skill_names: Vec<Option<Vec<String>>>,
     manifests: Vec<Option<OwnedManifestFact>>,
 }
 
@@ -3140,7 +5410,7 @@ impl PackageDiskState {
     }
 
     fn skills(&self, index: usize) -> Option<&[String]> {
-        self.skill_names.get(index).map(Vec::as_slice)
+        self.skill_names.get(index).and_then(Option::as_deref)
     }
 
     fn manifest_fact_refs(&self) -> Vec<Option<PackageManifestFacts<'_>>> {
@@ -3162,7 +5432,7 @@ impl PackageDiskState {
 struct PackageDiskFacts {
     has_scripts: Option<bool>,
     is_built: Option<bool>,
-    skill_names: Vec<String>,
+    skill_names: Option<Vec<String>>,
     manifest: Option<OwnedManifestFact>,
 }
 
@@ -3171,6 +5441,7 @@ fn load_package_disk_state(
     lpm_root: Option<&lpm_common::LpmRoot>,
     baseline_index: Option<&crate::commands::audit::inventory::ProjectV2BaselineIndex>,
     requirements: QueryDataRequirements,
+    skip_absent: bool,
 ) -> Result<PackageDiskState, LpmError> {
     use rayon::prelude::*;
 
@@ -3183,7 +5454,7 @@ fn load_package_disk_state(
         state.is_built.resize(count, None);
     }
     if requirements.skills {
-        state.skill_names.resize(count, Vec::new());
+        state.skill_names.resize(count, None);
     }
     if requirements.manifest_fields.any() {
         state.manifests.resize(count, None);
@@ -3191,7 +5462,17 @@ fn load_package_disk_state(
     let project_root =
         crate::commands::audit::inventory::open_project_root(&inventory.discovery.project_root)
             .ok();
-    let inspect_one = |package: &crate::commands::audit::discovery::DiscoveredPackage| -> Result<PackageDiskFacts, LpmError> {
+    let inspect_one = |index: usize,
+                       package: &crate::commands::audit::discovery::DiscoveredPackage|
+     -> Result<PackageDiskFacts, LpmError> {
+        if skip_absent && is_confirmed_absent_package(inventory, index) {
+            return Ok(PackageDiskFacts {
+                has_scripts: None,
+                is_built: None,
+                skill_names: None,
+                manifest: None,
+            });
+        }
         let directory = crate::commands::audit::inventory::open_package_source_directory(
             project_root.as_ref(),
             package,
@@ -3228,14 +5509,16 @@ fn load_package_disk_state(
             None
         };
         let skill_names = if requirements.skills {
-            crate::dependency_skills::skill_directory_names(&directory).map_err(|error| {
-                LpmError::Query(format!(
-                    "cannot read skills for {}@{}: {error}",
-                    package.name, package.version
-                ))
-            })?
+            Some(
+                crate::dependency_skills::skill_directory_names(&directory).map_err(|error| {
+                    LpmError::Query(format!(
+                        "cannot read skills for {}@{}: {error}",
+                        package.name, package.version
+                    ))
+                })?,
+            )
         } else {
-            Vec::new()
+            None
         };
         Ok(PackageDiskFacts {
             has_scripts,
@@ -3265,11 +5548,12 @@ fn load_package_disk_state(
             .discovery
             .packages
             .par_iter()
-            .map(|package| {
+            .enumerate()
+            .map(|(index, package)| {
                 if failed.load(std::sync::atomic::Ordering::Acquire) {
                     return None;
                 }
-                let result = inspect_one(package);
+                let result = inspect_one(index, package);
                 if result.is_err() {
                     failed.store(true, std::sync::atomic::Ordering::Release);
                 }
@@ -3279,13 +5563,13 @@ fn load_package_disk_state(
         for (index, result) in results.into_iter().enumerate() {
             let facts = match result {
                 Some(outcome) => outcome?,
-                None => inspect_one(&inventory.discovery.packages[index])?,
+                None => inspect_one(index, &inventory.discovery.packages[index])?,
             };
             record(index, facts);
         }
     } else {
         for (index, package) in inventory.discovery.packages.iter().enumerate() {
-            record(index, inspect_one(package)?);
+            record(index, inspect_one(index, package)?);
         }
     }
     Ok(state)
@@ -3592,17 +5876,40 @@ fn has_regular_build_marker(package_dir: &cap_std::fs::Dir) -> Result<bool, LpmE
     has_regular_file(package_dir, BUILD_MARKER)
 }
 
-/// Output matching packages as a Mermaid dependency subgraph.
-fn output_mermaid(
+fn sanitize_mermaid_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        if c.is_control() || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}') {
+            continue;
+        }
+        match c {
+            '"' => out.push_str("#quot;"),
+            '<' => out.push_str("#lt;"),
+            '>' => out.push_str("#gt;"),
+            '&' => out.push_str("#amp;"),
+            '#' => out.push_str("#35;"),
+            '%' => out.push_str("#37;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Output matching packages as a Mermaid dependency subgraph for any package
+/// manager (`lpm`, `npm`, `pnpm`, `yarn`, `bun`, or `node_modules`).
+fn output_mermaid_edges(
     matched_indices: &[usize],
-    all_packages: &[lpm_lockfile::LockedPackage],
+    all_packages: &[crate::commands::audit::discovery::DiscoveredPackage],
+    nodes: &[usize],
+    edges: &[(usize, usize)],
     selector_str: &str,
 ) {
-    let (nodes, edges) = mermaid_graph(matched_indices, all_packages);
-
     println!("graph TD");
-    println!("    %% lpm query \"{}\"", selector_str);
-    for index in nodes {
+    println!(
+        "    %% lpm query \"{}\"",
+        sanitize_mermaid_text(selector_str)
+    );
+    for &index in nodes {
         let package = &all_packages[index];
         let instance_suffix = package
             .instance_id
@@ -3610,10 +5917,12 @@ fn output_mermaid(
             .unwrap_or_default();
         println!(
             "    n{index}[\"{}@{}{}\"]",
-            package.name, package.version, instance_suffix
+            sanitize_mermaid_text(&package.name),
+            sanitize_mermaid_text(&package.version),
+            instance_suffix
         );
     }
-    for (from, to) in edges {
+    for &(from, to) in edges {
         println!("    n{from} --> n{to}");
     }
     if !matched_indices.is_empty() {
@@ -3625,6 +5934,51 @@ fn output_mermaid(
     }
 }
 
+fn mermaid_graph_from_dep_graph(
+    matched_indices: &[usize],
+    graph_keys: &[&str],
+    dep_graph: &DepGraph<'_>,
+) -> MermaidSubgraph {
+    if matched_indices.is_empty() {
+        return MermaidSubgraph::default();
+    }
+    let index_by_key: HashMap<&str, usize> = graph_keys
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(index, key)| (key, index))
+        .collect();
+    let mut nodes: HashSet<usize> = matched_indices.iter().copied().collect();
+    let mut edges: HashSet<(usize, usize)> = HashSet::new();
+
+    for &matched_idx in matched_indices {
+        let matched_key = graph_keys[matched_idx];
+        if let Some(children) = dep_graph.children.get(matched_key) {
+            for &child_key in children {
+                if let Some(&child_idx) = index_by_key.get(child_key) {
+                    nodes.insert(child_idx);
+                    edges.insert((matched_idx, child_idx));
+                }
+            }
+        }
+        if let Some(parents) = dep_graph.parents.get(matched_key) {
+            for &parent_key in parents {
+                if let Some(&parent_idx) = index_by_key.get(parent_key) {
+                    nodes.insert(parent_idx);
+                    edges.insert((parent_idx, matched_idx));
+                }
+            }
+        }
+    }
+
+    let mut nodes = nodes.into_iter().collect::<Vec<_>>();
+    nodes.sort_unstable();
+    let mut edges = edges.into_iter().collect::<Vec<_>>();
+    edges.sort_unstable();
+    MermaidSubgraph { nodes, edges }
+}
+
+#[cfg(test)]
 /// The packages and edges of the Mermaid subgraph around `matched_indices`:
 /// each edge touching a matched package, by index into `all_packages`, both
 /// sorted.
@@ -4020,11 +6374,13 @@ mod tests {
         let empty = HashSet::new();
 
         let sel_v1 = parse_selector("* > #foo@1.0.0").unwrap();
-        let (matched_v1, _) = evaluate_selector_matches(
+        let eval_v1 = evaluate_selector_matches(
             &inv,
             false,
             &sel_v1,
             true,
+            false,
+            false,
             QueryDataRequirements::default(),
             &disk_state,
             &metadata_state,
@@ -4032,15 +6388,18 @@ mod tests {
             &empty,
             &empty,
             false,
-        );
-        assert_eq!(matched_v1, vec![1]);
+        )
+        .unwrap();
+        assert_eq!(eval_v1.matched_indices, vec![1]);
 
         let sel_v2 = parse_selector("* > #foo@2.0.0").unwrap();
-        let (matched_v2, _) = evaluate_selector_matches(
+        let eval_v2 = evaluate_selector_matches(
             &inv,
             false,
             &sel_v2,
             true,
+            false,
+            false,
             QueryDataRequirements::default(),
             &disk_state,
             &metadata_state,
@@ -4048,8 +6407,9 @@ mod tests {
             &empty,
             &empty,
             false,
-        );
-        assert_eq!(matched_v2, vec![2]);
+        )
+        .unwrap();
+        assert_eq!(eval_v2.matched_indices, vec![2]);
     }
 
     #[test]
@@ -4446,11 +6806,13 @@ mod tests {
         let empty = HashSet::new();
 
         let sel_v1_bar = parse_selector("#foo@1.0.0 > #bar").unwrap();
-        let (matched, undecided) = evaluate_selector_matches(
+        let eval = evaluate_selector_matches(
             &inv,
             false,
             &sel_v1_bar,
             true,
+            false,
+            false,
             QueryDataRequirements::default(),
             &disk_state,
             &metadata_state,
@@ -4458,16 +6820,19 @@ mod tests {
             &root_deps,
             &empty,
             false,
-        );
-        assert_eq!(matched, vec![2]);
-        assert_eq!(undecided, 0);
+        )
+        .unwrap();
+        assert_eq!(eval.matched_indices, vec![2]);
+        assert_eq!(eval.undecided_count, 0);
 
         let sel_v2_bar = parse_selector("#foo@2.0.0 > #bar").unwrap();
-        let (matched, undecided) = evaluate_selector_matches(
+        let eval = evaluate_selector_matches(
             &inv,
             false,
             &sel_v2_bar,
             true,
+            false,
+            false,
             QueryDataRequirements::default(),
             &disk_state,
             &metadata_state,
@@ -4475,16 +6840,19 @@ mod tests {
             &root_deps,
             &empty,
             false,
-        );
-        assert!(matched.is_empty());
-        assert_eq!(undecided, 0);
+        )
+        .unwrap();
+        assert!(eval.matched_indices.is_empty());
+        assert_eq!(eval.undecided_count, 0);
 
         let sel_root_foo = parse_selector(":root > #foo").unwrap();
-        let (matched, undecided) = evaluate_selector_matches(
+        let eval = evaluate_selector_matches(
             &inv,
             false,
             &sel_root_foo,
             true,
+            false,
+            false,
             QueryDataRequirements::default(),
             &disk_state,
             &metadata_state,
@@ -4492,11 +6860,12 @@ mod tests {
             &root_deps,
             &empty,
             false,
-        );
+        )
+        .unwrap();
         // Multiple Yarn PnP instances of root-declared `foo` are ambiguous, so
         // `:root > #foo` must stay undecided rather than matching both versions.
-        assert!(matched.is_empty());
-        assert_eq!(undecided, 2);
+        assert!(eval.matched_indices.is_empty());
+        assert_eq!(eval.undecided_count, 2);
     }
 
     #[test]
@@ -4928,7 +7297,11 @@ mod tests {
             lockfile: std::sync::Arc::new(ws_lf),
             added_keys: HashSet::new(),
         });
-        discovery.include_workspace_root_graph_with_options(true, false);
+        discovery.include_workspace_root_graph_with_options(
+            true,
+            false,
+            crate::commands::audit::discovery::Reachability::Skip,
+        );
 
         let inv = PackageInventory::from_lockfile_only(discovery);
         let scopes = build_scope_facts(
@@ -5198,8 +7571,13 @@ mod tests {
 
         let lockfile_only_discovery =
             PackageInventory::discover_from_lockfile_only(dir.path(), false).unwrap();
-        let normal_discovery =
-            PackageInventory::discover_for_query(dir.path(), false, false).unwrap();
+        let normal_discovery = PackageInventory::discover_for_query(
+            dir.path(),
+            false,
+            false,
+            crate::commands::audit::discovery::Reachability::Skip,
+        )
+        .unwrap();
         assert_eq!(lockfile_only_discovery.packages.len(), 2);
         assert_eq!(normal_discovery.packages.len(), 2);
         let inv = PackageInventory::from_lockfile_only(lockfile_only_discovery);
@@ -5230,5 +7608,847 @@ mod tests {
         assert_eq!(scopes[dual_idx].is_prod, Some(true));
         assert_eq!(scopes[dual_idx].is_dev, Some(true));
         assert_eq!(scopes[dual_idx].is_optional, Some(true));
+    }
+
+    #[test]
+    fn against_git_ref_validation_rejects_flags_colons_and_control_characters() {
+        for valid in [
+            "HEAD",
+            "HEAD~1",
+            "main",
+            "origin/main",
+            "v1.2.3",
+            "abc123def",
+        ] {
+            assert!(
+                validate_git_ref_for_against(valid).is_ok(),
+                "expected valid git ref `{valid}` to pass"
+            );
+        }
+        for invalid in [
+            "",
+            "--upload-pack=evil",
+            "-flag",
+            "HEAD:lpm.lock",
+            "main branch",
+            "HEAD\n",
+            "HEAD\0",
+        ] {
+            assert!(
+                validate_git_ref_for_against(invalid).is_err(),
+                "expected invalid git ref `{invalid}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn lpm_override_lookup_distinguishes_name_range_and_path_overrides() {
+        let parent_a_id = lpm_common::PackageInstanceId::derive(
+            "parent-a",
+            "1.0.0",
+            "registry+https://registry.npmjs.org",
+            "root/parent-a",
+        );
+        let parent_b_id = lpm_common::PackageInstanceId::derive(
+            "parent-b",
+            "1.0.0",
+            "registry+https://registry.npmjs.org",
+            "root/parent-b",
+        );
+        let target_a_id = lpm_common::PackageInstanceId::derive(
+            "leaf",
+            "2.0.0",
+            "registry+https://registry.npmjs.org",
+            "root/parent-a/leaf",
+        );
+        let target_b_id = lpm_common::PackageInstanceId::derive(
+            "leaf",
+            "1.0.0",
+            "registry+https://registry.npmjs.org",
+            "root/parent-b/leaf",
+        );
+        let global_id = lpm_common::PackageInstanceId::derive(
+            "pinned",
+            "3.1.0",
+            "registry+https://registry.npmjs.org",
+            "root/pinned",
+        );
+
+        let mut parent_a = lpm_lockfile::LockedPackage {
+            instance_id: Some(parent_a_id),
+            name: "parent-a".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        };
+        parent_a
+            .dependency_targets
+            .insert("leaf".into(), target_a_id);
+        let mut parent_b = lpm_lockfile::LockedPackage {
+            instance_id: Some(parent_b_id),
+            name: "parent-b".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        };
+        parent_b
+            .dependency_targets
+            .insert("leaf".into(), target_b_id);
+        let leaf_a = lpm_lockfile::LockedPackage {
+            instance_id: Some(target_a_id),
+            name: "leaf".into(),
+            version: "2.0.0".into(),
+            ..Default::default()
+        };
+        let leaf_b = lpm_lockfile::LockedPackage {
+            instance_id: Some(target_b_id),
+            name: "leaf".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        };
+        let pinned = lpm_lockfile::LockedPackage {
+            instance_id: Some(global_id),
+            name: "pinned".into(),
+            version: "3.1.0".into(),
+            ..Default::default()
+        };
+
+        let mut root_importer = lpm_lockfile::ImporterSnapshot::default();
+        root_importer
+            .lpm_overrides
+            .insert("parent-a>leaf".into(), "2.0.0".into());
+        root_importer
+            .overrides
+            .insert("pinned".into(), "^3.0.0".into());
+        root_importer
+            .overrides
+            .insert("ranged@<1.0.0".into(), "1.0.0".into());
+
+        let ranged_id = lpm_common::PackageInstanceId::derive(
+            "ranged",
+            "1.0.0",
+            "registry+https://registry.npmjs.org",
+            "root/ranged",
+        );
+        let ranged = lpm_lockfile::LockedPackage {
+            instance_id: Some(ranged_id),
+            name: "ranged".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        };
+
+        let mut lf = lpm_lockfile::Lockfile {
+            metadata: lpm_lockfile::LockfileMetadata {
+                lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
+                resolved_with: None,
+                auto_isolated_peer_conflicts: false,
+            },
+            packages: vec![parent_a, parent_b, leaf_a, leaf_b, pinned, ranged],
+            ..Default::default()
+        };
+        lf.importers.insert(".".into(), root_importer);
+
+        let lookup = build_lpm_override_lookup(&lf, None);
+        assert_eq!(lookup.is_overridden(0, &lf.packages[0]), Some(false));
+        assert_eq!(lookup.is_overridden(1, &lf.packages[1]), Some(false));
+        assert_eq!(lookup.is_overridden(2, &lf.packages[2]), Some(true));
+        assert_eq!(lookup.is_overridden(3, &lf.packages[3]), Some(false));
+        assert_eq!(lookup.is_overridden(4, &lf.packages[4]), Some(true));
+        // Range-qualified selector `ranged@<1.0.0 -> 1.0.0` stays Unknown because
+        // `lpm.lock` does not record the natural pre-override version.
+        assert_eq!(lookup.is_overridden(5, &lf.packages[5]), None);
+    }
+
+    #[test]
+    fn mermaid_label_sanitization_strips_controls_and_encodes_directives() {
+        assert_eq!(
+            sanitize_mermaid_text("pkg\"<tag>&%%#\n\x1b[31m\u{2028}ok\r"),
+            "pkg#quot;#lt;tag#gt;#amp;#37;#37;#35;[31mok"
+        );
+    }
+
+    #[test]
+    fn multi_instance_diff_never_mixes_fields_across_distinct_baseline_rows() {
+        use crate::commands::audit::discovery::{
+            DiscoveredPackage, DiscoveryResult, ManagerKind, ScanMode,
+        };
+
+        let int_x = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let int_y = "sha512-AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let mut baseline_lf = lpm_lockfile::Lockfile {
+            metadata: lpm_lockfile::LockfileMetadata {
+                lockfile_version: 9,
+                resolved_with: None,
+                auto_isolated_peer_conflicts: false,
+            },
+            packages: vec![
+                lpm_lockfile::LockedPackage {
+                    name: "dup".into(),
+                    version: "1.0.0".into(),
+                    source: Some("registry+https://a.example".into()),
+                    integrity: Some(int_x.into()),
+                    ..Default::default()
+                },
+                lpm_lockfile::LockedPackage {
+                    name: "dup".into(),
+                    version: "1.0.0".into(),
+                    source: Some("registry+https://b.example".into()),
+                    integrity: Some(int_y.into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        baseline_lf.packages.sort_by_key(|p| {
+            let k = p.package_key();
+            (k.name, k.version, k.source_id)
+        });
+        let baseline_toml = toml::to_string(&baseline_lf).unwrap();
+
+        // Current row combines source A with integrity Y — matches NEITHER baseline row.
+        baseline_lf.packages = vec![lpm_lockfile::LockedPackage {
+            name: "dup".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://a.example".into()),
+            integrity: Some(int_y.into()),
+            ..Default::default()
+        }];
+        let mut discovery = DiscoveryResult::nothing_installed(PathBuf::from("/tmp/multi-diff"));
+        discovery.manager = ManagerKind::Lpm;
+        discovery.lockfile_path = Some(PathBuf::from("/tmp/multi-diff/lpm.lock"));
+        discovery.is_degraded = false;
+        discovery.packages = vec![DiscoveredPackage {
+            name: "dup".into(),
+            version: "1.0.0".into(),
+            instance_id: None,
+            path: "node_modules/dup".into(),
+            integrity: Some(int_y.into()),
+            patch_sha256: None,
+            resolved_url: None,
+            local_source_dir: None,
+            scan_mode: ScanMode::RegistryAndStore,
+            is_dev: false,
+            is_optional: false,
+            platform_skipped: false,
+            installed: None,
+            dependencies: Vec::new(),
+        }];
+        discovery.set_lpm_lockfile_for_test(std::sync::Arc::new(baseline_lf));
+        let inv = PackageInventory::from_lockfile_only(discovery);
+        let parsed = parse_baseline_lockfile(
+            &inv.discovery,
+            "baseline.lock",
+            BaselineLockfileInput::Text(baseline_toml),
+        )
+        .unwrap();
+        let facts = load_diff_facts(
+            &inv,
+            true,
+            &parsed,
+            DiffFieldRequirements {
+                any_changed: true,
+                integrity: true,
+                source: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        // Neither baseline row matches (source A, integrity Y), so the ambiguous
+        // comparison must stay Unknown (`None`), never falsely `Some(false)`.
+        assert_eq!(facts[0].integrity_changed, None);
+        assert_eq!(facts[0].source_changed, None);
+        assert_eq!(facts[0].any_changed, None);
+    }
+
+    #[test]
+    fn foreign_npm_diff_matches_duplicate_instances_by_lockfile_path() {
+        use crate::commands::audit::discovery::{
+            DiscoveredPackage, DiscoveryResult, ManagerKind, ScanMode,
+        };
+
+        let int_a = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let int_b = "sha512-AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let baseline_json = format!(
+            r#"{{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {{
+    "": {{ "name": "app", "version": "1.0.0" }},
+    "node_modules/a/node_modules/dup": {{
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/dup/-/dup-1.0.0.tgz",
+      "integrity": "{int_a}"
+    }},
+    "node_modules/b/node_modules/dup": {{
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/dup/-/dup-1.0.0.tgz",
+      "integrity": "{int_b}"
+    }}
+  }}
+}}"#
+        );
+
+        let mut discovery = DiscoveryResult::nothing_installed(PathBuf::from("/tmp/npm-dup-diff"));
+        discovery.manager = ManagerKind::Npm;
+        discovery.lockfile_path = Some(PathBuf::from("/tmp/npm-dup-diff/package-lock.json"));
+        discovery.is_degraded = false;
+        // Instance `b` changed from `int_b` to `int_a` (matching `a`'s hash).
+        discovery.packages = vec![
+            DiscoveredPackage {
+                name: "dup".into(),
+                version: "1.0.0".into(),
+                instance_id: None,
+                path: "node_modules/a/node_modules/dup".into(),
+                integrity: Some(int_a.into()),
+                patch_sha256: None,
+                resolved_url: Some("https://registry.npmjs.org/dup/-/dup-1.0.0.tgz".into()),
+                local_source_dir: None,
+                scan_mode: ScanMode::FullLocal,
+                is_dev: false,
+                is_optional: false,
+                platform_skipped: false,
+                installed: None,
+                dependencies: Vec::new(),
+            },
+            DiscoveredPackage {
+                name: "dup".into(),
+                version: "1.0.0".into(),
+                instance_id: None,
+                path: "node_modules/b/node_modules/dup".into(),
+                integrity: Some(int_a.into()),
+                patch_sha256: None,
+                resolved_url: Some("https://registry.npmjs.org/dup/-/dup-1.0.0.tgz".into()),
+                local_source_dir: None,
+                scan_mode: ScanMode::FullLocal,
+                is_dev: false,
+                is_optional: false,
+                platform_skipped: false,
+                installed: None,
+                dependencies: Vec::new(),
+            },
+        ];
+        let inv = PackageInventory::from_lockfile_only(discovery);
+        let parsed = parse_baseline_lockfile(
+            &inv.discovery,
+            "baseline.json",
+            BaselineLockfileInput::Text(baseline_json),
+        )
+        .unwrap();
+        let facts = load_diff_facts(
+            &inv,
+            false,
+            &parsed,
+            DiffFieldRequirements {
+                any_changed: true,
+                integrity: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(facts[0].integrity_changed, Some(false));
+        assert_eq!(
+            facts[1].integrity_changed,
+            Some(true),
+            "instance `b` changed from int_b to int_a and must be detected via its exact npm lockfile path"
+        );
+    }
+
+    #[test]
+    fn yarn_and_bun_missing_selector_is_unknown_without_exact_install_paths() {
+        use crate::commands::audit::discovery::{
+            DiscoveredPackage, DiscoveryResult, ManagerKind, ScanMode,
+        };
+
+        for manager in [ManagerKind::Yarn, ManagerKind::Bun] {
+            let mut discovery = DiscoveryResult::nothing_installed(PathBuf::from("/tmp/yarn-miss"));
+            discovery.manager = manager;
+            discovery.is_degraded = false;
+            discovery.packages = vec![
+                DiscoveredPackage {
+                    name: "nested-absent".into(),
+                    version: "1.0.0".into(),
+                    instance_id: None,
+                    path: "node_modules/nested-absent".into(),
+                    integrity: None,
+                    patch_sha256: None,
+                    resolved_url: None,
+                    local_source_dir: None,
+                    scan_mode: ScanMode::LocalMissing,
+                    is_dev: false,
+                    is_optional: false,
+                    platform_skipped: false,
+                    installed: None,
+                    dependencies: Vec::new(),
+                },
+                DiscoveredPackage {
+                    name: "shared-present".into(),
+                    version: "1.0.0".into(),
+                    instance_id: None,
+                    path: "node_modules/shared-present".into(),
+                    integrity: None,
+                    patch_sha256: None,
+                    resolved_url: None,
+                    local_source_dir: None,
+                    scan_mode: ScanMode::FullLocal,
+                    is_dev: false,
+                    is_optional: false,
+                    platform_skipped: false,
+                    installed: None,
+                    dependencies: Vec::new(),
+                },
+            ];
+            let inv = PackageInventory::from_lockfile_only(discovery);
+            let facts = build_inventory_facts(&inv, false, &[]);
+            assert_eq!(
+                facts[0].is_missing, None,
+                "{manager} speculative probe must return Unknown for `:missing`"
+            );
+            assert_eq!(
+                facts[1].is_missing, None,
+                "{manager} speculative probe must return Unknown for `:not(:missing)`"
+            );
+        }
+    }
+
+    #[test]
+    fn lpm_missing_treats_absent_optional_and_dev_only_packages_as_unknown() {
+        use crate::commands::audit::discovery::{
+            DiscoveredPackage, DiscoveryResult, Installation, ManagerKind, ScanMode,
+        };
+
+        let source = "registry+https://registry.npmjs.org";
+        let prod_id = lpm_common::PackageInstanceId::derive("prod-miss", "1.0.0", source, "p");
+        let opt_id = lpm_common::PackageInstanceId::derive("opt-miss", "1.0.0", source, "o");
+        let dev_id = lpm_common::PackageInstanceId::derive("dev-miss", "1.0.0", source, "d");
+
+        let mut lf = lpm_lockfile::Lockfile::default();
+        lf.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        lf.packages = vec![
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(dev_id),
+                name: "dev-miss".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(opt_id),
+                name: "opt-miss".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+                optional: true,
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(prod_id),
+                name: "prod-miss".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+                ..Default::default()
+            },
+        ];
+        lf.root_resolutions.insert(
+            "prod-miss".into(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(prod_id),
+                package: "prod-miss".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+            },
+        );
+        lf.root_resolutions.insert(
+            "opt-miss".into(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(opt_id),
+                package: "opt-miss".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+            },
+        );
+        lf.root_resolutions.insert(
+            "dev-miss".into(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(dev_id),
+                package: "dev-miss".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+            },
+        );
+        let mut imp = lpm_lockfile::ImporterSnapshot::default();
+        imp.dependencies.insert("prod-miss".into(), "1.0.0".into());
+        imp.optional_dependencies
+            .insert("opt-miss".into(), "1.0.0".into());
+        imp.dev_dependencies
+            .insert("dev-miss".into(), "1.0.0".into());
+        lf.importers.insert(".".into(), imp);
+
+        let mk_pkg =
+            |name: &str, id: lpm_common::PackageInstanceId, is_optional: bool| DiscoveredPackage {
+                name: name.into(),
+                version: "1.0.0".into(),
+                instance_id: Some(id),
+                path: format!("node_modules/{name}"),
+                integrity: None,
+                patch_sha256: None,
+                resolved_url: None,
+                local_source_dir: None,
+                scan_mode: ScanMode::RegistryAndStore,
+                is_dev: false,
+                is_optional,
+                platform_skipped: false,
+                installed: Some(Installation::Absent),
+                dependencies: Vec::new(),
+            };
+        let mut discovery = DiscoveryResult::nothing_installed(PathBuf::from("/tmp/lpm-miss"));
+        discovery.manager = ManagerKind::Lpm;
+        discovery.is_degraded = false;
+        discovery.packages = vec![
+            mk_pkg("dev-miss", dev_id, false),
+            mk_pkg("opt-miss", opt_id, true),
+            mk_pkg("prod-miss", prod_id, false),
+        ];
+        discovery.set_lpm_lockfile_for_test(std::sync::Arc::new(lf));
+        let inv = PackageInventory::from_lockfile_only(discovery);
+        let scopes = build_scope_facts(
+            &inv,
+            true,
+            ScopeFieldRequirements {
+                prod_dev: true,
+                ..Default::default()
+            },
+        );
+        let facts = build_inventory_facts(&inv, true, &scopes);
+        assert_eq!(
+            facts[0].is_missing, None,
+            "absent dev-only row must be Unknown"
+        );
+        assert_eq!(
+            facts[1].is_missing, None,
+            "absent optional row must be Unknown"
+        );
+        assert_eq!(
+            facts[2].is_missing,
+            Some(true),
+            "absent required prod row must be missing"
+        );
+    }
+
+    #[test]
+    fn lpm_dependency_diff_tolerates_legacy_to_target_format_upgrade() {
+        use crate::commands::audit::discovery::{
+            DiscoveredPackage, DiscoveryResult, ManagerKind, ScanMode,
+        };
+
+        let source = "registry+https://registry.npmjs.org";
+        let int_a = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let dep_id = lpm_common::PackageInstanceId::derive("dep", "1.0.0", source, "d");
+        let app_id = lpm_common::PackageInstanceId::derive("app", "1.0.0", source, "a");
+
+        let peer_id = lpm_common::PackageInstanceId::derive("peer-lib", "2.0.0", source, "p");
+
+        // Legacy v9 baseline uses `dependencies`, `alias_dependencies`, and `peers`
+        // without `dependency_targets` or `peer_targets`.
+        let baseline_lf = lpm_lockfile::Lockfile {
+            metadata: lpm_lockfile::LockfileMetadata {
+                lockfile_version: 9,
+                resolved_with: None,
+                auto_isolated_peer_conflicts: false,
+            },
+            packages: vec![
+                lpm_lockfile::LockedPackage {
+                    name: "app".into(),
+                    version: "1.0.0".into(),
+                    source: Some(source.into()),
+                    integrity: Some(int_a.into()),
+                    dependencies: vec!["local-alias@1.0.0".into()],
+                    alias_dependencies: vec![["local-alias".into(), "dep".into()]],
+                    peers: vec!["peer-lib@2.0.0".into()],
+                    ..Default::default()
+                },
+                lpm_lockfile::LockedPackage {
+                    name: "dep".into(),
+                    version: "1.0.0".into(),
+                    source: Some(source.into()),
+                    integrity: Some(int_a.into()),
+                    ..Default::default()
+                },
+                lpm_lockfile::LockedPackage {
+                    name: "peer-lib".into(),
+                    version: "2.0.0".into(),
+                    source: Some(source.into()),
+                    integrity: Some(int_a.into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let baseline_toml = toml::to_string(&baseline_lf).unwrap();
+
+        // Current v10 lockfile uses `dependency_targets` and `peer_targets`.
+        let mut current_lf = lpm_lockfile::Lockfile::default();
+        current_lf.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        let mut app_pkg = lpm_lockfile::LockedPackage {
+            instance_id: Some(app_id),
+            name: "app".into(),
+            version: "1.0.0".into(),
+            source: Some(source.into()),
+            integrity: Some(int_a.into()),
+            ..Default::default()
+        };
+        app_pkg
+            .dependency_targets
+            .insert("local-alias".into(), dep_id);
+        app_pkg.peer_targets.insert("peer-lib".into(), peer_id);
+        let dep_pkg = lpm_lockfile::LockedPackage {
+            instance_id: Some(dep_id),
+            name: "dep".into(),
+            version: "1.0.0".into(),
+            source: Some(source.into()),
+            integrity: Some(int_a.into()),
+            ..Default::default()
+        };
+        let peer_pkg = lpm_lockfile::LockedPackage {
+            instance_id: Some(peer_id),
+            name: "peer-lib".into(),
+            version: "2.0.0".into(),
+            source: Some(source.into()),
+            integrity: Some(int_a.into()),
+            ..Default::default()
+        };
+        current_lf.packages = vec![app_pkg, dep_pkg, peer_pkg];
+
+        let mut discovery = DiscoveryResult::nothing_installed(PathBuf::from("/tmp/fmt-upgrade"));
+        discovery.manager = ManagerKind::Lpm;
+        discovery.lockfile_path = Some(PathBuf::from("/tmp/fmt-upgrade/lpm.lock"));
+        discovery.is_degraded = false;
+        discovery.packages = vec![
+            DiscoveredPackage {
+                name: "app".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(app_id),
+                path: "node_modules/app".into(),
+                integrity: Some(int_a.into()),
+                patch_sha256: None,
+                resolved_url: None,
+                local_source_dir: None,
+                scan_mode: ScanMode::RegistryAndStore,
+                is_dev: false,
+                is_optional: false,
+                platform_skipped: false,
+                installed: None,
+                dependencies: vec![
+                    ("dep".into(), "1.0.0".into()),
+                    ("peer-lib".into(), "2.0.0".into()),
+                ],
+            },
+            DiscoveredPackage {
+                name: "dep".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(dep_id),
+                path: "node_modules/dep".into(),
+                integrity: Some(int_a.into()),
+                patch_sha256: None,
+                resolved_url: None,
+                local_source_dir: None,
+                scan_mode: ScanMode::RegistryAndStore,
+                is_dev: false,
+                is_optional: false,
+                platform_skipped: false,
+                installed: None,
+                dependencies: Vec::new(),
+            },
+            DiscoveredPackage {
+                name: "peer-lib".into(),
+                version: "2.0.0".into(),
+                instance_id: Some(peer_id),
+                path: "node_modules/peer-lib".into(),
+                integrity: Some(int_a.into()),
+                patch_sha256: None,
+                resolved_url: None,
+                local_source_dir: None,
+                scan_mode: ScanMode::RegistryAndStore,
+                is_dev: false,
+                is_optional: false,
+                platform_skipped: false,
+                installed: None,
+                dependencies: Vec::new(),
+            },
+        ];
+        discovery.set_lpm_lockfile_for_test(std::sync::Arc::new(current_lf));
+        let inv = PackageInventory::from_lockfile_only(discovery);
+        let parsed = parse_baseline_lockfile(
+            &inv.discovery,
+            "baseline.lock",
+            BaselineLockfileInput::Text(baseline_toml),
+        )
+        .unwrap();
+        let facts = load_diff_facts(
+            &inv,
+            true,
+            &parsed,
+            DiffFieldRequirements {
+                any_changed: true,
+                dependencies: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            facts[0].dependencies_changed,
+            Some(false),
+            "unchanged aliased dep and peer across legacy-to-targets lockfile upgrade must not flag as changed"
+        );
+
+        // Missing target instance in `by_instance` must fail closed to `None`.
+        let dangling_id = lpm_common::PackageInstanceId::derive("gone", "1.0.0", source, "gone");
+        let mut dangling_pkg = lpm_lockfile::LockedPackage {
+            instance_id: Some(app_id),
+            name: "app".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        };
+        dangling_pkg
+            .dependency_targets
+            .insert("gone".into(), dangling_id);
+        assert_eq!(
+            lpm_package_dep_tuples(&dangling_pkg, &HashMap::new(), true),
+            None,
+            "unresolved target instance must return None rather than silently dropping the edge"
+        );
+    }
+
+    #[test]
+    fn pnpm_and_npm_dev_missing_fail_closed_when_prod_scope_is_not_confirmed() {
+        use crate::commands::audit::discovery::{
+            DiscoveredPackage, DiscoveryResult, ManagerKind, ScanMode,
+        };
+
+        // pnpm v9 virtual store path absent: prod/dev/optional status is not
+        // authoritative on snapshots, so `:missing` must return Unknown (`None`).
+        let mut pnpm_disc = DiscoveryResult::nothing_installed(PathBuf::from("/tmp/pnpm-miss"));
+        pnpm_disc.manager = ManagerKind::Pnpm;
+        pnpm_disc.is_degraded = false;
+        pnpm_disc.packages = vec![DiscoveredPackage {
+            name: "dev-or-opt".into(),
+            version: "1.0.0".into(),
+            instance_id: None,
+            path: "node_modules/.pnpm/dev-or-opt@1.0.0/node_modules/dev-or-opt".into(),
+            integrity: None,
+            patch_sha256: None,
+            resolved_url: None,
+            local_source_dir: None,
+            scan_mode: ScanMode::LocalMissing,
+            is_dev: false,
+            is_optional: false,
+            platform_skipped: false,
+            installed: None,
+            dependencies: Vec::new(),
+        }];
+        let pnpm_inv = PackageInventory::from_lockfile_only(pnpm_disc);
+        let pnpm_scopes = build_scope_facts(
+            &pnpm_inv,
+            false,
+            ScopeFieldRequirements {
+                prod_dev: true,
+                ..Default::default()
+            },
+        );
+        let pnpm_facts = build_inventory_facts(&pnpm_inv, false, &pnpm_scopes);
+        assert_eq!(
+            pnpm_facts[0].is_missing, None,
+            "pnpm absent virtual-store snapshot must fail closed to Unknown"
+        );
+
+        // npm without `.package-lock.json`: absent dev-only row must be Unknown,
+        // while absent required prod row is confirmed missing (`Some(true)`).
+        let mut npm_disc = DiscoveryResult::nothing_installed(PathBuf::from("/tmp/npm-dev-miss"));
+        npm_disc.manager = ManagerKind::Npm;
+        npm_disc.is_degraded = false;
+        npm_disc.packages = vec![
+            DiscoveredPackage {
+                name: "dev-absent".into(),
+                version: "1.0.0".into(),
+                instance_id: None,
+                path: "node_modules/dev-absent".into(),
+                integrity: None,
+                patch_sha256: None,
+                resolved_url: None,
+                local_source_dir: None,
+                scan_mode: ScanMode::LocalMissing,
+                is_dev: true,
+                is_optional: false,
+                platform_skipped: false,
+                installed: None,
+                dependencies: Vec::new(),
+            },
+            DiscoveredPackage {
+                name: "prod-absent".into(),
+                version: "1.0.0".into(),
+                instance_id: None,
+                path: "node_modules/prod-absent".into(),
+                integrity: None,
+                patch_sha256: None,
+                resolved_url: None,
+                local_source_dir: None,
+                scan_mode: ScanMode::LocalMissing,
+                is_dev: false,
+                is_optional: false,
+                platform_skipped: false,
+                installed: None,
+                dependencies: Vec::new(),
+            },
+        ];
+        let npm_inv = PackageInventory::from_lockfile_only(npm_disc);
+        let npm_scopes = build_scope_facts(
+            &npm_inv,
+            false,
+            ScopeFieldRequirements {
+                prod_dev: true,
+                ..Default::default()
+            },
+        );
+        let npm_facts = build_inventory_facts(&npm_inv, false, &npm_scopes);
+        assert_eq!(npm_facts[0].is_missing, None);
+        assert_eq!(npm_facts[1].is_missing, Some(true));
+    }
+
+    #[test]
+    fn member_path_override_ignores_workspace_added_parents() {
+        let source = "registry+https://registry.npmjs.org";
+        let child_id = lpm_common::PackageInstanceId::derive("child", "1.0.0", source, "child");
+        let root_parent_id =
+            lpm_common::PackageInstanceId::derive("parent", "1.0.0", source, "root-parent");
+
+        let mut lf = lpm_lockfile::Lockfile::default();
+        lf.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        let child_pkg = lpm_lockfile::LockedPackage {
+            instance_id: Some(child_id),
+            name: "child".into(),
+            version: "1.0.0".into(),
+            source: Some(source.into()),
+            ..Default::default()
+        };
+        let mut root_parent = lpm_lockfile::LockedPackage {
+            instance_id: Some(root_parent_id),
+            name: "parent".into(),
+            version: "1.0.0".into(),
+            source: Some(source.into()),
+            ..Default::default()
+        };
+        root_parent
+            .dependency_targets
+            .insert("child".into(), child_id);
+        lf.packages = vec![child_pkg, root_parent];
+        let mut imp = lpm_lockfile::ImporterSnapshot::default();
+        imp.overrides.insert("parent>child".into(), "1.0.0".into());
+        lf.importers.insert(".".into(), imp);
+
+        // Excluding workspace-added parent index 1 prevents root-only `parent` from
+        // satisfying the member's `parent>child` path override on shared `child`.
+        let excluded = HashSet::from([1usize]);
+        let lookup = build_lpm_override_lookup(&lf, Some(&excluded));
+        assert_eq!(lookup.is_overridden(0, &lf.packages[0]), Some(false));
     }
 }
