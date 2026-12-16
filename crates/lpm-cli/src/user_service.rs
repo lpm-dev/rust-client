@@ -49,17 +49,26 @@ pub(crate) fn macos_system_launchctl_target(label: &str) -> String {
     format!("system/{label}")
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_systemd_user_dir() -> Result<PathBuf, UserServiceError> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn linux_systemd_user_dir_from(
+    xdg_config_home: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf, UserServiceError> {
+    let config_home = xdg_config_home
         .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
+        .filter(|path| path.is_absolute())
+        .or_else(|| home.map(|home| home.join(".config")))
         .ok_or_else(|| {
             UserServiceError::Message(
                 "could not determine config directory for systemd user unit".into(),
             )
         })?;
     Ok(config_home.join("systemd").join("user"))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_systemd_user_dir() -> Result<PathBuf, UserServiceError> {
+    linux_systemd_user_dir_from(std::env::var_os("XDG_CONFIG_HOME"), dirs::home_dir())
 }
 
 #[cfg(target_os = "linux")]
@@ -332,14 +341,20 @@ pub(crate) fn xml_escape(value: &str) -> String {
 
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn systemd_quote(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    format!(
+        "\"{}\"",
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%")
+    )
 }
 
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn systemd_command(exe: &Path, args: &[String]) -> String {
     std::iter::once(exe.display().to_string())
         .chain(args.iter().cloned())
-        .map(|arg| systemd_quote(&arg))
+        .map(|arg| systemd_quote(&arg.replace('$', "$$")))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -446,4 +461,50 @@ pub(crate) fn run_macos_bootout(command: &mut Command) -> Result<(), UserService
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn systemd_quote_escapes_percent_specifiers_without_doubling_dollars() {
+        assert_eq!(
+            systemd_quote("/home/user%h/$price/\"dir\""),
+            "\"/home/user%%h/$price/\\\"dir\\\"\""
+        );
+    }
+
+    #[test]
+    fn systemd_command_escapes_percent_and_dollar_in_exec_start() {
+        let rendered = systemd_command(
+            Path::new("/opt/100%/$bin/lpm"),
+            &["internal-cron-tick".to_string(), "/tmp/%i/$HOME".to_string()],
+        );
+        assert_eq!(
+            rendered,
+            "\"/opt/100%%/$$bin/lpm\" \"internal-cron-tick\" \"/tmp/%%i/$$HOME\""
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_systemd_user_dir_ignores_empty_or_relative_xdg_config_home() {
+        let home = Some(PathBuf::from("/home/alice"));
+        let expected = PathBuf::from("/home/alice/.config/systemd/user");
+        assert_eq!(
+            linux_systemd_user_dir_from(Some(OsString::from("")), home.clone()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            linux_systemd_user_dir_from(Some(OsString::from("relative/cfg")), home.clone())
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            linux_systemd_user_dir_from(Some(OsString::from("/custom/cfg")), home).unwrap(),
+            PathBuf::from("/custom/cfg/systemd/user")
+        );
+    }
 }
