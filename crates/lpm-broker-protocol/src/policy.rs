@@ -109,7 +109,8 @@ pub enum AccountKind {
 
 /// Three-state representation of the project's existing feature marker so
 /// missing caller context never silently masquerades as "no marker exists".
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", content = "bytes", rename_all = "snake_case")]
 pub enum ExistingMarkerState {
     /// Confirmed absent in Keychain.
     Absent,
@@ -122,11 +123,15 @@ pub enum ExistingMarkerState {
 }
 
 /// Validation context describing the vault and state an operation runs against.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountScopeContext {
     pub vault_id: String,
+    #[serde(default)]
     pub values_require_approval: bool,
+    #[serde(default)]
     pub allowed_stage_accounts: Vec<String>,
+    #[serde(default)]
     pub existing_marker: ExistingMarkerState,
 }
 

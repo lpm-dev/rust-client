@@ -5,6 +5,12 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::session::{
+    CancelSessionQueriesRequest, CancelSessionQueriesResponse, CloseSessionRequest,
+    CloseSessionResponse, OpenSessionRequest, OpenSessionResponse, RenewSessionRequest,
+    RenewSessionResponse, SessionLogQuery, SessionLogResponse, SessionStatusRequest,
+    SessionStatusResponse,
+};
 use crate::{
     MAX_ENVIRONMENTS_PER_REQUEST, MAX_MESSAGE_BYTES, MAX_OPERATION_ID_LEN,
     MIN_SUPPORTED_AGENT_PROTOCOL, PROTOCOL_VERSION, VAULT_KEYCHAIN_BASE_SERVICE,
@@ -97,7 +103,7 @@ impl HelloResponse {
 
 /// Identifies the caller's LPM home without passing a raw Keychain service
 /// string; the Agent derives `dev.lpm.vault[:credential_scope]` from it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HomeScope {
     /// Hex-encoded SHA-256 digest of the canonical LPM home identity.
@@ -235,7 +241,7 @@ impl EnvironmentScope {
 
 /// Idempotency token attached to every mutating Keychain operation so a
 /// disconnect retry never applies the same mutation twice.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct OperationId(String);
 
@@ -568,6 +574,12 @@ pub enum BrokerWireRequest {
     Hello(HelloRequest),
     KeychainBatch(KeychainBatchRequest),
     Notice(NoticeRequest),
+    OpenSession(OpenSessionRequest),
+    RenewSession(RenewSessionRequest),
+    CloseSession(CloseSessionRequest),
+    SessionStatus(SessionStatusRequest),
+    CancelSessionQueries(CancelSessionQueriesRequest),
+    SessionLog(SessionLogQuery),
 }
 
 /// Borrowed view of [`BrokerWireRequest`] for zero-clone serialization.
@@ -577,6 +589,12 @@ pub enum BrokerWireRequestRef<'a> {
     Hello(&'a HelloRequest),
     KeychainBatch(&'a KeychainBatchRequest),
     Notice(&'a NoticeRequest),
+    OpenSession(&'a OpenSessionRequest),
+    RenewSession(&'a RenewSessionRequest),
+    CloseSession(&'a CloseSessionRequest),
+    SessionStatus(&'a SessionStatusRequest),
+    CancelSessionQueries(&'a CancelSessionQueriesRequest),
+    SessionLog(&'a SessionLogQuery),
 }
 
 impl BrokerWireRequestRef<'_> {
@@ -590,6 +608,12 @@ impl BrokerWireRequestRef<'_> {
             Self::Hello(h) => BrokerWireRequest::Hello(h.clone()),
             Self::KeychainBatch(b) => BrokerWireRequest::KeychainBatch(b.clone()),
             Self::Notice(n) => BrokerWireRequest::Notice(n.clone()),
+            Self::OpenSession(r) => BrokerWireRequest::OpenSession(r.clone()),
+            Self::RenewSession(r) => BrokerWireRequest::RenewSession(r.clone()),
+            Self::CloseSession(r) => BrokerWireRequest::CloseSession(r.clone()),
+            Self::SessionStatus(r) => BrokerWireRequest::SessionStatus(r.clone()),
+            Self::CancelSessionQueries(r) => BrokerWireRequest::CancelSessionQueries(r.clone()),
+            Self::SessionLog(r) => BrokerWireRequest::SessionLog(r.clone()),
         }
     }
 }
@@ -600,6 +624,12 @@ impl<'a> From<&'a BrokerWireRequest> for BrokerWireRequestRef<'a> {
             BrokerWireRequest::Hello(h) => Self::Hello(h),
             BrokerWireRequest::KeychainBatch(b) => Self::KeychainBatch(b),
             BrokerWireRequest::Notice(n) => Self::Notice(n),
+            BrokerWireRequest::OpenSession(r) => Self::OpenSession(r),
+            BrokerWireRequest::RenewSession(r) => Self::RenewSession(r),
+            BrokerWireRequest::CloseSession(r) => Self::CloseSession(r),
+            BrokerWireRequest::SessionStatus(r) => Self::SessionStatus(r),
+            BrokerWireRequest::CancelSessionQueries(r) => Self::CancelSessionQueries(r),
+            BrokerWireRequest::SessionLog(r) => Self::SessionLog(r),
         }
     }
 }
@@ -611,6 +641,12 @@ pub enum BrokerWireResponse {
     Hello(HelloResponse),
     KeychainBatch(KeychainBatchResponse),
     NoticeAck,
+    OpenSession(Box<OpenSessionResponse>),
+    RenewSession(RenewSessionResponse),
+    CloseSession(CloseSessionResponse),
+    SessionStatus(SessionStatusResponse),
+    CancelSessionQueries(CancelSessionQueriesResponse),
+    SessionLog(SessionLogResponse),
 }
 
 /// Stable `env_broker.*` error codes shared across CLI, Agent, and JSON outputs.
@@ -634,6 +670,10 @@ pub enum BrokerErrorCode {
     CredentialHeld,
     LocalNetworkDenied,
     RelayThrottled,
+    SessionEnded,
+    RestartRequired,
+    SessionNotFound,
+    RelayUnavailable,
 }
 
 impl BrokerErrorCode {
@@ -657,6 +697,10 @@ impl BrokerErrorCode {
             Self::CredentialHeld => "env_broker.credential_held",
             Self::LocalNetworkDenied => "env_broker.local_network_denied",
             Self::RelayThrottled => "env_broker.relay_throttled",
+            Self::SessionEnded => "env_broker.session_ended",
+            Self::RestartRequired => "env_broker.restart_required",
+            Self::SessionNotFound => "env_broker.session_not_found",
+            Self::RelayUnavailable => "env_broker.relay_unavailable",
         }
     }
 
@@ -709,6 +753,12 @@ impl BrokerErrorCode {
                 "Local Network permission was denied for LPM Vault Agent. Enable it in System Settings → Privacy & Security → Local Network."
             }
             Self::RelayThrottled => "LPM Vault Relay is being throttled by the OS scheduler.",
+            Self::SessionEnded => "This brokered credential session has ended.",
+            Self::RestartRequired => {
+                "LPM Vault's helper restarted; restart this command to reconnect HTTPS API credentials."
+            }
+            Self::SessionNotFound => "The requested brokered credential session does not exist.",
+            Self::RelayUnavailable => "LPM Vault Relay is unavailable; retry or open LPM Vault.",
         }
     }
 
@@ -848,7 +898,14 @@ impl BrokerWireRequestRef<'_> {
     /// serialization buffer without reallocating secret payloads.
     pub fn estimated_encoded_bytes(self) -> usize {
         match self {
-            Self::Hello(_) | Self::Notice(_) => 512,
+            Self::Hello(_)
+            | Self::Notice(_)
+            | Self::RenewSession(_)
+            | Self::CloseSession(_)
+            | Self::SessionStatus(_)
+            | Self::CancelSessionQueries(_)
+            | Self::SessionLog(_) => 512,
+            Self::OpenSession(_) => 2048,
             Self::KeychainBatch(batch) => {
                 let stages_bytes: usize = batch
                     .allowed_stage_accounts
@@ -942,7 +999,7 @@ pub fn decode_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> Res
     decode_payload(&payload)
 }
 
-mod zeroizing_bytes {
+pub(crate) mod zeroizing_bytes {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use serde::{Deserialize, Deserializer, Serializer};
@@ -1018,6 +1075,74 @@ mod opt_zeroizing_bytes {
             .decode_vec(encoded.as_bytes(), &mut out)
             .map_err(serde::de::Error::custom)?;
         Ok(Some(out))
+    }
+}
+
+pub(crate) mod zeroizing_string {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S: Serializer>(
+        value: &Zeroizing<String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(value.as_str())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Zeroizing<String>, D::Error> {
+        String::deserialize(deserializer).map(Zeroizing::new)
+    }
+}
+
+pub(crate) mod opt_zeroizing_string {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<Zeroizing<String>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(s) => serializer.serialize_some(s.as_str()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Zeroizing<String>>, D::Error> {
+        Option::<String>::deserialize(deserializer).map(|opt| opt.map(Zeroizing::new))
+    }
+}
+
+pub(crate) mod zeroizing_string_map {
+    use std::collections::BTreeMap;
+
+    use serde::ser::SerializeMap;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S: Serializer>(
+        value: &BTreeMap<String, Zeroizing<String>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(value.len()))?;
+        for (k, v) in value {
+            map.serialize_entry(k, v.as_str())?;
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, Zeroizing<String>>, D::Error> {
+        let raw = BTreeMap::<String, String>::deserialize(deserializer)?;
+        Ok(raw
+            .into_iter()
+            .map(|(k, v)| (k, Zeroizing::new(v)))
+            .collect())
     }
 }
 

@@ -138,6 +138,10 @@ pub struct PgSessionConfig {
     pub upstream_password: Zeroizing<Vec<u8>>,
     /// Explicit local port in `23552..=23615`, or `None` to pick the first free port in block.
     pub listen_port: Option<u16>,
+    /// Optional pre-generated 256-bit `lpms_...` session token supplied by the
+    /// Agent (used on initial grant and Relay restart continuity). When `None`,
+    /// a fresh token is generated locally.
+    pub session_token: Option<Zeroizing<String>>,
     /// Maximum concurrent client connections for this session (default 32).
     pub max_connections: u32,
     /// Local SCRAM-SHA-256 iteration count (default 4096).
@@ -182,6 +186,7 @@ impl PgSessionConfig {
             binding,
             upstream_password,
             listen_port: None,
+            session_token: None,
             max_connections: 32,
             local_scram_iterations: DEFAULT_LOCAL_SCRAM_ITERATIONS,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -421,7 +426,17 @@ impl PgBrokerSession {
         let listener = bind_in_port_block(config.listen_port).await?;
         let port = listener.local_addr()?.port();
 
-        let session_token = generate_session_token();
+        let session_token = match config.session_token {
+            Some(tok) => {
+                if tok.len() < 16 {
+                    return Err(RelayError::InvalidBinding(
+                        "supplied session_token must be at least 16 bytes".to_owned(),
+                    ));
+                }
+                tok
+            }
+            None => generate_session_token(),
+        };
         let token_for_hash = session_token.clone();
         let scram_iters = config.local_scram_iterations;
         let verifier = tokio::task::spawn_blocking(move || {
@@ -543,6 +558,33 @@ impl PgBrokerSession {
 
     pub fn is_revoked(&self) -> bool {
         self.shared.revoked.load(Ordering::Acquire)
+    }
+
+    /// Dispatches bounded-concurrency upstream PostgreSQL `CancelRequest`s for
+    /// every currently active connection in this session without revoking the
+    /// session listener itself.
+    pub async fn cancel_active_queries(&self) -> usize {
+        let entries: Vec<ActiveCancelEntry> = self.shared.active_cancels.lock().clone();
+        let entry_count = entries.len();
+        if entry_count == 0 {
+            return 0;
+        }
+        let shared_for_cancels = Arc::clone(&self.shared);
+        let cancel_driver = tokio::spawn(async move {
+            let mut join_set = tokio::task::JoinSet::new();
+            for entry in entries {
+                let shared = Arc::clone(&shared_for_cancels);
+                let sem = Arc::clone(&shared_for_cancels.cancel_forward_semaphore);
+                join_set.spawn(async move {
+                    if let Ok(_permit) = sem.acquire_owned().await {
+                        let _ = forward_upstream_cancel(&shared, &entry).await;
+                    }
+                });
+            }
+            while join_set.join_next().await.is_some() {}
+        });
+        let _ = timeout_at(Instant::now() + REVOKE_TOTAL_WAIT_BUDGET, cancel_driver).await;
+        entry_count
     }
 
     /// Revokes the session immediately:

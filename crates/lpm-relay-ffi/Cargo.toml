@@ -1,0 +1,33 @@
+[package]
+name = "lpm-relay-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Static C ABI for LPM Vault Relay (LPMRelayCore): Tokio runtime, PostgreSQL and HTTPS credential broker listeners, revocation, and scheduling-priority telemetry"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+base64.workspace = true
+lpm-broker-protocol.workspace = true
+lpm-env-companion.workspace = true
+lpm-http-broker.workspace = true
+lpm-pg-broker.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+x509-parser = "0.18"
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+lpm-broker-core.workspace = true
+
+[lints]
+workspace = true

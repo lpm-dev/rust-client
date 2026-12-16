@@ -12,9 +12,13 @@ use std::time::Duration;
 
 use lpm_broker_protocol::{
     AccountScopeContext, BrokerError, BrokerErrorCode, BrokerWireRequestRef, BrokerWireResponse,
-    HELLO_AFTER_INTERRUPT_TIMEOUT_MS, HELLO_INITIAL_TIMEOUT_MS, HelloRequest, HelloResponse,
-    KeychainBatchRequest, KeychainBatchResponse, MIN_SUPPORTED_AGENT_PROTOCOL, NoticeRequest,
-    OperationPolicyViolation, PROTOCOL_VERSION, TypedKeychainOp, validate_batch_request,
+    CancelSessionQueriesRequest, CancelSessionQueriesResponse, CloseSessionRequest,
+    CloseSessionResponse, HELLO_AFTER_INTERRUPT_TIMEOUT_MS, HELLO_INITIAL_TIMEOUT_MS, HelloRequest,
+    HelloResponse, KeychainBatchRequest, KeychainBatchResponse, MIN_SUPPORTED_AGENT_PROTOCOL,
+    NoticeRequest, OpenSessionRequest, OpenSessionResponse, OperationPolicyViolation,
+    PROTOCOL_VERSION, RenewSessionRequest, RenewSessionResponse, SessionLogQuery,
+    SessionLogResponse, SessionStatusRequest, SessionStatusResponse, TypedKeychainOp,
+    validate_batch_request,
 };
 
 #[cfg(target_os = "macos")]
@@ -434,6 +438,200 @@ impl BrokerClient {
         }
     }
 
+    /// Opens (or resumes PostgreSQL bindings of) a Level-3 credential broker
+    /// session after verifying `hello` and `capabilities.level3_sessions`.
+    pub fn open_session(
+        &mut self,
+        request: &OpenSessionRequest,
+    ) -> Result<OpenSessionResponse, BrokerError> {
+        let capabilities = self.ensure_hello()?.capabilities;
+        request
+            .validate()
+            .map_err(|detail| BrokerError::new(BrokerErrorCode::ScopeDenied, detail))?;
+        if !capabilities.level3_sessions {
+            return Err(BrokerError::new(
+                BrokerErrorCode::HelperIncompatible,
+                "LPM Vault helper does not advertise Level-3 credential brokering support",
+            ));
+        }
+        self.round_trip_level3_once(
+            BrokerWireRequestRef::OpenSession(request),
+            |resp| match resp {
+                BrokerWireResponse::OpenSession(r) => Ok(*r),
+                _ => Err("open_session"),
+            },
+        )
+    }
+
+    /// Renews a live Level-3 session's lease within its 12-hour wall-clock cap.
+    pub fn renew_session(
+        &mut self,
+        request: &RenewSessionRequest,
+    ) -> Result<RenewSessionResponse, BrokerError> {
+        let capabilities = self.ensure_hello()?.capabilities;
+        if !capabilities.level3_sessions {
+            return Err(BrokerError::new(
+                BrokerErrorCode::HelperIncompatible,
+                "LPM Vault helper does not advertise Level-3 credential brokering support",
+            ));
+        }
+        self.round_trip_level3_once(
+            BrokerWireRequestRef::RenewSession(request),
+            |resp| match resp {
+                BrokerWireResponse::RenewSession(r) => Ok(r),
+                _ => Err("renew_session"),
+            },
+        )
+    }
+
+    /// Closes a live Level-3 session and tears down its Relay listeners.
+    pub fn close_session(
+        &mut self,
+        request: &CloseSessionRequest,
+    ) -> Result<CloseSessionResponse, BrokerError> {
+        let capabilities = self.ensure_hello()?.capabilities;
+        if !capabilities.level3_sessions {
+            return Err(BrokerError::new(
+                BrokerErrorCode::HelperIncompatible,
+                "LPM Vault helper does not advertise Level-3 credential brokering support",
+            ));
+        }
+        self.round_trip_level3_once(
+            BrokerWireRequestRef::CloseSession(request),
+            |resp| match resp {
+                BrokerWireResponse::CloseSession(r) => Ok(r),
+                _ => Err("close_session"),
+            },
+        )
+    }
+
+    /// Queries the status of a Level-3 session.
+    pub fn session_status(
+        &mut self,
+        request: &SessionStatusRequest,
+    ) -> Result<SessionStatusResponse, BrokerError> {
+        let capabilities = self.ensure_hello()?.capabilities;
+        if !capabilities.level3_sessions {
+            return Err(BrokerError::new(
+                BrokerErrorCode::HelperIncompatible,
+                "LPM Vault helper does not advertise Level-3 credential brokering support",
+            ));
+        }
+        self.round_trip_level3_once(
+            BrokerWireRequestRef::SessionStatus(request),
+            |resp| match resp {
+                BrokerWireResponse::SessionStatus(r) => Ok(r),
+                _ => Err("session_status"),
+            },
+        )
+    }
+
+    /// Cancels in-flight PostgreSQL queries belonging to a Level-3 session.
+    pub fn cancel_session_queries(
+        &mut self,
+        request: &CancelSessionQueriesRequest,
+    ) -> Result<CancelSessionQueriesResponse, BrokerError> {
+        let capabilities = self.ensure_hello()?.capabilities;
+        if !capabilities.level3_sessions {
+            return Err(BrokerError::new(
+                BrokerErrorCode::HelperIncompatible,
+                "LPM Vault helper does not advertise Level-3 credential brokering support",
+            ));
+        }
+        self.round_trip_level3_once(
+            BrokerWireRequestRef::CancelSessionQueries(request),
+            |resp| match resp {
+                BrokerWireResponse::CancelSessionQueries(r) => Ok(r),
+                _ => Err("cancel_session_queries"),
+            },
+        )
+    }
+
+    /// Fetches sanitized Level-3 session activity log entries.
+    pub fn session_log(
+        &mut self,
+        request: &SessionLogQuery,
+    ) -> Result<SessionLogResponse, BrokerError> {
+        let capabilities = self.ensure_hello()?.capabilities;
+        if !capabilities.level3_sessions {
+            return Err(BrokerError::new(
+                BrokerErrorCode::HelperIncompatible,
+                "LPM Vault helper does not advertise Level-3 credential brokering support",
+            ));
+        }
+        self.round_trip_level3_once(
+            BrokerWireRequestRef::SessionLog(request),
+            |resp| match resp {
+                BrokerWireResponse::SessionLog(r) => Ok(r),
+                _ => Err("session_log"),
+            },
+        )
+    }
+
+    fn round_trip_level3_once<T>(
+        &mut self,
+        wire: BrokerWireRequestRef<'_>,
+        extract: impl Fn(BrokerWireResponse) -> Result<T, &'static str>,
+    ) -> Result<T, BrokerError> {
+        match self.transport.round_trip(wire, self.request_timeout) {
+            Ok(resp) => match extract(resp) {
+                Ok(parsed) => Ok(parsed),
+                Err(op) => {
+                    self.hello = None;
+                    self.transport.reset();
+                    Err(BrokerError::new(
+                        BrokerErrorCode::HelperIncompatible,
+                        format!("LPM Vault helper returned an unexpected reply to {op}"),
+                    ))
+                }
+            },
+            Err(TransportError::PreSendInterrupted | TransportError::Interrupted) => {
+                self.hello = None;
+                self.transport.reset();
+                let resp = self.send_hello_strict(self.retry_hello_timeout)?;
+                if !resp.capabilities.level3_sessions {
+                    return Err(BrokerError::new(
+                        BrokerErrorCode::HelperIncompatible,
+                        "LPM Vault helper does not advertise Level-3 credential brokering support",
+                    ));
+                }
+                self.hello = Some(resp);
+                match self.transport.round_trip(wire, self.request_timeout) {
+                    Ok(resp) => match extract(resp) {
+                        Ok(parsed) => Ok(parsed),
+                        Err(op) => {
+                            self.hello = None;
+                            self.transport.reset();
+                            Err(BrokerError::new(
+                                BrokerErrorCode::HelperIncompatible,
+                                format!("LPM Vault helper returned an unexpected reply to {op}"),
+                            ))
+                        }
+                    },
+                    Err(TransportError::PreSendInterrupted | TransportError::Interrupted) => {
+                        self.hello = None;
+                        self.transport.reset();
+                        Err(BrokerError::default_for(
+                            BrokerErrorCode::HelperUnresponsive,
+                        ))
+                    }
+                    Err(TransportError::Broker(err)) => {
+                        if !self.transport.is_connection_hello_verified() {
+                            self.hello = None;
+                        }
+                        Err(err)
+                    }
+                }
+            }
+            Err(TransportError::Broker(err)) => {
+                if !self.transport.is_connection_hello_verified() {
+                    self.hello = None;
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Sends a secret-free fire-and-forget notice (`ProjectInUse` /
     /// `ProjectChanged`) without blocking the CLI run.
     pub fn send_notice_nonblocking(&mut self, notice: &NoticeRequest) {
@@ -675,6 +873,17 @@ mod tests {
                     );
                     self.log.lock().unwrap().push(LogEntry::Notice);
                     Ok(BrokerWireResponse::NoticeAck)
+                }
+                BrokerWireRequestRef::OpenSession(_)
+                | BrokerWireRequestRef::RenewSession(_)
+                | BrokerWireRequestRef::CloseSession(_)
+                | BrokerWireRequestRef::SessionStatus(_)
+                | BrokerWireRequestRef::CancelSessionQueries(_)
+                | BrokerWireRequestRef::SessionLog(_) => {
+                    Err(TransportError::Broker(BrokerError::new(
+                        BrokerErrorCode::HelperIncompatible,
+                        "session RPC not scripted in unit test transport",
+                    )))
                 }
             }
         }
