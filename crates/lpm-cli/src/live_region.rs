@@ -48,7 +48,16 @@ impl LiveRegion {
 
     /// Replaces the region's rows. Rows must not contain line breaks; a row
     /// wider than the terminal wraps.
-    pub(crate) fn draw(&self, rows: Vec<String>) {
+    pub(crate) fn draw(&self, mut rows: Vec<String>) {
+        if lpm_common::secret_mask::has_active_patterns() {
+            for row in &mut rows {
+                if let std::borrow::Cow::Owned(masked) =
+                    lpm_common::secret_mask::mask_active_str(row)
+                {
+                    *row = masked;
+                }
+            }
+        }
         let mut region = region();
         let Some(drawn) = region.as_mut() else {
             return;
@@ -78,10 +87,11 @@ pub(crate) fn is_open() -> bool {
 
 /// Prints one line of output, above the open region's rows if there is one.
 pub(crate) fn print_line(line: &str) {
+    let masked = lpm_common::secret_mask::mask_active_str(line);
     let region = region();
     match region.as_deref() {
-        Some(drawn) if !drawn.is_empty() => print_above(drawn, line),
-        _ => eprintln!("{line}"),
+        Some(drawn) if !drawn.is_empty() => print_above(drawn, &masked),
+        _ => eprintln!("{masked}"),
     }
 }
 
@@ -109,13 +119,14 @@ impl Drop for TracingEvent {
         if self.bytes.is_empty() {
             return;
         }
+        let masked = lpm_common::secret_mask::mask_active_bytes(&self.bytes);
         let region = region();
         match region.as_deref() {
             Some(drawn) if !drawn.is_empty() => {
-                let event = String::from_utf8_lossy(&self.bytes);
+                let event = String::from_utf8_lossy(&masked);
                 print_above(drawn, event.strip_suffix('\n').unwrap_or(&event));
             }
-            _ => write_stderr(&self.bytes),
+            _ => write_stderr(&masked),
         }
     }
 }

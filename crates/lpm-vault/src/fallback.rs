@@ -357,6 +357,55 @@ pub(crate) fn use_file_data_key_in_scope(
     Ok(())
 }
 
+fn read_file_data_key_readonly(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+) -> Result<Option<[u8; 32]>, String> {
+    let Some(data) = directory.read_regular_file_readonly_capped(
+        FALLBACK_KEY_FILE,
+        "vault fallback key",
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    let material =
+        String::from_utf8(data).map_err(|_| "vault fallback key is not valid UTF-8".to_owned())?;
+    Ok(Some(decode_fallback_key(&material)?))
+}
+
+/// Loads the vault data key strictly read-only: never creates a key file,
+/// never writes/promotes to or deletes from the native keyring, and never
+/// populates the thread-local `SCOPED_DATA_KEY` cache.
+pub(crate) fn load_data_key_readonly_no_cache(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+) -> Result<Option<[u8; 32]>, String> {
+    let file_key = read_file_data_key_readonly(directory)?;
+    if force_file_data_key() {
+        return Ok(file_key);
+    }
+    match read_native_data_key(&KeyringNativeDataKeyStore) {
+        Ok(Some(native)) => {
+            if let Some(file_bytes) = file_key
+                && file_bytes != native.bytes
+            {
+                return Err(
+                    "native and file-fallback vault data keys conflict; both were preserved"
+                        .to_owned(),
+                );
+            }
+            Ok(Some(native.bytes))
+        }
+        Ok(None) => Ok(file_key),
+        Err(err) => {
+            if let Some(file_bytes) = file_key {
+                Ok(Some(file_bytes))
+            } else {
+                Err(native_unavailable_without_file_key(err))
+            }
+        }
+    }
+}
+
 fn load_data_key_with_store_unlocked(
     directory: &crate::storage_transaction::VaultStorageDirectory,
     store: &dyn NativeDataKeyStore,
@@ -715,16 +764,47 @@ pub(crate) fn read_run_environment_unlocked(
 ) -> Result<crate::StoredRunEnvironment, String> {
     let read = companion::read_for_run_unlocked(directory, vault_id)?;
     let overrides = read.overrides(vault_id, env)?;
-    let identity = read.overrides_identity();
+    let overrides_identity = read.overrides_identity();
+    let protection = read.effective_protection(vault_id);
+    let has_brokered_credentials = read.has_brokered_credentials();
     let Some((name, content)) = &read.values else {
-        return Ok((None, overrides, identity));
+        return Ok(crate::StoredRunEnvironment {
+            values: None,
+            values_environment: env.to_owned(),
+            overrides,
+            overrides_identity,
+            protection,
+            has_brokered_credentials,
+            other_env_values: EnvironmentMap::new(),
+            other_env_overrides: std::collections::BTreeMap::new(),
+        });
     };
     let json = decrypt_vault_content(directory, vault_id, &read.vaults, name, content)?;
-    Ok((
-        select_environment(&json, env, default_fallback)?,
+    let (values, values_environment, other_env_values) =
+        crate::selected_environment::extract_run_values(
+            &json,
+            env,
+            default_fallback,
+            protection.is_protected(),
+        )
+        .map_err(|error| format!("vault payload is invalid: {error}"))?;
+    let other_env_overrides = if protection.is_protected() {
+        let mut all = read.all_overrides(vault_id)?;
+        all.remove(env);
+        all
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    Ok(crate::StoredRunEnvironment {
+        values,
+        values_environment,
         overrides,
-        identity,
-    ))
+        overrides_identity,
+        protection,
+        has_brokered_credentials,
+        other_env_values,
+        other_env_overrides,
+    })
 }
 
 /// Every environment's values and personal overrides, in the caller's lock.
@@ -734,7 +814,9 @@ pub(crate) fn read_all_run_environments_unlocked(
 ) -> Result<crate::StoredRunEnvironments, String> {
     let read = companion::read_for_run_unlocked(directory, vault_id)?;
     let overrides = read.all_overrides(vault_id)?;
-    let identity = read.overrides_identity();
+    let overrides_identity = read.overrides_identity();
+    let protection = read.effective_protection(vault_id);
+    let has_brokered_credentials = read.has_brokered_credentials();
     let environments = read
         .values
         .as_ref()
@@ -744,7 +826,13 @@ pub(crate) fn read_all_run_environments_unlocked(
         })
         .transpose()?;
     crate::history::scope::observe_read(vault_id, environments.as_ref());
-    Ok((environments, overrides, identity))
+    Ok(crate::StoredRunEnvironments {
+        values: environments,
+        overrides,
+        overrides_identity,
+        protection,
+        has_brokered_credentials,
+    })
 }
 
 /// Read all environments from encrypted file.
@@ -766,27 +854,50 @@ pub(crate) fn read_all_environments_with_digest_unlocked(
     directory: &crate::storage_transaction::VaultStorageDirectory,
     vault_id: &str,
 ) -> Result<(Option<EnvironmentMap>, Option<[u8; 32]>), String> {
-    let (environments, digest) = read_environments_with_digest(directory, vault_id)?;
+    let (environments, digest, _) = read_environments_with_digest(directory, vault_id)?;
     crate::history::scope::observe_read(vault_id, environments.as_ref());
     Ok((environments, digest))
 }
+
+pub(crate) fn read_all_environments_excluding_overrides_unlocked(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    vault_id: &str,
+) -> Result<(Option<EnvironmentMap>, crate::EffectiveProtection), String> {
+    let (environments, _, protection) = read_environments_with_digest(directory, vault_id)?;
+    crate::history::scope::observe_read(vault_id, environments.as_ref());
+    Ok((environments, protection))
+}
+
+type EnvironmentsRead = (
+    Option<EnvironmentMap>,
+    Option<[u8; 32]>,
+    crate::EffectiveProtection,
+);
 
 /// A project's values and their payload digest, which history doesn't see:
 /// the caller says what its operation read.
 fn read_environments_with_digest(
     directory: &crate::storage_transaction::VaultStorageDirectory,
     vault_id: &str,
-) -> Result<(Option<EnvironmentMap>, Option<[u8; 32]>), String> {
+) -> Result<EnvironmentsRead, String> {
     use sha2::Digest as _;
 
-    crate::authorize_companion(directory, vault_id, Operation::ReadExcludingOverrides)?;
+    let gate =
+        companion::authorize_unlocked(directory, vault_id, Operation::ReadExcludingOverrides)?;
+    let protection = if crate::companion::protection::is_protected_marker(gate.marker()) {
+        crate::EffectiveProtection::FailClosed {
+            reason: "personal overrides excluded on a protected project".to_owned(),
+        }
+    } else {
+        crate::EffectiveProtection::Unprotected
+    };
     let vaults = directory.open_or_create_directory("vaults")?;
     let Some((name, content)) = read_vault_content(&vaults, vault_id)? else {
-        return Ok((None, None));
+        return Ok((None, None, protection));
     };
     let digest = sha2::Sha256::digest(&content).into();
     let json = decrypt_vault_content(directory, vault_id, &vaults, &name, &content)?;
-    Ok((Some(parse_environments(&json)?), Some(digest)))
+    Ok((Some(parse_environments(&json)?), Some(digest), protection))
 }
 
 pub(crate) fn vault_payload_digest_unlocked(
@@ -849,7 +960,7 @@ fn commit_environments(
 ) -> Result<(), String> {
     crate::authorize_companion(directory, vault_id, Operation::Write)?;
     crate::history::scope::observe_before(recording, || {
-        read_environments_with_digest(directory, vault_id).map(|(before, _)| before)
+        read_environments_with_digest(directory, vault_id).map(|(before, _, _)| before)
     });
     let json = crate::selected_environment::serialize(&environments)?;
     let encrypted =
@@ -1404,23 +1515,24 @@ pub(crate) mod tests {
             });
 
             ENTRY_LISTINGS.with(|listings| listings.set(0));
-            let (values, overrides, identity) = with_storage_directory(|directory| {
+            let stored = with_storage_directory(|directory| {
                 read_run_environment_unlocked(directory, "legacy-run", "default", false)
             });
-            assert_eq!(values, Some(secrets("value")));
-            assert!(overrides.is_empty());
-            assert!(identity.is_none());
+            assert_eq!(stored.values, Some(secrets("value")));
+            assert!(stored.overrides.is_empty());
+            assert!(stored.overrides_identity.is_none());
             assert_eq!(ENTRY_LISTINGS.with(std::cell::Cell::get), 1);
 
             ENTRY_LISTINGS.with(|listings| listings.set(0));
-            let (environments, all_overrides, _) = with_storage_directory(|directory| {
+            let all = with_storage_directory(|directory| {
                 read_all_run_environments_unlocked(directory, "legacy-run")
             });
             assert_eq!(
-                environments.and_then(|mut environments| environments.remove("default")),
+                all.values
+                    .and_then(|mut environments| environments.remove("default")),
                 Some(secrets("value"))
             );
-            assert!(all_overrides.is_empty());
+            assert!(all.overrides.is_empty());
             assert_eq!(ENTRY_LISTINGS.with(std::cell::Cell::get), 1);
         });
     }

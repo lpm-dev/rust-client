@@ -25,16 +25,29 @@
 //!   boundary falls immediately before the base64 core (at most 1 mixed base64
 //!   character may precede the mask).
 
+mod active;
 mod display;
 mod escape;
 mod mask;
 mod variants;
 
+pub use active::{
+    ActiveMaskGuard, ActiveMaskSession, ActiveStreamMasker, LOCKED_MASKER_FALLBACK,
+    activate_for_session, active_pattern_sets, active_pattern_snapshot, apply_pattern_sets_bytes,
+    apply_pattern_sets_str, collect_effective_pattern_sets, has_active_patterns, mask_active_bytes,
+    mask_active_str, mask_active_str_panic_safe, mask_active_string, mask_bytes_with_active,
+    mask_json_value, mask_json_value_with, mask_json_values_only, mask_json_values_only_with,
+    mask_str_with_active, matches_any_active, register_active_patterns,
+    try_active_pattern_snapshot,
+};
 pub use display::{
     GENERIC_HIDDEN_MASK, SESSION_TOKEN_MASK, format_brokered_context, format_generic_mask,
     format_hidden_display, is_setting_shaped, is_setting_shaped_bytes, known_key_prefix,
 };
-pub use mask::{Masker, PatternBuildStats, PatternSet, Release, mask_bytes, mask_str};
+pub use mask::{
+    Masker, PatternBuildStats, PatternSet, Release, mask_bytes, mask_bytes_cow, mask_str,
+    matches_any,
+};
 pub use variants::{
     MAX_PATTERN_BYTES, MIN_PATTERN_BYTES, SEGMENT_BYTES, SecretInput, SecretKind,
     WORD_BOUNDARY_MAX_CHARS,
@@ -4454,6 +4467,46 @@ mod tests {
                     "leaked s2 in reading ({utf8_c1}, {raw_c1})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fast_miss_matches_full_masker_across_plain_prefixes_and_escapes() {
+        let secret = "super-secret-value-998877";
+        let short = "postgres";
+        let url_secret = "https://hooks.example.com/services/T123/B456/secret99";
+        let ps = PatternSet::build(&[
+            SecretInput::value("API_SECRET", secret),
+            SecretInput::value("DB_USER", short),
+            SecretInput::value("HOOK_URL", url_secret),
+        ]);
+
+        let cases: &[(&[u8], bool)] = &[
+            (b"completely ordinary log line", true),
+            (b"prefix sup", true),
+            (b"prefix supe", false),
+            (b"prefix super-sec", false),
+            (b"exact super-secret-value-998877 end", false),
+            (b"word boundary postgresql://host", false),
+            (b"word boundary postgres end", false),
+            (b"public scheme https://", false),
+            (b"ansi \x1b[32mordinary\x1b[0m", false),
+            (b"utf8 c1 \xc2\x9b32mordinary", false),
+            (b"raw c1 \x9b32mordinary", false),
+        ];
+        for (input, expect_fast_miss) in cases {
+            assert_eq!(
+                ps.fast_miss(input),
+                *expect_fast_miss,
+                "unexpected fast_miss for {:?}",
+                String::from_utf8_lossy(input)
+            );
+            let mut full = Masker::new(Arc::clone(&ps));
+            let mut expected = Vec::new();
+            full.feed(input, &mut expected);
+            full.finish(&mut expected);
+            assert_eq!(mask_bytes(&ps, input), expected);
+            assert_eq!(matches_any(&ps, input), expected.as_slice() != *input);
         }
     }
 }

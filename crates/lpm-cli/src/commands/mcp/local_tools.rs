@@ -276,6 +276,7 @@ impl LocalTools {
         let Ok(_permit) = permit else {
             return tool_error(format!("`{}` is unavailable", tool.name()));
         };
+        let project_for_mask = invocation.project.clone();
         let token = self.token.as_ref().map(ExposeSecret::expose_secret);
         match run(
             &self.executable,
@@ -287,7 +288,21 @@ impl LocalTools {
         )
         .await
         {
-            Ok(Ran::Finished(output)) => result_of(tool, &command, &output),
+            Ok(Ran::Finished(output)) => {
+                let masking_state = tokio::task::spawn_blocking(move || {
+                    lpm_runner::script::load_project_mask_patterns(
+                        &project_for_mask,
+                        None,
+                        None,
+                        true,
+                    )
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    lpm_runner::script::ProjectMaskingState::FailClosed(error.to_string())
+                });
+                result_of_with_masking_state(tool, &command, &output, &masking_state)
+            }
             Ok(Ran::TimedOut) => tool_error(format!(
                 "`{command}` didn't finish within {} minutes and was stopped.",
                 tool.timeout().as_secs() / 60
@@ -688,10 +703,48 @@ fn tail_chars(text: &str, max_chars: usize) -> &str {
     }
 }
 
+fn result_of_with_masking_state(
+    tool: LocalTool,
+    command: &str,
+    output: &std::process::Output,
+    masking_state: &lpm_runner::script::ProjectMaskingState,
+) -> CallToolResult {
+    match masking_state {
+        lpm_runner::script::ProjectMaskingState::Unprotected => {
+            result_of(tool, command, output, None)
+        }
+        lpm_runner::script::ProjectMaskingState::Protected(patterns) => {
+            result_of(tool, command, output, patterns.as_ref())
+        }
+        lpm_runner::script::ProjectMaskingState::FailClosed(reason) => {
+            tracing::warn!(
+                "could not load secret-masking patterns for MCP tool `{command}` ({reason}); failing closed"
+            );
+            let status = output
+                .status
+                .code()
+                .map_or_else(|| "a signal".to_owned(), |code| format!("status {code}"));
+            let category = if reason.contains("lpm.json") {
+                "project lpm.json could not be parsed"
+            } else {
+                "project secret-protection vault state is unavailable or damaged"
+            };
+            tool_error(format!(
+                "`{command}` finished ({status}), but output was redacted because {category}."
+            ))
+        }
+    }
+}
+
 /// The tool result for a command that ran to the end: its JSON output, which
 /// is an error when the command reports failure. `lpm audit` exits 1 when it
 /// finds problems, which is its report, not a failure.
-fn result_of(tool: LocalTool, command: &str, output: &std::process::Output) -> CallToolResult {
+fn result_of(
+    tool: LocalTool,
+    command: &str,
+    output: &std::process::Output,
+    extra_patterns: Option<&Arc<lpm_common::secret_mask::PatternSet>>,
+) -> CallToolResult {
     let parsed = (output.stdout.len() < OUTPUT_LIMIT)
         .then(|| {
             let trimmed = std::str::from_utf8(&output.stdout).ok()?.trim();
@@ -705,7 +758,8 @@ fn result_of(tool: LocalTool, command: &str, output: &std::process::Output) -> C
             .code()
             .map_or_else(|| "a signal".to_owned(), |code| format!("status {code}"));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let stderr = lpm_common::sanitize_terminal_multiline(stderr.trim());
+        let stderr = lpm_common::secret_mask::mask_str_with_active(extra_patterns, stderr.trim());
+        let stderr = lpm_common::sanitize_terminal_multiline(&stderr);
         let tail = tail_chars(&stderr, STDERR_TAIL_CHARS);
         return tool_error(if tail.is_empty() {
             format!("`{command}` exited with {status} without a JSON result.")
@@ -715,7 +769,25 @@ fn result_of(tool: LocalTool, command: &str, output: &std::process::Output) -> C
     };
     let reported_findings = tool == LocalTool::Audit && output.status.code() == Some(1);
     let failed = report.reported_failure || !(output.status.success() || reported_findings);
-    let text = trimmed.to_owned();
+    let needs_json_mask = extra_patterns
+        .is_some_and(|p| lpm_common::secret_mask::matches_any(p, trimmed.as_bytes()))
+        || lpm_common::secret_mask::matches_any_active(trimmed.as_bytes());
+    let text = if needs_json_mask {
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(mut value) => {
+                lpm_common::secret_mask::mask_json_value_with(extra_patterns, &mut value);
+                serde_json::to_string(&value).unwrap_or_else(|_| {
+                    lpm_common::secret_mask::mask_str_with_active(extra_patterns, trimmed)
+                        .into_owned()
+                })
+            }
+            Err(_) => {
+                lpm_common::secret_mask::mask_str_with_active(extra_patterns, trimmed).into_owned()
+            }
+        }
+    } else {
+        trimmed.to_owned()
+    };
     if failed {
         CallToolResult::error(vec![ContentBlock::text(text)])
     } else {
@@ -953,12 +1025,18 @@ mod tests {
     fn an_audit_with_findings_is_its_report_not_a_failure() {
         let report = r#"{"vulnerabilities":[{"id":"GHSA-1"}]}"#;
 
-        let audit = result_of(LocalTool::Audit, "lpm audit", &output(1, report, ""));
-        let install = result_of(LocalTool::Install, "lpm install", &output(1, report, ""));
+        let audit = result_of(LocalTool::Audit, "lpm audit", &output(1, report, ""), None);
+        let install = result_of(
+            LocalTool::Install,
+            "lpm install",
+            &output(1, report, ""),
+            None,
+        );
         let refused = result_of(
             LocalTool::Audit,
             "lpm audit",
             &output(1, r#"{"success":false,"error":"no lockfile"}"#, ""),
+            None,
         );
 
         assert_eq!(audit.is_error, Some(false));
@@ -978,7 +1056,7 @@ mod tests {
         };
 
         for output in [output(2, report, ""), output(101, report, ""), killed] {
-            let result = result_of(LocalTool::Audit, "lpm audit", &output);
+            let result = result_of(LocalTool::Audit, "lpm audit", &output, None);
             assert_eq!(result.is_error, Some(true), "{:?}", output.status);
         }
     }
@@ -990,6 +1068,7 @@ mod tests {
             LocalTool::Install,
             "lpm install",
             &output(2, "", "error: \u{1b}[31mbroken\u{1b}[0m\n"),
+            None,
         );
 
         assert_eq!(result.is_error, Some(true));
@@ -1226,13 +1305,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn result_of_validates_json_object_without_dom_and_checks_success_bool_and_size_limit() {
-        let non_object = result_of(LocalTool::Audit, "lpm audit", &output(0, "[1,2,3]", ""));
+        let non_object = result_of(
+            LocalTool::Audit,
+            "lpm audit",
+            &output(0, "[1,2,3]", ""),
+            None,
+        );
         assert_eq!(non_object.is_error, Some(true));
 
         let non_bool_success = result_of(
             LocalTool::Install,
             "lpm install",
             &output(0, r#"{"success":"false","nested":{"k":[1,2]}}"#, ""),
+            None,
         );
         assert_eq!(non_bool_success.is_error, Some(false));
 
@@ -1240,6 +1325,7 @@ mod tests {
             LocalTool::Install,
             "lpm install",
             &output(0, r#"{"success":false,"success":true}"#, ""),
+            None,
         );
         assert_eq!(last_key_wins.is_error, Some(false));
 
@@ -1248,7 +1334,7 @@ mod tests {
             stdout: vec![b' '; OUTPUT_LIMIT],
             stderr: b"truncated".to_vec(),
         };
-        let oversized_result = result_of(LocalTool::Audit, "lpm audit", &oversized);
+        let oversized_result = result_of(LocalTool::Audit, "lpm audit", &oversized, None);
         assert_eq!(oversized_result.is_error, Some(true));
     }
 
@@ -1259,6 +1345,7 @@ mod tests {
             LocalTool::Install,
             "lpm install",
             &output(0, r#"{"success":true,"note":"\uD800"}"#, ""),
+            None,
         );
         assert_eq!(
             invalid.is_error,
@@ -1273,5 +1360,76 @@ mod tests {
         assert_eq!(tail_chars("héllo", 10), "héllo");
         assert_eq!(tail_chars("abcdef", 3), "def");
         assert_eq!(tail_chars("abcdef", 0), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_stderr_tail_and_json_stdout_mask_active_secrets_before_truncation() {
+        let secret = "mcp-stderr-tail-secret-990011";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("MCP_SECRET", secret),
+        ]);
+
+        // Place the secret right across the tail boundary so naive post-truncation masking would leak it.
+        let padding_before = "a".repeat(STDERR_TAIL_CHARS);
+        let padding_after = "b".repeat(STDERR_TAIL_CHARS - 8);
+        let raw_stderr = format!("{padding_before}{secret}{padding_after}");
+        let err_res = result_of(
+            LocalTool::Install,
+            "lpm install",
+            &output(1, "", &raw_stderr),
+            Some(&patterns),
+        );
+        assert_eq!(err_res.is_error, Some(true));
+        let rendered = format!("{err_res:?}");
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(
+            !rendered.contains("990011"),
+            "suffix of split secret leaked: {rendered}"
+        );
+
+        let ok_json = format!(r#"{{"success":true,"detail":"val={secret}"}}"#);
+        let ok_res = result_of(
+            LocalTool::Audit,
+            "lpm audit",
+            &output(0, &ok_json, ""),
+            Some(&patterns),
+        );
+        assert_eq!(ok_res.is_error, Some(false));
+        let rendered_ok = format!("{ok_res:?}");
+        assert!(!rendered_ok.contains(secret), "{rendered_ok}");
+        assert!(rendered_ok.contains("[hidden:MCP_SECRET]"), "{rendered_ok}");
+
+        // Clean JSON with no matching secrets is returned verbatim without DOM
+        // re-serialization (preserving whitespace and number precision).
+        let clean_json = r#"{"success": true, "precision": 1.00000000000000000001}"#;
+        let clean_res = result_of(
+            LocalTool::Audit,
+            "lpm audit",
+            &output(0, clean_json, ""),
+            Some(&patterns),
+        );
+        assert_eq!(clean_res.is_error, Some(false));
+        let clean_text = clean_res.content[0]
+            .as_text()
+            .expect("expected text content")
+            .text
+            .as_str();
+        assert_eq!(clean_text, clean_json);
+
+        let fail_closed = result_of_with_masking_state(
+            LocalTool::Audit,
+            "lpm audit",
+            &output(0, &ok_json, &format!("leak={secret}")),
+            &lpm_runner::script::ProjectMaskingState::FailClosed("marker damaged".into()),
+        );
+        assert_eq!(fail_closed.is_error, Some(true));
+        let fc_text = fail_closed.content[0]
+            .as_text()
+            .expect("expected text content")
+            .text
+            .as_str();
+        assert!(!fc_text.contains(secret), "{fc_text}");
+        assert!(fc_text.contains("redacted"), "{fc_text}");
     }
 }

@@ -1501,6 +1501,7 @@ pub fn run_services_with_config(
         false,
         crate::dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     let validate_schema = !crate::script::should_skip_env_validation();
     let validator = config
         .filter(|_| validate_schema)
@@ -1678,6 +1679,7 @@ pub fn run_services_with_config(
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
                 isolate_service_process_tree(&mut cmd);
                 crate::shell::strip_inherited_env_hooks(&mut cmd);
+                crate::shell::strip_command_env_keys(&mut cmd, env.stripped_vault_keys());
                 cmd.envs(env.vars());
 
                 let mut child = spawn_service_command_with(
@@ -2071,10 +2073,11 @@ fn spawn_output_readers(
         let name = name.to_string();
         let color = color.to_string();
         let event_tx = event_tx.clone();
+        let masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
 
         std::thread::spawn(move || {
             if let Some(stdout) = stdout {
-                drain_service_output(stdout, |line| {
+                drain_service_output_with_masker(stdout, masker, |line| {
                     if let Some(ref candidates) = endpoint_candidates {
                         candidates.send_line_candidates(line);
                     }
@@ -2098,10 +2101,11 @@ fn spawn_output_readers(
         let name = name.to_string();
         let color = color.to_string();
         let event_tx = event_tx.clone();
+        let masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
 
         std::thread::spawn(move || {
             if let Some(stderr) = stderr {
-                drain_service_output(stderr, |line| {
+                drain_service_output_with_masker(stderr, masker, |line| {
                     if let Some(ref candidates) = stderr_endpoint_candidates {
                         candidates.send_line_candidates(line);
                     }
@@ -2124,33 +2128,67 @@ fn spawn_output_readers(
 /// Reads a service's output to its end. Reading continues through shutdown:
 /// a service that writes while it stops would otherwise fail with a broken
 /// pipe, and some, such as Go programs, exit on that before they clean up.
-fn drain_service_output<R: std::io::Read>(mut stream: R, mut on_line: impl FnMut(&str)) {
+#[cfg(test)]
+fn drain_service_output<R: std::io::Read>(stream: R, on_line: impl FnMut(&str)) {
+    drain_service_output_with_masker(
+        stream,
+        lpm_common::secret_mask::ActiveStreamMasker::capture_active(),
+        on_line,
+    );
+}
+
+fn drain_service_output_with_masker<R: std::io::Read>(
+    mut stream: R,
+    mut masker: lpm_common::secret_mask::ActiveStreamMasker,
+    mut on_line: impl FnMut(&str),
+) {
     let mut line = Vec::with_capacity(8 * 1024);
     let mut chunk = [0u8; 8 * 1024];
+    let mut masked_chunk = Vec::new();
     let mut truncated = false;
+    let masking = masker.is_active();
+    let emit_bytes =
+        |bytes: &[u8], line: &mut Vec<u8>, truncated: &mut bool, on_line: &mut dyn FnMut(&str)| {
+            let mut remaining = bytes;
+            while let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') {
+                if !*truncated {
+                    let keep = newline.min(MAX_SERVICE_LOG_LINE_BYTES.saturating_sub(line.len()));
+                    line.extend_from_slice(&remaining[..keep]);
+                }
+                let rendered = String::from_utf8_lossy(line);
+                on_line(&rendered);
+                line.clear();
+                *truncated = false;
+                remaining = &remaining[newline + 1..];
+            }
+            if !remaining.is_empty() && !*truncated {
+                let keep = remaining
+                    .len()
+                    .min(MAX_SERVICE_LOG_LINE_BYTES.saturating_sub(line.len()));
+                line.extend_from_slice(&remaining[..keep]);
+                *truncated = keep < remaining.len() || line.len() == MAX_SERVICE_LOG_LINE_BYTES;
+            }
+        };
     loop {
         let read = match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(read) => read,
         };
-        let mut remaining = &chunk[..read];
-        while let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') {
-            if !truncated {
-                let keep = newline.min(MAX_SERVICE_LOG_LINE_BYTES.saturating_sub(line.len()));
-                line.extend_from_slice(&remaining[..keep]);
+        if masking {
+            masked_chunk.clear();
+            masker.feed(&chunk[..read], &mut masked_chunk);
+            if !masked_chunk.is_empty() {
+                emit_bytes(&masked_chunk, &mut line, &mut truncated, &mut on_line);
             }
-            let rendered = String::from_utf8_lossy(&line);
-            on_line(&rendered);
-            line.clear();
-            truncated = false;
-            remaining = &remaining[newline + 1..];
+        } else {
+            emit_bytes(&chunk[..read], &mut line, &mut truncated, &mut on_line);
         }
-        if !remaining.is_empty() && !truncated {
-            let keep = remaining
-                .len()
-                .min(MAX_SERVICE_LOG_LINE_BYTES.saturating_sub(line.len()));
-            line.extend_from_slice(&remaining[..keep]);
-            truncated = keep < remaining.len() || line.len() == MAX_SERVICE_LOG_LINE_BYTES;
+    }
+    if masking {
+        masked_chunk.clear();
+        masker.finish(&mut masked_chunk);
+        if !masked_chunk.is_empty() {
+            emit_bytes(&masked_chunk, &mut line, &mut truncated, &mut on_line);
         }
     }
     if !line.is_empty() {

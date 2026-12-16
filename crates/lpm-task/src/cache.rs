@@ -188,7 +188,17 @@ struct OpenTaskCache {
     path: PathBuf,
 }
 
-fn open_task_cache(root: &LpmRoot, create: bool) -> Result<Option<OpenTaskCache>, LpmError> {
+/// Current format version written to `meta.json` and `.format-version`.
+///
+/// Entries without a version field deserialize as `0` and are purged once on
+/// cache open (and refused on read) so pre-masking logs and artifacts are never
+/// reused.
+pub const CACHE_ENTRY_FORMAT_VERSION: u32 = 2;
+
+const CACHE_FORMAT_VERSION_FILE: &str = ".format-version";
+const CACHE_FORMAT_VERSION_BYTES: &[u8] = b"2\n";
+
+fn open_task_cache_raw(root: &LpmRoot, create: bool) -> Result<Option<OpenTaskCache>, LpmError> {
     if create {
         std::fs::create_dir_all(root.root())?;
     }
@@ -208,6 +218,158 @@ fn open_task_cache(root: &LpmRoot, create: bool) -> Result<Option<OpenTaskCache>
         tasks,
         path: root.cache_tasks(),
     }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormatVersionCheckState {
+    /// On-disk marker verified or written cleanly.
+    Verified,
+    /// Legacy purge hit an unremovable entry; marker was left unwritten so a
+    /// future process retries, while this process skips repeated exclusive
+    /// scans.
+    PartialPurgeDeferred,
+}
+
+static VERIFIED_FORMAT_VERSION_DIRS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, FormatVersionCheckState>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn open_task_cache(root: &LpmRoot, create: bool) -> Result<Option<OpenTaskCache>, LpmError> {
+    let Some(cache) = open_task_cache_raw(root, create)? else {
+        return Ok(None);
+    };
+    ensure_cache_format_version(root, &cache, create)?;
+    Ok(Some(cache))
+}
+
+fn has_current_cache_format_marker(dir: &Dir) -> bool {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let Ok(mut file) = dir.open_with(CACHE_FORMAT_VERSION_FILE, &options) else {
+        return false;
+    };
+    let mut buf = [0u8; 16];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    buf[..total].trim_ascii() == CACHE_FORMAT_VERSION_BYTES.trim_ascii()
+}
+
+fn write_format_version_marker(dir: &Dir) -> Result<(), LpmError> {
+    let tmp_name = random_private_name(".format-version.tmp-")?;
+    let mut file = create_private_cache_file(dir, &tmp_name)?;
+    file.write_all(CACHE_FORMAT_VERSION_BYTES)?;
+    sync_file(&file)?;
+    drop(file);
+    dir.rename(&tmp_name, dir, CACHE_FORMAT_VERSION_FILE)
+        .map_err(|error| {
+            let _ = dir.remove_file(&tmp_name);
+            LpmError::Task(format!(
+                "failed to publish task cache format version: {error}"
+            ))
+        })?;
+    sync_open_directory(dir)?;
+    Ok(())
+}
+
+/// One-time purge of legacy unversioned cache entries (logs and artifacts)
+/// before any restore or store runs against `cache`.
+fn ensure_cache_format_version(
+    root: &LpmRoot,
+    cache: &OpenTaskCache,
+    create: bool,
+) -> Result<(), LpmError> {
+    if VERIFIED_FORMAT_VERSION_DIRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&cache.path)
+    {
+        return Ok(());
+    }
+    if has_current_cache_format_marker(&cache.tasks) {
+        VERIFIED_FORMAT_VERSION_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cache.path.clone(), FormatVersionCheckState::Verified);
+        return Ok(());
+    }
+    let result = lpm_common::with_exclusive_lock(root.cache_clean_lock(), || {
+        if has_current_cache_format_marker(&cache.tasks) {
+            VERIFIED_FORMAT_VERSION_DIRS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(cache.path.clone(), FormatVersionCheckState::Verified);
+            return Ok(());
+        }
+        let mut purged = 0u64;
+        let mut all_removed = true;
+        for entry in cache.tasks.entries()? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == std::ffi::OsStr::new(".locks")
+                || name == std::ffi::OsStr::new(CACHE_FORMAT_VERSION_FILE)
+            {
+                continue;
+            }
+            let keep = name.to_str().is_some_and(|key| {
+                validate_cache_key(key).is_ok()
+                    && open_cache_entry(cache, key)
+                        .and_then(|open| entry_has_current_format_version(&open))
+                        .unwrap_or(false)
+            });
+            if !keep {
+                match remove_open_directory_entry_inner(&cache.tasks, &name, false) {
+                    Ok(()) => purged += 1,
+                    Err(error) => {
+                        // A locked/unremovable legacy entry must not brick all
+                        // subsequent cache opens; leave the marker unwritten so
+                        // a later open retries removing it.
+                        tracing::warn!(
+                            "could not remove legacy task cache entry {:?} during v{CACHE_ENTRY_FORMAT_VERSION} migration: {error}",
+                            name
+                        );
+                        all_removed = false;
+                    }
+                }
+            }
+        }
+        if purged > 0 {
+            sync_open_directory(&cache.tasks)?;
+            tracing::debug!(
+                "purged {purged} legacy task cache entry(s) for format v{CACHE_ENTRY_FORMAT_VERSION}"
+            );
+        }
+        let state = if all_removed {
+            write_format_version_marker(&cache.tasks)?;
+            FormatVersionCheckState::Verified
+        } else {
+            FormatVersionCheckState::PartialPurgeDeferred
+        };
+        VERIFIED_FORMAT_VERSION_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cache.path.clone(), state);
+        Ok(())
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err(LpmError::Io(error))
+            if !create
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// The LPM cache root a restore keeps its records in, created without a
@@ -697,9 +859,51 @@ pub fn store_cache_checked(
     folders_without_env_project: &[FolderWithoutEnvProject],
     publishable: &dyn Fn() -> bool,
 ) -> Result<StoredCacheEntry, LpmError> {
+    store_cache_checked_with_patterns(
+        key,
+        project_dir,
+        command,
+        output_globs,
+        stdout,
+        stderr,
+        duration_ms,
+        folders_without_env_project,
+        None,
+        publishable,
+    )
+    .map(|(entry, _, _)| entry)
+}
+
+/// Like [`store_cache_checked`], additionally applying `extra_patterns` (on top
+/// of the process-wide active masking session, deduplicated by content) in a
+/// single bounded pass before storing logs, and returning the masked logs so
+/// callers can reuse them for remote-cache checks without re-masking.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cache publication needs the complete entry payload"
+)]
+pub fn store_cache_checked_with_patterns<'a>(
+    key: &str,
+    project_dir: &Path,
+    command: &str,
+    output_globs: &[String],
+    stdout: &'a str,
+    stderr: &'a str,
+    duration_ms: u64,
+    folders_without_env_project: &[FolderWithoutEnvProject],
+    extra_patterns: Option<&std::sync::Arc<lpm_common::secret_mask::PatternSet>>,
+    publishable: &dyn Fn() -> bool,
+) -> Result<
+    (
+        StoredCacheEntry,
+        std::borrow::Cow<'a, str>,
+        std::borrow::Cow<'a, str>,
+    ),
+    LpmError,
+> {
     let root = LpmRoot::from_env()
         .map_err(|error| LpmError::Task(format!("could not determine LPM home: {error}")))?;
-    store_cache_with_root(
+    store_cache_with_root_and_patterns(
         &root,
         key,
         project_dir,
@@ -709,10 +913,12 @@ pub fn store_cache_checked(
         stderr,
         duration_ms,
         folders_without_env_project,
+        extra_patterns,
         publishable,
     )
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "cache publication needs the complete entry payload"
@@ -729,12 +935,60 @@ fn store_cache_with_root(
     folders_without_env_project: &[FolderWithoutEnvProject],
     publishable: &dyn Fn() -> bool,
 ) -> Result<StoredCacheEntry, LpmError> {
+    store_cache_with_root_and_patterns(
+        root,
+        key,
+        project_dir,
+        command,
+        output_globs,
+        stdout,
+        stderr,
+        duration_ms,
+        folders_without_env_project,
+        None,
+        publishable,
+    )
+    .map(|(entry, _, _)| entry)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cache publication needs the complete entry payload"
+)]
+fn store_cache_with_root_and_patterns<'a>(
+    root: &LpmRoot,
+    key: &str,
+    project_dir: &Path,
+    command: &str,
+    output_globs: &[String],
+    stdout: &'a str,
+    stderr: &'a str,
+    duration_ms: u64,
+    folders_without_env_project: &[FolderWithoutEnvProject],
+    extra_patterns: Option<&std::sync::Arc<lpm_common::secret_mask::PatternSet>>,
+    publishable: &dyn Fn() -> bool,
+) -> Result<
+    (
+        StoredCacheEntry,
+        std::borrow::Cow<'a, str>,
+        std::borrow::Cow<'a, str>,
+    ),
+    LpmError,
+> {
     validate_cache_key(key)?;
     validate_cache_log_len("stdout.log", stdout.as_bytes())?;
     validate_cache_log_len("stderr.log", stderr.as_bytes())?;
+    let masked_stdout = cap_masked_cache_log(lpm_common::secret_mask::mask_str_with_active(
+        extra_patterns,
+        stdout,
+    ));
+    let masked_stderr = cap_masked_cache_log(lpm_common::secret_mask::mask_str_with_active(
+        extra_patterns,
+        stderr,
+    ));
     let canonical_project = canonical_project_dir(project_dir)?;
     let cache = open_task_cache(root, true)?.expect("created task cache directory");
-    lpm_common::with_shared_lock(root.cache_clean_lock(), || {
+    let entry = lpm_common::with_shared_lock(root.cache_clean_lock(), || {
         let _entry_lock =
             lpm_common::acquire_single_file_exclusive_lock(cache_entry_lock_path(root, key)?)?;
         // An entry another run stored is kept only while it names the same
@@ -756,14 +1010,34 @@ fn store_cache_with_root(
             &canonical_project,
             command,
             output_globs,
-            stdout,
-            stderr,
+            &masked_stdout,
+            &masked_stderr,
             duration_ms,
             folders_without_env_project,
             publishable,
         )
         .map(|published| published.map_or(StoredCacheEntry::Withdrawn, StoredCacheEntry::Published))
-    })
+    })?;
+    Ok((entry, masked_stdout, masked_stderr))
+}
+
+/// Ensures a masked cache log never exceeds `MAX_CACHE_LOG_BYTES` even when
+/// secret placeholders are longer than the short secrets they replaced.
+fn cap_masked_cache_log(masked: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    let cap = MAX_CACHE_LOG_BYTES as usize;
+    if masked.len() <= cap {
+        return masked;
+    }
+    const NOTICE: &str = "\n[output truncated after masking]\n";
+    let body_cap = cap.saturating_sub(NOTICE.len());
+    let mut end = body_cap.min(masked.len());
+    while end > 0 && !masked.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = String::with_capacity(end + NOTICE.len());
+    truncated.push_str(&masked[..end]);
+    truncated.push_str(NOTICE);
+    std::borrow::Cow::Owned(truncated)
 }
 
 #[expect(
@@ -785,6 +1059,7 @@ fn store_cache_locked(
     // The metadata is written last, once the outputs are counted, so its
     // largest size is checked before anything is written.
     cache_meta_json(&CacheMeta {
+        version: CACHE_ENTRY_FORMAT_VERSION,
         command: command.to_string(),
         cache_key: key.to_string(),
         duration_ms,
@@ -803,6 +1078,7 @@ fn store_cache_locked(
         write_cache_meta(
             open,
             &CacheMeta {
+                version: CACHE_ENTRY_FORMAT_VERSION,
                 command: command.to_string(),
                 cache_key: key.to_string(),
                 duration_ms,
@@ -1141,6 +1417,20 @@ fn validate_local_cache_entry(cache: &OpenTaskCache, key: &str) -> Result<CacheM
     Ok(meta)
 }
 
+fn entry_has_current_format_version(entry: &OpenCacheEntry) -> Result<bool, LpmError> {
+    let meta_path = entry.path.join("meta.json");
+    let file = require_cache_entry_file(entry, "meta.json", "task cache metadata")?;
+    let (meta_bytes, _) = lpm_common::read_file_capped_from_open_file(
+        file,
+        &meta_path,
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .map_err(|error| LpmError::Task(format!("failed to read cache meta: {error}")))?;
+    let meta: CacheMeta = serde_json::from_slice(&meta_bytes)
+        .map_err(|error| LpmError::Task(format!("failed to parse cache meta: {error}")))?;
+    Ok(meta.version == CACHE_ENTRY_FORMAT_VERSION)
+}
+
 fn read_cache_meta(entry: &OpenCacheEntry, expected_key: &str) -> Result<CacheMeta, LpmError> {
     let meta_path = entry.path.join("meta.json");
     let file = require_cache_entry_file(entry, "meta.json", "task cache metadata")?;
@@ -1154,6 +1444,12 @@ fn read_cache_meta(entry: &OpenCacheEntry, expected_key: &str) -> Result<CacheMe
     .map_err(|error| LpmError::Task(format!("failed to read cache meta: {error}")))?;
     let meta: CacheMeta = serde_json::from_slice(&meta_bytes)
         .map_err(|error| LpmError::Task(format!("failed to parse cache meta: {error}")))?;
+    if meta.version != CACHE_ENTRY_FORMAT_VERSION {
+        return Err(LpmError::Task(format!(
+            "cache entry format version mismatch (expected {CACHE_ENTRY_FORMAT_VERSION}, got {})",
+            meta.version
+        )));
+    }
     if meta.cache_key != expected_key {
         return Err(LpmError::Task(format!(
             "cache entry key mismatch (expected {expected_key}, got {})",
@@ -1319,6 +1615,7 @@ fn write_remote_artifact(
     let output_file_count = output_files.len();
 
     let meta = CacheMeta {
+        version: CACHE_ENTRY_FORMAT_VERSION,
         command: args.command.to_string(),
         cache_key: args.key.to_string(),
         duration_ms: args.duration_ms,
@@ -1327,6 +1624,8 @@ fn write_remote_artifact(
     };
     let meta_json = serde_json::to_string_pretty(&meta)
         .map_err(|e| LpmError::Task(format!("failed to serialize remote cache meta: {e}")))?;
+    let masked_stdout = lpm_common::secret_mask::mask_active_str(args.stdout);
+    let masked_stderr = lpm_common::secret_mask::mask_active_str(args.stderr);
 
     append_bytes(
         &mut builder,
@@ -1336,12 +1635,12 @@ fn write_remote_artifact(
     append_bytes(
         &mut builder,
         Path::new(".lpm-cache/stdout.log"),
-        args.stdout.as_bytes(),
+        masked_stdout.as_bytes(),
     )?;
     append_bytes(
         &mut builder,
         Path::new(".lpm-cache/stderr.log"),
-        args.stderr.as_bytes(),
+        masked_stderr.as_bytes(),
     )?;
 
     builder
@@ -1487,6 +1786,12 @@ fn restore_remote_artifact_file_with_root_if(
 fn parse_remote_cache_meta(json: &str, expected_key: &str) -> Result<CacheMeta, LpmError> {
     let meta: CacheMeta = serde_json::from_str(json)
         .map_err(|e| LpmError::Task(format!("failed to parse remote cache meta: {e}")))?;
+    if meta.version != CACHE_ENTRY_FORMAT_VERSION {
+        return Err(LpmError::Task(format!(
+            "remote cache artifact format version mismatch (expected {CACHE_ENTRY_FORMAT_VERSION}, got {})",
+            meta.version
+        )));
+    }
     if meta.cache_key != expected_key {
         return Err(LpmError::Task(format!(
             "remote cache artifact key mismatch (expected {expected_key}, got {})",
@@ -1657,10 +1962,17 @@ pub fn clean_cache() -> Result<u64, LpmError> {
 }
 
 fn clean_cache_with_root(root: &LpmRoot) -> Result<u64, LpmError> {
-    let Some(cache) = open_task_cache(root, false)? else {
+    let Some(cache) = open_task_cache_raw(root, false)? else {
         return Ok(0);
     };
-    lpm_common::with_exclusive_lock(root.cache_clean_lock(), || clean_open_cache(&cache.tasks))
+    lpm_common::with_exclusive_lock(root.cache_clean_lock(), || {
+        let removed = clean_open_cache(&cache.tasks)?;
+        VERIFIED_FORMAT_VERSION_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&cache.path);
+        Ok(removed)
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -1746,9 +2058,15 @@ pub struct CacheHit {
     pub stderr: String,
 }
 
+fn is_legacy_cache_version(version: &u32) -> bool {
+    *version == 0
+}
+
 /// Cache entry metadata.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct CacheMeta {
+    #[serde(default, skip_serializing_if = "is_legacy_cache_version")]
+    pub version: u32,
     pub command: String,
     pub cache_key: String,
     pub duration_ms: u64,
@@ -3209,6 +3527,7 @@ mod tests {
             .unwrap();
             let mut archive = tar::Builder::new(encoder);
             let meta = CacheMeta {
+                version: CACHE_ENTRY_FORMAT_VERSION,
                 command: "build".into(),
                 cache_key: key.clone(),
                 duration_ms: 1,
@@ -4138,6 +4457,7 @@ mod tests {
             let mut builder = tar::Builder::new(enc);
 
             let meta = CacheMeta {
+                version: CACHE_ENTRY_FORMAT_VERSION,
                 command: "build".into(),
                 cache_key: key.clone(),
                 duration_ms: 1,
@@ -4336,6 +4656,7 @@ mod tests {
         fs::write(
             &outside_metadata,
             serde_json::to_vec(&CacheMeta {
+                version: CACHE_ENTRY_FORMAT_VERSION,
                 command: "external".into(),
                 cache_key: key.clone(),
                 duration_ms: 999,
@@ -6319,6 +6640,7 @@ mod tests {
         fs::write(
             entry.join("meta.json"),
             serde_json::to_vec(&CacheMeta {
+                version: CACHE_ENTRY_FORMAT_VERSION,
                 command: "build".into(),
                 cache_key: key.clone(),
                 duration_ms: 1,
@@ -6355,6 +6677,7 @@ mod tests {
         fs::write(
             entry.join("meta.json"),
             serde_json::to_vec(&CacheMeta {
+                version: CACHE_ENTRY_FORMAT_VERSION,
                 command: "build".into(),
                 cache_key: key.clone(),
                 duration_ms: 1,
@@ -6400,6 +6723,7 @@ mod tests {
         fs::write(
             entry.join("meta.json"),
             serde_json::to_vec(&CacheMeta {
+                version: CACHE_ENTRY_FORMAT_VERSION,
                 command: "build".into(),
                 cache_key: "deadbeef".into(),
                 duration_ms: 1,
@@ -6433,6 +6757,7 @@ mod tests {
         fs::write(
             entry.join("meta.json"),
             serde_json::to_vec(&CacheMeta {
+                version: CACHE_ENTRY_FORMAT_VERSION,
                 command: "build".into(),
                 cache_key: key.clone(),
                 duration_ms: 1,
@@ -7124,6 +7449,219 @@ mod tests {
         assert_eq!(
             fs::read_to_string(root.join("dist/nested/deep/leaf.js")).unwrap(),
             "leaf"
+        );
+    }
+
+    #[test]
+    fn legacy_unversioned_entries_are_purged_once_and_v2_entries_are_preserved() {
+        let cache = TestCache::new();
+        let legacy_key = unique_key("legacy-unversioned");
+        let legacy_dir = cache.entry(&legacy_key);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(legacy_dir.join("stdout.log"), "leaked-old-secret").unwrap();
+        fs::write(legacy_dir.join("stderr.log"), "old-err").unwrap();
+        fs::write(legacy_dir.join("outputs.tar.gz"), b"old-archive").unwrap();
+        fs::write(
+            legacy_dir.join("meta.json"),
+            format!(
+                r#"{{"command":"build","cache_key":"{legacy_key}","duration_ms":1,"output_file_count":1}}"#
+            ),
+        )
+        .unwrap();
+
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/app.js"), "console.log(1)").unwrap();
+
+        // First cache open purges the legacy unversioned entry and stamps `.format-version`.
+        let v2_key = unique_key("fresh-v2-entry");
+        cache
+            .store(
+                &v2_key,
+                project.path(),
+                "build",
+                &["dist/**".into()],
+                "fresh out",
+                "",
+                3,
+            )
+            .unwrap();
+        assert!(
+            !legacy_dir.exists(),
+            "legacy unversioned entry must be purged on first open"
+        );
+        assert!(
+            cache
+                .root
+                .cache_tasks()
+                .join(CACHE_FORMAT_VERSION_FILE)
+                .exists(),
+            ".format-version marker must be written after one-time purge"
+        );
+
+        // Subsequent opens preserve v2 entries and verify version == CACHE_ENTRY_FORMAT_VERSION.
+        fs::remove_dir_all(project.path().join("dist")).unwrap();
+        let hit = cache
+            .restore(&v2_key, project.path(), &["dist/**".into()])
+            .expect("v2 entry must restore");
+        assert_eq!(hit.meta.version, CACHE_ENTRY_FORMAT_VERSION);
+        assert_eq!(hit.stdout, "fresh out");
+    }
+
+    #[test]
+    fn store_and_remote_artifact_mask_active_secrets_in_logs() {
+        let secret = "task-cache-secret-token-554433";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("CACHE_SECRET", secret),
+        ]);
+        let _guard = lpm_common::secret_mask::register_active_patterns(patterns);
+
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/out.txt"), "ok").unwrap();
+        let key = unique_key("masked-logs");
+
+        let StoredCacheEntry::Published(published) = cache
+            .store(
+                &key,
+                project.path(),
+                "build",
+                &["dist/**".into()],
+                &format!("stdout has {secret}\n"),
+                &format!("stderr has {secret}\n"),
+                5,
+            )
+            .unwrap()
+        else {
+            panic!("expected published entry");
+        };
+
+        let stored_stdout = fs::read_to_string(cache.entry(&key).join("stdout.log")).unwrap();
+        let stored_stderr = fs::read_to_string(cache.entry(&key).join("stderr.log")).unwrap();
+        assert_eq!(stored_stdout, "stdout has [hidden:CACHE_SECRET]\n");
+        assert_eq!(stored_stderr, "stderr has [hidden:CACHE_SECRET]\n");
+
+        // Also verify remote artifact logs are masked even if local files were rewritten.
+        fs::write(
+            cache.entry(&key).join("stdout.log"),
+            format!("rewritten {secret}"),
+        )
+        .unwrap();
+        let artifact_bytes = artifact::write_remote_artifact_from_local_entry_with_root(
+            &cache.root,
+            &published,
+            Vec::new(),
+        )
+        .unwrap();
+        let mut dec =
+            archive_decoder(artifact_bytes.as_slice(), "test remote cache artifact").unwrap();
+        let mut tar_bytes = Vec::new();
+        std::io::Read::read_to_end(&mut dec, &mut tar_bytes).unwrap();
+        let tar_text = String::from_utf8_lossy(&tar_bytes);
+        assert!(!tar_text.contains(secret));
+        assert!(tar_text.contains("[hidden:CACHE_SECRET]"));
+    }
+
+    #[test]
+    fn masking_expansion_near_max_cache_log_bytes_stays_within_cap_and_restores() {
+        let short_secret = "abcd1234";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value(
+                "VERY_LONG_SECRET_ENV_VAR_NAME",
+                short_secret,
+            ),
+        ]);
+        let _guard = lpm_common::secret_mask::register_active_patterns(patterns);
+
+        // Construct a log just under MAX_CACHE_LOG_BYTES whose masked form
+        // expands past MAX_CACHE_LOG_BYTES.
+        let unit = format!("{short_secret} ");
+        let repeats = (MAX_CACHE_LOG_BYTES as usize - 1024) / unit.len();
+        let mut raw_stdout = String::with_capacity(repeats * unit.len());
+        for _ in 0..repeats {
+            raw_stdout.push_str(&unit);
+        }
+        assert!((raw_stdout.len() as u64) <= MAX_CACHE_LOG_BYTES);
+
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/out.txt"), "ok").unwrap();
+        let key = unique_key("masked-log-expansion");
+
+        cache
+            .store(
+                &key,
+                project.path(),
+                "build",
+                &["dist/**".into()],
+                &raw_stdout,
+                "",
+                1,
+            )
+            .expect("expanded masked log must store within cap");
+        let stored_len = fs::metadata(cache.entry(&key).join("stdout.log"))
+            .unwrap()
+            .len();
+        assert!(stored_len <= MAX_CACHE_LOG_BYTES);
+
+        let restored = cache
+            .restore(&key, project.path(), &["dist/**".into()])
+            .expect("stored capped masked log must restore cleanly");
+        assert!(!restored.stdout.contains(short_secret));
+        assert!(
+            restored
+                .stdout
+                .contains("[hidden:VERY_LONG_SECRET_ENV_VAR_NAME]")
+        );
+    }
+
+    #[test]
+    fn concurrent_cache_opens_migrate_legacy_entries_once_without_error() {
+        let cache = TestCache::new();
+        let legacy_keys: Vec<String> = (0..4)
+            .map(|idx| {
+                let key = unique_key(&format!("concurrent-legacy-{idx}"));
+                let dir = cache.entry(&key);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(
+                    dir.join("meta.json"),
+                    format!(
+                        r#"{{"command":"build","cache_key":"{key}","duration_ms":1,"output_file_count":0}}"#
+                    ),
+                )
+                .unwrap();
+                key
+            })
+            .collect();
+
+        let root_path = cache.root.root().to_path_buf();
+        let threads = 8usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let root_path = root_path.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let root = LpmRoot::from_dir(root_path);
+                    barrier.wait();
+                    open_task_cache(&root, true)
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert!(handle.join().unwrap().unwrap().is_some());
+        }
+        for key in &legacy_keys {
+            assert!(!cache.entry(key).exists());
+        }
+        assert!(
+            cache
+                .root
+                .cache_tasks()
+                .join(CACHE_FORMAT_VERSION_FILE)
+                .exists()
         );
     }
 }

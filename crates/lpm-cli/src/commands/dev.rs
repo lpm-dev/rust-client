@@ -1700,6 +1700,37 @@ pub async fn run(
         let inspector_db = crate::commands::tunnel::open_inspector_db(project_dir)?;
         let capture_store = crate::commands::tunnel::CaptureStore::of(&inspector_db);
         let inspector_state = lpm_inspect::state::InspectorState::with_db_pending(inspector_db);
+        let project_dir_for_mask = project_dir.to_path_buf();
+        let env_mode_for_mask = env_mode.map(str::to_owned);
+        match tokio::task::spawn_blocking(move || {
+            lpm_runner::script::load_project_mask_patterns(
+                &project_dir_for_mask,
+                Some("dev"),
+                env_mode_for_mask.as_deref(),
+                false,
+            )
+        })
+        .await
+        {
+            Ok(lpm_runner::script::ProjectMaskingState::Unprotected)
+            | Ok(lpm_runner::script::ProjectMaskingState::Protected(None)) => {}
+            Ok(lpm_runner::script::ProjectMaskingState::Protected(Some(patterns))) => {
+                inspector_state.set_mask_patterns(Some(Arc::clone(&patterns)));
+                let _ = lpm_common::secret_mask::activate_for_session(patterns);
+            }
+            Ok(lpm_runner::script::ProjectMaskingState::FailClosed(reason)) => {
+                tracing::warn!(
+                    "could not load secret-masking patterns for dev inspector ({reason}); failing closed"
+                );
+                inspector_state.set_fail_closed_masking();
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "secret-masking pattern loader task failed ({error}); failing closed"
+                );
+                inspector_state.set_fail_closed_masking();
+            }
+        }
         multi_inspector_state = Some(inspector_state.clone());
         if !no_inspect {
             // `Some(n)` → strict bind, fatal on AddrInUse (matches the
@@ -1772,8 +1803,7 @@ pub async fn run(
         let inspector_state_for_consumer = inspector_state.clone();
         capture_consumer_handle = Some(tokio::spawn(async move {
             while let Some(captured) = webhook_rx.recv().await {
-                let webhook = Arc::clone(&captured.webhook);
-                inspector_state_for_consumer.push_captured(captured).await;
+                let webhook = inspector_state_for_consumer.push_captured(captured).await;
 
                 // Forward to dashboard if active
                 if let Some(ref tx) = dashboard_webhook_tx {

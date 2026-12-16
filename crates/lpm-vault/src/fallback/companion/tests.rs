@@ -946,7 +946,7 @@ fn change_overrides(
 
 fn read_overrides() -> Result<std::collections::BTreeMap<String, PersonalOverrides>, String> {
     with_vault_transaction(|directory| read_all_overrides_unlocked(directory, VAULT))
-        .map(|(overrides, _)| overrides)
+        .map(|(overrides, _, _)| overrides)
 }
 
 #[test]
@@ -1113,7 +1113,7 @@ fn a_journal_whose_folder_sync_failed_is_finished_before_the_next_read_in_the_sa
                 !crate::companion::is_open(VAULT),
                 "a journal that may be in place leaves the project to open again"
             );
-            let (read, _) = read_all_overrides_unlocked(directory, VAULT)?;
+            let (read, _, _) = read_all_overrides_unlocked(directory, VAULT)?;
             assert_eq!(read["default"].set["API_URL"], "mine");
             Ok(())
         })
@@ -1297,7 +1297,7 @@ fn a_record_left_without_values_is_never_applied_or_listed() {
             crate::fallback::read_all_run_environments_unlocked(directory, VAULT)
         })
         .expect("every environment");
-        assert!(all.1.is_empty());
+        assert!(all.overrides.is_empty());
         assert!(read_overrides().expect("listed").is_empty());
     });
 }
@@ -1319,7 +1319,7 @@ fn a_list_and_a_run_identify_a_record_without_environments_alike() {
         let run = crate::try_get_run_environment_for_vault_id(VAULT, None)
             .expect("a run")
             .overrides_identity;
-        let (listed, identity) =
+        let (listed, identity, _) =
             with_vault_transaction(|directory| read_all_overrides_unlocked(directory, VAULT))
                 .expect("a list");
 
@@ -1668,5 +1668,226 @@ fn file_store_review_reports_corrupted_protection_ciphertext_as_unrepairable_dam
         })
         .expect("read beside absent values");
         assert!(beside.is_none());
+    });
+}
+
+#[test]
+fn marker_protection_probe_distinguishes_unprotected_protected_and_damaged_without_reading_values()
+{
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        let absent = with_vault_transaction(|directory| {
+            Ok(read_marker_protection_unlocked(directory, VAULT))
+        })
+        .expect("probe absent");
+        assert_eq!(absent, crate::ProjectMarkerProtection::Unprotected);
+
+        let plain_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        )
+        .encode()
+        .expect("encode plain marker");
+        with_vault_transaction(|directory| {
+            commit_unchecked(
+                directory,
+                VAULT,
+                vec![write(marker_account(), plain_marker)],
+            )
+        })
+        .expect("seed plain marker");
+        let plain = with_vault_transaction(|directory| {
+            Ok(read_marker_protection_unlocked(directory, VAULT))
+        })
+        .expect("probe plain");
+        assert_eq!(plain, crate::ProjectMarkerProtection::Unprotected);
+
+        let mut protected_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+        protected_marker.features.insert(
+            crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+            crate::companion::protection::protected_feature_entry(),
+        );
+        let protected_bytes = protected_marker.encode().expect("encode protected marker");
+        with_vault_transaction(|directory| {
+            commit_unchecked(
+                directory,
+                VAULT,
+                vec![write(marker_account(), protected_bytes)],
+            )
+        })
+        .expect("seed protected marker");
+        let protected = with_vault_transaction(|directory| {
+            Ok(read_marker_protection_unlocked(directory, VAULT))
+        })
+        .expect("probe protected");
+        assert_eq!(protected, crate::ProjectMarkerProtection::Protected);
+
+        let marker_file = vaults_path(home)
+            .join(companion_folder_name(VAULT))
+            .join(entry_name(&marker_account()));
+        std::fs::write(&marker_file, b"corrupt-marker-bytes").expect("corrupt marker");
+        let damaged = with_vault_transaction(|directory| {
+            Ok(read_marker_protection_unlocked(directory, VAULT))
+        })
+        .expect("probe damaged");
+        assert!(matches!(
+            damaged,
+            crate::ProjectMarkerProtection::Damaged(_)
+        ));
+    });
+}
+
+#[test]
+fn readonly_marker_probe_never_creates_vaults_dir_and_fails_closed_on_pending_journal() {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        assert!(!vaults_path(home).exists());
+        assert_eq!(
+            read_marker_protection_readonly(VAULT),
+            crate::ProjectMarkerProtection::Unprotected
+        );
+        assert!(
+            !vaults_path(home).exists(),
+            "read-only marker probe must never create the vaults directory"
+        );
+
+        // An unfinished companion journal must fail closed so an interrupted
+        // enable-protection commit never reads as unprotected.
+        std::fs::create_dir_all(vaults_path(home)).expect("create vaults dir");
+        std::fs::write(journal_path(home, VAULT), b"{}").expect("write pending journal");
+        assert!(matches!(
+            read_marker_protection_readonly(VAULT),
+            crate::ProjectMarkerProtection::Damaged(_)
+        ));
+    });
+}
+
+#[test]
+fn file_brokered_detection_uses_protected_feature_kind_and_entry_existence_without_decrypting() {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        let mut protected_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+        protected_marker.features.insert(
+            crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+            crate::companion::protection::protected_feature_entry(),
+        );
+        let plain_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+
+        // Absent brokered record -> false on both plain and protected markers.
+        let (plain_absent, protected_absent) = with_vault_transaction(|directory| {
+            let companion = FileCompanion::open(directory)?;
+            Ok((
+                detect_file_brokered_credentials(&companion, Some(&plain_marker), VAULT),
+                detect_file_brokered_credentials(&companion, Some(&protected_marker), VAULT),
+            ))
+        })
+        .expect("check absent");
+        assert!(!plain_absent);
+        assert!(!protected_absent);
+
+        // Present (even non-decryptable/raw) brokered file -> true for protected marker,
+        // false for unprotected marker without reading/decrypting bytes.
+        let folder = vaults_path(home).join(companion_folder_name(VAULT));
+        std::fs::create_dir_all(&folder).expect("create companion folder");
+        let brokered_acct = crate::companion::protection::brokered_account(VAULT);
+        std::fs::write(folder.join(entry_name(&brokered_acct)), b"not-even-sealed")
+            .expect("seed brokered file");
+
+        let (plain_present, protected_present) = with_vault_transaction(|directory| {
+            let companion = FileCompanion::open(directory)?;
+            Ok((
+                detect_file_brokered_credentials(&companion, Some(&plain_marker), VAULT),
+                detect_file_brokered_credentials(&companion, Some(&protected_marker), VAULT),
+            ))
+        })
+        .expect("check present");
+        assert!(!plain_present);
+        assert!(
+            protected_present,
+            "protected marker + present brokered companion entry must report has_brokered_credentials = true"
+        );
+    });
+}
+
+#[test]
+fn readonly_marker_probe_with_existing_marker_never_populates_scoped_data_key() {
+    with_temp_vault_home(|_home| {
+        force_file_vault();
+        let mut protected_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+        protected_marker.features.insert(
+            crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+            crate::companion::protection::protected_feature_entry(),
+        );
+        let protected_bytes = protected_marker.encode().expect("encode protected marker");
+        with_vault_transaction(|directory| {
+            commit_unchecked(
+                directory,
+                VAULT,
+                vec![write(marker_account(), protected_bytes)],
+            )
+        })
+        .expect("seed protected marker");
+
+        // Ensure thread-local SCOPED_DATA_KEY is clear before the unlocked probe.
+        assert!(
+            crate::fallback::SCOPED_DATA_KEY
+                .with(std::cell::Cell::get)
+                .is_none()
+        );
+        let state = read_marker_protection_readonly(VAULT);
+        assert_eq!(state, crate::ProjectMarkerProtection::Protected);
+        assert!(
+            crate::fallback::SCOPED_DATA_KEY
+                .with(std::cell::Cell::get)
+                .is_none(),
+            "read-only marker probe must not populate or leak thread-local SCOPED_DATA_KEY"
+        );
+    });
+}
+
+#[test]
+fn exclude_read_falls_back_to_default_when_named_environment_is_empty() {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        let project = home.join("exclude-empty-env-proj");
+        std::fs::create_dir_all(&project).expect("create project dir");
+        std::fs::write(
+            project.join("lpm.json"),
+            format!(r#"{{"vault":"{VAULT}"}}"#),
+        )
+        .expect("write lpm.json");
+
+        let source = crate::history::Source::new(crate::history::Action::Set);
+        crate::set_env(
+            &project,
+            "default",
+            &[("SHARED_KEY", "from-default")],
+            &source,
+        )
+        .expect("set default");
+        crate::set_env(&project, "staging", &[("TEMP_KEY", "temp")], &source).expect("set staging");
+        crate::delete_env(&project, "staging", &["TEMP_KEY"], &source).expect("unset staging");
+
+        let (values, protection) =
+            crate::try_get_all_env_excluding_overrides(&project, Some("staging"))
+                .expect("exclude read");
+        assert_eq!(protection, crate::EffectiveProtection::Unprotected);
+        assert_eq!(
+            values.get("SHARED_KEY").map(String::as_str),
+            Some("from-default"),
+            "empty named environment must fall back to default on Exclude path"
+        );
     });
 }

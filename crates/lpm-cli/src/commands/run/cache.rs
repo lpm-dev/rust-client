@@ -207,6 +207,20 @@ pub(super) struct CacheContext {
     local_only: bool,
     /// The folder the key names paths from (see [`cache_key_root`]).
     key_root: PathBuf,
+    /// Active masking pattern set for this task's hidden values; `None` when
+    /// unprotected or when the task receives no maskable hidden values.
+    pattern_set: Option<Arc<lpm_common::secret_mask::PatternSet>>,
+}
+
+impl CacheContext {
+    /// Registers this task's masking pattern set into the current session (or
+    /// for the lifetime of the returned guard). No-op when unprotected.
+    pub(super) fn activate_masking(&self) -> lpm_common::secret_mask::ActiveMaskGuard {
+        match &self.pattern_set {
+            Some(patterns) => lpm_common::secret_mask::activate_for_session(Arc::clone(patterns)),
+            None => lpm_common::secret_mask::ActiveMaskGuard::inactive(),
+        }
+    }
 }
 
 pub(super) struct CacheStoreRequest<'a> {
@@ -319,6 +333,7 @@ pub(super) fn build_cache_context(
         lpm_config,
         RemoteCacheResolution::Resolve(None),
         CommandPreference::Task,
+        true,
     )
 }
 
@@ -337,6 +352,7 @@ fn build_task_context(
     lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     remote_cache: RemoteCacheResolution,
     command_preference: CommandPreference,
+    with_patterns: bool,
 ) -> Result<Option<CacheContext>, LpmError> {
     if let Some(provided_config) = lpm_config {
         if !is_task_cached_with_config(script_name, Some(provided_config)) {
@@ -440,7 +456,16 @@ fn build_task_context(
         project_overrides,
         vault_environment,
         vault_values,
-    } = lpm_runner::script::load_script_child_env_with_config(
+        protected_vault_values,
+        public_vault_values,
+        hidden_vault_values,
+        protection,
+        has_brokered_credentials,
+        hidden_keys,
+        hidden_vault_keys,
+        pattern_set,
+        stripped_vault_keys,
+    } = lpm_runner::script::load_script_child_env_with_config_opts(
         project_dir,
         script_name,
         env_mode,
@@ -449,7 +474,33 @@ fn build_task_context(
         &command,
         &script_context,
         lpm_runner::dotenv::OverridePolicy::Apply,
+        with_patterns,
     )?;
+    if has_brokered_credentials {
+        tracing::debug!(
+            "task '{}' uses brokered credentials; skipping task cache",
+            lpm_common::sanitize_terminal_inline(script_name)
+        );
+        return Ok(None);
+    }
+    let cache_hmac_key = if protection.is_protected()
+        && (!hidden_keys.is_empty()
+            || !hidden_vault_values.is_empty()
+            || project_overrides.is_some())
+    {
+        match lpm_vault::protection_records::get_or_create_cache_hmac_key() {
+            Ok(key) => Some(key),
+            Err(error) => {
+                tracing::warn!(
+                    "could not read cache HMAC key for task '{}' ({error}); disabling its cache",
+                    lpm_common::sanitize_terminal_inline(script_name)
+                );
+                return Ok(None);
+            }
+        }
+    } else {
+        None
+    };
     // The project a nested lpm reports reading is the one lpm.json names: a
     // folder that may not use it failed the read above. A name read before
     // lpm.json changed only keeps the task out; the store's rebuild compares
@@ -458,11 +509,34 @@ fn build_task_context(
         .and_then(|config| config.vault.as_deref())
         .filter(|vault_id| lpm_vault::vault_id::is_safe_vault_id(vault_id))
         .map(|vault_id| {
+            let (marker_values, marker_overrides) = if protection.is_protected() {
+                let marker_hmac = match cache_hmac_key.as_ref() {
+                    Some(key) => Some(key.clone()),
+                    None if !protected_vault_values.is_empty() || project_overrides.is_some() => {
+                        lpm_vault::protection_records::get_or_create_cache_hmac_key().ok()
+                    }
+                    None => None,
+                };
+                match marker_hmac {
+                    Some(hmac_key) => (
+                        (!protected_vault_values.is_empty()).then(|| {
+                            lpm_vault::ValuesIdentity::of_keyed(&hmac_key, &protected_vault_values)
+                        }),
+                        project_overrides.map(|o| o.keyed(&hmac_key)),
+                    ),
+                    None if !protected_vault_values.is_empty() || project_overrides.is_some() => {
+                        return Vec::new();
+                    }
+                    None => (None, None),
+                }
+            } else {
+                (vault_values, project_overrides)
+            };
             lpm_vault::override_marker::Access::keyed(
                 vault_id,
                 &vault_environment,
-                vault_values,
-                project_overrides,
+                marker_values,
+                marker_overrides,
             )
             .to_vec()
         })
@@ -487,6 +561,21 @@ fn build_task_context(
                     .as_ref()
                     .is_none_or(|names| names.contains(key.as_os_str()))
             })
+            .filter(|(key, _)| {
+                stripped_vault_keys.is_empty()
+                    || key.to_str().is_none_or(|k| {
+                        !stripped_vault_keys.iter().any(|stripped| {
+                            #[cfg(windows)]
+                            {
+                                k.eq_ignore_ascii_case(stripped)
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                k == stripped
+                            }
+                        })
+                    })
+            })
             .map(|(key, value)| (key.clone(), value.clone())),
     );
     child_env.extend(
@@ -503,6 +592,21 @@ fn build_task_context(
     // Where a nested lpm reports what it uses differs every run and
     // changes nothing a task builds.
     child_env.retain(|key, _| !lpm_vault::override_marker::names_the_marker(key));
+    if !hidden_keys.is_empty() {
+        #[cfg(windows)]
+        {
+            let hidden_upper: HashSet<String> =
+                hidden_keys.iter().map(|k| k.to_ascii_uppercase()).collect();
+            child_env.retain(|key, _| {
+                key.to_str()
+                    .is_none_or(|k| !hidden_upper.contains(&k.to_ascii_uppercase()))
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            child_env.retain(|key, _| key.to_str().is_none_or(|k| !hidden_keys.contains(k)));
+        }
+    }
     let root = cache_key_root(project_dir, workspace_contract);
     if task_config.is_cache_portable() {
         match script_context.portable_manifest_path(&root) {
@@ -532,8 +636,9 @@ fn build_task_context(
     let project_variables: Vec<(std::ffi::OsString, std::ffi::OsString)> = env_vars
         .iter()
         .filter(|(name, _)| {
-            lpm_runtime::task_identity::is_version_manager_variable(name)
-                || lpm_runtime::task_identity::is_dynamic_loader_override_variable(name)
+            !lpm_runner::dotenv::env_key_in_set(&hidden_keys, name.as_str())
+                && (lpm_runtime::task_identity::is_version_manager_variable(name)
+                    || lpm_runtime::task_identity::is_dynamic_loader_override_variable(name))
         })
         .map(|(name, value)| (name.into(), value.into()))
         .collect();
@@ -562,14 +667,45 @@ fn build_task_context(
     }
     let mut dependency_pairs = dependency_identity_pairs(dependency_identities);
     // A command the task starts can read any environment's overrides, so
-    // all of them key what it builds here.
+    // all of them key what it builds here. In a protected project, derive the
+    // digest with `__lpm_cache_hmac__` so overrides never reach the key via
+    // plain SHA-256.
     if let Some(overrides) = project_overrides {
-        dependency_pairs.push(("lpm-personal-overrides:v1".into(), overrides.to_hex()));
+        if let Some(hmac_key) = cache_hmac_key.as_deref() {
+            dependency_pairs.push((
+                "lpm-personal-overrides-hmac:v1".into(),
+                overrides.keyed(hmac_key).to_hex(),
+            ));
+        } else {
+            dependency_pairs.push(("lpm-personal-overrides:v1".into(), overrides.to_hex()));
+        }
     }
-    // A command the task starts reads the environment's values as stored,
-    // including those the run replaced, which its own environment lacks.
-    if let Some(values) = vault_values {
+    // Public Vault values use the portable `lpm-vault-values:v1` digest (covered
+    // by `vaultEnv` when set). Hidden Vault values reach the key ONLY through
+    // HMAC keyed by `__lpm_cache_hmac__`.
+    if let Some(values) = public_vault_values {
         dependency_pairs.push(("lpm-vault-values:v1".into(), values.to_hex()));
+    }
+    if !hidden_vault_values.is_empty() {
+        let hmac_key = cache_hmac_key
+            .as_deref()
+            .expect("cache HMAC key required for hidden vault values");
+        dependency_pairs.push((
+            "lpm-vault-values-hmac:v1".into(),
+            lpm_vault::ValuesIdentity::of_keyed(hmac_key, &hidden_vault_values).to_hex(),
+        ));
+    }
+    if !hidden_keys.is_empty() {
+        let hmac_key = cache_hmac_key
+            .as_deref()
+            .expect("cache HMAC key required for hidden child values");
+        for key in &hidden_keys {
+            if let Some(value) = lpm_runner::dotenv::env_map_get(&env_vars, key) {
+                let tag =
+                    lpm_vault::protection_records::fingerprint_hidden_value(hmac_key, key, value);
+                dependency_pairs.push((format!("lpm-hidden-env:v1:{key}"), hex::encode(tag)));
+            }
+        }
     }
     if let Some(snapshot) = &schema_snapshot {
         dependency_pairs.push((
@@ -594,26 +730,34 @@ fn build_task_context(
             .verify_dependencies()
             .map_err(|error| LpmError::EnvValidation(error.to_string()))?;
     }
-    // Outputs and logs a project's tasks build where it has personal
-    // overrides, which a command a task starts can read for any
-    // environment, or built from such a task's, stay on this computer:
-    // they're never shared, and the team's never stand in for them.
+    // Outputs and logs built with personal overrides or hidden Vault values —
+    // or by any task that depends on such a task — stay on this computer:
+    // artifacts may embed them, so they never enter or leave the remote cache.
+    let has_hidden_values = !hidden_keys.is_empty();
     let local_only = personal_overrides > 0
         || project_overrides.is_some()
+        || has_hidden_values
         || any_local_only(dependency_identities);
     let remote_cache = match remote_cache {
         RemoteCacheResolution::Resolve(_) if local_only => {
             if crate::commands::remote_cache::remote_cache_requested(config_ref) {
-                static SHOWN: AtomicBool = AtomicBool::new(false);
-                announce_once(&SHOWN, || {
-                    format!(
-                        "the remote cache is off for tasks of a project with personal overrides on {}, and for the tasks that depend on them",
-                        lpm_runner::dotenv::THIS_MACHINE
-                    )
-                });
+                if !hidden_vault_keys.is_empty() {
+                    static HIDDEN_SHOWN: AtomicBool = AtomicBool::new(false);
+                    announce_once(&HIDDEN_SHOWN, || {
+                        format_hidden_remote_cache_notice(script_name, &hidden_vault_keys)
+                    });
+                } else if personal_overrides > 0 || project_overrides.is_some() {
+                    static SHOWN: AtomicBool = AtomicBool::new(false);
+                    announce_once(&SHOWN, || {
+                        format!(
+                            "the remote cache is off for tasks of a project with personal overrides on {}, and for the tasks that depend on them",
+                            lpm_runner::dotenv::THIS_MACHINE
+                        )
+                    });
+                }
             }
             tracing::debug!(
-                "task '{}' is in a project with personal overrides, or depends on a task that is; not using the remote cache for it",
+                "task '{}' uses hidden Vault values or personal overrides, or depends on a task that does; not using the remote cache for it",
                 lpm_common::sanitize_terminal_inline(script_name)
             );
             None
@@ -645,7 +789,48 @@ fn build_task_context(
         dependencies: dependency_identities.to_vec(),
         local_only,
         key_root: root,
+        pattern_set,
     }))
+}
+
+/// Formats the one-time notice shown when a task receives hidden Vault values
+/// and is kept local-only for remote caching. Names keys only, never values.
+fn format_hidden_remote_cache_notice(
+    script_name: &str,
+    hidden_keys: &std::collections::BTreeSet<String>,
+) -> String {
+    const MAX_NAMED_KEYS: usize = 8;
+    let task = lpm_common::sanitize_terminal_inline(script_name);
+    let mut shown: Vec<String> = hidden_keys
+        .iter()
+        .take(MAX_NAMED_KEYS)
+        .map(|key| lpm_common::sanitize_terminal_inline(key).into_owned())
+        .collect();
+    let remaining = hidden_keys.len().saturating_sub(shown.len());
+    if remaining > 0 {
+        shown.push(format!("and {remaining} more"));
+    }
+    format!(
+        "task '{task}' receives hidden Vault key(s) ({}), so it and tasks that depend on it use the local cache only; set `tasks.{task}.vaultEnv` to list only the public Vault keys it needs to enable remote caching",
+        shown.join(", ")
+    )
+}
+
+fn mask_cache_hit(
+    mut hit: lpm_task::cache::CacheHit,
+    pattern_set: Option<&Arc<lpm_common::secret_mask::PatternSet>>,
+) -> lpm_task::cache::CacheHit {
+    if let std::borrow::Cow::Owned(masked) =
+        lpm_common::secret_mask::mask_str_with_active(pattern_set, &hit.stdout)
+    {
+        hit.stdout = masked;
+    }
+    if let std::borrow::Cow::Owned(masked) =
+        lpm_common::secret_mask::mask_str_with_active(pattern_set, &hit.stderr)
+    {
+        hit.stderr = masked;
+    }
+    hit
 }
 
 /// The variables that name the directory a command was run from.
@@ -700,6 +885,7 @@ pub(super) fn prepare_cache_context_with_config(
         lpm_config,
         RemoteCacheResolution::Resolve(session),
         CommandPreference::Task,
+        true,
     )
 }
 
@@ -728,6 +914,7 @@ pub(super) fn prepare_package_script_cache_context(
         lpm_config,
         RemoteCacheResolution::Resolve(session),
         CommandPreference::PackageScript,
+        true,
     )
 }
 
@@ -748,7 +935,9 @@ pub(super) fn try_cache_hit_with_context(
     );
     check.reported()?;
     match restored {
-        Ok(LocalRestore::Hit(hit)) => return Ok(Some(hit)),
+        Ok(LocalRestore::Hit(hit)) => {
+            return Ok(Some(mask_cache_hit(hit, ctx.pattern_set.as_ref())));
+        }
         Ok(LocalRestore::Declined) => return Ok(None),
         Ok(LocalRestore::Missing) => {}
         Err(error) => {
@@ -779,7 +968,7 @@ pub(super) fn try_cache_hit_with_context(
         |meta| check.still_applies(meta, Source::Remote),
     );
     check.reported()?;
-    Ok(hit)
+    Ok(hit.map(|hit| mask_cache_hit(hit, ctx.pattern_set.as_ref())))
 }
 
 /// Where a cache entry a hit checks comes from.
@@ -1202,6 +1391,7 @@ fn store_cache_with_context(
         None,
         RemoteCacheResolution::Omit,
         expected.command_preference,
+        false,
     )? {
         Some(current) => current,
         None => return Ok(None),
@@ -1256,22 +1446,24 @@ fn store_cache_with_context(
             .err()
     };
     let unkeyed = std::cell::Cell::new(None);
-    let stored = lpm_task::cache::store_cache_checked(
-        &expected.cache_key,
-        request.project_dir,
-        &expected.command,
-        &expected.task_config.outputs,
-        request.stdout,
-        request.stderr,
-        request.duration_ms,
-        &folders.named,
-        &|| {
-            let found = still_judged();
-            let publishable = found.is_none();
-            unkeyed.set(found);
-            publishable
-        },
-    )?;
+    let (stored, masked_stdout, masked_stderr) =
+        lpm_task::cache::store_cache_checked_with_patterns(
+            &expected.cache_key,
+            request.project_dir,
+            &expected.command,
+            &expected.task_config.outputs,
+            request.stdout,
+            request.stderr,
+            request.duration_ms,
+            &folders.named,
+            expected.pattern_set.as_ref(),
+            &|| {
+                let found = still_judged();
+                let publishable = found.is_none();
+                unkeyed.set(found);
+                publishable
+            },
+        )?;
     // A kept entry is another run's, which names the same folders, so no
     // check covered this run's outputs, which the dependents use: check
     // them now.
@@ -1295,8 +1487,8 @@ fn store_cache_with_context(
             crate::commands::remote_cache::try_store(
                 remote_cache,
                 published,
-                request.stdout,
-                request.stderr,
+                &masked_stdout,
+                &masked_stderr,
                 request.duration_ms,
                 &expected.env_vars,
                 &expected.inherited_env,
@@ -1524,5 +1716,62 @@ mod tests {
         let inputs = effective_cache_inputs(&build, Some(&config));
 
         assert_eq!(inputs, vec!["build.js"]);
+    }
+
+    #[test]
+    fn hidden_remote_cache_notice_names_keys_only_and_suggests_vault_env() {
+        let keys = std::collections::BTreeSet::from([
+            "DATABASE_URL".to_owned(),
+            "STRIPE_SECRET_KEY".to_owned(),
+        ]);
+        let notice = format_hidden_remote_cache_notice("build", &keys);
+        assert!(notice.contains("DATABASE_URL"), "{notice}");
+        assert!(notice.contains("STRIPE_SECRET_KEY"), "{notice}");
+        assert!(notice.contains("tasks.build.vaultEnv"), "{notice}");
+        assert!(notice.contains("local cache only"), "{notice}");
+
+        let many: std::collections::BTreeSet<String> =
+            (0..12).map(|i| format!("SECRET_{i:02}")).collect();
+        let capped = format_hidden_remote_cache_notice("test", &many);
+        assert!(capped.contains("and 4 more"), "{capped}");
+    }
+
+    #[test]
+    fn mask_cache_hit_masks_replayed_stdout_and_stderr() {
+        let secret = "replay-cache-secret-112233";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("REPLAY_SECRET", secret),
+        ]);
+        let hit = lpm_task::cache::CacheHit {
+            meta: lpm_task::cache::CacheMeta {
+                version: lpm_task::cache::CACHE_ENTRY_FORMAT_VERSION,
+                command: "build".into(),
+                cache_key: "deadbeef".into(),
+                duration_ms: 5,
+                output_file_count: 0,
+                folders_without_env_project: Vec::new(),
+            },
+            stdout: format!("out={secret}"),
+            stderr: format!("err={secret}"),
+        };
+        let masked = mask_cache_hit(hit, Some(&patterns));
+        assert_eq!(masked.stdout, "out=[hidden:REPLAY_SECRET]");
+        assert_eq!(masked.stderr, "err=[hidden:REPLAY_SECRET]");
+    }
+
+    #[test]
+    fn keyed_values_and_overrides_identities_depend_on_hmac_key() {
+        let values = HashMap::from([("PIN".to_owned(), "1234".to_owned())]);
+        let plain = lpm_vault::ValuesIdentity::of(&values);
+        let key_a = [0x11u8; lpm_vault::protection_records::CACHE_HMAC_LEN];
+        let key_b = [0x22u8; lpm_vault::protection_records::CACHE_HMAC_LEN];
+        let keyed_a = lpm_vault::ValuesIdentity::of_keyed(&key_a, &values);
+        let keyed_b = lpm_vault::ValuesIdentity::of_keyed(&key_b, &values);
+        assert_ne!(plain, keyed_a);
+        assert_ne!(keyed_a, keyed_b);
+
+        let ov = lpm_vault::OverridesIdentity::of(b"override-bytes");
+        assert_ne!(ov, ov.keyed(&key_a));
+        assert_ne!(ov.keyed(&key_a), ov.keyed(&key_b));
     }
 }

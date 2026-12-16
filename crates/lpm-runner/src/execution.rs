@@ -192,8 +192,9 @@ impl ExecutionSignals {
         }
         let output = result?;
         let bounded_text = |bytes: &[u8]| {
+            let masked = lpm_common::secret_mask::mask_active_bytes(bytes);
             let limit = lpm_common::TASK_OUTPUT_CAPTURE_BYTES;
-            let mut text = String::from_utf8_lossy(bytes).into_owned();
+            let mut text = String::from_utf8_lossy(&masked).into_owned();
             if text.len() > limit {
                 let mut end = limit;
                 while !text.is_char_boundary(end) {

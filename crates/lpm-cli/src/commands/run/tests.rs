@@ -19,6 +19,26 @@ fn run_failure_detail_formats_as_slim_detail_row() {
 }
 
 #[test]
+fn run_failure_detail_masks_active_secrets_before_terminal_sanitizing() {
+    let patterns =
+        lpm_common::secret_mask::PatternSet::build(&[lpm_common::secret_mask::SecretInput::value(
+            "API_SECRET",
+            "secret\tvalue_for_detail",
+        )]);
+    let _guard = lpm_common::secret_mask::register_active_patterns(patterns);
+    let rendered = format_run_failure_detail(
+        "web",
+        "API_SECRET: invalid format, got \"secret\tvalue_for_detail\"",
+    );
+    let plain = console::strip_ansi_codes(&rendered).into_owned();
+    assert!(
+        plain.contains("[hidden:API_SECRET]"),
+        "format_run_failure_detail must mask secrets before sanitizing: {plain:?}"
+    );
+    assert!(!plain.contains("value_for_detail"));
+}
+
+#[test]
 fn failed_task_output_header_formats_as_slim_detail_row() {
     let plain = console::strip_ansi_codes(&format_failed_task_output_header("build")).into_owned();
 

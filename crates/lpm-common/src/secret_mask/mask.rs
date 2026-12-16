@@ -145,6 +145,9 @@ pub struct PatternSet {
     /// Bit `i` is set when no indexed pattern shares a 4+ byte prefix with
     /// `PUBLIC_URL_SCHEMES[i]` without starting with a full public URL scheme.
     public_scheme_safe: u16,
+    /// Per-process keyed digest of compiled patterns and masks for O(1)
+    /// content deduplication in the active-masking registry.
+    content_fingerprint: [u8; 32],
     stats: PatternBuildStats,
 }
 
@@ -305,6 +308,8 @@ impl PatternSet {
             truncated_secrets: built.truncated_secrets,
         };
 
+        let content_fingerprint = compute_pattern_content_fingerprint(&built);
+
         // `built.patterns` holds `Zeroizing<Vec<u8>>` entries, wiped on drop here.
         Arc::new(Self {
             nfa,
@@ -315,8 +320,16 @@ impl PatternSet {
             max_len,
             has_b64,
             public_scheme_safe,
+            content_fingerprint,
             stats,
         })
+    }
+
+    /// Process-local content fingerprint used to deduplicate identical compiled
+    /// pattern sets in the active registry.
+    #[inline]
+    pub(crate) fn content_fingerprint(&self) -> &[u8; 32] {
+        &self.content_fingerprint
     }
 
     #[inline]
@@ -3369,11 +3382,35 @@ fn emit_plain(
     }
 }
 
-/// One-shot masking over an arbitrary byte slice, fed in bounded chunks so
-/// peak heap stays low even on large inputs.
-pub fn mask_bytes(patterns: &Arc<PatternSet>, input: &[u8]) -> Vec<u8> {
-    if patterns.is_empty() || input.is_empty() {
-        return input.to_vec();
+impl PatternSet {
+    /// Zero-allocation exact fast-miss check for one-shot masking: returns
+    /// `true` only when `input` is guaranteed to pass through [`mask_bytes`]
+    /// byte-for-byte unchanged.
+    #[inline]
+    pub(crate) fn fast_miss(&self, input: &[u8]) -> bool {
+        if self.is_empty() || input.is_empty() {
+            return true;
+        }
+        if has_esc(input) || has_utf8_c1(input) || has_raw_c1(input) {
+            return false;
+        }
+        let mut state = OverlappingState::start();
+        self.nfa
+            .try_find_overlapping(&Input::new(input), &mut state)
+            .expect("standard NFA overlapping search");
+        if state.get_match().is_some() {
+            return false;
+        }
+        let tail_start = self.partial_start(input, 0);
+        input.len().saturating_sub(tail_start) < MIN_PATTERN_BYTES
+    }
+}
+
+/// One-shot masking over an arbitrary byte slice, borrowing with zero heap
+/// allocations when nothing matches.
+pub fn mask_bytes_cow<'a>(patterns: &Arc<PatternSet>, input: &'a [u8]) -> Cow<'a, [u8]> {
+    if patterns.fast_miss(input) {
+        return Cow::Borrowed(input);
     }
     let mut masker = Masker::with_capacity(
         Arc::clone(patterns),
@@ -3382,18 +3419,143 @@ pub fn mask_bytes(patterns: &Arc<PatternSet>, input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     masker.feed(input, &mut out);
     masker.finish(&mut out);
-    out
-}
-
-/// One-shot masking over a UTF-8 string, borrowing when nothing is masked.
-pub fn mask_str<'a>(patterns: &Arc<PatternSet>, input: &'a str) -> Cow<'a, str> {
-    if patterns.is_empty() || input.is_empty() {
-        return Cow::Borrowed(input);
-    }
-    let masked = mask_bytes(patterns, input.as_bytes());
-    if masked == input.as_bytes() {
+    if out.as_slice() == input {
         Cow::Borrowed(input)
     } else {
-        Cow::Owned(String::from_utf8_lossy(&masked).into_owned())
+        Cow::Owned(out)
+    }
+}
+
+/// One-shot masking over an arbitrary byte slice, fed in bounded chunks so
+/// peak heap stays low even on large inputs.
+pub fn mask_bytes(patterns: &Arc<PatternSet>, input: &[u8]) -> Vec<u8> {
+    mask_bytes_cow(patterns, input).into_owned()
+}
+
+/// One-shot masking over a UTF-8 string, borrowing with zero heap allocations
+/// when nothing is masked and transferring ownership without re-copying when
+/// the masked bytes are valid UTF-8.
+pub fn mask_str<'a>(patterns: &Arc<PatternSet>, input: &'a str) -> Cow<'a, str> {
+    match mask_bytes_cow(patterns, input.as_bytes()) {
+        Cow::Borrowed(_) => Cow::Borrowed(input),
+        Cow::Owned(masked) => Cow::Owned(
+            String::from_utf8(masked)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
+        ),
+    }
+}
+
+fn compute_pattern_content_fingerprint(built: &super::variants::BuiltPatterns) -> [u8; 32] {
+    use sha2::Digest as _;
+    use std::sync::LazyLock;
+
+    static PROCESS_SALT: LazyLock<[u8; 32]> = LazyLock::new(|| {
+        let mut salt = [0u8; 32];
+        let _ = getrandom::fill(&mut salt);
+        salt
+    });
+
+    let mask_of = |key: u32| -> &[u8] { built.masks.get(key as usize).map_or(&[], Vec::as_slice) };
+
+    let mut order: Vec<usize> = (0..built.patterns.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        built.patterns[a]
+            .as_slice()
+            .cmp(built.patterns[b].as_slice())
+            .then_with(|| mask_of(built.infos[a].key).cmp(mask_of(built.infos[b].key)))
+    });
+
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(*PROCESS_SALT);
+    hasher.update((order.len() as u64).to_le_bytes());
+
+    let mut target_order: Vec<usize> = Vec::new();
+    for idx in order {
+        let pattern = &built.patterns[idx];
+        let info = &built.infos[idx];
+        let mask = mask_of(info.key);
+        hasher.update((pattern.len() as u64).to_le_bytes());
+        hasher.update(pattern.as_slice());
+        hasher.update((mask.len() as u64).to_le_bytes());
+        hasher.update(mask);
+        hasher.update([
+            u8::from(info.has_direct_match),
+            u8::from(info.word_boundary),
+            info.b64_left,
+            info.b64_right,
+            info.b64_pad,
+            u8::from(info.b64_std),
+            u8::from(info.b64_url),
+            info.right_context,
+            u8::from(info.leaf),
+        ]);
+
+        let start = info.prefix_targets.start as usize;
+        let end = info.prefix_targets.end as usize;
+        let targets = &built.prefix_pool[start..end];
+        hasher.update((targets.len() as u64).to_le_bytes());
+        if !targets.is_empty() {
+            target_order.clear();
+            target_order.extend(0..targets.len());
+            target_order.sort_unstable_by(|&a, &b| {
+                targets[a]
+                    .full
+                    .as_slice()
+                    .cmp(targets[b].full.as_slice())
+                    .then_with(|| mask_of(targets[a].key).cmp(mask_of(targets[b].key)))
+            });
+            for t_idx in &target_order {
+                let target = &targets[*t_idx];
+                let t_mask = mask_of(target.key);
+                hasher.update((target.full.len() as u64).to_le_bytes());
+                hasher.update(target.full.as_slice());
+                hasher.update((t_mask.len() as u64).to_le_bytes());
+                hasher.update(t_mask);
+            }
+        }
+    }
+    hasher.finalize().into()
+}
+
+/// Returns `true` when `input` matches at least one pattern in `patterns`
+/// under the exact same rules (word boundaries, encodings, escapes) used by
+/// [`mask_bytes`].
+pub fn matches_any(patterns: &Arc<PatternSet>, input: &[u8]) -> bool {
+    matches!(mask_bytes_cow(patterns, input), Cow::Owned(_))
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn content_fingerprint_is_order_invariant_and_hashes_non_empty_prefix_pool() {
+        let secret_a = "AbCdEfGh1234567890XyZwVuTsRqPoNmAlpha11";
+        let secret_b = "AbCdEfGh1234567890XyZwVuTsRqPoNmBeta222";
+        let secret_c = "MnOpQrSt9876543210UvWxYzAbCdEfGhGamma33";
+
+        let set_ab = PatternSet::build(&[
+            SecretInput::value("KEY_A", secret_a),
+            SecretInput::value("KEY_C", secret_c),
+        ]);
+        let set_ba = PatternSet::build(&[
+            SecretInput::value("KEY_C", secret_c),
+            SecretInput::value("KEY_A", secret_a),
+        ]);
+        assert_eq!(set_ab.content_fingerprint(), set_ba.content_fingerprint());
+
+        // High-entropy values populate `prefix_pool`; verify two sets sharing
+        // the exact same prefix trigger with different tails have non-empty
+        // `prefix_pool` and distinct fingerprints.
+        let prefix_a = PatternSet::build(&[SecretInput::value("TOKEN", secret_a)]);
+        let prefix_b = PatternSet::build(&[SecretInput::value("TOKEN", secret_b)]);
+        assert!(
+            !prefix_a.prefix_pool.is_empty() && !prefix_b.prefix_pool.is_empty(),
+            "high-entropy secrets must exercise non-empty prefix_pool"
+        );
+        assert_ne!(
+            prefix_a.content_fingerprint(),
+            prefix_b.content_fingerprint()
+        );
     }
 }

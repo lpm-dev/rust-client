@@ -22,6 +22,8 @@ pub struct ReplayResult {
     pub duration_ms: u64,
     /// Response body from the local server.
     pub response_body: Vec<u8>,
+    /// Raw `Content-Encoding` header from the local server response, if any.
+    pub response_content_encoding: Option<String>,
 }
 
 /// Validate that a path is safe to use in a replay URL.
@@ -84,12 +86,18 @@ pub async fn replay_webhook(
     .map_err(|e| LpmError::Tunnel(format!("replay failed: {}", lpm_http::display_error(&e))))?;
 
     let status = resp.status().as_u16();
+    let response_content_encoding = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let body = read_capped_replay_body(resp).await?;
 
     Ok(ReplayResult {
         status,
         duration_ms: start.elapsed().as_millis() as u64,
         response_body: body,
+        response_content_encoding,
     })
 }
 
@@ -163,6 +171,7 @@ mod tests {
             status: 200,
             duration_ms: 42,
             response_body: b"ok".to_vec(),
+            response_content_encoding: None,
         };
         assert_eq!(result.status, 200);
         assert_eq!(result.duration_ms, 42);
@@ -192,6 +201,7 @@ mod tests {
             status: 500,
             duration_ms: 100,
             response_body: b"internal server error".to_vec(),
+            response_content_encoding: None,
         };
         assert_eq!(result.status, 500);
         assert!(result.status >= 400);

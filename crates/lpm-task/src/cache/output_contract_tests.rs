@@ -20,6 +20,7 @@ fn remote_artifact(path: &Path, entries: &[(&str, bool)]) {
         }
     }
     let meta = CacheMeta {
+        version: CACHE_ENTRY_FORMAT_VERSION,
         command: "build".into(),
         cache_key: "deadbeef".into(),
         duration_ms: 1,

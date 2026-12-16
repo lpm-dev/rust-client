@@ -29,10 +29,14 @@ impl LogBuffer {
     }
 
     pub fn push(&mut self, line: String) {
-        let clean = if line.chars().any(char::is_control) {
-            lpm_common::sanitize_terminal_inline(&line).into_owned()
+        let masked = lpm_common::secret_mask::mask_active_str(&line);
+        let clean = if masked.chars().any(char::is_control) {
+            lpm_common::sanitize_terminal_inline(&masked).into_owned()
         } else {
-            line
+            match masked {
+                std::borrow::Cow::Borrowed(_) => line,
+                std::borrow::Cow::Owned(owned) => owned,
+            }
         };
         let line_bytes = clean.capacity();
         if line_bytes > self.max_bytes {
@@ -229,5 +233,26 @@ mod tests {
         assert!(buf.retained_bytes() <= byte_limit);
         assert_eq!(buf.len(), byte_limit / line.len());
         assert_eq!(buf.dropped_lines(), 1_000 - buf.len() as u64);
+    }
+
+    #[test]
+    fn push_masks_active_secrets_even_across_ansi_escapes() {
+        let secret = "dashboard-log-secret-424242";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("DASH_SECRET", secret),
+        ]);
+        let _guard = lpm_common::secret_mask::register_active_patterns(patterns);
+
+        let mut buf = LogBuffer::new(10);
+        buf.push(format!(
+            "token=\x1b[31m{}\x1b[0m{}",
+            &secret[..10],
+            &secret[10..]
+        ));
+
+        assert_eq!(
+            buf.lines().collect::<Vec<_>>(),
+            vec!["token=[hidden:DASH_SECRET]"]
+        );
     }
 }

@@ -144,6 +144,7 @@ fn scripts_expecting_env_succeed_only_where_every_value_matches() {
             cwd: Path::new("."),
             path: &path,
             envs: &envs,
+            remove_envs: &[],
         })
         .unwrap()
         .success()
@@ -174,6 +175,7 @@ fn a_script_creating_a_file_creates_it_in_a_working_directory_with_shell_charact
         cwd: &cwd,
         path: &path,
         envs: &std::collections::HashMap::new(),
+        remove_envs: &[],
     })
     .unwrap();
 

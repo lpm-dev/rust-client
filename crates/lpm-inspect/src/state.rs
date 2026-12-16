@@ -154,6 +154,14 @@ struct Inner {
     /// the same-UID attacker on shared hosts (loopback bind alone is not
     /// enough on CI runners / dev containers).
     auth_token: String,
+    /// Optional explicit masking pattern set attached to this inspector
+    /// instance (in addition to globally active process masking patterns).
+    mask_patterns: SyncRwLock<Option<Arc<lpm_common::secret_mask::PatternSet>>>,
+    /// Lock-free fast-path gate indicating whether `mask_patterns` is `Some`.
+    has_explicit_mask_patterns: AtomicBool,
+    /// Fail-closed gate set when a protected project's masking patterns could
+    /// not be loaded: every captured/read payload is redacted to a placeholder.
+    fail_closed_masking: AtomicBool,
 }
 
 fn generate_auth_token() -> String {
@@ -165,6 +173,15 @@ fn generate_auth_token() -> String {
         hex.push_str(&format!("{b:02x}"));
     }
     hex
+}
+
+fn fail_closed_fingerprint_tag(raw_fingerprint: &str) -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher as _;
+    use std::sync::LazyLock;
+
+    static STATE: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    format!("{:016x}", STATE.hash_one(raw_fingerprint))
 }
 
 impl InspectorState {
@@ -205,6 +222,9 @@ impl InspectorState {
                 local_target: Arc::new(SyncRwLock::new(local_target)),
                 tunnel_url: SyncRwLock::new(None),
                 auth_token: generate_auth_token(),
+                mask_patterns: SyncRwLock::new(None),
+                has_explicit_mask_patterns: AtomicBool::new(false),
+                fail_closed_masking: AtomicBool::new(false),
             }),
         }
     }
@@ -270,6 +290,9 @@ impl InspectorState {
                 local_target: Arc::new(SyncRwLock::new(local_target)),
                 tunnel_url: SyncRwLock::new(None),
                 auth_token: generate_auth_token(),
+                mask_patterns: SyncRwLock::new(None),
+                has_explicit_mask_patterns: AtomicBool::new(false),
+                fail_closed_masking: AtomicBool::new(false),
             }),
         }
     }
@@ -279,13 +302,252 @@ impl InspectorState {
         &self.inner.auth_token
     }
 
+    /// Attaches an explicit masking pattern set to this inspector instance.
+    /// Clears fail-closed mode only when a non-empty pattern set is installed
+    /// so passing `None` cannot silently reopen a fail-closed inspector.
+    pub fn set_mask_patterns(&self, patterns: Option<Arc<lpm_common::secret_mask::PatternSet>>) {
+        let has_patterns = patterns.as_ref().is_some_and(|p| !p.is_empty());
+        *self
+            .inner
+            .mask_patterns
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = patterns;
+        self.inner
+            .has_explicit_mask_patterns
+            .store(has_patterns, Ordering::Release);
+        if has_patterns {
+            self.inner
+                .fail_closed_masking
+                .store(false, Ordering::Release);
+        }
+    }
+
+    /// Enables fail-closed masking when a protected project's patterns could
+    /// not be loaded; all captured and read payloads are redacted.
+    pub fn set_fail_closed_masking(&self) {
+        self.inner
+            .fail_closed_masking
+            .store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_fail_closed_masking(&self) -> bool {
+        self.inner.fail_closed_masking.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn has_masking_active(&self) -> bool {
+        self.inner.fail_closed_masking.load(Ordering::Acquire)
+            || self
+                .inner
+                .has_explicit_mask_patterns
+                .load(Ordering::Acquire)
+            || lpm_common::secret_mask::has_active_patterns()
+    }
+
+    pub(crate) fn current_mask_patterns(&self) -> Option<Arc<lpm_common::secret_mask::PatternSet>> {
+        if !self
+            .inner
+            .has_explicit_mask_patterns
+            .load(Ordering::Acquire)
+        {
+            return None;
+        }
+        self.inner
+            .mask_patterns
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Masks `webhook` synchronously using this inspector's attached patterns
+    /// and any globally active patterns (decompressing HTTP bodies under a cap
+    /// before masking). Returns the original `Arc` untouched when no masking
+    /// applies.
+    pub fn mask_webhook(&self, webhook: Arc<CapturedWebhook>) -> Arc<CapturedWebhook> {
+        if !self.has_masking_active() {
+            return webhook;
+        }
+        if self.is_fail_closed_masking() {
+            return Arc::new(crate::mask::redact_webhook_fail_closed(&webhook));
+        }
+        let extra = self.current_mask_patterns();
+        match crate::mask::mask_captured_webhook(&webhook, extra.as_ref()) {
+            Some(masked) => Arc::new(masked),
+            None => webhook,
+        }
+    }
+
+    /// Async masking wrapper that offloads compressed HTTP body decompression
+    /// to Tokio's blocking pool so async worker threads are never starved.
+    pub async fn mask_webhook_async(&self, webhook: Arc<CapturedWebhook>) -> Arc<CapturedWebhook> {
+        if !self.has_masking_active() {
+            return webhook;
+        }
+        if self.is_fail_closed_masking() {
+            return Arc::new(crate::mask::redact_webhook_fail_closed(&webhook));
+        }
+        let extra = self.current_mask_patterns();
+        if crate::mask::webhook_needs_decompression(&webhook) {
+            let webhook_for_blocking = Arc::clone(&webhook);
+            match tokio::task::spawn_blocking(move || {
+                crate::mask::mask_captured_webhook(&webhook_for_blocking, extra.as_ref())
+            })
+            .await
+            {
+                Ok(Some(masked)) => Arc::new(masked),
+                Ok(None) => webhook,
+                Err(_) => Arc::new(crate::mask::redact_webhook_fail_closed(&webhook)),
+            }
+        } else {
+            match crate::mask::mask_captured_webhook(&webhook, extra.as_ref()) {
+                Some(masked) => Arc::new(masked),
+                None => webhook,
+            }
+        }
+    }
+
+    async fn mask_owned_webhook(&self, webhook: CapturedWebhook) -> CapturedWebhook {
+        if !self.has_masking_active() {
+            return webhook;
+        }
+        if self.is_fail_closed_masking() {
+            return crate::mask::redact_webhook_fail_closed(&webhook);
+        }
+        let extra = self.current_mask_patterns();
+        if crate::mask::webhook_needs_decompression(&webhook) {
+            let shared = Arc::new(webhook);
+            let for_blocking = Arc::clone(&shared);
+            match tokio::task::spawn_blocking(move || {
+                crate::mask::mask_captured_webhook(&for_blocking, extra.as_ref())
+            })
+            .await
+            {
+                Ok(Some(masked)) => masked,
+                Ok(None) => Arc::try_unwrap(shared).unwrap_or_else(|arc| (*arc).clone()),
+                Err(_) => crate::mask::redact_webhook_fail_closed(&shared),
+            }
+        } else {
+            match crate::mask::mask_captured_webhook(&webhook, extra.as_ref()) {
+                Some(masked) => masked,
+                None => webhook,
+            }
+        }
+    }
+
+    pub(crate) fn mask_request_summaries(
+        &self,
+        mut summaries: Vec<crate::api::RequestSummary>,
+    ) -> Vec<crate::api::RequestSummary> {
+        if !self.has_masking_active() || summaries.is_empty() {
+            return summaries;
+        }
+        if self.is_fail_closed_masking() {
+            for summary in &mut summaries {
+                summary.path = crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned();
+                summary.summary = crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned();
+            }
+            return summaries;
+        }
+        let extra = self.current_mask_patterns();
+        let sets = lpm_common::secret_mask::collect_effective_pattern_sets(extra.as_ref());
+        if sets.is_empty() {
+            return summaries;
+        }
+        for summary in &mut summaries {
+            if let std::borrow::Cow::Owned(masked) =
+                lpm_common::secret_mask::apply_pattern_sets_str(&sets, &summary.path)
+            {
+                summary.path = masked;
+            }
+            if let std::borrow::Cow::Owned(masked) =
+                lpm_common::secret_mask::apply_pattern_sets_str(&sets, &summary.summary)
+            {
+                summary.summary = masked;
+            }
+        }
+        summaries
+    }
+
+    fn mask_failure_pattern(
+        &self,
+        mut pattern: crate::failure::FailurePattern,
+    ) -> crate::failure::FailurePattern {
+        if !self.has_masking_active() {
+            return pattern;
+        }
+        if self.is_fail_closed_masking() {
+            let tag = fail_closed_fingerprint_tag(&pattern.fingerprint);
+            pattern.fingerprint = format!(
+                "{}:{}:{tag}",
+                pattern.status,
+                crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER
+            );
+            pattern.paths = vec![crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned()];
+            if let Some(extract) = &mut pattern.error_extract {
+                extract.message = crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned();
+                extract.error_type = extract
+                    .error_type
+                    .as_ref()
+                    .map(|_| crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned());
+                extract.stack_trace = extract
+                    .stack_trace
+                    .as_ref()
+                    .map(|_| vec![crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned()]);
+            }
+            return pattern;
+        }
+        let extra = self.current_mask_patterns();
+        let sets = lpm_common::secret_mask::collect_effective_pattern_sets(extra.as_ref());
+        if sets.is_empty() {
+            return pattern;
+        }
+        if let std::borrow::Cow::Owned(masked) =
+            lpm_common::secret_mask::apply_pattern_sets_str(&sets, &pattern.fingerprint)
+        {
+            pattern.fingerprint = masked;
+        }
+        for path in &mut pattern.paths {
+            if let std::borrow::Cow::Owned(masked) =
+                lpm_common::secret_mask::apply_pattern_sets_str(&sets, path)
+            {
+                *path = masked;
+            }
+        }
+        if let Some(extract) = &mut pattern.error_extract {
+            if let std::borrow::Cow::Owned(masked) =
+                lpm_common::secret_mask::apply_pattern_sets_str(&sets, &extract.message)
+            {
+                extract.message = masked;
+            }
+            if let Some(error_type) = &mut extract.error_type
+                && let std::borrow::Cow::Owned(masked) =
+                    lpm_common::secret_mask::apply_pattern_sets_str(&sets, error_type)
+            {
+                *error_type = masked;
+            }
+            if let Some(lines) = &mut extract.stack_trace {
+                for line in lines {
+                    if let std::borrow::Cow::Owned(masked) =
+                        lpm_common::secret_mask::apply_pattern_sets_str(&sets, line)
+                    {
+                        *line = masked;
+                    }
+                }
+            }
+        }
+        pattern
+    }
+
     /// Push a captured request into the buffer, broadcast to SSE, and persist to SQLite.
     pub async fn push(&self, webhook: CapturedWebhook) {
         self.push_shared(Arc::new(webhook)).await;
     }
 
     /// Push an already shared request without copying its headers and bodies.
-    pub async fn push_shared(&self, webhook: Arc<CapturedWebhook>) {
+    /// Returns the masked `Arc<CapturedWebhook>` that was stored and broadcast.
+    pub async fn push_shared(&self, webhook: Arc<CapturedWebhook>) -> Arc<CapturedWebhook> {
+        let webhook = self.mask_webhook_async(webhook).await;
         let _gate = self.inner.session_mutation_gate.read().await;
         let session_id = self
             .inner
@@ -299,7 +561,8 @@ impl InspectorState {
             db.insert_shared_request(Arc::clone(&webhook), session_id.clone());
         }
 
-        self.publish_capture(webhook, session_id).await;
+        self.publish_capture(Arc::clone(&webhook), session_id).await;
+        webhook
     }
 
     async fn publish_capture(&self, webhook: Arc<CapturedWebhook>, session_id: Option<String>) {
@@ -317,19 +580,36 @@ impl InspectorState {
         buf.push_shared(webhook);
     }
 
-    /// Consume a tunnel capture and confirm durable storage when acknowledgment requires it.
-    pub async fn push_captured(&self, captured: lpm_tunnel::client::CapturedWebhookEvent) {
+    /// Consume a tunnel capture, mask it once, confirm durable storage when
+    /// acknowledgment requires it, and return the masked `Arc<CapturedWebhook>`
+    /// so callers can forward/display it without re-decompressing or re-masking.
+    pub async fn push_captured(
+        &self,
+        captured: lpm_tunnel::client::CapturedWebhookEvent,
+    ) -> Arc<CapturedWebhook> {
         if !captured.requires_persistence() {
-            self.push_shared(Arc::clone(&captured.webhook)).await;
-            return;
+            return self.push_shared(Arc::clone(&captured.webhook)).await;
         }
+        let masked = self.mask_webhook_async(Arc::clone(&captured.webhook)).await;
         let result = self
-            .push_durable_with_hook(Arc::clone(&captured.webhook), async {})
+            .push_durable_already_masked_with_hook(Arc::clone(&masked), async {})
             .await;
         captured.complete_persistence(result);
+        masked
     }
 
+    #[cfg(test)]
     async fn push_durable_with_hook(
+        &self,
+        webhook: Arc<CapturedWebhook>,
+        after_durable_insert: impl std::future::Future<Output = ()>,
+    ) -> Result<(), String> {
+        let webhook = self.mask_webhook_async(webhook).await;
+        self.push_durable_already_masked_with_hook(webhook, after_durable_insert)
+            .await
+    }
+
+    async fn push_durable_already_masked_with_hook(
         &self,
         webhook: Arc<CapturedWebhook>,
         after_durable_insert: impl std::future::Future<Output = ()>,
@@ -380,14 +660,40 @@ impl InspectorState {
 
     /// Get all requests currently in the buffer (oldest first).
     pub async fn get_all(&self) -> Vec<CapturedWebhook> {
-        let buf = self.inner.buffer.read().await;
-        buf.iter().cloned().collect()
+        if self.is_fail_closed_masking() {
+            let buf = self.inner.buffer.read().await;
+            return buf
+                .iter()
+                .map(crate::mask::redact_webhook_fail_closed)
+                .collect();
+        }
+        let items: Vec<CapturedWebhook> = {
+            let buf = self.inner.buffer.read().await;
+            buf.iter().cloned().collect()
+        };
+        if !self.has_masking_active() {
+            return items;
+        }
+        let mut masked = Vec::with_capacity(items.len());
+        for item in items {
+            masked.push(self.mask_owned_webhook(item).await);
+        }
+        masked
     }
 
     /// Get a single request by ID.
     pub async fn get_by_id(&self, id: &str) -> Option<CapturedWebhook> {
-        let buf = self.inner.buffer.read().await;
-        buf.find_by_id(id).cloned()
+        if self.is_fail_closed_masking() {
+            let buf = self.inner.buffer.read().await;
+            return buf
+                .find_by_id(id)
+                .map(crate::mask::redact_webhook_fail_closed);
+        }
+        let item = {
+            let buf = self.inner.buffer.read().await;
+            buf.find_by_id(id).cloned()
+        }?;
+        Some(self.mask_owned_webhook(item).await)
     }
 
     /// Get a request from SQLite, falling back only to the pending live buffer.
@@ -398,7 +704,7 @@ impl InspectorState {
         if let Some(ref db) = self.inner.db
             && let Some(webhook) = db.get_webhook(id).await?
         {
-            return Ok(Some(webhook));
+            return Ok(Some(self.mask_owned_webhook(webhook).await));
         }
         Ok(self.get_by_id(id).await)
     }
@@ -406,7 +712,15 @@ impl InspectorState {
     /// Get persisted requests newest first, or the live buffer when persistence is disabled.
     pub async fn get_all_persisted(&self) -> Result<Vec<CapturedWebhook>, rusqlite::Error> {
         if let Some(ref db) = self.inner.db {
-            return db.list_webhooks(DEFAULT_BUFFER_CAPACITY, 0).await;
+            let items = db.list_webhooks(DEFAULT_BUFFER_CAPACITY, 0).await?;
+            if !self.has_masking_active() {
+                return Ok(items);
+            }
+            let mut masked = Vec::with_capacity(items.len());
+            for item in items {
+                masked.push(self.mask_owned_webhook(item).await);
+            }
+            return Ok(masked);
         }
         let mut requests = self.get_all().await;
         requests.reverse();
@@ -418,20 +732,30 @@ impl InspectorState {
     pub async fn detect_failure_patterns_persisted(
         &self,
     ) -> Result<Vec<crate::failure::FailurePattern>, rusqlite::Error> {
-        if let Some(ref db) = self.inner.db {
-            return db.detect_failure_patterns(DEFAULT_BUFFER_CAPACITY).await;
+        let patterns = if let Some(ref db) = self.inner.db {
+            db.detect_failure_patterns(DEFAULT_BUFFER_CAPACITY).await?
+        } else {
+            let buf = self.inner.buffer.read().await;
+            let mut failed: Vec<&CapturedWebhook> =
+                buf.iter().filter(|w| w.response_status >= 400).collect();
+            // Match SQLite's `ORDER BY timestamp DESC, id DESC` so persisted and
+            // live paths pick the exact same representative on equal timestamps.
+            failed.sort_unstable_by(|a, b| {
+                b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id))
+            });
+            let mut accumulator = crate::failure::PatternAccumulator::new();
+            for webhook in failed {
+                accumulator.push(webhook);
+            }
+            accumulator.finish()
+        };
+        if !self.has_masking_active() {
+            return Ok(patterns);
         }
-        let buf = self.inner.buffer.read().await;
-        let mut failed: Vec<&CapturedWebhook> =
-            buf.iter().filter(|w| w.response_status >= 400).collect();
-        // Match SQLite's `ORDER BY timestamp DESC, id DESC` so persisted and
-        // live paths pick the exact same representative on equal timestamps.
-        failed.sort_unstable_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
-        let mut accumulator = crate::failure::PatternAccumulator::new();
-        for webhook in failed {
-            accumulator.push(webhook);
-        }
-        Ok(accumulator.finish())
+        Ok(patterns
+            .into_iter()
+            .map(|pattern| self.mask_failure_pattern(pattern))
+            .collect())
     }
 
     /// Get the number of requests in the buffer.
@@ -505,29 +829,82 @@ impl InspectorState {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = local_target;
     }
 
-    /// Push a WebSocket event into the buffer and broadcast to SSE subscribers.
-    pub async fn push_ws_event(&self, event: WsEvent) {
-        let event = Arc::new(event);
+    /// Push a WebSocket event into the buffer and broadcast to SSE subscribers,
+    /// returning the masked event so callers can display it without re-masking.
+    pub async fn push_ws_event(&self, event: WsEvent) -> Arc<WsEvent> {
+        let event = if self.is_fail_closed_masking() {
+            Arc::new(crate::mask::redact_ws_event_fail_closed(&event))
+        } else if self.has_masking_active() {
+            let extra = self.current_mask_patterns();
+            Arc::new(crate::mask::mask_ws_event(event, extra.as_ref()))
+        } else {
+            Arc::new(event)
+        };
         let mut buf = self.inner.ws_events.write().await;
         if buf.push(Arc::clone(&event)) {
-            let _ = self.inner.ws_sse_tx.send(event);
+            let _ = self.inner.ws_sse_tx.send(Arc::clone(&event));
         }
+        event
+    }
+
+    fn mask_ws_events_for_read(&self, events: Vec<Arc<WsEvent>>) -> Vec<WsEvent> {
+        if self.is_fail_closed_masking() {
+            return events
+                .iter()
+                .map(|event| crate::mask::redact_ws_event_fail_closed(event))
+                .collect();
+        }
+        if !self.has_masking_active() {
+            return events.into_iter().map(|e| (*e).clone()).collect();
+        }
+        let extra = self.current_mask_patterns();
+        let sets = lpm_common::secret_mask::collect_effective_pattern_sets(extra.as_ref());
+        if sets.is_empty() {
+            return events.into_iter().map(|e| (*e).clone()).collect();
+        }
+        events
+            .into_iter()
+            .map(|event| crate::mask::mask_ws_event_with_sets((*event).clone(), &sets))
+            .collect()
     }
 
     /// Get all WS events (oldest first).
     pub async fn get_ws_events(&self) -> Vec<WsEvent> {
-        let buf = self.inner.ws_events.read().await;
-        buf.events.iter().map(|event| (**event).clone()).collect()
+        if self.is_fail_closed_masking() {
+            let buf = self.inner.ws_events.read().await;
+            return buf
+                .events
+                .iter()
+                .map(|event| crate::mask::redact_ws_event_fail_closed(event))
+                .collect();
+        }
+        let snapshot: Vec<Arc<WsEvent>> = {
+            let buf = self.inner.ws_events.read().await;
+            buf.events.iter().cloned().collect()
+        };
+        self.mask_ws_events_for_read(snapshot)
     }
 
     /// Get WS events for a specific connection.
     pub async fn get_ws_connection_events(&self, connection_id: &str) -> Vec<WsEvent> {
-        let buf = self.inner.ws_events.read().await;
-        buf.events
-            .iter()
-            .filter(|e| e.connection_id() == connection_id)
-            .map(|event| (**event).clone())
-            .collect()
+        if self.is_fail_closed_masking() {
+            let buf = self.inner.ws_events.read().await;
+            return buf
+                .events
+                .iter()
+                .filter(|e| e.connection_id() == connection_id)
+                .map(|event| crate::mask::redact_ws_event_fail_closed(event))
+                .collect();
+        }
+        let snapshot: Vec<Arc<WsEvent>> = {
+            let buf = self.inner.ws_events.read().await;
+            buf.events
+                .iter()
+                .filter(|e| e.connection_id() == connection_id)
+                .cloned()
+                .collect()
+        };
+        self.mask_ws_events_for_read(snapshot)
     }
 
     /// Aggregate WebSocket connection summaries without cloning buffered frame payloads.
@@ -557,7 +934,16 @@ impl InspectorState {
 
             match event.as_ref() {
                 WsEvent::Connected { url, timestamp, .. } => {
-                    entry.url.clone_from(url);
+                    if self.is_fail_closed_masking() {
+                        entry.url = crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER.to_owned();
+                    } else if self.has_masking_active() {
+                        let extra = self.current_mask_patterns();
+                        entry.url =
+                            lpm_common::secret_mask::mask_str_with_active(extra.as_ref(), url)
+                                .into_owned();
+                    } else {
+                        entry.url.clone_from(url);
+                    }
                     entry.started_at.clone_from(timestamp);
                 }
                 WsEvent::Frame {
@@ -1812,5 +2198,38 @@ mod inspector_state_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn attached_mask_patterns_mask_captures_after_global_guard_drops() {
+        let secret = "inspector-attached-secret-445566";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("INSPECT_SECRET", secret),
+        ]);
+        let project = tempfile::tempdir().unwrap();
+        let db = InspectorDb::open(project.path()).unwrap();
+        let state = InspectorState::with_db(3000, db);
+        state
+            .start_session_immediate("s-mask".to_string(), None, 3000, None)
+            .unwrap();
+
+        state.set_mask_patterns(Some(patterns));
+
+        // Push a capture with NO global ActiveMaskGuard active (simulating
+        // early startup or post-orchestrator shutdown drain).
+        let mut cap = webhook("cap-after-drop");
+        cap.path = format!("/hook?token={secret}");
+        cap.request_body = format!("payload={secret}").into_bytes();
+        let masked = state.push_shared(Arc::new(cap)).await;
+        assert_eq!(masked.path, "/hook?token=[hidden:INSPECT_SECRET]");
+        assert_eq!(masked.request_body, b"payload=[hidden:INSPECT_SECRET]");
+
+        let stored = state
+            .get_by_id_persisted("cap-after-drop")
+            .await
+            .unwrap()
+            .expect("persisted capture");
+        assert_eq!(stored.path, "/hook?token=[hidden:INSPECT_SECRET]");
+        assert_eq!(stored.request_body, b"payload=[hidden:INSPECT_SECRET]");
     }
 }

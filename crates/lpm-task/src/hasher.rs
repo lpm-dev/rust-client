@@ -234,7 +234,7 @@ pub fn compute_cache_key_snapshot_with_workspace_contract(
 /// earlier entry may hold what a nested `lpm` read of another project with
 /// personal overrides, which it didn't track, or name no folder an `lpm`
 /// found no env project for, which this version checks still has none.
-const KEY_VERSION: &[u8] = b"cache-v11";
+const KEY_VERSION: &[u8] = b"cache-v12";
 
 #[expect(
     clippy::too_many_arguments,
@@ -1555,14 +1555,17 @@ mod tests {
         let key = compute_cache_key(dir.path(), "build", &[], &[], &[], &HashMap::new(), "{}");
         assert_eq!(
             key,
+            "2ea1b10cbe082f400dd1cc96e9c6610555dc8f9a380cd314c80756598b008df0"
+        );
+        // The keys earlier cache versions (v11, v10, v9) computed for the same empty project.
+        assert_ne!(
+            key,
             "f9735f972ca3fb081554d3b48cdcc7893a07252f898bc5988278eba4693aa7d2"
         );
-        // The key a build whose entries used gzip archives (cache-v10) computed for it.
         assert_ne!(
             key,
             "d3b2a1bcebe04b9fc98188966738004448d07cd1471580d4d485082fb64e8a45"
         );
-        // The key a build whose entries named no folder computed for it.
         assert_ne!(
             key,
             "644dbb1b52adeaa6a6f22218b14ccbed4969320c94331be368d7cfaac9010183"

@@ -433,6 +433,16 @@ impl<'directory> FileCompanion<'directory> {
         })
     }
 
+    fn entry_exists(&self, account: &CompanionAccount) -> Result<bool, String> {
+        let Some(folder) = self
+            .vaults
+            .open_existing_directory_readonly(&companion_folder_name(account.vault_id()))?
+        else {
+            return Ok(false);
+        };
+        folder.entry_exists(&entry_name(account))
+    }
+
     fn data_key(&self) -> Result<[u8; 32], String> {
         super::load_data_key_with_store_unlocked(self.directory, &super::KeyringNativeDataKeyStore)
             .map(|key| key.bytes)
@@ -1111,6 +1121,106 @@ pub(crate) struct RunRead {
     pub(crate) vaults: VaultStorageDirectory,
     gate: ProjectGate,
     record: RecordBytes,
+    protection_record: Option<Checked>,
+    has_brokered_credentials: bool,
+}
+
+/// Checks only the open companion marker in file storage read-only without
+/// creating directories, acquiring locks, reading project values, or prompting
+/// for approval. Reports a pending journal as `Damaged` so an interrupted
+/// enable-protection transaction never reads as unprotected.
+pub(crate) fn read_marker_protection_readonly(vault_id: &str) -> crate::ProjectMarkerProtection {
+    let directory = match VaultStorageDirectory::open_existing_lpm_readonly() {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return crate::ProjectMarkerProtection::Unprotected,
+        Err(error) => return crate::ProjectMarkerProtection::Damaged(error),
+    };
+    read_marker_protection_unlocked(&directory, vault_id)
+}
+
+/// Checks only the open companion marker in file storage inside `directory`
+/// without creating directories, reading project values, or prompting for
+/// approval.
+pub(crate) fn read_marker_protection_unlocked(
+    directory: &VaultStorageDirectory,
+    vault_id: &str,
+) -> crate::ProjectMarkerProtection {
+    let vaults = match directory.open_existing_directory_readonly(VAULTS_FOLDER) {
+        Ok(Some(vaults)) => vaults,
+        Ok(None) => return crate::ProjectMarkerProtection::Unprotected,
+        Err(error) => return crate::ProjectMarkerProtection::Damaged(error),
+    };
+    match vaults.entry_exists(&journal_name(vault_id)) {
+        Ok(true) => {
+            return crate::ProjectMarkerProtection::Damaged(
+                "companion storage has an unfinished transaction".to_owned(),
+            );
+        }
+        Ok(false) => {}
+        Err(error) => return crate::ProjectMarkerProtection::Damaged(error),
+    }
+    let folder = match vaults.open_existing_directory_readonly(&companion_folder_name(vault_id)) {
+        Ok(Some(folder)) => folder,
+        Ok(None) => return crate::ProjectMarkerProtection::Unprotected,
+        Err(error) => return crate::ProjectMarkerProtection::Damaged(error),
+    };
+    let marker_acct = crate::companion::account::CompanionAccount::Marker {
+        vault_id: vault_id.to_owned(),
+    };
+    let sealed = match folder.read_regular_file_readonly_capped(
+        &entry_name(&marker_acct),
+        "companion marker",
+        MAX_SEALED_ENTRY_BYTES,
+    ) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return crate::ProjectMarkerProtection::Unprotected,
+        Err(error) => return crate::ProjectMarkerProtection::Damaged(error),
+    };
+    let key = match super::load_data_key_readonly_no_cache(directory) {
+        Ok(Some(key)) => key,
+        Ok(None) => {
+            return crate::ProjectMarkerProtection::Damaged(
+                "companion marker exists without a readable vault data key".to_owned(),
+            );
+        }
+        Err(error) => return crate::ProjectMarkerProtection::Damaged(error),
+    };
+    match open(&key, &marker_acct, sealed) {
+        Ok(bytes) => match crate::companion::marker::Marker::parse(vault_id, &bytes) {
+            Ok(marker) => {
+                if crate::companion::protection::is_protected_marker(Some(&marker)) {
+                    crate::ProjectMarkerProtection::Protected
+                } else {
+                    crate::ProjectMarkerProtection::Unprotected
+                }
+            }
+            Err(error) => crate::ProjectMarkerProtection::Damaged(error.to_string()),
+        },
+        Err(error) => crate::ProjectMarkerProtection::Damaged(error),
+    }
+}
+
+fn detect_file_brokered_credentials(
+    companion: &FileCompanion<'_>,
+    marker: Option<&crate::companion::marker::Marker>,
+    vault_id: &str,
+) -> bool {
+    let marker_declares_brokered = marker.is_some_and(|marker| {
+        marker
+            .feature(crate::companion::protection::PROTECTION_FEATURE)
+            .is_some_and(|entry| {
+                entry
+                    .kinds
+                    .iter()
+                    .any(|kind| kind == crate::companion::protection::BROKERED_KIND)
+            })
+    });
+    if !marker_declares_brokered {
+        return false;
+    }
+    companion
+        .entry_exists(&crate::companion::protection::brokered_account(vault_id))
+        .unwrap_or(true)
 }
 
 pub(crate) fn read_for_run_unlocked(
@@ -1124,15 +1234,49 @@ pub(crate) fn read_for_run_unlocked(
         Some(_) => read_overrides_record(&mut companion, vault_id)?,
         None => None,
     };
+    // Keep unprotected runs at zero added companion reads. For protected
+    // projects whose marker lists the `brokered` kind, check entry existence
+    // without decrypting (fail-closed on storage error).
+    let protection_record = if values.is_some()
+        && crate::companion::protection::is_protected_marker(gate.marker())
+    {
+        Some(companion.read_checked(&crate::companion::protection::protection_account(vault_id))?)
+    } else {
+        None
+    };
+    let has_brokered_credentials =
+        detect_file_brokered_credentials(&companion, gate.marker(), vault_id);
     Ok(RunRead {
         values,
         vaults: companion.vaults,
         gate,
         record,
+        protection_record,
+        has_brokered_credentials,
     })
 }
 
 impl RunRead {
+    pub(crate) fn effective_protection(&self, vault_id: &str) -> crate::EffectiveProtection {
+        if !crate::companion::protection::is_protected_marker(self.gate.marker()) {
+            return crate::EffectiveProtection::Unprotected;
+        }
+        match self.protection_record.as_ref() {
+            Some(Checked::Present(bytes)) => {
+                crate::companion::protection::evaluate(vault_id, &self.gate, Some(bytes.as_slice()))
+            }
+            Some(Checked::Unreadable(reason)) => crate::EffectiveProtection::FailClosed {
+                reason: reason.clone(),
+            },
+            Some(Checked::Absent) | None => {
+                crate::companion::protection::evaluate(vault_id, &self.gate, None)
+            }
+        }
+    }
+
+    pub(crate) fn has_brokered_credentials(&self) -> bool {
+        self.has_brokered_credentials
+    }
     /// What identifies the project's overrides in every environment, when
     /// they apply: there are values, and a record beside them.
     pub(crate) fn overrides_identity(&self) -> Option<crate::OverridesIdentity> {
@@ -1184,8 +1328,9 @@ pub(crate) fn read_all_overrides_unlocked(
     vault_id: &str,
 ) -> Result<crate::overrides::AllOverrides, String> {
     let Some((gate, record)) = read_overrides_record_unlocked(directory, vault_id)? else {
-        return Ok((std::collections::BTreeMap::new(), None));
+        return Ok((std::collections::BTreeMap::new(), None, false));
     };
+    let is_protected = crate::companion::protection::is_protected_marker(gate.marker());
     let overrides = crate::companion::overrides::evaluate_all(
         &gate,
         vault_id,
@@ -1195,6 +1340,7 @@ pub(crate) fn read_all_overrides_unlocked(
     Ok((
         overrides,
         record.map(|record| crate::OverridesIdentity::of(&record)),
+        is_protected,
     ))
 }
 
@@ -1263,7 +1409,7 @@ pub(crate) fn write_values_following_unlocked(
     // them, before the new ones are built; the plain text goes once it's
     // encrypted.
     crate::history::scope::observe_before(recording, || {
-        super::read_environments_with_digest(directory, vault_id).map(|(before, _)| before)
+        super::read_environments_with_digest(directory, vault_id).map(|(before, _, _)| before)
     });
     let encrypted = {
         let json = crate::selected_environment::serialize(environments)?;

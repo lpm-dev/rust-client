@@ -110,10 +110,39 @@ const SIGNATURE_HEADERS: &[&str] = &[
 ];
 
 /// Replay a single captured request with optional modifications.
+///
+/// Note: in protected projects, captured request bodies stored with masked
+/// placeholders (such as `[hidden:KEY]`) are replayed with those placeholders
+/// unless overridden in `options`. Live local responses are also masked against
+/// active patterns before returning.
 pub async fn replay_with_options(
     webhook: &CapturedWebhook,
     options: &ReplayOptions,
     default_target: &lpm_common::LocalTarget,
+) -> Result<ReplayStudioResult, LpmError> {
+    replay_with_options_and_policy(webhook, options, default_target, None, false).await
+}
+
+/// Like [`replay_with_options`], also masking live local response bodies with
+/// `extra_patterns` (the inspector's attached pattern set) in addition to
+/// globally active patterns.
+pub async fn replay_with_options_and_patterns(
+    webhook: &CapturedWebhook,
+    options: &ReplayOptions,
+    default_target: &lpm_common::LocalTarget,
+    extra_patterns: Option<&std::sync::Arc<lpm_common::secret_mask::PatternSet>>,
+) -> Result<ReplayStudioResult, LpmError> {
+    replay_with_options_and_policy(webhook, options, default_target, extra_patterns, false).await
+}
+
+/// Like [`replay_with_options_and_patterns`], honoring `fail_closed` when
+/// inspector masking patterns could not be loaded.
+pub async fn replay_with_options_and_policy(
+    webhook: &CapturedWebhook,
+    options: &ReplayOptions,
+    default_target: &lpm_common::LocalTarget,
+    extra_patterns: Option<&std::sync::Arc<lpm_common::secret_mask::PatternSet>>,
+    fail_closed: bool,
 ) -> Result<ReplayStudioResult, LpmError> {
     let target = replay_target(default_target, options.port)?;
 
@@ -121,9 +150,38 @@ pub async fn replay_with_options(
     let client = replay_http_client()?;
 
     let result = lpm_tunnel::webhook_replay::replay_webhook(client, &modified, &target).await?;
+    let masking_active = extra_patterns.is_some_and(|p| !p.is_empty())
+        || lpm_common::secret_mask::has_active_patterns();
+    let masked_response_body =
+        if result.response_content_encoding.is_some() && !fail_closed && masking_active {
+            let body = result.response_body;
+            let encoding = result.response_content_encoding;
+            let extra_owned = extra_patterns.cloned();
+            tokio::task::spawn_blocking(move || {
+                crate::mask::mask_replay_response_body(
+                    body,
+                    encoding.as_deref(),
+                    extra_owned.as_ref(),
+                    false,
+                )
+            })
+            .await
+            .unwrap_or_else(|_| {
+                crate::mask::FAIL_CLOSED_CAPTURE_PLACEHOLDER
+                    .as_bytes()
+                    .to_vec()
+            })
+        } else {
+            crate::mask::mask_replay_response_body(
+                result.response_body,
+                result.response_content_encoding.as_deref(),
+                extra_patterns,
+                fail_closed,
+            )
+        };
 
-    // Diff the original and new response bodies
-    let response_diff = diff_response_bodies(&webhook.response_body, &result.response_body);
+    // Diff the original and new (masked) response bodies
+    let response_diff = diff_response_bodies(&webhook.response_body, &masked_response_body);
     let response_diff_summary = diff::diff_summary(&response_diff);
 
     let improved = webhook.response_status >= 400 && result.status < 400;
@@ -134,7 +192,7 @@ pub async fn replay_with_options(
         status: result.status,
         original_status: webhook.response_status,
         duration_ms: result.duration_ms,
-        response_body: String::from_utf8_lossy(&result.response_body).into_owned(),
+        response_body: String::from_utf8_lossy(&masked_response_body).into_owned(),
         improved,
         regressed,
         response_diff,
@@ -173,7 +231,15 @@ pub async fn replay_sequence(
             })?
             .ok_or_else(|| LpmError::Tunnel(format!("request '{id}' not found")))?;
 
-        let result = replay_with_options(&webhook, &single_opts, &target).await?;
+        let extra = state.current_mask_patterns();
+        let result = replay_with_options_and_policy(
+            &webhook,
+            &single_opts,
+            &target,
+            extra.as_ref(),
+            state.is_fail_closed_masking(),
+        )
+        .await?;
         results.push(result);
 
         // Delay between requests (but not after the last one)

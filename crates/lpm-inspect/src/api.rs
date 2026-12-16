@@ -20,10 +20,12 @@ pub async fn list_requests(
     if let Some(db) = state.db() {
         let requests = db.list_requests(1000, 0).await.map_err(database_error)?;
         let total = db.count().await.map_err(database_error)?;
-        let items = requests
-            .into_iter()
-            .map(RequestSummary::from_stored)
-            .collect();
+        let items = state.mask_request_summaries(
+            requests
+                .into_iter()
+                .map(RequestSummary::from_stored)
+                .collect(),
+        );
         return Ok(Json(ListRequestsResponse { total, items }));
     }
 
@@ -169,12 +171,19 @@ pub async fn replay_request(
     let webhook = load_webhook(&state, &id).await?;
     let target = state.local_target();
 
-    let result = crate::replay::replay_with_options(&webhook, &options, &target)
-        .await
-        .map_err(|e| {
-            tracing::warn!("replay failed for {id}: {e}");
-            StatusCode::BAD_GATEWAY
-        })?;
+    let extra = state.current_mask_patterns();
+    let result = crate::replay::replay_with_options_and_policy(
+        &webhook,
+        &options,
+        &target,
+        extra.as_ref(),
+        state.is_fail_closed_masking(),
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!("replay failed for {id}: {e}");
+        StatusCode::BAD_GATEWAY
+    })?;
 
     Ok(Json(result))
 }
@@ -445,13 +454,23 @@ pub async fn search(
 ) -> Result<Json<SearchResponse>, StatusCode> {
     let db = state.db().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
+    let query = params.q.as_deref().unwrap_or("");
+    // Under fail-closed masking, refuse free-text FTS queries over raw stored
+    // bodies so search cannot be used as a character-by-character oracle.
+    if state.is_fail_closed_masking() && !query.trim().is_empty() {
+        return Ok(Json(SearchResponse {
+            total: 0,
+            items: Vec::new(),
+        }));
+    }
+
     let status_query = params.status.as_deref().and_then(parse_status_query);
     let method_query = params.method.as_deref().and_then(parse_method_query);
     let limit = params.limit.unwrap_or(50).min(500);
 
     let results = db
         .search(
-            params.q.as_deref().unwrap_or(""),
+            query,
             params.provider.as_deref(),
             status_query,
             method_query.as_ref(),
@@ -463,10 +482,12 @@ pub async fn search(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-    let items: Vec<RequestSummary> = results
-        .into_iter()
-        .map(RequestSummary::from_stored)
-        .collect();
+    let items: Vec<RequestSummary> = state.mask_request_summaries(
+        results
+            .into_iter()
+            .map(RequestSummary::from_stored)
+            .collect(),
+    );
     let total = items.len();
 
     Ok(Json(SearchResponse { total, items }))
@@ -549,10 +570,12 @@ pub async fn list_session_requests(
         })?;
 
     let total = requests.len();
-    let items: Vec<RequestSummary> = requests
-        .into_iter()
-        .map(RequestSummary::from_stored)
-        .collect();
+    let items: Vec<RequestSummary> = state.mask_request_summaries(
+        requests
+            .into_iter()
+            .map(RequestSummary::from_stored)
+            .collect(),
+    );
 
     Ok(Json(ListRequestsResponse { total, items }))
 }
@@ -635,10 +658,12 @@ pub async fn list_db_requests(
     })?;
 
     let total = db.count().await.map_err(database_error)?;
-    let items: Vec<RequestSummary> = results
-        .into_iter()
-        .map(RequestSummary::from_stored)
-        .collect();
+    let items: Vec<RequestSummary> = state.mask_request_summaries(
+        results
+            .into_iter()
+            .map(RequestSummary::from_stored)
+            .collect(),
+    );
 
     Ok(Json(ListRequestsResponse { total, items }))
 }

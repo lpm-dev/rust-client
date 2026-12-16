@@ -176,10 +176,32 @@ pub fn load_project_env_for_resolved_with_config(
     Ok(child.into_vars())
 }
 
+/// Classification of a project's Vault and override values under its active
+/// secret-protection policy.
+#[derive(Clone, Default)]
+pub struct ProtectedEnvClassification {
+    /// Vault / override key names that are hidden in this environment (including
+    /// keys forced secret by `lpm.json` and public keys tainted by a hidden
+    /// value).
+    pub hidden_keys: std::collections::BTreeSet<String>,
+    /// Compiled pattern set for masking hidden values in outputs; `None` when
+    /// unprotected or when no hidden value produces any masking pattern.
+    pub pattern_set: Option<Arc<lpm_common::secret_mask::PatternSet>>,
+}
+
+impl std::fmt::Debug for ProtectedEnvClassification {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProtectedEnvClassification")
+            .field("hidden_keys", &self.hidden_keys)
+            .field("has_patterns", &self.pattern_set.is_some())
+            .finish()
+    }
+}
+
 /// Layers 1 and 2 of a project's environment, with layer 4, the personal
 /// overrides, kept apart until any service values are merged. The composed
 /// child shares the overrides rather than copying them.
-#[derive(Default)]
 pub struct ProjectEnvLayers {
     vars: HashMap<String, String>,
     overrides: Arc<PersonalOverrides>,
@@ -188,8 +210,37 @@ pub struct ProjectEnvLayers {
     /// The child environment, once layer 4 was applied to the layers.
     composed: Option<ChildEnv>,
     vault_count: usize,
-    /// The values read from the vault, before the files' values were merged under them.
+    /// The values read from the vault (filtered by `vaultEnv`), before the
+    /// files' values were merged under them.
     vault_values: HashMap<String, String>,
+    /// Effective secret-protection policy for this project.
+    protection: lpm_vault::EffectiveProtection,
+    /// Whether level-3 brokered credentials are active for this project.
+    has_brokered_credentials: bool,
+    /// Complete, unfiltered vault read (including other environments when
+    /// protected) used for classification, taint propagation, and shared
+    /// `Arc<PatternSet>` caching before `vaultEnv` filtering.
+    raw_vault_read: Option<Arc<lpm_vault::RunEnvironment>>,
+    /// Vault/override keys stripped by `tasks.<name>.vaultEnv` so launchers
+    /// also remove any copy inherited from the parent process environment.
+    stripped_vault_keys: Vec<String>,
+}
+
+impl Default for ProjectEnvLayers {
+    fn default() -> Self {
+        Self {
+            vars: HashMap::new(),
+            overrides: Arc::new(PersonalOverrides::default()),
+            overrides_identity: None,
+            composed: None,
+            vault_count: 0,
+            vault_values: HashMap::new(),
+            protection: lpm_vault::EffectiveProtection::Unprotected,
+            has_brokered_credentials: false,
+            raw_vault_read: None,
+            stripped_vault_keys: Vec::new(),
+        }
+    }
 }
 
 /// A value read from storage that holds characters that are hard to see.
@@ -233,6 +284,9 @@ pub struct ChildEnv {
     /// and the trusted values: lpm's own, which validating again replaces
     /// rather than ignoring as a project's.
     validated: Vec<String>,
+    /// Vault/override keys stripped by `tasks.<name>.vaultEnv` so child
+    /// launchers also strip inherited copies from the parent environment.
+    stripped_vault_keys: Vec<String>,
 }
 
 /// Names only: the values are secrets.
@@ -281,6 +335,12 @@ impl ChildEnv {
 
     pub fn into_vars(self) -> HashMap<String, String> {
         self.vars
+    }
+
+    /// Vault/override keys excluded by `tasks.<name>.vaultEnv` so child
+    /// launchers also remove any copy inherited from the parent environment.
+    pub fn stripped_vault_keys(&self) -> &[String] {
+        &self.stripped_vault_keys
     }
 
     /// How many personal overrides changed this environment.
@@ -395,7 +455,12 @@ impl ChildEnv {
 impl ProjectEnvLayers {
     /// Layers whose child environment a caller already composed and
     /// validated, kept with the overrides they applied.
-    pub(crate) fn already_composed(child: ChildEnv, vault_count: usize) -> Self {
+    pub(crate) fn already_composed(
+        child: ChildEnv,
+        vault_count: usize,
+        protection: lpm_vault::EffectiveProtection,
+        has_brokered_credentials: bool,
+    ) -> Self {
         Self {
             vars: HashMap::new(),
             overrides: Arc::clone(&child.overrides),
@@ -403,6 +468,10 @@ impl ProjectEnvLayers {
             composed: Some(child),
             vault_count,
             vault_values: HashMap::new(),
+            protection,
+            has_brokered_credentials,
+            raw_vault_read: None,
+            stripped_vault_keys: Vec::new(),
         }
     }
 
@@ -459,6 +528,117 @@ impl ProjectEnvLayers {
         self.vault_count
     }
 
+    pub(crate) fn protection(&self) -> &lpm_vault::EffectiveProtection {
+        &self.protection
+    }
+
+    pub(crate) fn has_brokered_credentials(&self) -> bool {
+        self.has_brokered_credentials
+    }
+
+    /// Classifies this environment's unfiltered Vault and personal-override
+    /// values (plus cross-environment hidden values for taint) under
+    /// `self.protection` and `schema`.
+    ///
+    /// Unprotected projects return an empty classification with zero
+    /// allocations. Within an [`crate::env_access::EnvAccessScope`], repeated
+    /// classifications of the same vault snapshot share one `Arc<PatternSet>`.
+    pub fn classify_hidden_values(
+        &self,
+        environment: &str,
+        schema: Option<&lpm_env::EnvSchema>,
+    ) -> ProtectedEnvClassification {
+        self.classify_hidden_values_opts(environment, schema, true)
+    }
+
+    /// Like [`Self::classify_hidden_values`], skipping `PatternSet` retention
+    /// when `with_patterns` is `false` (for verification rebuilds that only
+    /// need `hidden_keys`).
+    pub(crate) fn classify_hidden_values_opts(
+        &self,
+        environment: &str,
+        schema: Option<&lpm_env::EnvSchema>,
+        with_patterns: bool,
+    ) -> ProtectedEnvClassification {
+        if !self.protection.is_protected() {
+            return ProtectedEnvClassification::default();
+        }
+        if let Some(raw) = &self.raw_vault_read {
+            let mut forced_keys: Vec<String> = schema
+                .map(|s| {
+                    s.vars
+                        .iter()
+                        .filter(|(_, rule)| rule.secret)
+                        .map(|(k, _)| k.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            forced_keys.sort_unstable();
+            return crate::env_access::cached_classification(
+                raw,
+                environment,
+                forced_keys,
+                with_patterns,
+                || classify_run_environment(environment, raw, schema, with_patterns),
+            );
+        }
+        let mut classified = classify_protected_env(
+            environment,
+            &self.protection,
+            schema,
+            &self.vault_values,
+            &self.overrides,
+        );
+        if !with_patterns {
+            classified.pattern_set = None;
+        }
+        classified
+    }
+
+    /// Splits `self.vault_values` into `(public_identity, hidden_values)`
+    /// according to `hidden_keys`. Asked for before the layers are composed.
+    pub(crate) fn partitioned_vault_values(
+        &self,
+        hidden_keys: &std::collections::BTreeSet<String>,
+    ) -> (Option<lpm_vault::ValuesIdentity>, HashMap<String, String>) {
+        debug_assert!(
+            self.composed.is_none(),
+            "composed layers no longer hold the vault's values"
+        );
+        if self.vault_values.is_empty() {
+            return (None, HashMap::new());
+        }
+        if hidden_keys.is_empty() {
+            return (
+                Some(lpm_vault::ValuesIdentity::of(&self.vault_values)),
+                HashMap::new(),
+            );
+        }
+        let mut public = HashMap::with_capacity(self.vault_values.len());
+        let mut hidden = HashMap::with_capacity(hidden_keys.len().min(self.vault_values.len()));
+        for (key, value) in &self.vault_values {
+            if env_key_in_set(hidden_keys, key) {
+                hidden.insert(key.clone(), value.clone());
+            } else {
+                public.insert(key.clone(), value.clone());
+            }
+        }
+        let public_identity = (!public.is_empty()).then(|| lpm_vault::ValuesIdentity::of(&public));
+        (public_identity, hidden)
+    }
+
+    /// Clones the filtered Vault values map (empty when the vault gave none)
+    /// so callers on protected projects can derive a keyed `ValuesIdentity`
+    /// for nested-`lpm` marker matching without computing plain SHA-256 over
+    /// hidden values.
+    pub(crate) fn vault_values_map(&self) -> HashMap<String, String> {
+        debug_assert!(
+            self.composed.is_none(),
+            "composed layers no longer hold the vault's values"
+        );
+        self.vault_values.clone()
+    }
+
     /// What identifies the values read from the vault, as stored: an lpm
     /// the child starts reads them so, even those the run replaces, such as
     /// `npm_lifecycle_event`. `None` when the vault gave none. Asked for
@@ -478,9 +658,16 @@ impl ProjectEnvLayers {
         validate: impl FnOnce(&mut ChildEnv) -> Result<(), LpmError>,
     ) -> Result<Self, LpmError> {
         let vault_count = self.vault_count;
+        let protection = self.protection.clone();
+        let has_brokered_credentials = self.has_brokered_credentials;
         let mut child = self.compose(None, None)?;
         validate(&mut child)?;
-        Ok(Self::already_composed(child, vault_count))
+        Ok(Self::already_composed(
+            child,
+            vault_count,
+            protection,
+            has_brokered_credentials,
+        ))
     }
 
     /// The environment of a child without service values, layers 1, 2 and 4.
@@ -493,10 +680,14 @@ impl ProjectEnvLayers {
                 let layers = std::mem::take(self);
                 let overrides = layers.overrides.clone();
                 let vault_count = layers.vault_count;
+                let protection = layers.protection.clone();
+                let has_brokered_credentials = layers.has_brokered_credentials;
                 let child = layers.compose(None, None)?;
                 *self = Self {
                     overrides,
                     vault_count,
+                    protection,
+                    has_brokered_credentials,
                     ..Self::default()
                 };
                 Ok(child)
@@ -521,11 +712,9 @@ impl ProjectEnvLayers {
         }
         let mut vars = self.vars;
         merge_configured_service_env(&mut vars, config, service)?;
-        Ok(apply_layer_four(
-            vars,
-            &self.overrides,
-            self.overrides_identity,
-        ))
+        let mut child = apply_layer_four(vars, &self.overrides, self.overrides_identity);
+        child.stripped_vault_keys = self.stripped_vault_keys;
+        Ok(child)
     }
 
     /// [`Self::compose`] for one of several children that share the layers,
@@ -542,11 +731,9 @@ impl ProjectEnvLayers {
         let mut vars = self.vars.clone();
         merge_project_env(&mut vars, service_env)?;
         remove_dangerous_env_vars(&mut vars, "service env");
-        Ok(apply_layer_four(
-            vars,
-            &self.overrides,
-            self.overrides_identity,
-        ))
+        let mut child = apply_layer_four(vars, &self.overrides, self.overrides_identity);
+        child.stripped_vault_keys = self.stripped_vault_keys.clone();
+        Ok(child)
     }
 }
 
@@ -586,6 +773,7 @@ fn apply_layer_four(
         origins,
         applied_names,
         validated: Vec::new(),
+        stripped_vault_keys: Vec::new(),
     }
 }
 
@@ -763,6 +951,310 @@ pub fn merge_configured_service_env(
     Ok(())
 }
 
+/// Platform-consistent env-var name lookup in a `BTreeSet` (O(log N) exact on
+/// Unix, ASCII case-insensitive on Windows).
+#[inline]
+pub fn env_key_in_set(set: &std::collections::BTreeSet<String>, key: &str) -> bool {
+    if cfg!(windows) {
+        set.iter().any(|entry| entry.eq_ignore_ascii_case(key))
+    } else {
+        set.contains(key)
+    }
+}
+
+/// Platform-consistent env-var lookup in a `HashMap` (O(1) exact on Unix,
+/// ASCII case-insensitive on Windows).
+#[inline]
+pub fn env_map_get<'a>(map: &'a HashMap<String, String>, key: &str) -> Option<&'a String> {
+    if let Some(val) = map.get(key) {
+        return Some(val);
+    }
+    if cfg!(windows) {
+        map.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
+    } else {
+        None
+    }
+}
+
+/// Classifies a full [`lpm_vault::RunEnvironment`] (unfiltered by `vaultEnv`),
+/// using `raw.values_environment` for Vault values, `requested_environment`
+/// for overrides, and `other_env_values` / `other_env_overrides` for
+/// cross-environment taint.
+fn classify_run_environment(
+    requested_environment: &str,
+    raw: &lpm_vault::RunEnvironment,
+    schema: Option<&lpm_env::EnvSchema>,
+    with_patterns: bool,
+) -> ProtectedEnvClassification {
+    if !raw.protection.is_protected() {
+        return ProtectedEnvClassification::default();
+    }
+    let is_forced_secret = |key: &str| schema.is_some_and(|s| s.is_secret(key));
+    let mut hidden_keys = std::collections::BTreeSet::new();
+    let mut current_inputs: Vec<lpm_common::secret_mask::SecretInput> = Vec::new();
+    let mut other_inputs: Vec<lpm_common::secret_mask::SecretInput> = Vec::new();
+    let mut public_candidates: Vec<(&str, &str)> = Vec::new();
+
+    // Classify current environment's Vault values against the environment they
+    // actually came from (`default` on fallback).
+    for (key, value) in &raw.values {
+        let forced = is_forced_secret(key);
+        if forced || !raw.protection.is_key_public(&raw.values_environment, key) {
+            hidden_keys.insert(key.clone());
+            current_inputs.push(if forced {
+                lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
+            } else {
+                lpm_common::secret_mask::SecretInput::value(key, value.as_str())
+            });
+        } else {
+            public_candidates.push((key.as_str(), value.as_str()));
+        }
+    }
+
+    // Personal overrides always belong to the requested environment.
+    for (key, value) in &raw.overrides.set {
+        let forced = is_forced_secret(key);
+        if forced || !raw.protection.is_key_public(requested_environment, key) {
+            hidden_keys.insert(key.clone());
+            current_inputs.push(if forced {
+                lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
+            } else {
+                lpm_common::secret_mask::SecretInput::value(key, value.as_str())
+            });
+        } else {
+            public_candidates.push((key.as_str(), value.as_str()));
+        }
+    }
+
+    // Hidden values from any other environment of the project also taint
+    // public keys in the current environment (§5.1).
+    for (other_env, values) in &raw.other_env_values {
+        for (key, value) in values {
+            let forced = is_forced_secret(key);
+            if forced || !raw.protection.is_key_public(other_env, key) {
+                other_inputs.push(if forced {
+                    lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
+                } else {
+                    lpm_common::secret_mask::SecretInput::value(key, value.as_str())
+                });
+            }
+        }
+    }
+    for (other_env, overrides) in &raw.other_env_overrides {
+        for (key, value) in &overrides.set {
+            let forced = is_forced_secret(key);
+            if forced || !raw.protection.is_key_public(other_env, key) {
+                other_inputs.push(if forced {
+                    lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
+                } else {
+                    lpm_common::secret_mask::SecretInput::value(key, value.as_str())
+                });
+            }
+        }
+    }
+
+    if current_inputs.is_empty() && other_inputs.is_empty() {
+        return ProtectedEnvClassification {
+            hidden_keys,
+            pattern_set: None,
+        };
+    }
+
+    let mut current_ps =
+        if !current_inputs.is_empty() && (with_patterns || !public_candidates.is_empty()) {
+            Some(lpm_common::secret_mask::PatternSet::build(&current_inputs))
+        } else {
+            None
+        };
+
+    if !public_candidates.is_empty() {
+        let mut newly_tainted = false;
+        let mut remaining_public: Vec<(&str, &str)> = Vec::new();
+        // Check taint against the current environment's PatternSet first
+        // (using `contains_secret`, which excludes end-of-input prefix triggers
+        // so shared URL/token prefixes are never falsely tainted).
+        for (key, value) in public_candidates {
+            if env_key_in_set(&hidden_keys, key) {
+                continue;
+            }
+            if current_ps
+                .as_ref()
+                .is_some_and(|ps| ps.contains_secret(value.as_bytes()))
+            {
+                hidden_keys.insert(key.to_owned());
+                current_inputs.push(lpm_common::secret_mask::SecretInput::value(key, value));
+                newly_tainted = true;
+            } else {
+                remaining_public.push((key, value));
+            }
+        }
+        // Only build a separate PatternSet for other-environment hidden values
+        // when untainted public candidates remain.
+        if !remaining_public.is_empty() && !other_inputs.is_empty() {
+            let other_ps = lpm_common::secret_mask::PatternSet::build(&other_inputs);
+            if !other_ps.is_empty() {
+                for (key, value) in remaining_public {
+                    if !env_key_in_set(&hidden_keys, key)
+                        && other_ps.contains_secret(value.as_bytes())
+                    {
+                        hidden_keys.insert(key.to_owned());
+                        current_inputs
+                            .push(lpm_common::secret_mask::SecretInput::value(key, value));
+                        newly_tainted = true;
+                    }
+                }
+            }
+        }
+        if newly_tainted && with_patterns {
+            current_ps = Some(lpm_common::secret_mask::PatternSet::build(&current_inputs));
+        }
+    }
+
+    let pattern_set = if with_patterns {
+        current_ps.filter(|ps| !ps.is_empty())
+    } else {
+        None
+    };
+
+    ProtectedEnvClassification {
+        hidden_keys,
+        pattern_set,
+    }
+}
+
+/// Builds a masking [`PatternSet`] covering hidden values across EVERY
+/// environment of a protected project (for standalone consumers such as
+/// `lpm tunnel`, `lpm inspect`, and `lpm mcp serve` that observe traffic
+/// without knowing which environment the app is running).
+pub(crate) fn build_all_environments_pattern_set(
+    all: &lpm_vault::AllRunEnvironments,
+    schema: Option<&lpm_env::EnvSchema>,
+) -> Option<Arc<lpm_common::secret_mask::PatternSet>> {
+    if !all.protection.is_protected() {
+        return None;
+    }
+    let is_forced_secret = |key: &str| schema.is_some_and(|s| s.is_secret(key));
+    let mut inputs: Vec<lpm_common::secret_mask::SecretInput> = Vec::new();
+    let mut public_candidates: Vec<(&str, &str)> = Vec::new();
+
+    for (env_name, values) in &all.values {
+        for (key, value) in values {
+            let forced = is_forced_secret(key);
+            if forced || !all.protection.is_key_public(env_name, key) {
+                inputs.push(if forced {
+                    lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
+                } else {
+                    lpm_common::secret_mask::SecretInput::value(key, value.as_str())
+                });
+            } else {
+                public_candidates.push((key.as_str(), value.as_str()));
+            }
+        }
+    }
+    for (env_name, overrides) in &all.overrides {
+        for (key, value) in &overrides.set {
+            let forced = is_forced_secret(key);
+            if forced || !all.protection.is_key_public(env_name, key) {
+                inputs.push(if forced {
+                    lpm_common::secret_mask::SecretInput::forced_value(key, value.as_str())
+                } else {
+                    lpm_common::secret_mask::SecretInput::value(key, value.as_str())
+                });
+            } else {
+                public_candidates.push((key.as_str(), value.as_str()));
+            }
+        }
+    }
+    if inputs.is_empty() {
+        return None;
+    }
+    let mut ps = lpm_common::secret_mask::PatternSet::build(&inputs);
+    if !ps.is_empty() && !public_candidates.is_empty() {
+        let mut newly_tainted = false;
+        for (key, value) in public_candidates {
+            if ps.contains_secret(value.as_bytes()) {
+                inputs.push(lpm_common::secret_mask::SecretInput::value(key, value));
+                newly_tainted = true;
+            }
+        }
+        if newly_tainted {
+            ps = lpm_common::secret_mask::PatternSet::build(&inputs);
+        }
+    }
+    (!ps.is_empty()).then_some(ps)
+}
+
+/// Classifies Vault and personal-override values under `protection` and
+/// `schema`, applying `lpm.json` `secret: true` overrides and taint propagation
+/// for public keys whose values embed a hidden secret.
+pub fn classify_protected_env(
+    environment: &str,
+    protection: &lpm_vault::EffectiveProtection,
+    schema: Option<&lpm_env::EnvSchema>,
+    vault_values: &HashMap<String, String>,
+    overrides: &PersonalOverrides,
+) -> ProtectedEnvClassification {
+    if !protection.is_protected() {
+        return ProtectedEnvClassification::default();
+    }
+    let raw = lpm_vault::RunEnvironment {
+        values: vault_values.clone(),
+        values_environment: environment.to_owned(),
+        overrides: overrides.clone(),
+        overrides_identity: None,
+        protection: protection.clone(),
+        has_brokered_credentials: false,
+        other_env_values: HashMap::new(),
+        other_env_overrides: std::collections::BTreeMap::new(),
+    };
+    classify_run_environment(environment, &raw, schema, true)
+}
+
+fn key_in_vault_env(key: &str, allowed: &[String]) -> bool {
+    allowed.iter().any(|name| {
+        if cfg!(windows) {
+            key.eq_ignore_ascii_case(name)
+        } else {
+            key == name
+        }
+    })
+}
+
+/// Filters `vault_vars` and `overrides.set` to only the keys declared in
+/// `allowed`, returning the Vault/override keys that were stripped so callers
+/// can also remove any shadowed `.env` copy of a stripped Vault key.
+///
+/// `overrides.unset` is never filtered because removals only delete variables
+/// and must continue to remove `.env` variables even when `vaultEnv` is set.
+fn filter_vault_env(
+    vault_vars: &mut HashMap<String, String>,
+    overrides: &mut PersonalOverrides,
+    allowed: &[String],
+) -> Vec<String> {
+    let mut stripped = Vec::new();
+    vault_vars.retain(|key, _| {
+        if key_in_vault_env(key, allowed) {
+            true
+        } else {
+            stripped.push(key.clone());
+            false
+        }
+    });
+    overrides.set.retain(|key, _| {
+        if key_in_vault_env(key, allowed) {
+            true
+        } else {
+            stripped.push(key.clone());
+            false
+        }
+    });
+    stripped.sort_unstable();
+    stripped.dedup();
+    stripped
+}
+
 /// Read layers 1, 2 and 4 of `env_name`, leaving layer 4 apart.
 pub(crate) fn load_project_env_layers(
     project_dir: &Path,
@@ -770,6 +1262,26 @@ pub(crate) fn load_project_env_layers(
     configured_file_path: Option<&str>,
     lpm_config: Option<&lpm_json::LpmJsonConfig>,
     policy: OverridePolicy,
+) -> Result<ProjectEnvLayers, LpmError> {
+    load_project_env_layers_with_vault_env(
+        project_dir,
+        env_name,
+        configured_file_path,
+        lpm_config,
+        policy,
+        None,
+    )
+}
+
+/// Read layers 1, 2 and 4 of `env_name`, stripping any Vault keys not listed in
+/// `vault_env` when `Some`.
+pub(crate) fn load_project_env_layers_with_vault_env(
+    project_dir: &Path,
+    env_name: Option<&str>,
+    configured_file_path: Option<&str>,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+    policy: OverridePolicy,
+    vault_env: Option<&[String]>,
 ) -> Result<ProjectEnvLayers, LpmError> {
     if let Some(snapshot) = lpm_config.and_then(|config| config.env_schema_resolution.as_ref()) {
         snapshot
@@ -815,25 +1327,35 @@ pub(crate) fn load_project_env_layers(
                     lpm_vault::try_get_run_environment(project_dir, env_name)
                 }
             }
-            OverridePolicy::Exclude => match env_name {
-                Some(env_name) => {
-                    lpm_vault::try_get_all_env_with_default_fallback(project_dir, env_name)
-                }
-                None => lpm_vault::try_get_all(project_dir),
+            OverridePolicy::Exclude => {
+                lpm_vault::try_get_all_env_excluding_overrides(project_dir, env_name).map(
+                    |(values, protection)| lpm_vault::RunEnvironment {
+                        values,
+                        protection,
+                        ..lpm_vault::RunEnvironment::default()
+                    },
+                )
             }
-            .map(|values| lpm_vault::RunEnvironment {
-                values,
-                ..lpm_vault::RunEnvironment::default()
-            }),
         }
         .map(Arc::new)
     })
     .map_err(vault_error(LpmError::EnvValidation))?;
-    let lpm_vault::RunEnvironment {
-        values: vault_vars,
-        overrides,
-        overrides_identity,
-    } = Arc::unwrap_or_clone(read);
+    let raw_vault_read = Some(Arc::clone(&read));
+    let mut vault_vars = read.values.clone();
+    let mut overrides = read.overrides.clone();
+    let overrides_identity = read.overrides_identity;
+    let protection = read.protection.clone();
+    let has_brokered_credentials = read.has_brokered_credentials;
+
+    let stripped_vault_keys = if let Some(allowed) = vault_env {
+        let stripped = filter_vault_env(&mut vault_vars, &mut overrides, allowed);
+        if !stripped.is_empty() {
+            loaded.retain(|key, _| !key_in_vault_env(key, &stripped));
+        }
+        stripped
+    } else {
+        Vec::new()
+    };
 
     let vault_count = vault_vars.len();
     if vault_count > 0 {
@@ -850,6 +1372,10 @@ pub(crate) fn load_project_env_layers(
         composed: None,
         vault_count,
         vault_values: vault_vars,
+        protection,
+        has_brokered_credentials,
+        raw_vault_read,
+        stripped_vault_keys,
     })
 }
 
@@ -1104,10 +1630,15 @@ pub fn read_vault_environments_for_run(
     crate::env_access::read_vaults(|| {
         let all = match policy {
             OverridePolicy::Apply => lpm_vault::try_get_all_run_environments(project_dir)?,
-            OverridePolicy::Exclude => lpm_vault::AllRunEnvironments {
-                values: lpm_vault::try_get_all_environments(project_dir)?,
-                ..lpm_vault::AllRunEnvironments::default()
-            },
+            OverridePolicy::Exclude => {
+                let (values, protection) =
+                    lpm_vault::try_get_all_environments_excluding_overrides(project_dir)?;
+                lpm_vault::AllRunEnvironments {
+                    values,
+                    protection,
+                    ..lpm_vault::AllRunEnvironments::default()
+                }
+            }
         };
         let resolved = environments(&all.environment_names());
         let values = resolved
@@ -2467,6 +2998,199 @@ mod tests {
         assert!(
             second.is_err(),
             "retargeting project symlink to B must invalidate cache binding, got {second:?}"
+        );
+    }
+
+    #[test]
+    fn classify_protected_env_applies_default_hiding_public_overrides_setting_shaped_and_taint() {
+        let mut record = lpm_vault::ProtectionRecord::empty("proj");
+        record.public.insert(
+            "development".into(),
+            std::collections::BTreeSet::from(["EXPLICIT_PUBLIC".into(), "TAINTED_PUBLIC".into()]),
+        );
+        let protection = lpm_vault::EffectiveProtection::Protected(record);
+        let schema: lpm_env::EnvSchema = serde_json::from_value(serde_json::json!({
+            "vars": {
+                "FORCED_PIN": { "secret": true },
+                "NEXT_PUBLIC_FORCED": { "secret": true }
+            }
+        }))
+        .unwrap();
+
+        let vault_values = HashMap::from([
+            (
+                "DATABASE_URL".into(),
+                "postgres://u:supersecret99@db.local:5432/app".into(),
+            ),
+            ("PORT".into(), "3000".into()),
+            ("FORCED_PIN".into(), "4242".into()),
+            ("NEXT_PUBLIC_URL".into(), "http://localhost:3000".into()),
+            (
+                "NEXT_PUBLIC_FORCED".into(),
+                "forced-public-prefix-val".into(),
+            ),
+            ("EXPLICIT_PUBLIC".into(), "public-ok".into()),
+            ("TAINTED_PUBLIC".into(), "wrapper-supersecret99-end".into()),
+        ]);
+
+        let classified = classify_protected_env(
+            "development",
+            &protection,
+            Some(&schema),
+            &vault_values,
+            &PersonalOverrides::default(),
+        );
+
+        assert!(classified.hidden_keys.contains("DATABASE_URL"));
+        assert!(classified.hidden_keys.contains("PORT"));
+        assert!(classified.hidden_keys.contains("FORCED_PIN"));
+        assert!(classified.hidden_keys.contains("NEXT_PUBLIC_FORCED"));
+        assert!(
+            classified.hidden_keys.contains("TAINTED_PUBLIC"),
+            "public key embedding a hidden value must be tainted"
+        );
+        // Setting-shaped hidden `PORT=3000` must NOT taint `NEXT_PUBLIC_URL=http://localhost:3000`.
+        assert!(!classified.hidden_keys.contains("NEXT_PUBLIC_URL"));
+        assert!(!classified.hidden_keys.contains("EXPLICIT_PUBLIC"));
+
+        let patterns = classified.pattern_set.expect("must produce pattern set");
+        assert_eq!(
+            lpm_common::secret_mask::mask_str(&patterns, "pw=supersecret99"),
+            "pw=[hidden:DATABASE_URL]"
+        );
+        // `secret: true` overrides setting-shaped skip (`4242` is masked for FORCED_PIN).
+        assert_eq!(
+            lpm_common::secret_mask::mask_str(&patterns, "pin is 4242 now"),
+            "pin is [hidden:FORCED_PIN] now"
+        );
+    }
+
+    #[test]
+    fn filter_vault_env_strips_undeclared_sets_and_preserves_unsets() {
+        let mut vault_vars = HashMap::from([
+            ("PUBLIC_URL".into(), "https://example.com".into()),
+            ("DB_SECRET".into(), "s3cr3t".into()),
+        ]);
+        let mut overrides = PersonalOverrides {
+            set: HashMap::from([
+                ("PUBLIC_URL".into(), "https://override.example.com".into()),
+                ("DB_SECRET".into(), "local-secret".into()),
+            ]),
+            unset: vec!["DOTENV_ONLY".into(), "PUBLIC_URL".into()],
+        };
+
+        let stripped = filter_vault_env(&mut vault_vars, &mut overrides, &["PUBLIC_URL".into()]);
+
+        assert_eq!(vault_vars.len(), 1);
+        assert!(vault_vars.contains_key("PUBLIC_URL"));
+        assert!(!vault_vars.contains_key("DB_SECRET"));
+        assert!(stripped.iter().any(|k| k == "DB_SECRET"));
+        assert_eq!(overrides.set.len(), 1);
+        assert!(overrides.set.contains_key("PUBLIC_URL"));
+        // Personal `unset` removals are always preserved even when not listed
+        // in `vaultEnv`, so `.env` values stay removed.
+        assert!(overrides.unset.iter().any(|k| k == "DOTENV_ONLY"));
+        assert!(overrides.unset.iter().any(|k| k == "PUBLIC_URL"));
+
+        // Empty list strips all sets while preserving unsets.
+        filter_vault_env(&mut vault_vars, &mut overrides, &[]);
+        assert!(vault_vars.is_empty());
+        assert!(overrides.set.is_empty());
+        assert_eq!(overrides.unset.len(), 2);
+    }
+
+    #[test]
+    fn classify_run_environment_taints_public_keys_across_stripped_and_other_envs_and_uses_values_env()
+     {
+        let mut record = lpm_vault::ProtectionRecord::empty("proj");
+        // Stale public entry for `staging`, while `default` keeps `DB_PASS` hidden.
+        record.public.insert(
+            "staging".into(),
+            std::collections::BTreeSet::from(["DB_PASS".into()]),
+        );
+        let raw = lpm_vault::RunEnvironment {
+            values: HashMap::from([
+                ("DB_PASS".into(), "fallback-secret-9988".into()),
+                (
+                    "NEXT_PUBLIC_EMBED_SAME".into(),
+                    "https://api.example.com?k=fallback-secret-9988".into(),
+                ),
+                (
+                    "NEXT_PUBLIC_EMBED_PROD".into(),
+                    "https://api.example.com?k=prod-only-secret-7766".into(),
+                ),
+                ("NEXT_PUBLIC_CLEAN".into(), "https://api.example.com".into()),
+            ]),
+            values_environment: "default".into(),
+            overrides: PersonalOverrides::default(),
+            overrides_identity: None,
+            protection: lpm_vault::EffectiveProtection::Protected(record),
+            has_brokered_credentials: false,
+            other_env_values: HashMap::from([(
+                "production".into(),
+                HashMap::from([("PROD_API_KEY".into(), "prod-only-secret-7766".into())]),
+            )]),
+            other_env_overrides: std::collections::BTreeMap::new(),
+        };
+
+        let classified = classify_run_environment("staging", &raw, None, true);
+        assert!(
+            classified.hidden_keys.contains("DB_PASS"),
+            "fallback values from `default` must not inherit stale `staging` public entries"
+        );
+        assert!(
+            classified.hidden_keys.contains("NEXT_PUBLIC_EMBED_SAME"),
+            "public key embedding a hidden value from the same env must be tainted"
+        );
+        assert!(
+            classified.hidden_keys.contains("NEXT_PUBLIC_EMBED_PROD"),
+            "public key embedding a hidden value from another env must be tainted"
+        );
+        assert!(!classified.hidden_keys.contains("NEXT_PUBLIC_CLEAN"));
+
+        let patterns = classified.pattern_set.expect("pattern set");
+        assert_eq!(
+            lpm_common::secret_mask::mask_str(&patterns, "v=fallback-secret-9988"),
+            "v=[hidden:DB_PASS]"
+        );
+        assert_eq!(
+            lpm_common::secret_mask::mask_str(
+                &patterns,
+                "url=https://api.example.com?k=prod-only-secret-7766"
+            ),
+            "url=[hidden:NEXT_PUBLIC_EMBED_PROD]"
+        );
+    }
+
+    #[test]
+    fn classify_run_environment_does_not_over_taint_shared_prefix_public_url() {
+        let mut record = lpm_vault::ProtectionRecord::empty("proj");
+        record.public.insert(
+            "default".into(),
+            std::collections::BTreeSet::from(["NEXT_PUBLIC_API_URL".into()]),
+        );
+        let raw = lpm_vault::RunEnvironment {
+            values: HashMap::from([
+                (
+                    "CALLBACK_URL".into(),
+                    "http://localhost:3000/callback?token=super_secret_token_42".into(),
+                ),
+                ("NEXT_PUBLIC_API_URL".into(), "http://localhost:3000".into()),
+            ]),
+            values_environment: "default".into(),
+            overrides: PersonalOverrides::default(),
+            overrides_identity: None,
+            protection: lpm_vault::EffectiveProtection::Protected(record),
+            has_brokered_credentials: false,
+            other_env_values: HashMap::new(),
+            other_env_overrides: std::collections::BTreeMap::new(),
+        };
+
+        let classified = classify_run_environment("default", &raw, None, true);
+        assert!(classified.hidden_keys.contains("CALLBACK_URL"));
+        assert!(
+            !classified.hidden_keys.contains("NEXT_PUBLIC_API_URL"),
+            "public URL sharing only a prefix with a hidden URL must not be tainted"
         );
     }
 }

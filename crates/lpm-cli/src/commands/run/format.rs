@@ -6,11 +6,13 @@ use std::sync::Arc;
 use super::cache::CompletedTaskCacheIdentity;
 
 pub(super) fn print_captured_stdout(output: &str) {
-    print!("{}", lpm_common::sanitize_terminal_multiline(output));
+    let masked = lpm_common::secret_mask::mask_active_str(output);
+    print!("{}", lpm_common::sanitize_terminal_multiline(&masked));
 }
 
 pub(super) fn print_captured_stderr(output: &str) {
-    eprint!("{}", lpm_common::sanitize_terminal_multiline(output));
+    let masked = lpm_common::secret_mask::mask_active_str(output);
+    eprint!("{}", lpm_common::sanitize_terminal_multiline(&masked));
 }
 
 pub(super) struct TaskResult {
@@ -69,6 +71,7 @@ impl TaskRunReport {
         if !injected_copies.is_empty() {
             json["injected_copies"] = injected_copies.to_json();
         }
+        lpm_common::secret_mask::mask_json_values_only(&mut json);
         println!("{}", serde_json::to_string_pretty(&json).unwrap());
     }
 
@@ -273,10 +276,9 @@ pub(super) fn format_duration(d: std::time::Duration) -> String {
 
 /// Print a JSON summary of task results.
 pub(super) fn print_json_summary(results: &[TaskResult], elapsed: std::time::Duration) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json_summary(results, elapsed)).unwrap()
-    );
+    let mut json = json_summary(results, elapsed);
+    lpm_common::secret_mask::mask_json_value(&mut json);
+    println!("{}", serde_json::to_string_pretty(&json).unwrap());
 }
 
 fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_json::Value {

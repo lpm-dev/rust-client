@@ -67,7 +67,10 @@ pub(super) fn runner_error(error: LpmError) -> ToolOutcome {
             let failed_script = !matches!(phase.as_str(), "test" | "bench");
             ToolOutcome {
                 exit_code: Some(code),
-                captured: Captured { stdout, stderr },
+                captured: Captured {
+                    stdout: lpm_common::secret_mask::mask_active_string(stdout),
+                    stderr: lpm_common::secret_mask::mask_active_string(stderr),
+                },
                 error: failed_script
                     .then(|| format!("script '{phase}' failed with exit code {code}")),
                 error_code: failed_script.then_some(error_code),
@@ -319,15 +322,17 @@ pub(super) fn emit_envelope(
                     obj.insert("error_code".into(), serde_json::Value::from(code));
                 }
                 if !r.captured.stdout.is_empty() {
+                    let masked = lpm_common::secret_mask::mask_active_str(&r.captured.stdout);
                     obj.insert(
                         "stdout".into(),
-                        serde_json::Value::String(truncate_output(&r.captured.stdout)),
+                        serde_json::Value::String(truncate_output(&masked)),
                     );
                 }
                 if !r.captured.stderr.is_empty() {
+                    let masked = lpm_common::secret_mask::mask_active_str(&r.captured.stderr);
                     obj.insert(
                         "stderr".into(),
-                        serde_json::Value::String(truncate_output(&r.captured.stderr)),
+                        serde_json::Value::String(truncate_output(&masked)),
                     );
                 }
             }
@@ -336,7 +341,7 @@ pub(super) fn emit_envelope(
         })
         .collect();
 
-    let envelope = serde_json::json!({
+    let mut envelope = serde_json::json!({
         "success": failed == 0,
         "packages": total,
         "succeeded": succeeded,
@@ -344,6 +349,7 @@ pub(super) fn emit_envelope(
         "duration_ms": elapsed.as_millis() as u64,
         "members": members,
     });
+    lpm_common::secret_mask::mask_json_values_only(&mut envelope);
 
     write_json(&envelope, signals)
 }
@@ -391,5 +397,23 @@ mod tests {
             &result[result.len().saturating_sub(60)..]
         );
         assert!(result.len() <= MAX_CAPTURED_OUTPUT + 100);
+    }
+
+    #[test]
+    fn runner_error_masks_script_phase_stdout_and_stderr() {
+        let secret = "tool-json-secret-332211";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("TOOL_SECRET", secret),
+        ]);
+        let _guard = lpm_common::secret_mask::register_active_patterns(patterns);
+
+        let outcome = runner_error(LpmError::ScriptPhase {
+            phase: "pretest".into(),
+            code: 1,
+            stdout: format!("stdout={secret}"),
+            stderr: format!("stderr={secret}"),
+        });
+        assert_eq!(outcome.captured.stdout, "stdout=[hidden:TOOL_SECRET]");
+        assert_eq!(outcome.captured.stderr, "stderr=[hidden:TOOL_SECRET]");
     }
 }

@@ -11,12 +11,37 @@
 //! On macOS, every Keychain operation on these records is strictly
 //! non-interactive and never prompts for Touch ID.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
+
 use hmac::{Hmac, KeyInit, Mac};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
+
+static PROCESS_CACHE_HMAC: LazyLock<Mutex<HashMap<String, Zeroizing<[u8; CACHE_HMAC_LEN]>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cache_hmac_scope_key() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if !crate::force_file_vault_backend() {
+        return Some(format!("keychain:{}", vault_service()));
+    }
+    let root = lpm_common::LpmRoot::from_env().ok()?;
+    Some(format!("file:{}", root.root().display()))
+}
+
+#[cfg(test)]
+fn invalidate_cached_hmac_key_for_scope() {
+    if let Some(scope) = cache_hmac_scope_key() {
+        PROCESS_CACHE_HMAC
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&scope);
+    }
+}
 
 use crate::storage_transaction::VaultStorageDirectory;
 
@@ -80,6 +105,26 @@ pub fn read_cache_hmac_key() -> Result<Option<Zeroizing<[u8; CACHE_HMAC_LEN]>>, 
 /// writer (such as LPM Vault): add-only creation lets the concurrent writer win
 /// and returns its stored key.
 pub fn get_or_create_cache_hmac_key() -> Result<Zeroizing<[u8; CACHE_HMAC_LEN]>, String> {
+    let scope = cache_hmac_scope_key();
+    if let Some(ref scope_key) = scope
+        && let Some(cached) = PROCESS_CACHE_HMAC
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(scope_key)
+    {
+        return Ok(cached.clone());
+    }
+    let key = get_or_create_cache_hmac_key_uncached()?;
+    if let Some(scope_key) = scope {
+        PROCESS_CACHE_HMAC
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(scope_key, key.clone());
+    }
+    Ok(key)
+}
+
+fn get_or_create_cache_hmac_key_uncached() -> Result<Zeroizing<[u8; CACHE_HMAC_LEN]>, String> {
     #[cfg(target_os = "macos")]
     if !crate::force_file_vault_backend() {
         // Fast path on macOS Keychain: single non-interactive open read, no lock.
@@ -134,6 +179,7 @@ fn get_or_create_cache_hmac_key_with(
 /// production the CLI only creates the key once via [`get_or_create_cache_hmac_key`]).
 #[cfg(test)]
 pub(crate) fn write_cache_hmac_key(key: &[u8; CACHE_HMAC_LEN]) -> Result<(), String> {
+    invalidate_cached_hmac_key_for_scope();
     crate::with_project_vault_transaction(|directory| {
         write_open_record_unlocked(
             directory,
@@ -149,6 +195,7 @@ pub(crate) fn write_cache_hmac_key(key: &[u8; CACHE_HMAC_LEN]) -> Result<(), Str
 /// Delete the Mac-level cache HMAC key if present (test-only).
 #[cfg(test)]
 pub(crate) fn delete_cache_hmac_key() -> Result<(), String> {
+    invalidate_cached_hmac_key_for_scope();
     crate::with_project_vault_transaction(|directory| {
         delete_open_record_unlocked(
             directory,

@@ -277,7 +277,9 @@ fn clap_error_json(error: &clap::Error, help_hint: Option<&str>) -> serde_json::
         serde_json::json!(clap_help_hint(error, help_hint)),
     );
 
-    serde_json::Value::Object(object)
+    let mut value = serde_json::Value::Object(object);
+    lpm_common::secret_mask::mask_json_value(&mut value);
+    value
 }
 
 /// The error an env error's message names, when it's an env project's
@@ -322,6 +324,7 @@ fn json_error_envelope(
     if let Some(hint) = usage_hint {
         json["hint"] = serde_json::json!(hint);
     }
+    lpm_common::secret_mask::mask_json_values_only(&mut json);
     json
 }
 
@@ -1863,7 +1866,8 @@ fn push_untrusted_detail(lines: &mut Vec<SlimErrorLine>, label: &'static str, va
 }
 
 fn push_multiline_detail(lines: &mut Vec<SlimErrorLine>, label: &'static str, value: &str) {
-    let mut non_empty = value.lines().filter(|line| !line.trim().is_empty());
+    let masked = lpm_common::secret_mask::mask_active_str(value);
+    let mut non_empty = masked.lines().filter(|line| !line.trim().is_empty());
     if let Some(first) = non_empty.next() {
         push_untrusted_detail(lines, label, first);
     }
@@ -1884,7 +1888,8 @@ fn push_captured_output(lines: &mut Vec<SlimErrorLine>, label: &'static str, out
     if output.trim().is_empty() {
         return;
     }
-    push_dimmed_multiline_detail(lines, label, output.trim_end());
+    let masked = lpm_common::secret_mask::mask_active_str(output);
+    push_dimmed_multiline_detail(lines, label, masked.trim_end());
 }
 
 fn push_dimmed_multiline_detail(lines: &mut Vec<SlimErrorLine>, label: &'static str, value: &str) {
@@ -3233,6 +3238,67 @@ mod tests {
                 "  lockfiles preserved",
                 "  recovery restore the artifact, or update its owning direct dependency or override",
             ]
+        );
+    }
+
+    #[test]
+    fn error_printer_masks_active_secrets_in_json_and_human_output() {
+        let secret = "error-printer-secret-665544";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("ERR_SECRET", secret),
+        ]);
+        let _guard = lpm_common::secret_mask::register_active_patterns(patterns);
+
+        let err = lpm_common::LpmError::ScriptPhase {
+            phase: "prebuild".into(),
+            code: 1,
+            stdout: format!("out={secret}\n"),
+            stderr: format!("err={secret}\n"),
+        };
+        let lines = slim_error_lines(&err);
+        let joined: String = lines
+            .iter()
+            .map(plain_slim_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined.contains(secret), "{joined}");
+        assert!(joined.contains("[hidden:ERR_SECRET]"), "{joined}");
+
+        let task_err = lpm_common::LpmError::Task(format!("failed using {secret}"));
+        let bypass = crate::commands::install::FirewallBypassRecord::default();
+        let json = json_error_envelope(&task_err, &bypass, None);
+        let rendered = serde_json::to_string(&json).unwrap();
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(rendered.contains("[hidden:ERR_SECRET]"), "{rendered}");
+
+        // EnvValidation messages quoting invalid hidden values must be masked
+        // in both human lines and JSON envelopes.
+        let env_err = lpm_common::LpmError::EnvValidation(format!(
+            "DB_URL: invalid format, expected url, got \"{secret}\""
+        ));
+        let env_human: String = slim_error_lines(&env_err)
+            .iter()
+            .map(plain_slim_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!env_human.contains(secret), "{env_human}");
+        assert!(env_human.contains("[hidden:ERR_SECRET]"), "{env_human}");
+        let env_json = json_error_envelope(&env_err, &bypass, None);
+        let env_json_str = serde_json::to_string(&env_json).unwrap();
+        assert!(!env_json_str.contains(secret), "{env_json_str}");
+        assert!(
+            env_json_str.contains("[hidden:ERR_SECRET]"),
+            "{env_json_str}"
+        );
+        // LPM-authored JSON contract keys must never be renamed by a short secret.
+        let key_patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("SHORT_ERR", "error"),
+        ]);
+        let _key_guard = lpm_common::secret_mask::register_active_patterns(key_patterns);
+        let contract_json = json_error_envelope(&env_err, &bypass, None);
+        assert!(
+            contract_json.get("error").is_some(),
+            "contract key 'error' must not be renamed: {contract_json}"
         );
     }
 }

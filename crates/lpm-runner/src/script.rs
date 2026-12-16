@@ -12,7 +12,9 @@ mod environment;
 use environment::print_env_context;
 pub(crate) use environment::resolve_and_load_env_with_schema_validation;
 pub use environment::{
-    ScriptChildEnv, load_script_child_env_with_config, load_script_env, load_script_env_with_config,
+    ProjectMaskingState, ScriptChildEnv, load_project_mask_patterns,
+    load_script_child_env_with_config, load_script_child_env_with_config_opts, load_script_env,
+    load_script_env_with_config,
 };
 
 use crate::bin_path;
@@ -1012,6 +1014,7 @@ pub fn run_script_with_envs_config_and_package(
         false,
         dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     let eval_context = lpm_env::EvalContext {
         environment: loaded.env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(script_name),
@@ -1053,6 +1056,7 @@ pub fn run_script_with_envs_config_and_package(
             cwd: project_dir,
             path: &path,
             envs: env_vars.vars(),
+            remove_envs: env_vars.stripped_vault_keys(),
         })?;
 
         if !status.success() {
@@ -1082,6 +1086,7 @@ pub fn run_script_with_envs_config_and_package(
         cwd: project_dir,
         path: &path,
         envs: env_vars.vars(),
+        remove_envs: env_vars.stripped_vault_keys(),
     })?;
 
     if !status.success() {
@@ -1106,6 +1111,7 @@ pub fn run_script_with_envs_config_and_package(
             cwd: project_dir,
             path: &path,
             envs: env_vars.vars(),
+            remove_envs: env_vars.stripped_vault_keys(),
         })?;
 
         if !status.success() {
@@ -1194,6 +1200,7 @@ pub fn run_dev_script_with_envs_and_config(
         false,
         dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     print_env_context(&loaded);
     let validate_schema = !should_skip_env_validation();
     let validator = config
@@ -1250,6 +1257,7 @@ pub fn run_dev_script_with_envs_and_config(
                 cwd: project_dir,
                 path: &path,
                 envs: env_vars.vars(),
+                remove_envs: env_vars.stripped_vault_keys(),
             },
             &endpoint_options.stop_requested,
         )?;
@@ -1285,6 +1293,7 @@ pub fn run_dev_script_with_envs_and_config(
             cwd: project_dir,
             path: &path,
             envs: env_vars.vars(),
+            remove_envs: env_vars.stripped_vault_keys(),
         },
         endpoint_options.requested_port,
         endpoint_options.discovery,
@@ -1317,6 +1326,7 @@ pub fn run_dev_script_with_envs_and_config(
                 cwd: project_dir,
                 path: &path,
                 envs: env_vars.vars(),
+                remove_envs: env_vars.stripped_vault_keys(),
             },
             &endpoint_options.stop_requested,
         )?;
@@ -1341,6 +1351,8 @@ fn script_phase_error(
     stdout: String,
     stderr: String,
 ) -> LpmError {
+    let stdout = lpm_common::secret_mask::mask_active_string(stdout);
+    let stderr = lpm_common::secret_mask::mask_active_string(stderr);
     LpmError::ScriptPhase {
         phase: phase.to_string(),
         code: shell::exit_code(status),
@@ -1467,6 +1479,7 @@ pub fn run_package_script_bounded(
     run_script_with_output_at_path(project_dir, script_name, extra_args, None, &path, |spec| {
         let mut command = shell::shell_process(spec.command)?;
         shell::strip_inherited_env_hooks(&mut command);
+        shell::strip_command_env_keys(&mut command, spec.remove_envs);
         command
             .current_dir(spec.cwd)
             .envs(spec.envs)
@@ -1536,6 +1549,7 @@ fn run_script_with_output_at_path_and_config(
         false,
         dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     let eval_context = lpm_env::EvalContext {
         environment: loaded.env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(script_name),
@@ -1602,6 +1616,7 @@ fn run_script_with_output_at_path_and_config(
             cwd: project_dir,
             path,
             envs: environment.vars(),
+            remove_envs: environment.stripped_vault_keys(),
         }) {
             Ok(captured) => captured,
             Err(LpmError::ExitCode(code)) => {
@@ -1736,6 +1751,7 @@ fn run_command_buffered_named_with_config(
         false,
         dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     let eval_context = lpm_env::EvalContext {
         environment: loaded.env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
@@ -1770,13 +1786,14 @@ fn run_command_buffered_named_with_config(
         cwd: project_dir,
         path: &path,
         envs: env_vars.vars(),
+        remove_envs: env_vars.stripped_vault_keys(),
     })?;
 
     if !captured.status.success() {
         return Err(LpmError::ScriptWithOutput {
             code: shell::exit_code(&captured.status),
-            stdout: captured.stdout,
-            stderr: captured.stderr,
+            stdout: lpm_common::secret_mask::mask_active_string(captured.stdout),
+            stderr: lpm_common::secret_mask::mask_active_string(captured.stderr),
         });
     }
 
@@ -1911,6 +1928,7 @@ fn run_command_prefixed_named_with_config(
         false,
         dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     let eval_context = lpm_env::EvalContext {
         environment: loaded.env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
@@ -1943,6 +1961,7 @@ fn run_command_prefixed_named_with_config(
             cwd: project_dir,
             path: &path,
             envs: env_vars.vars(),
+            remove_envs: env_vars.stripped_vault_keys(),
         },
         prefix,
         color,
@@ -1951,8 +1970,8 @@ fn run_command_prefixed_named_with_config(
     if !captured.status.success() {
         return Err(LpmError::ScriptWithOutput {
             code: shell::exit_code(&captured.status),
-            stdout: captured.stdout,
-            stderr: captured.stderr,
+            stdout: lpm_common::secret_mask::mask_active_string(captured.stdout),
+            stderr: lpm_common::secret_mask::mask_active_string(captured.stderr),
         });
     }
 
@@ -2075,6 +2094,7 @@ fn run_command_named_with_envs_and_config(
         false,
         dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     let eval_context = lpm_env::EvalContext {
         environment: loaded.env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
@@ -2109,6 +2129,7 @@ fn run_command_named_with_envs_and_config(
         cwd: project_dir,
         path: &path,
         envs: env_vars.vars(),
+        remove_envs: env_vars.stripped_vault_keys(),
     })?;
 
     if !status.success() {
@@ -2260,12 +2281,29 @@ fn build_configured_local_bin_command(
         dotenv::resolve_project_environment(None, config.as_ref())?
     };
 
-    let mut env_vars = dotenv::load_project_env_unvalidated_for_resolved(
+    let vault_env = config
+        .as_ref()
+        .and_then(|config| config.tasks.get(script_name?))
+        .and_then(|task| task.vault_env.as_deref());
+    let load_mode = dotenv::resolved_load_mode(&resolved);
+    let mut layers = dotenv::load_project_env_layers_with_vault_env(
         project_dir,
-        &resolved,
+        load_mode,
+        resolved.file_path.as_deref(),
         config.as_ref(),
         dotenv::OverridePolicy::Apply,
+        vault_env,
     )?;
+    let classification = layers.classify_hidden_values(
+        load_mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),
+        config
+            .as_ref()
+            .and_then(|config| config.env_schema.as_ref()),
+    );
+    if let Some(patterns) = classification.pattern_set {
+        let _ = lpm_common::secret_mask::activate_for_session(patterns);
+    }
+    let mut env_vars = layers.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, &resolved.canonical);
     let validator = config
         .as_ref()
@@ -2283,10 +2321,12 @@ fn build_configured_local_bin_command(
         &path,
         !no_env_check,
     )?;
+    let stripped_vault_keys = env_vars.stripped_vault_keys().to_vec();
     let env_vars = env_vars.into_vars();
 
     let mut command = Command::new(&bin_path);
     shell::strip_inherited_env_hooks(&mut command);
+    shell::strip_command_env_keys(&mut command, &stripped_vault_keys);
     command
         .args(extra_args)
         .current_dir(project_dir)
@@ -2560,6 +2600,7 @@ fn run_command_captured_named_with_config(
         false,
         dotenv::OverridePolicy::Apply,
     )?;
+    let _mask_guard = loaded.activate_masking();
     let eval_context = lpm_env::EvalContext {
         environment: loaded.env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
@@ -2592,6 +2633,7 @@ fn run_command_captured_named_with_config(
             cwd: project_dir,
             path: &path,
             envs: env_vars.vars(),
+            remove_envs: env_vars.stripped_vault_keys(),
         },
         reserve_stdout,
     )?;

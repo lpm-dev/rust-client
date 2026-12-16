@@ -86,6 +86,8 @@ pub(crate) struct LoadedEnv {
     alias: Option<String>,
     /// How the env was determined.
     source: &'static str,
+    /// Secret-protection classification for the loaded Vault/override values.
+    pub(crate) classification: dotenv::ProtectedEnvClassification,
 }
 
 impl LoadedEnv {
@@ -93,6 +95,105 @@ impl LoadedEnv {
     /// moved out with what the personal overrides decide in it.
     pub(crate) fn take_child_env(&mut self) -> Result<dotenv::ChildEnv, LpmError> {
         self.layers.take_child_env()
+    }
+
+    /// Registers this environment's active masking patterns into the current
+    /// [`lpm_common::secret_mask::ActiveMaskSession`] (when open) or for the
+    /// lifetime of the returned RAII guard. No-op when unprotected.
+    pub(crate) fn activate_masking(&self) -> lpm_common::secret_mask::ActiveMaskGuard {
+        match &self.classification.pattern_set {
+            Some(patterns) => {
+                lpm_common::secret_mask::activate_for_session(std::sync::Arc::clone(patterns))
+            }
+            None => lpm_common::secret_mask::ActiveMaskGuard::inactive(),
+        }
+    }
+}
+
+/// Result of probing and loading output-masking patterns for a standalone
+/// consumer (`lpm dev` inspector, `lpm tunnel`, `lpm mcp serve`, `lpm inspect`).
+#[derive(Clone)]
+pub enum ProjectMaskingState {
+    /// The project has no vault or no `protected` marker (zero Vault value
+    /// reads performed).
+    Unprotected,
+    /// The project is protected and its masking patterns were compiled (`None`
+    /// only when the protected project currently has no hidden values that
+    /// produce masking patterns).
+    Protected(Option<std::sync::Arc<lpm_common::secret_mask::PatternSet>>),
+    /// The project is protected or its companion marker is damaged, and
+    /// patterns could not be loaded; callers must fail closed and redact
+    /// output.
+    FailClosed(String),
+}
+
+impl std::fmt::Debug for ProjectMaskingState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unprotected => formatter.write_str("ProjectMaskingState::Unprotected"),
+            Self::Protected(patterns) => formatter
+                .debug_tuple("ProjectMaskingState::Protected")
+                .field(&patterns.is_some())
+                .finish(),
+            Self::FailClosed(reason) => formatter
+                .debug_tuple("ProjectMaskingState::FailClosed")
+                .field(reason)
+                .finish(),
+        }
+    }
+}
+
+/// Probes only the open companion marker first and loads masking patterns for
+/// `project_dir` when the project is protected, without modifying the
+/// process-wide [`lpm_common::secret_mask::ActiveMaskSession`].
+///
+/// On unprotected projects this performs zero Vault value reads and triggers no
+/// approval prompts. When `all_environments` is `true`, hidden values across
+/// every Vault environment (and personal overrides) are merged into one
+/// [`lpm_common::secret_mask::PatternSet`] for standalone consumers (`lpm tunnel`,
+/// `lpm inspect`, `lpm mcp serve`) that don't know which environment a child or
+/// local server is using.
+pub fn load_project_mask_patterns(
+    project_dir: &Path,
+    script_name: Option<&str>,
+    env_mode: Option<&str>,
+    all_environments: bool,
+) -> ProjectMaskingState {
+    match lpm_vault::project_protection_marker_state(project_dir) {
+        lpm_vault::ProjectMarkerProtection::Unprotected => return ProjectMaskingState::Unprotected,
+        lpm_vault::ProjectMarkerProtection::Damaged(reason) => {
+            return ProjectMaskingState::FailClosed(reason);
+        }
+        lpm_vault::ProjectMarkerProtection::Protected => {}
+    }
+
+    let config = match lpm_json::read_lpm_json(project_dir) {
+        Ok(config) => config,
+        Err(error) => return ProjectMaskingState::FailClosed(error),
+    };
+
+    if all_environments {
+        return match lpm_vault::try_get_all_run_environments(project_dir) {
+            Ok(all) => ProjectMaskingState::Protected(dotenv::build_all_environments_pattern_set(
+                &all,
+                config.as_ref().and_then(|c| c.env_schema.as_ref()),
+            )),
+            Err(error) => ProjectMaskingState::FailClosed(error),
+        };
+    }
+
+    match resolve_and_load_env_inner(
+        project_dir,
+        script_name.unwrap_or("dev"),
+        env_mode,
+        config.as_ref(),
+        false,
+        dotenv::OverridePolicy::Apply,
+        true,
+        false,
+    ) {
+        Ok(loaded) => ProjectMaskingState::Protected(loaded.classification.pattern_set),
+        Err(error) => ProjectMaskingState::FailClosed(error.to_string()),
     }
 }
 
@@ -147,6 +248,29 @@ pub(crate) fn resolve_and_load_env_with_schema_validation(
     validate_schema: bool,
     policy: dotenv::OverridePolicy,
 ) -> Result<LoadedEnv, LpmError> {
+    resolve_and_load_env_inner(
+        project_dir,
+        script_name,
+        explicit_mode,
+        config,
+        validate_schema,
+        policy,
+        true,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_and_load_env_inner(
+    project_dir: &Path,
+    script_name: &str,
+    explicit_mode: Option<&str>,
+    config: Option<&lpm_json::LpmJsonConfig>,
+    validate_schema: bool,
+    policy: dotenv::OverridePolicy,
+    with_patterns: bool,
+    activate_session: bool,
+) -> Result<LoadedEnv, LpmError> {
     // Determine the canonical env name via the resolver.
     // Priority: 1. explicit --env flag  2. lpm.json script mapping  3. None
     let (resolved, source) = if let Some(m) = explicit_mode {
@@ -191,8 +315,32 @@ pub(crate) fn resolve_and_load_env_with_schema_validation(
     let env_name = resolved.as_ref().map(|env| env.canonical.as_str());
     let load_mode = resolved.as_ref().and_then(dotenv::resolved_load_mode);
     let file_path = resolved.as_ref().and_then(|env| env.file_path.as_deref());
-    let mut layers =
-        dotenv::load_project_env_layers(project_dir, load_mode, file_path, config, policy)?;
+    let vault_env = config
+        .and_then(|config| config.tasks.get(script_name))
+        .and_then(|task| task.vault_env.as_deref());
+    let mut layers = dotenv::load_project_env_layers_with_vault_env(
+        project_dir,
+        load_mode,
+        file_path,
+        config,
+        policy,
+        vault_env,
+    )?;
+    let classification = layers.classify_hidden_values_opts(
+        load_mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),
+        config.and_then(|config| config.env_schema.as_ref()),
+        with_patterns,
+    );
+    // Activate masking BEFORE schema validation so `LpmError::EnvValidation`
+    // messages (which may quote invalid values for keys lacking `secret: true`)
+    // are masked in both human and JSON error printers.
+    let _session_guard = if activate_session {
+        classification.pattern_set.as_ref().map(|patterns| {
+            lpm_common::secret_mask::activate_for_session(std::sync::Arc::clone(patterns))
+        })
+    } else {
+        None
+    };
     if validate_schema {
         let validator = config
             .and_then(|config| config.env_schema.as_ref())
@@ -216,6 +364,7 @@ pub(crate) fn resolve_and_load_env_with_schema_validation(
         vault_environment: load_mode.map(str::to_owned),
         alias: resolved.and_then(|env| env.alias),
         source,
+        classification,
     })
 }
 
@@ -258,9 +407,36 @@ pub struct ScriptChildEnv {
     /// The environment whose values the vault gave, `default` when none
     /// was resolved.
     pub vault_environment: String,
-    /// What identifies the values the vault gave, as an lpm the script
-    /// starts reads them; `None` when it gave none.
+    /// What identifies the values the vault gave (filtered by `vaultEnv`), as
+    /// an lpm the script starts reads them; `None` when it gave none.
     pub vault_values: Option<lpm_vault::ValuesIdentity>,
+    /// Filtered Vault values map (populated only when protected so callers can
+    /// derive a keyed `ValuesIdentity` for nested-`lpm` marker matching without
+    /// plain SHA-256 over hidden values).
+    pub protected_vault_values: HashMap<String, String>,
+    /// Digest of ONLY the public Vault values (filtered by `vaultEnv`).
+    pub public_vault_values: Option<lpm_vault::ValuesIdentity>,
+    /// Hidden Vault values (filtered by `vaultEnv`) to be fingerprinted ONLY
+    /// via HMAC keyed by `__lpm_cache_hmac__`. Empty when unprotected or when
+    /// `vaultEnv` selects only public keys.
+    pub hidden_vault_values: HashMap<String, String>,
+    /// Effective secret-protection policy for this project.
+    pub protection: lpm_vault::EffectiveProtection,
+    /// Whether level-3 brokered credentials are active (disables task cache).
+    pub has_brokered_credentials: bool,
+    /// Hidden Vault/override key names that actually reach this child process.
+    pub hidden_keys: std::collections::BTreeSet<String>,
+    /// Hidden Vault-only key names reaching this child process (excludes
+    /// personal-override-only keys so notices never leak personal override
+    /// names into shared logs).
+    pub hidden_vault_keys: std::collections::BTreeSet<String>,
+    /// Active masking pattern set for this task's hidden values; `None` when
+    /// unprotected, when `with_patterns` was `false`, or when no hidden value
+    /// yields masking patterns.
+    pub pattern_set: Option<std::sync::Arc<lpm_common::secret_mask::PatternSet>>,
+    /// Vault/override keys excluded by `tasks.<name>.vaultEnv` so task-cache
+    /// fingerprinting and launchers also strip inherited parent copies.
+    pub stripped_vault_keys: Vec<String>,
 }
 
 /// Load the validated final script environment for task-cache fingerprinting.
@@ -277,15 +453,59 @@ pub fn load_script_child_env_with_config(
     context: &NpmScriptContext,
     policy: dotenv::OverridePolicy,
 ) -> Result<ScriptChildEnv, LpmError> {
-    let mut loaded = resolve_and_load_env_with_schema_validation(
+    load_script_child_env_with_config_opts(
+        project_dir,
+        script_name,
+        explicit_mode,
+        config,
+        path,
+        command,
+        context,
+        policy,
+        true,
+    )
+}
+
+/// Like [`load_script_child_env_with_config`], allowing verification rebuilds
+/// to set `with_patterns = false` so they don't rebuild a discarded
+/// `PatternSet`.
+#[allow(clippy::too_many_arguments)]
+pub fn load_script_child_env_with_config_opts(
+    project_dir: &Path,
+    script_name: &str,
+    explicit_mode: Option<&str>,
+    config: Option<&lpm_json::LpmJsonConfig>,
+    path: &str,
+    command: &str,
+    context: &NpmScriptContext,
+    policy: dotenv::OverridePolicy,
+    with_patterns: bool,
+) -> Result<ScriptChildEnv, LpmError> {
+    let mut loaded = resolve_and_load_env_inner(
         project_dir,
         script_name,
         explicit_mode,
         config,
         false,
         policy,
+        with_patterns,
+        with_patterns,
     )?;
-    let vault_values = loaded.layers.vault_values_identity();
+    let protection = loaded.layers.protection().clone();
+    let has_brokered_credentials = loaded.layers.has_brokered_credentials();
+    let vault_values = if protection.is_protected() {
+        None
+    } else {
+        loaded.layers.vault_values_identity()
+    };
+    let protected_vault_values = if protection.is_protected() {
+        loaded.layers.vault_values_map()
+    } else {
+        HashMap::new()
+    };
+    let (public_vault_values, hidden_vault_values) = loaded
+        .layers
+        .partitioned_vault_values(&loaded.classification.hidden_keys);
     let mut vars = loaded.take_child_env()?;
     let personal_overrides = vars.override_count();
     let project_overrides = vars.overrides_identity();
@@ -307,8 +527,21 @@ pub fn load_script_child_env_with_config(
         path,
         validate_schema,
     )?;
+    let stripped_vault_keys = vars.stripped_vault_keys().to_vec();
+    let final_vars = vars.into_vars();
+    let hidden_keys: std::collections::BTreeSet<String> = loaded
+        .classification
+        .hidden_keys
+        .into_iter()
+        .filter(|key| dotenv::env_map_get(&final_vars, key).is_some())
+        .collect();
+    let hidden_vault_keys: std::collections::BTreeSet<String> = hidden_vault_values
+        .keys()
+        .filter(|key| dotenv::env_map_get(&final_vars, key).is_some())
+        .cloned()
+        .collect();
     Ok(ScriptChildEnv {
-        vars: vars.into_vars(),
+        vars: final_vars,
         personal_overrides,
         project_overrides,
         vault_environment: loaded
@@ -316,6 +549,15 @@ pub fn load_script_child_env_with_config(
             .take()
             .unwrap_or_else(|| lpm_env::DEFAULT_ENVIRONMENT.to_owned()),
         vault_values,
+        protected_vault_values,
+        public_vault_values,
+        hidden_vault_values,
+        protection,
+        has_brokered_credentials,
+        hidden_keys,
+        hidden_vault_keys,
+        pattern_set: loaded.classification.pattern_set,
+        stripped_vault_keys,
     })
 }
 

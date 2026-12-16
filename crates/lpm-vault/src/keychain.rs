@@ -1755,30 +1755,74 @@ pub(crate) fn try_read_all_environments_unlocked(
     try_read_all_environments_with_digest_unlocked(vault_id).map(|(environments, _)| environments)
 }
 
+/// Checks non-interactively whether a committed Keychain transaction journal
+/// is pending for `vault_id`'s companion marker, so a read-only marker probe
+/// fails closed instead of reading a stale pre-protection marker.
+pub(crate) fn has_pending_transaction_affecting_marker(vault_id: &str) -> Result<bool, String> {
+    let Some(encoded) = crate::macos_keychain::read_open_bytes_non_interactive(
+        &service(),
+        TRANSACTION_MARKER_ACCOUNT,
+    )?
+    else {
+        return Ok(false);
+    };
+    if encoded.len() > MAX_TRANSACTION_MARKER_BYTES {
+        return Err("vault transaction marker exceeds its size limit".to_owned());
+    }
+    let journal: TransactionJournal = serde_json::from_slice(&encoded)
+        .map_err(|error| format!("vault transaction marker is not valid JSON: {error}"))?;
+    validate_transaction_journal(&journal)?;
+    if journal.state != TransactionState::Committed {
+        return Ok(false);
+    }
+    let marker_acct = lpm_env_companion::account::marker_account(vault_id);
+    Ok(journal
+        .operations
+        .iter()
+        .any(|op| op.target_account == marker_acct))
+}
+
 pub(crate) fn try_read_all_environments_with_digest_unlocked(
     vault_id: &str,
 ) -> Result<(Option<EnvironmentMap>, Option<[u8; 32]>), String> {
-    let (environments, digest) =
+    let (environments, digest, _) =
         read_environments_with_digest(&mut KeychainProjectStorage, vault_id)?;
     crate::history::scope::observe_read(vault_id, environments.as_ref());
     Ok((environments, digest))
 }
+
+pub(crate) fn try_read_all_environments_excluding_overrides_unlocked(
+    vault_id: &str,
+) -> Result<(Option<EnvironmentMap>, crate::EffectiveProtection), String> {
+    let (environments, _, protection) =
+        read_environments_with_digest(&mut KeychainProjectStorage, vault_id)?;
+    crate::history::scope::observe_read(vault_id, environments.as_ref());
+    Ok((environments, protection))
+}
+
+type EnvironmentsRead = (
+    Option<EnvironmentMap>,
+    Option<[u8; 32]>,
+    crate::EffectiveProtection,
+);
 
 /// A project's values and their payload digest, which history doesn't see:
 /// the caller says what its operation read.
 fn read_environments_with_digest(
     storage: &mut impl ProjectStorage,
     vault_id: &str,
-) -> Result<(Option<EnvironmentMap>, Option<[u8; 32]>), String> {
+) -> Result<EnvironmentsRead, String> {
     use sha2::Digest as _;
 
-    let Some(json) = companion_gate::read_values_excluding_overrides(storage, vault_id)? else {
-        return Ok((None, None));
+    let (json, protection) =
+        companion_gate::read_values_excluding_overrides_with_protection(storage, vault_id)?;
+    let Some(json) = json else {
+        return Ok((None, None, protection));
     };
     let digest = sha2::Sha256::digest(json.as_bytes()).into();
     let environments = crate::selected_environment::parse_all(&json)
         .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
-    Ok((Some(environments), Some(digest)))
+    Ok((Some(environments), Some(digest), protection))
 }
 
 /// The values a one-environment change starts from: the Keychain's, or,
@@ -2346,22 +2390,49 @@ fn read_for_run_from(
 ) -> Result<crate::StoredRunEnvironment, String> {
     let read = companion_gate::read_for_run(storage, vault_id)?;
     let overrides = read.overrides(vault_id, env)?;
-    let identity = read
+    let overrides_identity = read
         .overrides_record
         .as_deref()
         .map(|record| crate::OverridesIdentity::of(record));
-    let Some(json) = read.into_values_text()? else {
-        return Ok((None, overrides, identity));
-    };
-    let parsed = if default_fallback {
-        crate::selected_environment::parse_with_default_fallback(&json, env)
+    let protection = read.effective_protection(vault_id);
+    let has_brokered_credentials = read.has_brokered_credentials();
+    let other_env_overrides = if protection.is_protected() && read.values.is_some() {
+        let mut all = read.all_overrides(vault_id)?;
+        all.remove(env);
+        all
     } else {
-        crate::selected_environment::parse(&json, env)
+        std::collections::BTreeMap::new()
     };
-    let values = parsed
-        .map(crate::selected_environment::SelectedVaultPayload::into_selected)
+    let Some(json) = read.into_values_text()? else {
+        return Ok(crate::StoredRunEnvironment {
+            values: None,
+            values_environment: env.to_owned(),
+            overrides,
+            overrides_identity,
+            protection,
+            has_brokered_credentials,
+            other_env_values: EnvironmentMap::new(),
+            other_env_overrides,
+        });
+    };
+    let (values, values_environment, other_env_values) =
+        crate::selected_environment::extract_run_values(
+            &json,
+            env,
+            default_fallback,
+            protection.is_protected(),
+        )
         .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
-    Ok((values, overrides, identity))
+    Ok(crate::StoredRunEnvironment {
+        values,
+        values_environment,
+        overrides,
+        overrides_identity,
+        protection,
+        has_brokered_credentials,
+        other_env_values,
+        other_env_overrides,
+    })
 }
 
 /// Every environment's values and personal overrides, read together inside
@@ -2378,10 +2449,12 @@ fn read_all_for_run_from(
 ) -> Result<crate::StoredRunEnvironments, String> {
     let read = companion_gate::read_for_run(storage, vault_id)?;
     let overrides = read.all_overrides(vault_id)?;
-    let identity = read
+    let overrides_identity = read
         .overrides_record
         .as_deref()
         .map(|record| crate::OverridesIdentity::of(record));
+    let protection = read.effective_protection(vault_id);
+    let has_brokered_credentials = read.has_brokered_credentials();
     let values = read
         .into_values_text()?
         .map(|json| {
@@ -2389,7 +2462,13 @@ fn read_all_for_run_from(
                 .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))
         })
         .transpose()?;
-    Ok((values, overrides, identity))
+    Ok(crate::StoredRunEnvironments {
+        values,
+        overrides,
+        overrides_identity,
+        protection,
+        has_brokered_credentials,
+    })
 }
 
 /// Authorize `operation` on `vault_id` against its Keychain feature marker,
@@ -3240,9 +3319,8 @@ mod tests {
             ),
         );
         let (read, found) = watch(|| {
-            let (values, _, _) =
-                read_for_run_from(&mut storage, "proj", "default", false).expect("read");
-            let mut values = values.expect("stored values");
+            let stored = read_for_run_from(&mut storage, "proj", "default", false).expect("read");
+            let mut values = stored.values.expect("stored values");
             let read = values["TOKEN"].starts_with(MARKER);
             crate::history::wipe_environment(&mut values);
             read
@@ -3251,8 +3329,8 @@ mod tests {
         assert!(!found, "a run's read of one environment is wiped");
 
         let (read, found) = watch(|| {
-            let (values, _, _) = read_all_for_run_from(&mut storage, "proj").expect("read");
-            let mut values = values.expect("stored values");
+            let stored = read_all_for_run_from(&mut storage, "proj").expect("read");
+            let mut values = stored.values.expect("stored values");
             let read = values["live"]["OTHER"].starts_with(MARKER);
             crate::history::wipe_values(&mut values);
             read

@@ -111,9 +111,27 @@ pub(super) struct RunRead {
     pub(super) values: Option<zeroize::Zeroizing<Vec<u8>>>,
     pub(super) gate: ProjectGate,
     pub(super) overrides_record: Option<zeroize::Zeroizing<Vec<u8>>>,
+    pub(super) protection_record: Option<zeroize::Zeroizing<Vec<u8>>>,
+    pub(super) has_brokered_credentials: bool,
 }
 
 impl RunRead {
+    pub(super) fn effective_protection(&self, vault_id: &str) -> crate::EffectiveProtection {
+        if !crate::companion::protection::is_protected_marker(self.gate.marker()) {
+            return crate::EffectiveProtection::Unprotected;
+        }
+        crate::companion::protection::evaluate(
+            vault_id,
+            &self.gate,
+            self.protection_record
+                .as_ref()
+                .map(|bytes| bytes.as_slice()),
+        )
+    }
+
+    pub(super) fn has_brokered_credentials(&self) -> bool {
+        self.has_brokered_credentials
+    }
     /// `environment`'s personal overrides for a run. A project without
     /// values has none: overrides live beside values, and a record left
     /// without them is one LPM Vault collects, never applies.
@@ -212,13 +230,61 @@ pub(super) fn read_values_excluding_overrides(
     storage: &mut impl ProjectStorage,
     vault_id: &str,
 ) -> Result<Option<zeroize::Zeroizing<String>>, String> {
-    authorize(storage, vault_id, Operation::ReadExcludingOverrides)?;
-    read_values(storage, vault_id)?
+    read_values_excluding_overrides_with_protection(storage, vault_id).map(|(values, _)| values)
+}
+
+pub(super) fn read_values_excluding_overrides_with_protection(
+    storage: &mut impl ProjectStorage,
+    vault_id: &str,
+) -> Result<
+    (
+        Option<zeroize::Zeroizing<String>>,
+        crate::EffectiveProtection,
+    ),
+    String,
+> {
+    let gate = authorize(storage, vault_id, Operation::ReadExcludingOverrides)?;
+    let protection = if crate::companion::protection::is_protected_marker(gate.marker()) {
+        crate::EffectiveProtection::FailClosed {
+            reason: "personal overrides excluded on a protected project".to_owned(),
+        }
+    } else {
+        crate::EffectiveProtection::Unprotected
+    };
+    let values = read_values(storage, vault_id)?
         .map(|(mut bytes, _)| {
             crate::zeroizing_text(std::mem::take(&mut *bytes))
                 .map_err(|_| "vault keychain data is not UTF-8".to_owned())
         })
-        .transpose()
+        .transpose()?;
+    Ok((values, protection))
+}
+
+pub(super) fn detect_keychain_brokered_credentials(
+    storage: &mut impl ProjectStorage,
+    marker: Option<&crate::companion::marker::Marker>,
+    vault_id: &str,
+) -> bool {
+    let marker_declares_brokered = marker.is_some_and(|marker| {
+        marker
+            .feature(crate::companion::protection::PROTECTION_FEATURE)
+            .is_some_and(|entry| {
+                entry
+                    .kinds
+                    .iter()
+                    .any(|kind| kind == crate::companion::protection::BROKERED_KIND)
+            })
+    });
+    if !marker_declares_brokered {
+        return false;
+    }
+    let brokered_account =
+        record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
+    match storage.claimed_access(&brokered_account) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 pub(super) fn read_for_run(
@@ -227,10 +293,14 @@ pub(super) fn read_for_run(
 ) -> Result<RunRead, String> {
     let gate = authorize(storage, vault_id, Operation::ReadApplyingOverrides)?;
     let Some((values, values_access)) = read_values(storage, vault_id)? else {
+        let has_brokered_credentials =
+            detect_keychain_brokered_credentials(storage, gate.marker(), vault_id);
         return Ok(RunRead {
             values: None,
             gate,
             overrides_record: None,
+            protection_record: None,
+            has_brokered_credentials,
         });
     };
     let account = record_account(OVERRIDES_KIND, vault_id, None);
@@ -252,10 +322,43 @@ pub(super) fn read_for_run(
             Some(bytes)
         }
     };
+    // Keep unprotected runs at zero added Keychain reads. When the protected
+    // marker lists the `brokered` kind, check attributes only (`claimed_access`
+    // reads metadata with no secret data and no Touch ID prompt) and fail
+    // closed on storage errors.
+    let protection_record = if crate::companion::protection::is_protected_marker(gate.marker()) {
+        let prot_account = record_account(
+            crate::companion::protection::PROTECTION_KIND,
+            vault_id,
+            None,
+        );
+        match storage.read_with_access(&prot_account)? {
+            None => None,
+            Some((bytes, access)) => {
+                let bytes = zeroize::Zeroizing::new(bytes);
+                match access {
+                    ClaimedAccess::Contradictory => {
+                        return Err(damaged(Damage::Access(CONTRADICTORY_PROTECTION.to_owned())));
+                    }
+                    ClaimedAccess::Automatic if values_access == ClaimedAccess::RequireApproval => {
+                        match_values_approval(storage, vault_id, &prot_account)?;
+                    }
+                    ClaimedAccess::Automatic | ClaimedAccess::RequireApproval => {}
+                }
+                Some(bytes)
+            }
+        }
+    } else {
+        None
+    };
+    let has_brokered_credentials =
+        detect_keychain_brokered_credentials(storage, gate.marker(), vault_id);
     Ok(RunRead {
         values: Some(values),
         gate,
         overrides_record: record,
+        protection_record,
+        has_brokered_credentials,
     })
 }
 
