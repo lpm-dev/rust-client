@@ -1,11 +1,94 @@
 #!/usr/bin/env python3
-"""Build and test the same Cargo selection on each Linux runner."""
+"""Build and run each test binary on one Linux runner.
+
+Refresh the estimates with successful full or merge queue runs, keeping the
+two junit-linux-workspace reports from each run adjacent in the argument list.
+
+    python3 scripts/ci/workspace-tests.py timings a/1.xml a/2.xml b/1.xml b/2.xml
+
+Only Cargo determines the inventory. New and short suites each weigh one second.
+"""
+import collections
+import json
 import os
+from pathlib import Path
 import re
+import statistics
+import subprocess
 import sys
+import xml.etree.ElementTree as ET
 
 
-def commands(mode, packages, partition):
+WEIGHTS = Path(__file__).with_name('linux-test-seconds.json')
+
+
+def timings(reports):
+    """Median summed test seconds per nextest binary across pairs of Linux JUnit reports."""
+    if not reports or len(reports) % 2:
+        raise ValueError('Expected both workspace reports for each run')
+    samples = collections.defaultdict(list)
+    for i in range(0, len(reports), 2):
+        totals = collections.Counter()
+        for report in reports[i:i + 2]:
+            root = ET.parse(report).getroot()
+            if root.tag != 'testsuites' or root.get('failures') != '0' or root.get('errors') != '0':
+                raise ValueError(f'Expected successful nextest results in {report}')
+            if root.find('testsuite/testcase') is None:
+                raise ValueError(f'No test cases in {report}')
+            for suite in root.findall('testsuite'):
+                totals[suite.attrib['name']] += sum(float(t.attrib['time']) for t in suite.findall('testcase'))
+        for name, seconds in totals.items():
+            samples[name].append(seconds)
+    medians = {name: round(statistics.median(values)) for name, values in samples.items()}
+    return {name: seconds for name, seconds in medians.items() if seconds > 1}
+
+
+def partitions(packages, weights):
+    """Cargo selects every matching --test name, even across package boundaries."""
+    flags = [['--lib'], ['--bins']]
+    loads = [0, 0]
+    tests = collections.Counter()
+    cli = set()
+    for package in packages:
+        owner = package['name']
+        for target in package['targets']:
+            kind, name = target['kind'], target['name']
+            if not target['test'] and kind in (['example'], ['bench'], ['custom-build']):
+                continue
+            if not target['test'] or target.get('required-features'):
+                return None
+            if kind == ['test']:
+                if not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_-]*', name):
+                    return None
+                tests[name] += weights.get(f'{owner}::{name}', 1)
+                if owner == 'lpm-cli':
+                    cli.add(name)
+            elif kind == ['bin']:
+                loads[1] += weights.get(f'{owner}::bin/{name}', 1)
+            elif kind and set(kind) <= {'lib', 'rlib', 'cdylib', 'staticlib', 'dylib', 'proc-macro'}:
+                loads[0] += weights.get(owner, 1)
+            else:
+                return None
+
+    # An integration test from lpm-cli makes Cargo build the real executable
+    # that with-hermetic-workflow-cli.sh stages on each runner.
+    if len(cli) < 2:
+        return None
+
+    def assign(index, name):
+        flags[index].extend(['--test', name])
+        loads[index] += tests.pop(name)
+
+    for index, name in enumerate(sorted(cli, key=lambda n: (tests[n], n))[:2]):
+        assign(index, name)
+    for name in sorted(tests, key=lambda n: (-tests[n], n)):
+        assign(0 if loads[0] <= loads[1] else 1, name)
+    return flags
+
+
+def commands(mode, packages, partition, inventory, weights):
+    if partition not in (1, 2) or (mode == 'pr-leaf' and partition != 1):
+        raise ValueError('Invalid Linux test partition')
     selection = ['--locked']
     if mode in ('pr-cli', 'pr-leaf'):
         if not packages or not all(re.fullmatch('lpm-[a-z0-9-]+', name) for name in packages):
@@ -26,14 +109,40 @@ def commands(mode, packages, partition):
     if mode == 'pr-cli' and not {'lpm-cli', 'lpm-workflows'}.issubset(packages):
         raise ValueError('Missing CLI or workflow tests')
     selection.extend(['--features', 'lpm-cli/internal-test-sigstore-mock'])
+    if mode == 'pr-cli':
+        inventory = [p for p in inventory if p['name'] in packages]
+    parts = partitions(inventory, weights)
+    if parts is None:
+        options = ['--partition', f'hash:{partition}/2', *options]
+    else:
+        selection.extend(parts[partition - 1])
     return [
         ['cargo', 'nextest', 'run', *selection, '--no-run'],
-        ['scripts/ci/with-hermetic-workflow-cli.sh', '--prebuilt', *run, *selection,
-         '--partition', partition, *options],
+        ['scripts/ci/with-hermetic-workflow-cli.sh', '--prebuilt', *run, *selection, *options],
     ]
 
 
-if __name__ == '__main__':
-    build, run = commands(os.environ['MODE'], os.environ['PACKAGES'].split(), os.environ['PARTITION'])
-    command = {'build': build, 'run': run}[sys.argv[1]]
+def main(action, *paths):
+    if action == 'timings':
+        WEIGHTS.write_text(json.dumps(timings(paths), sort_keys=True, indent=2) + '\n')
+        return
+    mode = os.environ['MODE']
+    inventory = []
+    if mode != 'pr-leaf':
+        metadata = subprocess.check_output(['cargo', 'metadata', '--locked', '--offline', '--no-deps',
+                                            '--format-version=1'])
+        inventory = json.loads(metadata)['packages']
+    build, run = commands(mode, os.environ['PACKAGES'].split(), int(os.environ['PARTITION']),
+                          inventory, json.loads(WEIGHTS.read_text()))
+    if action == 'build' and mode != 'pr-leaf':
+        if '--partition' in run:
+            print('Using nextest hash partitions for unsupported Cargo targets', flush=True)
+        else:
+            print(f"Building {build.count('--test')} integration target names and "
+                  f"{'library' if '--lib' in build else 'binary'} unit tests", flush=True)
+    command = {'build': build, 'run': run}[action]
     os.execvp(command[0], command)
+
+
+if __name__ == '__main__':
+    main(*sys.argv[1:])

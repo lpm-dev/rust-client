@@ -628,6 +628,27 @@ test("every test run under the retrying profile annotates its retried tests", ()
   assert.doesNotMatch(gate, /python3 scripts\/ci\/nextest-run\.py/, "Windows runners call Python `python`");
 });
 
+test("upper stack members pair short checks only within their own run and keep both workspace runners", () => {
+  const ci = readCiWorkflow();
+  assert.ok(ciJob(ci, "plan").includes(
+    "stacked: ${{ github.event_name == 'pull_request' && github.base_ref != 'main' && github.event.pull_request.head.repo.full_name == github.repository }}",
+  ));
+  assert.ok(ciJob(ci, "release-check").includes("max-parallel: ${{ needs.plan.outputs.stacked == 'true' && 1 || 2 }}"));
+  assert.doesNotMatch(ciJob(ci, "workspace-tests"), /max-parallel|concurrency:/);
+  const paired = [
+    ["lint", "engine-compatibility"],
+    ["windows-clippy", "wiping-allocator-miri"],
+    ["musl", "experimental-http3"],
+  ];
+  const groups = workflowJobs(ci).filter(([, job]) => /^    concurrency:/m.test(job));
+  assert.deepEqual(groups.map(([id]) => id).sort(), paired.flat().sort());
+  for (const [first, second] of paired) {
+    const prefix = "    concurrency: ci-${{ github.run_id }}-";
+    assert.ok(ciJob(ci, first).includes(prefix + first + "\n"));
+    assert.ok(ciJob(ci, second).includes(prefix + "${{ needs.plan.outputs.stacked == 'true' && '" + first + "' || '" + second + "' }}\n"));
+  }
+});
+
 test("only leaf PRs use one partition and the plan pins PR changes to the checked-out merge base", () => {
   const plan = ciJob(readCiWorkflow(), "plan");
   assert.match(plan, /RUSTUP_TOOLCHAIN: stable/);
@@ -637,7 +658,7 @@ test("only leaf PRs use one partition and the plan pins PR changes to the checke
   assert.match(job, /partition: \$\{\{ fromJSON\(needs.plan.outputs.mode == 'pr-leaf' && '\[1\]' \|\| '\[1,2\]'\) \}\}/);
   assert.match(job, /MODE: \$\{\{ needs.plan.outputs.mode \}\}/);
   assert.match(job, /PACKAGES: \$\{\{ needs.plan.outputs.packages \}\}/);
-  assert.match(job, /PARTITION: hash:\$\{\{ matrix.partition \}\}\/2/);
+  assert.match(job, /PARTITION: \$\{\{ matrix.partition \}\}/);
   assert.match(ciStep(job, "Build workspace tests"), /run: python3 scripts\/ci\/workspace-tests\.py build$/m);
   assert.match(ciStep(job, "Workspace tests"), /run: python3 scripts\/ci\/workspace-tests\.py run$/m);
 });
