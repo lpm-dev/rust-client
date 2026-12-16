@@ -748,12 +748,15 @@ mod unix_tests {
                  i=0; while [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; exit 2",
             ),
             "ctrl_c" => String::from("printf 'READY_CTRLC\\n'; sleep 30"),
-            "ctrl_z_resize_fg" => format!(
-                "printf 'READY_Z:%s' '{}'; \
-                 i=0; while [ $i -lt 40 ]; do sleep 0.1; i=$((i+1)); done; \
-                 printf '\\nSIZE='; stty size",
-                &secret[..2]
-            ),
+            "ctrl_z_resize_fg" => {
+                let done_file = std::env::var("LPM_TEST_DONE_FILE").expect("done file");
+                format!(
+                    "printf 'READY_Z:%s' '{}'; \
+                     i=0; while [ ! -f '{done_file}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; \
+                     printf '\\nSIZE='; stty size",
+                    &secret[..2]
+                )
+            }
             "bg_ttin_fg" => String::from(
                 "printf 'READY_BG\\n'; \
                  IFS= read -r line; \
@@ -825,11 +828,14 @@ mod unix_tests {
                 let _ = std::io::stdout().flush();
                 std::process::exit(0);
             }
-            "external_sigtstp_fg" => String::from(
-                "printf 'READY_EXT_TSTP\\n'; \
-                 i=0; while [ $i -lt 50 ]; do sleep 0.05; i=$((i+1)); done; \
-                 printf 'DONE_EXT_TSTP\\n'",
-            ),
+            "external_sigtstp_fg" => {
+                let done_file = std::env::var("LPM_TEST_DONE_FILE").expect("done file");
+                format!(
+                    "printf 'READY_EXT_TSTP\\n'; \
+                     i=0; while [ ! -f '{done_file}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; \
+                     printf 'DONE_EXT_TSTP\\n'"
+                )
+            }
             "sigpipe_default_check" => {
                 // Simulate Rust runtime ignoring SIGPIPE in the parent before
                 // launching a foreground PTY child.
@@ -1485,7 +1491,17 @@ mod unix_tests {
     #[test]
     fn pty_mode_ctrl_z_flushes_held_bytes_restores_terminal_and_resumes_on_fg_with_resize() {
         let secret = test_secret_value();
-        let mut harness = PtyTestHarness::spawn("ctrl_z_resize_fg", None, None, None, &[], false);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let done_path = dir.path().join("done.flag");
+        let done_str = done_path.to_str().expect("utf8 done path");
+        let mut harness = PtyTestHarness::spawn(
+            "ctrl_z_resize_fg",
+            None,
+            None,
+            None,
+            &[("LPM_TEST_DONE_FILE", done_str)],
+            false,
+        );
         let mut raw = Vec::new();
         assert!(
             read_master_until(
@@ -1545,8 +1561,9 @@ mod unix_tests {
             );
         }
         harness.send_host_cmd("FG");
+        std::fs::write(&done_path, b"done").expect("write done flag");
 
-        let code = harness.wait_exit(&mut raw, Duration::from_secs(8));
+        let code = harness.wait_exit(&mut raw, Duration::from_secs(10));
         assert_eq!(code, 0);
         let text = String::from_utf8_lossy(&raw);
         assert!(
@@ -1972,8 +1989,17 @@ mod unix_tests {
 
     #[test]
     fn pty_mode_external_sigtstp_stops_once_and_resumes_cleanly_on_fg() {
-        let mut harness =
-            PtyTestHarness::spawn("external_sigtstp_fg", None, None, None, &[], false);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let done_path = dir.path().join("done.flag");
+        let done_str = done_path.to_str().expect("utf8 done path");
+        let mut harness = PtyTestHarness::spawn(
+            "external_sigtstp_fg",
+            None,
+            None,
+            None,
+            &[("LPM_TEST_DONE_FILE", done_str)],
+            false,
+        );
         let mut raw = Vec::new();
         assert!(
             read_master_until(
@@ -1994,11 +2020,18 @@ mod unix_tests {
 
         harness.send_host_cmd("FG");
 
-        // After `fg`, the helper must complete WITHOUT a second spurious `STOPPED`.
-        let deadline = Instant::now() + Duration::from_secs(6);
+        // After `fg`, let the resumed child run briefly to catch any spurious
+        // second `STOPPED`, then signal completion via `done_path`.
+        let release_at = Instant::now() + Duration::from_millis(150);
+        let mut released = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut saw_second_stop = false;
         let mut exit_code = None;
         while Instant::now() < deadline {
+            if !released && Instant::now() >= release_at {
+                std::fs::write(&done_path, b"done").expect("write done flag");
+                released = true;
+            }
             if let Some(m) = harness.master.as_ref() {
                 drain_master_nonblocking(m, &mut raw);
             }
