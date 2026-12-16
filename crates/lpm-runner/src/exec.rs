@@ -266,6 +266,23 @@ pub fn execute_exec_plan_with_config_and_signals(
         .pattern_set
         .map(lpm_common::secret_mask::activate_for_session);
     let mut env_vars = layers.take_child_env()?;
+    let exec_label = plan
+        .command
+        .program
+        .file_name()
+        .and_then(|n| n.to_str())
+        .or_else(|| plan.command.program.to_str());
+    let _broker_guard = crate::broker_session::BrokerRuntimeGuard::open_for_layers(
+        project_dir,
+        &resolved.canonical,
+        layers.values_environment(),
+        config.and_then(|c| c.vault.as_deref()),
+        layers.brokered(),
+        exec_label,
+        &plan.command.env_overrides,
+        env_vars.vars(),
+        crate::broker_session::BrokerPolicy::Open,
+    )?;
     dotenv::announce_personal_overrides(&env_vars, &resolved.canonical);
     let validator = config
         .filter(|_| !plan.no_env_check)
@@ -280,7 +297,7 @@ pub fn execute_exec_plan_with_config_and_signals(
         },
         &plan.command.path,
         !plan.no_env_check,
-        &plan.command.env_overrides,
+        _broker_guard.trusted_env(),
     )?;
     let env_vars = env_vars.into_vars();
 

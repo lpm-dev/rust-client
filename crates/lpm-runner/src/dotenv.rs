@@ -722,6 +722,18 @@ impl ProjectEnvLayers {
         self.has_brokered_credentials
     }
 
+    pub(crate) fn brokered(&self) -> &lpm_vault::EffectiveBrokered {
+        &self.brokered
+    }
+
+    pub(crate) fn values_environment(&self) -> &str {
+        self.raw_vault_read
+            .as_deref()
+            .map_or(&self.requested_environment, |r| {
+                r.values_environment.as_str()
+            })
+    }
+
     /// Classifies this environment's unfiltered Vault and personal-override
     /// values (plus cross-environment hidden values for taint) under
     /// `self.protection` and `schema`.

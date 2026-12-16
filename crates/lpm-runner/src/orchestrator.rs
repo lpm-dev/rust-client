@@ -1505,6 +1505,9 @@ pub fn run_services_with_config(
         crate::dotenv::OverridePolicy::Apply,
     )?;
     let _mask_guard = loaded.activate_masking();
+    let broker_warning_vars = loaded.layers.vault_values_map();
+    let broker_guard =
+        loaded.open_broker_session(project_dir, config, Some("dev"), &broker_warning_vars)?;
     let validate_schema = !crate::script::should_skip_env_validation();
     let validator = config
         .filter(|_| validate_schema)
@@ -1529,7 +1532,7 @@ pub fn run_services_with_config(
             .get(name)
             .unwrap_or(&crate::bin_path::ManagedRuntimeHint::Unknown);
         let service_path = service_path_for_cwd(&service_cwds[name], runtime_hint)?;
-        crate::dotenv::validate_child_env(
+        crate::dotenv::validate_child_env_with_trusted(
             &mut env,
             validator.as_ref(),
             lpm_env::EvalContext {
@@ -1539,6 +1542,7 @@ pub fn run_services_with_config(
             },
             &service_path.value,
             validate_schema,
+            broker_guard.trusted_env(),
         )
         .map_err(|error| LpmError::EnvValidation(format!("service '{name}': {error}")))?;
         service_paths.insert(name.clone(), service_path);
@@ -1940,6 +1944,7 @@ pub fn run_services_with_config(
             env_validator: validator.as_ref(),
             env_name: env_name.as_deref().unwrap_or("default"),
             validate_env_schema: validate_schema,
+            broker_trusted_env: broker_guard.trusted_env(),
             port_map: &port_map,
             color_map: &color_map,
             service_names: &service_names,

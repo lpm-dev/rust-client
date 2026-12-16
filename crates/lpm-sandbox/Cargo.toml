@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Filesystem-scoped post-install script sandboxing for LPM"
 
 [dependencies]
+lpm-broker-protocol = { workspace = true }
 lpm-common = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

@@ -186,16 +186,19 @@ pub(crate) fn render_profile_widening(
         extras.push(quoted_path(p, &field)?);
     }
 
-    // The socket rules add about 400 bytes, plus each approved socket's path.
+    // The socket rules add about 400 bytes, plus each approved socket's path,
+    // and the broker port-block outbound/bind denies add ~3.2 KiB.
     let network_services = if deny_outbound_network {
         NETWORK_SERVICE_REFUSAL.len()
     } else {
         0
     };
     let mut out = String::with_capacity(
-        6144 + APP_CONTROL_REFUSAL.len()
+        10240
+            + APP_CONTROL_REFUSAL.len()
             + CODE_LAUNCHING_SERVICE_REFUSAL.len()
             + XCODE_SERVICE_REFUSAL.len()
+            + BROKER_NETWORK_BYPASS_SERVICE_REFUSAL.len()
             + BUNDLED_XPC_SERVICE_REFUSAL.len()
             + network_services
             + 128 * extras.len()
@@ -417,6 +420,11 @@ pub(crate) fn render_profile_widening(
             &writable_roots,
         );
     }
+    // Always deny outbound connects and local binds on LPM's reserved loopback
+    // credential-broker port block (23552..=23615) in every posture — emitted
+    // after every network allow and also in strict mode so strict log-only
+    // derives from it and keeps both denies enforced.
+    render_broker_port_block_denies(&mut out);
 
     // node-gyp + electron-rebuild fork helper processes + basic
     // process-info introspection the dynamic linker + libSystem
@@ -499,6 +507,12 @@ pub(crate) fn render_profile_widening(
         out.push_str("\")\n");
     }
     out.push_str("  (global-name \"");
+    out.push_str(lpm_broker_protocol::AGENT_MACH_SERVICE);
+    out.push_str("\")\n");
+    out.push_str("  (global-name \"");
+    out.push_str(lpm_broker_protocol::AGENT_MANAGE_MACH_SERVICE);
+    out.push_str("\")\n");
+    out.push_str("  (global-name \"");
     out.push_str(
         lpm_common::platform::MACOS_LIFECYCLE_SANDBOX_MARK
             .to_str()
@@ -508,6 +522,7 @@ pub(crate) fn render_profile_widening(
     out.push_str(")\n");
     out.push_str(CODE_LAUNCHING_SERVICE_REFUSAL);
     out.push_str(XCODE_SERVICE_REFUSAL);
+    out.push_str(BROKER_NETWORK_BYPASS_SERVICE_REFUSAL);
     if deny_outbound_network {
         out.push_str(NETWORK_SERVICE_REFUSAL);
     }
@@ -585,6 +600,23 @@ fn render_unix_socket_rules(
                 socket.display()
             ),
         }
+    }
+    out.push_str(")\n");
+}
+
+/// Denies both `network-outbound` and `network-bind` on the entire frozen
+/// Level-3 broker port block (`23552..=23615`) as one grouped rule each.
+/// Rendered after every network allow and kept enforced in log-only profiles.
+fn render_broker_port_block_denies(out: &mut String) {
+    use std::fmt::Write as _;
+    out.push_str("(deny network-outbound\n");
+    for port in lpm_broker_protocol::PORT_BLOCK_START..=lpm_broker_protocol::PORT_BLOCK_END {
+        let _ = writeln!(out, "  (remote ip \"*:{port}\")");
+    }
+    out.push_str(")\n");
+    out.push_str("(deny network-bind\n");
+    for port in lpm_broker_protocol::PORT_BLOCK_START..=lpm_broker_protocol::PORT_BLOCK_END {
+        let _ = writeln!(out, "  (local ip \"*:{port}\")");
     }
     out.push_str(")\n");
 }
@@ -769,11 +801,31 @@ pub(crate) const BUNDLED_XPC_SERVICE_REFUSAL: &str =
 // launchd's own job submission refuse a sandboxed client; the services that
 // submit jobs for a client are refused in every posture
 // (CODE_LAUNCHING_SERVICE_REFUSAL).
+/// System services that can reach loopback broker ports from outside the
+/// script's sandbox: background transfers, proxy auto-configuration, and
+/// directory nodes. Refused in every posture (including log-only) so a script
+/// cannot bypass the reserved port-block denies through them.
+#[cfg(test)]
+pub(crate) const BROKER_NETWORK_BYPASS_SERVICES: &[&str] = &[
+    "com.apple.nsurlsessiond",
+    "com.apple.nsurlsessiond-launchondemand",
+    "com.apple.cfnetwork.cfnetworkagent",
+    "com.apple.system.opendirectoryd.api",
+];
+
+const BROKER_NETWORK_BYPASS_SERVICE_REFUSAL: &str = concat!(
+    "(deny mach-lookup\n",
+    "  (global-name \"com.apple.nsurlsessiond\")\n",
+    "  (global-name \"com.apple.nsurlsessiond-launchondemand\")\n",
+    "  (global-name \"com.apple.cfnetwork.cfnetworkagent\")\n",
+    "  (global-name \"com.apple.system.opendirectoryd.api\")\n",
+    ")\n",
+);
+
 strict_network_services!(
     "com.apple.AppSSO.service-xpc",
     "com.apple.SystemConfiguration.PPPController",
     "com.apple.SystemConfiguration.SCNetworkReachability",
-    "com.apple.cfnetwork.cfnetworkagent",
     "com.apple.dnssd.service",
     "com.apple.nehelper",
     "com.apple.nesessionmanager",
@@ -789,13 +841,9 @@ strict_network_services!(
     "com.apple.corewlan-xpc",
     "com.apple.nesessionmanager.content-filter",
     "com.apple.networkserviceproxy.fetch-token",
-    "com.apple.nsurlsessiond",
     // application.sb grants this one only with a network entitlement:
     "org.h5l.kcm",
-    // Background transfers, directory nodes such as LDAP, certificate issuer
-    // and revocation fetches, map searches and Safe Browsing lookups:
-    "com.apple.nsurlsessiond-launchondemand",
-    "com.apple.system.opendirectoryd.api",
+    // Certificate issuer and revocation fetches, map searches and Safe Browsing lookups:
     "com.apple.trustd",
     "com.apple.trustd.agent",
     "com.apple.geod",
@@ -3778,7 +3826,15 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         let listed = STRICT_NETWORK_SERVICES
             .iter()
-            .filter(|name| !FETCHERS_APPLE_DOES_NOT_GATE.contains(name))
+            .chain(BROKER_NETWORK_BYPASS_SERVICES.iter())
+            .filter(|name| {
+                !FETCHERS_APPLE_DOES_NOT_GATE.contains(name)
+                    && !matches!(
+                        **name,
+                        "com.apple.nsurlsessiond-launchondemand"
+                            | "com.apple.system.opendirectoryd.api"
+                    )
+            })
             .map(|name| (*name).to_owned())
             .collect::<std::collections::BTreeSet<_>>();
         let missing = exact.difference(&listed).collect::<Vec<_>>();
@@ -3967,9 +4023,7 @@ mod tests {
 
     /// The services strict mode refuses although Apple's profiles don't gate
     /// them on network access, pinned apart from the rule's own list.
-    const FETCHERS_APPLE_DOES_NOT_GATE: [&str; 6] = [
-        "com.apple.nsurlsessiond-launchondemand",
-        "com.apple.system.opendirectoryd.api",
+    const FETCHERS_APPLE_DOES_NOT_GATE: [&str; 4] = [
         "com.apple.trustd",
         "com.apple.trustd.agent",
         "com.apple.geod",
@@ -3983,6 +4037,65 @@ mod tests {
                 NETWORK_SERVICE_REFUSAL.contains(&format!("(global-name \"{name}\")")),
                 "strict mode no longer refuses {name}"
             );
+        }
+    }
+
+    #[test]
+    fn every_posture_including_log_only_denies_broker_ports_mach_services_and_network_bypass_services()
+     {
+        for (label, profile) in [
+            ("default", render_profile(&spec(), false).unwrap()),
+            ("strict", render_profile(&spec(), true).unwrap()),
+            ("log-only", render_logonly_profile(&spec(), false).unwrap()),
+            (
+                "strict log-only",
+                render_logonly_profile(&spec(), true).unwrap(),
+            ),
+        ] {
+            let outbound_pos = profile
+                .find("(deny network-outbound\n  (remote ip \"*:23552\")\n")
+                .unwrap_or_else(|| panic!("{label}: missing broker outbound port-block deny"));
+            let bind_pos = profile
+                .find("(deny network-bind\n  (local ip \"*:23552\")\n")
+                .unwrap_or_else(|| panic!("{label}: missing broker bind port-block deny"));
+            if let Some(allow_pos) = profile.rfind("(allow network") {
+                assert!(
+                    outbound_pos > allow_pos && bind_pos > allow_pos,
+                    "{label}: broker port-block denies must come after every network allow"
+                );
+            }
+            for port in lpm_broker_protocol::PORT_BLOCK_START..=lpm_broker_protocol::PORT_BLOCK_END
+            {
+                assert!(
+                    profile.contains(&format!("(remote ip \"*:{port}\")")),
+                    "{label}: missing remote deny for port {port}"
+                );
+                assert!(
+                    profile.contains(&format!("(local ip \"*:{port}\")")),
+                    "{label}: missing local bind deny for port {port}"
+                );
+            }
+            for svc in [
+                lpm_broker_protocol::AGENT_MACH_SERVICE,
+                lpm_broker_protocol::AGENT_MANAGE_MACH_SERVICE,
+            ] {
+                assert!(
+                    profile.contains(&format!("(global-name \"{svc}\")")),
+                    "{label}: missing broker Mach service deny for {svc}"
+                );
+            }
+            assert!(
+                profile.contains(BROKER_NETWORK_BYPASS_SERVICE_REFUSAL),
+                "{label}: missing always-enforced network-bypass service refusal"
+            );
+            for svc in BROKER_NETWORK_BYPASS_SERVICES {
+                assert!(
+                    !profile.contains(&format!(
+                        "(allow (with report) mach-lookup\n  (global-name \"{svc}\")"
+                    )),
+                    "{label}: {svc} must stay denied in log-only"
+                );
+            }
         }
     }
 

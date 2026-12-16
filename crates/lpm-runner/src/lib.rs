@@ -20,6 +20,7 @@
 //! ```
 
 pub mod bin_path;
+pub mod broker_session;
 pub mod child_io;
 pub mod dag;
 pub mod dev_endpoint;
@@ -54,6 +55,7 @@ pub type ShutdownStartedCallback =
 pub(crate) fn invoke_shutdown_started(
     callback: &mut Option<ShutdownStartedCallback>,
 ) -> Result<(), lpm_common::LpmError> {
+    crate::broker_session::close_all_active_sessions(true);
     #[cfg(windows)]
     {
         invoke_shutdown_started_while(callback, crate::execution::console_closing)

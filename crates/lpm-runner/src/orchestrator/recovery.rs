@@ -168,6 +168,7 @@ pub(super) struct RecoveryContext<'a> {
     pub(super) env_validator: Option<&'a lpm_env::EnvValidator<'a>>,
     pub(super) env_name: &'a str,
     pub(super) validate_env_schema: bool,
+    pub(super) broker_trusted_env: &'a [(String, String)],
     pub(super) port_map: &'a ServicePortMap,
     pub(super) color_map: &'a HashMap<String, &'static str>,
     pub(super) service_names: &'a [String],
@@ -838,7 +839,7 @@ fn start_restart_service(
             return None;
         }
     };
-    if let Err(error) = crate::dotenv::validate_child_env(
+    if let Err(error) = crate::dotenv::validate_child_env_with_trusted(
         &mut env,
         context.env_validator,
         lpm_env::EvalContext {
@@ -848,6 +849,7 @@ fn start_restart_service(
         },
         &service_path.value,
         context.validate_env_schema,
+        context.broker_trusted_env,
     ) {
         let error = sanitize_terminal_inline(&error.to_string()).into_owned();
         if let Some(state) = states.get_mut(name) {
@@ -1413,6 +1415,7 @@ mod tests {
             env_validator: None,
             env_name: "default",
             validate_env_schema: false,
+            broker_trusted_env: &[],
             port_map: &ServicePortMap::new(),
             color_map: &HashMap::new(),
             service_names: &service_names,
@@ -1498,6 +1501,7 @@ mod tests {
             env_validator: None,
             env_name: "default",
             validate_env_schema: false,
+            broker_trusted_env: &[],
             port_map: &ServicePortMap::new(),
             color_map: &HashMap::new(),
             service_names: &service_names,
@@ -1591,6 +1595,7 @@ mod tests {
                 env_validator: None,
                 env_name: "default",
                 validate_env_schema: false,
+                broker_trusted_env: &[],
                 port_map: &ServicePortMap::new(),
                 color_map: &HashMap::new(),
                 service_names: &service_names,

@@ -49,6 +49,13 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 tokio-rustls = "0.26"
 reqwest = { workspace = true, features = ["blocking"] }
+lpm-broker-client = { path = "../../crates/lpm-broker-client", features = ["acceptance-test-hooks"] }
+lpm-broker-core = { path = "../../crates/lpm-broker-core" }
+lpm-broker-protocol = { path = "../../crates/lpm-broker-protocol" }
+lpm-env-companion = { path = "../../crates/lpm-env-companion" }
+lpm-http = { path = "../../crates/lpm-http" }
+lpm-http-broker = { path = "../../crates/lpm-http-broker", features = ["test-hooks"] }
+lpm-pg-broker = { path = "../../crates/lpm-pg-broker" }
 lpm-runtime = { path = "../../crates/lpm-runtime" }
 lpm-plugin = { path = "../../crates/lpm-plugin" }
 lpm-common = { path = "../../crates/lpm-common" }
@@ -83,6 +90,7 @@ p256 = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
 hkdf = { workspace = true }
+zeroize = { version = "1", features = ["std"] }
 
 # Workflows-local copy of the `socket-probe` test bin so
 # `cargo test -p lpm-workflows` (and CI's `--workspace` run) builds it as

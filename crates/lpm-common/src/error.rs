@@ -473,6 +473,10 @@ pub const ENV_BROKER_PORTS_EXHAUSTED: &str = "env_broker.ports_exhausted";
 pub const ENV_BROKER_CREDENTIAL_HELD: &str = "env_broker.credential_held";
 pub const ENV_BROKER_LOCAL_NETWORK_DENIED: &str = "env_broker.local_network_denied";
 pub const ENV_BROKER_RELAY_THROTTLED: &str = "env_broker.relay_throttled";
+pub const ENV_BROKER_SESSION_ENDED: &str = "env_broker.session_ended";
+pub const ENV_BROKER_RESTART_REQUIRED: &str = "env_broker.restart_required";
+pub const ENV_BROKER_SESSION_NOT_FOUND: &str = "env_broker.session_not_found";
+pub const ENV_BROKER_RELAY_UNAVAILABLE: &str = "env_broker.relay_unavailable";
 
 /// Top-level error type for all LPM operations.
 ///

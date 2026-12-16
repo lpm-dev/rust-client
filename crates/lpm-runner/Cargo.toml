@@ -9,10 +9,15 @@ description = "Script execution engine for LPM — PATH injection, pre/post hook
 
 [dependencies]
 tempfile = "3"
+lpm-broker-client = { workspace = true }
+lpm-broker-protocol = { workspace = true }
 lpm-cert = { workspace = true }
 lpm-common = { workspace = true }
 lpm-env = { workspace = true }
 lpm-env-source.workspace = true
+lpm-http = { workspace = true }
+url = "2"
+webpki-root-certs = { workspace = true }
 cap-std = "4.0.2"
 lpm-workspace = { path = "../lpm-workspace" }
 lpm-runtime = { path = "../lpm-runtime" }

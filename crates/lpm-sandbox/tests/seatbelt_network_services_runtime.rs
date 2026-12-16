@@ -201,15 +201,74 @@ fn strict_mode_still_resolves_users_and_groups() {
 }
 
 #[test]
-fn strict_log_only_lets_a_service_request_through() {
-    let listener = Listener::start();
-    let (program, args) = probe("background-download", &listener);
-    let ran = run(SandboxMode::LogOnly, true, &program, &args);
-    assert!(ran.completed(), "log-only never made the request: {ran}");
-    assert!(
-        listener.connections_after(1, Duration::from_secs(10)) >= 1,
-        "log-only refused a background transfer instead of reporting it: {ran}"
+fn every_posture_including_log_only_refuses_background_transfer_proxy_autoconfig_and_directory_services()
+ {
+    for (label, mode, deny_outbound_network) in [
+        ("default", SandboxMode::Enforce, false),
+        ("log-only", SandboxMode::LogOnly, false),
+        ("strict log-only", SandboxMode::LogOnly, true),
+    ] {
+        let listener = Listener::start();
+        let (program, args) = probe("background-download", &listener);
+        let ran = run(mode, deny_outbound_network, &program, &args);
+        assert!(
+            ran.completed(),
+            "{label}: background-download didn't finish: {ran}"
+        );
+        assert_eq!(
+            listener.connections_after(1, Duration::from_secs(3)),
+            0,
+            "{label}: script reached port {} through nsurlsessiond: {ran}",
+            listener.port
+        );
+    }
+}
+
+#[test]
+fn every_posture_refuses_outbound_and_bind_on_broker_port_block() {
+    let blocked_port = lpm_broker_protocol::PORT_BLOCK_START;
+    let listener = TcpListener::bind(("127.0.0.1", blocked_port));
+    // Test outbound connect if we could bind the blocked port (skip connect check
+    // only if another local process already holds the port, still testing bind).
+    let connect_cmd = format!(
+        "python3 -c 'import socket, sys; s = socket.socket(); s.settimeout(1); \
+         sys.exit(0 if s.connect_ex((\"127.0.0.1\", {blocked_port})) == 0 else 1)'"
     );
+    let bind_port = lpm_broker_protocol::PORT_BLOCK_END;
+    let bind_cmd = format!(
+        "python3 -c 'import socket, sys; s = socket.socket(); \
+         s.bind((\"127.0.0.1\", {bind_port})); sys.exit(0)'"
+    );
+    for (label, mode, deny_outbound_network) in [
+        ("default", SandboxMode::Enforce, false),
+        ("strict", SandboxMode::Enforce, true),
+        ("log-only", SandboxMode::LogOnly, false),
+        ("strict log-only", SandboxMode::LogOnly, true),
+    ] {
+        if listener.is_ok() {
+            let ran = run(
+                mode,
+                deny_outbound_network,
+                "/bin/sh",
+                &["-c".to_owned(), connect_cmd.clone()],
+            );
+            assert!(
+                !ran.status.is_some_and(|s| s.success()),
+                "{label}: sandboxed script connected to broker port {blocked_port}: {ran}"
+            );
+        }
+        let ran_bind = run(
+            mode,
+            deny_outbound_network,
+            "/bin/sh",
+            &["-c".to_owned(), bind_cmd.clone()],
+        );
+        assert!(
+            !ran_bind.status.is_some_and(|s| s.success()),
+            "{label}: sandboxed script bound broker port {bind_port}: {ran_bind}"
+        );
+    }
+    drop(listener);
 }
 
 /// A loopback listener that answers with headers and part of the body, then

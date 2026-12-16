@@ -92,6 +92,10 @@ fn static_broker_error_code(raw: &str) -> Option<&'static str> {
             Some(lpm_common::ENV_BROKER_LOCAL_NETWORK_DENIED)
         }
         lpm_common::ENV_BROKER_RELAY_THROTTLED => Some(lpm_common::ENV_BROKER_RELAY_THROTTLED),
+        lpm_common::ENV_BROKER_SESSION_ENDED => Some(lpm_common::ENV_BROKER_SESSION_ENDED),
+        lpm_common::ENV_BROKER_RESTART_REQUIRED => Some(lpm_common::ENV_BROKER_RESTART_REQUIRED),
+        lpm_common::ENV_BROKER_SESSION_NOT_FOUND => Some(lpm_common::ENV_BROKER_SESSION_NOT_FOUND),
+        lpm_common::ENV_BROKER_RELAY_UNAVAILABLE => Some(lpm_common::ENV_BROKER_RELAY_UNAVAILABLE),
         _ => None,
     }
 }
@@ -379,7 +383,7 @@ fn current_home_env_key() -> HomeEnvKey {
 
 /// Computes (and caches by home env tuple) the secret-free [`HomeScope`] for
 /// the current LPM root without exposing any raw Keychain service name.
-pub(crate) fn home_scope_for_current_process() -> Result<HomeScope, String> {
+pub fn home_scope_for_current_process() -> Result<HomeScope, String> {
     let key = current_home_env_key();
     let cache = HOME_SCOPE_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock()
