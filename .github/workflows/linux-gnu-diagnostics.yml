@@ -33,20 +33,19 @@ jobs:
         with:
           persist-credentials: false
 
-      # The fat-LTO link of lpm-rs peaks at about 20 GB on arm64 Linux, whose
-      # runner has 16 GB of memory and 3 GB of swap, and at about 9 GB on x64.
-      # arm64 needs the extra swap, so it stops here when it can't have it,
-      # not in an out-of-memory kill 25 minutes into the build; x64 takes it as
-      # headroom when / has room to spare.
+      # Both the arm64 link and x64 BOLT instrumentation can exceed the
+      # runner's 16 GiB of RAM and 3 GiB of default swap.
       - name: Add swap for the release link
         if: runner.os == 'Linux'
+        env:
+          PORTABLE_GLIBC: ${{ matrix.portable_glibc }}
         run: |
           set -euo pipefail
           swap=/lpm-release-swap
           size_gb=12
           keep_free_gb=30
           refuse() {
-            if [ "$RUNNER_ARCH" = ARM64 ]; then
+            if [ "$PORTABLE_GLIBC" = true ]; then
               echo "::error::$1"
               exit 1
             fi
@@ -94,6 +93,27 @@ jobs:
           llvm-bolt-20 --version
           merge-fdata-20 --version
 
+      - name: Confirm systemd memory limits and unprivileged Docker access
+        run: |
+          set -euo pipefail
+          limit=()
+          if [ "$RUNNER_ARCH" = X64 ]; then
+            limit=(sudo systemd-run --wait --pipe --collect
+              --uid="$(id -un)" --working-directory="$PWD"
+              --property=MemoryMax=13G --property=MemorySwapMax=12G)
+          fi
+          # shellcheck disable=SC2016
+          "${limit[@]}" bash -ceu '
+            test "$(id -u)" != 0
+            id
+            cgroup="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+            cat "$cgroup/memory.max" "$cgroup/memory.swap.max"
+            test "$(cat "$cgroup/memory.max")" = 13958643712
+            test "$(cat "$cgroup/memory.swap.max")" = 12884901888
+            docker version --format "{{.Server.Version}}"
+            command -v llvm-bolt-20 merge-fdata-20
+          '
+
       - name: Compile instrumented executable
         env:
           MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
@@ -127,7 +147,7 @@ jobs:
             PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -C link-arg=-Wl,--stub-group-size=67108864"
           fi
 
-          RUSTFLAGS="$PASS1_RUSTFLAGS" docker run --rm --memory=13g --memory-swap=25g \
+          RUSTFLAGS="$PASS1_RUSTFLAGS" docker run --rm \
             --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/work" \
             --mount "type=bind,source=$PGO_DIR,target=/pgo" \
@@ -182,7 +202,7 @@ jobs:
           monitor=$!
           trap 'kill "$monitor" 2>/dev/null || true' EXIT
           LLVM_PROFDATA="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/ { print $2 }')/bin/llvm-profdata"
-          docker run --rm --memory=13g --memory-swap=25g --network none \
+          docker run --rm --network none \
             --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD/scripts/release,target=/scripts,readonly" \
             --mount "type=bind,source=$PGO_DIR,target=/pgo" \
@@ -223,7 +243,7 @@ jobs:
           # Keep symbols via -Cstrip=none in RUSTFLAGS (not CARGO_PROFILE_RELEASE_STRIP)
           # so Cargo's -C metadata hashes still match Pass 1.
           PASS2_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-use=/pgo/merged.profdata -Cstrip=none -C link-arg=-Wl,--emit-relocs"
-          RUSTFLAGS="$PASS2_RUSTFLAGS" docker run --rm --memory=13g --memory-swap=25g \
+          RUSTFLAGS="$PASS2_RUSTFLAGS" docker run --rm \
             --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/work" \
             --mount "type=bind,source=$PGO_DIR,target=/pgo,readonly" \
@@ -254,14 +274,14 @@ jobs:
           df -h /
           du -sh "$PGO_DIR"/* || true
 
-      - name: Instrument, train and optimize with BOLT
+      - name: Optimize GNU Linux binary with BOLT
+        if: matrix.portable_glibc == true
         env:
-          MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
           MATRIX_TARGET: ${{ matrix.target }}
           MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
         run: |
           set -euo pipefail
-          PGO_DIR="$RUNNER_TEMP/pgo"
+          BOLT_DIR=$(mktemp -d "$RUNNER_TEMP/bolt.XXXXXX")
           (
             while true; do
               date -u
@@ -273,20 +293,27 @@ jobs:
             done
           ) &
           monitor=$!
-          trap 'kill "$monitor" 2>/dev/null || true' EXIT
-          LLVM_BOLT=llvm-bolt-20 \
+          trap 'kill "$monitor" 2>/dev/null || true; rm -rf "$BOLT_DIR"' EXIT
+          SYSROOT="$(rustc --print sysroot)"
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          # BOLT runs on the host, outside the build container. Reserve RAM
+          # for the runner so it can keep reporting while BOLT uses swap.
+          limit=()
+          if [ "$RUNNER_ARCH" = X64 ]; then
+            limit=(sudo systemd-run --wait --pipe --collect
+              --uid="$(id -un)" --working-directory="$PWD"
+              --property=MemoryMax=13G --property=MemorySwapMax=12G)
+          fi
+          "${limit[@]}" env LLVM_BOLT=llvm-bolt-20 \
             MERGE_FDATA=merge-fdata-20 \
+            LLVM_STRIP="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-strip" \
             bash scripts/release/bolt-optimize.sh \
               --input "target/${MATRIX_TARGET}/release/lpm-rs" \
-              --output "$PGO_DIR/lpm-rs-bolt" \
-              --work-dir "$PGO_DIR/bolt-work" \
+              --output "$BOLT_DIR/lpm-rs-bolt" \
+              --work-dir "$BOLT_DIR/bolt-work" \
               --train-docker-image "${MATRIX_TRAIN_IMAGE}" \
               --skip-smoke
-          mv -f "$PGO_DIR/lpm-rs-bolt" "target/${MATRIX_TARGET}/release/lpm-rs"
-
-          free -m
-          df -h /
-          du -sh "$PGO_DIR"/* || true
+          mv -f "$BOLT_DIR/lpm-rs-bolt" "target/${MATRIX_TARGET}/release/lpm-rs"
 
       - name: Stage non-macOS binary
         if: runner.os != 'macOS'
