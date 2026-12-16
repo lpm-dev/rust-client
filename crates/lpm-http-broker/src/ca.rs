@@ -1,0 +1,534 @@
+//! Two-level ephemeral P-256 session CA (root + name-constrained intermediate)
+//! and upstream TLS client configuration builders.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use lpm_env_companion::brokered::HttpUpstreamTrust;
+use parking_lot::RwLock;
+use rcgen::{
+    BasicConstraints, CertificateParams, CidrSubnet, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    NameConstraints, PKCS_ECDSA_P256_SHA256, SanType,
+};
+use rustls::RootCertStore;
+use rustls::client::ClientConfig;
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::server::{ClientHello as RustlsClientHello, ResolvesServerCert, ServerConfig};
+use rustls::sign::CertifiedKey;
+use thiserror::Error;
+use time::OffsetDateTime;
+use zeroize::Zeroizing;
+
+/// Clock skew backdate applied to generated session certificates.
+const CERT_BACKDATE_SECS: i64 = 300;
+/// Maximum number of cached leaf certificates per session CA.
+const MAX_CACHED_LEAVES: usize = 256;
+
+#[derive(Debug, Error)]
+pub enum CaError {
+    #[error("session CA requires at least one bound host")]
+    NoPermittedHosts,
+    #[error("invalid DNS host for certificate constraint or SAN: {0:?}")]
+    InvalidHost(String),
+    #[error("failed to generate or sign session certificate: {0}")]
+    CertGeneration(String),
+    #[error("failed to configure TLS: {0}")]
+    TlsConfig(String),
+    #[error("upstream trust store contains no usable root certificates: {0}")]
+    EmptyTrustStore(String),
+}
+
+/// Portable session CA material passed from the Agent to the Relay in a session grant.
+///
+/// The ephemeral root CA private key is discarded immediately after signing the
+/// name-constrained intermediate CA and is never stored here.
+#[derive(Clone)]
+pub struct SessionCaMaterial {
+    pub root_cert_pem: String,
+    pub intermediate_cert_der: Vec<u8>,
+    pub intermediate_key_der: Zeroizing<Vec<u8>>,
+    pub permitted_hosts: Vec<String>,
+    pub not_before_unix: i64,
+    pub not_after_unix: i64,
+}
+
+impl std::fmt::Debug for SessionCaMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCaMaterial")
+            .field("permitted_hosts", &self.permitted_hosts)
+            .field("not_before_unix", &self.not_before_unix)
+            .field("not_after_unix", &self.not_after_unix)
+            .field("intermediate_cert_len", &self.intermediate_cert_der.len())
+            .field("intermediate_key_der", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Per-session two-level P-256 certificate authority.
+///
+/// Root (key discarded) -> Intermediate (critical NameConstraints permitting
+/// exact bound hosts + mandatory IP exclusion `0.0.0.0/0` & `::/0`) -> lazy
+/// per-host leaf certs (SAN + AKI, no CN), served as `[leaf, intermediate]`.
+pub struct SessionCa {
+    material: SessionCaMaterial,
+    intermediate_cert_der: CertificateDer<'static>,
+    intermediate_issuer: Issuer<'static, KeyPair>,
+    leaf_cache: RwLock<HashMap<String, Arc<CertifiedKey>>>,
+}
+
+impl SessionCa {
+    /// Generates a fresh two-level ephemeral P-256 CA chain valid for `lifetime`.
+    pub fn generate(permitted_hosts: &[String], lifetime: Duration) -> Result<Self, CaError> {
+        let normalized_hosts = normalize_permitted_hosts(permitted_hosts)?;
+        if normalized_hosts.is_empty() {
+            return Err(CaError::NoPermittedHosts);
+        }
+
+        let now = OffsetDateTime::now_utc();
+        let not_before = now - time::Duration::seconds(CERT_BACKDATE_SECS);
+        let lifetime_secs = i64::try_from(lifetime.as_secs().max(60)).unwrap_or(12 * 3600);
+        let not_after = now + time::Duration::seconds(lifetime_secs);
+
+        // 1. Ephemeral Root CA (key is dropped immediately after signing intermediate).
+        let root_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| CaError::CertGeneration(e.to_string()))?;
+        let mut root_params = CertificateParams::default();
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(1));
+        root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        root_params.use_authority_key_identifier_extension = true;
+        root_params.not_before = not_before;
+        root_params.not_after = not_after;
+        let mut root_dn = DistinguishedName::new();
+        root_dn.push(DnType::CommonName, "LPM Vault Session Root CA");
+        root_dn.push(DnType::OrganizationName, "LPM Vault");
+        root_params.distinguished_name = root_dn;
+
+        let root_cert = root_params
+            .self_signed(&root_key)
+            .map_err(|e| CaError::CertGeneration(e.to_string()))?;
+        let root_cert_pem = root_cert.pem();
+        let root_issuer = Issuer::from_params(&root_params, root_key);
+
+        // 2. Name-Constrained Intermediate Session CA (pathlen = 0).
+        let inter_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| CaError::CertGeneration(e.to_string()))?;
+        let inter_key_der = Zeroizing::new(inter_key.serialize_der());
+
+        let mut inter_params = CertificateParams::default();
+        inter_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        inter_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        inter_params.use_authority_key_identifier_extension = true;
+        inter_params.not_before = not_before;
+        inter_params.not_after = not_after;
+        let mut inter_dn = DistinguishedName::new();
+        inter_dn.push(DnType::CommonName, "LPM Vault Session Intermediate CA");
+        inter_dn.push(DnType::OrganizationName, "LPM Vault");
+        inter_params.distinguished_name = inter_dn;
+
+        let permitted_subtrees = normalized_hosts
+            .iter()
+            .map(|h| GeneralSubtree::DnsName(h.clone()))
+            .collect();
+        // Mandatory IP exclusion prevents OpenSSL 1.1/3 from accepting IP SAN leaves.
+        let excluded_subtrees = vec![
+            GeneralSubtree::IpAddress(CidrSubnet::V4([0; 4], [0; 4])),
+            GeneralSubtree::IpAddress(CidrSubnet::V6([0; 16], [0; 16])),
+        ];
+        inter_params.name_constraints = Some(NameConstraints {
+            permitted_subtrees,
+            excluded_subtrees,
+        });
+
+        let inter_cert = inter_params
+            .signed_by(&inter_key, &root_issuer)
+            .map_err(|e| CaError::CertGeneration(e.to_string()))?;
+        // Root key is dropped right here.
+        drop(root_issuer);
+
+        let intermediate_cert_der_vec = inter_cert.der().to_vec();
+        let intermediate_cert_der = CertificateDer::from(intermediate_cert_der_vec.clone());
+        let intermediate_issuer = Issuer::new(inter_params, inter_key);
+
+        let material = SessionCaMaterial {
+            root_cert_pem,
+            intermediate_cert_der: intermediate_cert_der_vec,
+            intermediate_key_der: inter_key_der,
+            permitted_hosts: normalized_hosts,
+            not_before_unix: not_before.unix_timestamp(),
+            not_after_unix: not_after.unix_timestamp(),
+        };
+
+        Ok(Self {
+            material,
+            intermediate_cert_der,
+            intermediate_issuer,
+            leaf_cache: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Reconstructs a `SessionCa` from previously exported `SessionCaMaterial`
+    /// (for example when a Relay restarts and receives the Agent's session grant).
+    pub fn from_material(material: SessionCaMaterial) -> Result<Self, CaError> {
+        if material.permitted_hosts.is_empty() {
+            return Err(CaError::NoPermittedHosts);
+        }
+        let pkcs8 = PrivatePkcs8KeyDer::from(material.intermediate_key_der.as_slice());
+        let inter_key = KeyPair::from_pkcs8_der_and_sign_algo(&pkcs8, &PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| CaError::CertGeneration(e.to_string()))?;
+        let intermediate_cert_der = CertificateDer::from(material.intermediate_cert_der.clone());
+        let intermediate_issuer = Issuer::from_ca_cert_der(&intermediate_cert_der, inter_key)
+            .map_err(|e| CaError::CertGeneration(e.to_string()))?;
+        Ok(Self {
+            material,
+            intermediate_cert_der,
+            intermediate_issuer,
+            leaf_cache: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Root CA certificate in PEM format for installation into the child's CA bundle.
+    pub fn root_cert_pem(&self) -> &str {
+        &self.material.root_cert_pem
+    }
+
+    /// DER-encoded name-constrained intermediate CA certificate.
+    pub fn intermediate_cert_der(&self) -> &[u8] {
+        self.intermediate_cert_der.as_ref()
+    }
+
+    /// Exportable grant material (contains root cert PEM + intermediate cert/key; never root key).
+    pub fn material(&self) -> &SessionCaMaterial {
+        &self.material
+    }
+
+    /// Mints or returns a cached leaf certificate chain `[leaf, intermediate]` for `host`.
+    ///
+    /// Leaf certs carry a DNS SAN and an Authority Key Identifier and have no CN.
+    pub fn leaf_for_host(&self, host: &str) -> Result<Arc<CertifiedKey>, CaError> {
+        let canonical = canonicalize_dns_host(host)?;
+        if let Some(existing) = self.leaf_cache.read().get(&canonical) {
+            return Ok(Arc::clone(existing));
+        }
+
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| CaError::CertGeneration(e.to_string()))?;
+        let leaf_key_der = Zeroizing::new(leaf_key.serialize_der());
+
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::NoCa;
+        // Explicitly empty DN (no CN) per §8.
+        params.distinguished_name = DistinguishedName::new();
+        params.subject_alt_names = vec![SanType::DnsName(
+            canonical
+                .clone()
+                .try_into()
+                .map_err(|_| CaError::InvalidHost(canonical.clone()))?,
+        )];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
+        params.not_before = OffsetDateTime::from_unix_timestamp(self.material.not_before_unix)
+            .map_err(|e| CaError::CertGeneration(e.to_string()))?;
+        params.not_after = OffsetDateTime::from_unix_timestamp(self.material.not_after_unix)
+            .map_err(|e| CaError::CertGeneration(e.to_string()))?;
+
+        let leaf_cert = params
+            .signed_by(&leaf_key, &self.intermediate_issuer)
+            .map_err(|e| CaError::CertGeneration(e.to_string()))?;
+
+        let signing_key = aws_lc_rs::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
+            PrivatePkcs8KeyDer::from(leaf_key_der.to_vec()),
+        ))
+        .map_err(|e| CaError::TlsConfig(e.to_string()))?;
+
+        let certified = Arc::new(CertifiedKey::new(
+            vec![
+                CertificateDer::from(leaf_cert.der().to_vec()),
+                self.intermediate_cert_der.clone(),
+            ],
+            signing_key,
+        ));
+
+        let mut cache = self.leaf_cache.write();
+        if let Some(existing) = cache.get(&canonical) {
+            return Ok(Arc::clone(existing));
+        }
+        if cache.len() >= MAX_CACHED_LEAVES {
+            cache.clear();
+        }
+        cache.insert(canonical, Arc::clone(&certified));
+        Ok(certified)
+    }
+
+    /// Builds a `rustls::ServerConfig` that serves `[leaf, intermediate]` ONLY when
+    /// the TLS client's SNI matches `connect_host` exactly (case-insensitive, trailing
+    /// dot stripped). Missing or mismatched SNI aborts the TLS handshake.
+    pub fn server_config_for_host(
+        &self,
+        connect_host: &str,
+        alpn_protocols: &[&[u8]],
+    ) -> Result<Arc<ServerConfig>, CaError> {
+        let expected_host = canonicalize_dns_host(connect_host)?;
+        let cert_key = self.leaf_for_host(&expected_host)?;
+        let resolver = Arc::new(ExactSniCertResolver {
+            expected_host,
+            cert_key,
+        });
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| CaError::TlsConfig(e.to_string()))?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+        config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+        // Disable session tickets/resumption cache to avoid cross-boundary fingerprint drift
+        // and keep per-connection memory minimal.
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        Ok(Arc::new(config))
+    }
+}
+
+#[derive(Debug)]
+struct ExactSniCertResolver {
+    expected_host: String,
+    cert_key: Arc<CertifiedKey>,
+}
+
+impl ResolvesServerCert for ExactSniCertResolver {
+    fn resolve(&self, client_hello: RustlsClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let sni = client_hello.server_name()?;
+        let normalized = sni.trim_end_matches('.');
+        if normalized.eq_ignore_ascii_case(&self.expected_host) {
+            Some(Arc::clone(&self.cert_key))
+        } else {
+            None
+        }
+    }
+}
+
+/// Builds an upstream `rustls::ClientConfig` strictly from the binding's trust
+/// setting. Child environment CA variables are never consulted.
+pub fn build_upstream_client_config(
+    trust: &HttpUpstreamTrust,
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<ClientConfig>, CaError> {
+    let mut roots = RootCertStore::empty();
+    match trust {
+        HttpUpstreamTrust::BundledRoots {} => {
+            roots.add_parsable_certificates(
+                webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),
+            );
+        }
+        HttpUpstreamTrust::SystemTrustedCerts {} => {
+            let loaded = rustls_native_certs::load_native_certs();
+            let mut added = 0usize;
+            for cert in loaded.certs {
+                if roots.add(cert).is_ok() {
+                    added += 1;
+                }
+            }
+            if added == 0 {
+                let err_detail = loaded
+                    .errors
+                    .first()
+                    .map_or_else(|| "no native roots found".to_owned(), ToString::to_string);
+                return Err(CaError::EmptyTrustStore(err_detail));
+            }
+        }
+        HttpUpstreamTrust::CustomCa { ca_pem } => {
+            let ders = parse_pem_certificates(ca_pem)?;
+            if ders.is_empty() {
+                return Err(CaError::EmptyTrustStore(
+                    "custom CA PEM contained no certificates".to_owned(),
+                ));
+            }
+            let (added, _) = roots.add_parsable_certificates(ders);
+            if added == 0 {
+                return Err(CaError::EmptyTrustStore(
+                    "custom CA PEM contained no parsable X.509 certificates".to_owned(),
+                ));
+            }
+        }
+    }
+
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CaError::TlsConfig(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+    Ok(Arc::new(config))
+}
+
+/// Parses one or more `-----BEGIN CERTIFICATE-----` PEM blocks into DER certificates.
+pub fn parse_pem_certificates(pem: &str) -> Result<Vec<CertificateDer<'static>>, CaError> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut rest = pem;
+    let mut out = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let Some(after_begin) = rest.strip_prefix(BEGIN) else {
+            return Err(CaError::TlsConfig(
+                "PEM contains unexpected non-CERTIFICATE block".to_owned(),
+            ));
+        };
+        let Some(end_idx) = after_begin.find(END) else {
+            return Err(CaError::TlsConfig(
+                "PEM certificate block missing closing marker".to_owned(),
+            ));
+        };
+        let body: String = after_begin[..end_idx]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let der = STANDARD
+            .decode(body.as_bytes())
+            .map_err(|e| CaError::TlsConfig(format!("invalid PEM base64: {e}")))?;
+        out.push(CertificateDer::from(der));
+        rest = &after_begin[end_idx + END.len()..];
+    }
+    Ok(out)
+}
+
+fn normalize_permitted_hosts(hosts: &[String]) -> Result<Vec<String>, CaError> {
+    let mut set = BTreeSet::new();
+    for raw in hosts {
+        let stripped = raw.strip_prefix("*.").unwrap_or(raw.as_str());
+        let canonical = canonicalize_dns_host(stripped)?;
+        set.insert(canonical);
+    }
+    Ok(set.into_iter().collect())
+}
+
+fn canonicalize_dns_host(host: &str) -> Result<String, CaError> {
+    let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || trimmed.parse::<std::net::IpAddr>().is_ok()
+        || !trimmed.contains('.')
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+    {
+        return Err(CaError::InvalidHost(host.to_owned()));
+    }
+    for label in trimmed.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(CaError::InvalidHost(host.to_owned()));
+        }
+    }
+    Ok(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use x509_parser::extensions::{GeneralName, ParsedExtension};
+    use x509_parser::prelude::*;
+
+    #[test]
+    fn session_ca_builds_two_level_chain_with_critical_name_constraints_and_ip_exclusion() {
+        let ca = SessionCa::generate(
+            &["api.openai.com".to_owned(), "api.stripe.com".to_owned()],
+            Duration::from_secs(3600),
+        )
+        .expect("generate session CA");
+
+        // Verify intermediate cert has critical NameConstraints with exact DNS permitted
+        // and mandatory IPv4 + IPv6 0.0.0.0/0 & ::/0 exclusions, plus pathlen=0.
+        let (_, inter_x509) =
+            X509Certificate::from_der(ca.intermediate_cert_der()).expect("parse intermediate DER");
+        let bc = inter_x509
+            .basic_constraints()
+            .expect("basic constraints")
+            .expect("present");
+        assert!(bc.value.ca);
+        assert_eq!(bc.value.path_len_constraint, Some(0));
+
+        let nc_ext = inter_x509
+            .extensions()
+            .iter()
+            .find(|ext| matches!(ext.parsed_extension(), ParsedExtension::NameConstraints(_)))
+            .expect("NameConstraints extension must be present");
+        assert!(nc_ext.critical, "NameConstraints must be marked critical");
+        let ParsedExtension::NameConstraints(nc) = nc_ext.parsed_extension() else {
+            unreachable!()
+        };
+        let permitted = nc.permitted_subtrees.as_ref().expect("permitted subtrees");
+        let dns_names: Vec<&str> = permitted
+            .iter()
+            .filter_map(|s| match &s.base {
+                GeneralName::DNSName(d) => Some(*d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dns_names, vec!["api.openai.com", "api.stripe.com"]);
+
+        let excluded = nc.excluded_subtrees.as_ref().expect("excluded subtrees");
+        let mut saw_v4 = false;
+        let mut saw_v6 = false;
+        for s in excluded {
+            if let GeneralName::IPAddress(bytes) = &s.base {
+                if *bytes == [0u8; 8] {
+                    saw_v4 = true;
+                } else if *bytes == [0u8; 32] {
+                    saw_v6 = true;
+                }
+            }
+        }
+        assert!(saw_v4, "0.0.0.0/0 IP exclusion must be present");
+        assert!(saw_v6, "::/0 IP exclusion must be present");
+
+        // Verify leaf has chain length 2 [leaf, intermediate], SAN, AKI, and no CN.
+        let leaf = ca.leaf_for_host("api.openai.com").expect("mint leaf");
+        assert_eq!(leaf.cert.len(), 2);
+        let (_, leaf_x509) = X509Certificate::from_der(leaf.cert[0].as_ref()).expect("parse leaf");
+        assert_eq!(
+            leaf_x509.subject().iter_common_name().count(),
+            0,
+            "leaf must have no CN"
+        );
+        let san = leaf_x509
+            .subject_alternative_name()
+            .expect("san")
+            .expect("san present");
+        assert!(
+            san.value
+                .general_names
+                .iter()
+                .any(|g| matches!(g, GeneralName::DNSName("api.openai.com")))
+        );
+        assert!(
+            leaf_x509.extensions().iter().any(|ext| matches!(
+                ext.parsed_extension(),
+                ParsedExtension::AuthorityKeyIdentifier(_)
+            )),
+            "leaf must carry Authority Key Identifier"
+        );
+
+        // Verify material round-trip (Relay restart continuity).
+        let restored = SessionCa::from_material(ca.material().clone()).expect("restore CA");
+        let leaf2 = restored
+            .leaf_for_host("api.stripe.com")
+            .expect("mint leaf from restored CA");
+        assert_eq!(leaf2.cert.len(), 2);
+        assert_eq!(leaf2.cert[1].as_ref(), ca.intermediate_cert_der());
+    }
+}

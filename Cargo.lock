@@ -3904,6 +3904,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "lpm-http-broker"
+version = "0.90.0"
+dependencies = [
+ "aho-corasick",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "brotli",
+ "brotli-decompressor",
+ "bytes",
+ "flate2",
+ "futures-util",
+ "h2",
+ "hex",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httparse",
+ "hyper",
+ "hyper-util",
+ "lpm-broker-protocol",
+ "lpm-env-companion",
+ "parking_lot 0.13.0",
+ "percent-encoding",
+ "proptest",
+ "rand 0.10.5",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "socket2",
+ "subtle",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tracing",
+ "tungstenite",
+ "url",
+ "webpki-root-certs",
+ "x509-parser",
+ "zeroize",
+ "zstd",
+ "zstd-safe",
+]
+
+[[package]]
 name = "lpm-inspect"
 version = "0.90.0"
 dependencies = [
