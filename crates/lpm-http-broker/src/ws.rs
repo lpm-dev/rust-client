@@ -70,6 +70,8 @@ where
     let (mut u_sink, mut u_stream) = upstream_ws.split();
 
     let mut stats = WsRelayStats::default();
+    let idle_sleep = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle_sleep);
 
     loop {
         if *revoke_rx.borrow() {
@@ -77,8 +79,6 @@ where
             let _ = timeout(WS_REVOKE_CLOSE_TIMEOUT, u_sink.close()).await;
             break;
         }
-        let idle_sleep = tokio::time::sleep(idle_timeout);
-        tokio::pin!(idle_sleep);
 
         tokio::select! {
             biased;
@@ -95,6 +95,7 @@ where
                 break;
             }
             c_msg = c_stream.next() => {
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                 match c_msg {
                     Some(Ok(msg)) => {
                         let out_msg = match msg {
@@ -126,9 +127,10 @@ where
                             }
                             Message::Frame(_) => continue,
                         };
-                        if send_or_revoke(&mut u_sink, out_msg, &mut revoke_rx).await.is_err() {
+                        if send_or_revoke(&mut u_sink, out_msg, idle_timeout, &mut revoke_rx).await.is_err() {
                             break;
                         }
+                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     }
                     Some(Err(_)) | None => {
                         let _ = timeout(WS_REVOKE_CLOSE_TIMEOUT, u_sink.close()).await;
@@ -137,6 +139,7 @@ where
                 }
             }
             u_msg = u_stream.next() => {
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                 match u_msg {
                     Some(Ok(msg)) => {
                         let out_msg = match msg {
@@ -202,9 +205,10 @@ where
                             }
                             Message::Frame(_) => continue,
                         };
-                        if send_or_revoke(&mut c_sink, out_msg, &mut revoke_rx).await.is_err() {
+                        if send_or_revoke(&mut c_sink, out_msg, idle_timeout, &mut revoke_rx).await.is_err() {
                             break;
                         }
+                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     }
                     Some(Err(_)) | None => {
                         let _ = timeout(WS_REVOKE_CLOSE_TIMEOUT, c_sink.close()).await;
@@ -221,6 +225,7 @@ where
 async fn send_or_revoke<S, E>(
     sink: &mut S,
     msg: Message,
+    send_timeout: Duration,
     revoke_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), ()>
 where
@@ -229,7 +234,10 @@ where
     tokio::select! {
         biased;
         _ = wait_revoked(revoke_rx) => Err(()),
-        res = sink.send(msg) => res.map_err(|_| ()),
+        res = timeout(send_timeout, sink.send(msg)) => match res {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(()),
+        },
     }
 }
 

@@ -3,6 +3,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use http::header::{AUTHORIZATION, HOST, HeaderName, HeaderValue};
@@ -589,24 +590,48 @@ fn contains_percent_escape(bytes: &[u8]) -> bool {
 }
 
 /// Checks if a request carries a method-override header or `_method` query param
-/// (including percent-encoded query keys such as `%5Fmethod` or `_m%65thod`).
+/// (including `;`-delimited query strings and percent-encoded query keys such as
+/// `%5Fmethod` or `_m%65thod`).
 pub fn has_method_override(headers: &HeaderMap, query: Option<&str>) -> bool {
     for &name in METHOD_OVERRIDE_HEADERS {
         if headers.contains_key(name) {
             return true;
         }
     }
-    if let Some(q) = query {
-        for pair in q.split('&') {
-            let raw_key = pair.split('=').next().unwrap_or("");
-            if raw_key.eq_ignore_ascii_case("_method") {
+    if let Some(q) = query
+        && form_pairs_have_method_override(q)
+    {
+        return true;
+    }
+    false
+}
+
+/// Checks whether a `application/x-www-form-urlencoded` request body carries a
+/// `_method` parameter (raw or percent-encoded).
+pub fn body_has_form_method_override(content_type: Option<&str>, body: &[u8]) -> bool {
+    let Some(ct) = content_type else {
+        return false;
+    };
+    let media_type = ct.split(';').next().unwrap_or("").trim();
+    if !media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        return false;
+    }
+    let Ok(s) = std::str::from_utf8(body) else {
+        return false;
+    };
+    form_pairs_have_method_override(s)
+}
+
+fn form_pairs_have_method_override(pairs: &str) -> bool {
+    for pair in pairs.split(['&', ';']) {
+        let raw_key = pair.split('=').next().unwrap_or("");
+        if raw_key.eq_ignore_ascii_case("_method") {
+            return true;
+        }
+        if raw_key.contains('%') {
+            let decoded = percent_decode_str(raw_key).decode_utf8_lossy();
+            if decoded.eq_ignore_ascii_case("_method") {
                 return true;
-            }
-            if raw_key.contains('%') {
-                let decoded = percent_decode_str(raw_key).decode_utf8_lossy();
-                if decoded.eq_ignore_ascii_case("_method") {
-                    return true;
-                }
             }
         }
     }
@@ -920,25 +945,66 @@ enum SubstitutionTarget {
     QueryParamReplace { pair_idx: usize, param_name: String },
 }
 
-/// Inspects a request body buffer for ANY active session binding's stand-in.
-///
-/// A stand-in in an HTTP request body is never an allowed placement:
-/// - Stand-in for another bound host -> `403 credential_endpoint_mismatch`.
-/// - Stand-in for this bound host -> `403 credential_placement_mismatch`.
-pub fn check_body_for_standins(
-    body: &[u8],
-    connect_host: &str,
-    bindings: &[ActiveHttpBinding],
-) -> Result<(), RequestRejection> {
-    if body.is_empty() || bindings.is_empty() {
-        return Ok(());
-    }
-    for active in bindings {
-        let needle = active.standin.as_bytes();
-        if needle.is_empty() || body.len() < needle.len() {
-            continue;
+/// Precompiled O(N) Aho-Corasick scanner for detecting any active session
+/// binding's stand-in inside HTTP request bodies (both pre-buffered and streamed).
+pub struct StandinScanner {
+    ac: Option<AhoCorasick>,
+    pattern_to_binding: Vec<usize>,
+    max_standin_len: usize,
+}
+
+impl StandinScanner {
+    pub fn new(bindings: &[ActiveHttpBinding]) -> Self {
+        let mut patterns: Vec<&[u8]> = Vec::new();
+        let mut pattern_to_binding: Vec<usize> = Vec::new();
+        let mut max_standin_len = 0usize;
+        for (idx, active) in bindings.iter().enumerate() {
+            let b = active.standin.as_bytes();
+            if b.is_empty() {
+                continue;
+            }
+            max_standin_len = max_standin_len.max(b.len());
+            patterns.push(b);
+            pattern_to_binding.push(idx);
         }
-        if body.windows(needle.len()).any(|w| w == needle) {
+        let ac = if patterns.is_empty() {
+            None
+        } else {
+            AhoCorasickBuilder::new()
+                .match_kind(MatchKind::Standard)
+                .build(&patterns)
+                .ok()
+        };
+        Self {
+            ac,
+            pattern_to_binding,
+            max_standin_len,
+        }
+    }
+
+    pub fn max_standin_len(&self) -> usize {
+        self.max_standin_len
+    }
+
+    /// Scans `body` in linear time for any session stand-in.
+    ///
+    /// - Stand-in for another bound host -> `403 credential_endpoint_mismatch`.
+    /// - Stand-in for this bound host -> `403 credential_placement_mismatch`.
+    pub fn check_bytes(
+        &self,
+        body: &[u8],
+        connect_host: &str,
+        bindings: &[ActiveHttpBinding],
+    ) -> Result<(), RequestRejection> {
+        if body.is_empty() {
+            return Ok(());
+        }
+        let Some(ref ac) = self.ac else {
+            return Ok(());
+        };
+        if let Some(m) = ac.find(body) {
+            let binding_idx = self.pattern_to_binding[m.pattern().as_usize()];
+            let active = &bindings[binding_idx];
             if !binding_matches_host(&active.binding, connect_host) {
                 return Err(RequestRejection::new(
                     StatusCode::FORBIDDEN,
@@ -960,8 +1026,21 @@ pub fn check_body_for_standins(
                 Some(active.env_key.clone()),
             ));
         }
+        Ok(())
     }
-    Ok(())
+}
+
+/// Inspects a request body buffer for ANY active session binding's stand-in.
+///
+/// A stand-in in an HTTP request body is never an allowed placement:
+/// - Stand-in for another bound host -> `403 credential_endpoint_mismatch`.
+/// - Stand-in for this bound host -> `403 credential_placement_mismatch`.
+pub fn check_body_for_standins(
+    body: &[u8],
+    connect_host: &str,
+    bindings: &[ActiveHttpBinding],
+) -> Result<(), RequestRejection> {
+    StandinScanner::new(bindings).check_bytes(body, connect_host, bindings)
 }
 
 fn decode_all_basic_auths(headers: &HeaderMap) -> Vec<(String, String)> {
@@ -1554,6 +1633,27 @@ mod tests {
             &policy,
             "GET",
             &canonicalize_and_fold_path("//rest/v1/widgets").unwrap()
+        ));
+    }
+
+    #[test]
+    fn method_override_detects_semicolon_query_and_form_body_parameters() {
+        let headers = HeaderMap::new();
+        assert!(has_method_override(&headers, Some("a=1;_method=POST")));
+        assert!(has_method_override(&headers, Some("a=1;%5Fmethod=DELETE")));
+        assert!(!has_method_override(&headers, Some("a=1;method=POST")));
+
+        assert!(body_has_form_method_override(
+            Some("application/x-www-form-urlencoded; charset=utf-8"),
+            b"foo=bar&_method=DELETE"
+        ));
+        assert!(body_has_form_method_override(
+            Some("application/x-www-form-urlencoded"),
+            b"foo=bar;%5Fmethod=PUT"
+        ));
+        assert!(!body_has_form_method_override(
+            Some("application/json"),
+            b"_method=DELETE"
         ));
     }
 }

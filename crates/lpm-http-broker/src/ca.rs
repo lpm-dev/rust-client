@@ -22,6 +22,7 @@ use rustls::server::{ClientHello as RustlsClientHello, ResolvesServerCert, Serve
 use rustls::sign::CertifiedKey;
 use thiserror::Error;
 use time::OffsetDateTime;
+use x509_parser::prelude::FromDer as _;
 use zeroize::Zeroizing;
 
 /// Clock skew backdate applied to generated session certificates.
@@ -205,10 +206,139 @@ impl SessionCa {
 
     /// Reconstructs a `SessionCa` from previously exported `SessionCaMaterial`
     /// (for example when a Relay restarts and receives the Agent's session grant).
-    pub fn from_material(material: SessionCaMaterial) -> Result<Self, CaError> {
-        if material.permitted_hosts.is_empty() {
+    ///
+    /// Verifies that the intermediate certificate is not expired, carries
+    /// `CA:TRUE, pathlen:0`, and carries a critical `NameConstraints` extension
+    /// excluding `0.0.0.0/0` and `::/0` with permitted DNS subtrees covering
+    /// `material.permitted_hosts`.
+    pub fn from_material(mut material: SessionCaMaterial) -> Result<Self, CaError> {
+        let normalized_hosts = normalize_permitted_hosts(&material.permitted_hosts)?;
+        if normalized_hosts.is_empty() {
             return Err(CaError::NoPermittedHosts);
         }
+
+        let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+        if material.not_after_unix <= now_unix
+            || material.not_before_unix >= material.not_after_unix
+        {
+            return Err(CaError::CertGeneration(
+                "session CA material is expired or has invalid validity bounds".to_owned(),
+            ));
+        }
+
+        let (_, inter_x509) =
+            x509_parser::prelude::X509Certificate::from_der(&material.intermediate_cert_der)
+                .map_err(|e| {
+                    CaError::CertGeneration(format!(
+                        "invalid intermediate certificate DER in session grant: {e}"
+                    ))
+                })?;
+
+        let cert_not_before = inter_x509.validity().not_before.timestamp();
+        let cert_not_after = inter_x509.validity().not_after.timestamp();
+        if cert_not_after <= now_unix || cert_not_before >= cert_not_after {
+            return Err(CaError::CertGeneration(
+                "intermediate certificate in session grant is expired".to_owned(),
+            ));
+        }
+        material.not_before_unix = material.not_before_unix.max(cert_not_before);
+        material.not_after_unix = material.not_after_unix.min(cert_not_after);
+
+        let bc = inter_x509
+            .basic_constraints()
+            .map_err(|e| CaError::CertGeneration(format!("invalid BasicConstraints: {e}")))?
+            .ok_or_else(|| {
+                CaError::CertGeneration(
+                    "intermediate certificate missing BasicConstraints".to_owned(),
+                )
+            })?;
+        if !bc.value.ca || bc.value.path_len_constraint != Some(0) {
+            return Err(CaError::CertGeneration(
+                "intermediate certificate must have CA:TRUE and pathlen=0".to_owned(),
+            ));
+        }
+
+        let nc_ext = inter_x509
+            .extensions()
+            .iter()
+            .find(|ext| {
+                matches!(
+                    ext.parsed_extension(),
+                    x509_parser::extensions::ParsedExtension::NameConstraints(_)
+                )
+            })
+            .ok_or_else(|| {
+                CaError::CertGeneration(
+                    "intermediate certificate missing NameConstraints extension".to_owned(),
+                )
+            })?;
+        if !nc_ext.critical {
+            return Err(CaError::CertGeneration(
+                "intermediate certificate NameConstraints must be marked critical".to_owned(),
+            ));
+        }
+        let x509_parser::extensions::ParsedExtension::NameConstraints(nc) =
+            nc_ext.parsed_extension()
+        else {
+            unreachable!()
+        };
+
+        let excluded = nc.excluded_subtrees.as_ref().ok_or_else(|| {
+            CaError::CertGeneration(
+                "intermediate certificate NameConstraints missing IP exclusions".to_owned(),
+            )
+        })?;
+        let mut saw_v4 = false;
+        let mut saw_v6 = false;
+        for subtree in excluded {
+            if let x509_parser::extensions::GeneralName::IPAddress(bytes) = &subtree.base {
+                if *bytes == [0u8; 8] {
+                    saw_v4 = true;
+                } else if *bytes == [0u8; 32] {
+                    saw_v6 = true;
+                }
+            }
+        }
+        if !saw_v4 || !saw_v6 {
+            return Err(CaError::CertGeneration(
+                "intermediate certificate NameConstraints must exclude 0.0.0.0/0 and ::/0"
+                    .to_owned(),
+            ));
+        }
+
+        let permitted = nc.permitted_subtrees.as_ref().ok_or_else(|| {
+            CaError::CertGeneration(
+                "intermediate certificate NameConstraints missing permitted DNS subtrees"
+                    .to_owned(),
+            )
+        })?;
+        let mut cert_dns = Vec::new();
+        for subtree in permitted {
+            let x509_parser::extensions::GeneralName::DNSName(dns) = &subtree.base else {
+                return Err(CaError::CertGeneration(
+                    "intermediate certificate NameConstraints contains non-DNS permitted subtree"
+                        .to_owned(),
+                ));
+            };
+            cert_dns.push(canonicalize_dns_host(dns)?);
+        }
+        if cert_dns.is_empty() {
+            return Err(CaError::NoPermittedHosts);
+        }
+        let all_covered = normalized_hosts.iter().all(|req| {
+            cert_dns
+                .iter()
+                .any(|p| p == req || req.ends_with(&format!(".{p}")))
+        });
+        if !all_covered {
+            return Err(CaError::InvalidHost(
+                "intermediate certificate NameConstraints do not cover material.permitted_hosts"
+                    .to_owned(),
+            ));
+        }
+        // Pin `material.permitted_hosts` to the certificate's actual enforced DNS subtrees.
+        material.permitted_hosts = normalize_permitted_hosts(&cert_dns)?;
+
         let pkcs8 = PrivatePkcs8KeyDer::from(material.intermediate_key_der.as_slice());
         let inter_key = KeyPair::from_pkcs8_der_and_sign_algo(&pkcs8, &PKCS_ECDSA_P256_SHA256)
             .map_err(|e| CaError::CertGeneration(e.to_string()))?;
@@ -633,5 +763,39 @@ mod tests {
             .expect("mint leaf from restored CA");
         assert_eq!(leaf2.cert.len(), 2);
         assert_eq!(leaf2.cert[1].as_ref(), ca.intermediate_cert_der());
+    }
+
+    #[test]
+    fn from_material_rejects_expired_uncovered_or_unconstrained_intermediate() {
+        let ca = SessionCa::generate(&["api.openai.com".to_owned()], Duration::from_secs(3600))
+            .expect("generate CA");
+
+        // 1. Expired material is refused.
+        let mut expired = ca.material().clone();
+        expired.not_after_unix = 1;
+        assert!(SessionCa::from_material(expired).is_err());
+
+        // 2. Claimed permitted_hosts not covered by cert's NameConstraints is refused.
+        let mut uncovered = ca.material().clone();
+        uncovered.permitted_hosts.push("api.stripe.com".to_owned());
+        assert!(SessionCa::from_material(uncovered).is_err());
+
+        // 3. Unconstrained intermediate cert (no NameConstraints) is refused.
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut bad_params = CertificateParams::default();
+        bad_params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        let now = OffsetDateTime::now_utc();
+        bad_params.not_before = now - ::time::Duration::seconds(60);
+        bad_params.not_after = now + ::time::Duration::seconds(3600);
+        let bad_cert = bad_params.self_signed(&key).unwrap();
+        let bad_mat = SessionCaMaterial {
+            root_cert_pem: bad_cert.pem(),
+            intermediate_cert_der: bad_cert.der().to_vec(),
+            intermediate_key_der: Zeroizing::new(key.serialize_der()),
+            permitted_hosts: vec!["api.openai.com".to_owned()],
+            not_before_unix: bad_params.not_before.unix_timestamp(),
+            not_after_unix: bad_params.not_after.unix_timestamp(),
+        };
+        assert!(SessionCa::from_material(bad_mat).is_err());
     }
 }

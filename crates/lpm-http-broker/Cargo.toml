@@ -47,7 +47,6 @@ url = "2"
 webpki-root-certs = { workspace = true }
 x509-parser = "0.18"
 zeroize = "1"
-zstd = { workspace = true }
 zstd-safe = "8"
 
 [features]
@@ -58,6 +57,7 @@ test-hooks = []
 brotli = "9"
 lpm-http-broker = { path = ".", features = ["test-hooks"] }
 proptest = { workspace = true }
+zstd = { workspace = true }
 
 [lints]
 workspace = true

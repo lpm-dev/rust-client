@@ -86,6 +86,16 @@ const OPENAI_MINTING: &[MintingDenyRule] = &[
         segments: &["v1", "realtime", "client_secrets"],
         exact: false,
     },
+    MintingDenyRule {
+        methods: POST_ONLY,
+        segments: &["v1", "realtime", "sessions"],
+        exact: false,
+    },
+    MintingDenyRule {
+        methods: POST_ONLY,
+        segments: &["v1", "realtime", "transcription_sessions"],
+        exact: false,
+    },
 ];
 
 const ANTHROPIC_MINTING: &[MintingDenyRule] = &[
@@ -607,6 +617,16 @@ mod tests {
             Some("supabase"),
             "POST",
             &["functions", "v1", "echo"]
+        ));
+        assert!(is_minting_route_denied(
+            Some("openai"),
+            "POST",
+            &["v1", "realtime", "sessions"]
+        ));
+        assert!(is_minting_route_denied(
+            Some("openai"),
+            "POST",
+            &["v1", "realtime", "transcription_sessions"]
         ));
     }
 }

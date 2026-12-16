@@ -137,9 +137,11 @@ impl ResponseScrubber {
         let short_ac = if short_slices.is_empty() {
             None
         } else {
+            // `find_overlapping_iter` requires `MatchKind::Standard`; interval
+            // merging in `find_merged_matches` resolves overlapping/longest spans.
             Some(
                 AhoCorasickBuilder::new()
-                    .match_kind(MatchKind::LeftmostLongest)
+                    .match_kind(MatchKind::Standard)
                     .kind(Some(AhoCorasickKind::DFA))
                     .build(&short_slices)
                     .expect("valid short forms"),
@@ -558,9 +560,9 @@ pub fn redact_json_fields(
         return Ok(None);
     }
     let mut val: Value = serde_json::from_slice(body).map_err(|_| JsonRedactError::InvalidJson)?;
-    let normalized_targets: Vec<String> = redact_fields
+    let normalized_targets: Vec<Vec<u8>> = redact_fields
         .iter()
-        .map(|f| normalize_field_key(f))
+        .map(|f| normalize_field_key_bytes(f))
         .collect();
     let changed = redact_value(&mut val, redact_fields, &normalized_targets);
     if !changed {
@@ -570,14 +572,32 @@ pub fn redact_json_fields(
     Ok(Some(bytes))
 }
 
-fn normalize_field_key(name: &str) -> String {
+fn normalize_field_key_bytes(name: &str) -> Vec<u8> {
     name.bytes()
         .filter(|&b| b != b'_' && b != b'-')
-        .map(|b| b.to_ascii_lowercase() as char)
+        .map(|b| b.to_ascii_lowercase())
         .collect()
 }
 
-fn redact_value(val: &mut Value, redact_fields: &[String], normalized_targets: &[String]) -> bool {
+/// Zero-allocation comparison of `key` against a pre-normalized (lowercase,
+/// `_`/`-` stripped) target byte slice.
+#[inline]
+fn key_matches_normalized(key: &str, normalized_target: &[u8]) -> bool {
+    let mut key_iter = key
+        .bytes()
+        .filter(|&b| b != b'_' && b != b'-')
+        .map(|b| b.to_ascii_lowercase());
+    let mut target_iter = normalized_target.iter().copied();
+    loop {
+        match (key_iter.next(), target_iter.next()) {
+            (Some(a), Some(b)) if a == b => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn redact_value(val: &mut Value, redact_fields: &[String], normalized_targets: &[Vec<u8>]) -> bool {
     match val {
         Value::Object(map) => {
             let mut changed = false;
@@ -585,15 +605,17 @@ fn redact_value(val: &mut Value, redact_fields: &[String], normalized_targets: &
                 let matches_field = redact_fields
                     .iter()
                     .any(|target| target == k || target.eq_ignore_ascii_case(k))
-                    || {
-                        let norm = normalize_field_key(k);
-                        normalized_targets.iter().any(|t| t == &norm)
-                    };
+                    || normalized_targets
+                        .iter()
+                        .any(|t| key_matches_normalized(k, t));
                 if matches_field {
                     if !matches!(v, Value::Null) {
                         *v = Value::String(REDACTED_STR.to_owned());
-                        changed = true;
                     }
+                    // Always re-serialize when a target key appears (even if `null`)
+                    // so shadowed duplicate keys (`{"auth_token":"REAL","auth_token":null}`)
+                    // are stripped from the wire bytes.
+                    changed = true;
                 } else if redact_value(v, redact_fields, normalized_targets) {
                     changed = true;
                 }
@@ -709,6 +731,50 @@ mod tests {
         assert_eq!(
             redact_json_fields(bom_json, &["auth_token".to_owned()]),
             Err(JsonRedactError::InvalidJson)
+        );
+    }
+
+    #[test]
+    fn short_forms_under_four_bytes_scrub_without_panicking_and_merge_overlaps() {
+        let scrubber = Arc::new(ResponseScrubber::new(vec![
+            Zeroizing::new(b"abc".to_vec()),
+            Zeroizing::new(b"bcd".to_vec()),
+            Zeroizing::new(b"ab".to_vec()),
+        ]));
+        let input = b"prefix abcd suffix";
+        let (oneshot, hit) = scrubber.scrub_slice(input);
+        assert!(hit);
+        assert_eq!(oneshot, b"prefix [redacted] suffix");
+
+        let mut stream = scrubber.stream();
+        let mut streamed = Vec::new();
+        for byte in input.chunks(1) {
+            stream.push(byte, &mut streamed);
+        }
+        stream.finish(&mut streamed);
+        assert_eq!(streamed, b"prefix [redacted] suffix");
+    }
+
+    #[test]
+    fn json_redactor_strips_shadowed_duplicate_keys_even_when_last_value_is_null() {
+        let dup_raw = br#"{"auth_token":"REAL_DUP_SECRET","auth_token":null,"ok":1}"#;
+        let out = redact_json_fields(dup_raw, &["auth_token".to_owned()])
+            .unwrap()
+            .expect("must re-serialize to strip shadowed duplicate");
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(!text.contains("REAL_DUP_SECRET"));
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert!(v["auth_token"].is_null());
+        assert_eq!(v["ok"], 1);
+
+        let dup_escaped = br#"{"\u0061uth_token":"REAL_ESC_SECRET","auth_token":null}"#;
+        let out2 = redact_json_fields(dup_escaped, &["auth_token".to_owned()])
+            .unwrap()
+            .expect("must re-serialize unicode-escaped duplicate");
+        assert!(
+            !std::str::from_utf8(&out2)
+                .unwrap()
+                .contains("REAL_ESC_SECRET")
         );
     }
 }

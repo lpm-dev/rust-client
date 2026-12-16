@@ -14,14 +14,14 @@ use zstd_safe::{DCtx, InBuffer, OutBuffer};
 
 /// Maximum permitted brotli window log (lgwin 22 = 4 MiB window, ~12 MiB peak decoder RAM).
 pub const MAX_BROTLI_LGWIN: u8 = 22;
-/// Maximum permitted zstd window log per RFC 9659 (window 23 = 8 MiB, ~4.5 MiB peak decoder RAM).
+/// Maximum permitted zstd window log per RFC 9659 (window 23 = 8 MiB window buffer).
 pub const MAX_ZSTD_WINDOW_LOG: u32 = 23;
 /// Default cap on concurrent unsolicited brotli / zstd decoders.
 pub const DEFAULT_MAX_HEAVY_DECODERS: usize = 4;
-/// Default heavy decoder memory budget (36 MiB total: ~12 MiB per br, ~5 MiB per zstd).
-pub const DEFAULT_HEAVY_DECODER_MEMORY_BUDGET: usize = 36 * 1024 * 1024;
+/// Default heavy decoder memory budget (40 MiB total: ~12 MiB per br, ~8 MiB per zstd).
+pub const DEFAULT_HEAVY_DECODER_MEMORY_BUDGET: usize = 40 * 1024 * 1024;
 const BROTLI_ESTIMATED_MEM: usize = 12 * 1024 * 1024;
-const ZSTD_ESTIMATED_MEM: usize = 5 * 1024 * 1024;
+const ZSTD_ESTIMATED_MEM: usize = 8 * 1024 * 1024;
 
 /// Default maximum decompressed bytes per single response stream (64 MiB).
 pub const DEFAULT_MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
@@ -97,7 +97,9 @@ pub fn parse_content_encoding<'a>(
 /// RFC 7932 Section 9.1 bit layout (LSB-first):
 /// - `bit0 == 0` -> `WBITS = 16`
 /// - `bit0 == 1`, `bits[1..=3] = n != 0` -> `WBITS = 17 + n` (`18..=24`)
-/// - `bit0 == 1`, `bits[1..=3] == 0`, `bits[4..=6] = m != 0` -> `WBITS = 8 + m` (`10..=15`)
+/// - `bit0 == 1`, `bits[1..=3] == 0`, `bits[4..=6] = m == 1` (`0x11`) -> Large Window
+///   Brotli escape marker (window up to 30 bits in next byte) -> rejected!
+/// - `bit0 == 1`, `bits[1..=3] == 0`, `bits[4..=6] = m in 2..=7` -> `WBITS = 8 + m` (`10..=15`)
 /// - `bit0 == 1`, `bits[1..=6] == 0` -> `WBITS = 17` (bit 7 is the first meta-block bit)
 pub fn parse_brotli_wbits(first_byte: u8) -> Result<u8, DecodeError> {
     if (first_byte & 1) == 0 {
@@ -108,6 +110,9 @@ pub fn parse_brotli_wbits(first_byte: u8) -> Result<u8, DecodeError> {
         return Ok(17 + n);
     }
     let m = (first_byte >> 4) & 0x07;
+    if m == 1 {
+        return Err(DecodeError::BrotliWindowTooLarge(25));
+    }
     if m != 0 {
         return Ok(8 + m);
     }
@@ -235,12 +240,17 @@ impl CappedWriter {
     }
 
     fn drain_into(&mut self, out: &mut Vec<u8>) {
-        if !self.buf.is_empty() {
+        if self.buf.is_empty() {
+            return;
+        }
+        if out.is_empty() {
+            std::mem::swap(&mut self.buf, out);
+        } else {
             out.extend_from_slice(&self.buf);
             self.buf.clear();
-            if self.buf.capacity() > 64 * 1024 {
-                self.buf.shrink_to(16 * 1024);
-            }
+        }
+        if self.buf.capacity() > 64 * 1024 {
+            self.buf.shrink_to(16 * 1024);
         }
     }
 
@@ -304,10 +314,6 @@ struct ZstdStreamDecoder {
     step_buf: Vec<u8>,
 }
 
-// `zstd_safe::DCtx<'static>` wraps a heap-allocated `ZSTD_DCtx` pointer which
-// libzstd permits moving across threads when owned exclusively (`&mut self`).
-unsafe impl Send for ZstdStreamDecoder {}
-
 impl ZstdStreamDecoder {
     fn new(caps: DecodeCaps) -> Result<Self, DecodeError> {
         let mut dctx = DCtx::create();
@@ -334,17 +340,18 @@ impl ZstdStreamDecoder {
         self.compressed_in = self.compressed_in.saturating_add(chunk.len() as u64);
 
         let mut in_buf = InBuffer::around(chunk);
-        while in_buf.pos() < chunk.len() {
-            let mut out_buf = OutBuffer::around(&mut self.step_buf);
+        loop {
+            let prev_pos = in_buf.pos();
+            let mut out_buf = OutBuffer::around(self.step_buf.as_mut_slice());
             let hint = self
                 .dctx
                 .decompress_stream(&mut out_buf, &mut in_buf)
                 .map_err(|code| {
                     DecodeError::CorruptStream(zstd_safe::get_error_name(code).to_owned())
                 })?;
-            let produced = out_buf.as_slice();
-            if !produced.is_empty() {
-                let next = self.decoded_out.saturating_add(produced.len() as u64);
+            let produced_len = out_buf.as_slice().len();
+            if produced_len > 0 {
+                let next = self.decoded_out.saturating_add(produced_len as u64);
                 if next > self.caps.max_decoded_bytes {
                     return Err(DecodeError::SizeCapExceeded(self.caps.max_decoded_bytes));
                 }
@@ -355,15 +362,51 @@ impl ZstdStreamDecoder {
                     return Err(DecodeError::RatioCapExceeded);
                 }
                 self.decoded_out = next;
-                out.extend_from_slice(produced);
+                out.extend_from_slice(out_buf.as_slice());
             }
             self.frame_complete = hint == 0;
+            let no_progress = in_buf.pos() == prev_pos && produced_len == 0;
+            if no_progress || (in_buf.pos() >= chunk.len() && produced_len < ZSTD_STEP_BUF_BYTES) {
+                break;
+            }
         }
         Ok(())
     }
 
-    fn finish(self) -> Result<(), DecodeError> {
-        if self.saw_input && !self.frame_complete {
+    fn finish(mut self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
+        if !self.saw_input {
+            return Ok(());
+        }
+        while !self.frame_complete {
+            let mut empty_in = InBuffer::around(&[]);
+            let mut out_buf = OutBuffer::around(self.step_buf.as_mut_slice());
+            let hint = self
+                .dctx
+                .decompress_stream(&mut out_buf, &mut empty_in)
+                .map_err(|code| {
+                    DecodeError::CorruptStream(zstd_safe::get_error_name(code).to_owned())
+                })?;
+            let produced_len = out_buf.as_slice().len();
+            if produced_len > 0 {
+                let next = self.decoded_out.saturating_add(produced_len as u64);
+                if next > self.caps.max_decoded_bytes {
+                    return Err(DecodeError::SizeCapExceeded(self.caps.max_decoded_bytes));
+                }
+                if next >= RATIO_CHECK_MIN_OUTPUT
+                    && self.compressed_in > 0
+                    && next / self.compressed_in > self.caps.max_expansion_ratio
+                {
+                    return Err(DecodeError::RatioCapExceeded);
+                }
+                self.decoded_out = next;
+                out.extend_from_slice(out_buf.as_slice());
+            }
+            self.frame_complete = hint == 0;
+            if produced_len == 0 {
+                break;
+            }
+        }
+        if !self.frame_complete {
             return Err(DecodeError::CorruptStream(
                 "truncated zstd frame".to_owned(),
             ));
@@ -378,6 +421,7 @@ pub struct ResponseDecoder {
     inner: DecoderKind,
     _permit: Option<DecoderPermit>,
     caps: DecodeCaps,
+    saw_input: bool,
 }
 
 enum DecoderKind {
@@ -411,6 +455,7 @@ impl ResponseDecoder {
             inner,
             _permit: permit,
             caps,
+            saw_input: false,
         })
     }
 
@@ -424,6 +469,7 @@ impl ResponseDecoder {
         if chunk.is_empty() {
             return Ok(());
         }
+        self.saw_input = true;
 
         if matches!(self.inner, DecoderKind::Identity) {
             out.extend_from_slice(chunk);
@@ -518,6 +564,9 @@ impl ResponseDecoder {
     /// Finalizes the stream and emits any remaining decoded tail bytes.
     pub fn finish(mut self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
         let inner = std::mem::replace(&mut self.inner, DecoderKind::Identity);
+        if !self.saw_input {
+            return Ok(());
+        }
         match inner {
             DecoderKind::Identity | DecoderKind::DeflatePending | DecoderKind::BrotliPending => {
                 Ok(())
@@ -564,7 +613,7 @@ impl ResponseDecoder {
                 writer.drain_into(out);
                 Ok(())
             }
-            DecoderKind::Zstd(dec) => dec.finish(),
+            DecoderKind::Zstd(dec) => dec.finish(out),
         }
     }
 }
@@ -740,6 +789,87 @@ mod tests {
                 tdec.finish(&mut tout),
                 Err(DecodeError::CorruptStream(_))
             ));
+        }
+    }
+
+    #[test]
+    fn brotli_large_window_escape_marker_is_rejected_before_decompression() {
+        let params = brotli::enc::BrotliEncoderParams {
+            large_window: true,
+            lgwin: 30,
+            quality: 1,
+            ..Default::default()
+        };
+        let mut compressed = Vec::new();
+        {
+            let mut writer = brotli::CompressorWriter::with_params(&mut compressed, 4096, &params);
+            writer
+                .write_all(&b"large window brotli test payload ".repeat(64))
+                .unwrap();
+        }
+        assert_eq!(
+            compressed[0] & 0x7f,
+            0x11,
+            "expected Large Window Brotli escape marker 0x11"
+        );
+        assert!(matches!(
+            parse_brotli_wbits(compressed[0]),
+            Err(DecodeError::BrotliWindowTooLarge(_))
+        ));
+        let budget = Arc::new(DecoderBudget::default());
+        let mut dec =
+            ResponseDecoder::new(ContentEncoding::Brotli, &budget, DecodeCaps::default()).unwrap();
+        let mut out = Vec::new();
+        assert!(matches!(
+            dec.push(&compressed, &mut out),
+            Err(DecodeError::BrotliWindowTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn zstd_flushed_block_exceeding_step_buffer_drains_completely_on_single_push() {
+        let payload = b"streaming-zstd-block-data-0123456789abcdef\n".repeat(1024);
+        assert!(payload.len() > ZSTD_STEP_BUF_BYTES * 2);
+
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        enc.write_all(&payload).unwrap();
+        enc.flush().unwrap();
+        let flushed_chunk = enc.get_ref().clone();
+
+        let budget = Arc::new(DecoderBudget::default());
+        let mut dec =
+            ResponseDecoder::new(ContentEncoding::Zstd, &budget, DecodeCaps::default()).unwrap();
+        let mut out = Vec::new();
+        dec.push(&flushed_chunk, &mut out).unwrap();
+        assert_eq!(
+            out.len(),
+            payload.len(),
+            "single push must drain entire flushed zstd block even when larger than 16 KiB"
+        );
+        assert_eq!(out, payload);
+
+        let full = enc.finish().unwrap();
+        let trailing = &full[flushed_chunk.len()..];
+        let mut tail_out = Vec::new();
+        dec.push(trailing, &mut tail_out).unwrap();
+        dec.finish(&mut tail_out).unwrap();
+    }
+
+    #[test]
+    fn empty_compressed_bodies_finish_without_error() {
+        let budget = Arc::new(DecoderBudget::default());
+        for enc in [
+            ContentEncoding::Identity,
+            ContentEncoding::Gzip,
+            ContentEncoding::Deflate,
+            ContentEncoding::Brotli,
+            ContentEncoding::Zstd,
+        ] {
+            let dec = ResponseDecoder::new(enc, &budget, DecodeCaps::default()).unwrap();
+            let mut out = Vec::new();
+            dec.finish(&mut out)
+                .unwrap_or_else(|e| panic!("empty body for {enc:?} must finish cleanly: {e}"));
+            assert!(out.is_empty());
         }
     }
 }

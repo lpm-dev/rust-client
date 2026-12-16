@@ -232,6 +232,20 @@ async fn spawn_fake_http_upstream(
                             .unwrap_or("")
                             .to_owned();
 
+                        let method_str = req.method().as_str().to_owned();
+                        let range_hdr = req
+                            .headers()
+                            .get("range")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("none")
+                            .to_owned();
+                        let if_range_hdr = req
+                            .headers()
+                            .get("if-range")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("none")
+                            .to_owned();
+
                         let resp = match path.as_str() {
                             "/v1/echo" => {
                                 let body = format!(
@@ -383,6 +397,41 @@ async fn spawn_fake_http_upstream(
                                     .status(StatusCode::OK)
                                     .header(CONTENT_TYPE, "application/json")
                                     .body(make_box_body(body))
+                                    .unwrap()
+                            }
+                            "/2010-04-01/Accounts/AC1/Jsonp.js" => {
+                                let body = r#"cb({"auth_token":"leaked_jsonp_secret"})"#;
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/javascript")
+                                    .body(make_box_body(body))
+                                    .unwrap()
+                            }
+                            "/v1/ws-reject" => {
+                                let raw = format!(
+                                    r#"{{"auth_token":"leaked_ws_auth_token","raw":"{secret}"}}"#
+                                );
+                                let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+                                gz.write_all(raw.as_bytes()).unwrap();
+                                let compressed = gz.finish().unwrap();
+                                Response::builder()
+                                    .status(StatusCode::UNAUTHORIZED)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .header(CONTENT_ENCODING, "gzip")
+                                    .body(make_box_body(compressed))
+                                    .unwrap()
+                            }
+                            "/v1/check-method-and-range" => Response::builder()
+                                .status(StatusCode::OK)
+                                .body(make_box_body(format!(
+                                    "method={method_str} range={range_hdr} if_range={if_range_hdr}"
+                                )))
+                                .unwrap(),
+                            "/v1/upload" => {
+                                let _ = req.into_body().collect().await;
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(make_box_body("uploaded"))
                                     .unwrap()
                             }
                             _ => Response::builder()
@@ -1837,5 +1886,498 @@ async fn max_connections_cap_holds_for_active_connect_tunnels() {
     );
 
     drop((t1, t2));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn websocket_upgrade_refuses_non_get_method_bypass_and_sanitizes_non_101_responses() {
+    let fake_ca = FakeUpstreamCa::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let real_twilio = "real_twilio_ws_secret_9Z8Y7X6W";
+    let up_addr = spawn_fake_http_upstream(
+        fake_ca.server_config(&["api.twilio.com"], &[b"http/1.1"], false),
+        Arc::clone(&hits),
+        real_twilio.to_owned(),
+    )
+    .await;
+
+    let server = HttpBrokerServer::start(HttpBrokerConfig {
+        bind_port: Some(0),
+        upstream_dial_override: Some(Arc::new(move |host, _| {
+            (host == "api.twilio.com").then_some(up_addr)
+        })),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let sess = server
+        .add_session(HttpSessionSpec {
+            session_id: "ws-sec-sess".to_owned(),
+            bindings: vec![HttpBindingGrant {
+                env_key: "TWILIO_API_SECRET".to_owned(),
+                binding: HttpBinding {
+                    hosts: vec!["api.twilio.com".to_owned()],
+                    placements: vec![HttpPlacement::BasicPassword {
+                        username: Some("SK1234567890".to_owned()),
+                    }],
+                    path_policy: HttpPathPolicy::DenyList { denied: vec![] },
+                    preset_id: Some("twilio".to_owned()),
+                    placeholder: HttpPlaceholderKind::SameClassRandom {
+                        charset: PlaceholderCharset::Alphanumeric,
+                        length: 32,
+                    },
+                    upstream_trust: HttpUpstreamTrust::CustomCa {
+                        ca_pem: fake_ca.ca_pem.clone(),
+                    },
+                    redact_response_fields: vec![],
+                    is_admin_class: false,
+                },
+                real_secret: Zeroizing::new(real_twilio.as_bytes().to_vec()),
+                standin: None,
+            }],
+            lifetime: Duration::from_secs(3600),
+            proxy_token: None,
+            ca_material: None,
+        })
+        .unwrap();
+
+    let standin = sess.standins["TWILIO_API_SECRET"].clone();
+    let basic = STANDARD.encode(format!("SK1234567890:{standin}"));
+
+    // 1. Non-GET (`DELETE`) carrying WebSocket upgrade headers must NOT be converted
+    //    into an upstream `GET` handshake (which would bypass Clerk's GET-only deny
+    //    rule on `/v1/instance/organization_settings`); upstream must see `DELETE`.
+    let fake_ca2 = FakeUpstreamCa::new();
+    let up_addr2 = spawn_fake_http_upstream(
+        fake_ca2.server_config(&["api.clerk.com"], &[b"http/1.1"], false),
+        Arc::new(AtomicUsize::new(0)),
+        "real_clerk_secret_112233445566".to_owned(),
+    )
+    .await;
+    let server2 = HttpBrokerServer::start(HttpBrokerConfig {
+        bind_port: Some(0),
+        upstream_dial_override: Some(Arc::new(move |host, _| {
+            (host == "api.clerk.com").then_some(up_addr2)
+        })),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let sess2 = server2
+        .add_session(HttpSessionSpec {
+            session_id: "clerk-ws-method".to_owned(),
+            bindings: vec![HttpBindingGrant {
+                env_key: "CLERK_SECRET_KEY".to_owned(),
+                binding: HttpBinding {
+                    hosts: vec!["api.clerk.com".to_owned()],
+                    placements: vec![HttpPlacement::AuthorizationBearer {}],
+                    path_policy: HttpPathPolicy::DenyList { denied: vec![] },
+                    preset_id: Some("clerk".to_owned()),
+                    placeholder: HttpPlaceholderKind::SameClassRandom {
+                        charset: PlaceholderCharset::Alphanumeric,
+                        length: 32,
+                    },
+                    upstream_trust: HttpUpstreamTrust::CustomCa {
+                        ca_pem: fake_ca2.ca_pem.clone(),
+                    },
+                    redact_response_fields: vec![],
+                    is_admin_class: false,
+                },
+                real_secret: Zeroizing::new(b"real_clerk_secret_112233445566".to_vec()),
+                standin: None,
+            }],
+            lifetime: Duration::from_secs(3600),
+            proxy_token: None,
+            ca_material: None,
+        })
+        .unwrap();
+
+    {
+        let (tcp, code, _) = open_connect_tunnel(
+            server2.listen_addr(),
+            sess2.proxy_token.as_str(),
+            "api.clerk.com:443",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let tls = TlsConnector::from(client_tls_for_pem(&sess2.root_cert_pem, &[b"http/1.1"]))
+            .connect(ServerName::try_from("api.clerk.com").unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri("/v1/check-method-and-range")
+            .header(HOST, "api.clerk.com")
+            .header(
+                AUTHORIZATION,
+                format!("Bearer {}", sess2.standins["CLERK_SECRET_KEY"]),
+            )
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("sec-websocket-version", "13")
+            .body(make_box_body(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(
+            text.starts_with("method=DELETE "),
+            "non-GET request with WS headers must NOT be rewritten to GET; got {text}"
+        );
+    }
+
+    // 2. Failed GET WebSocket upgrade (non-101 upstream reply with gzipped secret +
+    //    unredacted `auth_token` JSON field) must return a safe synthesized JSON error
+    //    with NO raw upstream body and NO Content-Encoding header.
+    {
+        let (tcp, code, _) = open_connect_tunnel(
+            server.listen_addr(),
+            sess.proxy_token.as_str(),
+            "api.twilio.com:443",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let tls = TlsConnector::from(client_tls_for_pem(&sess.root_cert_pem, &[b"http/1.1"]))
+            .connect(ServerName::try_from("api.twilio.com").unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/ws-reject")
+            .header(HOST, "api.twilio.com")
+            .header(AUTHORIZATION, format!("Basic {basic}"))
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("sec-websocket-version", "13")
+            .body(make_box_body(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            resp.headers().get(CONTENT_ENCODING).is_none(),
+            "synthesized WS rejection must not forward upstream Content-Encoding"
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.contains("upstream_ws_rejected"));
+        assert!(!text.contains(real_twilio));
+        assert!(!text.contains("leaked_ws_auth_token"));
+    }
+
+    server.shutdown().await;
+    server2.shutdown().await;
+}
+
+#[tokio::test]
+async fn redaction_required_host_fails_closed_on_jsonp_and_handles_concurrent_redactions() {
+    let fake_ca = FakeUpstreamCa::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let real_twilio = "real_twilio_jsonp_secret_1A2B3C";
+    let up_addr = spawn_fake_http_upstream(
+        fake_ca.server_config(&["api.twilio.com"], &[b"h2", b"http/1.1"], false),
+        Arc::clone(&hits),
+        real_twilio.to_owned(),
+    )
+    .await;
+
+    let server = HttpBrokerServer::start(HttpBrokerConfig {
+        bind_port: Some(0),
+        upstream_dial_override: Some(Arc::new(move |host, _| {
+            (host == "api.twilio.com").then_some(up_addr)
+        })),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let sess = server
+        .add_session(HttpSessionSpec {
+            session_id: "redact-sess".to_owned(),
+            bindings: vec![HttpBindingGrant {
+                env_key: "TWILIO_API_SECRET".to_owned(),
+                binding: HttpBinding {
+                    hosts: vec!["api.twilio.com".to_owned()],
+                    placements: vec![HttpPlacement::BasicPassword {
+                        username: Some("SK1234567890".to_owned()),
+                    }],
+                    path_policy: HttpPathPolicy::DenyList { denied: vec![] },
+                    preset_id: Some("twilio".to_owned()),
+                    placeholder: HttpPlaceholderKind::SameClassRandom {
+                        charset: PlaceholderCharset::Alphanumeric,
+                        length: 32,
+                    },
+                    upstream_trust: HttpUpstreamTrust::CustomCa {
+                        ca_pem: fake_ca.ca_pem.clone(),
+                    },
+                    redact_response_fields: vec![],
+                    is_admin_class: false,
+                },
+                real_secret: Zeroizing::new(real_twilio.as_bytes().to_vec()),
+                standin: None,
+            }],
+            lifetime: Duration::from_secs(3600),
+            proxy_token: None,
+            ca_material: None,
+        })
+        .unwrap();
+
+    let standin = sess.standins["TWILIO_API_SECRET"].clone();
+    let basic = STANDARD.encode(format!("SK1234567890:{standin}"));
+
+    let (tcp, code, _) = open_connect_tunnel(
+        server.listen_addr(),
+        sess.proxy_token.as_str(),
+        "api.twilio.com:443",
+    )
+    .await;
+    assert_eq!(code, 200);
+    let tls = TlsConnector::from(client_tls_for_pem(&sess.root_cert_pem, &[b"h2"]))
+        .connect(ServerName::try_from("api.twilio.com").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // 1. JSONP (`Content-Type: application/javascript`) on a redaction-required host
+    //    must fail closed with 502 instead of bypassing JSON redaction.
+    let jsonp_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://api.twilio.com/2010-04-01/Accounts/AC1/Jsonp.js")
+        .header(AUTHORIZATION, format!("Basic {basic}"))
+        .body(make_box_body(Bytes::new()))
+        .unwrap();
+    let jsonp_resp = sender.send_request(jsonp_req).await.unwrap();
+    assert_eq!(jsonp_resp.status(), StatusCode::BAD_GATEWAY);
+    let jsonp_body = jsonp_resp.into_body().collect().await.unwrap().to_bytes();
+    let jsonp_text = std::str::from_utf8(&jsonp_body).unwrap();
+    assert!(jsonp_text.contains("response_redaction_failed"));
+    assert!(!jsonp_text.contains("leaked_jsonp_secret"));
+
+    // 2. 8 concurrent JSON redactions on the same host all succeed with 200 and
+    //    redacted `auth_token`.
+    let mut futs = Vec::new();
+    for _ in 0..8 {
+        let mut s = sender.clone();
+        let auth = format!("Basic {basic}");
+        futs.push(tokio::spawn(async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("https://api.twilio.com/2010-04-01/Accounts/AC1/Messages.json")
+                .header(AUTHORIZATION, auth)
+                .body(make_box_body(Bytes::new()))
+                .unwrap();
+            let resp = s.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let b = resp.into_body().collect().await.unwrap().to_bytes();
+            let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(v["auth_token"], "[redacted]");
+        }));
+    }
+    for f in futs {
+        f.await.unwrap();
+    }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn streaming_body_standin_past_256kib_returns_403_and_strips_range_and_form_override() {
+    let fake_ca = FakeUpstreamCa::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let real_openai = "real_openai_stream_9A8B7C6D5E4F";
+    let up_addr = spawn_fake_http_upstream(
+        fake_ca.server_config(&["api.openai.com"], &[b"h2", b"http/1.1"], false),
+        Arc::clone(&hits),
+        real_openai.to_owned(),
+    )
+    .await;
+
+    let server = HttpBrokerServer::start(HttpBrokerConfig {
+        bind_port: Some(0),
+        upstream_dial_override: Some(Arc::new(move |host, _| {
+            (host == "api.openai.com").then_some(up_addr)
+        })),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Pre-supplied stand-in shorter than 16 bytes or overlapping real secret is rejected.
+    let short_err = server.add_session(HttpSessionSpec {
+        session_id: "bad-standin".to_owned(),
+        bindings: vec![HttpBindingGrant {
+            env_key: "OPENAI_API_KEY".to_owned(),
+            binding: HttpBinding {
+                hosts: vec!["api.openai.com".to_owned()],
+                placements: vec![HttpPlacement::AuthorizationBearer {}],
+                path_policy: HttpPathPolicy::DenyList { denied: vec![] },
+                preset_id: Some("openai".to_owned()),
+                placeholder: HttpPlaceholderKind::SameClassRandom {
+                    charset: PlaceholderCharset::Alphanumeric,
+                    length: 32,
+                },
+                upstream_trust: HttpUpstreamTrust::CustomCa {
+                    ca_pem: fake_ca.ca_pem.clone(),
+                },
+                redact_response_fields: vec![],
+                is_admin_class: false,
+            },
+            real_secret: Zeroizing::new(real_openai.as_bytes().to_vec()),
+            standin: Some("short_tok".to_owned()),
+        }],
+        lifetime: Duration::from_secs(3600),
+        proxy_token: None,
+        ca_material: None,
+    });
+    assert!(short_err.is_err());
+
+    let sess = server
+        .add_session(HttpSessionSpec {
+            session_id: "stream-body-sess".to_owned(),
+            bindings: vec![HttpBindingGrant {
+                env_key: "OPENAI_API_KEY".to_owned(),
+                binding: HttpBinding {
+                    hosts: vec!["api.openai.com".to_owned()],
+                    placements: vec![HttpPlacement::AuthorizationBearer {}],
+                    path_policy: HttpPathPolicy::DenyList { denied: vec![] },
+                    preset_id: Some("openai".to_owned()),
+                    placeholder: HttpPlaceholderKind::SameClassRandom {
+                        charset: PlaceholderCharset::Alphanumeric,
+                        length: 32,
+                    },
+                    upstream_trust: HttpUpstreamTrust::CustomCa {
+                        ca_pem: fake_ca.ca_pem.clone(),
+                    },
+                    redact_response_fields: vec![],
+                    is_admin_class: false,
+                },
+                real_secret: Zeroizing::new(real_openai.as_bytes().to_vec()),
+                standin: None,
+            }],
+            lifetime: Duration::from_secs(3600),
+            proxy_token: None,
+            ca_material: None,
+        })
+        .unwrap();
+
+    let standin = sess.standins["OPENAI_API_KEY"].clone();
+
+    let (tcp, code, _) = open_connect_tunnel(
+        server.listen_addr(),
+        sess.proxy_token.as_str(),
+        "api.openai.com:443",
+    )
+    .await;
+    assert_eq!(code, 200);
+    let tls = TlsConnector::from(client_tls_for_pem(&sess.root_cert_pem, &[b"h2"]))
+        .connect(ServerName::try_from("api.openai.com").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // 1. Range and If-Range headers are stripped on bound hosts.
+    let range_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://api.openai.com/v1/check-method-and-range")
+        .header(AUTHORIZATION, format!("Bearer {standin}"))
+        .header("range", "bytes=0-10")
+        .header("if-range", "\"etag\"")
+        .body(make_box_body(Bytes::new()))
+        .unwrap();
+    let range_resp = sender.send_request(range_req).await.unwrap();
+    assert_eq!(range_resp.status(), StatusCode::OK);
+    let range_body = range_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        std::str::from_utf8(&range_body).unwrap(),
+        "method=GET range=none if_range=none"
+    );
+
+    // 2. Form body `_method=DELETE` on authenticated request is refused with 400.
+    let hits_before_form = hits.load(Ordering::SeqCst);
+    let form_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.openai.com/v1/upload")
+        .header(AUTHORIZATION, format!("Bearer {standin}"))
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(make_box_body("foo=1&_method=DELETE"))
+        .unwrap();
+    let form_resp = sender.send_request(form_req).await.unwrap();
+    assert_eq!(form_resp.status(), StatusCode::BAD_REQUEST);
+    let form_body = form_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        std::str::from_utf8(&form_body)
+            .unwrap()
+            .contains("credential_method_override_refused")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_form);
+
+    // 3. Stand-in appearing past 256 KiB and split across two streamed chunks must
+    //    return `403 credential_placement_mismatch` (not 502).
+    let (tx, rx) = mpsc::channel(8);
+    let standin_clone = standin.clone();
+    tokio::spawn(async move {
+        // Send 280 KiB of clean filler first (exceeds 256 KiB pre-buffer).
+        for _ in 0..7 {
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from(vec![b'A'; 40 * 1024]))))
+                .await;
+        }
+        // Split the stand-in right across two chunks so seam scanning is exercised.
+        let mid = standin_clone.len() / 2;
+        let mut c1 = vec![b'B'; 128];
+        c1.extend_from_slice(&standin_clone.as_bytes()[..mid]);
+        let mut c2 = standin_clone.as_bytes()[mid..].to_vec();
+        c2.extend_from_slice(&[b'C'; 128]);
+        let _ = tx.send(Ok(Frame::data(Bytes::from(c1)))).await;
+        let _ = tx.send(Ok(Frame::data(Bytes::from(c2)))).await;
+    });
+
+    let stream_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.openai.com/v1/upload")
+        .body(BodyExt::boxed(StreamBody::new(ReceiverStream(rx))))
+        .unwrap();
+    let stream_resp = sender.send_request(stream_req).await.unwrap();
+    assert_eq!(
+        stream_resp.status(),
+        StatusCode::FORBIDDEN,
+        "stand-in past 256 KiB must return 403, not 502"
+    );
+    let stream_body = stream_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        std::str::from_utf8(&stream_body)
+            .unwrap()
+            .contains("credential_placement_mismatch")
+    );
+
     server.shutdown().await;
 }
