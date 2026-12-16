@@ -95,6 +95,7 @@ mod tunnel_session_auth;
 mod typosquat_guard;
 mod update_check;
 pub mod upgrade_engine;
+mod user_service;
 mod vercel;
 pub mod version_diff;
 mod workspace_concurrency_config;

@@ -43,9 +43,9 @@ const AUDITED_NON_PIPED_OUTPUT_STDIO_EXCEPTIONS: &[(&str, &str)] = &[
         "crates/lpm-cert/src/trust.rs",
         "run_interactive_trust_command",
     ),
-    // Privileged proxy install helper redirects stdout to stderr, no Vault env.
+    // Shared OS service install helper redirects stdout to stderr, no Vault env.
     (
-        "crates/lpm-cli/src/commands/proxy/proxy_platform.rs",
+        "crates/lpm-cli/src/user_service.rs",
         "run_checked_inherited",
     ),
     // Background proxy daemon redirects stdout/stderr to dedicated log files, no Vault env.
@@ -194,11 +194,8 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // MCP local tool runner `Command::spawn` function pointer (captured & masked via `CaptureSession`).
     ("crates/lpm-cli/src/commands/mcp/local_tools.rs", "new"),
-    // Privileged proxy helper (`sudo`/`runas`), no Vault env.
-    (
-        "crates/lpm-cli/src/commands/proxy/proxy_platform.rs",
-        "run_checked_status",
-    ),
+    // Shared OS service helper (`sudo`/`runas`/`launchctl`/`systemctl`/`schtasks`), no Vault env.
+    ("crates/lpm-cli/src/user_service.rs", "run_checked_status"),
     // Privileged `tee` helper writing root config files (`stdout(null)`), no Vault env.
     (
         "crates/lpm-cli/src/commands/proxy/root_fs.rs",

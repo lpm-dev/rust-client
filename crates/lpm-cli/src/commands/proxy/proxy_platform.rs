@@ -697,29 +697,23 @@ fn privileged_forwarder_config_json(spec: &PrivilegedForwarderSpec) -> Result<St
 
 #[cfg(target_os = "macos")]
 pub(super) fn macos_launch_agent_path(label: &str) -> Result<PathBuf, LpmError> {
-    let home = dirs::home_dir().ok_or_else(|| {
-        LpmError::Proxy("could not determine home directory for LaunchAgent install".into())
-    })?;
-    Ok(home
-        .join("Library")
-        .join("LaunchAgents")
-        .join(format!("{label}.plist")))
+    crate::user_service::macos_launch_agent_path(label)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn macos_gui_domain() -> String {
-    // SAFETY: `getuid` has no preconditions and does not dereference pointers.
-    format!("gui/{}", unsafe { libc::getuid() })
+    crate::user_service::macos_gui_domain()
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn macos_launchctl_target(label: &str) -> String {
-    format!("{}/{}", macos_gui_domain(), label)
+    crate::user_service::macos_launchctl_target(label)
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn macos_system_launchctl_target(label: &str) -> String {
-    format!("system/{label}")
+    crate::user_service::macos_system_launchctl_target(label)
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -807,21 +801,13 @@ pub(super) fn render_macos_forwarder_launch_daemon_plist(spec: &PrivilegedForwar
 
 #[cfg(target_os = "linux")]
 pub(super) fn linux_systemd_user_unit_path(label: &str) -> Result<PathBuf, LpmError> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
-        .ok_or_else(|| {
-            LpmError::Proxy("could not determine config directory for systemd user unit".into())
-        })?;
-    Ok(config_home
-        .join("systemd")
-        .join("user")
-        .join(linux_systemd_unit_name(label)))
+    crate::user_service::linux_systemd_user_unit_path(label)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn linux_systemd_unit_name(label: &str) -> String {
-    format!("{label}.service")
+    crate::user_service::linux_systemd_unit_name(label)
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -883,35 +869,18 @@ WantedBy=multi-user.target
 
 #[cfg(target_os = "linux")]
 pub(super) fn write_unix_launcher(spec: &ProxyServiceSpec) -> Result<(), LpmError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        if let Some(parent) = spec.launcher_path.parent() {
-            std::fs::create_dir_all(parent).map_err(LpmError::Io)?;
-        }
-        let script = render_unix_launcher(spec);
-        std::fs::write(&spec.launcher_path, script).map_err(LpmError::Io)?;
-        std::fs::set_permissions(&spec.launcher_path, std::fs::Permissions::from_mode(0o700))
-            .map_err(LpmError::Io)?;
-    }
-    Ok(())
+    let script = render_unix_launcher(spec);
+    crate::user_service::write_unix_launcher_script(&spec.launcher_path, &script)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
 #[cfg(any(test, target_os = "linux"))]
 pub(super) fn render_unix_launcher(spec: &ProxyServiceSpec) -> String {
-    let mut command = Vec::with_capacity(1 + spec.start_args.len());
-    command.push(spec.exe.display().to_string());
-    command.extend(spec.start_args.iter().cloned());
-    let command = command
-        .iter()
-        .map(|arg| shlex::try_quote(arg).unwrap_or_else(|_| arg.into()))
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!(
-        "#!/bin/sh\nexport LPM_HOME={}\ncd {} || exit 1\nexec {command}\n",
-        shlex::try_quote(&spec.lpm_home.display().to_string()).unwrap_or_default(),
-        shlex::try_quote(&spec.working_dir.display().to_string()).unwrap_or_default(),
+    crate::user_service::render_unix_launcher_script(
+        &spec.exe,
+        &spec.start_args,
+        &spec.lpm_home,
+        &spec.working_dir,
     )
 }
 
@@ -955,7 +924,7 @@ fn windows_task_name(user_sid: &str) -> String {
 /// the proxy with, as hex of its UTF-8, which schtasks prints intact in any
 /// code page.
 #[cfg(any(test, windows))]
-const WINDOWS_TASK_HOME_LABEL: &str = "LPM_HOME as UTF-8, in hex: ";
+const WINDOWS_TASK_HOME_LABEL: &str = crate::user_service::WINDOWS_TASK_HOME_LABEL;
 
 /// The Task Scheduler definition of the logon task: this user's logon
 /// starts [`windows_task_command`] in a console with no window (`conhost
@@ -1027,110 +996,43 @@ pub(super) fn render_windows_task_xml(
     )
 }
 
-/// The LPM home a logon task's definition, as `schtasks /Query /XML` prints
-/// it, says it runs the proxy with.
-#[cfg(any(test, windows))]
+#[cfg(test)]
 pub(super) fn windows_task_home(definition: &[u8]) -> Option<std::path::PathBuf> {
-    let documentation =
-        windows_task_element_text(&windows_task_definition_text(definition), "Documentation")?;
-    let encoded = documentation.trim().strip_prefix(WINDOWS_TASK_HOME_LABEL)?;
-    let home = String::from_utf8(hex::decode(encoded.trim()).ok()?).ok()?;
-    Some(std::path::PathBuf::from(home))
+    crate::user_service::windows_task_home(definition)
 }
 
-/// A task definition as `schtasks /Query /XML` prints it: in UTF-16, or in
-/// the console's code page, which may not hold every character of a path.
 #[cfg(any(test, windows))]
 fn windows_task_definition_text(definition: &[u8]) -> String {
-    let utf16 = definition
-        .strip_prefix(&[0xFF, 0xFE])
-        .or_else(|| (definition.get(1) == Some(&0)).then_some(definition));
-    match utf16 {
-        Some(utf16) => String::from_utf16_lossy(
-            &utf16
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|unit| u16::from_le_bytes(*unit))
-                .collect::<Vec<_>>(),
-        ),
-        None => String::from_utf8_lossy(definition).into_owned(),
-    }
+    crate::user_service::windows_task_definition_text(definition)
 }
 
-/// The text of the first `name` element of the task definition `text`, with
-/// its references (`&amp;` for `&`) read back. `None` where the definition
-/// isn't XML, or holds no such element or no text in it.
 #[cfg(any(test, windows))]
 fn windows_task_element_text(text: &str, name: &str) -> Option<String> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let document = roxmltree::Document::parse(text).ok()?;
-    let element = document
-        .descendants()
-        .find(|node| node.has_tag_name(name))?;
-    element.text().map(str::to_owned)
+    crate::user_service::windows_task_element_text(text, name)
 }
 
-/// The LPM home the installed logon task `task` runs the proxy with, where
-/// its definition says.
 #[cfg(windows)]
 fn windows_installed_task_home(program: &Path, task: &str) -> Option<std::path::PathBuf> {
-    let definition =
-        run_checked_output(Command::new(program).args(["/Query", "/XML", "/TN", task])).ok()?;
-    windows_task_home(&definition.stdout)
+    crate::user_service::windows_installed_task_home(program, task)
 }
 
-/// Writes `xml` as Task Scheduler reads it: UTF-16 with a byte order mark.
 #[cfg(windows)]
 fn write_windows_task_xml(path: &Path, xml: &str) -> Result<(), LpmError> {
-    let mut bytes = vec![0xFF, 0xFE];
-    for unit in xml.encode_utf16() {
-        bytes.extend(unit.to_le_bytes());
-    }
-    std::fs::write(path, bytes).map_err(LpmError::Io)
+    crate::user_service::write_windows_task_xml(path, xml)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
 #[cfg(windows)]
 fn windows_user_sid() -> Result<String, LpmError> {
-    lpm_sandbox::helper_appcontainer::setup::current_user_sid().map_err(|error| {
-        LpmError::Proxy(format!(
-            "couldn't read this Windows user's identity: {error}"
-        ))
-    })
+    crate::user_service::windows_user_sid()
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
-/// `spec` with the paths the task runs lpm with as it hands them on: without
-/// a `\\?\` prefix where that names the same file, without a trailing
-/// separator, and with no `%`, which Task Scheduler would read as part of an
-/// environment variable. None of them needs a trailing separator, and one
-/// would end in an escaped quote were conhost to quote a path with a space
-/// without escaping it, as [`windows_task_command`] allows for; Windows
-/// 11's conhost passes it intact.
 #[cfg(windows)]
 fn windows_plain_spec(spec: &ProxyServiceSpec) -> Result<ProxyServiceSpec, LpmError> {
-    let plain = |path: &Path| -> Result<std::path::PathBuf, LpmError> {
-        let text = path.to_string_lossy();
-        let path = match text.strip_prefix(r"\\?\") {
-            Some(rest)
-                if rest.as_bytes().get(1) == Some(&b':')
-                    && std::path::absolute(rest)
-                        .is_ok_and(|absolute| absolute == Path::new(rest)) =>
-            {
-                std::path::PathBuf::from(rest)
-            }
-            _ => path.to_path_buf(),
-        };
-        // Joining the components again drops a trailing separator, but for
-        // a drive's root.
-        let path: std::path::PathBuf = path.components().collect();
-        if path.to_string_lossy().contains('%') {
-            return Err(LpmError::Proxy(format!(
-                "can't start the proxy at sign-in through {}: Task Scheduler would read the `%` \
-                 in it as part of an environment variable",
-                path.display()
-            )));
-        }
-        Ok(path)
+    let plain = |path: &Path| {
+        crate::user_service::windows_plain_path(path, "start the proxy at sign-in")
+            .map_err(crate::user_service::UserServiceError::into_proxy_error)
     };
     Ok(ProxyServiceSpec {
         exe: plain(&spec.exe)?,
@@ -1144,91 +1046,29 @@ fn windows_plain_spec(spec: &ProxyServiceSpec) -> Result<ProxyServiceSpec, LpmEr
 
 #[cfg(any(test, windows))]
 pub(super) fn quote_windows_command(args: &[String]) -> String {
-    args.iter()
-        .map(|arg| quote_windows_arg(arg))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-#[cfg(any(test, windows))]
-pub(super) fn quote_windows_arg(arg: &str) -> String {
-    if arg.is_empty() {
-        return "\"\"".to_string();
-    }
-    if !arg
-        .bytes()
-        .any(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\\'))
-    {
-        return arg.to_string();
-    }
-
-    let mut quoted = String::with_capacity(arg.len() + 2);
-    quoted.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-            continue;
-        }
-        if ch == '"' {
-            for _ in 0..(backslashes * 2 + 1) {
-                quoted.push('\\');
-            }
-            quoted.push('"');
-            backslashes = 0;
-            continue;
-        }
-        for _ in 0..backslashes {
-            quoted.push('\\');
-        }
-        backslashes = 0;
-        quoted.push(ch);
-    }
-    for _ in 0..(backslashes * 2) {
-        quoted.push('\\');
-    }
-    quoted.push('"');
-    quoted
+    crate::user_service::quote_windows_command(args)
 }
 
 pub(super) fn run_checked(command: &mut Command) -> Result<(), LpmError> {
-    run_checked_output(command).map(|_| ())
+    crate::user_service::run_checked(command)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
 pub(super) fn run_checked_output(command: &mut Command) -> Result<std::process::Output, LpmError> {
-    let output = command
-        .stdin(std::process::Stdio::inherit())
-        .output()
-        .map_err(LpmError::Io)?;
-    if output.status.success() {
-        return Ok(output);
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Err(LpmError::Proxy(format!(
-        "`{}` failed with {}{}{}",
-        format_command_for_error(command),
-        output.status,
-        if stderr.trim().is_empty() { "" } else { ": " },
-        if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        }
-    )))
+    crate::user_service::run_checked_output(command)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn run_checked_inherited(command: &mut Command) -> Result<(), LpmError> {
-    run_checked_status(command.stdout(std::process::Stdio::from(std::io::stderr())))
+    crate::user_service::run_checked_inherited(command)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
-/// Run `command` with the standard streams it was given, failing unless it
-/// succeeds.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn run_checked_status(command: &mut Command) -> Result<(), LpmError> {
-    let status = command.status().map_err(LpmError::Io)?;
-    require_success(command, status)
+    crate::user_service::run_checked_status(command)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1236,71 +1076,28 @@ pub(super) fn require_success(
     command: &Command,
     status: std::process::ExitStatus,
 ) -> Result<(), LpmError> {
-    if status.success() {
-        return Ok(());
-    }
-    Err(LpmError::Proxy(format!(
-        "`{}` failed with {status}",
-        format_command_for_error(command),
-    )))
-}
-
-pub(super) fn format_command_for_error(command: &Command) -> String {
-    let mut parts = Vec::new();
-    parts.push(command.get_program().to_string_lossy().to_string());
-    parts.extend(
-        command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().to_string()),
-    );
-    parts.join(" ")
+    crate::user_service::require_success(command, status)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
 #[cfg(any(test, target_os = "macos"))]
 pub(super) fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    crate::user_service::xml_escape(value)
 }
 
 #[cfg(any(test, target_os = "linux"))]
 pub(super) fn systemd_quote(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    crate::user_service::systemd_quote(value)
 }
 
 #[cfg(any(test, target_os = "linux"))]
 pub(super) fn systemd_command(exe: &Path, args: &[String]) -> String {
-    std::iter::once(exe.display().to_string())
-        .chain(args.iter().cloned())
-        .map(|arg| systemd_quote(&arg))
-        .collect::<Vec<_>>()
-        .join(" ")
+    crate::user_service::systemd_command(exe, args)
 }
 
 #[cfg(any(test, target_os = "linux"))]
 pub(super) fn systemd_path_value(path: &Path) -> String {
-    let value = path.display().to_string();
-    let mut escaped = String::with_capacity(value.len());
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-
-    for byte in value.bytes() {
-        match byte {
-            b'/' | b'.' | b'_' | b'-' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => {
-                escaped.push(byte as char);
-            }
-            _ => {
-                escaped.push('\\');
-                escaped.push('x');
-                escaped.push(HEX[(byte >> 4) as usize] as char);
-                escaped.push(HEX[(byte & 0x0f) as usize] as char);
-            }
-        }
-    }
-
-    escaped
+    crate::user_service::systemd_path_value(path)
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -1321,30 +1118,20 @@ fn install_linux_forwarder_unit(program: &Path, unit: &str) -> Result<(), LpmErr
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn install_linux_user_unit(program: &Path, unit: &str) -> Result<(), LpmError> {
-    run_checked(Command::new(program).args(["--user", "daemon-reload"]))?;
-    run_checked(Command::new(program).args(["--user", "enable", unit]))?;
-    run_checked(Command::new(program).args(["--user", "restart", unit]))?;
-    Ok(())
+    crate::user_service::install_linux_user_unit(program, unit)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn uninstall_linux_user_unit(program: &Path, unit: &str) -> Result<(), LpmError> {
-    let state = run_checked_output(Command::new(program).args([
-        "--user",
-        "show",
-        "--property=LoadState",
-        "--value",
-        unit,
-    ]))?;
-    if String::from_utf8_lossy(&state.stdout).trim() == "not-found" {
-        return Ok(());
-    }
-    run_checked(Command::new(program).args(["--user", "disable", "--now", unit]))
+    crate::user_service::uninstall_linux_user_unit(program, unit)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn uninstall_macos_user_agent(program: &Path, target: &str) -> Result<(), LpmError> {
-    run_macos_bootout(Command::new(program).args(["bootout", target]))
+    crate::user_service::uninstall_macos_user_agent(program, target)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
 /// Registers `task` from the definition in `task_file`, replacing and
@@ -1369,43 +1156,21 @@ fn install_windows_user_task(program: &Path, task: &str, task_file: &Path) -> Re
 
 #[cfg(any(windows, all(test, unix)))]
 fn windows_user_task_exists(program: &Path, task: &str) -> Result<bool, LpmError> {
-    let tasks = run_checked_output(Command::new(program).args(["/Query", "/FO", "CSV", "/NH"]))?;
-    Ok(String::from_utf8_lossy(&tasks.stdout).lines().any(|line| {
-        line.split(',').next().is_some_and(|name| {
-            name.trim()
-                .trim_matches('"')
-                .trim_start_matches('\\')
-                .eq_ignore_ascii_case(task.trim_start_matches('\\'))
-        })
-    }))
+    crate::user_service::windows_user_task_exists(program, task)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
 /// Stops and removes `task`, and says whether there was one.
 #[cfg(any(windows, all(test, unix)))]
 fn uninstall_windows_user_task(program: &Path, task: &str) -> Result<bool, LpmError> {
-    if !windows_user_task_exists(program, task)? {
-        return Ok(false);
-    }
-    run_checked(Command::new(program).args(["/End", "/TN", task]))?;
-    run_checked(Command::new(program).args(["/Delete", "/TN", task, "/F"]))?;
-    Ok(true)
+    crate::user_service::uninstall_windows_user_task(program, task)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(target_os = "macos")]
 fn run_macos_bootout(command: &mut Command) -> Result<(), LpmError> {
-    let output = command
-        .stdin(std::process::Stdio::inherit())
-        .output()
-        .map_err(LpmError::Io)?;
-    if output.status.success() || output.status.code() == Some(3) {
-        return Ok(());
-    }
-    Err(LpmError::Proxy(format!(
-        "`{}` failed with {}: {}",
-        format_command_for_error(command),
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    )))
+    crate::user_service::run_macos_bootout(command)
+        .map_err(crate::user_service::UserServiceError::into_proxy_error)
 }
 
 #[cfg(all(test, unix))]
