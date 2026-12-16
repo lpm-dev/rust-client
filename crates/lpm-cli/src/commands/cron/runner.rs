@@ -137,8 +137,16 @@ pub(crate) fn execute_job(
 
     let lock_path = store.job_lock_path(&job.id);
     let pid_path = store.locks_dir().join(format!("{}.pid", job.id));
+    let replace_marker_path = store.locks_dir().join(format!("{}.replace", job.id));
     if job.overlap == OverlapPolicy::Replace {
-        wait_for_replace_release(lpm_home, &job.id, &lock_path, &pid_path)?;
+        wait_for_replace_release(
+            lpm_home,
+            &job.id,
+            &run_id,
+            &lock_path,
+            &pid_path,
+            &replace_marker_path,
+        )?;
     }
     let lock_file = open_lock_file(&lock_path).map_err(cron_err_to_lpm)?;
     let mut lock = RwLock::new(lock_file);
@@ -165,9 +173,11 @@ pub(crate) fn execute_job(
         Err(error) => return Err(LpmError::Io(error)),
     };
 
-    // Clear any stale pid file immediately upon owning the lock so a concurrent
-    // `--overlap replace` cannot signal an unrelated recycled process group.
+    // Clear any stale pid or replace marker immediately upon owning the lock so
+    // a concurrent `--overlap replace` cannot signal an unrelated recycled
+    // process group and an unused replace marker cannot leak onto this run.
     let _ = std::fs::remove_file(&pid_path);
+    let _ = std::fs::remove_file(&replace_marker_path);
 
     // Re-check whether a scheduled job was paused or deleted while waiting on lock.
     if trigger != RunTrigger::Manual && !is_job_still_enabled(store, &job.id) {
@@ -377,35 +387,44 @@ pub(crate) fn execute_job(
     let _ = std::fs::remove_file(&pid_file_path);
     let _ = std::fs::remove_file(&active_marker_path);
 
+    let replaced_by = read_and_clear_replace_marker(&replace_marker_path, &run_id);
+
     let ended_at_utc = current_utc_secs();
     let duration_ms = exec_start.elapsed().as_millis() as u64;
 
     let record = match outcome {
-        Ok(res) => RunRecord {
-            run_id,
-            job_id: job.id.clone(),
-            slot_utc,
-            started_at_utc,
-            ended_at_utc,
-            duration_ms,
-            exit_code: res.exit_code,
-            signal: res.signal,
-            status: if res.timed_out {
-                RunStatus::TimedOut
+        Ok(res) => {
+            let (status, message) = if res.timed_out {
+                (
+                    RunStatus::TimedOut,
+                    Some(format!("timed out after {}s", job.timeout_secs)),
+                )
             } else if res.exit_code == Some(0) {
-                RunStatus::Succeeded
+                (RunStatus::Succeeded, None)
+            } else if let Some(by_run_id) = replaced_by {
+                (
+                    RunStatus::Replaced,
+                    Some(format!("replaced by newer run {by_run_id}")),
+                )
             } else {
-                RunStatus::Failed
-            },
-            trigger,
-            message: if res.timed_out {
-                Some(format!("timed out after {}s", job.timeout_secs))
-            } else {
-                None
-            },
-            log_file: log_file_name,
-            lpm_version,
-        },
+                (RunStatus::Failed, None)
+            };
+            RunRecord {
+                run_id,
+                job_id: job.id.clone(),
+                slot_utc,
+                started_at_utc,
+                ended_at_utc,
+                duration_ms,
+                exit_code: res.exit_code,
+                signal: res.signal,
+                status,
+                trigger,
+                message,
+                log_file: log_file_name,
+                lpm_version,
+            }
+        }
         Err(error) => RunRecord {
             run_id,
             job_id: job.id.clone(),
@@ -623,11 +642,23 @@ fn is_job_still_enabled(store: &CronStore, job_id: &str) -> bool {
         .is_some_and(|reg| reg.jobs.iter().any(|j| j.id == job_id && j.enabled))
 }
 
+fn read_and_clear_replace_marker(path: &Path, self_run_id: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let _ = std::fs::remove_file(path);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == self_run_id {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn wait_for_replace_release(
     lpm_home: &Path,
     job_id: &str,
+    replacing_run_id: &str,
     lock_path: &Path,
     pid_file: &Path,
+    replace_marker_path: &Path,
 ) -> Result<(), LpmError> {
     let probe_file = open_lock_file(lock_path).map_err(cron_err_to_lpm)?;
     let mut probe = RwLock::new(probe_file);
@@ -636,6 +667,11 @@ fn wait_for_replace_release(
     }
     drop(probe);
 
+    let _ = lpm_common::atomic_write::write_file_atomic_with_options(
+        replace_marker_path,
+        replacing_run_id.as_bytes(),
+        lpm_common::atomic_write::AtomicWriteOptions::new().owner_only(),
+    );
     terminate_existing_run(lpm_home, job_id, pid_file);
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {

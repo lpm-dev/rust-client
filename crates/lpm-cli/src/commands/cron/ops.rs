@@ -929,6 +929,7 @@ pub(crate) fn cmd_remove(args: CronRemoveArgs, json_output: bool) -> Result<(), 
         for id in &remove_ids {
             let _ = std::fs::remove_file(store.runs_dir().join(format!("{id}.jsonl")));
             let _ = std::fs::remove_file(store.runs_dir().join(format!("{id}.lock")));
+            let _ = std::fs::remove_file(store.locks_dir().join(format!("{id}.replace")));
             let _ = std::fs::remove_dir_all(store.job_logs_dir(id));
             // Only remove the job lock file if no active run currently holds it so
             // an in-progress run's lock inode is never unlinked underneath it.

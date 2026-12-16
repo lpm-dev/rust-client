@@ -628,3 +628,115 @@ fn cron_json_contract_snapshots_cover_all_subcommands() {
     }
     insta::assert_json_snapshot!("cron_remove_envelope", removed);
 }
+
+#[test]
+fn cron_overlap_replace_records_replaced_status_and_message() {
+    let lpm_home = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    std::fs::write(project.path().join("package.json"), r#"{"name":"rep-app"}"#).unwrap();
+
+    let first_flag = project.path().join("first.flag");
+    #[cfg(unix)]
+    let script = format!(
+        "if [ ! -f '{}' ]; then touch '{}'; sleep 30; fi; echo second-ok",
+        first_flag.display(),
+        first_flag.display()
+    );
+    #[cfg(unix)]
+    let add_args: Vec<&str> = vec![
+        "cron",
+        "add",
+        "rep-job",
+        "@daily",
+        "--overlap",
+        "replace",
+        "--",
+        "/bin/sh",
+        "-c",
+        &script,
+    ];
+    #[cfg(windows)]
+    let script = format!(
+        "if not exist \"{}\" (echo 1 > \"{}\" & ping -n 31 127.0.0.1 >nul) & echo second-ok",
+        first_flag.display(),
+        first_flag.display()
+    );
+    #[cfg(windows)]
+    let add_args: Vec<&str> = vec![
+        "cron",
+        "add",
+        "rep-job",
+        "@daily",
+        "--overlap",
+        "replace",
+        "--",
+        "cmd",
+        "/C",
+        &script,
+    ];
+
+    let (ok, added) = run_json(lpm_home.path(), project.path(), &add_args);
+    assert!(ok, "add rep-job failed: {added}");
+    let job_id = added["job"]["id"].as_str().unwrap().to_string();
+    let pid_file = lpm_home
+        .path()
+        .join("cron")
+        .join("locks")
+        .join(format!("{job_id}.pid"));
+
+    // Start Run #1 in the background; it creates `first.flag` and sleeps 30s.
+    let run1_child = lpm_cron_cmd(lpm_home.path(), project.path())
+        .args(["--json", "cron", "run", "rep-job"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn run 1");
+
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while (!first_flag.exists() || !pid_file.exists())
+        && std::time::Instant::now() < wait_deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(first_flag.exists(), "run 1 never started its child");
+    assert!(pid_file.exists(), "run 1 never wrote its pid file");
+
+    // Start Run #2 synchronously: replaces Run #1 and completes immediately.
+    let (ok2, run2) = run_json(lpm_home.path(), project.path(), &["cron", "run", "rep-job"]);
+    assert!(ok2, "run 2 failed: {run2}");
+    assert_eq!(run2["run"]["status"], "succeeded");
+    let run2_id = run2["run"]["run_id"].as_str().unwrap();
+
+    // Collect Run #1's JSON output.
+    let run1_out = run1_child.wait_with_output().expect("wait run 1");
+    let run1: Value = serde_json::from_slice(&run1_out.stdout).unwrap_or_else(|err| {
+        panic!(
+            "run 1 did not emit JSON ({err}): stdout={} stderr={}",
+            String::from_utf8_lossy(&run1_out.stdout),
+            String::from_utf8_lossy(&run1_out.stderr),
+        )
+    });
+    assert!(
+        run1_out.status.success(),
+        "replaced run should exit 0 (not failure): {run1}"
+    );
+    assert_eq!(run1["run"]["status"], "replaced", "run 1 json: {run1}");
+    let msg = run1["run"]["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains(run2_id),
+        "expected replace message naming `{run2_id}`, got `{msg}`"
+    );
+
+    let (ok_show, shown) = run_json(lpm_home.path(), project.path(), &["cron", "show", "rep-job"]);
+    assert!(ok_show);
+    let statuses: Vec<&str> = shown["recent_runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["status"].as_str())
+        .collect();
+    assert!(
+        statuses.contains(&"replaced") && statuses.contains(&"succeeded"),
+        "expected both replaced and succeeded in history: {statuses:?}"
+    );
+}
