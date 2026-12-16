@@ -704,7 +704,8 @@ fn query_manifest_tags_accept_installed_bom_manifests() {
         String::from_utf8_lossy(&output.stdout)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report.as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["success"], true, "{report}");
+    assert_eq!(report["packages"].as_array().unwrap().len(), 1, "{report}");
 }
 
 #[test]

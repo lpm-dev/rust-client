@@ -375,13 +375,13 @@ fn query_keeps_behavioral_analysis_qualified_by_lpm_package_version() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let matches: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-
-    let matches = matches.as_array().unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["success"], true, "{report}");
+    let matches = report["packages"].as_array().unwrap();
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0]["name"], "duplicate");
     assert_eq!(matches[0]["version"], "1.0.0");
-    assert_eq!(matches[0]["instanceId"].as_str().unwrap().len(), 64);
+    assert_eq!(matches[0]["instance_id"].as_str().unwrap().len(), 64);
     let root = lpm_common::LpmRoot::from_dir(project.home().join(".lpm"));
     let expected_path = lpm_store::PackageStore::from_root(&root).package_dir("duplicate", "1.0.0");
     assert_eq!(matches[0]["path"], expected_path.to_string_lossy().as_ref());
@@ -599,8 +599,9 @@ async fn query_uses_instance_qualified_analysis_for_same_sri_lpm_packages() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let matches: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let mut observed = matches
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["success"], true, "{report}");
+    let mut observed = report["packages"]
         .as_array()
         .unwrap()
         .iter()
@@ -609,7 +610,7 @@ async fn query_uses_instance_qualified_analysis_for_same_sri_lpm_packages() {
                 entry["analysis"]["source"]["eval"]
                     .as_bool()
                     .unwrap_or(false),
-                entry["analysis"]["source"]["childProcess"]
+                entry["analysis"]["source"]["child_process"]
                     .as_bool()
                     .unwrap_or(false),
             )
@@ -631,8 +632,9 @@ async fn query_uses_instance_qualified_analysis_for_same_sri_lpm_packages() {
         String::from_utf8_lossy(&root_eval.stdout),
         String::from_utf8_lossy(&root_eval.stderr)
     );
-    let root_matches: serde_json::Value = serde_json::from_slice(&root_eval.stdout).unwrap();
-    let root_matches = root_matches.as_array().unwrap();
+    let root_report: serde_json::Value = serde_json::from_slice(&root_eval.stdout).unwrap();
+    assert_eq!(root_report["success"], true, "{root_report}");
+    let root_matches = root_report["packages"].as_array().unwrap();
     assert_eq!(root_matches.len(), 1);
     assert_eq!(root_matches[0]["analysis"]["source"]["eval"], true);
 
@@ -760,9 +762,11 @@ async fn workspace_root_selector_uses_the_owning_root_exact_instances_from_membe
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        let matches: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(matches.as_array().unwrap().len(), 1, "{matches}");
-        assert_eq!(matches[0]["instanceId"], root_id.to_string());
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["success"], true, "{report}");
+        let matches = report["packages"].as_array().unwrap();
+        assert_eq!(matches.len(), 1, "{report}");
+        assert_eq!(matches[0]["instance_id"], root_id.to_string());
         assert_eq!(matches[0]["analysis"]["source"]["eval"], true);
     }
     assert_eq!(mock.server().received_requests().await.unwrap().len(), 2);
@@ -886,9 +890,13 @@ fn query_eval_json_carries_matched_array() {
     let envelope: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("query --json must be valid JSON: {e}\n---\n{stdout}"));
 
-    let arr = envelope
+    assert_eq!(envelope["success"], true, "{envelope}");
+    assert_eq!(envelope["selector"], ":eval", "{envelope}");
+    assert_eq!(envelope["count"], 1, "{envelope}");
+    assert_eq!(envelope["undecided"], 0, "{envelope}");
+    let arr = envelope["packages"]
         .as_array()
-        .expect("query --json must emit a top-level array");
+        .expect("query --json must emit a packages array inside the envelope");
     assert_eq!(arr.len(), 1, "exactly one match expected: {envelope}");
     assert_eq!(arr[0]["name"], serde_json::json!("eval-pkg"));
     assert_eq!(arr[0]["version"], serde_json::json!("1.0.0"));
@@ -923,8 +931,9 @@ async fn query_count_mode_emits_behavioral_and_vulnerability_counts() {
     let envelope: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("query --count --json must be valid JSON: {e}\n---\n{stdout}"));
 
-    assert_eq!(envelope["eval"], 1, "{envelope}");
-    assert_eq!(envelope["vulnerable"], 0, "{envelope}");
+    assert_eq!(envelope["success"], true, "{envelope}");
+    assert_eq!(envelope["counts"]["eval"], 1, "{envelope}");
+    assert_eq!(envelope["counts"]["vulnerable"], 0, "{envelope}");
     assert_eq!(envelope["total"], 2, "{envelope}");
     assert_eq!(mock.server().received_requests().await.unwrap().len(), 1);
 }
@@ -1353,8 +1362,9 @@ async fn query_vulnerable_matches_an_lpm_package_through_its_vulnerable_npm_depe
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let matches: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let mut matched = matches
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["success"], true, "{report}");
+    let mut matched = report["packages"]
         .as_array()
         .unwrap()
         .iter()
@@ -1372,7 +1382,37 @@ async fn query_vulnerable_matches_an_lpm_package_through_its_vulnerable_npm_depe
             (WRAPPER.to_string(), "1.0.0".to_string()),
             (DEPENDENCY.to_string(), "1.0.0".to_string()),
         ],
-        "an LPM package is vulnerable through the npm package it installs: {matches:#}"
+        "an LPM package is vulnerable through the npm package it installs: {report:#}"
+    );
+
+    let verbose = lpm(&project)
+        .env("LPM_OSV_URL", format!("{}/v1/querybatch", mock.url()))
+        .args([
+            "--registry",
+            &mock.url(),
+            "--insecure",
+            "--json",
+            "query",
+            &format!("#{WRAPPER}"),
+            "--query-verbose",
+        ])
+        .output()
+        .expect("failed to run verbose name query for LPM wrapper");
+    assert!(
+        verbose.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verbose.stderr)
+    );
+    let verbose_report: serde_json::Value = serde_json::from_slice(&verbose.stdout).unwrap();
+    assert_eq!(verbose_report["success"], true, "{verbose_report:#}");
+    assert_eq!(verbose_report["count"], 1, "{verbose_report:#}");
+    assert_eq!(
+        verbose_report["packages"][0]["name"], WRAPPER,
+        "{verbose_report:#}"
+    );
+    assert_eq!(
+        verbose_report["packages"][0]["is_vulnerable"], true,
+        "verbose JSON for a matched LPM package must still query OSV for its direct npm dependencies: {verbose_report:#}"
     );
 }
 
@@ -1409,8 +1449,9 @@ async fn query_vulnerable_matches_an_lpm_package_through_the_peer_it_takes() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let matches: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let mut matched = matches
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["success"], true, "{report}");
+    let mut matched = report["packages"]
         .as_array()
         .unwrap()
         .iter()
@@ -1420,7 +1461,7 @@ async fn query_vulnerable_matches_an_lpm_package_through_the_peer_it_takes() {
     assert_eq!(
         matched,
         [WRAPPER.to_string(), DEPENDENCY.to_string()],
-        "the wrapper takes the dep-pkg 1.0.0 that {ANCHOR} keeps: {matches:#}"
+        "the wrapper takes the dep-pkg 1.0.0 that {ANCHOR} keeps: {report:#}"
     );
 }
 
@@ -1454,14 +1495,15 @@ async fn query_vulnerable_matches_an_lpm_package_through_an_npm_alias() {
         .output()
         .expect("failed to run the vulnerability query");
 
-    let matches: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["success"], true, "{report}");
     assert!(
-        matches
+        report["packages"]
             .as_array()
             .unwrap()
             .iter()
             .any(|package| package["name"] == WRAPPER),
-        "the alias names dep-pkg, which OSV flags: {matches:#}"
+        "the alias names dep-pkg, which OSV flags: {report:#}"
     );
 }
 
@@ -1670,26 +1712,28 @@ async fn query_leaves_out_optional_packages_install_skipped_on_this_platform() {
     };
 
     for selector in [":scripts", ":built", ":eval"] {
-        assert_eq!(query(&[selector]), serde_json::json!([]), "{selector}");
+        let report = query(&[selector]);
+        assert_eq!(report["success"], true, "{selector}: {report}");
+        assert_eq!(report["packages"], serde_json::json!([]), "{selector}");
     }
     assert_eq!(query(&["--count"])["total"], 1);
     let host = query(&[&format!("#{HOST}")]);
-    assert_eq!(host.as_array().map(Vec::len), Some(1), "{host}");
+    assert_eq!(host["packages"].as_array().map(Vec::len), Some(1), "{host}");
     for skipped in [SKIPPED_OPTIONAL, SKIPPED_DESCENDANT] {
         assert_eq!(
-            query(&[&format!("#{skipped}")]),
+            query(&[&format!("#{skipped}")])["packages"],
             serde_json::json!([]),
             "a package install left off this platform is not in the installed tree"
         );
     }
     let root_children = query(&[&format!(":root > #{HOST}")]);
     assert_eq!(
-        root_children.as_array().map(Vec::len),
+        root_children["packages"].as_array().map(Vec::len),
         Some(1),
         "{root_children}"
     );
     assert_eq!(
-        query(&[&format!("#{HOST} > #{SKIPPED_OPTIONAL}")]),
+        query(&[&format!("#{HOST} > #{SKIPPED_OPTIONAL}")])["packages"],
         serde_json::json!([]),
         "the dependency graph has no edge to a package left off this platform"
     );
@@ -1729,8 +1773,12 @@ async fn query_trusts_the_npmrc_cafile_of_the_lpm_registry_it_reads() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-    let matches: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(matches[0]["name"], "@lpm.dev/acme.widget", "{matches}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["success"], true, "{report}");
+    assert_eq!(
+        report["packages"][0]["name"], "@lpm.dev/acme.widget",
+        "{report}"
+    );
     assert_eq!(support::tls_front::tls_summary_count(&output.stderr), 0);
 
     let human = lpm(&project)

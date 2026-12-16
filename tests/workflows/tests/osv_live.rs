@@ -83,9 +83,12 @@ fn query_matches_a_vulnerable_package_using_the_public_osv_api() {
         String::from_utf8_lossy(&output.stderr),
     );
     let report: Value = serde_json::from_slice(&output.stdout).expect("query JSON report");
-    let matches = report.as_array().expect("matched packages array");
+    assert_eq!(report["success"], true, "{report}");
+    let matches = report["packages"]
+        .as_array()
+        .expect("matched packages array");
     assert_eq!(matches.len(), 1, "{report}");
     assert_eq!(matches[0]["name"], "lodash", "{report}");
     assert_eq!(matches[0]["version"], "4.17.20", "{report}");
-    assert_eq!(matches[0]["isVulnerable"], true, "{report}");
+    assert_eq!(matches[0]["is_vulnerable"], true, "{report}");
 }

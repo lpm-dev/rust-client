@@ -141,14 +141,10 @@ impl GlobalSkills {
             return Vec::new();
         }
         let named = super::plan::named_packages(policy);
-        let denied: Vec<&str> = policy
-            .deny
-            .iter()
-            .filter_map(|entry| match &entry.selector {
-                lpm_security::query::Selector::Id(id) => Some(id.as_str()),
-                _ => None,
-            })
-            .collect();
+        let mut denied: Vec<&str> = Vec::new();
+        for entry in &policy.deny {
+            collect_unconditional_denied_ids(&entry.selector, &mut denied);
+        }
         let denies = |package: &GlobalPackage| {
             denied.iter().any(|id| {
                 *id == package.name
@@ -158,6 +154,21 @@ impl GlobalSkills {
                         == Some(package.version.as_str())
             })
         };
+        fn collect_unconditional_denied_ids<'a>(
+            selector: &'a lpm_security::query::Selector,
+            out: &mut Vec<&'a str>,
+        ) {
+            match selector {
+                lpm_security::query::Selector::Id(id) => out.push(id.as_str()),
+                lpm_security::query::Selector::Or(parts)
+                | lpm_security::query::Selector::Is(parts) => {
+                    for part in parts {
+                        collect_unconditional_denied_ids(part, out);
+                    }
+                }
+                _ => {}
+            }
+        }
         self.lpm_dev_packages_without_sets(settings)
             .into_iter()
             .filter(|package| {
