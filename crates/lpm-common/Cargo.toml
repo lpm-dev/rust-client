@@ -8,7 +8,9 @@ repository.workspace = true
 description = "Shared types, errors, and constants for the LPM Rust client"
 
 [dependencies]
+aho-corasick = "1"
 lpm-env = { workspace = true }
+memchr = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -63,8 +65,14 @@ windows-sys = { version = "0.101", features = [
 test-support = []
 
 [dev-dependencies]
+criterion = "0.8"
+proptest = { workspace = true }
 static_assertions = "1"
 tempfile = "3"
+
+[[bench]]
+name = "secret_mask"
+harness = false
 
 [lints]
 workspace = true
