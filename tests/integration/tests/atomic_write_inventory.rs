@@ -387,6 +387,10 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "publishes a staged link entry and attempts to restore the previous entry on failure",
     ),
     (
+        "crates/lpm-store/src/v2/store.rs::move_entry_aside",
+        "moves a complete link-entry directory to a sibling before replacing it",
+    ),
+    (
         "crates/lpm-store/src/v2/store.rs::swap_into_place_by_renames",
         "swaps a complete staged link-entry directory for the published one, which it moves to a randomized sibling first and puts back if the swap fails; it never rewrites file contents",
     ),

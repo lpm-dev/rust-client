@@ -598,13 +598,51 @@ fn replace_entry(staged: &Path, target: &Path) -> std::io::Result<()> {
         let _ = lpm_common::remove_path_entry(staged);
         return Ok(());
     }
-    swap_into_place_by_renames(staged, target)
+    swap_into_place_by_renames(staged, target, move_entry_aside)
 }
 
-fn swap_into_place_by_renames(staged: &Path, target: &Path) -> std::io::Result<()> {
+fn move_entry_aside(target: &Path, aside: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        // A reader may hold the directory briefly. Retry only the first rename,
+        // while the complete old entry is still in place.
+        let mut delays = [5, 15, 50, 150].into_iter();
+        loop {
+            match std::fs::rename(target, aside) {
+                Err(error)
+                    if matches!(
+                        error.raw_os_error().map(|code| code as u32),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                    ) =>
+                {
+                    let Some(ms) = delays.next() else {
+                        return Err(std::io::Error::new(
+                            error.kind(),
+                            format!(
+                                "{error}. Check permissions and close any programs using {} before retrying",
+                                target.display()
+                            ),
+                        ));
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    std::fs::rename(target, aside)
+}
+
+fn swap_into_place_by_renames(
+    staged: &Path,
+    target: &Path,
+    move_aside: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::ErrorKind;
     let aside = tmp_sibling(target);
-    match std::fs::rename(target, &aside) {
+    match move_aside(target, &aside) {
         Ok(()) => finish_entry_swap(staged, target, &aside),
         Err(error) if error.kind() == ErrorKind::NotFound => std::fs::rename(staged, target),
         // Overlay filesystems can refuse a rename out of a lower layer.
