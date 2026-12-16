@@ -14,9 +14,10 @@ use base64::engine::general_purpose::STANDARD;
 use lpm_common::stored_env::is_safe_vault_id;
 use lpm_env_companion::account::{CompanionAccount, is_in_companion_namespace};
 use lpm_env_companion::brokered::{
-    BROKER_CREDENTIALS_SCHEMA_VERSION, BrokerAccount, MAX_CREDENTIALS_PER_PROJECT,
-    ProjectBindingsRecord, ProjectCredentialsRecord, ValuesItemInvariantError,
-    check_values_item_invariants, plan_disable_brokered, plan_enable_brokered,
+    BROKER_CREDENTIALS_SCHEMA_VERSION, BrokerAccount, MAX_CREDENTIAL_BYTES,
+    MAX_CREDENTIALS_PER_PROJECT, MAX_CREDENTIALS_RECORD_BYTES, ProjectBindingsRecord,
+    ProjectCredentialsRecord, ValuesItemInvariantError, check_values_item_invariants,
+    plan_disable_brokered, plan_enable_brokered,
 };
 use lpm_env_companion::lifecycle::{MarkerChange, Mutation, PlannedChange};
 use lpm_env_companion::marker::Marker;
@@ -103,13 +104,6 @@ fn refusal(code: &'static str, message: String) -> LPMEnvResult {
         Ok(bytes) => result(REFUSED, bytes, None),
         Err(_) => failure(4, "env.output_budget"),
     }
-}
-
-fn frame_blob<'a>(blobs: &[&'a [u8]], index: usize) -> Option<&'a [u8]> {
-    index
-        .checked_sub(1)
-        .and_then(|slot| blobs.get(slot))
-        .copied()
 }
 
 const fn invariant_refusal_code(err: &ValuesItemInvariantError) -> &'static str {
@@ -374,10 +368,10 @@ pub unsafe extern "C" fn lpm_env_brokered_validate_credentials(
                 if !is_safe_vault_id(&request.vault_id) {
                     return failure(2, "brokered.invalid_input");
                 }
-                let Some(bindings_bytes) = frame_blob(blobs, request.bindings) else {
+                let Some(bindings_bytes) = frame::blob(blobs, request.bindings) else {
                     return failure(2, "brokered.invalid_input");
                 };
-                let Some(credentials_bytes) = frame_blob(blobs, request.credentials) else {
+                let Some(credentials_bytes) = frame::blob(blobs, request.credentials) else {
                     return failure(2, "brokered.invalid_input");
                 };
                 let bindings = match ProjectBindingsRecord::parse(&request.vault_id, bindings_bytes)
@@ -458,7 +452,7 @@ pub unsafe extern "C" fn lpm_env_brokered_encode_credentials(
                 {
                     return failure(2, "brokered.invalid_input");
                 }
-                let Some(bindings_bytes) = frame_blob(blobs, request.bindings) else {
+                let Some(bindings_bytes) = frame::blob(blobs, request.bindings) else {
                     return failure(2, "brokered.invalid_input");
                 };
                 let bindings = match ProjectBindingsRecord::parse(&request.vault_id, bindings_bytes)
@@ -468,11 +462,34 @@ pub unsafe extern "C" fn lpm_env_brokered_encode_credentials(
                         return frame::refused("brokered.invalid_bindings", Some(err.to_string()));
                     }
                 };
+                if request.entries.len() > bindings.bindings.len() {
+                    return frame::refused(
+                        "brokered.invalid_credentials",
+                        Some(
+                            "broker credentials record lists more entries than project bindings"
+                                .to_owned(),
+                        ),
+                    );
+                }
                 let mut credentials_map = BTreeMap::new();
+                let mut total_secret_bytes = 0usize;
                 for entry in request.entries {
-                    let Some(secret_bytes) = frame_blob(blobs, entry.secret) else {
+                    let Some(secret_bytes) = frame::blob(blobs, entry.secret) else {
                         return failure(2, "brokered.invalid_input");
                     };
+                    if secret_bytes.is_empty() || secret_bytes.len() > MAX_CREDENTIAL_BYTES {
+                        return frame::refused(
+                            "brokered.invalid_credentials",
+                            Some("broker credential size out of range".to_owned()),
+                        );
+                    }
+                    total_secret_bytes = total_secret_bytes.saturating_add(secret_bytes.len());
+                    if total_secret_bytes > MAX_CREDENTIALS_RECORD_BYTES {
+                        return frame::refused(
+                            "brokered.invalid_credentials",
+                            Some("the broker credentials record is too large".to_owned()),
+                        );
+                    }
                     if credentials_map.contains_key(&entry.binding_id) {
                         return frame::refused(
                             "brokered.invalid_credentials",
@@ -952,5 +969,20 @@ mod tests {
         assert_eq!(status, REFUSED);
         assert_eq!(err["code"], "brokered.invalid_credentials");
         assert!(!err["message"].as_str().unwrap().contains("secret-value"));
+
+        // Oversized single secret blob is rejected before copying into a credential entry.
+        let oversized = vec![b'x'; MAX_CREDENTIAL_BYTES + 1];
+        let (status, err, _) = call_framed(
+            lpm_env_brokered_encode_credentials,
+            &serde_json::json!({
+                "vaultId": "proj-1",
+                "generation": 1,
+                "bindings": 1,
+                "entries": [{"bindingId": "b-stripe", "secret": 2}]
+            }),
+            &[&bindings_bytes, &oversized],
+        );
+        assert_eq!(status, REFUSED);
+        assert_eq!(err["code"], "brokered.invalid_credentials");
     }
 }

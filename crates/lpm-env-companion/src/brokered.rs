@@ -672,6 +672,26 @@ fn is_loopback_host(host: &str) -> bool {
     false
 }
 
+/// Hosts that dial the local machine (loopback, unspecified `0.0.0.0`/`::`,
+/// IPv4-mapped loopback `::ffff:127.0.0.0/8`, or trailing-dot `localhost.`).
+fn is_local_target_host(host: &str) -> bool {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback() || v4.is_unspecified(),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+        Err(_) => false,
+    }
+}
+
 /// Private RFC 1918 / IPv6 ULA literal IP (never link-local `169.254/16`, never
 /// public IP, never hostname). Used only with explicit
 /// `allow_local_vm_bridge_plaintext` where the relay verifies the kernel route
@@ -953,11 +973,11 @@ impl PostgresqlBinding {
             ));
         }
         if self.unix_socket_path.is_none()
-            && is_loopback_host(&self.host)
+            && is_local_target_host(&self.host)
             && (BROKER_PORT_BLOCK_START..=BROKER_PORT_BLOCK_END).contains(&self.port)
         {
             return Err(invalid(
-                "PostgreSQL loopback binding port must not target the broker listener port block",
+                "PostgreSQL local binding port must not target the broker listener port block",
             ));
         }
         validate_metadata_field("database", &self.database, 128)?;
@@ -1134,7 +1154,10 @@ fn validate_pg_require_auth(
         PgUpstreamAuth::CleartextOverTls => "password",
     };
     let mut has_positive = false;
+    let mut has_negated = false;
     let mut chosen_allowed = false;
+    let mut seen_scram = false;
+    let mut seen_password = false;
     for raw_item in require_auth.split(',') {
         if raw_item.is_empty() || raw_item.bytes().any(|b| b.is_ascii_whitespace()) {
             return Err(invalid(
@@ -1145,13 +1168,21 @@ fn validate_pg_require_auth(
             Some(rest) => (true, rest),
             None => (false, raw_item),
         };
-        let supported = matches!(method, "scram-sha-256" | "password");
-        if !supported {
-            return Err(invalid(format!(
-                "PostgreSQL requireAuth method {method:?} is unsupported by the broker"
-            )));
+        let seen_flag = match method {
+            "scram-sha-256" => &mut seen_scram,
+            "password" => &mut seen_password,
+            _ => {
+                return Err(invalid(format!(
+                    "PostgreSQL requireAuth method {method:?} is unsupported by the broker"
+                )));
+            }
+        };
+        if *seen_flag {
+            return Err(invalid("PostgreSQL requireAuth lists a duplicate method"));
         }
+        *seen_flag = true;
         if negated {
+            has_negated = true;
             if method == chosen {
                 return Err(invalid(
                     "PostgreSQL requireAuth forbids the binding's configured upstreamAuth method",
@@ -1162,6 +1193,11 @@ fn validate_pg_require_auth(
             if method == chosen {
                 chosen_allowed = true;
             }
+        }
+        if has_positive && has_negated {
+            return Err(invalid(
+                "PostgreSQL requireAuth cannot mix positive and negated methods",
+            ));
         }
     }
     if has_positive && !chosen_allowed {
@@ -1243,8 +1279,17 @@ fn domain_matches_suffix(domain: &str, suffix: &str) -> bool {
 }
 
 fn domain_is_strict_subdomain(domain: &str, suffix: &str) -> bool {
+    // Turso AWS databases use `<db>-<org>.<region>.turso.io` (up to 2 tenant labels);
+    // all other tenant suffixes allow strictly 1 label (`<tenant>.<suffix>`).
+    let max_dots = usize::from(suffix == "turso.io");
     domain.strip_suffix(suffix).is_some_and(|prefix| {
-        prefix.len() > 1 && prefix.ends_with('.') && !prefix[..prefix.len() - 1].contains('.')
+        prefix.len() > 1
+            && prefix.ends_with('.')
+            && prefix[..prefix.len() - 1]
+                .bytes()
+                .filter(|&b| b == b'.')
+                .count()
+                <= max_dots
     })
 }
 
@@ -1602,8 +1647,8 @@ pub enum HttpPathPolicy {
 }
 
 fn path_prefix_covers(prefix: &str, target: &str) -> bool {
-    let p = prefix.trim_end_matches('/');
-    let t = target.trim_end_matches('/');
+    let p = prefix.trim_end_matches('/').as_bytes();
+    let t = target.trim_end_matches('/').as_bytes();
     if p.is_empty() {
         return true;
     }
@@ -1611,7 +1656,7 @@ fn path_prefix_covers(prefix: &str, target: &str) -> bool {
         return false;
     }
     let (head, tail) = t.split_at(p.len());
-    head.eq_ignore_ascii_case(p) && (tail.is_empty() || tail.starts_with('/'))
+    head.eq_ignore_ascii_case(p) && (tail.is_empty() || tail[0] == b'/')
 }
 
 impl HttpPathPolicy {
@@ -3687,6 +3732,23 @@ mod tests {
         assert!(
             validate_credential_bytes_for_binding(&stripe, b" sk-admin-0123456789abcdef").is_err()
         );
+
+        // Non-ASCII allow-list path whose byte offset matches `/functions/v1` length
+        // must not panic on UTF-8 char boundaries.
+        let mut supa_utf8 = sample_http_binding("b-supa-utf8", "default", "SUPABASE_SECRET_KEY");
+        if let BindingKind::Http(ref mut http) = supa_utf8.spec {
+            http.preset_id = Some("supabase".to_owned());
+            http.hosts = vec!["abc123.supabase.co".to_owned()];
+            http.placements = vec![HttpPlacement::AuthorizationBearer {}];
+            http.path_policy = HttpPathPolicy::AllowList {
+                allowed: vec![HttpPathRule {
+                    methods: Vec::new(),
+                    path_prefix: "/aaaaaaaaaaaé".to_owned(),
+                    exact: false,
+                }],
+            };
+        }
+        assert!(supa_utf8.validate().is_ok());
 
         // Vault ID containing `"` is rejected so ProjectCredentialsRecord::encode never emits `\"`.
         let bad_creds = ProjectCredentialsRecord::empty(r#"my"vault"#);

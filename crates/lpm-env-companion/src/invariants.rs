@@ -218,6 +218,10 @@ pub fn check_transaction(
             });
         }
         if let Some(marker) = &post_marker
+            && !matches!(
+                marker.state,
+                ProjectState::Deleting | ProjectState::Discarding
+            )
             && marker.features.contains_key(BROKERED.name)
             && !matches!(
                 marker.features.get(PROTECTED.name),
