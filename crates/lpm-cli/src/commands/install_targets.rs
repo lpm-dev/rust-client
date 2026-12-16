@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 /// directory — see the module docs and [`install_root_for`].
 #[derive(Debug, Clone)]
 pub struct InstallTargets {
+    pub workspace_root: Option<PathBuf>,
     /// Absolute paths to the `package.json` files that should be modified.
     /// One entry for `-w`, one for `cd member && lpm install`, one or more
     /// for `--filter`. Empty for the `--filter` no-match case (callers
@@ -111,53 +112,11 @@ pub fn resolve_install_targets(
         "the argument parser rejects `-w` with a workspace filter"
     );
 
-    // ── Detect workspace ─────────────────────────────────────────────────
-    let workspace = lpm_workspace::discover_workspace(cwd)
-        .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?;
-
-    // ── Branch A: not in a workspace ─────────────────────────────────────
-    let Some(workspace) = workspace else {
-        if workspace_root_flag {
-            return Err(LpmError::Workspace(
-                "`-w` requires a workspace. The current directory is a standalone project — \
-                 just run `lpm install` without `-w` to operate on the local package.json."
-                    .into(),
-            ));
-        }
-        if !filters.is_empty()
-            || !filter_prod.is_empty()
-            || !changed_files_ignore_pattern.is_empty()
-            || !test_pattern.is_empty()
-        {
-            return Err(LpmError::Workspace(
-                "`--filter` requires a workspace. This also applies to `--filter-prod`, \
-                 `--changed-files-ignore-pattern`, and `--test-pattern`. The current directory \
-                 is a standalone project. Run from inside a workspace, or omit filters for a regular install."
-                    .into(),
-            ));
-        }
-        // Standalone project: use cwd's package.json. This is the
-        // pre-existing behavior, unchanged.
-        let manifest = cwd.join("package.json");
-        return Ok(InstallTargets {
-            member_manifests: vec![manifest],
-            multi_member: false,
-        });
-    };
-
-    // ── Branch B: inside a workspace ─────────────────────────────────────
-
-    // -w → workspace root manifest
-    if workspace_root_flag {
-        let root_manifest = workspace.root.join("package.json");
-        return Ok(InstallTargets {
-            member_manifests: vec![root_manifest],
-            multi_member: false,
-        });
-    }
-
-    // --filter / --filter-prod → consume the shared FilterEngine
-    if !filters.is_empty() || !filter_prod.is_empty() {
+    let discovery_error = |e| LpmError::Workspace(format!("workspace discovery failed: {e}"));
+    let filtered = !filters.is_empty() || !filter_prod.is_empty();
+    if filtered
+        && let Some(workspace) = lpm_workspace::discover_workspace(cwd).map_err(discovery_error)?
+    {
         let graph = WorkspaceGraph::from_workspace(&workspace);
 
         let selected_set = crate::workspace_select::select_workspace_target_set(
@@ -179,73 +138,74 @@ pub fn resolve_install_targets(
 
         let multi_member = member_manifests.len() > 1;
         return Ok(InstallTargets {
+            workspace_root: Some(workspace.root),
             member_manifests,
             multi_member,
         });
     }
 
-    // No -w, no --filter → use cwd location to disambiguate
-    let cwd_canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let workspace_root_canonical = workspace
-        .root
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.root.clone());
-
-    // The workspace member that is cwd, or else the one whose folder holds
-    // it. An exact member wins over a member whose folder holds it. Each
-    // member path is resolved once.
-    let member_canonical_path = |m: &lpm_workspace::WorkspaceMember| {
-        m.path.canonicalize().unwrap_or_else(|_| m.path.clone())
+    let location = if filtered {
+        None
+    } else {
+        lpm_workspace::find_workspace_location(cwd).map_err(discovery_error)?
     };
-    let members: Vec<(&lpm_workspace::WorkspaceMember, PathBuf)> = workspace
-        .members
-        .iter()
-        .map(|m| (m, member_canonical_path(m)))
-        .collect();
-    let exact_member = members.iter().find(|(_, path)| cwd_canonical == *path);
-    // Of the members whose folder holds cwd, the deepest one: a nested
-    // member's folder is also inside the outer member's.
-    let containing_member = exact_member.or_else(|| {
-        members
-            .iter()
-            .filter(|(_, path)| cwd_canonical.starts_with(path))
-            .max_by_key(|(_, path)| path.components().count())
-    });
-
-    // A folder inside a member with a package.json of its own, which the
-    // workspace doesn't declare, such as the member's publish directory, is
-    // neither the member nor a workspace project; so is any folder below it.
-    // Adding to or removing from the member from there would change a
-    // manifest the command doesn't run in, so say where to run it instead.
-    if let Some((member, member_path)) = containing_member
-        && exact_member.is_none()
-        && let Some(project) = undeclared_project_between(&cwd_canonical, member_path)
-    {
-        // The folder with the package.json, which can be above cwd, named
-        // as cwd names it.
-        let levels_up = cwd_canonical
-            .components()
-            .count()
-            .saturating_sub(project.components().count());
-        let project = cwd
-            .is_absolute()
-            .then(|| cwd.ancestors().nth(levels_up))
-            .flatten()
-            .unwrap_or(&project);
-        return Err(LpmError::Workspace(format!(
-            "{} has a package.json of its own inside workspace member {}, but the workspace \
-             doesn't declare it. Run the command in {}, select projects with `--filter` or `-w`, \
-             or add the folder to the workspace's packages.",
-            project.display(),
-            member.package.name.as_deref().unwrap_or("(unnamed)"),
-            member.path.display(),
-        )));
-    }
-
-    if let Some((member, _)) = containing_member {
-        let member_manifest = member.path.join("package.json");
+    let Some(lpm_workspace::WorkspaceLocation {
+        root,
+        member,
+        undeclared_project,
+    }) = location
+    else {
+        if workspace_root_flag {
+            return Err(LpmError::Workspace(
+                "`-w` requires a workspace. The current directory is a standalone project — \
+                 just run `lpm install` without `-w` to operate on the local package.json."
+                    .into(),
+            ));
+        }
+        if !filters.is_empty()
+            || !filter_prod.is_empty()
+            || !changed_files_ignore_pattern.is_empty()
+            || !test_pattern.is_empty()
+        {
+            return Err(LpmError::Workspace(
+                "`--filter` requires a workspace. This also applies to `--filter-prod`, \
+                 `--changed-files-ignore-pattern`, and `--test-pattern`. The current directory \
+                 is a standalone project. Run from inside a workspace, or omit filters for a regular install."
+                    .into(),
+            ));
+        }
+        // Standalone project: use cwd's package.json. This is the
+        // pre-existing behavior, unchanged.
         return Ok(InstallTargets {
-            member_manifests: vec![member_manifest],
+            workspace_root: None,
+            member_manifests: vec![cwd.join("package.json")],
+            multi_member: false,
+        });
+    };
+
+    if workspace_root_flag {
+        return Ok(InstallTargets {
+            member_manifests: vec![root.join("package.json")],
+            workspace_root: Some(root),
+            multi_member: false,
+        });
+    }
+    if let Some(member) = member {
+        if let Some(project) = undeclared_project {
+            let package = lpm_workspace::read_package_json(&member.join("package.json"))
+                .map_err(discovery_error)?;
+            return Err(LpmError::Workspace(format!(
+                "{} has a package.json of its own inside workspace member {}, but the workspace \
+                 doesn't declare it. Run the command in {}, select projects with `--filter` or `-w`, \
+                 or add the folder to the workspace's packages.",
+                project.display(),
+                package.name.as_deref().unwrap_or("(unnamed)"),
+                member.display(),
+            )));
+        }
+        return Ok(InstallTargets {
+            workspace_root: Some(root),
+            member_manifests: vec![member.join("package.json")],
             multi_member: false,
         });
     }
@@ -253,7 +213,7 @@ pub fn resolve_install_targets(
     // We're at the workspace root (cwd matches workspace root or is some
     // unrelated subdir of it). With packages → ambiguous error. Without
     // packages → bare refresh, target = root.
-    if cwd_canonical == workspace_root_canonical {
+    if cwd == root {
         if has_packages {
             return Err(LpmError::Ambiguous(
                 "workspace root: `lpm install <pkg>` (or uninstall) here needs to know WHERE to \
@@ -265,8 +225,9 @@ pub fn resolve_install_targets(
             ));
         }
         // Bare `lpm install` at workspace root: refresh from root package.json.
-        let root_manifest = workspace.root.join("package.json");
+        let root_manifest = root.join("package.json");
         return Ok(InstallTargets {
+            workspace_root: Some(root),
             member_manifests: vec![root_manifest],
             multi_member: false,
         });
@@ -282,21 +243,12 @@ pub fn resolve_install_targets(
              or `cd` into a member directory."
         )));
     }
-    let root_manifest = workspace.root.join("package.json");
+    let root_manifest = root.join("package.json");
     Ok(InstallTargets {
+        workspace_root: Some(root),
         member_manifests: vec![root_manifest],
         multi_member: false,
     })
-}
-
-/// The nearest folder from `cwd` up to, but not including, the member folder
-/// `member` that holds a package.json: a project the workspace doesn't
-/// declare, inside the member.
-fn undeclared_project_between(cwd: &Path, member: &Path) -> Option<PathBuf> {
-    cwd.ancestors()
-        .take_while(|dir| *dir != member && dir.starts_with(member))
-        .find(|dir| dir.join("package.json").is_file())
-        .map(Path::to_path_buf)
 }
 
 fn topologically_sorted_selection(
@@ -372,6 +324,22 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn single_targets_ignore_broken_siblings_but_filters_require_the_graph() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_workspace(
+            tmp.path(),
+            &[("lib", "packages/lib"), ("broken", "packages/broken")],
+        );
+        fs::write(tmp.path().join("packages/broken/package.json"), "{").unwrap();
+        let lib = tmp.path().join("packages/lib");
+        for (root, target) in [(true, tmp.path()), (false, lib.as_path())] {
+            let targets = resolve_install_targets(&lib, &[], root, true).unwrap();
+            assert_eq!(targets.member_manifests, [target.join("package.json")]);
+        }
+        assert!(resolve_install_targets(&lib, &["lib".into()], false, true).is_err());
     }
 
     #[test]

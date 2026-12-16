@@ -30,11 +30,18 @@ pub(crate) struct LockedIntegrities {
     by_tarball: HashMap<String, Vec<String>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DETECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl LockedIntegrities {
     /// The integrities in the lockfile `lpm migrate` wrote at `root`, or
     /// `None` when `root` holds no lockfile, another one, or one with no
     /// integrities.
     pub(crate) fn detect(root: &Path) -> Result<Option<Arc<Self>>, LpmError> {
+        #[cfg(test)]
+        DETECTIONS.set(DETECTIONS.get() + 1);
         let path = root.join(lpm_lockfile::LOCKFILE_NAME);
         let marker = format!(
             "resolved-with = \"{}\"",
@@ -84,9 +91,13 @@ impl LockedIntegrities {
         {
             return Ok(None);
         }
-        let integrities = Self::from_lockfile(&lockfile);
+        Ok(Self::recorded(&lockfile))
+    }
+
+    pub(super) fn recorded(lockfile: &lpm_lockfile::Lockfile) -> Option<Arc<Self>> {
+        let integrities = Self::from_lockfile(lockfile);
         let holds_any = !integrities.by_name.is_empty() || !integrities.by_tarball.is_empty();
-        Ok(holds_any.then(|| Arc::new(integrities)))
+        holds_any.then(|| Arc::new(integrities))
     }
 
     fn from_lockfile(lockfile: &lpm_lockfile::Lockfile) -> Self {

@@ -296,7 +296,7 @@ async fn install_dlx_target(
                     integrity: identity.integrity.clone(),
                 }
             }),
-            locked_integrities: None,
+            integrity_source: crate::commands::install::IntegritySource::Detect,
             firewall_bypass_root: None,
             firewall_bypass_report: firewall_bypass_report.clone(),
             manifest_finalizer: None,

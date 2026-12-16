@@ -577,7 +577,10 @@ pub(super) async fn run_install_freshness_phase(
     )
     .unwrap_or_default();
     let setup_state_t = Instant::now();
-    let dependency_engine_key = dependency_engine_freshness_key_for_state(
+    let DependencyEngineFreshnessDecision {
+        key: dependency_engine_key,
+        runtime_fingerprint_update,
+    } = dependency_engine_freshness_key_for_state(
         input.project_dir,
         input.lockfile_path,
         input.dependency_engine_policy,
@@ -592,6 +595,20 @@ pub(super) async fn run_install_freshness_phase(
             input.store_version,
             input.security_analysis_policy,
         );
+    // The install record's mtime is the cutoff for changes in node_modules.
+    // Only the install holding the project lock may advance it, after the check.
+    if install_state.up_to_date
+        && let RuntimeFingerprintUpdate::Replace(fingerprint) = runtime_fingerprint_update
+        && let Err(error) = crate::install_state::refresh_install_hash_node_runtime_fingerprint(
+            input.project_dir,
+            &dependency_engine_key,
+            fingerprint.as_deref(),
+        )
+    {
+        tracing::debug!(
+            "failed to refresh cached Node runtime fingerprint after revalidation: {error}"
+        );
+    }
     let setup_install_state_ms = setup_state_t.elapsed().as_millis();
     let compatibility_bins_ready = !input.store_version.uses_virtual_store()
         || input.compatibility_bin_names.is_empty()
@@ -1098,59 +1115,86 @@ fn dependency_engine_freshness_key_for_state(
     project_dir: &Path,
     lockfile_path: &Path,
     policy: &crate::engine_check::DependencyEnginePolicy,
-) -> String {
+) -> DependencyEngineFreshnessDecision {
+    let unchanged = |key| DependencyEngineFreshnessDecision {
+        key,
+        runtime_fingerprint_update: RuntimeFingerprintUpdate::Keep,
+    };
     let state_path = project_dir.join(".lpm").join("install-hash");
     if let Ok(state) =
         lpm_common::read_text_file_capped(&state_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
         && let Some(cached) = parse_cached_dependency_engine_state(&state)
     {
         if matches!(cached.key, "none" | "legacy") {
-            return cached.key.to_string();
+            return unchanged(cached.key.to_string());
         }
 
-        let probed_fingerprint = policy.probe_node_runtime_fingerprint();
-        let decision = decide_dependency_engine_freshness(
-            cached.key,
-            cached.runtime_fingerprint,
-            probed_fingerprint.as_deref(),
-            policy.can_reuse_constrained_freshness_key(cached.key),
-            || {
-                let key = policy.constrained_freshness_key();
-                let runtime_fingerprint = policy
-                    .resolved_node_runtime_fingerprint()
-                    .map(str::to_owned);
-                ResolvedDependencyEngineFreshness {
-                    key,
-                    runtime_fingerprint,
-                }
-            },
-        );
-        if let RuntimeFingerprintUpdate::Replace(runtime_fingerprint) =
-            &decision.runtime_fingerprint_update
-            && let Err(error) = crate::install_state::refresh_install_hash_node_runtime_fingerprint(
-                project_dir,
-                cached.key,
-                runtime_fingerprint.as_deref(),
-            )
-        {
-            tracing::debug!(
-                "failed to refresh cached Node runtime fingerprint after revalidation: {error}"
-            );
-        }
-        return decision.key;
+        return revalidate_dependency_engine_key(cached, policy);
     }
 
     if workspace_lockfile::active() {
         let lockfile = workspace_lockfile::active_lockfile_content(project_dir);
-        policy.freshness_key(&lockfile)
+        unchanged(policy.freshness_key(&lockfile))
     } else {
         let lockfile = lpm_common::read_text_file_capped(
             lockfile_path,
             lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
         )
         .unwrap_or_default();
-        policy.freshness_key(&lockfile)
+        unchanged(policy.freshness_key(&lockfile))
     }
+}
+
+pub(crate) fn dev_dependency_engine_key(
+    project_dir: &Path,
+    state: Option<&str>,
+) -> Result<Cow<'static, str>, LpmError> {
+    let Some(cached) = state.and_then(parse_cached_dependency_engine_state) else {
+        return Ok(Cow::Borrowed("none"));
+    };
+    match cached.key {
+        "none" => return Ok(Cow::Borrowed("none")),
+        "legacy" => return Ok(Cow::Borrowed("legacy")),
+        _ => {}
+    }
+    let policy = crate::engine_check::prepare_dependency_policy_reusing(
+        project_dir,
+        false,
+        true,
+        crate::engine_check::NodeVersionReuse::recorded(cached.observed_node()),
+    )?;
+    // Dev has already resolved Node for the script. Reuse the command's
+    // version cache and leave the install record untouched.
+    Ok(Cow::Owned(policy.constrained_freshness_key()))
+}
+
+fn revalidate_dependency_engine_key(
+    cached: CachedDependencyEngineState<'_>,
+    policy: &crate::engine_check::DependencyEnginePolicy,
+) -> DependencyEngineFreshnessDecision {
+    let reusable = cached.runtime_fingerprint.is_some()
+        && policy.can_reuse_constrained_freshness_key(cached.key);
+    let probed_fingerprint = if reusable {
+        policy.probe_node_runtime_fingerprint()
+    } else {
+        None
+    };
+    decide_dependency_engine_freshness(
+        cached.key,
+        cached.runtime_fingerprint,
+        probed_fingerprint.as_deref(),
+        reusable,
+        || {
+            let key = policy.constrained_freshness_key();
+            let runtime_fingerprint = policy
+                .resolved_node_runtime_fingerprint()
+                .map(str::to_owned);
+            ResolvedDependencyEngineFreshness {
+                key,
+                runtime_fingerprint,
+            }
+        },
+    )
 }
 
 pub(super) struct CachedDependencyEngineState<'a> {
@@ -1294,6 +1338,23 @@ mod dependency_engine_freshness_tests {
 
     const FINGERPRINT_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const FINGERPRINT_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn dev_keeps_unconstrained_and_legacy_keys_without_resolving_node() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{").unwrap();
+        for (state, expected) in [
+            (None, "none"),
+            (Some("hash\n"), "none"),
+            (Some("hash\ne:none\n"), "none"),
+            (Some("hash\ne:legacy\n"), "legacy"),
+        ] {
+            assert_eq!(
+                dev_dependency_engine_key(dir.path(), state).unwrap(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn constrained_key_and_fingerprint_record_the_observed_node_version() {

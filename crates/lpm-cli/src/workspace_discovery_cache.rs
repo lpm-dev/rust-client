@@ -422,10 +422,10 @@ pub(crate) fn active_workspace(start_dir: &Path) -> Option<Arc<Workspace>> {
 /// Return the active scoped workspace if `project_dir` is an exact declared
 /// member (O(1) lookup against the pre-canonicalized member set).
 pub(crate) fn active_workspace_for_declared_member(project_dir: &Path) -> Option<Arc<Workspace>> {
-    let canonical = canonicalize_or_original(project_dir);
     ACTIVE_WORKSPACE
         .try_with(|context| {
             let workspace = context.workspace.as_ref()?;
+            let canonical = canonicalize_or_original(project_dir);
             let member_paths = context.freshness_cache.canonical_member_paths(workspace);
             member_paths
                 .contains(&canonical)
@@ -433,6 +433,41 @@ pub(crate) fn active_workspace_for_declared_member(project_dir: &Path) -> Option
         })
         .ok()
         .flatten()
+}
+
+pub(crate) struct ProjectWorkspace {
+    pub(crate) root: PathBuf,
+    pub(crate) declared: bool,
+}
+
+/// A publish folder inside a member uses the workspace transaction but
+/// keeps its own lockfile. Only an exact member or the root shares both.
+pub(crate) fn find_project_workspace(
+    project_dir: &Path,
+) -> Result<Option<ProjectWorkspace>, WorkspaceError> {
+    if let Ok(Some(cached)) = ACTIVE_WORKSPACE.try_with(|context| {
+        project_dir.starts_with(&context.scope_root).then(|| {
+            context
+                .workspace
+                .as_ref()
+                .map(|workspace| ProjectWorkspace {
+                    root: workspace.root.clone(),
+                    declared: workspace.root == project_dir
+                        || context
+                            .freshness_cache
+                            .canonical_member_paths(workspace)
+                            .contains(&canonicalize_or_original(project_dir)),
+                })
+        })
+    }) {
+        return Ok(cached);
+    }
+    Ok(
+        lpm_workspace::find_workspace_location(project_dir)?.map(|location| ProjectWorkspace {
+            declared: location.root == project_dir || location.member == Some(project_dir),
+            root: location.root,
+        }),
+    )
 }
 
 pub(crate) fn find_workspace_root(start_dir: &Path) -> Result<Option<PathBuf>, WorkspaceError> {
@@ -701,6 +736,7 @@ mod tests {
             .unwrap();
 
             assert!(discover_workspace(directory.path()).unwrap().is_none());
+            assert!(find_project_workspace(directory.path()).unwrap().is_none());
         })
         .await;
 
@@ -840,6 +876,9 @@ mod tests {
         let cache = Arc::new(WorkspaceFreshnessCache::default());
 
         scope(workspace, None, cache, async {
+            assert!(find_project_workspace(dir.path()).unwrap().unwrap().declared);
+            assert!(find_project_workspace(&member_dir).unwrap().unwrap().declared);
+            assert!(!find_project_workspace(&excluded_dir).unwrap().unwrap().declared);
             let (root_dir, root_pkg) = find_workspace_root_package(dir.path()).unwrap().unwrap();
             assert_eq!(root_dir, dir.path());
             assert_eq!(root_pkg.name.as_deref(), Some("cached-root"));

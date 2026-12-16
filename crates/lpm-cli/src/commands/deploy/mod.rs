@@ -302,7 +302,7 @@ pub async fn run(
             )?),
             policy_project_dir: None,
             expected_root: None,
-            locked_integrities: None,
+            integrity_source: crate::commands::install::IntegritySource::Detect,
             firewall_bypass_root: Some(cwd),
             firewall_bypass_report: Some(std::sync::Arc::clone(&firewall_bypass_report)),
             manifest_finalizer: None,

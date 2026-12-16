@@ -1578,8 +1578,12 @@ pub async fn run(
     let https_setup: Option<DevCertSetup> = https_setup;
     let script_path =
         lpm_runner::bin_path::build_path_with_bins_pre_resolved(project_dir, &runtime_hint)?;
-    let effective_node = crate::engine_check::path_node_versions()
-        .resolve(project_dir, std::ffi::OsStr::new(&script_path));
+    let node_versions = Arc::new(crate::engine_check::path_node_versions());
+    let effective_node = node_versions.resolve_with_observed_shared(
+        project_dir,
+        std::ffi::OsStr::new(&script_path),
+        None,
+    );
     if let Some(requirement) =
         crate::engine_check::resolve_root_node_engine_requirement(project_dir)?
     {
@@ -1602,7 +1606,11 @@ pub async fn run(
     startup.deps_status = if no_install {
         "skipped (--no-install)".to_string()
     } else {
-        auto_install_if_stale(client, project_dir, &dev_entrypoint_compatibility_bins).await?
+        crate::engine_check::scope_shared_node_versions(
+            node_versions,
+            auto_install_if_stale(client, project_dir, &dev_entrypoint_compatibility_bins),
+        )
+        .await?
     };
     let tls_material = if let Some(cert_setup) = https_setup {
         let setup = cert_setup.setup;

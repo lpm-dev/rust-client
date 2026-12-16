@@ -583,23 +583,42 @@ pub fn find_workspace_root(start_dir: &Path) -> Result<Option<PathBuf>, Workspac
 pub fn find_workspace_root_package(
     start_dir: &Path,
 ) -> Result<Option<(PathBuf, PackageJson)>, WorkspaceError> {
-    let mut current = start_dir.to_path_buf();
+    Ok(locate_workspace(start_dir)?.map(|(location, package)| (location.root, package)))
+}
 
-    loop {
-        match read_workspace_root(&current) {
+/// The root and the deepest declared member that contains the starting directory.
+pub struct WorkspaceLocation<'a> {
+    pub root: PathBuf,
+    pub member: Option<&'a Path>,
+    /// Nearest package below the selected member that the workspace does not declare.
+    pub undeclared_project: Option<&'a Path>,
+}
+
+/// Locate a project without enumerating sibling packages.
+pub fn find_workspace_location(
+    start_dir: &Path,
+) -> Result<Option<WorkspaceLocation<'_>>, WorkspaceError> {
+    Ok(locate_workspace(start_dir)?.map(|(location, _)| location))
+}
+
+fn locate_workspace(
+    start_dir: &Path,
+) -> Result<Option<(WorkspaceLocation<'_>, PackageJson)>, WorkspaceError> {
+    for current in start_dir.ancestors() {
+        match read_workspace_root(current) {
             Ok((root_package, pnpm_workspace)) => {
                 let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
-                if !globs.is_empty() && start_belongs_to_workspace(start_dir, &current, &globs)? {
-                    return Ok(Some((current, root_package)));
+                if !globs.is_empty()
+                    && let Some(location) = locate_in_workspace(start_dir, current, &globs)?
+                {
+                    return Ok(Some((location, root_package)));
                 }
             }
             Err(WorkspaceError::NotFound(_)) => {}
             Err(error) => return Err(error),
         }
-        if !current.pop() {
-            return Ok(None);
-        }
     }
+    Ok(None)
 }
 
 /// Check whether a root's workspace patterns include an exact member directory.
@@ -615,35 +634,13 @@ pub fn workspace_declares_member(root: &Path, project: &Path) -> Result<bool, Wo
     };
     let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
     let (inclusions, exclusions) = compile_workspace_globs(root, &globs)?;
-    let Some(dir_has_symlink) =
-        directory_reachable_under_workspace_globs(project, root, &inclusions, &exclusions)?
-    else {
-        return Ok(false);
-    };
-    let manifest = project.join("package.json");
-    match std::fs::symlink_metadata(&manifest) {
-        Ok(metadata) => {
-            let needs_canonical =
-                if metadata.file_type().is_file() && !path_is_link_or_reparse(&metadata) {
-                    dir_has_symlink
-                } else if path_is_link_or_reparse(&metadata) && manifest.is_file() {
-                    true
-                } else {
-                    return Ok(false);
-                };
-            if needs_canonical {
-                let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-                let canonical_match = manifest.canonicalize().unwrap_or_else(|_| manifest.clone());
-                return Ok(canonical_match.starts_with(&root_canon));
-            }
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(WorkspaceError::Io(format!(
-            "failed to inspect {}: {error}",
-            manifest.display()
-        ))),
-    }
+    directory_is_discovered_member(
+        project,
+        root,
+        &inclusions,
+        &exclusions,
+        std::fs::symlink_metadata(project.join("package.json")),
+    )
 }
 
 pub fn find_workspace_root_from_open_project(
@@ -876,6 +873,7 @@ fn directory_is_discovered_member(
     root: &Path,
     inclusions: &[WorkspaceGlob],
     exclusions: &[WorkspaceGlob],
+    manifest_metadata: std::io::Result<std::fs::Metadata>,
 ) -> Result<bool, WorkspaceError> {
     let Some(dir_has_symlink) =
         directory_reachable_under_workspace_globs(directory, root, inclusions, exclusions)?
@@ -883,56 +881,74 @@ fn directory_is_discovered_member(
         return Ok(false);
     };
     let manifest = directory.join("package.json");
-    let needs_canonical = match std::fs::symlink_metadata(&manifest) {
-        Ok(metadata) if metadata.file_type().is_file() && !path_is_link_or_reparse(&metadata) => {
-            dir_has_symlink
-        }
-        Ok(metadata) if path_is_link_or_reparse(&metadata) => {
-            if manifest.is_file() {
-                true
-            } else {
-                return Ok(false);
+    match manifest_metadata {
+        Ok(metadata) => {
+            let needs_canonical =
+                if metadata.file_type().is_file() && !path_is_link_or_reparse(&metadata) {
+                    dir_has_symlink
+                } else if path_is_link_or_reparse(&metadata) && manifest.is_file() {
+                    true
+                } else {
+                    return Ok(false);
+                };
+            if needs_canonical {
+                let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+                let canonical_match = manifest.canonicalize().unwrap_or_else(|_| manifest.clone());
+                return Ok(canonical_match.starts_with(&root_canon));
             }
+            Ok(true)
         }
-        Ok(_) | Err(_) => return Ok(false),
-    };
-    if needs_canonical {
-        let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let canonical_match = manifest.canonicalize().unwrap_or_else(|_| manifest.clone());
-        if !canonical_match.starts_with(&root_canon) {
-            return Ok(false);
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(WorkspaceError::Io(format!(
+            "failed to inspect {}: {error}",
+            manifest.display()
+        ))),
     }
-    Ok(true)
 }
 
-fn start_belongs_to_workspace(
-    start: &Path,
+fn locate_in_workspace<'a>(
+    start: &'a Path,
     root: &Path,
     globs: &[String],
-) -> Result<bool, WorkspaceError> {
+) -> Result<Option<WorkspaceLocation<'a>>, WorkspaceError> {
+    let location = |member, undeclared_project| WorkspaceLocation {
+        root: root.to_path_buf(),
+        member,
+        undeclared_project,
+    };
     if start == root {
-        return Ok(true);
+        return Ok(Some(location(None, None)));
     }
     if !start.starts_with(root) {
-        return Ok(false);
+        return Ok(None);
     }
     let (inclusions, exclusions) = compile_workspace_globs(root, globs)?;
     let mut has_nested_non_member_package = false;
-    let mut current = Some(start);
-    while let Some(directory) = current {
-        if directory == root {
-            return Ok(!has_nested_non_member_package);
+    let mut undeclared_project = None;
+    for directory in start.ancestors().take_while(|dir| *dir != root) {
+        // Under a recursive glob, checking every component of every ancestor
+        // would be quadratic. Only a directory with a manifest can be a member.
+        let manifest = directory.join("package.json");
+        let metadata = std::fs::symlink_metadata(&manifest);
+        if metadata
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
         }
-        if directory_is_discovered_member(directory, root, &inclusions, &exclusions)? {
-            return Ok(true);
+        let (exists, is_file) = match &metadata {
+            Ok(meta) if !path_is_link_or_reparse(meta) => (true, meta.is_file()),
+            _ => (manifest.exists(), manifest.is_file()),
+        };
+        if directory_is_discovered_member(directory, root, &inclusions, &exclusions, metadata)? {
+            return Ok(Some(location(Some(directory), undeclared_project)));
         }
-        if directory.join("package.json").exists() {
-            has_nested_non_member_package = true;
+        has_nested_non_member_package |= exists;
+        if is_file && undeclared_project.is_none() {
+            undeclared_project = Some(directory);
         }
-        current = directory.parent();
     }
-    Ok(false)
+    Ok((!has_nested_non_member_package).then(|| location(None, None)))
 }
 
 fn validate_unique_package_names(
@@ -3388,6 +3404,29 @@ mod tests {
         assert_eq!(ws.root, dir.path());
         assert_eq!(ws.members.len(), 1);
         assert_eq!(ws.members[0].package.name.as_deref(), Some("app"));
+    }
+
+    #[test]
+    fn location_tracks_the_nearest_undeclared_project_under_recursive_globs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let member = root.join("packages/lib");
+        let dist = member.join("dist");
+        let src = dist.join("src/a/b/c/d");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"private":true,"workspaces":["packages/**","!packages/lib/dist"]}"#,
+        )
+        .unwrap();
+        std::fs::write(member.join("package.json"), r#"{"name":"lib"}"#).unwrap();
+        let location = find_workspace_location(&src).unwrap().unwrap();
+        assert_eq!(location.member, Some(member.as_path()));
+        assert_eq!(location.undeclared_project, None);
+        std::fs::write(dist.join("package.json"), r#"{"name":"dist"}"#).unwrap();
+        let location = find_workspace_location(&src).unwrap().unwrap();
+        assert_eq!(location.member, Some(member.as_path()));
+        assert_eq!(location.undeclared_project, Some(dist.as_path()));
     }
 
     #[test]

@@ -1173,14 +1173,31 @@ pub fn check_install_state_with_content(project_dir: &Path, pkg_content: &str) -
             Ok(false) => SecurityAnalysisPolicy::Disabled,
             Err(_) => return invalid_integrity_state(project_dir, pkg_content, linker_mode),
         };
-    check_install_state_with_linker_integrity_dependency_engine_and_security_analysis(
-        project_dir,
+    let state = lpm_common::read_text_file_capped(
+        &project_dir.join(".lpm/install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .ok();
+    let Ok(engine_key) =
+        crate::commands::install::dev_dependency_engine_key(project_dir, state.as_deref())
+    else {
+        return invalid_integrity_state(project_dir, pkg_content, linker_mode);
+    };
+    check_install_state_with_paths(
+        FreshnessPaths {
+            project_dir,
+            lockfile: None,
+            recorded_state: state.as_deref(),
+        },
         pkg_content,
         linker_mode,
         object_integrity_policy,
-        "none",
         lpm_store::StoreVersion::from_env(),
-        security_analysis_policy,
+        InstallHashContext {
+            dependency_engine_key: &engine_key,
+            security_analysis_policy,
+        },
+        true,
     )
 }
 
@@ -1314,6 +1331,7 @@ pub(crate) fn check_install_state_with_linker_integrity_dependency_engine_and_se
 ) -> InstallState {
     check_install_state_with_paths(
         FreshnessPaths {
+            recorded_state: None,
             project_dir,
             lockfile: None,
         },
@@ -1340,6 +1358,7 @@ pub(crate) fn check_install_state_with_lockfile(
 ) -> InstallState {
     check_install_state_with_paths(
         FreshnessPaths {
+            recorded_state: None,
             project_dir,
             lockfile: Some(lockfile),
         },
@@ -1504,20 +1523,27 @@ fn check_recorded_install_state(
 
     // Hash comparison — read only the first line of the file so v1 (bare
     // hash) and v2 (hash + mtime line) formats both parse identically.
-    let Ok(cached_hash_file) =
-        lpm_common::read_text_file_capped(&hash_file, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
-    else {
-        return InstallState {
-            up_to_date: false,
-            hash: Some(current_hash),
+    let owned;
+    let cached_hash_file = if let Some(recorded) = paths.recorded_state {
+        recorded
+    } else {
+        let Ok(content) =
+            lpm_common::read_text_file_capped(&hash_file, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+        else {
+            return InstallState {
+                up_to_date: false,
+                hash: Some(current_hash),
+            };
         };
+        owned = content;
+        &owned
     };
     let cached_hash = cached_hash_file.lines().next().unwrap_or("").trim();
     if cached_hash != current_hash
-        || !bin_shims_current(&cached_hash_file)
-        || !store_keys_current(&cached_hash_file)
-        || !install_script_rules_current(&cached_hash_file)
-        || !workspace_links_current(&cached_hash_file, project_dir)
+        || !bin_shims_current(cached_hash_file)
+        || !store_keys_current(cached_hash_file)
+        || !install_script_rules_current(cached_hash_file)
+        || !workspace_links_current(cached_hash_file, project_dir)
     {
         return InstallState {
             up_to_date: false,
@@ -1621,6 +1647,7 @@ fn project_uses_other_virtual_store(project_dir: &Path, selected: lpm_store::Sto
 
 #[derive(Clone, Copy)]
 struct FreshnessPaths<'a> {
+    recorded_state: Option<&'a str>,
     project_dir: &'a Path,
     lockfile: Option<&'a lpm_lockfile::ProjectLockfile>,
 }
@@ -2236,7 +2263,7 @@ fn try_mtime_fast_path(
         paths.project_dir,
         &lock_path,
         pkg_content,
-        None,
+        paths.recorded_state,
         linker_mode,
         object_integrity_policy,
         platform,
@@ -4675,6 +4702,7 @@ mod tests {
         let platform = PlatformTuple::current();
         let same = try_mtime_fast_path(
             FreshnessPaths {
+                recorded_state: None,
                 project_dir: p,
                 lockfile: None,
             },
@@ -4692,6 +4720,7 @@ mod tests {
         // Mtime fast path with FLIPPED linker → bails (returns None).
         let flipped = try_mtime_fast_path(
             FreshnessPaths {
+                recorded_state: None,
                 project_dir: p,
                 lockfile: None,
             },
@@ -4729,6 +4758,7 @@ mod tests {
         let pkg_content = fs::read_to_string(p.join("package.json")).unwrap();
         let fast = try_mtime_fast_path(
             FreshnessPaths {
+                recorded_state: None,
                 project_dir: p,
                 lockfile: None,
             },
@@ -4767,6 +4797,7 @@ mod tests {
         let pkg_content = fs::read_to_string(p.join("package.json")).unwrap();
         let fast = try_mtime_fast_path(
             FreshnessPaths {
+                recorded_state: None,
                 project_dir: p,
                 lockfile: None,
             },
