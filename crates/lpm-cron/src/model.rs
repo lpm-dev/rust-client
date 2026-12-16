@@ -83,18 +83,18 @@ pub fn build_snapshot_from_registry(
             (JobScope::Project { root, .. }, Some(cur)) => root.as_path() == cur,
             _ => false,
         };
-        let schedule_description = CronExpr::parse(&job.schedule)
-            .map_or_else(|_| job.schedule.clone(), |e| e.describe());
+        let schedule_description =
+            CronExpr::parse(&job.schedule).map_or_else(|_| job.schedule.clone(), |e| e.describe());
 
         let (next_fire_rfc3339, next_fire_utc) = if job.enabled {
             match (
                 CronExpr::parse(&job.schedule),
                 resolve_timezone(job.tz.as_deref()),
             ) {
-                (Ok(expr), Ok(tz)) => next_fire_after(&expr, now_ts, &tz).map_or(
-                    (None, None),
-                    |z| (Some(z.to_string()), Some(z.timestamp().as_second())),
-                ),
+                (Ok(expr), Ok(tz)) => next_fire_after(&expr, now_ts, &tz)
+                    .map_or((None, None), |z| {
+                        (Some(z.to_string()), Some(z.timestamp().as_second()))
+                    }),
                 _ => (None, None),
             }
         } else {
@@ -108,10 +108,7 @@ pub fn build_snapshot_from_registry(
         let project_missing = match &job.scope {
             JobScope::Global => false,
             JobScope::Project { root, identity, .. } => {
-                !root.is_dir()
-                    || identity
-                        .as_ref()
-                        .is_some_and(|ident| !ident.matches(root))
+                !root.is_dir() || identity.as_ref().is_some_and(|ident| !ident.matches(root))
             }
         };
 
@@ -121,10 +118,7 @@ pub fn build_snapshot_from_registry(
             JobHealthState::ProjectMissing
         } else if dispatcher_stalled {
             JobHealthState::Stalled
-        } else if last_run
-            .as_ref()
-            .is_some_and(|run| run.status.is_failure())
-        {
+        } else if last_run.as_ref().is_some_and(|run| run.status.is_failure()) {
             JobHealthState::Failing
         } else {
             JobHealthState::Active
@@ -154,7 +148,12 @@ pub fn build_snapshot_from_registry(
         };
         rank(a)
             .cmp(&rank(b))
-            .then_with(|| a.job.scope.display_label().cmp(&b.job.scope.display_label()))
+            .then_with(|| {
+                a.job
+                    .scope
+                    .display_label()
+                    .cmp(&b.job.scope.display_label())
+            })
             .then_with(|| a.job.name.cmp(&b.job.name))
     });
 

@@ -142,9 +142,7 @@ fn expand_spring_forward_hours(mut hour_mask: u32, local_tz: &TimeZone) -> u32 {
         if ts.as_second() > horizon_secs {
             break;
         }
-        let before_ts = ts
-            .checked_sub(jiff::Span::new().seconds(1))
-            .unwrap_or(ts);
+        let before_ts = ts.checked_sub(jiff::Span::new().seconds(1)).unwrap_or(ts);
         let prev_offset = local_tz.to_offset(before_ts);
         let delta_secs = transition.offset().seconds() - prev_offset.seconds();
         if delta_secs > 0 {

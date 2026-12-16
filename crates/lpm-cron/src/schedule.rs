@@ -304,7 +304,10 @@ mod tests {
         // Monday 2026-06-15 13:00:00Z is 09:00:00 EDT.
         let after: Timestamp = "2026-06-15T13:00:00Z".parse().unwrap();
         let next = next_fire_after(&expr, after, &tz).unwrap();
-        assert_eq!(next.to_string(), "2026-06-15T09:30:00-04:00[America/New_York]");
+        assert_eq!(
+            next.to_string(),
+            "2026-06-15T09:30:00-04:00[America/New_York]"
+        );
     }
 
     #[test]
@@ -315,7 +318,10 @@ mod tests {
         let after: Timestamp = "2026-03-08T06:00:00Z".parse().unwrap(); // 01:00 EST
         let next = next_fire_after(&expr, after, &tz).unwrap();
         // 02:30 doesn't exist; Compatible shifts +1h to 03:30 EDT (07:30Z).
-        assert_eq!(next.timestamp(), "2026-03-08T07:30:00Z".parse::<Timestamp>().unwrap());
+        assert_eq!(
+            next.timestamp(),
+            "2026-03-08T07:30:00Z".parse::<Timestamp>().unwrap()
+        );
         let after_next = next_fire_after(&expr, next.timestamp(), &tz).unwrap();
         assert_eq!(after_next.date(), Date::constant(2026, 3, 9));
     }
@@ -327,11 +333,17 @@ mod tests {
         let tz = TimeZone::get("America/New_York").unwrap();
         let after: Timestamp = "2026-11-01T04:00:00Z".parse().unwrap(); // 00:00 EDT
         let first = next_fire_after(&expr, after, &tz).unwrap();
-        assert_eq!(first.to_string(), "2026-11-01T01:30:00-04:00[America/New_York]");
+        assert_eq!(
+            first.to_string(),
+            "2026-11-01T01:30:00-04:00[America/New_York]"
+        );
 
         // The second 01:30 (-05:00) must NOT fire again; next fire is Nov 2.
         let second = next_fire_after(&expr, first.timestamp(), &tz).unwrap();
-        assert_eq!(second.to_string(), "2026-11-02T01:30:00-05:00[America/New_York]");
+        assert_eq!(
+            second.to_string(),
+            "2026-11-02T01:30:00-05:00[America/New_York]"
+        );
     }
 
     #[test]

@@ -267,13 +267,19 @@ mod tests {
     fn history_file_prunes_to_max_run_history() {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..(MAX_RUN_HISTORY as i64 + 15) {
-            append_run_record(dir.path(), &sample_record("j2", 1000 + i, RunTrigger::Schedule))
-                .unwrap();
+            append_run_record(
+                dir.path(),
+                &sample_record("j2", 1000 + i, RunTrigger::Schedule),
+            )
+            .unwrap();
         }
         let rows = read_recent_runs(dir.path(), "j2", MAX_RUN_HISTORY + 50).unwrap();
         assert_eq!(rows.len(), MAX_RUN_HISTORY);
         assert_eq!(rows.first().unwrap().slot_utc, 1015);
-        assert_eq!(rows.last().unwrap().slot_utc, 1000 + MAX_RUN_HISTORY as i64 + 14);
+        assert_eq!(
+            rows.last().unwrap().slot_utc,
+            1000 + MAX_RUN_HISTORY as i64 + 14
+        );
     }
 
     #[test]

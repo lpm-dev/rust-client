@@ -538,8 +538,10 @@ pub fn compute_schedule_index(
 
     for job in registry.jobs.iter().filter(|job| job.enabled) {
         enabled_count += 1;
-        if let (Ok(expr), Ok(tz)) = (CronExpr::parse(&job.schedule), resolve_timezone(job.tz.as_deref()))
-            && let Some(next) = next_fire_after(&expr, now_ts, &tz)
+        if let (Ok(expr), Ok(tz)) = (
+            CronExpr::parse(&job.schedule),
+            resolve_timezone(job.tz.as_deref()),
+        ) && let Some(next) = next_fire_after(&expr, now_ts, &tz)
         {
             earliest = earliest.min(next.timestamp().as_second());
         }
@@ -643,7 +645,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = CronStore::new(dir.path());
         // 2026-06-15T10:00:00Z = 1781517600
-        let base = "2026-06-15T10:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        let base = "2026-06-15T10:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
         add_job(&store, "hourly", "0 * * * *", base);
 
         // At 10:30, earliest_next_due is 11:00 -> fast no-op succeeds.
@@ -658,7 +663,10 @@ mod tests {
     fn plan_tick_detects_due_job_catch_up_and_prevents_double_fire() {
         let dir = tempfile::tempdir().unwrap();
         let store = CronStore::new(dir.path());
-        let base = "2026-06-15T10:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        let base = "2026-06-15T10:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
         let job = add_job(&store, "hourly", "0 * * * *", base);
 
         // Simulate laptop waking up at 13:15 (missed 11:00, 12:00, 13:00).
@@ -699,7 +707,10 @@ mod tests {
     fn clock_moving_backwards_resets_heartbeat_and_runs_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let store = CronStore::new(dir.path());
-        let base = "2026-06-15T10:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        let base = "2026-06-15T10:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
         add_job(&store, "minutely", "* * * * *", base);
 
         let decision = store.plan_tick(base - 120).unwrap();
@@ -712,7 +723,10 @@ mod tests {
     fn update_registry_preserves_pending_catch_up_slot_for_unchanged_jobs() {
         let dir = tempfile::tempdir().unwrap();
         let store = CronStore::new(dir.path());
-        let base = "2026-06-15T10:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        let base = "2026-06-15T10:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
         let job = add_job(&store, "hourly", "0 * * * *", base);
         assert!(store.try_fast_noop_tick(base + 60));
 
@@ -734,13 +748,19 @@ mod tests {
     fn corrupt_history_file_for_one_job_does_not_abort_tick_for_other_jobs() {
         let dir = tempfile::tempdir().unwrap();
         let store = CronStore::new(dir.path());
-        let base = "2026-06-15T10:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        let base = "2026-06-15T10:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
         let bad = add_job(&store, "bad", "0 * * * *", base);
         let good = add_job(&store, "good", "0 * * * *", base);
 
         // Corrupt `bad`'s history file with invalid UTF-8 bytes.
-        std::fs::write(store.runs_dir().join(format!("{}.jsonl", bad.id)), [0xFF, 0xFE, b'\n'])
-            .unwrap();
+        std::fs::write(
+            store.runs_dir().join(format!("{}.jsonl", bad.id)),
+            [0xFF, 0xFE, b'\n'],
+        )
+        .unwrap();
 
         let decision = store.plan_tick(base + 3600).unwrap();
         assert!(decision.due.iter().any(|d| d.job_id == good.id));
@@ -750,7 +770,10 @@ mod tests {
     fn fast_noop_tick_never_rewrites_schedule_index_file() {
         let dir = tempfile::tempdir().unwrap();
         let store = CronStore::new(dir.path());
-        let base = "2026-06-15T10:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        let base = "2026-06-15T10:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
         add_job(&store, "weekly", "0 0 * * 0", base);
         let raw_before = std::fs::read(store.index_path()).unwrap();
 
@@ -764,7 +787,10 @@ mod tests {
     fn resume_with_updated_effective_from_does_not_replay_paused_slots() {
         let dir = tempfile::tempdir().unwrap();
         let store = CronStore::new(dir.path());
-        let base = "2026-06-15T08:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        let base = "2026-06-15T08:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
         let job = add_job(&store, "morning", "0 9 * * *", base);
         assert!(store.try_fast_noop_tick(base + 60));
 
@@ -787,7 +813,10 @@ mod tests {
     fn timezone_change_invalidates_fast_noop_tick_and_flags_tz_changed() {
         let dir = tempfile::tempdir().unwrap();
         let store = CronStore::new(dir.path());
-        let base = "2026-06-15T10:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        let base = "2026-06-15T10:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
         add_job(&store, "hourly", "0 * * * *", base);
 
         let mut stale = store.read_index().unwrap();

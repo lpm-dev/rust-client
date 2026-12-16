@@ -37,9 +37,8 @@ pub struct ProjectIdentity {
 impl ProjectIdentity {
     /// Capture the directory identity of `path` (must exist and be a directory).
     pub fn capture(path: &Path) -> Result<Self, CronError> {
-        let canonical = std::fs::canonicalize(path).map_err(|error| {
-            CronError::ProjectMissing(format!("{}: {error}", path.display()))
-        })?;
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|error| CronError::ProjectMissing(format!("{}: {error}", path.display())))?;
         let meta = std::fs::metadata(&canonical).map_err(|error| {
             CronError::ProjectMissing(format!("{}: {error}", canonical.display()))
         })?;
@@ -170,10 +169,7 @@ fn capture_windows_dir_id(path: &Path) -> std::io::Result<(u64, String)> {
         )
     };
     if ok != 0 {
-        return Ok((
-            info.VolumeSerialNumber,
-            hex::encode(info.FileId.Identifier),
-        ));
+        return Ok((info.VolumeSerialNumber, hex::encode(info.FileId.Identifier)));
     }
     let error = std::io::Error::last_os_error();
     let code = error.raw_os_error().map(|raw| raw as u32);
@@ -189,7 +185,10 @@ fn capture_windows_dir_id(path: &Path) -> std::io::Result<(u64, String)> {
         return Err(std::io::Error::last_os_error());
     }
     let index = (u64::from(legacy.nFileIndexHigh) << 32) | u64::from(legacy.nFileIndexLow);
-    Ok((u64::from(legacy.dwVolumeSerialNumber), format!("{index:016x}")))
+    Ok((
+        u64::from(legacy.dwVolumeSerialNumber),
+        format!("{index:016x}"),
+    ))
 }
 
 /// Whether a job belongs to a specific project checkout or is machine-global.
@@ -252,9 +251,7 @@ pub enum CronTarget {
         args: Vec<String>,
     },
     /// A built-in `lpm` subcommand (always invoked using the current `lpm` binary).
-    Lpm {
-        args: Vec<String>,
-    },
+    Lpm { args: Vec<String> },
     /// Direct executable invocation via `Command::new(program).args(args)`.
     Exec {
         program: String,
@@ -456,9 +453,11 @@ impl CronJob {
         if !self.vault_confirmed {
             return false;
         }
-        resolved_vault_keys
-            .iter()
-            .all(|k| self.approved_vault_keys.iter().any(|approved| approved == k))
+        resolved_vault_keys.iter().all(|k| {
+            self.approved_vault_keys
+                .iter()
+                .any(|approved| approved == k)
+        })
     }
 
     /// Compute a stable SHA-256 definition hash covering every execution-relevant

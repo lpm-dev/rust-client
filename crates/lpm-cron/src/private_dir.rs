@@ -73,9 +73,8 @@ pub fn ensure_private_directory(directory: &Path) -> Result<(), CronError> {
 pub fn verify_safe_project_dir(directory: &Path) -> Result<(), CronError> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let metadata = std::fs::metadata(directory).map_err(|error| {
-        CronError::ProjectMissing(format!("{}: {error}", directory.display()))
-    })?;
+    let metadata = std::fs::metadata(directory)
+        .map_err(|error| CronError::ProjectMissing(format!("{}: {error}", directory.display())))?;
     if !metadata.is_dir() {
         return Err(CronError::ProjectMissing(format!(
             "{} is not a directory",
@@ -99,9 +98,8 @@ pub fn verify_safe_project_dir(directory: &Path) -> Result<(), CronError> {
 
 #[cfg(not(unix))]
 pub fn verify_safe_project_dir(directory: &Path) -> Result<(), CronError> {
-    let metadata = std::fs::metadata(directory).map_err(|error| {
-        CronError::ProjectMissing(format!("{}: {error}", directory.display()))
-    })?;
+    let metadata = std::fs::metadata(directory)
+        .map_err(|error| CronError::ProjectMissing(format!("{}: {error}", directory.display())))?;
     if !metadata.is_dir() {
         return Err(CronError::ProjectMissing(format!(
             "{} is not a directory",

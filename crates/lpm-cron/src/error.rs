@@ -18,7 +18,9 @@ pub enum CronError {
     #[error("cron job `{name}` already exists in this scope")]
     JobExists { name: String },
 
-    #[error("cron job name `{name}` matches multiple jobs ({matches}); pass --project, --global, or the job id")]
+    #[error(
+        "cron job name `{name}` matches multiple jobs ({matches}); pass --project, --global, or the job id"
+    )]
     NameAmbiguous { name: String, matches: String },
 
     #[error("cron registry is corrupt: {0}")]

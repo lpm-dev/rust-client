@@ -122,8 +122,8 @@ impl CronExpr {
     /// day-of-week are restricted (neither is `*`), a date matches if EITHER
     /// matches. When at least one is `*`, both must match.
     pub fn matches_day(&self, day_of_month: u8, sunday_zero_dow: u8) -> bool {
-        let dom_match = (1..=31).contains(&day_of_month)
-            && (self.days_of_month & (1u32 << day_of_month)) != 0;
+        let dom_match =
+            (1..=31).contains(&day_of_month) && (self.days_of_month & (1u32 << day_of_month)) != 0;
         let dow_match = sunday_zero_dow < 7 && (self.days_of_week & (1u8 << sunday_zero_dow)) != 0;
         if !self.dom_is_wildcard && !self.dow_is_wildcard {
             dom_match || dow_match
@@ -620,15 +620,15 @@ mod tests {
 
     #[test]
     fn human_descriptions_cover_common_schedules() {
-        assert_eq!(CronExpr::parse("* * * * *").unwrap().describe(), "Every minute");
+        assert_eq!(
+            CronExpr::parse("* * * * *").unwrap().describe(),
+            "Every minute"
+        );
         assert_eq!(
             CronExpr::parse("*/15 * * * *").unwrap().describe(),
             "Every 15 minutes"
         );
-        assert_eq!(
-            CronExpr::parse("@hourly").unwrap().describe(),
-            "Every hour"
-        );
+        assert_eq!(CronExpr::parse("@hourly").unwrap().describe(), "Every hour");
         assert_eq!(
             CronExpr::parse("30 2 * * MON").unwrap().describe(),
             "Every Monday at 02:30"
