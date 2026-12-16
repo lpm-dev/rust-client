@@ -97,6 +97,15 @@ pub(crate) fn run() -> Result<()> {
         std::process::exit(commands::sessions::run_menu_process());
     }
 
+    if let Some((home, now)) =
+        commands::cron::tick::argv_fast_internal_cron_tick(std::env::args_os())
+    {
+        if let Err(error) = privilege::ensure_user_invocation_allowed() {
+            exit_with_lpm_error(&error, false);
+        }
+        std::process::exit(commands::cron::tick::run_tick_sync(&home, now));
+    }
+
     if let Some((manager, args)) = argv_fast_internal_nested_pm(std::env::args_os()) {
         if let Err(error) = privilege::ensure_user_invocation_allowed()
             .and_then(|()| crate::release_plan::fault_injection::ensure_fault_injection_supported())
@@ -392,6 +401,20 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         std::process::exit(commands::sessions::run_menu_process());
     }
 
+    if let Commands::InternalCronTick(args) = command {
+        if let Err(error) = commands::cron::run_internal_tick(args.clone()) {
+            exit_with_lpm_error(&error, cli.json);
+        }
+        return SyncDispatch::Handled(Ok(()));
+    }
+
+    if let Commands::InternalCronRun(args) = command {
+        if let Err(error) = commands::cron::run_internal_run(args.clone()) {
+            exit_with_lpm_error(&error, cli.json);
+        }
+        return SyncDispatch::Handled(Ok(()));
+    }
+
     if let Commands::InternalProxyService(args) = command {
         if let Err(error) = commands::proxy::run_internal_proxy_service(
             &args.home,
@@ -420,9 +443,11 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
     }
 
     let sync_eligible = match command {
-        Commands::Schema(_) | Commands::Exec(_) | Commands::External(_) | Commands::Sessions(_) => {
-            true
-        }
+        Commands::Schema(_)
+        | Commands::Exec(_)
+        | Commands::External(_)
+        | Commands::Sessions(_)
+        | Commands::Cron(_) => true,
         Commands::Env(args) => !commands::env::is_account_action(&args.extra),
         Commands::Run(args) => {
             !args.watch
@@ -458,6 +483,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             };
             Some(commands::sessions::run(request, cli.json))
         }
+        Commands::Cron(args) => Some(commands::cron::run((**args).clone(), cli.json)),
         Commands::Env(args) => {
             let json = cli.json;
             commands::env::try_run_local_sync(
@@ -3680,11 +3706,19 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Commands::Vault(args) => commands::vault::run(&args.action, cli.json).await,
         Commands::SelfUpdate(args) => {
-            commands::self_update::run(cli.json, args.refresh, args.channel).await
+            let exe_before_update = lpm_common::LpmRoot::from_env()
+                .ok()
+                .and_then(|root| commands::cron::platform::resolve_stable_exe(root.root()).ok());
+            let outcome = commands::self_update::run(cli.json, args.refresh, args.channel).await;
+            if outcome.is_ok() {
+                commands::cron::repair_dispatcher_after_self_update(exe_before_update.as_deref());
+            }
+            outcome
         }
         Commands::Completions(_) => unreachable!("completions returned before startup"),
         Commands::Schema(args) => commands::schema::run(args.kind, args.out.as_deref()),
         Commands::Sessions(_) => unreachable!("sessions returned before async dispatch"),
+        Commands::Cron(_) => unreachable!("cron returned before async dispatch"),
         Commands::InternalUpdateCheck => {
             // hidden subcommand — unconditionally refresh the
             // update cache. The parent already checked is_stale() before
@@ -3701,6 +3735,8 @@ async fn async_main(cli: Cli) -> Result<()> {
         Commands::InternalTsTransform(_)
         | Commands::InternalNestedPm(_)
         | Commands::InternalSessionsMenu
+        | Commands::InternalCronTick(_)
+        | Commands::InternalCronRun(_)
         | Commands::InternalProxyService(_)
         | Commands::InternalVerifyRelease(_)
         | Commands::InternalPackageSignals(_) => {

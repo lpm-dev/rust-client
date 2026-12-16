@@ -38,6 +38,7 @@ memchr = "2"
 lpm-sandbox = { workspace = true }
 lpm-runner = { workspace = true }
 lpm-sessions = { workspace = true }
+lpm-cron = { workspace = true }
 lpm-runtime = { workspace = true }
 lpm-task = { workspace = true }
 lpm-plugin = { workspace = true }
@@ -58,6 +59,8 @@ oxc_parser = "=0.161.0"
 oxc_span = "=0.161.0"
 clap = { workspace = true, features = ["string"] }
 time = { workspace = true, features = ["local-offset"] }
+jiff = { workspace = true }
+fd-lock = { workspace = true }
 clap_complete = { workspace = true }
 cvss = { workspace = true }
 tokio = { workspace = true }

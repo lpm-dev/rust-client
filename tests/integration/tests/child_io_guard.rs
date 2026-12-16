@@ -211,6 +211,21 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
         "crates/lpm-cli/src/swift_manifest.rs",
         "spawn_cancelable_command",
     ),
+    // User crontab writer (`crontab -`, piped stdio), no Vault env.
+    (
+        "crates/lpm-cli/src/commands/cron/platform.rs",
+        "write_user_crontab",
+    ),
+    // Unattended cron job launcher (null stdin, piped stdout/stderr masked via `ActiveStreamMasker`).
+    (
+        "crates/lpm-cli/src/commands/cron/runner.rs",
+        "run_child_with_timeout_and_logs",
+    ),
+    // Detached cron runner launcher (`lpm internal-cron-run`, null stdio), no Vault env.
+    (
+        "crates/lpm-cli/src/commands/cron/tick.rs",
+        "spawn_detached_runner",
+    ),
 ];
 
 fn workspace_root() -> PathBuf {

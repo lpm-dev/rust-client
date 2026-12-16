@@ -29,17 +29,37 @@ pub struct ProcessJob(OwnedHandle);
 
 impl ProcessJob {
     pub fn new() -> io::Result<Self> {
+        Self::create(None)
+    }
+
+    /// Creates a Job registered under `name` (e.g. `Local\lpm-cron-...`) so a
+    /// replacement run can terminate the entire process tree via
+    /// [`terminate_named`].
+    pub fn new_named(name: &str) -> io::Result<Self> {
+        Self::create(Some(name))
+    }
+
+    fn create(name: Option<&str>) -> io::Result<Self> {
+        use std::os::windows::ffi::OsStrExt as _;
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         };
-        // SAFETY: null security and name pointers request a new anonymous Job.
-        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        let wide_name: Option<Vec<u16>> = name.map(|n| {
+            std::ffi::OsStr::new(n)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        });
+        let name_ptr = wide_name.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
+        // SAFETY: null security pointer requests default security; `name_ptr` is
+        // either null or a NUL-terminated UTF-16 string that outlives the call.
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), name_ptr) };
         if raw.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: CreateJobObjectW returned a new handle that nothing else owns.
+        // SAFETY: CreateJobObjectW returned a handle owned by this wrapper.
         let job = Self(unsafe { OwnedHandle::from_raw_handle(raw) });
         // SAFETY: a zeroed limit structure sets no limits.
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
@@ -119,6 +139,34 @@ impl ProcessJob {
         }
         Ok(info.ActiveProcesses)
     }
+}
+
+/// Terminates every process in an existing named Job object created by
+/// [`ProcessJob::new_named`]. Returns `Ok(false)` if no Job with `name` exists.
+pub fn terminate_named(name: &str) -> io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::System::JobObjects::{OpenJobObjectW, TerminateJobObject};
+    use windows_sys::Win32::System::SystemServices::JOB_OBJECT_TERMINATE;
+    let wide: Vec<u16> = std::ffi::OsStr::new(name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
+    let raw = unsafe { OpenJobObjectW(JOB_OBJECT_TERMINATE, 0, wide.as_ptr()) };
+    if raw.is_null() {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    // SAFETY: OpenJobObjectW returned an owned handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // SAFETY: `handle` stays open for the duration of the call.
+    if unsafe { TerminateJobObject(handle.as_raw_handle(), 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(true)
 }
 
 /// Lets `child`, started with [`SUSPENDED`], run.

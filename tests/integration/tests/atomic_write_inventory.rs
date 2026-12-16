@@ -418,6 +418,10 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "crates/lpm-store/src/v3/cas.rs::drop",
         "restores a duplicate object file from its randomized rollback backup if validation exits early without committing",
     ),
+    (
+        "crates/lpm-cli/src/commands/cron/ops.rs::migrate_job_history_and_logs",
+        "moves existing cron run-history and per-job log directory to the new derived job ID when --cwd changes a job's scope under the cron ops lock without rewriting file contents",
+    ),
 ];
 
 fn rust_sources(root: &Path, sources: &mut Vec<PathBuf>) -> std::io::Result<()> {

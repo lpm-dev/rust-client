@@ -1,0 +1,20 @@
+---
+source: crates/lpm-cli/tests/cron_contract.rs
+expression: next
+---
+{
+  "schema_version": 1,
+  "success": true,
+  "command": "cron next",
+  "expression": "0 9 * * MON-FRI",
+  "job_name": "snap-job",
+  "description": "Weekdays at 09:00",
+  "timezone": "UTC",
+  "count": 2,
+  "next_runs": [
+    "[next]"
+  ],
+  "next_runs_utc": [
+    "[ts]"
+  ]
+}

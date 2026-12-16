@@ -9,6 +9,7 @@ pub mod cert;
 pub mod check;
 pub mod completions;
 pub mod config;
+pub mod cron;
 pub mod deploy;
 pub mod deprecate;
 pub mod dev;

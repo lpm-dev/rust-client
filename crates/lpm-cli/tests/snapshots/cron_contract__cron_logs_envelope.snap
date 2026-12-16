@@ -1,0 +1,26 @@
+---
+source: crates/lpm-cli/tests/cron_contract.rs
+expression: logs
+---
+{
+  "schema_version": 1,
+  "success": true,
+  "command": "cron logs",
+  "job_id": "[job_id]",
+  "run": {
+    "run_id": "[run_id]",
+    "job_id": "[job_id]",
+    "slot_utc": "[slot_utc]",
+    "started_at_utc": "[started_at_utc]",
+    "ended_at_utc": "[ended_at_utc]",
+    "duration_ms": "[duration_ms]",
+    "exit_code": 0,
+    "signal": null,
+    "status": "succeeded",
+    "trigger": "manual",
+    "message": null,
+    "log_file": "[log_file]",
+    "lpm_version": "[lpm_version]"
+  },
+  "content": "hi"
+}

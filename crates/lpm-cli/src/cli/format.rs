@@ -1483,6 +1483,14 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
             push_diagnostic_help(&mut lines, error);
             lines
         }
+        lpm_common::LpmError::Cron { message, .. } => {
+            let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
+                "Cron command failed",
+            ))];
+            push_multiline_detail(&mut lines, "reason", message);
+            push_diagnostic_help(&mut lines, error);
+            lines
+        }
     }
 }
 

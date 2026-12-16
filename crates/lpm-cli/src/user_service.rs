@@ -18,6 +18,16 @@ impl UserServiceError {
             Self::Message(message) => LpmError::Proxy(message),
         }
     }
+
+    pub(crate) fn into_cron_error(self) -> LpmError {
+        match self {
+            Self::Io(error) => LpmError::Io(error),
+            Self::Message(message) => LpmError::Cron {
+                code: "cron.backend_unavailable",
+                message,
+            },
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

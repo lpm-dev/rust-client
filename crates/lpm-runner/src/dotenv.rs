@@ -347,6 +347,8 @@ pub struct ChildEnv {
     /// Compiled pattern set of hidden values across the project for taint
     /// checks on non-Vault values (`.env`, service env, validation errors).
     taint_patterns: Option<Arc<lpm_common::secret_mask::PatternSet>>,
+    /// Sorted key names loaded from LPM Vault for this child environment.
+    vault_keys: Vec<String>,
 }
 
 impl Default for ChildEnv {
@@ -366,6 +368,7 @@ impl Default for ChildEnv {
             requested_environment: String::new(),
             hidden_keys: None,
             taint_patterns: None,
+            vault_keys: Vec::new(),
         }
     }
 }
@@ -442,6 +445,18 @@ impl ChildEnv {
         static EMPTY: std::sync::LazyLock<BTreeSet<String>> =
             std::sync::LazyLock::new(BTreeSet::new);
         self.hidden_keys.as_deref().unwrap_or(&EMPTY)
+    }
+
+    /// Sorted variable names populated from LPM Vault for this child environment.
+    #[inline]
+    pub fn vault_keys(&self) -> &[String] {
+        &self.vault_keys
+    }
+
+    /// Whether any variable in this environment was loaded from LPM Vault.
+    #[inline]
+    pub fn has_vault_values(&self) -> bool {
+        !self.vault_keys.is_empty()
     }
 
     /// Environment name whose Vault values populated this child (`default`
@@ -930,6 +945,8 @@ impl ProjectEnvLayers {
         };
         let mut vars = self.vars;
         merge_configured_service_env(&mut vars, config, service)?;
+        let mut vault_keys: Vec<String> = self.vault_values.into_keys().collect();
+        vault_keys.sort();
         let mut child = apply_layer_four(vars, &self.overrides, self.overrides_identity);
         child.stripped_vault_keys = self.stripped_vault_keys;
         child.protection = self.protection;
@@ -938,6 +955,7 @@ impl ProjectEnvLayers {
         child.requested_environment = requested_environment;
         child.hidden_keys = hidden_keys;
         child.taint_patterns = taint_patterns;
+        child.vault_keys = vault_keys;
         Ok(child)
     }
 
@@ -985,6 +1003,8 @@ impl ProjectEnvLayers {
         let mut vars = self.vars.clone();
         merge_project_env(&mut vars, service_env)?;
         remove_dangerous_env_vars(&mut vars, "service env");
+        let mut vault_keys: Vec<String> = self.vault_values.keys().cloned().collect();
+        vault_keys.sort();
         let mut child = apply_layer_four(vars, &self.overrides, self.overrides_identity);
         child.stripped_vault_keys = self.stripped_vault_keys.clone();
         child.protection = self.protection.clone();
@@ -993,6 +1013,7 @@ impl ProjectEnvLayers {
         child.requested_environment = requested_environment;
         child.hidden_keys = hidden_keys;
         child.taint_patterns = taint_patterns;
+        child.vault_keys = vault_keys;
         Ok(child)
     }
 }
@@ -1040,6 +1061,7 @@ fn apply_layer_four(
         requested_environment: String::new(),
         hidden_keys: None,
         taint_patterns: None,
+        vault_keys: Vec::new(),
     }
 }
 
@@ -1681,6 +1703,12 @@ pub(crate) fn load_project_env_layers_with_vault_env(
     policy: OverridePolicy,
     vault_env: Option<&[String]>,
 ) -> Result<ProjectEnvLayers, LpmError> {
+    if std::env::var_os("LPM_CRON").is_some_and(|v| v == "1")
+        && std::env::var_os("LPM_CRON_ENV_PRELOADED").is_some_and(|v| v == "1")
+    {
+        return Ok(ProjectEnvLayers::default());
+    }
+
     if let Some(snapshot) = lpm_config.and_then(|config| config.env_schema_resolution.as_ref()) {
         snapshot
             .verify_dependencies()

@@ -3,6 +3,7 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use crate::color_policy;
 
 pub(in crate::cli) mod build;
+pub(crate) mod cron;
 pub(in crate::cli) mod lifecycle;
 pub(in crate::cli) mod network;
 mod parsers;
@@ -573,6 +574,9 @@ pub(crate) enum Commands {
     /// Show running `lpm dev` sessions in the macOS menu bar or the terminal.
     Sessions(network::SessionsArgs),
 
+    /// Manage persistent, project-aware scheduled cron jobs.
+    Cron(Box<cron::CronArgs>),
+
     /// Manage LPM hosts-file entries.
     Hosts(network::HostsArgs),
 
@@ -652,6 +656,15 @@ pub(crate) enum Commands {
     /// starts as a detached copy of this executable.
     #[command(name = "internal-sessions-menu", hide = true)]
     InternalSessionsMenu,
+
+    /// Hidden tick dispatcher invoked by the OS scheduler (`launchd`, `systemd`,
+    /// `crontab`, or Windows Task Scheduler).
+    #[command(name = "internal-cron-tick", hide = true)]
+    InternalCronTick(cron::InternalCronTickArgs),
+
+    /// Hidden detached worker spawned by `internal-cron-tick` for each due job.
+    #[command(name = "internal-cron-run", hide = true)]
+    InternalCronRun(cron::InternalCronRunArgs),
 
     /// Hidden release-workflow gate: verifies a signed `SHA256SUMS.txt`
     /// from local files with the exact policy `lpm self-update` enforces.

@@ -1,4 +1,4 @@
-mod args;
+pub(crate) mod args;
 mod dispatch;
 mod format;
 pub(crate) use format::{

@@ -1,0 +1,64 @@
+---
+source: crates/lpm-cli/tests/cron_contract.rs
+expression: normalized
+---
+{
+  "schema_version": 1,
+  "success": true,
+  "command": "cron list",
+  "count": 3,
+  "dispatcher_stalled": false,
+  "jobs": [
+    {
+      "id": "[job_id]",
+      "name": "sync-b",
+      "scope": "project",
+      "project_root": "[project_root]",
+      "in_current_project": true,
+      "schedule": "@hourly",
+      "schedule_description": "Every hour",
+      "timezone": null,
+      "target_kind": "exec",
+      "target_summary": "echo hello-b",
+      "enabled": true,
+      "state": "active",
+      "next_run": "[next_run]",
+      "next_run_utc": "[next_run_utc]",
+      "last_run": null
+    },
+    {
+      "id": "[job_id]",
+      "name": "nightly-check",
+      "scope": "project",
+      "project_root": "[project_root]",
+      "in_current_project": false,
+      "schedule": "30 2 * * MON",
+      "schedule_description": "Every Monday at 02:30",
+      "timezone": "UTC",
+      "target_kind": "exec",
+      "target_summary": "echo hello-a",
+      "enabled": true,
+      "state": "active",
+      "next_run": "[next_run]",
+      "next_run_utc": "[next_run_utc]",
+      "last_run": null
+    },
+    {
+      "id": "[job_id]",
+      "name": "store-gc",
+      "scope": "global",
+      "project_root": null,
+      "in_current_project": false,
+      "schedule": "@weekly",
+      "schedule_description": "Every Sunday at 00:00",
+      "timezone": null,
+      "target_kind": "lpm",
+      "target_summary": "lpm cache prune",
+      "enabled": true,
+      "state": "active",
+      "next_run": "[next_run]",
+      "next_run_utc": "[next_run_utc]",
+      "last_run": null
+    }
+  ]
+}

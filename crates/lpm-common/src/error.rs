@@ -897,6 +897,11 @@ pub enum LpmError {
     )]
     Proxy(String),
 
+    /// Scheduled cron job error with a stable machine-readable code.
+    #[error("cron error: {message}")]
+    #[diagnostic(code(lpm::cron))]
+    Cron { code: &'static str, message: String },
+
     /// The relay refused a tunnel because the account can't run one, such
     /// as a plan without tunnels. Retrying doesn't help until the account changes.
     #[error("tunnel unavailable: {message} ({code})")]
@@ -1898,6 +1903,7 @@ impl LpmError {
             LpmError::Sandbox(_) => "sandbox",
             LpmError::Tunnel(_) => "tunnel",
             LpmError::Proxy(_) => "proxy",
+            LpmError::Cron { code, .. } => code,
             LpmError::TunnelAccess { .. } => "tunnel_access",
             LpmError::TunnelDomain { .. } => "tunnel_domain",
             LpmError::Store(_) => "store",

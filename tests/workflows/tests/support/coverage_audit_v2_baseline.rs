@@ -4006,6 +4006,29 @@ pub const SURFACES_V2: &[SurfaceV2] = &[
         scenarios_by_file: &[("tests/workflows/tests/sessions.rs", 1)],
         last_audited_at: "2026-12-15",
     },
+    // ── id 186: lpm cron ──
+    SurfaceV2 {
+        id: 186,
+        scenarios: 9,
+        failure_modes_tested: &[
+            "add, list, show, update, pause, resume, run, logs, next, repair, and remove JSON envelopes match snapshots",
+            "mutating cron commands refuse execution inside a lifecycle script child",
+            "vault-backed env profiles refuse non-interactive JSON or piped confirmation",
+            "invalid cron expressions fail with cron.schedule_invalid",
+            "missing project folders mark jobs orphaned and prevent execution",
+            "default redacted logs mask secret values across stdout and stderr",
+            "overlap replace terminates the running job tree and records status replaced",
+            "timeout terminates the child process tree and records status timed_out",
+            "doctor --all surfaces cron scheduler and registry diagnostics",
+        ],
+        failure_modes_known: &[
+            "live OS scheduler wake delivery (launchd, systemd, crontab, Task Scheduler) is verified in platform gates rather than unit tests",
+            "interactive Vault TTY confirmation prompt requires a controlling terminal",
+        ],
+        json_contract_depth: JsonContractDepth::InstaSnapshot,
+        scenarios_by_file: &[("crates/lpm-cli/tests/cron_contract.rs", 9)],
+        last_audited_at: "2026-12-16",
+    },
 ];
 
 // ─── Cross-command flow inventory ─────────────────────────────────────
