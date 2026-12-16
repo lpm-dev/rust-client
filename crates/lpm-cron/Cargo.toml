@@ -1,0 +1,28 @@
+[package]
+name = "lpm-cron"
+description = "Cron schedule parser, timezone evaluator, wake-hint compiler, registry, and run history for lpm cron"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lpm-common = { workspace = true }
+jiff = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+fd-lock = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+proptest = { workspace = true }
+
+[lints]
+workspace = true

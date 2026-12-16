@@ -19,6 +19,7 @@ members = [
     "crates/lpm-sandbox",
     "crates/lpm-runner",
     "crates/lpm-sessions",
+    "crates/lpm-cron",
     "crates/lpm-runtime",
     "crates/lpm-task",
     "crates/lpm-plugin",
@@ -81,6 +82,7 @@ lpm-skill = { path = "crates/lpm-skill" }
 lpm-sandbox = { path = "crates/lpm-sandbox" }
 lpm-runner = { path = "crates/lpm-runner" }
 lpm-sessions = { path = "crates/lpm-sessions" }
+lpm-cron = { path = "crates/lpm-cron" }
 lpm-runtime = { path = "crates/lpm-runtime" }
 lpm-task = { path = "crates/lpm-task" }
 lpm-plugin = { path = "crates/lpm-plugin" }
@@ -221,6 +223,7 @@ signal-hook = "0.4"
 parking_lot = "0.13"
 dashmap = "6"
 time = { version = "0.3", features = ["parsing"] }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tz-fat", "tzdb-bundle-platform", "tzdb-zoneinfo", "tzdb-concatenated", "perf-inline"] }
 crc32fast = "1.4"
 hex = "0.4"
 subtle = "2"
@@ -305,6 +308,9 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.lpm-cert]
+opt-level = "z"
+
+[profile.release.package.lpm-cron]
 opt-level = "z"
 
 [profile.release.package.lpm-dashboard]
