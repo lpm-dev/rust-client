@@ -102,6 +102,7 @@ pub async fn run(
     format: SbomFormat,
     output: Option<&Path>,
     registry: bool,
+    query: Option<&crate::commands::query::QuerySelector>,
 ) -> Result<(), LpmError> {
     let start = Instant::now();
     install_ui::phase_line(crate::install_ui::terminal_line!(
@@ -118,6 +119,23 @@ pub async fn run(
     if selected.importer != "." {
         selected_dir.push(&selected.importer);
     }
+    let query_match_set = match query {
+        Some(selector) => {
+            let evaluation = crate::commands::query::evaluate_project_query_with_inventory(
+                client,
+                &selected_dir,
+                selector,
+                crate::commands::query::QueryEvalOptions {
+                    keep_omitted_rows: true,
+                    populate_lpm_dependencies: false,
+                },
+            )
+            .await?;
+            evaluation.match_set.require_decided()?;
+            Some(evaluation.match_set)
+        }
+        None => None,
+    };
     let root_json = read_json_file(&selected_dir.join("package.json"))?;
     let document = build_document(
         client,
@@ -126,6 +144,7 @@ pub async fn run(
         selected.lockfile,
         format,
         registry,
+        query_match_set.as_ref(),
     )
     .await?;
     print_sbom_summary(project_dir, &document, format, output);
@@ -211,6 +230,7 @@ async fn build_document(
     mut lockfile: Lockfile,
     format: SbomFormat,
     registry: bool,
+    query_filter: Option<&crate::commands::query::QueryMatchSet>,
 ) -> Result<SbomDocument, LpmError> {
     let root_name = root_json
         .get("name")
@@ -231,31 +251,96 @@ async fn build_document(
         .unwrap_or("0.0.0")
         .to_string();
     let root_metadata = extract_manifest_metadata(&root_json);
-    let patch_metadata = read_patch_metadata(&lockfile);
     let generated_at = lpm_common::Timestamp::now().to_rfc3339_seconds();
 
-    let (local_metadata, roots, adjacency) = {
+    if query_filter.is_some_and(|set| set.matched.is_empty()) {
+        return Ok(SbomDocument {
+            root_name,
+            root_version,
+            root_metadata,
+            root_dependency_indices: Vec::new(),
+            components: Vec::new(),
+            dependencies: Vec::new(),
+            generated_at,
+        });
+    }
+
+    let patch_metadata = read_patch_metadata(&lockfile);
+
+    let (local_metadata, roots, adjacency, component_scopes) = {
         let initial_indexes = PackageIndexes::new(&lockfile.packages);
         let initial_roots = selected_roots(&root_json, &lockfile, &initial_indexes);
         let initial_adjacency = package_adjacency(&lockfile.packages, &initial_indexes);
-        let local_metadata = read_installed_manifest_metadata_with_graph(
-            project_dir,
-            &lockfile,
-            &initial_indexes,
-            &initial_roots,
-            &initial_adjacency,
-        )?;
+        let local_metadata = match query_filter {
+            Some(match_set) => {
+                let include = |package: &LockedPackage| match_set.matches_locked_package(package);
+                crate::commands::manifest_metadata::read_installed_manifest_metadata_with_graph_filtered(
+                    project_dir,
+                    &lockfile,
+                    &initial_indexes,
+                    &initial_roots,
+                    &initial_adjacency,
+                    Some(&include),
+                )?
+            }
+            None => read_installed_manifest_metadata_with_graph(
+                project_dir,
+                &lockfile,
+                &initial_indexes,
+                &initial_roots,
+                &initial_adjacency,
+            )?,
+        };
         drop(initial_indexes);
-        if local_metadata.has_platform_skipped() {
+        // Remove platform-skipped packages before computing scopes so behavior
+        // matches unfiltered SBOM generation, then compute scopes on the
+        // remaining full graph before `--query` pruning.
+        let (pre_query_roots, pre_query_adjacency) = if local_metadata.has_platform_skipped() {
             lockfile
                 .packages
                 .retain(|package| !local_metadata.is_platform_skipped(package));
             let indexes = PackageIndexes::new(&lockfile.packages);
             let roots = selected_roots(&root_json, &lockfile, &indexes);
             let adjacency = package_adjacency(&lockfile.packages, &indexes);
-            (local_metadata, roots, adjacency)
+            (roots, adjacency)
         } else {
-            (local_metadata, initial_roots, initial_adjacency)
+            (initial_roots, initial_adjacency)
+        };
+        let full_scopes =
+            package_scopes_from_graph(&lockfile, &pre_query_roots, &pre_query_adjacency);
+        if let Some(match_set) = query_filter {
+            let mut old_to_retained: Vec<Option<usize>> = vec![None; lockfile.packages.len()];
+            let mut retained_scopes =
+                Vec::with_capacity(match_set.matched.len().min(lockfile.packages.len()));
+            let mut old_idx = 0usize;
+            lockfile.packages.retain(|package| {
+                let keep = match_set.matches_locked_package(package);
+                if keep {
+                    old_to_retained[old_idx] = Some(retained_scopes.len());
+                    retained_scopes.push(full_scopes[old_idx]);
+                }
+                old_idx += 1;
+                keep
+            });
+            // Remap the pre-filter root indices rather than re-running
+            // `selected_roots` on the pruned lockfile, so legacy fallback never
+            // promotes a surviving transitive version to a direct root.
+            let roots: Vec<_> = pre_query_roots
+                .into_iter()
+                .filter_map(|(name, idx, scope)| {
+                    old_to_retained[idx].map(|new_idx| (name, new_idx, scope))
+                })
+                .collect();
+            let indexes = PackageIndexes::new(&lockfile.packages);
+            let adjacency = package_adjacency(&lockfile.packages, &indexes);
+            (local_metadata, roots, adjacency, retained_scopes)
+        } else {
+            (
+                local_metadata,
+                pre_query_roots,
+                pre_query_adjacency,
+                full_scopes,
+            )
         }
     };
 
@@ -283,7 +368,6 @@ async fn build_document(
         }
     }
 
-    let component_scopes = package_scopes_from_graph(&lockfile, &roots, &adjacency);
     let mut indexed_components = Vec::with_capacity(lockfile.packages.len());
     let mut spdx_iter = spdx_ids.into_iter();
     let need_artifact_key = !registry_metadata.is_empty() || !provenance_metadata.is_empty();

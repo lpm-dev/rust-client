@@ -71,10 +71,12 @@ struct PolicySummary {
     denied_count: usize,
 }
 
-pub fn run(
+pub async fn run(
+    client: &lpm_registry::RegistryClient,
     project_dir: &Path,
     fail_on: &[LicenseFailOn],
     deny: &[String],
+    query: Option<&crate::commands::query::QuerySelector>,
     json_output: bool,
 ) -> Result<(), LpmError> {
     let selected = Lockfile::read_project_view_with_path(project_dir).map_err(|e| {
@@ -86,8 +88,32 @@ pub fn run(
     if selected.importer != "." {
         selected_dir.push(&selected.importer);
     }
+    let query_match_set = match query {
+        Some(selector) => {
+            let evaluation = crate::commands::query::evaluate_project_query_with_inventory(
+                client,
+                &selected_dir,
+                selector,
+                crate::commands::query::QueryEvalOptions {
+                    keep_omitted_rows: true,
+                    populate_lpm_dependencies: false,
+                },
+            )
+            .await?;
+            evaluation.match_set.require_decided()?;
+            Some(evaluation.match_set)
+        }
+        None => None,
+    };
     let root_json = read_json_file(&selected_dir.join("package.json"))?;
-    let inventory = build_inventory(&selected_dir, root_json, &selected.lockfile, fail_on, deny)?;
+    let inventory = build_inventory(
+        &selected_dir,
+        root_json,
+        &selected.lockfile,
+        fail_on,
+        deny,
+        query_match_set.as_ref(),
+    )?;
     let summary = policy_summary(&inventory);
 
     if json_output {
@@ -109,6 +135,7 @@ fn build_inventory(
     lockfile: &Lockfile,
     fail_on: &[LicenseFailOn],
     deny: &[String],
+    query_filter: Option<&crate::commands::query::QueryMatchSet>,
 ) -> Result<LicenseInventory, LpmError> {
     let root_metadata = extract_manifest_metadata(&root_json);
     let root = RootLicense {
@@ -125,27 +152,54 @@ fn build_inventory(
         copyleft: licenses_are_copyleft(&root_metadata.licenses),
     };
 
+    let denied_policy = normalize_policy_values(deny);
+    let fail_on_policy = fail_on.iter().copied().collect::<BTreeSet<_>>();
+    if query_filter.is_some_and(|set| set.matched.is_empty()) {
+        return Ok(LicenseInventory {
+            root,
+            packages: Vec::new(),
+            denied_policy,
+            fail_on_policy,
+        });
+    }
+
     let indexes = PackageIndexes::new(&lockfile.packages);
     let roots = selected_roots(&root_json, lockfile, &indexes);
     let adjacency = package_adjacency(&lockfile.packages, &indexes);
-    let local_metadata = read_installed_manifest_metadata_with_graph(
-        project_dir,
-        lockfile,
-        &indexes,
-        &roots,
-        &adjacency,
-    )?;
+    let local_metadata = match query_filter {
+        Some(match_set) => {
+            let include = |package: &LockedPackage| match_set.matches_locked_package(package);
+            crate::commands::manifest_metadata::read_installed_manifest_metadata_with_graph_filtered(
+                project_dir,
+                lockfile,
+                &indexes,
+                &roots,
+                &adjacency,
+                Some(&include),
+            )?
+        }
+        None => read_installed_manifest_metadata_with_graph(
+            project_dir,
+            lockfile,
+            &indexes,
+            &roots,
+            &adjacency,
+        )?,
+    };
     let scopes = package_scopes_from_graph(lockfile, &roots, &adjacency);
-    let denied_policy = normalize_policy_values(deny);
     let denied_lookup: BTreeSet<String> = denied_policy
         .iter()
         .map(|value| normalize_license(value))
         .collect();
-    let fail_on_policy = fail_on.iter().copied().collect::<BTreeSet<_>>();
 
-    let mut packages = Vec::with_capacity(lockfile.packages.len());
+    let mut packages = Vec::with_capacity(query_filter.map_or(lockfile.packages.len(), |set| {
+        set.matched.len().min(lockfile.packages.len())
+    }));
     for (index, package) in lockfile.packages.iter().enumerate() {
         if local_metadata.is_platform_skipped(package) {
+            continue;
+        }
+        if query_filter.is_some_and(|set| !set.matches_locked_package(package)) {
             continue;
         }
         packages.push(package_license(

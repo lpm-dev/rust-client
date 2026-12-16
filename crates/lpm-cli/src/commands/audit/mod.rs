@@ -183,9 +183,38 @@ pub async fn run(
     json_output: bool,
     level: Option<AuditLevel>,
     fail_on: Option<FailPolicy>,
+    query: Option<&crate::commands::query::QuerySelector>,
 ) -> Result<(), LpmError> {
     let store_version = lpm_store::StoreVersion::from_env();
     let fail_policy = fail_on.unwrap_or(FailPolicy::All);
+
+    let (query_match_set, preloaded_audit) = match query {
+        Some(selector) => {
+            let evaluation = crate::commands::query::evaluate_project_query_with_inventory(
+                client,
+                project_dir,
+                selector,
+                crate::commands::query::QueryEvalOptions {
+                    keep_omitted_rows: true,
+                    populate_lpm_dependencies: true,
+                },
+            )
+            .await?;
+            evaluation.match_set.require_decided()?;
+            // Reuse the discovered inventory (and any already-loaded behavioral
+            // analyses) unless `:workspace-root` appended extra workspace rows
+            // outside the current project's audit scope.
+            let preloaded = (!selector.uses_workspace_root()
+                || evaluation.match_set.matched.is_empty())
+            .then_some(scan::PreloadedAuditInput {
+                inventory: evaluation.inventory,
+                matched_indices: evaluation.matched_indices,
+                analysis_loaded: evaluation.analysis_loaded,
+            });
+            (Some(evaluation.match_set), preloaded)
+        }
+        None => (None, None),
+    };
 
     let scan::AuditScan {
         discovery,
@@ -195,18 +224,25 @@ pub async fn run(
         osv_vulnerabilities: osv_vulns,
         osv_degraded_reason,
         checked_lpm,
-    } = scan::run_scan(
+    } = scan::run_scan_with_preloaded(
         scan::RegistryAccess::Project(client),
         project_dir,
         store_version,
         json_output,
         level,
+        query_match_set.as_ref(),
+        preloaded_audit,
     )
     .await?;
 
     if discovery.packages.is_empty() {
         if json_output {
             print_json_report(&[], &[], None, &discovery, 0, &behavioral_results);
+        } else if let Some(match_set) = query_match_set.as_ref() {
+            install_ui::warn_untrusted(&format!(
+                "No packages matched selector `{}`.",
+                lpm_common::sanitize_terminal_inline(&match_set.selector)
+            ));
         } else {
             install_ui::warn("No packages found to audit");
         }

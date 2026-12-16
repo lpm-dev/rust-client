@@ -97,10 +97,12 @@ pub fn compute_effective_blocked_set<'a>(
 ///
 /// `list`: read-only listing of the blocked set. Mutually exclusive with
 /// `yes`. Cannot be combined with `package`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     registry: &lpm_registry::RegistryClient,
     project_dir: &Path,
     package: Option<&str>,
+    query: Option<&crate::commands::query::QuerySelector>,
     yes: bool,
     list: bool,
     dry_run: bool,
@@ -110,67 +112,6 @@ pub async fn run(
         !(list && (yes || package.is_some())),
         "the parser rejects `--list` with `--yes` or a package"
     );
-    // Hold the shared store lock because the approval flow reads store
-    // package dirs to inspect prior installs and diff scripts. A
-    // concurrent `lpm cache prune --apply` could remove an entry
-    // mid-walk without this gate.
-    let lpm_root = lpm_common::LpmRoot::from_env()?;
-    let store_version = lpm_store::StoreVersion::from_env();
-    let lock_path = lpm_root.store_lock();
-    lpm_common::with_shared_lock_async(
-        lock_path,
-        run_under_store_lock(RunContext {
-            registry,
-            project_dir,
-            package,
-            yes,
-            list,
-            dry_run,
-            json_output,
-            lpm_root,
-            store_version,
-        }),
-    )
-    .await
-}
-
-struct RunContext<'a> {
-    registry: &'a lpm_registry::RegistryClient,
-    project_dir: &'a Path,
-    package: Option<&'a str>,
-    yes: bool,
-    list: bool,
-    dry_run: bool,
-    json_output: bool,
-    lpm_root: lpm_common::LpmRoot,
-    store_version: lpm_store::StoreVersion,
-}
-
-async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
-    let RunContext {
-        registry,
-        project_dir,
-        package,
-        yes,
-        list,
-        dry_run,
-        json_output,
-        lpm_root,
-        store_version,
-    } = context;
-
-    // When true, the review flow runs end-to-end (card rendering,
-    // interactive prompts, diff surfaces, outcome accounting) but NO
-    // persisted state mutates —
-    // [`write_back`] short-circuits at each of its three call sites
-    // (direct-approve, `--yes`, interactive walk) and
-    // [`print_summary`] surfaces `"dry_run": true` in the JSON
-    // envelope. No-op when combined with `--list` (already
-    // read-only); the JSON envelope for `--list --dry-run` still
-    // carries the `dry_run` flag so agents can distinguish
-    // preview-of-listing from plain-listing at parse time.
-    // ── Read build-state.json ───────────────────────────────────────
-
     let pkg_json_path = project_dir.join("package.json");
     if !pkg_json_path.exists() {
         return Err(LpmError::NotFound(
@@ -187,21 +128,13 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
             ));
         }
     };
-
     build_state::normalize_blocked_packages(&mut state.blocked_packages);
-
-    // ── Load current trustedDependencies () ─────────
-    //
-    // Loading the manifest BEFORE the early-return on empty state lets
-    // the persisted state be filtered through the current trust to
-    // compute the *effective* blocked set, so an already-approved package
-    // doesn't appear in --list / --yes output.
 
     let (manifest_text, _) = lpm_common::read_text_regular_file_capped_with_metadata(
         &pkg_json_path,
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )?;
-    let mut manifest: serde_json::Value =
+    let manifest: serde_json::Value =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&manifest_text))
             .map_err(|e| LpmError::PackageJson(format!("failed to parse package.json: {e}")))?;
 
@@ -210,51 +143,112 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
             "package.json must contain a JSON object".into(),
         ));
     }
-    let mut trusted = extract_trusted_dependencies(&manifest)?;
-
-    // ── capability request + hash ────────
-    //
-    // Parse the project's per-package capability request ONCE and
-    // reuse the same `CapabilitySet` object for both:
-    //   1. Rendering the human-readable delta in the approve prompt
-    //      (so users see env vars / read mode / rlimit bumps in
-    //      concrete terms, not a bare hash).
-    //   2. Computing the `capability_hash` that gets persisted into
-    //      every binding written in this invocation.
-    //
-    // The persisted hash MUST come from the same canonical object the
-    // runtime enforces against. Re-parsing in either direction
-    // (prompt-time vs. write-time, or approve-time vs. enforce-time)
-    // would risk divergence that ships approvals the runtime never
-    // satisfies. Parsing once here and forwarding the already-computed
-    // `capability_hash` down to each write site makes the invariant
-    // visible in the code flow.
-    //
-    // The runtime uses `crate::capability::CapabilitySet::from_package_json`
-    // on the same path — as long as `package.json` is byte-stable
-    // between this invocation and the next install, the hashes
-    // match byte-for-byte. Drift in the manifest between approve
-    // and install correctly invalidates the approval via the
-    // 6c hash-equality rule.
+    let trusted = extract_trusted_dependencies(&manifest)?;
     let capability_set = crate::capability::CapabilitySet::from_project(&pkg_json_path)
         .map_err(|e| LpmError::PackageJson(format!("{e}")))?;
     let user_bound = crate::security_approval::authorized_capability_user_bound();
+    let unfiltered_effective: Vec<BlockedPackage> =
+        compute_effective_blocked_set(&state, &trusted, &capability_set, &user_bound)
+            .into_iter()
+            .cloned()
+            .collect();
+
+    let query_match_set = match query {
+        Some(selector) if !unfiltered_effective.is_empty() => {
+            let set =
+                crate::commands::query::evaluate_project_query(registry, project_dir, selector)
+                    .await?;
+            set.require_decided()?;
+            Some(set)
+        }
+        _ => None,
+    };
+    // Hold the shared store lock because the approval flow reads store
+    // package dirs to inspect prior installs and diff scripts. A
+    // concurrent `lpm cache prune --apply` could remove an entry
+    // mid-walk without this gate.
+    let lpm_root = lpm_common::LpmRoot::from_env()?;
+    let store_version = lpm_store::StoreVersion::from_env();
+    let lock_path = lpm_root.store_lock();
+    lpm_common::with_shared_lock_async(
+        lock_path,
+        run_under_store_lock(RunContext {
+            registry,
+            project_dir,
+            pkg_json_path,
+            package,
+            query_filter: query_match_set.as_ref(),
+            yes,
+            list,
+            dry_run,
+            json_output,
+            lpm_root,
+            store_version,
+            state,
+            manifest_text,
+            manifest,
+            trusted,
+            capability_set,
+            user_bound,
+            unfiltered_effective,
+        }),
+    )
+    .await
+}
+
+struct RunContext<'a> {
+    registry: &'a lpm_registry::RegistryClient,
+    project_dir: &'a Path,
+    pkg_json_path: std::path::PathBuf,
+    package: Option<&'a str>,
+    query_filter: Option<&'a crate::commands::query::QueryMatchSet>,
+    yes: bool,
+    list: bool,
+    dry_run: bool,
+    json_output: bool,
+    lpm_root: lpm_common::LpmRoot,
+    store_version: lpm_store::StoreVersion,
+    state: BuildState,
+    manifest_text: String,
+    manifest: serde_json::Value,
+    trusted: TrustedDependencies,
+    capability_set: crate::capability::CapabilitySet,
+    user_bound: crate::capability::UserBound,
+    unfiltered_effective: Vec<BlockedPackage>,
+}
+
+async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
+    let RunContext {
+        registry,
+        project_dir,
+        pkg_json_path,
+        package,
+        query_filter,
+        yes,
+        list,
+        dry_run,
+        json_output,
+        lpm_root,
+        store_version,
+        state,
+        manifest_text,
+        mut manifest,
+        mut trusted,
+        capability_set,
+        user_bound,
+        unfiltered_effective,
+    } = context;
+
     // Only persist the hash when the request actually widens —
     // baseline or tighter-than-bound requests never hit the
     // capability gate at enforcement time, so storing a hash for
-    // them would be noise in `package.json` diffs. The 6b match
-    // rule interprets `None` as "approved with no extra
-    // capabilities," which is the correct semantic for both
-    // baseline and tighter-than-bound cases.
+    // them would be noise in `package.json` diffs.
     let capability_hash: Option<String> = if capability_set.loosens_beyond(&user_bound) {
         Some(capability_set.canonical_hash())
     } else {
         None
     };
 
-    // Surface the delta once at the top of the run. Renders only
-    // when there IS a widening — baseline approvals stay quiet
-    // (no behavior change for the existing green path).
     if !json_output {
         let delta = capability_set.delta_vs_user_bound(&user_bound);
         if !delta.is_empty() {
@@ -267,32 +261,9 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
             eprintln!();
         }
     }
-    // A manifest that lists none reads as an empty array, which an approval
-    // has nothing to upgrade from.
     let initial_was_legacy =
         matches!(&trusted, TrustedDependencies::Legacy(names) if !names.is_empty());
 
-    // Re-evaluate the persisted blocked set against the current trust.
-    // The borrow returns &BlockedPackage; we materialize the underlying
-    // owned values into a Vec<BlockedPackage> so the rest of the function
-    // can move/iterate without lifetime gymnastics.
-    let effective: Vec<BlockedPackage> =
-        compute_effective_blocked_set(&state, &trusted, &capability_set, &user_bound)
-            .into_iter()
-            .cloned()
-            .collect();
-
-    // Construct an "effective state" view that the rest of the function
-    // operates on. The captured fingerprint is unchanged (it's the
-    // identity of the persisted state, not of the effective filter).
-    let effective_state = BuildState {
-        state_version: state.state_version,
-        blocked_set_fingerprint: state.blocked_set_fingerprint.clone(),
-        captured_at: state.captured_at.clone(),
-        blocked_packages: effective,
-        authentication_tag: state.authentication_tag.clone(),
-        drift_ignore_override: None,
-    };
     let baseline_index = std::cell::OnceCell::new();
     let load_baseline_index = || {
         baseline_index.get_or_init(|| {
@@ -307,6 +278,29 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
                     .as_ref(),
             )
         })
+    };
+
+    let had_unfiltered_blocked = !unfiltered_effective.is_empty();
+    let effective: Vec<BlockedPackage> = if let Some(match_set) = query_filter {
+        filter_blocked_packages_by_query(&unfiltered_effective, match_set, |id| {
+            load_baseline_index()
+                .instance_package_dir(id)
+                .map(Path::to_path_buf)
+        })?
+    } else {
+        unfiltered_effective
+    };
+
+    // Construct an "effective state" view that the rest of the function
+    // operates on. The captured fingerprint is unchanged (it's the
+    // identity of the persisted state, not of the effective filter).
+    let effective_state = BuildState {
+        state_version: state.state_version,
+        blocked_set_fingerprint: state.blocked_set_fingerprint.clone(),
+        captured_at: state.captured_at.clone(),
+        blocked_packages: effective,
+        authentication_tag: state.authentication_tag.clone(),
+        drift_ignore_override: None,
     };
 
     // Resolve the operator's provenance policy before branching. The
@@ -506,6 +500,13 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
                 "errors": [],
             });
             println!("{}", serde_json::to_string_pretty(&body).unwrap());
+        } else if let Some(match_set) = query_filter
+            && had_unfiltered_blocked
+        {
+            output::warn(&format!(
+                "No blocked packages matched selector `{}`.",
+                lpm_common::sanitize_terminal_inline(&match_set.selector)
+            ));
         } else {
             output::success(
                 "Nothing to approve. All scriptable packages are already trusted (or there are none).",
@@ -929,4 +930,124 @@ impl InteractiveChoice {
             InteractiveChoice::View | InteractiveChoice::Quit => None,
         }
     }
+}
+
+/// Filter `unfiltered_effective` blocked packages to those matched by
+/// `match_set`, verifying on-disk script hashes whenever `(name, version,
+/// integrity)` is missing integrity or shared by multiple blocked or installed
+/// instances.
+pub(super) fn filter_blocked_packages_by_query(
+    unfiltered_effective: &[BlockedPackage],
+    match_set: &crate::commands::query::QueryMatchSet,
+    resolve_instance_dir: impl Fn(lpm_common::PackageInstanceId) -> Option<std::path::PathBuf>,
+) -> Result<Vec<BlockedPackage>, LpmError> {
+    type BlockedArtifactKey<'a> = (&'a str, &'a str, Option<&'a str>);
+    struct VerifiedScriptHashes {
+        hashes: std::collections::HashSet<String>,
+        unresolved: bool,
+    }
+
+    let mut key_counts: std::collections::HashMap<BlockedArtifactKey<'_>, usize> =
+        std::collections::HashMap::with_capacity(unfiltered_effective.len());
+    for blocked in unfiltered_effective {
+        *key_counts
+            .entry((
+                blocked.name.as_str(),
+                blocked.version.as_str(),
+                blocked.integrity.as_deref(),
+            ))
+            .or_insert(0) += 1;
+    }
+
+    let mut script_hash_cache: std::collections::HashMap<std::path::PathBuf, Option<String>> =
+        std::collections::HashMap::new();
+    let mut verified_by_key: std::collections::HashMap<
+        BlockedArtifactKey<'_>,
+        VerifiedScriptHashes,
+    > = std::collections::HashMap::new();
+
+    let mut filtered = Vec::with_capacity(unfiltered_effective.len());
+    for blocked in unfiltered_effective {
+        if !match_set.matches_blocked_package(blocked) {
+            continue;
+        }
+        let key = (
+            blocked.name.as_str(),
+            blocked.version.as_str(),
+            blocked.integrity.as_deref(),
+        );
+        let collides_in_blocked = key_counts.get(&key).copied().unwrap_or(0) > 1;
+        let ambiguous_in_inventory = match_set.is_artifact_identity_ambiguous(blocked);
+        let requires_script_hash_verification =
+            collides_in_blocked || ambiguous_in_inventory || blocked.integrity.is_none();
+
+        if requires_script_hash_verification {
+            let verified = verified_by_key.entry(key).or_insert_with(|| {
+                let matched_entries = match_set.matched_entries_for_blocked(blocked);
+                let mut hashes = std::collections::HashSet::new();
+                let mut any_unresolved = false;
+                for entry in &matched_entries {
+                    // Require verified directory provenance: either the exact
+                    // virtual-store instance directory or a verified lockfile
+                    // `local_source_dir`. Never fall back to synthesized
+                    // `node_modules/<name>` paths, which can belong to a
+                    // different instance sharing the same coordinate.
+                    let pkg_dir = entry
+                        .instance_id
+                        .and_then(&resolve_instance_dir)
+                        .or_else(|| {
+                            entry
+                                .local_source_dir
+                                .as_ref()
+                                .filter(|dir| dir.is_dir())
+                                .cloned()
+                        });
+                    if let Some(dir) = pkg_dir {
+                        let hash = script_hash_cache
+                            .entry(dir)
+                            .or_insert_with_key(|path| {
+                                lpm_security::script_hash::compute_script_hash(path)
+                            })
+                            .clone();
+                        if let Some(hash) = hash {
+                            hashes.insert(hash);
+                        } else {
+                            any_unresolved = true;
+                        }
+                    } else {
+                        any_unresolved = true;
+                    }
+                }
+                VerifiedScriptHashes {
+                    hashes,
+                    unresolved: any_unresolved,
+                }
+            });
+
+            if (collides_in_blocked || ambiguous_in_inventory)
+                && (verified.unresolved || blocked.script_hash.is_none())
+            {
+                return Err(LpmError::Ambiguous(format!(
+                    "multiple installed or blocked entries exist for {}@{} with identical integrity; cannot disambiguate via `--query`, approve explicitly instead",
+                    blocked.name, blocked.version
+                )));
+            }
+            if !verified.hashes.is_empty()
+                && blocked
+                    .script_hash
+                    .as_deref()
+                    .is_none_or(|hash| !verified.hashes.contains(hash))
+            {
+                continue;
+            }
+            if blocked.integrity.is_none() && verified.hashes.is_empty() {
+                return Err(LpmError::Ambiguous(format!(
+                    "blocked package {}@{} has no integrity and its matched artifact script hash could not be verified; approve explicitly instead",
+                    blocked.name, blocked.version
+                )));
+            }
+        }
+        filtered.push(blocked.clone());
+    }
+    Ok(filtered)
 }

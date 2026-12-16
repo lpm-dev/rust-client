@@ -23,6 +23,14 @@ pub(crate) struct ProjectV2BaselineIndex {
     global_artifact_directories: std::sync::OnceLock<HashMap<String, Vec<PathBuf>>>,
 }
 
+impl ProjectV2BaselineIndex {
+    pub(crate) fn instance_package_dir(&self, id: lpm_common::PackageInstanceId) -> Option<&Path> {
+        self.by_instance
+            .get(&id)
+            .map(|baseline| baseline.package_dir.as_path())
+    }
+}
+
 pub(crate) fn build_project_v2_baseline_index(
     project_dir: &Path,
     lpm_root: &lpm_common::LpmRoot,
@@ -387,6 +395,25 @@ impl PackageInventory {
         }
     }
 
+    /// Build an inventory without acquiring the package store lock or building
+    /// a virtual-store baseline index, preserving `not_installed` flags already
+    /// known from `ScanMode::NotInstalled`.
+    pub(crate) fn from_discovery_without_store(discovery: discovery::DiscoveryResult) -> Self {
+        let count = discovery.packages.len();
+        let not_installed = discovery
+            .packages
+            .iter()
+            .map(|package| package.scan_mode == ScanMode::NotInstalled)
+            .collect();
+        Self {
+            discovery,
+            analyses: vec![None; count],
+            source_paths: vec![None; count],
+            not_installed,
+            baseline_index: None,
+        }
+    }
+
     /// Discover packages with the lockfile search stopped at `boundary`.
     pub(crate) fn discover_within(
         project_dir: &Path,
@@ -531,7 +558,7 @@ impl PackageInventory {
 
     /// Drop the packages `remove` marks, aligned with the discovered
     /// packages, with their per-package data.
-    fn remove_marked(&mut self, remove: &[bool]) {
+    pub(crate) fn remove_marked(&mut self, remove: &[bool]) {
         if !remove.contains(&true) {
             return;
         }
@@ -547,9 +574,19 @@ fn retain_unmarked<T>(values: &mut Vec<T>, remove: &[bool]) {
     values.retain(|_| !marks.next().is_some_and(|&flag| flag));
 }
 
+#[cfg(test)]
 pub(crate) fn load_behavioral_analyses(
     discovery: &DiscoveryResult,
     store_version: lpm_store::StoreVersion,
+) -> BehavioralAnalyses {
+    load_behavioral_analyses_with_lockfile(discovery, store_version, None, None)
+}
+
+pub(crate) fn load_behavioral_analyses_with_lockfile(
+    discovery: &DiscoveryResult,
+    store_version: lpm_store::StoreVersion,
+    baseline_lockfile: Option<&lpm_lockfile::Lockfile>,
+    prebuilt_index: Option<&ProjectV2BaselineIndex>,
 ) -> BehavioralAnalyses {
     let needs_store = discovery
         .packages
@@ -560,16 +597,21 @@ pub(crate) fn load_behavioral_analyses(
         .transpose()
         .ok()
         .flatten();
-    let baseline_index = lpm_root.as_ref().map(|root| {
-        build_project_v2_baseline_index(
-            &discovery.project_root,
-            root,
-            store_version,
-            discovery.lpm_lockfile.as_deref(),
-            discovery.workspace_root.as_ref(),
-        )
-    });
-    load_behavioral_analyses_with_index(discovery, lpm_root.as_ref(), baseline_index.as_ref())
+    let owned_index = if prebuilt_index.is_none() {
+        lpm_root.as_ref().map(|root| {
+            build_project_v2_baseline_index(
+                &discovery.project_root,
+                root,
+                store_version,
+                baseline_lockfile.or(discovery.lpm_lockfile.as_deref()),
+                discovery.workspace_root.as_ref(),
+            )
+        })
+    } else {
+        None
+    };
+    let effective_index = prebuilt_index.or(owned_index.as_ref());
+    load_behavioral_analyses_with_index(discovery, lpm_root.as_ref(), effective_index)
 }
 
 fn scannable_packages(discovery: &DiscoveryResult) -> Vec<(usize, &DiscoveredPackage)> {

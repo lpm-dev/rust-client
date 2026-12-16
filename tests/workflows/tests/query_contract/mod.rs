@@ -2638,3 +2638,903 @@ fn query_empty_inventory_rejects_malformed_baseline_and_unused_against_flag() {
         String::from_utf8_lossy(&unused_against.stderr)
     );
 }
+
+fn seed_prod_and_dev_lpm_project(
+    project: &TempProject,
+    prod: (&str, &str, &str, &str),
+    dev: (&str, &str, &str, &str),
+) {
+    let source = "registry+https://registry.npmjs.org";
+    let mut lockfile = lpm_lockfile::Lockfile::default();
+    lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+    let mut importer = lpm_lockfile::ImporterSnapshot::default();
+
+    for (is_dev, (name, version, js_src, license)) in [(false, prod), (true, dev)] {
+        let dir = project.path().join("node_modules").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            serde_json::json!({
+                "name": name,
+                "version": version,
+                "license": license,
+                "main": "index.js",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("index.js"), js_src).unwrap();
+
+        let integrity = integrity_for(format!("{name}@{version}:{js_src}:{license}").as_bytes());
+        let instance_id =
+            lpm_common::PackageInstanceId::derive(name, version, source, &format!("root/{name}"));
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            name: name.into(),
+            version: version.into(),
+            instance_id: Some(instance_id),
+            source: Some(source.into()),
+            integrity: Some(integrity),
+            ..Default::default()
+        });
+        lockfile.root_resolutions.insert(
+            name.into(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(instance_id),
+                package: name.into(),
+                version: version.into(),
+                source: Some(source.into()),
+            },
+        );
+        if is_dev {
+            importer
+                .dev_dependencies
+                .insert(name.into(), version.into());
+        } else {
+            importer.dependencies.insert(name.into(), version.into());
+        }
+    }
+
+    lockfile.importers.insert(".".into(), importer);
+    lockfile
+        .write_all(&project.path().join("lpm.lock"))
+        .unwrap();
+}
+
+#[test]
+fn query_check_evaluates_named_queries_from_package_json_with_json_snapshot() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "named-checks-app",
+  "version": "1.0.0",
+  "dependencies": { "prod-clean": "1.0.0" },
+  "devDependencies": { "dev-eval": "1.0.0" },
+  "lpm": {
+    "queries": {
+      "no-eval-in-prod": ":prod:eval",
+      "bounded-packages": {
+        "selector": "*",
+        "expect": "<=2",
+        "fromLockfile": true
+      },
+      "no-eval-anywhere": {
+        "selector": ":eval",
+        "expect": "0",
+        "message": "No dependency may call eval()"
+      }
+    }
+  }
+}"#,
+    );
+    seed_prod_and_dev_lpm_project(
+        &project,
+        ("prod-clean", "1.0.0", SRC_CLEAN, "MIT"),
+        ("dev-eval", "1.0.0", SRC_EVAL, "MIT"),
+    );
+
+    // Running all checks: 2 pass, 1 fails -> exit code 1 + standard JSON envelope.
+    let all_out = lpm(&project)
+        .args(["--json", "query", "--check"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        all_out.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&all_out.stdout),
+        String::from_utf8_lossy(&all_out.stderr)
+    );
+    let all_json: serde_json::Value = serde_json::from_slice(&all_out.stdout).unwrap();
+    insta::assert_json_snapshot!(all_json, @r###"
+    {
+      "success": false,
+      "passed": 2,
+      "failed": 1,
+      "checks": [
+        {
+          "name": "bounded-packages",
+          "selector": "*",
+          "expect": "<=2",
+          "passed": true,
+          "count": 2,
+          "undecided": 0
+        },
+        {
+          "name": "no-eval-anywhere",
+          "selector": ":eval",
+          "expect": "0",
+          "passed": false,
+          "count": 1,
+          "undecided": 0,
+          "message": "No dependency may call eval()"
+        },
+        {
+          "name": "no-eval-in-prod",
+          "selector": ":prod:eval",
+          "expect": "0",
+          "passed": true,
+          "count": 0,
+          "undecided": 0
+        }
+      ],
+      "error_code": "check_failed"
+    }
+    "###);
+
+    // Running a single passing named check succeeds with exit 0.
+    let single_out = lpm(&project)
+        .args(["--json", "query", "--check", "no-eval-in-prod"])
+        .output()
+        .unwrap();
+    assert!(
+        single_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&single_out.stdout),
+        String::from_utf8_lossy(&single_out.stderr)
+    );
+    let single_json: serde_json::Value = serde_json::from_slice(&single_out.stdout).unwrap();
+    insta::assert_json_snapshot!(single_json, @r###"
+    {
+      "success": true,
+      "passed": 1,
+      "failed": 0,
+      "checks": [
+        {
+          "name": "no-eval-in-prod",
+          "selector": ":prod:eval",
+          "expect": "0",
+          "passed": true,
+          "count": 0,
+          "undecided": 0
+        }
+      ]
+    }
+    "###);
+
+    // Unknown check name fails cleanly.
+    let missing_out = lpm(&project)
+        .args(["--json", "query", "--check", "does-not-exist"])
+        .output()
+        .unwrap();
+    assert!(!missing_out.status.success());
+}
+
+#[test]
+fn doctor_all_surfaces_named_query_checks_while_fast_mode_skips_them() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "doctor-checks-app",
+  "version": "1.0.0",
+  "dependencies": { "prod-clean": "1.0.0" },
+  "devDependencies": { "dev-eval": "1.0.0" },
+  "lpm": {
+    "queries": {
+      "no-eval-anywhere": ":eval"
+    }
+  }
+}"#,
+    );
+    seed_prod_and_dev_lpm_project(
+        &project,
+        ("prod-clean", "1.0.0", SRC_CLEAN, "MIT"),
+        ("dev-eval", "1.0.0", SRC_EVAL, "MIT"),
+    );
+
+    // Fast mode (`lpm doctor --json`) must NOT emit Extended-tier named query checks.
+    let fast_out = lpm(&project).args(["doctor", "--json"]).output().unwrap();
+    let fast_json: serde_json::Value = serde_json::from_slice(&fast_out.stdout).unwrap();
+    let fast_codes: Vec<&str> = fast_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["code"].as_str())
+        .collect();
+    assert!(
+        !fast_codes
+            .iter()
+            .any(|c| c.starts_with("named_query_checks_")),
+        "fast doctor must not leak Extended named_query_checks_*: {fast_codes:?}"
+    );
+
+    // Extended mode (`lpm doctor --all --json`) surfaces `named_query_checks_failed`.
+    let all_fail = lpm(&project)
+        .args(["doctor", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(!all_fail.status.success());
+    let fail_json: serde_json::Value = serde_json::from_slice(&all_fail.stdout).unwrap();
+    let fail_check = fail_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == "named_query_checks_failed")
+        .expect("doctor --all must report named_query_checks_failed");
+    assert_eq!(fail_check["passed"], false);
+    assert!(
+        fail_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("no-eval-anywhere")
+    );
+
+    // Switch rule to `:prod:eval` (passes) -> `named_query_checks_pass`.
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{
+  "name": "doctor-checks-app",
+  "version": "1.0.0",
+  "dependencies": { "prod-clean": "1.0.0" },
+  "devDependencies": { "dev-eval": "1.0.0" },
+  "lpm": {
+    "queries": {
+      "no-eval-in-prod": ":prod:eval"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let all_pass = lpm(&project)
+        .args(["doctor", "--all", "--json"])
+        .output()
+        .unwrap();
+    let pass_json: serde_json::Value = serde_json::from_slice(&all_pass.stdout).unwrap();
+    let pass_check = pass_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == "named_query_checks_pass")
+        .expect("doctor --all must report named_query_checks_pass");
+    assert_eq!(pass_check["passed"], true);
+}
+
+#[test]
+fn cross_command_query_filters_graph_licenses_sbom_and_audit() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "reuse-app",
+  "version": "1.0.0",
+  "dependencies": { "prod-clean": "1.0.0" },
+  "devDependencies": { "dev-gpl": "1.0.0" }
+}"#,
+    );
+    seed_prod_and_dev_lpm_project(
+        &project,
+        ("prod-clean", "1.0.0", SRC_CLEAN, "MIT"),
+        ("dev-gpl", "1.0.0", SRC_EVAL, "GPL-3.0-only"),
+    );
+
+    // 1. `lpm graph --query ":prod" --json` keeps `prod-clean` and excludes `dev-gpl`.
+    let graph_out = lpm(&project)
+        .args(["graph", "--query", ":prod", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        graph_out.status.success(),
+        "graph --query failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&graph_out.stdout),
+        String::from_utf8_lossy(&graph_out.stderr)
+    );
+    let graph_json: serde_json::Value = serde_json::from_slice(&graph_out.stdout).unwrap();
+    let graph_node_names: Vec<&str> = graph_json["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["name"].as_str())
+        .collect();
+    assert!(
+        graph_node_names.contains(&"prod-clean"),
+        "expected prod-clean in graph: {graph_node_names:?}"
+    );
+    assert!(
+        !graph_node_names.contains(&"dev-gpl"),
+        "dev-gpl should be excluded from :prod graph: {graph_node_names:?}"
+    );
+
+    // 2. `lpm licenses --query ":prod" --fail-on copyleft --json` passes (excludes GPL dev dep),
+    //    whereas unfiltered `lpm licenses --fail-on copyleft --json` fails.
+    let lic_unfiltered = lpm(&project)
+        .args(["licenses", "--fail-on", "copyleft", "--json"])
+        .output()
+        .unwrap();
+    assert!(!lic_unfiltered.status.success());
+
+    let lic_filtered = lpm(&project)
+        .args([
+            "licenses",
+            "--query",
+            ":prod",
+            "--fail-on",
+            "copyleft",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        lic_filtered.status.success(),
+        "licenses --query :prod failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&lic_filtered.stdout),
+        String::from_utf8_lossy(&lic_filtered.stderr)
+    );
+    let lic_json: serde_json::Value = serde_json::from_slice(&lic_filtered.stdout).unwrap();
+    assert_eq!(lic_json["count"], 1);
+    assert_eq!(lic_json["packages"][0]["name"], "prod-clean");
+
+    // 3. `lpm sbom --query ":prod"` emits only `prod-clean`.
+    let sbom_out = lpm(&project)
+        .args(["sbom", "--query", ":prod"])
+        .output()
+        .unwrap();
+    assert!(
+        sbom_out.status.success(),
+        "sbom --query failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&sbom_out.stdout),
+        String::from_utf8_lossy(&sbom_out.stderr)
+    );
+    let sbom_json: serde_json::Value = serde_json::from_slice(&sbom_out.stdout).unwrap();
+    let sbom_names: Vec<&str> = sbom_json["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(sbom_names, vec!["prod-clean"]);
+
+    // 4. `lpm audit --query ":prod" --fail-on behavior --json` audits only `prod-clean`
+    //    (and excludes `dev-gpl`'s eval() behavioral finding).
+    let audit_out = lpm(&project)
+        .args([
+            "audit",
+            "--query",
+            ":prod",
+            "--fail-on",
+            "behavior",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let audit_json: serde_json::Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    assert_eq!(audit_json["scanned"], 1, "{audit_json}");
+    assert_eq!(audit_json["counts"]["critical"], 0, "{audit_json}");
+    assert_eq!(audit_json["counts"]["high"], 0, "{audit_json}");
+    let audited_names: Vec<&str> = audit_json["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(audited_names, vec!["prod-clean"]);
+
+    // 5. `lpm audit --query "#no-such-pkg"` in text mode warns with the selector
+    //    instead of printing a generic "No packages found to audit" message.
+    let audit_zero = lpm(&project)
+        .args(["audit", "--query", "#no-such-pkg"])
+        .output()
+        .unwrap();
+    assert!(audit_zero.status.success());
+    let audit_zero_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&audit_zero.stdout),
+        String::from_utf8_lossy(&audit_zero.stderr)
+    );
+    assert!(
+        audit_zero_text.contains("No packages matched selector `#no-such-pkg`"),
+        "expected query-specific empty audit warning, got:\n{audit_zero_text}"
+    );
+}
+
+#[tokio::test]
+async fn rebuild_and_approve_scripts_query_intersect_candidates_and_pin_exact_bindings() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+    use support::lpm_with_registry;
+    use support::mock_registry::MockRegistry;
+
+    fn make_scripted_tgz(name: &str, version: &str) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let pkg = serde_json::json!({
+            "name": name,
+            "version": version,
+            "main": "index.js",
+            "scripts": { "postinstall": "tsc" }
+        });
+        let pkg_bytes = serde_json::to_vec(&pkg).unwrap();
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_path("package/package.json").unwrap();
+        hdr.set_size(pkg_bytes.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        builder.append(&hdr, &pkg_bytes[..]).unwrap();
+
+        let idx = b"module.exports = {};";
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_path("package/index.js").unwrap();
+        hdr.set_size(idx.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        builder.append(&hdr, &idx[..]).unwrap();
+
+        let raw = builder.into_inner().unwrap();
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&raw).unwrap();
+        gz.finish().unwrap()
+    }
+
+    let mock = MockRegistry::start().await;
+    let prod_tgz = make_scripted_tgz("prod-script", "1.0.0");
+    let dev_tgz = make_scripted_tgz("dev-script", "1.0.0");
+    mock.with_package("prod-script", "1.0.0", &prod_tgz).await;
+    mock.with_package("dev-script", "1.0.0", &dev_tgz).await;
+    mock.with_batch_metadata(vec![
+        serde_json::json!({
+            "name": "prod-script",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "prod-script",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": format!("{}/tarballs/prod-script/-/prod-script-1.0.0.tgz", mock.url()),
+                        "integrity": "sha512-placeholder"
+                    },
+                    "scripts": { "postinstall": "tsc" },
+                    "dependencies": {}
+                }
+            },
+            "time": { "1.0.0": "2025-01-01T00:00:00.000Z" }
+        }),
+        serde_json::json!({
+            "name": "dev-script",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "dev-script",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": format!("{}/tarballs/dev-script/-/dev-script-1.0.0.tgz", mock.url()),
+                        "integrity": "sha512-placeholder"
+                    },
+                    "scripts": { "postinstall": "tsc" },
+                    "dependencies": {}
+                }
+            },
+            "time": { "1.0.0": "2025-01-01T00:00:00.000Z" }
+        }),
+    ])
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "script-query-app",
+  "version": "1.0.0",
+  "dependencies": { "prod-script": "1.0.0" },
+  "devDependencies": { "dev-script": "1.0.0" }
+}"#,
+    );
+
+    let install_out = lpm_with_registry(&project, &mock.url())
+        .args(["install"])
+        .output()
+        .unwrap();
+    assert!(
+        install_out.status.success(),
+        "install failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install_out.stdout),
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+
+    // 1. `lpm approve-scripts --query ":prod" --list --json` lists only `prod-script`.
+    let list_out = lpm_with_registry(&project, &mock.url())
+        .args(["approve-scripts", "--query", ":prod", "--list", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "approve-scripts --query --list failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&list_out.stdout),
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json["blocked_count"], 1);
+    assert_eq!(list_json["blocked"][0]["name"], "prod-script");
+
+    // 2. `--yes --dry-run` previews approving only `prod-script` without modifying package.json.
+    let before_pkg = std::fs::read_to_string(project.path().join("package.json")).unwrap();
+    let dry_out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "approve-scripts",
+            "--query",
+            ":prod",
+            "--yes",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "approve-scripts --query --yes --dry-run failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dry_out.stdout),
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["approved_count"], 1);
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("package.json")).unwrap(),
+        before_pkg
+    );
+
+    // 3. `--yes` without a security unlock must stay gated by the security floor.
+    let approve_out = lpm_with_registry(&project, &mock.url())
+        .args(["approve-scripts", "--query", ":prod", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(!approve_out.status.success());
+    let approve_json: serde_json::Value = serde_json::from_slice(&approve_out.stdout).unwrap();
+    assert_eq!(approve_json["error_code"], "security_approval_required");
+
+    // 4. `lpm rebuild --query ":prod" --dry-run --json` narrows the untrusted-execution
+    //    security-floor gate specifically to `prod-script` (excluding `dev-script`).
+    let rebuild_prod = lpm_with_registry(&project, &mock.url())
+        .args(["rebuild", "--query", ":prod", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(!rebuild_prod.status.success());
+    let rebuild_prod_json: serde_json::Value =
+        serde_json::from_slice(&rebuild_prod.stdout).unwrap();
+    assert_eq!(
+        rebuild_prod_json["error_code"],
+        "security_approval_required"
+    );
+    let suggested = rebuild_prod_json["error"]["suggested_command"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        suggested.contains("--package prod-script") && !suggested.contains("dev-script"),
+        "rebuild --query :prod must target only prod-script: {rebuild_prod_json}"
+    );
+
+    // 5. `lpm rebuild --query ":dev" --dry-run --json` targets only `dev-script`.
+    let rebuild_dev = lpm_with_registry(&project, &mock.url())
+        .args(["rebuild", "--query", ":dev", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(!rebuild_dev.status.success());
+    let dev_json: serde_json::Value = serde_json::from_slice(&rebuild_dev.stdout).unwrap();
+    assert_eq!(dev_json["error_code"], "security_approval_required");
+    let dev_suggested = dev_json["error"]["suggested_command"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        dev_suggested.contains("--package dev-script") && !dev_suggested.contains("prod-script"),
+        "rebuild --query :dev must target only dev-script: {dev_json}"
+    );
+
+    // 6. Zero-match `--query` on approve-scripts and rebuild emits query-specific
+    //    messages instead of misleading global "already trusted" / "already built" text.
+    let approve_zero = lpm_with_registry(&project, &mock.url())
+        .args(["approve-scripts", "--query", "#no-such-pkg", "--list"])
+        .output()
+        .unwrap();
+    assert!(approve_zero.status.success());
+    let approve_zero_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&approve_zero.stdout),
+        String::from_utf8_lossy(&approve_zero.stderr)
+    );
+    assert!(
+        approve_zero_out.contains("No blocked packages matched selector `#no-such-pkg`"),
+        "expected query-specific empty message, got:\n{approve_zero_out}"
+    );
+    assert!(
+        !approve_zero_out.contains("already trusted"),
+        "zero-match query must not claim all packages are already trusted:\n{approve_zero_out}"
+    );
+
+    let rebuild_zero = lpm_with_registry(&project, &mock.url())
+        .args(["rebuild", "--query", "#no-such-pkg", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(rebuild_zero.status.success());
+    let rebuild_zero_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&rebuild_zero.stdout),
+        String::from_utf8_lossy(&rebuild_zero.stderr)
+    );
+    assert!(
+        rebuild_zero_out
+            .contains("No packages with lifecycle scripts matched selector `#no-such-pkg`"),
+        "expected query-specific rebuild empty message, got:\n{rebuild_zero_out}"
+    );
+    assert!(
+        !rebuild_zero_out.contains("already built"),
+        "zero-match query must not claim all packages are already built:\n{rebuild_zero_out}"
+    );
+
+    // 7. `lpm rebuild --query ":prod" --dry-run --json` with `lpm.scripts.denyAll: true`
+    //    preserves denial (`denied_all: true`) and skips script execution.
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{
+  "name": "script-query-app",
+  "version": "1.0.0",
+  "dependencies": { "prod-script": "1.0.0" },
+  "devDependencies": { "dev-script": "1.0.0" },
+  "lpm": { "scripts": { "denyAll": true } }
+}"#,
+    )
+    .unwrap();
+    let rebuild_denied = lpm_with_registry(&project, &mock.url())
+        .args(["rebuild", "--query", ":prod", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        rebuild_denied.status.success(),
+        "rebuild --query with denyAll failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&rebuild_denied.stdout),
+        String::from_utf8_lossy(&rebuild_denied.stderr)
+    );
+    let denied_json: serde_json::Value = serde_json::from_slice(&rebuild_denied.stdout).unwrap();
+    assert_eq!(denied_json["denied_all"], true, "{denied_json}");
+}
+
+#[test]
+fn doctor_all_fails_on_malformed_diff_query_rule_instead_of_skipping_it() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "bad-diff-doctor-app",
+  "version": "1.0.0",
+  "dependencies": { "clean-pkg": "1.0.0" },
+  "lpm": {
+    "queries": {
+      "broken-diff": {
+        "selector": ":added",
+        "expect": "not-a-valid-expect"
+      }
+    }
+  }
+}"#,
+    );
+    seed_locked_pkg_with_source(
+        &project,
+        "clean-pkg",
+        "1.0.0",
+        "module.exports = 1;\n",
+        Some("MIT"),
+    );
+
+    let out = lpm(&project)
+        .args(["doctor", "--all", "--json"])
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let checks = json["checks"].as_array().unwrap();
+    let failed_check = checks
+        .iter()
+        .find(|c| c["code"] == "named_query_checks_failed");
+    assert!(
+        failed_check.is_some(),
+        "malformed diff rule must fail in doctor --all, got: {checks:?}"
+    );
+}
+
+#[test]
+fn query_check_runs_from_subdirectory_by_resolving_package_root() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "subdir-check-app",
+  "version": "1.0.0",
+  "dependencies": { "clean-pkg": "1.0.0" },
+  "lpm": {
+    "queries": {
+      "no-eval": ":eval"
+    }
+  }
+}"#,
+    );
+    seed_locked_pkg_with_source(
+        &project,
+        "clean-pkg",
+        "1.0.0",
+        "module.exports = 1;\n",
+        Some("MIT"),
+    );
+    let subdir = project.path().join("src").join("nested");
+    std::fs::create_dir_all(&subdir).unwrap();
+
+    let mut cmd = lpm(&project);
+    cmd.current_dir(&subdir);
+    let out = cmd.args(["query", "--check", "--json"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "lpm query --check from subdirectory failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["success"], true);
+    assert_eq!(json["passed"], 1);
+}
+
+#[test]
+fn sbom_query_preserves_transitive_dev_scope_when_parent_is_filtered_out() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "sbom-scope-app",
+  "version": "1.0.0",
+  "devDependencies": { "dev-parent": "1.0.0" }
+}"#,
+    );
+    let root = project.path();
+    let source = "registry+https://registry.npmjs.org";
+    let parent_id = lpm_common::PackageInstanceId::derive("dev-parent", "1.0.0", source, "parent");
+    let child_id = lpm_common::PackageInstanceId::derive("dev-child", "1.0.0", source, "child");
+
+    let mut lf = lpm_lockfile::Lockfile::default();
+    lf.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+    lf.root_resolutions.insert(
+        "dev-parent".into(),
+        lpm_lockfile::LockedRootResolution {
+            instance_id: Some(parent_id),
+            package: "dev-parent".into(),
+            version: "1.0.0".into(),
+            source: Some(source.into()),
+        },
+    );
+    let mut parent = lpm_lockfile::LockedPackage {
+        instance_id: Some(parent_id),
+        name: "dev-parent".into(),
+        version: "1.0.0".into(),
+        source: Some(source.into()),
+        integrity: Some(integrity_for(b"dev-parent@1.0.0")),
+        ..Default::default()
+    };
+    parent.dependencies.push("dev-child@1.0.0".into());
+    parent
+        .dependency_targets
+        .insert("dev-child".into(), child_id);
+    let child = lpm_lockfile::LockedPackage {
+        instance_id: Some(child_id),
+        name: "dev-child".into(),
+        version: "1.0.0".into(),
+        source: Some(source.into()),
+        integrity: Some(integrity_for(b"dev-child@1.0.0")),
+        ..Default::default()
+    };
+    lf.add_package(parent);
+    lf.add_package(child);
+    lf.write_all(&root.join("lpm.lock")).unwrap();
+
+    for (name, license) in [("dev-parent", "MIT"), ("dev-child", "MIT")] {
+        let dir = root.join("node_modules").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            format!(r#"{{"name":"{name}","version":"1.0.0","license":"{license}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(dir.join("index.js"), "module.exports = 1;\n").unwrap();
+    }
+
+    let out = lpm(&project)
+        .args(["sbom", "--query", "#dev-child"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sbom --query #dev-child failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let components = json["components"].as_array().unwrap();
+    assert_eq!(components.len(), 1);
+    assert_eq!(components[0]["name"], "dev-child");
+    assert_eq!(
+        components[0]["scope"], "excluded",
+        "transitive dev dependency must retain excluded scope when parent is filtered out: {json}"
+    );
+}
+
+#[test]
+fn sbom_query_on_legacy_lockfile_does_not_promote_transitive_version_to_direct_root() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "legacy-sbom-app",
+  "version": "1.0.0",
+  "dependencies": {
+    "foo": "1.0.0",
+    "wrapper": "1.0.0"
+  }
+}"#,
+    );
+    let root = project.path();
+    let source = "registry+https://registry.npmjs.org";
+
+    let mut lf = lpm_lockfile::Lockfile::default();
+    lf.metadata.lockfile_version = 4;
+    let foo_v1 = lpm_lockfile::LockedPackage {
+        name: "foo".into(),
+        version: "1.0.0".into(),
+        source: Some(source.into()),
+        integrity: Some(integrity_for(b"foo@1.0.0")),
+        ..Default::default()
+    };
+    let foo_v2 = lpm_lockfile::LockedPackage {
+        name: "foo".into(),
+        version: "2.0.0".into(),
+        source: Some(source.into()),
+        integrity: Some(integrity_for(b"foo@2.0.0")),
+        ..Default::default()
+    };
+    let mut wrapper = lpm_lockfile::LockedPackage {
+        name: "wrapper".into(),
+        version: "1.0.0".into(),
+        source: Some(source.into()),
+        integrity: Some(integrity_for(b"wrapper@1.0.0")),
+        ..Default::default()
+    };
+    wrapper.dependencies.push("foo@2.0.0".into());
+    lf.add_package(foo_v1);
+    lf.add_package(foo_v2);
+    lf.add_package(wrapper);
+    lf.write_all(&root.join("lpm.lock")).unwrap();
+
+    for (rel, name, version) in [
+        ("node_modules/foo", "foo", "1.0.0"),
+        ("node_modules/wrapper", "wrapper", "1.0.0"),
+        ("node_modules/wrapper/node_modules/foo", "foo", "2.0.0"),
+    ] {
+        let dir = root.join(rel);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            format!(r#"{{"name":"{name}","version":"{version}","license":"MIT"}}"#),
+        )
+        .unwrap();
+        std::fs::write(dir.join("index.js"), "module.exports = 1;\n").unwrap();
+    }
+
+    let out = lpm(&project)
+        .args(["sbom", "--query", "#foo@2.0.0"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sbom --query #foo@2.0.0 failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let root_dep_entry = json["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["ref"] == "lpm:root")
+        .unwrap();
+    assert_eq!(
+        root_dep_entry["dependsOn"].as_array().unwrap().len(),
+        0,
+        "transitive foo@2.0.0 must not be promoted to a direct root dependency: {json}"
+    );
+}

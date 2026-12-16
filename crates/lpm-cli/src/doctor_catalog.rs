@@ -2281,6 +2281,8 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &SIGSTORE_VERIFY_ENFORCED,
     &SIGSTORE_VERIFY_WARN_MODE,
     &SIGSTORE_VERIFY_DISABLED,
+    &NAMED_QUERY_CHECKS_PASS,
+    &NAMED_QUERY_CHECKS_FAILED,
 ];
 
 /// One row in the unified inventory surface used by `lpm doctor list`.
@@ -2386,6 +2388,30 @@ pub static SIGSTORE_CONFIG_APPROVAL_REQUIRED: CheckEntry = CheckEntry {
     description: "The requested Sigstore mode cannot be authorized.",
     when_fires: "The override needs a project unlock, violates managed policy, or approval state cannot be read.",
     remediation: "Restore the approved mode or follow the approval guidance in the detail.",
+    possible_severities: &[Severity::Fail],
+    auto_fix: None,
+};
+
+pub static NAMED_QUERY_CHECKS_PASS: CheckEntry = CheckEntry {
+    code: "named_query_checks_pass",
+    name: "Named queries",
+    category: Category::Policy,
+    tier: Tier::Extended,
+    description: "All configured `package.json > lpm > queries` checks passed.",
+    when_fires: "The project defines `lpm.queries` in `package.json` and every evaluated check satisfied its expectation.",
+    remediation: "No action needed.",
+    possible_severities: &[Severity::Pass],
+    auto_fix: None,
+};
+
+pub static NAMED_QUERY_CHECKS_FAILED: CheckEntry = CheckEntry {
+    code: "named_query_checks_failed",
+    name: "Named queries",
+    category: Category::Policy,
+    tier: Tier::Extended,
+    description: "One or more `package.json > lpm > queries` checks failed or could not be evaluated.",
+    when_fires: "A configured named query exceeded its expectation, had undecided packages, or failed validation.",
+    remediation: "Run `lpm query --check` to inspect failing named checks and fix the offending dependencies or rules.",
     possible_severities: &[Severity::Fail],
     auto_fix: None,
 };

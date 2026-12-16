@@ -326,6 +326,69 @@ where
         .await
 }
 
+/// Snapshot of the current task's active workspace discovery scope, suitable
+/// for forwarding into `tokio::spawn` or `tokio::task::spawn_blocking`.
+#[derive(Clone)]
+pub(crate) struct CapturedWorkspaceScope {
+    workspace: Option<Arc<Workspace>>,
+    scope_root: PathBuf,
+    freshness_cache: Arc<WorkspaceFreshnessCache>,
+}
+
+/// Capture the active workspace discovery scope on the current task, if any.
+pub(crate) fn capture_scope() -> Option<CapturedWorkspaceScope> {
+    ACTIVE_WORKSPACE
+        .try_with(|context| CapturedWorkspaceScope {
+            workspace: context.workspace.as_ref().map(Arc::clone),
+            scope_root: context.scope_root.clone(),
+            freshness_cache: Arc::clone(&context.freshness_cache),
+        })
+        .ok()
+}
+
+/// Run an async future inside an optional previously captured discovery scope.
+pub(crate) async fn scope_captured<F>(
+    captured: Option<CapturedWorkspaceScope>,
+    future: F,
+) -> F::Output
+where
+    F: Future,
+{
+    match captured {
+        Some(scope) => {
+            ACTIVE_WORKSPACE
+                .scope(
+                    ActiveWorkspaceContext {
+                        workspace: scope.workspace,
+                        scope_root: scope.scope_root,
+                        freshness_cache: scope.freshness_cache,
+                    },
+                    ACTIVE_ROOT_PROVIDER_FINGERPRINT.scope(None, future),
+                )
+                .await
+        }
+        None => future.await,
+    }
+}
+
+/// Run a synchronous closure inside an optional previously captured discovery scope.
+pub(crate) fn run_in_captured_scope<R>(
+    captured: Option<CapturedWorkspaceScope>,
+    f: impl FnOnce() -> R,
+) -> R {
+    match captured {
+        Some(scope) => ACTIVE_WORKSPACE.sync_scope(
+            ActiveWorkspaceContext {
+                workspace: scope.workspace,
+                scope_root: scope.scope_root,
+                freshness_cache: scope.freshness_cache,
+            },
+            || ACTIVE_ROOT_PROVIDER_FINGERPRINT.sync_scope(None, f),
+        ),
+        None => f(),
+    }
+}
+
 /// Run `f` in a discovery scope of `workspace` that keeps what it learns in
 /// `freshness_cache`, as [`scope`] runs a future.
 pub(crate) fn with_discovery<R>(

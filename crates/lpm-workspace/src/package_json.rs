@@ -742,6 +742,114 @@ pub struct LpmConfig {
     /// `pnpm-workspace.yaml`.
     #[serde(default, rename = "syncInjectedDepsAfterScripts")]
     pub sync_injected_deps_after_scripts: Option<Vec<String>>,
+
+    /// Named dependency query assertions evaluated by `lpm query --check`
+    /// and surfaced in `lpm doctor --all`.
+    ///
+    /// Kept as a raw JSON value during manifest parsing so malformed
+    /// containers, typos, or future rule fields do not break unrelated
+    /// commands (`lpm install`, `lpm run`, workspace discovery);
+    /// [`parse_named_queries_object`] and [`parse_named_query_config`] enforce
+    /// the strict schema when queries are evaluated.
+    #[serde(default, deserialize_with = "deserialize_present_json_value")]
+    pub queries: Option<serde_json::Value>,
+}
+
+fn deserialize_present_json_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+/// One entry in `package.json > lpm > queries`.
+///
+/// Accepts either a shorthand selector string (which defaults to expecting
+/// `0` matches) or a structured [`NamedQueryRule`] object.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum NamedQueryConfig {
+    Shorthand(String),
+    Detailed(NamedQueryRule),
+}
+
+impl NamedQueryConfig {
+    pub fn selector(&self) -> &str {
+        match self {
+            Self::Shorthand(selector) => selector.as_str(),
+            Self::Detailed(rule) => rule.selector.as_str(),
+        }
+    }
+
+    pub fn expect(&self) -> &str {
+        match self {
+            Self::Shorthand(_) => "0",
+            Self::Detailed(rule) => rule.expect.as_deref().unwrap_or("0"),
+        }
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Shorthand(_) => None,
+            Self::Detailed(rule) => rule.message.as_deref(),
+        }
+    }
+
+    pub fn from_lockfile(&self) -> bool {
+        match self {
+            Self::Shorthand(_) => false,
+            Self::Detailed(rule) => rule.from_lockfile,
+        }
+    }
+}
+
+/// Structured rule object inside `package.json > lpm > queries`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NamedQueryRule {
+    pub selector: String,
+    #[serde(default)]
+    pub expect: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub from_lockfile: bool,
+}
+
+/// Extract the JSON object from `package.json > lpm > queries`, rejecting
+/// non-object containers (`null`, arrays, strings, etc.) when queries are
+/// evaluated.
+pub fn parse_named_queries_object(
+    raw: Option<&serde_json::Value>,
+) -> Result<Option<&serde_json::Map<String, serde_json::Value>>, String> {
+    match raw {
+        None => Ok(None),
+        Some(serde_json::Value::Object(map)) => Ok(Some(map)),
+        Some(_) => Err(
+            "invalid `package.json > lpm > queries`: expected a JSON object mapping check names to rules"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Strictly parse one `package.json > lpm > queries` entry.
+pub fn parse_named_query_config(
+    name: &str,
+    value: &serde_json::Value,
+) -> Result<NamedQueryConfig, String> {
+    if let Some(shorthand) = value.as_str() {
+        return Ok(NamedQueryConfig::Shorthand(shorthand.to_owned()));
+    }
+    if value.is_object() {
+        let rule: NamedQueryRule = serde_json::from_value(value.clone())
+            .map_err(|err| format!("invalid configuration for named query `{name}`: {err}"))?;
+        return Ok(NamedQueryConfig::Detailed(rule));
+    }
+    Err(format!(
+        "invalid configuration for named query `{name}`: expected a selector string or rule object"
+    ))
 }
 
 /// Save policy for dependencies that have a matching default catalog entry.
@@ -2252,5 +2360,95 @@ mod tests {
             parse_name_and_bin_field(invalid_nested_bin).is_err(),
             "streaming parser must reject invalid UTF-8 nested inside non-string bin entries"
         );
+    }
+
+    #[test]
+    fn lpm_queries_parses_shorthand_and_detailed_rules_without_breaking_manifest_reads() {
+        let valid = serde_json::json!({
+            "name": "app",
+            "lpm": {
+                "queries": {
+                    "no-eval": ":prod:eval",
+                    "bounded-scripts": {
+                        "selector": ":scripts:not(:trusted)",
+                        "expect": "<=2",
+                        "message": "Keep untrusted lifecycle scripts bounded",
+                        "fromLockfile": false
+                    },
+                    "lockfile-only": {
+                        "selector": ":prod:deprecated",
+                        "fromLockfile": true
+                    }
+                }
+            }
+        });
+        let pkg = package_json_from_value(&valid).unwrap();
+        let queries = parse_named_queries_object(pkg.lpm.as_ref().and_then(|l| l.queries.as_ref()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(queries.len(), 3);
+
+        let no_eval = parse_named_query_config("no-eval", &queries["no-eval"]).unwrap();
+        assert_eq!(no_eval.selector(), ":prod:eval");
+        assert_eq!(no_eval.expect(), "0");
+        assert_eq!(no_eval.message(), None);
+        assert!(!no_eval.from_lockfile());
+
+        let bounded =
+            parse_named_query_config("bounded-scripts", &queries["bounded-scripts"]).unwrap();
+        assert_eq!(bounded.selector(), ":scripts:not(:trusted)");
+        assert_eq!(bounded.expect(), "<=2");
+        assert_eq!(
+            bounded.message(),
+            Some("Keep untrusted lifecycle scripts bounded")
+        );
+        assert!(!bounded.from_lockfile());
+
+        let lockfile_only =
+            parse_named_query_config("lockfile-only", &queries["lockfile-only"]).unwrap();
+        assert_eq!(lockfile_only.expect(), "0");
+        assert!(lockfile_only.from_lockfile());
+
+        let unknown_field = serde_json::json!({
+            "name": "app",
+            "lpm": {
+                "queries": {
+                    "bad": {
+                        "selector": ":eval",
+                        "expected": "0"
+                    }
+                }
+            }
+        });
+        let parsed_manifest = package_json_from_value(&unknown_field)
+            .expect("unknown fields in lpm.queries must not break package.json parsing");
+        let raw_bad = &parse_named_queries_object(
+            parsed_manifest
+                .lpm
+                .as_ref()
+                .and_then(|l| l.queries.as_ref()),
+        )
+        .unwrap()
+        .unwrap()["bad"];
+        let err = parse_named_query_config("bad", raw_bad)
+            .expect_err("strict query config parsing must reject typo field `expected`");
+        assert!(
+            err.contains("bad") && err.contains("expected"),
+            "error should name check and typo field: {err}"
+        );
+
+        for non_object in [
+            serde_json::json!({ "name": "app", "lpm": { "queries": null } }),
+            serde_json::json!({ "name": "app", "lpm": { "queries": [] } }),
+            serde_json::json!({ "name": "app", "lpm": { "queries": ":eval" } }),
+        ] {
+            let parsed = package_json_from_value(&non_object)
+                .expect("non-object lpm.queries container must not break unrelated manifest reads");
+            let raw = parsed.lpm.as_ref().and_then(|l| l.queries.as_ref());
+            assert!(
+                parse_named_queries_object(raw).is_err(),
+                "non-object lpm.queries container must fail closed during query evaluation: {non_object}"
+            );
+        }
     }
 }

@@ -2369,6 +2369,7 @@ fn approve_scripts_no_args_parses_to_interactive_default() {
             global,
             group,
             dry_run,
+            query,
         }) => {
             assert!(package.is_none());
             assert!(!yes);
@@ -2376,6 +2377,7 @@ fn approve_scripts_no_args_parses_to_interactive_default() {
             assert!(!global);
             assert!(!group);
             assert!(!dry_run);
+            assert!(query.is_none());
         }
         _ => panic!("expected ApproveScripts command"),
     }
@@ -2878,7 +2880,12 @@ fn licenses_policy_flags_parse() {
     ])
     .unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::Licenses(security::LicensesArgs { fail_on, deny }) => {
+        Commands::Licenses(security::LicensesArgs {
+            fail_on,
+            deny,
+            query,
+        }) => {
+            assert!(query.is_none());
             assert_eq!(
                 fail_on,
                 vec![
@@ -3707,6 +3714,116 @@ fn only_publishing_signing_in_and_explicit_exchanges_skip_the_ci_read_exchange()
             crate::cli::helpers::command_may_exchange_for_reads(&command),
             may_exchange,
             "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn query_check_flag_parses_all_or_single_named_check_and_rejects_conflicting_flags() {
+    let all = Cli::try_parse_from(["lpm", "query", "--check"]).unwrap();
+    match all.command.unwrap() {
+        Commands::Query(security::QueryArgs {
+            selector,
+            count,
+            check,
+            from_lockfile,
+            against,
+            ..
+        }) => {
+            assert!(selector.is_none());
+            assert!(!count);
+            assert_eq!(check.as_deref(), Some(""));
+            assert!(!from_lockfile);
+            assert!(against.is_none());
+        }
+        _ => panic!("expected Query command"),
+    }
+
+    let one = Cli::try_parse_from([
+        "lpm",
+        "query",
+        "--check",
+        "no-eval-in-prod",
+        "--from-lockfile",
+        "--against",
+        "main",
+    ])
+    .unwrap();
+    match one.command.unwrap() {
+        Commands::Query(security::QueryArgs {
+            check,
+            from_lockfile,
+            against,
+            ..
+        }) => {
+            assert_eq!(check.as_deref(), Some("no-eval-in-prod"));
+            assert!(from_lockfile);
+            assert_eq!(against.as_deref(), Some("main"));
+        }
+        _ => panic!("expected Query command"),
+    }
+
+    for conflicting in [
+        &["lpm", "query", "--check", "--count"][..],
+        &["lpm", "query", "--check", "--expect", "0"][..],
+        &["lpm", "query", "--check", "--explain"][..],
+        &["lpm", "query", "--check", "--format", "count"][..],
+    ] {
+        assert!(
+            Cli::try_parse_from(conflicting).is_err(),
+            "{conflicting:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn cross_command_query_flag_parses_and_enforces_conflicts() {
+    for valid in [
+        &["lpm", "graph", "--query", ":prod"][..],
+        &[
+            "lpm",
+            "licenses",
+            "--query",
+            ":prod",
+            "--fail-on",
+            "copyleft",
+        ][..],
+        &["lpm", "sbom", "--query", ":prod"][..],
+        &["lpm", "audit", "--query", ":prod"][..],
+        &[
+            "lpm",
+            "rebuild",
+            "--query",
+            ":scripts:not(:built)",
+            "--dry-run",
+        ][..],
+        &["lpm", "approve-scripts", "--query", ":prod", "--list"][..],
+        &[
+            "lpm",
+            "approve-scripts",
+            "--query",
+            ":prod",
+            "--yes",
+            "--dry-run",
+        ][..],
+    ] {
+        assert!(
+            Cli::try_parse_from(valid).is_ok(),
+            "{valid:?} must parse cleanly"
+        );
+    }
+
+    for invalid in [
+        &["lpm", "audit", "--query", ":prod", "--secrets"][..],
+        &["lpm", "audit", "--query", ":prod", "--fix"][..],
+        &["lpm", "rebuild", "--query", ":prod", "--all"][..],
+        &["lpm", "rebuild", "--query", ":prod", "lodash"][..],
+        &["lpm", "approve-scripts", "--query", ":prod", "lodash"][..],
+        &["lpm", "approve-scripts", "--query", ":prod", "--global"][..],
+    ] {
+        assert!(
+            Cli::try_parse_from(invalid).is_err(),
+            "{invalid:?} must be rejected"
         );
     }
 }

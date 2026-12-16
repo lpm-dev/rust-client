@@ -77,6 +77,7 @@ pub async fn run_install_summary(
         store_version,
         /* json_output */ true,
         /* level */ None,
+        /* query_filter */ None,
     )
     .await?;
 
