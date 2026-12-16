@@ -5,16 +5,18 @@ use crate::schedule::{latest_fire_in, next_fire_after, resolve_timezone};
 use crate::{CronError, CronExpr};
 use fd_lock::RwLock;
 use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use lpm_common::atomic_write::{AtomicWriteOptions, write_file_atomic_with_options};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 /// Current `jobs.json` schema version.
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
 
-const INDEX_MAGIC: &[u8; 8] = b"LPMCRON\x01";
-const INDEX_LEN: usize = 40;
+const INDEX_MAGIC: &[u8; 8] = b"LPMCRON\x02";
+const INDEX_LEN: usize = 48;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CronRegistry {
@@ -35,10 +37,12 @@ impl Default for CronRegistry {
     }
 }
 
-/// Fixed 40-byte binary fast-path header stored at `$LPM_HOME/cron/schedule.idx`.
+/// Fixed 48-byte binary fast-path header stored at `$LPM_HOME/cron/schedule.idx`.
 ///
 /// Read synchronously by `internal-cron-tick` before starting Tokio or parsing
-/// `jobs.json`, allowing idle wakes to exit in ~1–2 ms.
+/// `jobs.json`, allowing idle wakes to exit in ~1–2 ms. Written ONLY while
+/// holding `registry.lock`; `try_fast_noop_tick` updates `tick.heartbeat`
+/// separately so it can never clobber a concurrent `update_registry`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScheduleIndex {
     /// Earliest upcoming fire instant across all enabled jobs (`i64::MAX` when none).
@@ -49,6 +53,8 @@ pub struct ScheduleIndex {
     pub registry_gen: u64,
     /// Number of enabled jobs when this index was computed.
     pub enabled_count: u64,
+    /// Stable hash of the system timezone when this index was computed.
+    pub local_tz_hash: u64,
 }
 
 impl ScheduleIndex {
@@ -58,6 +64,7 @@ impl ScheduleIndex {
             last_tick_utc: 0,
             registry_gen: 0,
             enabled_count: 0,
+            local_tz_hash: current_local_tz_hash(),
         }
     }
 
@@ -68,6 +75,7 @@ impl ScheduleIndex {
         buf[16..24].copy_from_slice(&self.last_tick_utc.to_le_bytes());
         buf[24..32].copy_from_slice(&self.registry_gen.to_le_bytes());
         buf[32..40].copy_from_slice(&self.enabled_count.to_le_bytes());
+        buf[40..48].copy_from_slice(&self.local_tz_hash.to_le_bytes());
         buf
     }
 
@@ -80,8 +88,25 @@ impl ScheduleIndex {
             last_tick_utc: i64::from_le_bytes(bytes[16..24].try_into().ok()?),
             registry_gen: u64::from_le_bytes(bytes[24..32].try_into().ok()?),
             enabled_count: u64::from_le_bytes(bytes[32..40].try_into().ok()?),
+            local_tz_hash: u64::from_le_bytes(bytes[40..48].try_into().ok()?),
         })
     }
+}
+
+/// Stable 64-bit fingerprint of the machine's current local timezone.
+pub fn current_local_tz_hash() -> u64 {
+    let tz = TimeZone::system();
+    let mut hasher = Sha256::new();
+    if let Some(iana) = tz.iana_name() {
+        hasher.update(b"iana:");
+        hasher.update(iana.as_bytes());
+    } else {
+        hasher.update(b"offset:");
+        let offset = tz.to_offset(Timestamp::now()).seconds();
+        hasher.update(offset.to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[0..8].try_into().unwrap())
 }
 
 /// One due job selected by [`CronStore::plan_tick`].
@@ -98,6 +123,7 @@ pub struct TickDecision {
     pub due: Vec<DueJob>,
     pub next_due_utc: i64,
     pub clock_moved_backwards: bool,
+    pub tz_changed: bool,
 }
 
 /// Authoritative per-`LPM_HOME` storage rooted at `<lpm_home>/cron`.
@@ -125,6 +151,10 @@ impl CronStore {
         self.root.join("schedule.idx")
     }
 
+    pub fn heartbeat_path(&self) -> PathBuf {
+        self.root.join("tick.heartbeat")
+    }
+
     pub fn locks_dir(&self) -> PathBuf {
         self.root.join("locks")
     }
@@ -149,6 +179,24 @@ impl CronStore {
         self.locks_dir().join("registry.lock")
     }
 
+    pub fn ops_lock_path(&self) -> PathBuf {
+        self.locks_dir().join("ops.lock")
+    }
+
+    /// Run `f` while holding an exclusive CLI operations lock (`locks/ops.lock`)
+    /// so concurrent `add`/`update`/`pause`/`remove`/`repair` invocations cannot
+    /// interleave registry edits and OS dispatcher syncs.
+    pub fn with_ops_lock<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, CronError>,
+    ) -> Result<T, CronError> {
+        self.ensure_layout()?;
+        let lock_file = open_lock_file(&self.ops_lock_path())?;
+        let mut lock = RwLock::new(lock_file);
+        let _guard = lock.write()?;
+        f()
+    }
+
     /// Ensure the private cron directory layout exists (`0700` on Unix).
     pub fn ensure_layout(&self) -> Result<(), CronError> {
         ensure_private_directory(&self.root)?;
@@ -158,13 +206,40 @@ impl CronStore {
         Ok(())
     }
 
-    /// Read the 40-byte fast-path index if present and valid.
-    pub fn read_index(&self) -> Option<ScheduleIndex> {
+    /// Read the separate 8-byte tick heartbeat if present and valid.
+    pub fn read_heartbeat(&self) -> Option<i64> {
+        let bytes = std::fs::read(self.heartbeat_path()).ok()?;
+        let arr: [u8; 8] = bytes.try_into().ok()?;
+        Some(i64::from_le_bytes(arr))
+    }
+
+    /// Write the 8-byte tick heartbeat atomically (owner-only).
+    pub fn write_heartbeat(&self, now_utc: i64) -> Result<(), CronError> {
+        ensure_private_directory(&self.root)?;
+        write_file_atomic_with_options(
+            &self.heartbeat_path(),
+            now_utc.to_le_bytes(),
+            AtomicWriteOptions::new().owner_only(),
+        )?;
+        Ok(())
+    }
+
+    fn read_raw_index(&self) -> Option<ScheduleIndex> {
         let bytes = std::fs::read(self.index_path()).ok()?;
         ScheduleIndex::from_bytes(&bytes)
     }
 
-    /// Write the 40-byte fast-path index atomically (owner-only).
+    /// Read the 48-byte fast-path index if present and valid, merged with the
+    /// latest `tick.heartbeat` timestamp.
+    pub fn read_index(&self) -> Option<ScheduleIndex> {
+        let mut idx = self.read_raw_index()?;
+        if let Some(hb) = self.read_heartbeat() {
+            idx.last_tick_utc = idx.last_tick_utc.max(hb);
+        }
+        Some(idx)
+    }
+
+    /// Write the 48-byte fast-path index atomically (owner-only).
     pub fn write_index(&self, index: ScheduleIndex) -> Result<(), CronError> {
         ensure_private_directory(&self.root)?;
         write_file_atomic_with_options(
@@ -175,19 +250,23 @@ impl CronStore {
         Ok(())
     }
 
-    /// Fast-path check for `internal-cron-tick`: if `schedule.idx` exists and
-    /// `now_utc < earliest_next_due_utc` (and clock did not jump backwards),
-    /// update `last_tick_utc` in place and return `true` without parsing JSON.
+    /// Fast-path check for `internal-cron-tick`: if `schedule.idx` exists,
+    /// matches the current local timezone, clock did not move backwards, and
+    /// `now_utc < earliest_next_due_utc`, record the heartbeat in `tick.heartbeat`
+    /// without rewriting `schedule.idx` or parsing `jobs.json`.
     pub fn try_fast_noop_tick(&self, now_utc: i64) -> bool {
-        let Some(mut idx) = self.read_index() else {
+        let Some(idx) = self.read_raw_index() else {
             return false;
         };
-        if idx.last_tick_utc > now_utc {
+        if idx.local_tz_hash != current_local_tz_hash() {
+            return false;
+        }
+        let last_tick = self.read_heartbeat().unwrap_or(idx.last_tick_utc);
+        if last_tick > now_utc {
             return false;
         }
         if now_utc < idx.earliest_next_due_utc {
-            idx.last_tick_utc = now_utc;
-            let _ = self.write_index(idx);
+            let _ = self.write_heartbeat(now_utc);
             return true;
         }
         false
@@ -230,18 +309,34 @@ impl CronStore {
         let outcome = mutate(&mut registry)?;
         registry.generation = registry.generation.saturating_add(1);
 
+        // Read heartbeat before invalidating schedule.idx so pending catch-up
+        // slots for unchanged jobs remain due after this mutation.
+        let prev_last_tick = self
+            .read_heartbeat()
+            .or_else(|| self.read_raw_index().map(|idx| idx.last_tick_utc))
+            .unwrap_or(now_utc);
+
+        // Invalidate the fast-path index before writing jobs.json so a crash
+        // between the two writes forces the next tick through `plan_tick`.
+        let _ = std::fs::remove_file(self.index_path());
+
         let payload = serde_json::to_vec_pretty(&registry)
             .map_err(|error| CronError::RegistryCorrupt(error.to_string()))?;
         write_file_atomic_with_options(
             &self.jobs_path(),
             payload,
-            AtomicWriteOptions::new().owner_only(),
+            AtomicWriteOptions::new()
+                .owner_only()
+                .sync_file()
+                .sync_parent(),
         )?;
 
-        let prev_last_tick = self
-            .read_index()
-            .map_or(now_utc, |idx| idx.last_tick_utc);
-        let index = compute_schedule_index(&registry, now_utc, prev_last_tick);
+        let index = compute_schedule_index_with_catch_up(
+            &registry,
+            &self.runs_dir(),
+            now_utc,
+            prev_last_tick,
+        );
         self.write_index(index)?;
 
         Ok((outcome, registry))
@@ -256,16 +351,23 @@ impl CronStore {
         let _guard = lock.write()?;
 
         let registry = self.load_registry()?;
-        let prev_index = self.read_index();
-        let prev_last_tick = prev_index.map_or(0, |i| i.last_tick_utc);
+        let prev_index = self.read_raw_index();
+        let tz_hash = current_local_tz_hash();
+        let tz_changed = prev_index.is_some_and(|i| i.local_tz_hash != tz_hash);
+        let prev_last_tick = self
+            .read_heartbeat()
+            .or_else(|| prev_index.map(|i| i.last_tick_utc))
+            .unwrap_or(0);
 
         if prev_last_tick > now_utc {
             let next = compute_schedule_index(&registry, now_utc, now_utc);
             self.write_index(next)?;
+            self.write_heartbeat(now_utc)?;
             return Ok(TickDecision {
                 due: Vec::new(),
                 next_due_utc: next.earliest_next_due_utc,
                 clock_moved_backwards: true,
+                tz_changed,
             });
         }
 
@@ -282,7 +384,7 @@ impl CronStore {
                 continue;
             };
 
-            let window_start = prev_last_tick.max(job.created_at);
+            let window_start = prev_last_tick.max(job.effective_start_utc());
             let Ok(start_ts) = Timestamp::from_second(window_start) else {
                 continue;
             };
@@ -300,7 +402,7 @@ impl CronStore {
             };
             let slot_utc = slot_zoned.timestamp().as_second();
 
-            if has_scheduled_slot_run(&self.runs_dir(), &job.id, slot_utc)? {
+            if has_scheduled_slot_run(&self.runs_dir(), &job.id, slot_utc).unwrap_or(false) {
                 continue;
             }
 
@@ -319,11 +421,13 @@ impl CronStore {
 
         let next = compute_schedule_index(&registry, now_utc, now_utc);
         self.write_index(next)?;
+        self.write_heartbeat(now_utc)?;
 
         Ok(TickDecision {
             due,
             next_due_utc: next.earliest_next_due_utc,
             clock_moved_backwards: false,
+            tz_changed,
         })
     }
 }
@@ -446,7 +550,48 @@ pub fn compute_schedule_index(
         last_tick_utc,
         registry_gen: registry.generation,
         enabled_count,
+        local_tz_hash: current_local_tz_hash(),
     }
+}
+
+fn compute_schedule_index_with_catch_up(
+    registry: &CronRegistry,
+    runs_dir: &Path,
+    now_utc: i64,
+    prev_last_tick: i64,
+) -> ScheduleIndex {
+    let mut index = compute_schedule_index(registry, now_utc, prev_last_tick);
+    if prev_last_tick <= 0 || prev_last_tick >= now_utc {
+        return index;
+    }
+    let Ok(now_ts) = Timestamp::from_second(now_utc) else {
+        return index;
+    };
+
+    for job in registry.jobs.iter().filter(|job| job.enabled) {
+        let Ok(expr) = CronExpr::parse(&job.schedule) else {
+            continue;
+        };
+        let Ok(tz) = resolve_timezone(job.tz.as_deref()) else {
+            continue;
+        };
+        let window_start = prev_last_tick.max(job.effective_start_utc());
+        let Ok(start_ts) = Timestamp::from_second(window_start) else {
+            continue;
+        };
+        let lookback = match job.catch_up {
+            CatchUpPolicy::Once => MAX_CATCH_UP_WINDOW_SECS,
+            CatchUpPolicy::None => 90,
+        };
+        if let Some(slot_zoned) = latest_fire_in(&expr, start_ts, now_ts, lookback, &tz) {
+            let slot_utc = slot_zoned.timestamp().as_second();
+            if !has_scheduled_slot_run(runs_dir, &job.id, slot_utc).unwrap_or(false) {
+                index.earliest_next_due_utc = index.earliest_next_due_utc.min(slot_utc);
+            }
+        }
+    }
+
+    index
 }
 
 pub fn open_lock_file(path: &Path) -> Result<File, CronError> {
@@ -561,5 +706,96 @@ mod tests {
         assert!(decision.clock_moved_backwards);
         assert!(decision.due.is_empty());
         assert_eq!(store.read_index().unwrap().last_tick_utc, base - 120);
+    }
+
+    #[test]
+    fn update_registry_preserves_pending_catch_up_slot_for_unchanged_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CronStore::new(dir.path());
+        let base = "2026-06-15T10:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        let job = add_job(&store, "hourly", "0 * * * *", base);
+        assert!(store.try_fast_noop_tick(base + 60));
+
+        // Dispatcher was down until 11:30 (missed the 11:00 slot). Now another
+        // registry mutation happens (e.g. `lpm cron repair` or adding a weekly job).
+        let later = base + 5400; // 11:30
+        add_job(&store, "weekly", "0 0 * * 0", later);
+
+        // Fast noop tick must NOT skip the pending 11:00 catch-up slot!
+        assert!(!store.try_fast_noop_tick(later));
+        let decision = store.plan_tick(later).unwrap();
+        assert_eq!(decision.due.len(), 1);
+        assert_eq!(decision.due[0].job_id, job.id);
+        assert_eq!(decision.due[0].slot_utc, base + 3600);
+        assert_eq!(decision.due[0].trigger, RunTrigger::CatchUp);
+    }
+
+    #[test]
+    fn corrupt_history_file_for_one_job_does_not_abort_tick_for_other_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CronStore::new(dir.path());
+        let base = "2026-06-15T10:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        let bad = add_job(&store, "bad", "0 * * * *", base);
+        let good = add_job(&store, "good", "0 * * * *", base);
+
+        // Corrupt `bad`'s history file with invalid UTF-8 bytes.
+        std::fs::write(store.runs_dir().join(format!("{}.jsonl", bad.id)), [0xFF, 0xFE, b'\n'])
+            .unwrap();
+
+        let decision = store.plan_tick(base + 3600).unwrap();
+        assert!(decision.due.iter().any(|d| d.job_id == good.id));
+    }
+
+    #[test]
+    fn fast_noop_tick_never_rewrites_schedule_index_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CronStore::new(dir.path());
+        let base = "2026-06-15T10:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        add_job(&store, "weekly", "0 0 * * 0", base);
+        let raw_before = std::fs::read(store.index_path()).unwrap();
+
+        assert!(store.try_fast_noop_tick(base + 120));
+        let raw_after = std::fs::read(store.index_path()).unwrap();
+        assert_eq!(raw_before, raw_after);
+        assert_eq!(store.read_heartbeat(), Some(base + 120));
+    }
+
+    #[test]
+    fn resume_with_updated_effective_from_does_not_replay_paused_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CronStore::new(dir.path());
+        let base = "2026-06-15T08:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        let job = add_job(&store, "morning", "0 9 * * *", base);
+        assert!(store.try_fast_noop_tick(base + 60));
+
+        // Pause at 08:05, resume at 14:00 (setting effective_from = 14:00).
+        let resume_at = base + 6 * 3600;
+        store
+            .update_registry(resume_at, |reg| {
+                let slot = reg.jobs.iter_mut().find(|j| j.id == job.id).unwrap();
+                slot.enabled = true;
+                slot.effective_from = resume_at;
+                Ok(())
+            })
+            .unwrap();
+
+        let decision = store.plan_tick(resume_at + 60).unwrap();
+        assert!(decision.due.is_empty());
+    }
+
+    #[test]
+    fn timezone_change_invalidates_fast_noop_tick_and_flags_tz_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CronStore::new(dir.path());
+        let base = "2026-06-15T10:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        add_job(&store, "hourly", "0 * * * *", base);
+
+        let mut stale = store.read_index().unwrap();
+        stale.local_tz_hash ^= 0xDEAD_BEEF;
+        store.write_index(stale).unwrap();
+
+        assert!(!store.try_fast_noop_tick(base + 60));
+        let decision = store.plan_tick(base + 60).unwrap();
+        assert!(decision.tz_changed);
     }
 }

@@ -31,7 +31,8 @@ pub use model::{
 pub use private_dir::{ensure_private_directory, verify_safe_project_dir};
 pub use registry::{
     CronRegistry, CronStore, DueJob, REGISTRY_SCHEMA_VERSION, ScheduleIndex, TickDecision,
-    compute_schedule_index, has_duplicate_in_scope, open_lock_file, resolve_job,
+    compute_schedule_index, current_local_tz_hash, has_duplicate_in_scope, open_lock_file,
+    resolve_job,
 };
 pub use schedule::{
     MAX_FIRES_IN_WINDOW, fires_in, latest_fire_in, next_fire_after, next_n_fires, resolve_timezone,

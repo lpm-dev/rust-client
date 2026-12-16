@@ -269,6 +269,7 @@ mod tests {
             last_tick_utc: 1900,
             registry_gen: 1,
             enabled_count: 1,
+            local_tz_hash: crate::registry::current_local_tz_hash(),
         };
         assert!(!is_dispatcher_stalled(Some(fresh), &hints, 2000));
         assert!(is_dispatcher_stalled(Some(fresh), &hints, 2200));

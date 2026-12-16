@@ -1,9 +1,11 @@
 use crate::CronError;
 use crate::private_dir::ensure_private_directory;
+use crate::registry::open_lock_file;
+use fd_lock::RwLock;
 use lpm_common::atomic_write::{AtomicWriteOptions, write_file_atomic_with_options};
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Maximum history records retained per job in `runs/<id>.jsonl`.
@@ -90,9 +92,15 @@ pub struct RunRecord {
     pub lpm_version: String,
 }
 
-/// Append a run record to `runs_dir/<job_id>.jsonl`, pruning to [`MAX_RUN_HISTORY`].
+/// Append a run record to `runs_dir/<job_id>.jsonl`, pruning to [`MAX_RUN_HISTORY`],
+/// serialized under a per-job lock file so concurrent appends never drop records.
 pub fn append_run_record(runs_dir: &Path, record: &RunRecord) -> Result<(), CronError> {
     ensure_private_directory(runs_dir)?;
+    let lock_path = runs_dir.join(format!("{}.lock", record.job_id));
+    let lock_file = open_lock_file(&lock_path)?;
+    let mut lock = RwLock::new(lock_file);
+    let _guard = lock.write()?;
+
     let path = runs_dir.join(format!("{}.jsonl", record.job_id));
     let mut line = serde_json::to_string(record)
         .map_err(|error| CronError::RegistryCorrupt(error.to_string()))?;
@@ -107,21 +115,21 @@ pub fn append_run_record(runs_dir: &Path, record: &RunRecord) -> Result<(), Cron
 }
 
 /// Read the most recent `limit` run records for `job_id` (newest last).
+/// Corrupt or non-UTF-8 lines are skipped rather than failing the whole read.
 pub fn read_recent_runs(
     runs_dir: &Path,
     job_id: &str,
     limit: usize,
 ) -> Result<Vec<RunRecord>, CronError> {
     let path = runs_dir.join(format!("{job_id}.jsonl"));
-    let file = match std::fs::File::open(&path) {
-        Ok(file) => file,
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(CronError::Io(error)),
     };
-    let reader = BufReader::new(file);
+    let content = String::from_utf8_lossy(&bytes);
     let mut records = Vec::new();
-    for line in reader.lines() {
-        let line = line?;
+    for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -192,7 +200,8 @@ pub fn prune_job_logs(job_logs_dir: &Path) -> Result<(), CronError> {
 }
 
 fn prune_history_file(path: &Path, max_lines: usize) -> Result<(), CronError> {
-    let content = std::fs::read_to_string(path)?;
+    let bytes = std::fs::read(path)?;
+    let content = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.len() <= max_lines {
         return Ok(());
@@ -263,5 +272,30 @@ mod tests {
         assert_eq!(rows.len(), MAX_RUN_HISTORY);
         assert_eq!(rows.first().unwrap().slot_utc, 1015);
         assert_eq!(rows.last().unwrap().slot_utc, 1000 + MAX_RUN_HISTORY as i64 + 14);
+    }
+
+    #[test]
+    fn concurrent_append_and_prune_keeps_history_file_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        // Seed near MAX_RUN_HISTORY so every concurrent thread triggers prune.
+        for i in 0..MAX_RUN_HISTORY as i64 {
+            append_run_record(dir.path(), &sample_record("race", i, RunTrigger::Schedule)).unwrap();
+        }
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let path = dir.path();
+                s.spawn(move || {
+                    for k in 0..10 {
+                        let slot = 10_000 + t * 100 + k;
+                        append_run_record(path, &sample_record("race", slot, RunTrigger::Schedule))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let rows = read_recent_runs(dir.path(), "race", MAX_RUN_HISTORY + 50).unwrap();
+        assert_eq!(rows.len(), MAX_RUN_HISTORY);
+        let new_slots: usize = rows.iter().filter(|r| r.slot_utc >= 10_000).count();
+        assert_eq!(new_slots, 40);
     }
 }

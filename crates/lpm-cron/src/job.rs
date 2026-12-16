@@ -21,6 +21,15 @@ pub struct ProjectIdentity {
     pub dev: u64,
     #[cfg(unix)]
     pub ino: u64,
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fsid: Option<[u8; 8]>,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_serial: Option<u64>,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<u128>,
     #[cfg(not(unix))]
     pub canonical_path: String,
 }
@@ -46,9 +55,21 @@ impl ProjectIdentity {
             Ok(Self {
                 dev: meta.dev(),
                 ino: meta.ino(),
+                fsid: capture_unix_fsid(&canonical),
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let (volume_serial, file_id) = capture_windows_dir_id(&canonical)
+                .map(|(v, id)| (Some(v), Some(id)))
+                .unwrap_or((None, None));
+            Ok(Self {
+                volume_serial,
+                file_id,
+                canonical_path: canonical.display().to_string(),
+            })
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             Ok(Self {
                 canonical_path: canonical.display().to_string(),
@@ -58,8 +79,118 @@ impl ProjectIdentity {
 
     /// Check whether `path` still refers to the same directory captured earlier.
     pub fn matches(&self, path: &Path) -> bool {
-        Self::capture(path).is_ok_and(|current| &current == self)
+        let Ok(current) = Self::capture(path) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            if self.ino != current.ino {
+                return false;
+            }
+            if self.dev == current.dev {
+                return true;
+            }
+            self.fsid.is_some() && self.fsid == current.fsid
+        }
+        #[cfg(windows)]
+        {
+            if let (Some(sv), Some(sf), Some(cv), Some(cf)) = (
+                self.volume_serial,
+                self.file_id,
+                current.volume_serial,
+                current.file_id,
+            ) {
+                return sv == cv && sf == cf;
+            }
+            self.canonical_path == current.canonical_path
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            self.canonical_path == current.canonical_path
+        }
     }
+}
+
+#[cfg(unix)]
+fn capture_unix_fsid(path: &Path) -> Option<[u8; 8]> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    if std::mem::size_of::<libc::fsid_t>() != 8 {
+        return None;
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `c_path` is a NUL-terminated path and `stats` is valid writable storage.
+    if unsafe { libc::statfs(c_path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `statfs` succeeded and initialized `stats`.
+    let stats = unsafe { stats.assume_init() };
+    let mut bytes = [0u8; 8];
+    // SAFETY: `size_of::<libc::fsid_t>() == 8` was verified above and `f_fsid` is POD.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            std::ptr::from_ref(&stats.f_fsid).cast::<u8>(),
+            bytes.as_mut_ptr(),
+            8,
+        );
+    }
+    if bytes == [0u8; 8] {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(windows)]
+fn capture_windows_dir_id(path: &Path) -> std::io::Result<(u64, u128)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let handle = file.as_raw_handle();
+
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is open and `info` is valid writable storage for `FILE_ID_INFO`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok((
+            info.VolumeSerialNumber,
+            u128::from_le_bytes(info.FileId.Identifier),
+        ));
+    }
+    let error = std::io::Error::last_os_error();
+    let code = error.raw_os_error().map(|raw| raw as u32);
+    if !matches!(
+        code,
+        Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED)
+    ) {
+        return Err(error);
+    }
+    let mut legacy: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is open and `legacy` is valid writable storage.
+    if unsafe { GetFileInformationByHandle(handle, &mut legacy) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let index = (u64::from(legacy.nFileIndexHigh) << 32) | u64::from(legacy.nFileIndexLow);
+    Ok((u64::from(legacy.dwVolumeSerialNumber), u128::from(index)))
 }
 
 /// Whether a job belongs to a specific project checkout or is machine-global.
@@ -239,6 +370,11 @@ pub struct CronJob {
     /// True when the user explicitly confirmed Vault-backed secrets on a TTY.
     #[serde(default)]
     pub vault_confirmed: bool,
+    /// Sorted list of Vault secret key names explicitly approved by the user
+    /// for this `(scope, env_profile)`. Enforced at runtime so newly added
+    /// Vault keys fail closed with `skipped_needs_approval`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_vault_keys: Vec<String>,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
     #[serde(default)]
@@ -255,6 +391,11 @@ pub struct CronJob {
     pub source: JobSource,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Floor timestamp (UTC seconds) for catch-up evaluation; advanced on
+    /// creation, resume, and schedule/timezone edits so missed slots from
+    /// before the change are never replayed.
+    #[serde(default)]
+    pub effective_from: i64,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -288,6 +429,7 @@ impl CronJob {
             target,
             env_profile: None,
             vault_confirmed: false,
+            approved_vault_keys: Vec::new(),
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             overlap: OverlapPolicy::Skip,
             catch_up: CatchUpPolicy::Once,
@@ -297,7 +439,27 @@ impl CronJob {
             source: JobSource::Cli,
             created_at: now_utc,
             updated_at: now_utc,
+            effective_from: now_utc,
         })
+    }
+
+    /// Lower bound (UTC seconds) for catch-up slot evaluation.
+    pub fn effective_start_utc(&self) -> i64 {
+        self.effective_from.max(self.created_at)
+    }
+
+    /// Returns whether every resolved Vault key is covered by the user's
+    /// approved Vault key set for this job.
+    pub fn vault_keys_approved(&self, resolved_vault_keys: &[String]) -> bool {
+        if resolved_vault_keys.is_empty() {
+            return true;
+        }
+        if !self.vault_confirmed {
+            return false;
+        }
+        resolved_vault_keys
+            .iter()
+            .all(|k| self.approved_vault_keys.iter().any(|approved| approved == k))
     }
 
     /// Compute a stable SHA-256 definition hash covering every execution-relevant
@@ -306,6 +468,18 @@ impl CronJob {
         let mut hasher = Sha256::new();
         hasher.update(b"lpm-cron-def-v1\0");
         hasher.update(self.name.as_bytes());
+        hasher.update(b"\0");
+        match &self.scope {
+            JobScope::Global => hasher.update(b"global"),
+            JobScope::Project { root, filter, .. } => {
+                hasher.update(b"project:");
+                hasher.update(root.to_string_lossy().as_bytes());
+                if let Some(f) = filter {
+                    hasher.update(b":");
+                    hasher.update(f.as_bytes());
+                }
+            }
+        }
         hasher.update(b"\0");
         hasher.update(self.schedule.as_bytes());
         hasher.update(b"\0");
@@ -322,6 +496,14 @@ impl CronJob {
         }
         hasher.update(b"\0");
         hasher.update(self.timeout_secs.to_le_bytes());
+        if let Ok(overlap_json) = serde_json::to_vec(&self.overlap) {
+            hasher.update(b"\0overlap:");
+            hasher.update(&overlap_json);
+        }
+        if let Ok(log_json) = serde_json::to_vec(&self.log_policy) {
+            hasher.update(b"\0log:");
+            hasher.update(&log_json);
+        }
         if let Some(body) = resolved_script_body {
             hasher.update(b"\0script:");
             hasher.update(body.as_bytes());
@@ -452,5 +634,30 @@ mod tests {
         job.schedule = "@hourly".to_string();
         let h3 = job.definition_hash(Some("node check.js"));
         assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn vault_keys_approved_requires_confirmation_and_subset_coverage() {
+        let mut job = CronJob::new(
+            "sync".to_string(),
+            JobScope::Global,
+            "@daily".to_string(),
+            None,
+            CronTarget::Lpm {
+                args: vec!["audit".to_string()],
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+        // Empty Vault keys always allowed.
+        assert!(job.vault_keys_approved(&[]));
+        // Any Vault key without confirmation is rejected.
+        assert!(!job.vault_keys_approved(&["API_KEY".to_string()]));
+
+        job.vault_confirmed = true;
+        job.approved_vault_keys = vec!["API_KEY".to_string()];
+        assert!(job.vault_keys_approved(&["API_KEY".to_string()]));
+        // Newly added key not in approved set fails closed.
+        assert!(!job.vault_keys_approved(&["API_KEY".to_string(), "DB_PASS".to_string()]));
     }
 }

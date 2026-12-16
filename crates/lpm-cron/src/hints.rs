@@ -68,11 +68,12 @@ impl WakeHints {
 
 /// Compile wake hints for all enabled jobs.
 ///
-/// Any enabled job specifying an explicit timezone that differs from the
-/// machine's local timezone forces [`WakeHints::EveryMinute`] so DST shifts
-/// or non-integer-hour offsets (e.g., `Asia/Kolkata`) can never cause a missed
-/// fire. Because `internal-cron-tick` exits in ~1–2 ms when nothing is due,
-/// soundness takes priority over micro-optimizing wake frequency.
+/// Any enabled job specifying an explicit timezone forces
+/// [`WakeHints::EveryMinute`] so machine timezone travel, DST shifts, or
+/// non-integer-hour offsets (e.g., `Asia/Kolkata`) can never cause a missed
+/// fire. For local-timezone jobs, spring-forward DST gap hours also add their
+/// shifted post-gap hour so OS schedulers that skip nonexistent wall-clock
+/// times still wake at the shifted instant.
 pub fn compile_wake_hints(jobs: &[CronJob], local_tz: &TimeZone) -> WakeHints {
     let mut minute_mask = 0u64;
     let mut hour_mask = 0u32;
@@ -82,14 +83,9 @@ pub fn compile_wake_hints(jobs: &[CronJob], local_tz: &TimeZone) -> WakeHints {
     for job in jobs.iter().filter(|job| job.enabled) {
         has_enabled = true;
 
-        if let Some(ref tz_name) = job.tz {
-            let matches_local = local_tz
-                .iana_name()
-                .is_some_and(|local_name| local_name.eq_ignore_ascii_case(tz_name.trim()));
-            if !matches_local {
-                force_every_minute = true;
-                break;
-            }
+        if job.tz.is_some() {
+            force_every_minute = true;
+            break;
         }
 
         let Ok(expr) = CronExpr::parse(&job.schedule) else {
@@ -106,6 +102,11 @@ pub fn compile_wake_hints(jobs: &[CronJob], local_tz: &TimeZone) -> WakeHints {
     if force_every_minute {
         return WakeHints::EveryMinute;
     }
+
+    // Cover spring-forward DST gap shifts in `local_tz`: if a local job targets
+    // an hour that gets skipped on spring-forward day, add the shifted post-gap
+    // hour so launchd/systemd/Task Scheduler wake at the shifted instant too.
+    hour_mask = expand_spring_forward_hours(hour_mask, local_tz);
 
     let minutes: Vec<u8> = (0..60u8)
         .filter(|m| (minute_mask & (1u64 << m)) != 0)
@@ -129,6 +130,39 @@ pub fn compile_wake_hints(jobs: &[CronJob], local_tz: &TimeZone) -> WakeHints {
     }
 
     WakeHints::EveryMinute
+}
+
+fn expand_spring_forward_hours(mut hour_mask: u32, local_tz: &TimeZone) -> u32 {
+    let now = jiff::Timestamp::now();
+    let horizon_secs = now.as_second().saturating_add(400 * 86_400);
+    let mut added = 0u32;
+
+    for transition in local_tz.following(now).take(8) {
+        let ts = transition.timestamp();
+        if ts.as_second() > horizon_secs {
+            break;
+        }
+        let before_ts = ts
+            .checked_sub(jiff::Span::new().seconds(1))
+            .unwrap_or(ts);
+        let prev_offset = local_tz.to_offset(before_ts);
+        let delta_secs = transition.offset().seconds() - prev_offset.seconds();
+        if delta_secs > 0 {
+            let before_local = before_ts.to_zoned_datetime(local_tz.clone());
+            let gap_start_hour = ((before_local.hour() as u8) + 1) % 24;
+            let shift_hours = ((delta_secs + 3599) / 3600).clamp(1, 3) as u8;
+            for offset in 0..shift_hours {
+                let gap_hour = (gap_start_hour + offset) % 24;
+                if (hour_mask & (1u32 << gap_hour)) != 0 {
+                    let shifted_hour = (gap_hour + shift_hours) % 24;
+                    added |= 1u32 << shifted_hour;
+                }
+            }
+        }
+    }
+
+    hour_mask |= added;
+    hour_mask
 }
 
 #[cfg(test)]
@@ -190,6 +224,22 @@ mod tests {
         let tz = TimeZone::UTC;
         let jobs = vec![test_job("a", "30 2 * * *", Some("Asia/Kolkata"), true)];
         assert_eq!(compile_wake_hints(&jobs, &tz), WakeHints::EveryMinute);
+    }
+
+    #[test]
+    fn explicit_timezone_matching_local_still_forces_every_minute_for_travel_safety() {
+        let tz = TimeZone::get("America/New_York").unwrap();
+        let jobs = vec![test_job("a", "30 2 * * *", Some("America/New_York"), true)];
+        assert_eq!(compile_wake_hints(&jobs, &tz), WakeHints::EveryMinute);
+    }
+
+    #[test]
+    fn spring_forward_dst_gap_hour_adds_shifted_wake_hint() {
+        let tz = TimeZone::get("America/New_York").unwrap();
+        let jobs = vec![test_job("a", "30 2 * * *", None, true)];
+        let hints = compile_wake_hints(&jobs, &tz);
+        assert!(hints.covers_local(2, 30));
+        assert!(hints.covers_local(3, 30));
     }
 
     #[test]

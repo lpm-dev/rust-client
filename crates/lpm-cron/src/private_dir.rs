@@ -32,7 +32,29 @@ pub fn ensure_private_directory(directory: &Path) -> Result<(), CronError> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn ensure_private_directory(directory: &Path) -> Result<(), CronError> {
+    if let Some(parent) = directory.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if !directory.exists() {
+        let sddl = lpm_common::owner_only::owner_only_directory_dacl()?;
+        match lpm_common::owner_only::create_directory_in_place(directory, &sddl) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(CronError::Io(error)),
+        }
+    }
+    if !std::fs::symlink_metadata(directory)?.is_dir() {
+        return Err(CronError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is not a directory", directory.display()),
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(all(not(unix), not(windows)))]
 pub fn ensure_private_directory(directory: &Path) -> Result<(), CronError> {
     std::fs::create_dir_all(directory)?;
     if !std::fs::symlink_metadata(directory)?.is_dir() {

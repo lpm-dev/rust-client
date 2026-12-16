@@ -40,12 +40,16 @@ pub fn resolve_timezone(tz: Option<&str>) -> Result<TimeZone, CronError> {
 ///   the first (earlier-offset) occurrence.
 pub fn next_fire_after(expr: &CronExpr, after: Timestamp, tz: &TimeZone) -> Option<ZonedDateTime> {
     let start_zoned = after.to_zoned_datetime(tz.clone());
-    // Move to the start of the next local minute so we are strictly after `after`.
-    // When evaluating during a fall-back fold we step one minute in UTC space first
-    // and then examine civil dates starting from the day before to guarantee we
-    // never skip a gap-shifted occurrence.
     let min_instant = Timestamp::from_second(after.as_second() + 1).ok()?;
-    let search_start_date = start_zoned.date().yesterday().unwrap_or(start_zoned.date());
+    let start_date = start_zoned.date();
+    let start_hour = start_zoned.hour() as u8;
+    // Only scan yesterday if we are close to midnight so a cross-midnight DST
+    // transition or fold cannot be missed.
+    let search_start_date = if start_hour < 3 {
+        start_date.yesterday().unwrap_or(start_date)
+    } else {
+        start_date
+    };
     let max_year = start_zoned.year().saturating_add(MAX_SEARCH_YEARS);
 
     let mut date = search_start_date;
@@ -65,7 +69,19 @@ pub fn next_fire_after(expr: &CronExpr, after: Timestamp, tz: &TimeZone) -> Opti
             continue;
         }
 
-        for hour in 0..24u8 {
+        let min_hour = if date == start_date {
+            start_hour.saturating_sub(2)
+        } else {
+            0
+        };
+        let mut found_hour_today: Option<u8> = None;
+
+        for hour in min_hour..24u8 {
+            if let Some(fh) = found_hour_today
+                && hour > fh.saturating_add(2)
+            {
+                break;
+            }
             if !expr.matches_hour(hour) {
                 continue;
             }
@@ -79,23 +95,29 @@ pub fn next_fire_after(expr: &CronExpr, after: Timestamp, tz: &TimeZone) -> Opti
                 };
                 if candidate.timestamp() >= min_instant {
                     match &best {
-                        None => best = Some(candidate),
+                        None => {
+                            best = Some(candidate);
+                            found_hour_today.get_or_insert(hour);
+                        }
                         Some(current) if candidate.timestamp() < current.timestamp() => {
                             best = Some(candidate);
+                            found_hour_today.get_or_insert(hour);
                         }
                         _ => {}
                     }
+                    // Within a single hour without crossing a fold boundary,
+                    // strictly larger minutes yield strictly larger instants.
+                    break;
                 }
             }
         }
 
-        // Once we have a candidate strictly on or before `date` and we've moved
-        // past `date + 1 day`, no later civil date can produce an earlier UTC
-        // instant (timezone offsets are bounded within ±26h).
-        if let Some(ref found) = best
-            && date > found.date()
-        {
-            return best;
+        if let Some(ref found) = best {
+            // Real DST offsets shift by at most 2 hours, so a candidate before
+            // 22:00 on `date` cannot be beaten by any civil time on `date + 1`.
+            if date > found.date() || (date == found.date() && found.hour() < 22) {
+                return best;
+            }
         }
 
         date = date.tomorrow().ok()?;
@@ -169,21 +191,98 @@ pub fn latest_fire_in(
     } else {
         start_exclusive
     };
-    let mut latest = None;
-    let mut cursor = effective_start;
-    let mut seen = 0usize;
-    while seen < MAX_FIRES_IN_WINDOW {
-        let Some(next) = next_fire_after(expr, cursor, tz) else {
+
+    let end_zoned = end_inclusive.to_zoned_datetime(tz.clone());
+    let start_zoned = effective_start.to_zoned_datetime(tz.clone());
+    let end_date = end_zoned.date();
+    let end_hour = end_zoned.hour() as u8;
+    let search_end_date = if end_hour >= 21 {
+        end_date.tomorrow().unwrap_or(end_date)
+    } else {
+        end_date
+    };
+    let search_min_date = start_zoned.date().yesterday().unwrap_or(start_zoned.date());
+
+    let mut date = search_end_date;
+    let mut best: Option<ZonedDateTime> = None;
+
+    while date >= search_min_date {
+        let month = date.month() as u8;
+        if !expr.matches_month(month) {
+            date = prev_month_last(date)?;
+            continue;
+        }
+
+        let dom = date.day() as u8;
+        let dow = date.weekday().to_sunday_zero_offset() as u8;
+        if !expr.matches_day(dom, dow) {
+            let Ok(prev) = date.yesterday() else {
+                break;
+            };
+            date = prev;
+            continue;
+        }
+
+        let max_hour = if date == end_date {
+            end_hour.saturating_add(2).min(23)
+        } else {
+            23
+        };
+        let mut found_hour_today: Option<u8> = None;
+
+        for hour in (0..=max_hour).rev() {
+            if let Some(fh) = found_hour_today
+                && hour.saturating_add(2) < fh
+            {
+                break;
+            }
+            if !expr.matches_hour(hour) {
+                continue;
+            }
+            for minute in (0..60u8).rev() {
+                if !expr.matches_minute(minute) {
+                    continue;
+                }
+                let civil = date.at(hour as i8, minute as i8, 0, 0);
+                let Ok(candidate) = civil.to_zoned_datetime(tz.clone()) else {
+                    continue;
+                };
+                let ts = candidate.timestamp();
+                if ts <= end_inclusive && ts > effective_start {
+                    match &best {
+                        None => {
+                            best = Some(candidate);
+                            found_hour_today.get_or_insert(hour);
+                        }
+                        Some(current) if ts > current.timestamp() => {
+                            best = Some(candidate);
+                            found_hour_today.get_or_insert(hour);
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+            }
+        }
+
+        if let Some(ref found) = best
+            && (date < found.date() || (date == found.date() && found.hour() >= 2))
+        {
+            return best;
+        }
+
+        let Ok(prev) = date.yesterday() else {
             break;
         };
-        if next.timestamp() > end_inclusive {
-            break;
-        }
-        cursor = next.timestamp();
-        latest = Some(next);
-        seen += 1;
+        date = prev;
     }
-    latest
+
+    best
+}
+
+fn prev_month_last(date: Date) -> Option<Date> {
+    let first = Date::new(date.year(), date.month(), 1).ok()?;
+    first.yesterday().ok()
 }
 
 fn next_month_first(date: Date) -> Option<Date> {
@@ -261,5 +360,16 @@ mod tests {
                 "2026-06-15T11:00:00Z",
             ]
         );
+    }
+
+    #[test]
+    fn latest_fire_in_returns_true_latest_slot_even_beyond_max_fires_cap() {
+        let expr = CronExpr::parse("* * * * *").unwrap();
+        let tz = TimeZone::UTC;
+        // 48 hours = 2,880 minutely fires (> MAX_FIRES_IN_WINDOW = 2048).
+        let start: Timestamp = "2026-06-15T00:00:00Z".parse().unwrap();
+        let end: Timestamp = "2026-06-17T00:00:00Z".parse().unwrap();
+        let latest = latest_fire_in(&expr, start, end, 48 * 3600, &tz).unwrap();
+        assert_eq!(latest.timestamp(), end);
     }
 }

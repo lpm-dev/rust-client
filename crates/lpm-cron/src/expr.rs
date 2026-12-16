@@ -57,11 +57,18 @@ impl CronExpr {
 
         let minutes = parse_field(input, fields[0], 0, 59, FieldKind::Minute)?;
         let hours = parse_field(input, fields[1], 0, 23, FieldKind::Hour)? as u32;
-        let dom_is_wildcard = fields[2] == "*";
+        let dom_is_wildcard = fields[2].starts_with('*');
         let days_of_month = parse_field(input, fields[2], 1, 31, FieldKind::DayOfMonth)? as u32;
         let months = parse_field(input, fields[3], 1, 12, FieldKind::Month)? as u16;
-        let dow_is_wildcard = fields[4] == "*";
+        let dow_is_wildcard = fields[4].starts_with('*');
         let days_of_week = parse_field(input, fields[4], 0, 7, FieldKind::DayOfWeek)? as u8;
+
+        if dow_is_wildcard && !has_any_valid_dom_in_months(days_of_month, months) {
+            return Err(invalid(
+                input,
+                "selected day-of-month never occurs in any selected month",
+            ));
+        }
 
         Ok(Self {
             raw: trimmed.to_string(),
@@ -347,8 +354,13 @@ fn parse_part(
             ));
         }
         let s = parse_atom(full_expr, lhs, min, max, kind)?;
-        let e = parse_atom(full_expr, rhs, min, max, kind)?;
-        // Allow `FRI-SUN` (5-7) or `5-7` in day-of-week before folding 7 -> 0.
+        let raw_e = parse_atom(full_expr, rhs, min, max, kind)?;
+        // Allow `FRI-SUN` (5-0 -> 5-7) and `5-7` in day-of-week before folding 7 -> 0.
+        let e = if matches!(kind, FieldKind::DayOfWeek) && s > 0 && raw_e == 0 {
+            7
+        } else {
+            raw_e
+        };
         if s > e {
             return Err(invalid(
                 full_expr,
@@ -468,6 +480,21 @@ fn parse_dow_name(token: &str) -> Option<u8> {
         "SAT" | "SATURDAY" => Some(6),
         _ => None,
     }
+}
+
+fn has_any_valid_dom_in_months(days_of_month: u32, months: u16) -> bool {
+    const MAX_DAYS: [u8; 13] = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    for month in 1..=12u8 {
+        if (months & (1u16 << month)) == 0 {
+            continue;
+        }
+        for day in 1..=MAX_DAYS[month as usize] {
+            if (days_of_month & (1u32 << day)) != 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn first_bit_u64(mask: u64) -> Option<u8> {
@@ -610,5 +637,35 @@ mod tests {
             CronExpr::parse("0 9 * * MON-FRI").unwrap().describe(),
             "Weekdays at 09:00"
         );
+    }
+
+    #[test]
+    fn stepped_wildcard_in_dom_uses_vixie_and_with_dow() {
+        let expr = CronExpr::parse("0 9 */2 * MON").unwrap();
+        // Odd day that is Monday matches.
+        assert!(expr.matches_day(1, 1));
+        // Odd day that is Tuesday must NOT match (Vixie treats `*/2` as star -> AND).
+        assert!(!expr.matches_day(3, 2));
+        // Even day that is Monday must NOT match.
+        assert!(!expr.matches_day(2, 1));
+    }
+
+    #[test]
+    fn named_day_of_week_range_ending_on_sunday_is_accepted() {
+        let expr = CronExpr::parse("0 9 * * FRI-SUN").unwrap();
+        assert!(expr.matches_day(1, 5));
+        assert!(expr.matches_day(1, 6));
+        assert!(expr.matches_day(1, 0));
+        assert!(!expr.matches_day(1, 1));
+    }
+
+    #[test]
+    fn impossible_calendar_dates_are_rejected() {
+        assert!(CronExpr::parse("0 0 30 2 *").is_err());
+        assert!(CronExpr::parse("0 0 31 4 *").is_err());
+        assert!(CronExpr::parse("0 0 31 6,9,11 *").is_err());
+        // Feb 29 is valid (leap years), and Apr 31 with an explicit weekday still fires on that weekday.
+        assert!(CronExpr::parse("0 0 29 2 *").is_ok());
+        assert!(CronExpr::parse("0 0 31 4 MON").is_ok());
     }
 }
