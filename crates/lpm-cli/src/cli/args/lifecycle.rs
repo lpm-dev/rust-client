@@ -798,6 +798,15 @@ pub(crate) struct RebuildArgs {
     #[arg(long)]
     pub(crate) all: bool,
 
+    /// Rebuild scripted packages matching an `lpm query` selector.
+    #[arg(
+        long,
+        value_name = "SELECTOR",
+        value_parser = commands::query::parse_query_selector,
+        conflicts_with_all = ["packages", "all"]
+    )]
+    pub(crate) query: Option<commands::query::QuerySelector>,
+
     /// Preview what would be rebuilt without executing scripts.
     #[arg(long)]
     pub(crate) dry_run: bool,
@@ -1144,6 +1153,14 @@ pub(crate) struct GraphArgs {
     /// Only show subtrees containing this package name.
     #[arg(long)]
     pub(crate) filter: Option<String>,
+
+    /// Only show subtrees containing packages matching an `lpm query` selector.
+    #[arg(
+        long,
+        value_name = "SELECTOR",
+        value_parser = commands::query::parse_query_selector
+    )]
+    pub(crate) query: Option<commands::query::QuerySelector>,
 
     /// Only show production dependencies.
     #[arg(long, conflicts_with = "dev")]

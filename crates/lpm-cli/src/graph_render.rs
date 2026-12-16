@@ -15,6 +15,7 @@ use serde::ser::{SerializeSeq, SerializeStruct};
 pub struct DepNode {
     pub name: String,
     pub version: String,
+    pub(crate) lockfile_index: Option<usize>,
     pub registry: Registry,
     pub depth: usize,
     pub is_direct: bool,
@@ -195,6 +196,7 @@ impl DepGraph {
                 DepNode {
                     name: pkg.name.clone(),
                     version: pkg.version.clone(),
+                    lockfile_index: Some(index),
                     registry,
                     depth: 0,
                     is_direct: direct_indices.contains(&index),
@@ -235,6 +237,7 @@ impl DepGraph {
             DepNode {
                 name: root_package_name.to_string(),
                 version: root_version.to_string(),
+                lockfile_index: None,
                 registry: Registry::Unknown,
                 depth: 0,
                 is_direct: false,
@@ -1280,6 +1283,16 @@ fn write_tree_label<W: Write>(writer: &mut W, node: &DepNode, use_color: bool) -
 /// contains `filter`. Keeps the synthetic project root and all ancestors
 /// and descendants of matching dependency nodes. Removes dangling edges.
 pub fn filter_graph(graph: &mut DepGraph, filter: &str) {
+    filter_graph_matching(graph, |_key, node| node.name.contains(filter));
+}
+
+/// Remove nodes that are not on any path from a root to a node satisfying
+/// `matches_node`. Keeps the synthetic project root and all ancestors and
+/// descendants of matching dependency nodes. Removes dangling edges.
+pub fn filter_graph_matching(
+    graph: &mut DepGraph,
+    mut matches_node: impl FnMut(&str, &DepNode) -> bool,
+) {
     let keep: HashSet<String> = {
         let mut reachable = HashSet::with_capacity(graph.nodes.len());
         let mut parents: HashMap<&str, Vec<&str>> = HashMap::with_capacity(graph.nodes.len());
@@ -1292,7 +1305,7 @@ pub fn filter_graph(graph: &mut DepGraph, filter: &str) {
             if !reachable.insert(key) {
                 continue;
             }
-            if !node.is_project_root && node.name.contains(filter) {
+            if !node.is_project_root && matches_node(key, node) {
                 matches.push(key);
             }
             for dep in &node.dependencies {

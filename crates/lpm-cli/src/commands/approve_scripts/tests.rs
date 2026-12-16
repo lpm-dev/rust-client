@@ -95,6 +95,7 @@ async fn run(
         &registry,
         project_dir,
         package,
+        None,
         yes,
         list,
         dry_run,
@@ -3885,4 +3886,132 @@ fn rerun_next_step_json_shape_is_stable() {
     assert_eq!(payload["kind"], "reinstall_globals");
     assert_eq!(payload["origins"][0], "eslint");
     assert_eq!(payload["origins"][1], "typescript");
+}
+
+#[test]
+fn query_blocked_filter_disambiguates_colliding_script_hashes_and_fails_closed() {
+    use super::project::filter_blocked_packages_by_query;
+    use crate::commands::audit::discovery::{
+        DiscoveredPackage, DiscoveryResult, ManagerKind, ScanMode,
+    };
+    use crate::commands::audit::inventory::PackageInventory;
+    use crate::commands::query::QueryMatchSet;
+
+    let project = tempdir().unwrap();
+    let dir_a = project.path().join("inst-a");
+    let dir_b = project.path().join("inst-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::write(
+        dir_a.join("package.json"),
+        r#"{"name":"dup","version":"1.0.0","scripts":{"postinstall":"echo safe"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir_b.join("package.json"),
+        r#"{"name":"dup","version":"1.0.0","scripts":{"postinstall":"echo evil"}}"#,
+    )
+    .unwrap();
+
+    let hash_a = lpm_security::script_hash::compute_script_hash(&dir_a).unwrap();
+    let hash_b = lpm_security::script_hash::compute_script_hash(&dir_b).unwrap();
+    assert_ne!(hash_a, hash_b);
+
+    let id_a = lpm_common::PackageInstanceId::derive("dup", "1.0.0", "file:a", "a");
+    let id_b = lpm_common::PackageInstanceId::derive("dup", "1.0.0", "file:b", "b");
+
+    let make_discovered = |id: lpm_common::PackageInstanceId,
+                           path: &str,
+                           integrity: Option<&str>| DiscoveredPackage {
+        name: "dup".into(),
+        version: "1.0.0".into(),
+        instance_id: Some(id),
+        path: path.into(),
+        integrity: integrity.map(str::to_owned),
+        patch_sha256: None,
+        resolved_url: None,
+        local_source_dir: None,
+        scan_mode: ScanMode::RegistryAndStore,
+        is_dev: false,
+        is_optional: false,
+        platform_skipped: false,
+        installed: None,
+        dependencies: Vec::new(),
+    };
+
+    let make_blocked = |integrity: Option<&str>, script_hash: Option<&str>| BlockedPackage {
+        name: "dup".into(),
+        version: "1.0.0".into(),
+        integrity: integrity.map(str::to_owned),
+        script_hash: script_hash.map(str::to_owned),
+        phases_present: vec!["postinstall".into()],
+        binding_drift: false,
+        static_tier: None,
+        reach: None,
+        provenance_at_capture: None,
+        published_at: None,
+        behavioral_tags_hash: None,
+        behavioral_tags: None,
+    };
+
+    // Build an inventory containing BOTH instances sharing `(name, version, integrity)`
+    // where the selector matched ONLY instance A.
+    let mut disc = DiscoveryResult::nothing_installed(project.path().to_path_buf());
+    disc.manager = ManagerKind::Lpm;
+    disc.packages = vec![
+        make_discovered(id_a, "inst-a", Some("sha512-same")),
+        make_discovered(id_b, "inst-b", Some("sha512-same")),
+    ];
+    let inv = PackageInventory::from_lockfile_only(disc);
+    let match_only_a = QueryMatchSet::from_inventory_for_test(":prod".into(), &inv, &[0], 0);
+
+    let blocked_a = make_blocked(Some("sha512-same"), Some(&hash_a));
+    let blocked_b = make_blocked(Some("sha512-same"), Some(&hash_b));
+
+    // 1. Two blocked entries sharing `(name, version, integrity)` with different
+    //    script hashes: only the queried instance's binding survives.
+    let kept = filter_blocked_packages_by_query(
+        &[blocked_a.clone(), blocked_b.clone()],
+        &match_only_a,
+        |id| (id == id_a).then(|| dir_a.clone()),
+    )
+    .unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].script_hash.as_deref(), Some(hash_a.as_str()));
+
+    // 2. Only ONE blocked entry remains (instance B), while instance A was already
+    //    trusted; querying instance A must NOT approve instance B's binding.
+    let kept_only_b_blocked =
+        filter_blocked_packages_by_query(std::slice::from_ref(&blocked_b), &match_only_a, |id| {
+            (id == id_a).then(|| dir_a.clone())
+        })
+        .unwrap();
+    assert!(
+        kept_only_b_blocked.is_empty(),
+        "query matching trusted instance A must not approve still-blocked instance B"
+    );
+
+    // 3. When instance directory lookup fails, never fall back to a synthesized
+    //    `entry.path` (even when that directory exists on disk under `project_dir`),
+    //    because synthesized `node_modules/<name>` can point to another instance.
+    let err = filter_blocked_packages_by_query(&[blocked_a, blocked_b], &match_only_a, |_| None)
+        .expect_err("synthesized entry.path must not substitute for verified instance dir");
+    assert!(
+        matches!(err, LpmError::Ambiguous(_)),
+        "expected Ambiguous error when instance lookup fails even though entry.path exists, got: {err:?}"
+    );
+
+    // 4. Entry with missing integrity and unresolvable script hash fails closed with Ambiguous.
+    let mut no_int_disc = DiscoveryResult::nothing_installed(project.path().to_path_buf());
+    no_int_disc.manager = ManagerKind::Lpm;
+    no_int_disc.packages = vec![make_discovered(id_a, "inst-a", None)];
+    let no_int_inv = PackageInventory::from_lockfile_only(no_int_disc);
+    let no_int_match = QueryMatchSet::from_inventory_for_test("#dup".into(), &no_int_inv, &[0], 0);
+    let no_int_blocked = make_blocked(None, None);
+    let err = filter_blocked_packages_by_query(&[no_int_blocked], &no_int_match, |_| None)
+        .expect_err("missing integrity without verified script hash must fail closed");
+    assert!(
+        matches!(err, LpmError::Ambiguous(_)),
+        "expected Ambiguous error, got: {err:?}"
+    );
 }

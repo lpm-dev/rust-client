@@ -159,20 +159,39 @@ Secret scans fail on any secret finding. Incomplete scans always fail."
     /// With `--fix`, show the fixes that would be applied without changing files.
     #[arg(long, requires = "fix")]
     pub(crate) dry_run: bool,
+
+    /// Restrict the audit to packages matching an `lpm query` selector.
+    #[arg(
+        long,
+        value_name = "SELECTOR",
+        value_parser = commands::query::parse_query_selector,
+        conflicts_with_all = ["secrets", "fix"]
+    )]
+    pub(crate) query: Option<commands::query::QuerySelector>,
 }
 
 #[derive(Args)]
 pub(crate) struct QueryArgs {
     /// Selector expression (e.g., ":eval", ":scripts:not(:built)", ":root > :network").
     #[arg(
-        required_unless_present = "count",
+        required_unless_present_any = ["count", "check"],
         value_parser = commands::query::parse_query_selector
     )]
     pub(crate) selector: Option<commands::query::QuerySelector>,
 
     /// Show tag counts across all packages, grouped by severity.
-    #[arg(long, conflicts_with_all = ["selector", "assert_none", "expect", "query_verbose", "format", "from_lockfile", "explain", "against"])]
+    #[arg(long, conflicts_with_all = ["selector", "check", "assert_none", "expect", "query_verbose", "format", "from_lockfile", "explain", "against"])]
     pub(crate) count: bool,
+
+    /// Run named query checks defined in `package.json > lpm > queries` (optionally filtered to one check name).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "",
+        value_name = "NAME",
+        conflicts_with_all = ["selector", "count", "assert_none", "expect", "query_verbose", "format", "explain"]
+    )]
+    pub(crate) check: Option<String>,
 
     /// Show tag details for each match. Long form only — `-V`
     /// is reserved globally for `--version`; a duplicate short
@@ -224,6 +243,14 @@ pub(crate) struct LicensesArgs {
     /// Repeatable and comma-separated: `--deny GPL-3.0 --deny AGPL-3.0`.
     #[arg(long, value_name = "LICENSE", value_delimiter = ',')]
     pub(crate) deny: Vec<String>,
+
+    /// Restrict the license report and policy checks to packages matching an `lpm query` selector.
+    #[arg(
+        long,
+        value_name = "SELECTOR",
+        value_parser = commands::query::parse_query_selector
+    )]
+    pub(crate) query: Option<commands::query::QuerySelector>,
 }
 
 #[derive(Args)]
@@ -308,6 +335,16 @@ pub(crate) struct ApproveScriptsArgs {
     /// It doesn't apply to `--yes` or to approving one package.
     #[arg(long, requires = "global", conflicts_with_all = ["yes", "package"])]
     pub(crate) group: bool,
+
+    /// Intersect blocked packages with an `lpm query` selector before listing or approving.
+    /// Approvals are always pinned to the exact matched package bindings.
+    #[arg(
+        long,
+        value_name = "SELECTOR",
+        value_parser = commands::query::parse_query_selector,
+        conflicts_with_all = ["package", "global", "group"]
+    )]
+    pub(crate) query: Option<commands::query::QuerySelector>,
 }
 
 #[derive(Args)]
@@ -324,6 +361,14 @@ pub(crate) struct SbomArgs {
     /// using only local install metadata and cached provenance.
     #[arg(long = "registry-metadata")]
     pub(crate) registry_metadata: bool,
+
+    /// Restrict SBOM components to packages matching an `lpm query` selector.
+    #[arg(
+        long,
+        value_name = "SELECTOR",
+        value_parser = commands::query::parse_query_selector
+    )]
+    pub(crate) query: Option<commands::query::QuerySelector>,
 }
 
 #[derive(Args)]

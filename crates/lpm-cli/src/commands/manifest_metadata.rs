@@ -60,7 +60,7 @@ impl ManifestMetadata {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct InstalledManifestInventory {
     metadata_by_instance: HashMap<PackageInstanceId, ManifestMetadata>,
     metadata_by_legacy_key: HashMap<String, ManifestMetadata>,
@@ -181,6 +181,35 @@ pub(crate) fn read_installed_manifest_metadata_with_graph(
     roots: &[(String, usize, graph::PackageScope)],
     adjacency: &[Vec<usize>],
 ) -> Result<InstalledManifestInventory, LpmError> {
+    read_installed_manifest_metadata_with_graph_filtered(
+        project_dir,
+        lockfile,
+        indexes,
+        roots,
+        adjacency,
+        None,
+    )
+}
+
+pub(crate) fn read_installed_manifest_metadata_with_graph_filtered(
+    project_dir: &Path,
+    lockfile: &Lockfile,
+    indexes: &graph::PackageIndexes<'_>,
+    roots: &[(String, usize, graph::PackageScope)],
+    adjacency: &[Vec<usize>],
+    include_package: Option<&(dyn Fn(&LockedPackage) -> bool + Sync)>,
+) -> Result<InstalledManifestInventory, LpmError> {
+    let selected_indices: Option<Vec<usize>> = include_package.map(|pred| {
+        lockfile
+            .packages
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, pkg)| pred(pkg).then_some(idx))
+            .collect()
+    });
+    if selected_indices.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(InstalledManifestInventory::default());
+    }
     let root = LpmRoot::from_env()?;
     let lock_path = root.store_lock();
     let root_for_lock = root;
@@ -196,13 +225,53 @@ pub(crate) fn read_installed_manifest_metadata_with_graph(
             &baseline_index,
             lockfile,
         );
-        let installed_paths = installed_package_paths_with_roots(
+        let needed_for_paths: Option<Vec<bool>> = selected_indices.as_deref().map(|indices| {
+            let mut needed = vec![false; packages.len()];
+            let mut selected_keys: HashSet<PackageInventoryKey> =
+                HashSet::with_capacity(indices.len());
+            for &idx in indices {
+                needed[idx] = true;
+                selected_keys.insert(PackageInventoryKey::from_package(&packages[idx]));
+            }
+            // Include any package sharing a legacy PackageInventoryKey with a
+            // selected package so its installed path resolves identically.
+            for (idx, package) in packages.iter().enumerate() {
+                if !needed[idx]
+                    && package.instance_id.is_none()
+                    && selected_keys.contains(&PackageInventoryKey::from_package(package))
+                {
+                    needed[idx] = true;
+                }
+            }
+            let mut reverse_adj: Vec<Vec<usize>> = vec![Vec::new(); packages.len()];
+            for (parent, children) in adjacency.iter().enumerate() {
+                for &child in children {
+                    reverse_adj[child].push(parent);
+                }
+            }
+            let mut queue: VecDeque<usize> = needed
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &flag)| flag.then_some(idx))
+                .collect();
+            while let Some(node) = queue.pop_front() {
+                for &parent in &reverse_adj[node] {
+                    if !needed[parent] {
+                        needed[parent] = true;
+                        queue.push_back(parent);
+                    }
+                }
+            }
+            needed
+        });
+        let installed_paths = installed_package_paths_with_roots_filtered(
             project_dir,
             lockfile,
             indexes,
             roots,
             &store_links_roots,
             None,
+            needed_for_paths.as_deref(),
         )?;
         let manifest_cache = ManifestReadCache::new();
 
@@ -300,14 +369,28 @@ pub(crate) fn read_installed_manifest_metadata_with_graph(
             Err(missing_installed_manifest(package, None))
         };
 
-        let outcomes: Vec<Option<Result<PackageManifestOutcome, LpmError>>> = if packages.len()
+        let target_count = selected_indices.as_ref().map_or(packages.len(), Vec::len);
+        let outcomes: Vec<Option<Result<PackageManifestOutcome, LpmError>>> = if target_count
             >= MANIFEST_READ_PARALLEL_THRESHOLD
             && let Some(pool) = manifest_read_pool()
         {
             use rayon::prelude::*;
             let failed = std::sync::atomic::AtomicBool::new(false);
-            pool.install(|| {
-                packages
+            pool.install(|| match selected_indices.as_deref() {
+                Some(indices) => indices
+                    .par_iter()
+                    .map(|&index| {
+                        if failed.load(std::sync::atomic::Ordering::Acquire) {
+                            return None;
+                        }
+                        let outcome = resolve_one(&packages[index], platform_skip_flags[index]);
+                        if outcome.is_err() {
+                            failed.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        Some(outcome)
+                    })
+                    .collect(),
+                None => packages
                     .par_iter()
                     .zip(platform_skip_flags.par_iter())
                     .map(|(package, &platform_skipped)| {
@@ -320,21 +403,30 @@ pub(crate) fn read_installed_manifest_metadata_with_graph(
                         }
                         Some(outcome)
                     })
-                    .collect()
+                    .collect(),
             })
         } else {
-            packages
-                .iter()
-                .zip(&platform_skip_flags)
-                .map(|(package, &platform_skipped)| Some(resolve_one(package, platform_skipped)))
-                .collect()
+            match selected_indices.as_deref() {
+                Some(indices) => indices
+                    .iter()
+                    .map(|&index| Some(resolve_one(&packages[index], platform_skip_flags[index])))
+                    .collect(),
+                None => packages
+                    .iter()
+                    .zip(&platform_skip_flags)
+                    .map(|(package, &platform_skipped)| {
+                        Some(resolve_one(package, platform_skipped))
+                    })
+                    .collect(),
+            }
         };
 
-        let mut metadata_by_instance = HashMap::with_capacity(packages.len());
+        let mut metadata_by_instance = HashMap::with_capacity(target_count);
         let mut metadata_by_legacy_key = HashMap::new();
         let mut platform_skipped_instances = HashSet::new();
         let mut platform_skipped_legacy_keys = HashSet::new();
-        for (index, outcome) in outcomes.into_iter().enumerate() {
+        for (slot, outcome) in outcomes.into_iter().enumerate() {
+            let index = selected_indices.as_deref().map_or(slot, |ids| ids[slot]);
             let outcome = match outcome {
                 Some(outcome) => outcome?,
                 None => resolve_one(&packages[index], platform_skip_flags[index])?,
@@ -1218,6 +1310,26 @@ fn installed_package_paths_with_roots(
     store_links_roots: &[StoreLinksRoot],
     probe_counter: Option<&mut usize>,
 ) -> Result<HashMap<PackageInventoryKey, PathBuf>, LpmError> {
+    installed_package_paths_with_roots_filtered(
+        project_dir,
+        lockfile,
+        indexes,
+        roots,
+        store_links_roots,
+        probe_counter,
+        None,
+    )
+}
+
+fn installed_package_paths_with_roots_filtered(
+    project_dir: &Path,
+    lockfile: &Lockfile,
+    indexes: &graph::PackageIndexes<'_>,
+    roots: &[(String, usize, graph::PackageScope)],
+    store_links_roots: &[StoreLinksRoot],
+    probe_counter: Option<&mut usize>,
+    needed_nodes: Option<&[bool]>,
+) -> Result<HashMap<PackageInventoryKey, PathBuf>, LpmError> {
     let project_dir = project_dir.canonicalize()?;
     let mut resolver = SlotResolver::new(store_links_roots, probe_counter);
     let mut paths = HashMap::with_capacity(lockfile.packages.len());
@@ -1227,6 +1339,9 @@ fn installed_package_paths_with_roots(
     let mut pending = VecDeque::with_capacity(roots.len());
 
     for (local, index, _) in roots {
+        if needed_nodes.is_some_and(|mask| !mask[*index]) {
+            continue;
+        }
         if queued_indexes[*index] {
             continue;
         }
@@ -1257,6 +1372,9 @@ fn installed_package_paths_with_roots(
         };
 
         for (local, target_index) in graph::package_targets(package, indexes) {
+            if needed_nodes.is_some_and(|mask| !mask[target_index]) {
+                continue;
+            }
             if queued_indexes[target_index] {
                 continue;
             }

@@ -154,9 +154,11 @@ fn rebuild_store_version(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
+    client: &lpm_registry::RegistryClient,
     project_dir: &Path,
     specific_packages: &[String],
     all: bool,
+    query: Option<&crate::commands::query::QuerySelector>,
     dry_run: bool,
     force: bool,
     timeout_secs: Option<u64>,
@@ -196,24 +198,51 @@ pub async fn run(
 ) -> Result<(), LpmError> {
     crate::commands::install::workspace_lockfile::scope_member_project_mutation(
         project_dir,
-        run_with_report(
-            project_dir,
-            specific_packages,
-            all,
-            dry_run,
-            force,
-            timeout_secs,
-            json_output,
-            deny_all,
-            no_sandbox,
-            strict_sandbox,
-            sandbox_log,
-            effective_policy,
-            advisor_approvals,
-            true,
-            None,
-            ProvenanceCheck::Lockfile,
-        ),
+        async move {
+            let (effective_deny_all, query_match_set) = match query {
+                Some(selector) => {
+                    let project_config =
+                        crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(
+                            project_dir,
+                        )?;
+                    if deny_all || project_config.deny_all {
+                        // Preserve denial so a subsequent config read cannot
+                        // clear `denyAll` and run an unfiltered rebuild.
+                        (true, None)
+                    } else {
+                        let set = crate::commands::query::evaluate_project_query(
+                            client,
+                            project_dir,
+                            selector,
+                        )
+                        .await?;
+                        set.require_decided()?;
+                        (false, Some(set))
+                    }
+                }
+                None => (deny_all, None),
+            };
+            run_with_report_and_query(
+                project_dir,
+                specific_packages,
+                all,
+                query_match_set.as_ref(),
+                dry_run,
+                force,
+                timeout_secs,
+                json_output,
+                effective_deny_all,
+                no_sandbox,
+                strict_sandbox,
+                sandbox_log,
+                effective_policy,
+                advisor_approvals,
+                true,
+                None,
+                ProvenanceCheck::Lockfile,
+            )
+            .await
+        },
     )
     .await
     .map(|_| ())
@@ -224,6 +253,50 @@ pub(crate) async fn run_with_report(
     project_dir: &Path,
     specific_packages: &[String],
     all: bool,
+    dry_run: bool,
+    force: bool,
+    timeout_secs: Option<u64>,
+    json_output: bool,
+    deny_all: bool,
+    no_sandbox: bool,
+    strict_sandbox: bool,
+    sandbox_log: bool,
+    effective_policy: ScriptPolicy,
+    advisor_approvals: Option<
+        &std::collections::HashSet<crate::triage_advisor_session::AdvisorApprovalKey>,
+    >,
+    emit_summary: bool,
+    policy_project_dir: Option<&Path>,
+    provenance_check: ProvenanceCheck,
+) -> Result<RebuildRunReport, LpmError> {
+    run_with_report_and_query(
+        project_dir,
+        specific_packages,
+        all,
+        None,
+        dry_run,
+        force,
+        timeout_secs,
+        json_output,
+        deny_all,
+        no_sandbox,
+        strict_sandbox,
+        sandbox_log,
+        effective_policy,
+        advisor_approvals,
+        emit_summary,
+        policy_project_dir,
+        provenance_check,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_with_report_and_query(
+    project_dir: &Path,
+    specific_packages: &[String],
+    all: bool,
+    query_filter: Option<&crate::commands::query::QueryMatchSet>,
     dry_run: bool,
     force: bool,
     timeout_secs: Option<u64>,
@@ -252,6 +325,7 @@ pub(crate) async fn run_with_report(
             project_dir,
             specific_packages,
             all,
+            query_filter,
             dry_run,
             force,
             timeout_secs,
@@ -287,6 +361,7 @@ async fn run_under_store_lock(
     project_dir: &Path,
     specific_packages: &[String],
     all: bool,
+    query_filter: Option<&crate::commands::query::QueryMatchSet>,
     dry_run: bool,
     force: bool,
     timeout_secs: Option<u64>,
@@ -393,6 +468,35 @@ async fn run_under_store_lock(
             .map_err(|e| LpmError::PackageJson(format!("{e}")))?;
     let user_bound = crate::security_approval::authorized_capability_user_bound();
 
+    // Short-circuit before building virtual-store baselines when `--query`
+    // matched zero packages and no stale-trustedDependencies check is needed.
+    if let Some(match_set) = query_filter
+        && match_set.matched.is_empty()
+        && (json_output || policy.trusted_dependencies.is_empty())
+    {
+        if json_output {
+            let result = if dry_run {
+                rebuild_dry_run_envelope(&[], &[], force_security_floor)
+            } else {
+                rebuild_summary_envelope(
+                    0,
+                    &[],
+                    force_security_floor,
+                    &BuildCacheMetrics::default(),
+                )
+            };
+            if emit_summary {
+                println!("{}", serde_json::to_string_pretty(&result).unwrap());
+            }
+        } else {
+            install_ui::done_untrusted(&format!(
+                "No packages with lifecycle scripts matched selector `{}`.",
+                lpm_common::sanitize_terminal_inline(&match_set.selector)
+            ));
+        }
+        return Ok(RebuildRunReport::default());
+    }
+
     // Build the virtual-store link-entry index once before the per-package loop,
     // scoped to this project's tree. A global scan is ambiguous when
     // same-coordinate packages coexist; the project-scoped walk avoids
@@ -417,7 +521,7 @@ async fn run_under_store_lock(
     // (plus trustedDependencies names needed for stale-entry warnings in text
     // mode) and defer scanning unrelated packages unless the all-already-built
     // text summary actually needs global totals.
-    let filter_for_named_request = !specific_packages.is_empty();
+    let filter_for_named_request = !specific_packages.is_empty() || query_filter.is_some();
     let trusted_dep_names: std::collections::HashSet<String> =
         if filter_for_named_request && !json_output {
             policy
@@ -430,14 +534,22 @@ async fn run_under_store_lock(
         };
     let mut skipped_during_named_filter: Vec<&lpm_lockfile::LockedPackage> = Vec::new();
     let mut scriptable_packages: Vec<ScriptablePackage> = Vec::new();
+    let mut scriptable_query_matched: Vec<bool> = Vec::new();
 
     for lp in &lockfile.packages {
-        if filter_for_named_request
-            && !name_matches_specific_request(&lp.name, specific_packages)
-            && !trusted_dep_names.contains(&lp.name)
-        {
-            skipped_during_named_filter.push(lp);
-            continue;
+        let matches_query = query_filter.is_none_or(|set| set.matches_locked_package(lp));
+        if filter_for_named_request {
+            let matches_request = if query_filter.is_some() {
+                matches_query
+            } else {
+                name_matches_specific_request(&lp.name, specific_packages)
+            };
+            if !matches_request && !trusted_dep_names.contains(&lp.name) {
+                if query_filter.is_none() {
+                    skipped_during_named_filter.push(lp);
+                }
+                continue;
+            }
         }
         // Virtual-store-aware lookup, routed through the invocation-local index.
         // `live_package_dir` returns `None` when the package isn't in
@@ -571,6 +683,7 @@ async fn run_under_store_lock(
             is_trusted,
             trust_reason,
         });
+        scriptable_query_matched.push(matches_query);
     }
 
     // If the kill-switch suspended any
@@ -610,6 +723,12 @@ async fn run_under_store_lock(
             if emit_summary {
                 println!("{}", serde_json::to_string_pretty(&result).unwrap());
             }
+        } else if let Some(match_set) = query_filter {
+            install_ui::done_untrusted(&format!(
+                "No packages with lifecycle scripts matched selector `{}`.",
+                lpm_common::sanitize_terminal_inline(&match_set.selector)
+            ));
+            warn_stale_trusted_deps(&policy, &scriptable_packages);
         } else {
             install_ui::done("No packages have lifecycle scripts · nothing to build");
             warn_stale_trusted_deps(&policy, &scriptable_packages);
@@ -623,12 +742,18 @@ async fn run_under_store_lock(
     }
 
     // Determine which packages to build
-    let selected_for_policy: Vec<&ScriptablePackage> = if !specific_packages.is_empty() {
+    let selected_for_policy: Vec<&ScriptablePackage> = if query_filter.is_some() {
+        scriptable_packages
+            .iter()
+            .zip(&scriptable_query_matched)
+            .filter_map(|(package, &matched)| matched.then_some(package))
+            .collect()
+    } else if !specific_packages.is_empty() {
         select_named_packages(&scriptable_packages, specific_packages)?
     } else {
         widen_to_build_by_policy(&scriptable_packages, all, effective_policy)
     };
-    if (all || !specific_packages.is_empty())
+    if (all || !specific_packages.is_empty() || query_filter.is_some())
         && effective_policy != ScriptPolicy::Allow
         && selected_for_policy
             .iter()
@@ -731,6 +856,27 @@ async fn run_under_store_lock(
             if emit_summary {
                 println!("{}", serde_json::to_string_pretty(&result).unwrap());
             }
+        } else if let Some(match_set) = query_filter {
+            if covered_packages.is_empty() {
+                install_ui::done_untrusted(&format!(
+                    "No packages with lifecycle scripts matched selector `{}`.",
+                    lpm_common::sanitize_terminal_inline(&match_set.selector)
+                ));
+            } else {
+                let matched_total = covered_packages.len();
+                let matched_built = scriptable_packages
+                    .iter()
+                    .zip(&scriptable_query_matched)
+                    .filter(|(p, matched)| **matched && p.is_built)
+                    .count();
+                install_ui::done_untrusted(&format!(
+                    "All {matched_built}/{matched_total} matched packages with scripts are already built."
+                ));
+                if !force {
+                    eprintln!("  Use {} to rebuild.", "--force".dimmed());
+                }
+            }
+            print_approvals_a_dry_run_left(&dry_run_approvals);
         } else {
             let mut total = scriptable_packages.len();
             let mut built = scriptable_packages.iter().filter(|p| p.is_built).count();

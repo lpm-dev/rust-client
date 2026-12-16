@@ -2168,6 +2168,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 secrets,
                 fix,
                 dry_run,
+                query,
             } = args;
             let cwd = package_root_for(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
@@ -2186,6 +2187,12 @@ async fn async_main(cli: Cli) -> Result<()> {
                         message: "`lpm audit fix` cannot be combined with `--secrets`".into(),
                     });
                 }
+                if query.is_some() {
+                    return Err(lpm_common::LpmError::Usage {
+                        kind: lpm_common::UsageKind::ArgumentConflict,
+                        message: "`lpm audit fix` cannot be combined with `--query`".into(),
+                    });
+                }
                 commands::audit::run_fix(&client, &cwd, cli.json, *dry_run).await
             } else if let Some(commands::audit::AuditCmd::Signatures) = action.as_ref() {
                 if fix {
@@ -2200,19 +2207,26 @@ async fn async_main(cli: Cli) -> Result<()> {
                         message: "`lpm audit signatures` cannot be combined with `--secrets`".into(),
                     });
                 }
+                if query.is_some() {
+                    return Err(lpm_common::LpmError::Usage {
+                        kind: lpm_common::UsageKind::ArgumentConflict,
+                        message: "`lpm audit signatures` cannot be combined with `--query`".into(),
+                    });
+                }
                 commands::audit::run_signatures(&client, &cwd, cli.json).await
             } else if fix {
                 commands::audit::run_fix(&client, &cwd, cli.json, dry_run).await
             } else if secrets {
                 commands::audit::run_secrets(&cwd, cli.json, fail_on).await
             } else {
-                commands::audit::run(&client, &cwd, cli.json, level, fail_on).await
+                commands::audit::run(&client, &cwd, cli.json, level, fail_on, query.as_ref()).await
             }
         }
         Commands::Query(args) => {
             let security_args::QueryArgs {
                 selector,
                 count,
+                check,
                 query_verbose,
                 assert_none,
                 expect,
@@ -2221,10 +2235,23 @@ async fn async_main(cli: Cli) -> Result<()> {
                 explain,
                 against,
             } = args;
+            let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            if let Some(check_name) = check {
+                let project_dir = package_root_for(&cwd, cli.json);
+                let filter_name = (!check_name.is_empty()).then_some(check_name.as_str());
+                return commands::query::run_checks(
+                    &client,
+                    &project_dir,
+                    filter_name,
+                    cli.json,
+                    from_lockfile,
+                    against.as_deref(),
+                )
+                .await;
+            }
             let expectation = expect.or_else(|| {
                 assert_none.then_some(lpm_security::query::ExpectConstraint::Eq(0))
             });
-            let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             commands::query::run(
                 &client,
                 &cwd,
@@ -2244,14 +2271,16 @@ async fn async_main(cli: Cli) -> Result<()> {
             let security_args::LicensesArgs {
                 fail_on,
                 deny,
+                query,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            commands::licenses::run(&cwd, &fail_on, &deny, cli.json)
+            commands::licenses::run(&client, &cwd, &fail_on, &deny, query.as_ref(), cli.json).await
         }
         Commands::Rebuild(args) => {
             let lifecycle_args::RebuildArgs {
                 packages,
                 all,
+                query,
                 dry_run,
                 force,
                 timeout,
@@ -2301,9 +2330,11 @@ async fn async_main(cli: Cli) -> Result<()> {
             );
 
             commands::rebuild::run(
+                &client,
                 &cwd,
                 &packages,
                 all,
+                query.as_ref(),
                 dry_run,
                 force,
                 timeout,
@@ -2654,6 +2685,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 global,
                 group,
                 dry_run,
+                query,
             } = args;
             if global {
                 // global-scoped approve-scripts reads the
@@ -2674,13 +2706,14 @@ async fn async_main(cli: Cli) -> Result<()> {
                 .await
             } else {
                 let cwd = package_root_for(
-                &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
-                cli.json,
-            );
+                    &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
+                    cli.json,
+                );
                 commands::approve_scripts::run(
                     &client,
                     &cwd,
                     package.as_deref(),
+                    query.as_ref(),
                     yes,
                     list,
                     dry_run,
@@ -2718,9 +2751,18 @@ async fn async_main(cli: Cli) -> Result<()> {
                 format,
                 output,
                 registry_metadata,
+                query,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            commands::sbom::run(&client, &cwd, format, output.as_deref(), registry_metadata).await
+            commands::sbom::run(
+                &client,
+                &cwd,
+                format,
+                output.as_deref(),
+                registry_metadata,
+                query.as_ref(),
+            )
+            .await
         }
         Commands::Plugin(args) => {
             let build_args::PluginArgs { action } = args;
@@ -3407,6 +3449,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 all_paths,
                 depth,
                 filter,
+                query,
                 prod,
                 dev,
                 no_open,
@@ -3414,6 +3457,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let why_path_limit = lifecycle_args::WhyPathLimitArgs { limit, all_paths }.limit();
             commands::graph::run(
+                &client,
                 &cwd,
                 package.as_deref(),
                 why.as_deref(),
@@ -3421,6 +3465,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 format,
                 depth.map(std::num::NonZeroUsize::get),
                 filter.as_deref(),
+                query.as_ref(),
                 prod,
                 dev,
                 cli.json,
@@ -3436,12 +3481,14 @@ async fn async_main(cli: Cli) -> Result<()> {
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             commands::graph::run(
+                &client,
                 &cwd,
                 None,
                 Some(package.as_str()),
                 paths.limit(),
                 commands::graph::GraphFormat::Tree,
                 depth.map(std::num::NonZeroUsize::get),
+                None,
                 None,
                 false,
                 false,

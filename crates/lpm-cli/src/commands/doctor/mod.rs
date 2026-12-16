@@ -430,6 +430,24 @@ async fn run_inner(
         }
     };
     let package_manifest_valid = package_manifest.is_some();
+    let named_queries_task = if all
+        && let Some(pkg) = package_manifest.as_deref()
+        && let Some(lpm_cfg) = pkg.lpm.as_ref()
+        && let Some(raw_queries) = lpm_cfg.queries.as_ref()
+        && raw_queries.as_object().is_none_or(|map| !map.is_empty())
+    {
+        let diagnostic_client = client.clone_with_config();
+        let project = project_dir.to_path_buf();
+        let raw_queries = raw_queries.clone();
+        let captured_ws = crate::workspace_discovery_cache::capture_scope();
+        Some(tokio::spawn(
+            crate::workspace_discovery_cache::scope_captured(captured_ws, async move {
+                check_named_queries(&diagnostic_client, &project, &raw_queries).await
+            }),
+        ))
+    } else {
+        None
+    };
 
     if let Some(pkg_parsed) = package_manifest.as_ref() {
         match crate::linker_config::resolve_effective_linker_with_source(
@@ -959,6 +977,15 @@ async fn run_inner(
         {
             checks.push(check);
         }
+        if let Some(task) = named_queries_task {
+            let check = task.await.unwrap_or_else(|error| {
+                Check::fail(
+                    &doctor_catalog::NAMED_QUERY_CHECKS_FAILED,
+                    &format!("named query task panicked: {error}"),
+                )
+            });
+            checks.push(check);
+        }
     }
 
     if let Some(progress) = sweep_progress.take() {
@@ -1288,4 +1315,82 @@ fn replace_project_node_modules_link(project_dir: &Path) -> Result<(), LpmError>
         ))
     })?;
     lpm_linker::ensure_project_node_modules(project_dir)
+}
+
+async fn check_named_queries(
+    client: &RegistryClient,
+    project_dir: &Path,
+    raw_queries: &serde_json::Value,
+) -> Check {
+    match crate::commands::query::evaluate_named_checks(
+        client,
+        project_dir,
+        Some(raw_queries),
+        None,
+        false,
+        None,
+        true,
+        true,
+    )
+    .await
+    {
+        Ok(outcome) => {
+            if outcome.results.is_empty() {
+                return Check::pass(
+                    &doctor_catalog::NAMED_QUERY_CHECKS_PASS,
+                    &format!(
+                        "0 standalone checks ({} diff check(s) require `lpm query --check --against <ref>`)",
+                        outcome.skipped_diff
+                    ),
+                );
+            }
+            let failed: Vec<String> = outcome
+                .results
+                .iter()
+                .filter(|r| !r.passed)
+                .map(|r| {
+                    let safe_name = lpm_common::sanitize_terminal_inline(&r.name);
+                    if r.undecided > 0 {
+                        format!(
+                            "{safe_name} (matched {}, {} undecided, expected {})",
+                            r.count, r.undecided, r.expect
+                        )
+                    } else {
+                        format!("{safe_name} (matched {}, expected {})", r.count, r.expect)
+                    }
+                })
+                .collect();
+            if failed.is_empty() {
+                let suffix = if outcome.skipped_diff > 0 {
+                    format!(
+                        " ({} diff check(s) require --against)",
+                        outcome.skipped_diff
+                    )
+                } else {
+                    String::new()
+                };
+                Check::pass(
+                    &doctor_catalog::NAMED_QUERY_CHECKS_PASS,
+                    &format!("{} check(s) passed{suffix}", outcome.results.len()),
+                )
+            } else {
+                Check::fail(
+                    &doctor_catalog::NAMED_QUERY_CHECKS_FAILED,
+                    &format!(
+                        "{} of {} check(s) failed: {} — run `lpm query --check`",
+                        failed.len(),
+                        outcome.results.len(),
+                        failed.join(", ")
+                    ),
+                )
+            }
+        }
+        Err(error) => Check::fail(
+            &doctor_catalog::NAMED_QUERY_CHECKS_FAILED,
+            &format!(
+                "named query evaluation failed: {}",
+                lpm_common::sanitize_terminal_inline(&error.to_string())
+            ),
+        ),
+    }
 }

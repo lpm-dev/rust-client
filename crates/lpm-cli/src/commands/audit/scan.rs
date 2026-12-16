@@ -4,8 +4,11 @@ use futures::StreamExt;
 use lpm_common::LpmError;
 use lpm_registry::RegistryClient;
 
-use super::behavior::{BehavioralSummary, package_result_key, run_behavioral_analysis};
+use super::behavior::{
+    BehavioralSummary, package_result_key, run_behavioral_analysis_with_options,
+};
 use super::discovery::{self, DiscoveryResult, ScanMode};
+use super::inventory::{BehavioralAnalyses, PackageInventory, ProjectV2BaselineIndex};
 use super::osv::{OsvVulnerability, collect_osv_queries, run_osv_queries};
 use super::policy::{AuditLevel, min_severity_level, severity_level};
 use super::registry::{registry_audit_result, validate_registry_version};
@@ -58,24 +61,116 @@ impl RegistryAccess<'_> {
     }
 }
 
+pub(super) struct PreloadedAuditInput {
+    pub(super) inventory: PackageInventory,
+    pub(super) matched_indices: Vec<usize>,
+    pub(super) analysis_loaded: bool,
+}
+
 pub(super) async fn run_scan(
     registry: RegistryAccess<'_>,
     project_dir: &Path,
     store_version: lpm_store::StoreVersion,
     json_output: bool,
     level: Option<AuditLevel>,
+    query_filter: Option<&crate::commands::query::QueryMatchSet>,
 ) -> Result<AuditScan, LpmError> {
-    let discovery = discovery::discover_packages_retaining_parsed_lpm_lockfile(project_dir)?;
+    run_scan_with_preloaded(
+        registry,
+        project_dir,
+        store_version,
+        json_output,
+        level,
+        query_filter,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn run_scan_with_preloaded(
+    registry: RegistryAccess<'_>,
+    project_dir: &Path,
+    store_version: lpm_store::StoreVersion,
+    json_output: bool,
+    level: Option<AuditLevel>,
+    query_filter: Option<&crate::commands::query::QueryMatchSet>,
+    preloaded: Option<PreloadedAuditInput>,
+) -> Result<AuditScan, LpmError> {
+    let (discovery, baseline_lockfile, prebuilt_index, preloaded_analyses): (
+        DiscoveryResult,
+        Option<std::sync::Arc<lpm_lockfile::Lockfile>>,
+        Option<ProjectV2BaselineIndex>,
+        Option<BehavioralAnalyses>,
+    ) = if let Some(PreloadedAuditInput {
+        mut inventory,
+        matched_indices,
+        analysis_loaded,
+    }) = preloaded
+    {
+        // Capture the full pre-filter lockfile and already-built baseline index
+        // before pruning so virtual-store instance traversal never loses parent rows.
+        let full_lockfile = inventory.discovery.retained_lpm_lockfile_arc();
+        let baseline_index = inventory.baseline_index.take();
+        if query_filter.is_some() {
+            let mut remove = vec![true; inventory.discovery.packages.len()];
+            for idx in matched_indices {
+                if let Some(slot) = remove.get_mut(idx) {
+                    *slot = false;
+                }
+            }
+            inventory.remove_marked(&remove);
+        }
+        let analyses = analysis_loaded.then_some(BehavioralAnalyses {
+            analyses: inventory.analyses,
+            source_paths: inventory.source_paths,
+            not_installed: inventory.not_installed,
+        });
+        (inventory.discovery, full_lockfile, baseline_index, analyses)
+    } else {
+        let mut discovery =
+            discovery::discover_packages_retaining_parsed_lpm_lockfile(project_dir)?;
+        let full_lockfile = discovery.retained_lpm_lockfile_arc();
+        if let Some(match_set) = query_filter {
+            let lockfile_rows = full_lockfile.as_deref().map(|lf| lf.packages.as_slice());
+            let remove: Vec<bool> = discovery
+                .packages
+                .iter()
+                .enumerate()
+                .map(|(idx, package)| {
+                    let source = lockfile_rows
+                        .and_then(|rows| rows.get(idx))
+                        .and_then(|row| row.source.as_deref());
+                    !match_set.matches_discovered_package_with_source(package, source)
+                })
+                .collect();
+            discovery.remove_packages(&remove);
+        }
+        (discovery, full_lockfile, None, None)
+    };
+
+    if discovery.packages.is_empty() {
+        return Ok(AuditScan {
+            discovery,
+            lpm_packages: Vec::new(),
+            results: Vec::new(),
+            behavioral: BehavioralSummary::empty(),
+            osv_vulnerabilities: Vec::new(),
+            osv_degraded_reason: None,
+            checked_lpm: 0,
+        });
+    }
+
     let lpm_packages: Vec<(String, String)> = discovery
         .packages
         .iter()
         .filter(|package| package.name.starts_with("@lpm.dev/"))
         .map(|package| (package.name.clone(), package.version.clone()))
         .collect();
-    let needs_store_lock = discovery
-        .packages
-        .iter()
-        .any(|package| matches!(package.scan_mode, ScanMode::RegistryAndStore));
+    let needs_store_lock = preloaded_analyses.is_none()
+        && discovery
+            .packages
+            .iter()
+            .any(|package| matches!(package.scan_mode, ScanMode::RegistryAndStore));
     let store_lock = if needs_store_lock {
         Some(lpm_common::LpmRoot::from_env()?.store_lock())
     } else {
@@ -125,25 +220,31 @@ pub(super) async fn run_scan(
     let behavioral = if let Some(lock_path) = store_lock {
         let mut summary = None;
         lpm_common::with_shared_lock(lock_path, || {
-            summary = Some(run_behavioral_analysis(
+            summary = Some(run_behavioral_analysis_with_options(
                 &discovery,
                 &mut behavioral_results,
                 &lpm_packages,
                 json_output,
                 level,
                 store_version,
+                None,
+                baseline_lockfile.as_deref(),
+                prebuilt_index.as_ref(),
             ));
             Ok(())
         })
         .map(|()| summary.expect("behavioral summary is set while the shared lock is held"))
     } else {
-        Ok(run_behavioral_analysis(
+        Ok(run_behavioral_analysis_with_options(
             &discovery,
             &mut behavioral_results,
             &lpm_packages,
             json_output,
             level,
             store_version,
+            preloaded_analyses,
+            baseline_lockfile.as_deref(),
+            prebuilt_index.as_ref(),
         ))
     };
 

@@ -35,6 +35,7 @@ impl GraphFormat {
 /// Run the `lpm graph` command.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
+    client: &lpm_registry::RegistryClient,
     project_dir: &Path,
     package: Option<&str>,
     why: Option<&str>,
@@ -42,6 +43,7 @@ pub async fn run(
     format: GraphFormat,
     max_depth: Option<usize>,
     filter: Option<&str>,
+    query: Option<&crate::commands::query::QuerySelector>,
     prod_only: bool,
     dev_only: bool,
     json_output: bool,
@@ -76,6 +78,26 @@ pub async fn run(
     }
     let project_dir = selected_project_dir.as_path();
     let lockfile = selected.lockfile;
+
+    // Evaluate `--query` before building/pruning the graph so undecided or
+    // failing selectors abort immediately without graph construction work.
+    let query_match_set = match query {
+        Some(selector) => {
+            let evaluation = crate::commands::query::evaluate_project_query_with_inventory(
+                client,
+                project_dir,
+                selector,
+                crate::commands::query::QueryEvalOptions {
+                    keep_omitted_rows: true,
+                    populate_lpm_dependencies: false,
+                },
+            )
+            .await?;
+            evaluation.match_set.require_decided()?;
+            Some(evaluation.match_set)
+        }
+        None => None,
+    };
 
     // Read package.json once, reuse for both direct deps and root name
     let pkg_json_path = project_dir.join("package.json");
@@ -176,6 +198,17 @@ pub async fn run(
     // Apply --filter at the graph level so ALL renderers see the filtered graph
     if let Some(f) = filter {
         graph_render::filter_graph(&mut graph, f);
+        mutated = true;
+        depths_dirty = true;
+    }
+
+    // Apply --query at the graph level so ALL renderers see the filtered graph
+    if let Some(match_set) = query_match_set.as_ref() {
+        graph_render::filter_graph_matching(&mut graph, |_key, node| {
+            node.lockfile_index
+                .and_then(|idx| lockfile.packages.get(idx))
+                .is_some_and(|lp| match_set.matches_locked_package(lp))
+        });
         mutated = true;
         depths_dirty = true;
     }
@@ -1273,12 +1306,15 @@ mod tests {
         )
         .unwrap();
 
+        let client = lpm_registry::RegistryClient::new();
         let result = rt.block_on(run(
+            &client,
             dir.path(),
             None,
             None,
             None,
             GraphFormat::Tree,
+            None,
             None,
             None,
             false,

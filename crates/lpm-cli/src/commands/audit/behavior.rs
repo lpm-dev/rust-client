@@ -14,6 +14,16 @@ pub(super) struct BehavioralSummary {
     pub(super) coverage: BehavioralCoverage,
 }
 
+impl BehavioralSummary {
+    pub(super) fn empty() -> Self {
+        Self {
+            packages_scanned: 0,
+            packages_with_actionable_findings: 0,
+            coverage: BehavioralCoverage::new(),
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 pub(super) struct BehavioralCoverage {
     pub(super) complete: bool,
@@ -77,14 +87,40 @@ impl BehavioralCoverage {
 }
 
 /// Run behavioral analysis on all scannable packages.
-///
+#[cfg(test)]
 pub(super) fn run_behavioral_analysis(
+    discovery: &DiscoveryResult,
+    results: &mut Vec<AuditResult>,
+    lpm_packages: &[(String, String)],
+    json_output: bool,
+    level: Option<AuditLevel>,
+    store_version: lpm_store::StoreVersion,
+) -> BehavioralSummary {
+    run_behavioral_analysis_with_options(
+        discovery,
+        results,
+        lpm_packages,
+        json_output,
+        level,
+        store_version,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Run behavioral analysis on all scannable packages.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_behavioral_analysis_with_options(
     discovery: &DiscoveryResult,
     results: &mut Vec<AuditResult>,
     lpm_packages: &[(String, String)],
     _json_output: bool,
     level: Option<AuditLevel>,
     store_version: lpm_store::StoreVersion,
+    preloaded_analyses: Option<inventory::BehavioralAnalyses>,
+    baseline_lockfile: Option<&lpm_lockfile::Lockfile>,
+    prebuilt_index: Option<&inventory::ProjectV2BaselineIndex>,
 ) -> BehavioralSummary {
     let lpm_names: HashSet<&str> = lpm_packages.iter().map(|(n, _)| n.as_str()).collect();
 
@@ -101,7 +137,14 @@ pub(super) fn run_behavioral_analysis(
         analyses,
         source_paths,
         not_installed,
-    } = inventory::load_behavioral_analyses(discovery, store_version);
+    } = preloaded_analyses.unwrap_or_else(|| {
+        inventory::load_behavioral_analyses_with_lockfile(
+            discovery,
+            store_version,
+            baseline_lockfile,
+            prebuilt_index,
+        )
+    });
 
     let mut scanned = 0usize;
     let mut with_actionable_findings = 0usize;
