@@ -184,6 +184,9 @@ fn lookup_macos_route_interface_native(ip: IpAddr) -> Option<String> {
         return None;
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    unsafe {
+        let _ = libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    }
 
     let tv = libc::timeval {
         tv_sec: 0,
@@ -259,6 +262,12 @@ fn lookup_macos_route_interface_native(ip: IpAddr) -> Option<String> {
     let mut resp = [0u8; 2048];
     for _ in 0..64 {
         let n = unsafe { libc::read(fd.as_raw_fd(), resp.as_mut_ptr().cast(), resp.len()) };
+        if n < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return None;
+        }
         if n < hdr_len as isize {
             return None;
         }

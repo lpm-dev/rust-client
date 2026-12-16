@@ -39,12 +39,17 @@ SET LOCAL IntervalStyle = 'postgres'; \
 SET LOCAL extra_float_digits = '0'; \
 SET LOCAL bytea_output = 'hex';";
 
-/// Builds the hardened transaction preamble, adding PG 17+ `transaction_timeout`
-/// neutralization so a role-level `ALTER ROLE ... SET transaction_timeout = '1ms'`
-/// cannot abort opening or end-of-session checks.
+/// Builds the hardened transaction preamble, placing PG 17+ `transaction_timeout`
+/// neutralization right after `BEGIN READ ONLY;` so a role-level
+/// `ALTER ROLE ... SET transaction_timeout = '1ms'` cannot abort the remaining
+/// preamble statements.
 pub fn hardened_tx_preamble(server_version_major: Option<u16>) -> String {
     if server_version_major.is_some_and(|major| major >= 17) {
-        format!("{HARDENED_TX_PREAMBLE} SET LOCAL transaction_timeout = '0';")
+        HARDENED_TX_PREAMBLE.replacen(
+            "BEGIN READ ONLY; ",
+            "BEGIN READ ONLY; SET LOCAL transaction_timeout = '0'; ",
+            1,
+        )
     } else {
         HARDENED_TX_PREAMBLE.to_owned()
     }

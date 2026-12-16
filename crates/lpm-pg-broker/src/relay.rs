@@ -347,8 +347,8 @@ impl SessionShared {
     }
 
     fn abort_all_active_tasks(&self) {
-        let handles: Vec<AbortHandle> = self.active_conn_tasks.lock().values().cloned().collect();
-        for handle in handles {
+        let handles = std::mem::take(&mut *self.active_conn_tasks.lock());
+        for handle in handles.into_values() {
             handle.abort();
         }
     }
@@ -736,12 +736,16 @@ impl PgBrokerSession {
             {
                 fallback_candidates.push("postgres");
             }
+            let fallback_readability = CatalogReadability {
+                cron_job_readable: false,
+                ..earliest.readability
+            };
             let mut fallback_outcome: Option<EndCheckOutcome> = None;
             for fallback_db in fallback_candidates {
                 let (rejected_28p01, removed_3d000, after_res) = connect_and_capture_end_snapshot(
                     &self.shared,
                     fallback_db,
-                    earliest.readability,
+                    fallback_readability,
                 )
                 .await;
                 if rejected_28p01 {
@@ -904,6 +908,13 @@ async fn accept_loop(listener: TcpListener, shared: Arc<SessionShared>) {
                     continue;
                 };
                 let task_id = shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
+                // Hold `active_conn_tasks` across the revoked check, spawn, and insert
+                // so a short-lived task cannot drop its guard before insertion and `Drop`
+                // cannot race past a newly spawned task.
+                let mut tasks = shared.active_conn_tasks.lock();
+                if shared.revoked.load(Ordering::Acquire) {
+                    continue;
+                }
                 let active_guard = ActiveConnectionGuard::enter(&shared, task_id);
                 let conn_shared = Arc::clone(&shared);
                 let handle = tokio::spawn(async move {
@@ -911,12 +922,7 @@ async fn accept_loop(listener: TcpListener, shared: Arc<SessionShared>) {
                     let _ = stream.set_nodelay(true);
                     handle_local_connection(stream, conn_shared, hs_permit).await;
                 });
-                let abort_handle = handle.abort_handle();
-                if shared.revoked.load(Ordering::Acquire) {
-                    abort_handle.abort();
-                } else {
-                    shared.active_conn_tasks.lock().insert(task_id, abort_handle);
-                }
+                tasks.insert(task_id, handle.abort_handle());
             }
         }
     }
@@ -1745,18 +1751,36 @@ async fn finish_local_startup(
     // initial cluster baseline exists) can receive `ReadyForQuery`.
     shared.touched_databases.lock().record(&filtered.database);
     if shared.needs_opening_inspection(&filtered.database) {
-        let Some(Ok(_inspect_guard)) = race_with_revoke(
+        let _inspect_guard = match race_with_revoke(
             &mut revoke_rx,
             timeout(HANDSHAKE_TIMEOUT, shared.inspection_lock.lock()),
         )
         .await
-        else {
-            let _ = timeout(
-                REVOKE_FATAL_WRITE_TIMEOUT,
-                local.send_fatal("57P01", "LPM Vault: session ended", None),
-            )
-            .await;
-            return;
+        {
+            None => {
+                let _ = timeout(
+                    REVOKE_FATAL_WRITE_TIMEOUT,
+                    local.send_fatal("57P01", "LPM Vault: session ended", None),
+                )
+                .await;
+                return;
+            }
+            Some(Err(_)) => {
+                let _ = timeout(
+                    Duration::from_millis(200),
+                    local.send_fatal(
+                        "08006",
+                        &format!(
+                            "LPM Vault ({}): timed out waiting for opening session inspection",
+                            shared.binding_label
+                        ),
+                        None,
+                    ),
+                )
+                .await;
+                return;
+            }
+            Some(Ok(guard)) => guard,
         };
 
         if shared.needs_opening_inspection(&filtered.database) {
@@ -1811,11 +1835,24 @@ async fn finish_local_startup(
                             if cluster_guard.is_none() {
                                 *cluster_guard = Some(snapshot.clone());
                             }
+                            drop(cluster_guard);
+                            shared
+                                .opening_snapshots
+                                .lock()
+                                .insert(filtered.database.clone(), snapshot);
+                        } else if shared.earliest_cluster_baseline.lock().is_some() {
+                            shared
+                                .opening_snapshots
+                                .lock()
+                                .insert(filtered.database.clone(), snapshot);
+                        } else {
+                            // A concurrent connection allowed client SQL before any
+                            // pre-client cluster baseline existed; do not record a late baseline.
+                            shared
+                                .opening_inspection_failed
+                                .lock()
+                                .insert(filtered.database.clone());
                         }
-                        shared
-                            .opening_snapshots
-                            .lock()
-                            .insert(filtered.database.clone(), snapshot);
                     }
                     Some(Err(err)) => {
                         tracing::warn!(
@@ -1964,26 +2001,27 @@ async fn finish_local_startup(
 async fn authenticate_local_scram(
     local: &mut LocalStreamAny,
     shared: &SessionShared,
-    unauth_budget: &mut usize,
+    _unauth_budget: &mut usize,
 ) -> Result<(), String> {
+    // Dedicated 2 KiB budget for the two local SCRAM client messages so valid
+    // near-10 KiB StartupMessages never fail SCRAM due to tight remaining budget.
+    let mut scram_budget: usize = 2048;
+
     local
         .write_msg(b'R', &encode_auth_sasl(&[MECH_SCRAM_SHA_256]))
         .await
         .map_err(|_| "LPM Vault: client disconnected during authentication".to_owned())?;
 
-    let max1 = (*unauth_budget).saturating_sub(5);
-    if max1 < 4 {
-        return Err("LPM Vault: startup byte budget exceeded".to_owned());
-    }
+    let max1 = scram_budget.saturating_sub(5);
     let (tag, body) = local
         .read_msg(max1)
         .await
         .map_err(|_| "LPM Vault: malformed SCRAM initial response".to_owned())?;
     let consumed1 = 5 + body.len();
-    if consumed1 > *unauth_budget {
-        return Err("LPM Vault: startup byte budget exceeded".to_owned());
+    if consumed1 > scram_budget {
+        return Err("LPM Vault: SCRAM message budget exceeded".to_owned());
     }
-    *unauth_budget -= consumed1;
+    scram_budget -= consumed1;
 
     if tag != b'p' {
         return Err("LPM Vault: expected SASLInitialResponse from client".to_owned());
@@ -2005,19 +2043,18 @@ async fn authenticate_local_scram(
         .await
         .map_err(|_| "LPM Vault: client disconnected during SCRAM challenge".to_owned())?;
 
-    let max2 = (*unauth_budget).saturating_sub(5);
+    let max2 = scram_budget.saturating_sub(5);
     if max2 < 4 {
-        return Err("LPM Vault: startup byte budget exceeded".to_owned());
+        return Err("LPM Vault: SCRAM message budget exceeded".to_owned());
     }
     let (tag2, client_final) = local
         .read_msg(max2)
         .await
         .map_err(|_| "LPM Vault: malformed SCRAM client-final message".to_owned())?;
     let consumed2 = 5 + client_final.len();
-    if consumed2 > *unauth_budget {
-        return Err("LPM Vault: startup byte budget exceeded".to_owned());
+    if consumed2 > scram_budget {
+        return Err("LPM Vault: SCRAM message budget exceeded".to_owned());
     }
-    *unauth_budget -= consumed2;
 
     if tag2 != b'p' {
         return Err("LPM Vault: expected SASLResponse from client".to_owned());
@@ -2048,6 +2085,13 @@ struct UpstreamAuthError {
     /// over verified TLS (distinguishing real password rejection from post-auth
     /// PG 17+ login event triggers).
     password_rejected_before_auth_ok: bool,
+    /// True ONLY when upstream returned SQLSTATE `3D000` BEFORE any
+    /// `ParameterStatus` / `BackendKeyData` (distinguishing real missing DB from
+    /// a PG 17+ login event trigger raising `3D000`).
+    database_removed_before_ready: bool,
+    /// True ONLY when upstream itself emitted an `ErrorResponse` (`E`) before any
+    /// authentication challenge (safe signal for strict-pooler `-c` options fallback).
+    upstream_pre_challenge_error: bool,
 }
 
 impl UpstreamAuthError {
@@ -2056,6 +2100,8 @@ impl UpstreamAuthError {
             sqlstate: sqlstate.into(),
             message: message.into(),
             password_rejected_before_auth_ok: false,
+            database_removed_before_ready: false,
+            upstream_pre_challenge_error: false,
         }
     }
 }
@@ -2066,19 +2112,44 @@ async fn connect_and_auth_upstream(
     upstream_params: &[(String, String)],
 ) -> Result<UpstreamAuthOutput, UpstreamAuthError> {
     let label = &shared.binding_label;
-    let auth_deadline = Instant::now() + shared.connect_timeout + HANDSHAKE_TIMEOUT;
+    if shared.circuit_breaker.lock().is_tripped() {
+        return Err(UpstreamAuthError::new(
+            "28P01",
+            format!(
+                "LPM Vault ({label}): binding held after prior upstream authentication failure; update the stored password to resume"
+            ),
+        ));
+    }
 
-    // Single-flight authentication gate on the per-credential-group circuit breaker
-    // so concurrent pool bursts can send at most ONE failed login (`28P01`) upstream.
-    let flight_gate = shared.circuit_breaker.lock().auth_flight_gate();
-    let _flight_guard = timeout_at(auth_deadline, flight_gate.lock())
+    // Dial TCP/Unix and negotiate upstream TLS concurrently WITHOUT holding
+    // `auth_flight_gate` so slow DNS/TCP/TLS handshakes never head-of-line block
+    // sibling connections or `run_end_check` (neither step transmits credentials).
+    let transport = dial_upstream(&shared.binding, shared.connect_timeout)
         .await
-        .map_err(|_| {
-            UpstreamAuthError::new(
-                "08006",
-                format!("LPM Vault ({label}): timed out waiting for upstream authentication gate"),
-            )
-        })?;
+        .map_err(|e| UpstreamAuthError::new("08006", e.to_string()))?;
+    let cancel_target = transport.cancel_target();
+
+    let (mut upstream, tls_cb_hash) = upgrade_upstream_transport(transport, shared)
+        .await
+        .map_err(|e| UpstreamAuthError::new("08006", format!("LPM Vault ({label}): {e}")))?;
+
+    // Acquire the single-flight authentication gate ONLY across PostgreSQL
+    // Startup + SCRAM/password verification, dropping it as soon as
+    // `AuthenticationOk` is validated so concurrent pool bursts can send at most
+    // ONE failed login (`28P01`) upstream without serializing dials or post-auth setup.
+    let flight_gate = shared.circuit_breaker.lock().auth_flight_gate();
+    let mut flight_guard = Some(
+        timeout(HANDSHAKE_TIMEOUT, flight_gate.lock())
+            .await
+            .map_err(|_| {
+                UpstreamAuthError::new(
+                    "08006",
+                    format!(
+                        "LPM Vault ({label}): timed out waiting for upstream authentication gate"
+                    ),
+                )
+            })?,
+    );
 
     if shared.circuit_breaker.lock().is_tripped() {
         return Err(UpstreamAuthError::new(
@@ -2089,14 +2160,7 @@ async fn connect_and_auth_upstream(
         ));
     }
 
-    let transport = dial_upstream(&shared.binding, shared.connect_timeout)
-        .await
-        .map_err(|e| UpstreamAuthError::new("08006", e.to_string()))?;
-    let cancel_target = transport.cancel_target();
-
-    let (mut upstream, tls_cb_hash) = upgrade_upstream_transport(transport, shared)
-        .await
-        .map_err(|e| UpstreamAuthError::new("08006", format!("LPM Vault ({label}): {e}")))?;
+    let auth_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
 
     let upstream_proto = if shared.upstream_supports_v3_2.load(Ordering::Acquire)
         && !shared.upstream_v3_2_downgraded.load(Ordering::Acquire)
@@ -2188,6 +2252,8 @@ async fn connect_and_auth_upstream(
                             shared.seen_scram_plus.store(true, Ordering::Release);
                         }
                         authenticated_ok = true;
+                        // Release single-flight gate immediately once password auth succeeded.
+                        drop(flight_guard.take());
                     }
                     AuthMessage::Md5Password(_) => {
                         return Err(UpstreamAuthError::new(
@@ -2409,6 +2475,8 @@ async fn connect_and_auth_upstream(
                 }
                 let password_rejected_before_auth_ok =
                     !authenticated_ok && sqlstate == "28P01" && shared.uses_upstream_tls();
+                let database_removed_before_ready = sqlstate == "3D000" && buffered_msgs.is_empty();
+                let upstream_pre_challenge_error = !challenged && !authenticated_ok;
                 if password_rejected_before_auth_ok {
                     shared.circuit_breaker.lock().record_auth_rejected();
                 }
@@ -2420,6 +2488,8 @@ async fn connect_and_auth_upstream(
                     sqlstate,
                     message: safe_msg,
                     password_rejected_before_auth_ok,
+                    database_removed_before_ready,
+                    upstream_pre_challenge_error,
                 });
             }
             b'v' => {
@@ -2625,6 +2695,7 @@ async fn connect_and_capture_end_snapshot(
         Ok(conn) => Ok(conn),
         Err(err)
             if shared.binding.mode != PgConnectionMode::Direct
+                && err.upstream_pre_challenge_error
                 && matches!(err.sqlstate.as_str(), "08P01" | "42704") =>
         {
             // Strict poolers (PgBouncer/Supavisor) can reject `-c` startup options;
@@ -2654,14 +2725,11 @@ async fn connect_and_capture_end_snapshot(
             .await;
             (false, false, snap)
         }
-        Err(err) => {
-            let removed_3d000 = err.sqlstate == "3D000";
-            (
-                err.password_rejected_before_auth_ok,
-                removed_3d000,
-                Err(err.message),
-            )
-        }
+        Err(err) => (
+            err.password_rejected_before_auth_ok,
+            err.database_removed_before_ready,
+            Err(err.message),
+        ),
     }
 }
 

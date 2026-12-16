@@ -510,8 +510,20 @@ async fn spawn_fake_pg_upstream(
                                         }
                                         // Valid RT1 opening probe + role privilege reply.
                                         write_minimal_row_desc(&mut tls_stream, 3).await;
-                                        write_fake_data_row(&mut tls_stream, &["f", "f", "170004"])
-                                            .await;
+                                        let cron_readable = if matches!(
+                                            state.behavior,
+                                            FakeAuthBehavior::DroppedDbWithCreatedRole
+                                        ) && requested_db == "poc_b"
+                                        {
+                                            "t"
+                                        } else {
+                                            "f"
+                                        };
+                                        write_fake_data_row(
+                                            &mut tls_stream,
+                                            &["f", cron_readable, "170004"],
+                                        )
+                                        .await;
                                         let _ = write_typed_message(
                                             &mut tls_stream,
                                             b'C',
@@ -535,6 +547,26 @@ async fn spawn_fake_pg_upstream(
                                         continue;
                                     }
                                     if sql.contains("pg_event_trigger") {
+                                        if matches!(
+                                            state.behavior,
+                                            FakeAuthBehavior::DroppedDbWithCreatedRole
+                                        ) && requested_db != "poc_b"
+                                            && sql.contains("FROM cron.job")
+                                        {
+                                            let err = encode_error_response(
+                                                "ERROR",
+                                                "42P01",
+                                                "relation \"cron.job\" does not exist",
+                                                None,
+                                            );
+                                            let _ =
+                                                write_typed_message(&mut tls_stream, b'E', &err)
+                                                    .await;
+                                            let _ =
+                                                write_typed_message(&mut tls_stream, b'Z', b"E")
+                                                    .await;
+                                            continue;
+                                        }
                                         // Valid snapshot digest + role listing reply.
                                         write_minimal_row_desc(&mut tls_stream, 7).await;
                                         let has_backdoor =
@@ -1651,19 +1683,15 @@ async fn start_validates_binding_hides_user_before_auth_and_persisted_pin_blocks
 }
 
 #[tokio::test]
-async fn baseline_integrity_blocks_retried_dropped_db_and_concurrent_first_connection_bypasses() {
+async fn retried_inspection_after_failure_never_manufactures_clean_baseline() {
     let tls = generate_fake_upstream_tls();
-
-    // 1. Retried inspection after first failure must NOT manufacture a late Clean baseline.
     let retry_state = FakeServerState::new("pw", FakeAuthBehavior::FailInspectionFirstThenSucceed);
     let (p1, _s1) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&retry_state)).await;
     let s1 = PgBrokerSession::start(PgSessionConfig::new(
         "RetryBaselineDB",
         binding_for_fake(
             p1,
-            PgUpstreamTrust::CustomCa {
-                ca_pem: tls.ca_pem.clone(),
-            },
+            PgUpstreamTrust::CustomCa { ca_pem: tls.ca_pem },
             PgUpstreamAuth::ScramPlus,
             PgConnectionMode::Direct,
         ),
@@ -1686,33 +1714,32 @@ async fn baseline_integrity_blocks_retried_dropped_db_and_concurrent_first_conne
     let _ = read_typed_message(&mut c1, MAX_STARTUP_MESSAGE_BYTES)
         .await
         .unwrap();
-    // Second connection to same DB must NOT overwrite failed opening inspection with a late baseline.
     let mut c2 = TcpStream::connect((Ipv4Addr::LOCALHOST, s1.port()))
         .await
         .unwrap();
     client_scram_login(&mut c2, PROTOCOL_V3_0, "app", "poc_a", s1.session_token())
         .await
         .unwrap();
-    let outcomes1 = s1.run_end_check().await;
+    let outcomes = s1.run_end_check().await;
     assert!(
         matches!(
-            outcomes1.get("poc_a"),
+            outcomes.get("poc_a"),
             Some(EndCheckOutcome::Unverified { .. })
         ),
-        "retried inspection after client SQL must remain Unverified, got {outcomes1:?}"
+        "retried inspection after client SQL must remain Unverified, got {outcomes:?}"
     );
+}
 
-    // 2. Dropped database (`3D000`) after creating a backdoor role must still be caught via
-    // earliest cluster-wide baseline on surviving database `postgres`!
+#[tokio::test]
+async fn dropped_database_still_alerts_via_earliest_cluster_baseline_on_surviving_database() {
+    let tls = generate_fake_upstream_tls();
     let drop_state = FakeServerState::new("pw", FakeAuthBehavior::DroppedDbWithCreatedRole);
     let (p2, _s2) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&drop_state)).await;
     let s2 = PgBrokerSession::start(PgSessionConfig::new(
         "DroppedDbCheck",
         binding_for_fake(
             p2,
-            PgUpstreamTrust::CustomCa {
-                ca_pem: tls.ca_pem.clone(),
-            },
+            PgUpstreamTrust::CustomCa { ca_pem: tls.ca_pem },
             PgUpstreamAuth::ScramPlus,
             PgConnectionMode::Direct,
         ),
@@ -1741,7 +1768,6 @@ async fn baseline_integrity_blocks_retried_dropped_db_and_concurrent_first_conne
     let _ = read_typed_message(&mut c_poc_b, MAX_STARTUP_MESSAGE_BYTES)
         .await
         .unwrap();
-    // Connect to surviving DB AFTER backdoor role already exists, then end-check when poc_b is gone.
     let mut c_pg = TcpStream::connect((Ipv4Addr::LOCALHOST, s2.port()))
         .await
         .unwrap();
@@ -1754,12 +1780,12 @@ async fn baseline_integrity_blocks_retried_dropped_db_and_concurrent_first_conne
     )
     .await
     .unwrap();
-    let outcomes2 = s2.run_end_check().await;
+    let outcomes = s2.run_end_check().await;
     assert_eq!(
-        outcomes2.get("poc_b"),
+        outcomes.get("poc_b"),
         Some(&EndCheckOutcome::DatabaseRemoved)
     );
-    match outcomes2.get("postgres") {
+    match outcomes.get("postgres") {
         Some(EndCheckOutcome::Alerts { alerts, .. }) => {
             assert!(
                 alerts.iter().any(|a| matches!(
@@ -1771,9 +1797,68 @@ async fn baseline_integrity_blocks_retried_dropped_db_and_concurrent_first_conne
         }
         other => panic!("dropped-db bypass must still alert on surviving DB, got {other:?}"),
     }
+}
 
-    // 3. Concurrent first connections must wait for the serialized opening inspection to finish
-    // BEFORE either client receives ReadyForQuery.
+#[tokio::test]
+async fn dropped_only_touched_database_runs_cluster_fallback_without_cron_and_alerts() {
+    let tls = generate_fake_upstream_tls();
+    let drop_state = FakeServerState::new("pw", FakeAuthBehavior::DroppedDbWithCreatedRole);
+    let (port, _srv) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&drop_state)).await;
+    let session = PgBrokerSession::start(PgSessionConfig::new(
+        "DroppedOnlyDbFallback",
+        binding_for_fake(
+            port,
+            PgUpstreamTrust::CustomCa { ca_pem: tls.ca_pem },
+            PgUpstreamAuth::ScramPlus,
+            PgConnectionMode::Direct,
+        ),
+        Zeroizing::new(b"pw".to_vec()),
+    ))
+    .await
+    .unwrap();
+    // Touch ONLY `poc_b` (which has `cron_job_readable = true`), create a backdoor role,
+    // and never connect to another DB; when `poc_b` returns 3D000 at end-check, the fallback
+    // probe must query `appdb` with `cron_job_readable = false` and still catch `backdoor`.
+    let mut c_poc_b = TcpStream::connect((Ipv4Addr::LOCALHOST, session.port()))
+        .await
+        .unwrap();
+    client_scram_login(
+        &mut c_poc_b,
+        PROTOCOL_V3_0,
+        "app",
+        "poc_b",
+        session.session_token(),
+    )
+    .await
+    .unwrap();
+    write_typed_message(&mut c_poc_b, b'Q', b"CREATE ROLE backdoor LOGIN\0")
+        .await
+        .unwrap();
+    let _ = read_typed_message(&mut c_poc_b, MAX_STARTUP_MESSAGE_BYTES)
+        .await
+        .unwrap();
+    let _ = read_typed_message(&mut c_poc_b, MAX_STARTUP_MESSAGE_BYTES)
+        .await
+        .unwrap();
+
+    let outcomes = session.run_end_check().await;
+    match outcomes.get("poc_b") {
+        Some(EndCheckOutcome::Alerts { alerts, .. }) => {
+            assert!(
+                alerts.iter().any(|a| matches!(
+                    a,
+                    SessionAlert::NewLoginRole { role, .. } if role == "backdoor"
+                )),
+                "fallback cluster check must catch backdoor role, got {alerts:?}"
+            );
+        }
+        other => panic!("expected Alerts from fallback cluster check, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn concurrent_first_connections_wait_for_opening_inspection_before_ready_for_query() {
+    let tls = generate_fake_upstream_tls();
     let slow_state = FakeServerState::new("pw", FakeAuthBehavior::SlowInspectionSerialized);
     let (p3, _s3) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&slow_state)).await;
     let s3 = PgBrokerSession::start(PgSessionConfig::new(
@@ -1825,18 +1910,13 @@ async fn baseline_integrity_blocks_retried_dropped_db_and_concurrent_first_conne
 }
 
 #[tokio::test]
-async fn pg18_protocol_downgrade_sticks_and_single_flight_breaker_limits_28p01_to_one() {
+async fn pg18_protocol_downgrade_stays_pinned_to_v3_0_after_server_version_status() {
     let tls = generate_fake_upstream_tls();
-
-    // 1. Upstream sends `v` minor=0 BEFORE auth and `server_version=18.1` AFTER auth:
-    // broker must NOT re-enable 3.2 on connections 2 and 3.
     let v_state = FakeServerState::new("pw", FakeAuthBehavior::DowngradeProtocolV32BeforeAuthPg18);
     let (p1, _s1) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&v_state)).await;
     let mut b1 = binding_for_fake(
         p1,
-        PgUpstreamTrust::CustomCa {
-            ca_pem: tls.ca_pem.clone(),
-        },
+        PgUpstreamTrust::CustomCa { ca_pem: tls.ca_pem },
         PgUpstreamAuth::ScramPlus,
         PgConnectionMode::Direct,
     );
@@ -1856,9 +1936,11 @@ async fn pg18_protocol_downgrade_sticks_and_single_flight_breaker_limits_28p01_t
         *v_state.observed_protocols.lock(),
         vec![PROTOCOL_V3_2, PROTOCOL_V3_0, PROTOCOL_V3_0]
     );
+}
 
-    // 2. 8 concurrent connections against an upstream rejecting passwords (`28P01`):
-    // single-flight circuit breaker must let AT MOST ONE failed login reach upstream.
+#[tokio::test]
+async fn single_flight_circuit_breaker_limits_concurrent_failed_logins_to_one() {
+    let tls = generate_fake_upstream_tls();
     let cb = Arc::new(Mutex::new(EndCheckCircuitBreaker::new()));
     let burst_state = FakeServerState::new("pw", FakeAuthBehavior::PreAuth28P01Always);
     let (p2, _s2) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&burst_state)).await;
@@ -1901,20 +1983,15 @@ async fn pg18_protocol_downgrade_sticks_and_single_flight_breaker_limits_28p01_t
 }
 
 #[tokio::test]
-async fn desynced_oversized_inspection_backpressured_revoke_and_10kib_unauth_cap() {
+async fn oversized_inspection_row_cap_closes_dirty_upstream_connection() {
     let tls = generate_fake_upstream_tls();
-
-    // 1. Mid-response row-cap overflow during opening inspection must mark connection dirty (08006)
-    // rather than leaving unread frames on the stream.
     let over_state = FakeServerState::new("pw", FakeAuthBehavior::OversizedInspectionRows);
     let (p1, _s1) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&over_state)).await;
     let s1 = PgBrokerSession::start(PgSessionConfig::new(
         "OversizedInspect",
         binding_for_fake(
             p1,
-            PgUpstreamTrust::CustomCa {
-                ca_pem: tls.ca_pem.clone(),
-            },
+            PgUpstreamTrust::CustomCa { ca_pem: tls.ca_pem },
             PgUpstreamAuth::ScramPlus,
             PgConnectionMode::Direct,
         ),
@@ -1929,9 +2006,27 @@ async fn desynced_oversized_inspection_backpressured_revoke_and_10kib_unauth_cap
         .await
         .expect_err("mid-response cap overflow must close dirty upstream with 08006");
     assert_eq!(err1.code.as_deref(), Some("08006"));
+}
 
-    // 2. Unauthenticated startup packet > 10 KiB must be rejected before SCRAM.
-    let mut c_big = TcpStream::connect((Ipv4Addr::LOCALHOST, s1.port()))
+#[tokio::test]
+async fn unauthenticated_startup_packet_above_10kib_is_rejected_before_scram() {
+    let tls = generate_fake_upstream_tls();
+    let state = FakeServerState::new("pw", FakeAuthBehavior::ScramPlusOnly);
+    let (p1, _s1) = spawn_fake_pg_upstream(tls.clone(), state).await;
+    let mut cfg = PgSessionConfig::new(
+        "UnauthCap",
+        binding_for_fake(
+            p1,
+            PgUpstreamTrust::CustomCa { ca_pem: tls.ca_pem },
+            PgUpstreamAuth::ScramPlus,
+            PgConnectionMode::Direct,
+        ),
+        Zeroizing::new(b"pw".to_vec()),
+    );
+    cfg.capture_opening_inspection = false;
+    let session = PgBrokerSession::start(cfg).await.unwrap();
+
+    let mut c_big = TcpStream::connect((Ipv4Addr::LOCALHOST, session.port()))
         .await
         .unwrap();
     let mut huge_startup = Vec::with_capacity(20 * 1024 + 64);
@@ -1952,9 +2047,11 @@ async fn desynced_oversized_inspection_backpressured_revoke_and_10kib_unauth_cap
         matches!(read_res, Ok(0) | Err(_)),
         "oversized unauth startup (> 10 KiB) must be rejected without SCRAM challenge"
     );
+}
 
-    // 3. Backpressured s2c TLS relay: client stops reading while upstream blasts 32 MiB;
-    // revoke() must finish promptly and close the upstream socket immediately (not 2 s / 4 s).
+#[tokio::test]
+async fn revoke_closes_backpressured_tls_relay_and_upstream_within_budget() {
+    let tls = generate_fake_upstream_tls();
     let blast_state = FakeServerState::new("pw", FakeAuthBehavior::BlastLargeBackpressurePayload);
     let (p2, _s2) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&blast_state)).await;
     let mut cfg2 = PgSessionConfig::new(
@@ -1988,7 +2085,6 @@ async fn desynced_oversized_inspection_backpressured_revoke_and_10kib_unauth_cap
     write_typed_message(&mut tls_client, b'Q', b"SELECT huge()\0")
         .await
         .unwrap();
-    // Let upstream fill the loopback/TLS send buffers while client deliberately stops reading.
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     let rev_start = std::time::Instant::now();
