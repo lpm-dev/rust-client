@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::process::Command;
 
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) const CRON_SERVICE_LABEL: &str = "dev.lpm.cron";
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const LINUX_CRON_UNIT_BASE: &str = "lpm-cron";
