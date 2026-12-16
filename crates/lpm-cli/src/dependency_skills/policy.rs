@@ -1,5 +1,15 @@
-use lpm_security::query::{PseudoClass, Selector, parse_selector};
+use lpm_security::query::{
+    PseudoClass, QueryCapabilities, Selector, UnsupportedSelector, parse_selector,
+};
 use std::collections::BTreeSet;
+
+const SKILLS_POLICY_CAPABILITIES: QueryCapabilities = QueryCapabilities::IDENTITY
+    .union(QueryCapabilities::BEHAVIORAL)
+    .union(QueryCapabilities::SKILLS)
+    .union(QueryCapabilities::SECURITY_VERDICT)
+    .union(QueryCapabilities::DEPENDENCY_GRAPH)
+    .union(QueryCapabilities::ROOT)
+    .union(QueryCapabilities::WORKSPACE_ROOT);
 
 /// The key under `package.json > lpm` that holds the project's policy.
 pub(crate) const POLICY_KEY: &str = "skills";
@@ -322,7 +332,9 @@ fn malware_before_child(selector: &Selector) -> bool {
             parent.uses_pseudo_class(PseudoClass::needs_security_verdict)
                 || malware_before_child(child)
         }
-        Selector::And(parts) | Selector::Or(parts) => parts.iter().any(malware_before_child),
+        Selector::And(parts) | Selector::Or(parts) | Selector::Is(parts) => {
+            parts.iter().any(malware_before_child)
+        }
         Selector::Not(inner) => malware_before_child(inner),
         Selector::PseudoClass(_) | Selector::Id(_) | Selector::Skill(_) => false,
     }
@@ -337,14 +349,23 @@ fn standalone_root(selector: &Selector) -> Option<PseudoClass> {
             Some(*class)
         }
         Selector::PseudoClass(_) | Selector::Id(_) | Selector::Skill(_) => None,
-        Selector::And(parts) | Selector::Or(parts) => parts.iter().find_map(standalone_root),
+        Selector::And(parts) | Selector::Or(parts) | Selector::Is(parts) => {
+            parts.iter().find_map(standalone_root)
+        }
         Selector::Not(inner) => standalone_root(inner),
-        Selector::DirectChild { parent, child } => match parent.as_ref() {
-            Selector::PseudoClass(PseudoClass::Root | PseudoClass::WorkspaceRoot) => {
-                standalone_root(child)
-            }
-            parent => standalone_root(parent).or_else(|| standalone_root(child)),
-        },
+        Selector::DirectChild { parent, child } => {
+            standalone_root_in_parent(parent).or_else(|| standalone_root(child))
+        }
+    }
+}
+
+fn standalone_root_in_parent(selector: &Selector) -> Option<PseudoClass> {
+    match selector {
+        Selector::PseudoClass(PseudoClass::Root | PseudoClass::WorkspaceRoot) => None,
+        Selector::Is(parts) | Selector::Or(parts) => {
+            parts.iter().find_map(standalone_root_in_parent)
+        }
+        other => standalone_root(other),
     }
 }
 
@@ -363,10 +384,10 @@ fn selector_problem(selector: &Selector) -> Option<String> {
                 .to_string(),
         );
     }
-    unsupported_class(selector).map(|class| {
+    unsupported_capability(selector).map(|unsupported| {
         format!(
             "uses `{}`, which skill selectors can't decide; use package names, `:skills`, `:skill()`, `:malware`, `:lpm`, `:npm`, `:root`, `>` and behavioral tags",
-            class.display_name()
+            unsupported.display_name()
         )
     })
 }
@@ -393,26 +414,11 @@ pub(crate) fn validate_selector(text: &str) -> Result<String, String> {
     Ok(canonical)
 }
 
-/// The first pseudo-class in `selector` that skill selection has no data
-/// for: script and build state, vulnerability and deprecation data, and
-/// `:high`, which includes them. Accepting one would make `:not()` over it
-/// hold for every package.
-fn unsupported_class(selector: &Selector) -> Option<PseudoClass> {
-    match selector {
-        Selector::PseudoClass(
-            class @ (PseudoClass::Scripts
-            | PseudoClass::Built
-            | PseudoClass::Vulnerable
-            | PseudoClass::Deprecated
-            | PseudoClass::High),
-        ) => Some(*class),
-        Selector::PseudoClass(_) | Selector::Id(_) | Selector::Skill(_) => None,
-        Selector::And(parts) | Selector::Or(parts) => parts.iter().find_map(unsupported_class),
-        Selector::Not(inner) => unsupported_class(inner),
-        Selector::DirectChild { parent, child } => {
-            unsupported_class(parent).or_else(|| unsupported_class(child))
-        }
-    }
+/// The first selector construct requiring a capability that skill selection
+/// does not provide. Uses an allowlist so any future capability is rejected
+/// until skill planning explicitly supplies data for it.
+fn unsupported_capability(selector: &Selector) -> Option<UnsupportedSelector> {
+    selector.first_unsupported_capability(SKILLS_POLICY_CAPABILITIES)
 }
 
 /// A target directory as the project wrote it, `/`-separated, or why it
@@ -695,5 +701,13 @@ mod tests {
                 .unwrap();
         assert_eq!(first.fingerprint_text(), same.fingerprint_text());
         assert_ne!(first.fingerprint_text(), other.fingerprint_text());
+    }
+
+    #[test]
+    fn allowlist_rejects_unsupported_classes_inside_is_and_accepts_grouped_roots() {
+        assert!(validate_selector(":is(:root, :workspace-root) > #a:skills").is_ok());
+        assert!(validate_selector(":is(:root)").is_err());
+        assert!(validate_selector(":is(#a, :scripts)").is_err());
+        assert!(validate_selector(":is(:malware, #a) > #b").is_err());
     }
 }

@@ -406,6 +406,85 @@ impl PackageInventory {
         }
     }
 
+    /// Load behavioral analyses for a selected subset of discovered packages
+    /// without touching the rest of the inventory or pruning unrelated cache
+    /// entries.
+    pub(crate) fn load_analyses_for(
+        &mut self,
+        indices: &[usize],
+        lpm_root: Option<&lpm_common::LpmRoot>,
+    ) {
+        let mut missing: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&index| index < self.analyses.len() && self.analyses[index].is_none())
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() {
+            return;
+        }
+        let loaded = load_behavioral_analyses_with_index_subset(
+            &self.discovery,
+            lpm_root,
+            self.baseline_index.as_ref(),
+            Some(&missing),
+        );
+        for (index, analysis, source_path) in loaded.into_entries() {
+            self.analyses[index] = Some(analysis);
+            if let Some(path) = source_path {
+                self.source_paths[index] = Some(path);
+            }
+        }
+    }
+
+    /// Resolve on-disk source paths for a selected subset of discovered
+    /// packages whose paths were not already populated by analysis loading.
+    pub(crate) fn resolve_source_paths_for(
+        &mut self,
+        indices: &[usize],
+        lpm_root: Option<&lpm_common::LpmRoot>,
+    ) {
+        let mut missing: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&index| {
+                index < self.source_paths.len()
+                    && self.source_paths[index].is_none()
+                    && self.analyses[index].is_none()
+                    && matches!(
+                        self.discovery.packages[index].scan_mode,
+                        ScanMode::FullLocal | ScanMode::RegistryAndStore
+                    )
+            })
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() {
+            return;
+        }
+        let project_root = open_project_root(&self.discovery.project_root).ok();
+        let probe_one = |index: usize| -> Option<(usize, PathBuf)> {
+            let package = &self.discovery.packages[index];
+            let source = open_package_source(
+                project_root.as_ref(),
+                package,
+                lpm_root,
+                self.baseline_index.as_ref(),
+            )
+            .ok()?;
+            (source.path != Path::new(&package.path)).then_some((index, source.path))
+        };
+        let resolved: Vec<(usize, PathBuf)> = if missing.len() >= 4 {
+            missing.par_iter().copied().filter_map(probe_one).collect()
+        } else {
+            missing.into_iter().filter_map(probe_one).collect()
+        };
+        for (index, source_path) in resolved {
+            self.source_paths[index] = Some(source_path);
+        }
+    }
+
     /// Drop the packages the install left out, so the inventory holds only
     /// the installed tree.
     pub(crate) fn retain_installed(&mut self) {
@@ -498,28 +577,6 @@ fn resolve_package_sources_with_index(
         NotInstalled(usize),
     }
 
-    let scannable = scannable_packages(discovery);
-    let project_root = open_project_root(&discovery.project_root).ok();
-    let probed: Vec<SourceProbe> = scannable
-        .par_iter()
-        .filter_map(|(package_index, package)| {
-            match open_package_source(project_root.as_ref(), package, lpm_root, baseline_index) {
-                Ok(source) => Some(SourceProbe::Present {
-                    package_index: *package_index,
-                    source_path: source.path,
-                }),
-                Err(error)
-                    if package.platform_skipped
-                        && project_root.is_some()
-                        && error.kind() == io::ErrorKind::NotFound =>
-                {
-                    Some(SourceProbe::NotInstalled(*package_index))
-                }
-                Err(_) => None,
-            }
-        })
-        .collect();
-
     let analyses = vec![None; discovery.packages.len()];
     let mut source_paths = vec![None; discovery.packages.len()];
     let mut not_installed: Vec<bool> = discovery
@@ -527,6 +584,57 @@ fn resolve_package_sources_with_index(
         .iter()
         .map(|package| package.scan_mode == ScanMode::NotInstalled)
         .collect();
+
+    // Only platform-skipped packages can transition to `NotInstalled` when
+    // absent on disk; non-skipped source paths are resolved lazily for matched
+    // rows by callers that render them.
+    let to_probe: Vec<(usize, &DiscoveredPackage)> = discovery
+        .packages
+        .iter()
+        .enumerate()
+        .filter(|(_, package)| {
+            package.platform_skipped
+                && matches!(
+                    package.scan_mode,
+                    ScanMode::FullLocal | ScanMode::RegistryAndStore
+                )
+        })
+        .collect();
+    if to_probe.is_empty() {
+        return BehavioralAnalyses {
+            analyses,
+            source_paths,
+            not_installed,
+        };
+    }
+
+    let project_root = open_project_root(&discovery.project_root).ok();
+    let probe_one =
+        |&(package_index, package): &(usize, &DiscoveredPackage)| match open_package_source(
+            project_root.as_ref(),
+            package,
+            lpm_root,
+            baseline_index,
+        ) {
+            Ok(source) => Some(SourceProbe::Present {
+                package_index,
+                source_path: source.path,
+            }),
+            Err(error)
+                if package.platform_skipped
+                    && project_root.is_some()
+                    && error.kind() == io::ErrorKind::NotFound =>
+            {
+                Some(SourceProbe::NotInstalled(package_index))
+            }
+            Err(_) => None,
+        };
+    let probed: Vec<SourceProbe> = if to_probe.len() >= 4 {
+        to_probe.par_iter().filter_map(probe_one).collect()
+    } else {
+        to_probe.iter().filter_map(probe_one).collect()
+    };
+
     for probe in probed {
         match probe {
             SourceProbe::Present {
@@ -556,11 +664,56 @@ enum StoreGroupKey {
     Unique(usize),
 }
 
+struct SubsetAnalyses {
+    entries: Vec<(usize, Arc<PackageAnalysis>, Option<PathBuf>)>,
+    not_installed: Vec<usize>,
+}
+
+impl SubsetAnalyses {
+    fn into_entries(self) -> Vec<(usize, Arc<PackageAnalysis>, Option<PathBuf>)> {
+        self.entries
+    }
+
+    fn into_full(self, discovery: &DiscoveryResult) -> BehavioralAnalyses {
+        let mut analyses = vec![None; discovery.packages.len()];
+        let mut source_paths = vec![None; discovery.packages.len()];
+        let mut not_installed: Vec<bool> = discovery
+            .packages
+            .iter()
+            .map(|package| package.scan_mode == ScanMode::NotInstalled)
+            .collect();
+        for index in self.not_installed {
+            not_installed[index] = true;
+        }
+        for (index, analysis, source_path) in self.entries {
+            analyses[index] = Some(analysis);
+            if let Some(path) = source_path {
+                source_paths[index] = Some(path);
+            }
+        }
+        BehavioralAnalyses {
+            analyses,
+            source_paths,
+            not_installed,
+        }
+    }
+}
+
 fn load_behavioral_analyses_with_index(
     discovery: &DiscoveryResult,
     lpm_root: Option<&lpm_common::LpmRoot>,
     baseline_index: Option<&ProjectV2BaselineIndex>,
 ) -> BehavioralAnalyses {
+    load_behavioral_analyses_with_index_subset(discovery, lpm_root, baseline_index, None)
+        .into_full(discovery)
+}
+
+fn load_behavioral_analyses_with_index_subset(
+    discovery: &DiscoveryResult,
+    lpm_root: Option<&lpm_common::LpmRoot>,
+    baseline_index: Option<&ProjectV2BaselineIndex>,
+    only_indices: Option<&[usize]>,
+) -> SubsetAnalyses {
     struct OpenedRow {
         scan_index: usize,
         package_index: usize,
@@ -573,61 +726,82 @@ fn load_behavioral_analyses_with_index(
         NotInstalled(usize),
     }
 
-    let scannable = scannable_packages(discovery);
+    let scannable: Vec<(usize, &DiscoveredPackage)> = match only_indices {
+        Some(indices) => indices
+            .iter()
+            .filter_map(|&index| {
+                let package = discovery.packages.get(index)?;
+                matches!(
+                    package.scan_mode,
+                    ScanMode::FullLocal | ScanMode::RegistryAndStore
+                )
+                .then_some((index, package))
+            })
+            .collect(),
+        None => scannable_packages(discovery),
+    };
+    if scannable.is_empty() {
+        return SubsetAnalyses {
+            entries: Vec::new(),
+            not_installed: Vec::new(),
+        };
+    }
+
     let manager = discovery.manager.to_string();
     let mut analysis_keys: Vec<String> = scannable
         .iter()
         .map(|(_, package)| package.analysis_key())
         .collect();
     let mut project_cache = ProjectAuditCache::read(&discovery.project_root, &manager);
-    if let Some(cache) = project_cache.as_mut() {
+    if only_indices.is_none()
+        && let Some(cache) = project_cache.as_mut()
+    {
         let active_keys: HashSet<&str> = analysis_keys.iter().map(String::as_str).collect();
         cache.retain_active(&active_keys);
     }
 
     let project_root = open_project_root(&discovery.project_root).ok();
-    let nested = lpm_security::behavioral::nested_packages(
-        discovery
-            .packages
-            .iter()
-            .map(|package| Path::new(&package.path)),
-    );
 
-    let opened_steps: Vec<OpenStep> = scannable
-        .par_iter()
-        .enumerate()
-        .filter_map(|(scan_index, (package_index, package))| {
-            match open_package_source(project_root.as_ref(), package, lpm_root, baseline_index) {
-                Ok(source) => {
-                    let dir_identity = if source.origin == SourceOrigin::Store {
-                        crate::directory_transaction::directory_identity(&source.directory).ok()
-                    } else {
-                        None
-                    };
-                    Some(OpenStep::Opened(OpenedRow {
-                        scan_index,
-                        package_index: *package_index,
-                        source,
-                        dir_identity,
-                    }))
-                }
-                Err(error)
-                    if package.platform_skipped
-                        && project_root.is_some()
-                        && error.kind() == io::ErrorKind::NotFound =>
-                {
-                    Some(OpenStep::NotInstalled(*package_index))
-                }
-                Err(_) => None,
+    let open_one = |(scan_index, &(package_index, package)): (
+        usize,
+        &(usize, &DiscoveredPackage),
+    )|
+     -> Option<OpenStep> {
+        match open_package_source(project_root.as_ref(), package, lpm_root, baseline_index) {
+            Ok(source) => {
+                let dir_identity = if source.origin == SourceOrigin::Store {
+                    crate::directory_transaction::directory_identity(&source.directory).ok()
+                } else {
+                    None
+                };
+                Some(OpenStep::Opened(OpenedRow {
+                    scan_index,
+                    package_index,
+                    source,
+                    dir_identity,
+                }))
             }
-        })
-        .collect();
+            Err(error)
+                if package.platform_skipped
+                    && project_root.is_some()
+                    && error.kind() == io::ErrorKind::NotFound =>
+            {
+                Some(OpenStep::NotInstalled(package_index))
+            }
+            Err(_) => None,
+        }
+    };
+    let opened_steps: Vec<OpenStep> = if scannable.len() >= 4 {
+        scannable
+            .par_iter()
+            .enumerate()
+            .filter_map(open_one)
+            .collect()
+    } else {
+        scannable.iter().enumerate().filter_map(open_one).collect()
+    };
 
-    let mut not_installed: Vec<bool> = discovery
-        .packages
-        .iter()
-        .map(|package| package.scan_mode == ScanMode::NotInstalled)
-        .collect();
+    let mut not_installed: Vec<usize> = Vec::new();
 
     // Group store rows by (path, filesystem identity) before entering Rayon so
     // each physical directory is fingerprinted and analyzed once without ever
@@ -644,7 +818,7 @@ fn load_behavioral_analyses_with_index(
     for step in opened_steps {
         match step {
             OpenStep::NotInstalled(package_index) => {
-                not_installed[package_index] = true;
+                not_installed.push(package_index);
             }
             OpenStep::Opened(row) => {
                 if row.source.origin == SourceOrigin::Store {
@@ -680,96 +854,114 @@ fn load_behavioral_analyses_with_index(
         }
     }
 
+    let nested = if groups
+        .iter()
+        .any(|group| group.origin == SourceOrigin::Project)
+    {
+        lpm_security::behavioral::nested_packages(
+            discovery
+                .packages
+                .iter()
+                .map(|package| Path::new(&package.path)),
+        )
+    } else {
+        HashMap::new()
+    };
+
     let project_cache_ref = project_cache.as_ref();
     let shared_by_fingerprint = dashmap::DashMap::new();
 
-    let loaded: Vec<LoadedAnalysis> = groups
-        .into_par_iter()
-        .flat_map_iter(|group| {
-            let mut results = Vec::with_capacity(group.members.len());
-            let mut cache_misses = Vec::new();
-            let contents = match group.origin {
-                SourceOrigin::Store => PackageDirectory::Published,
-                SourceOrigin::Project => {
-                    let first_pkg = &discovery.packages[group.members[0].1];
-                    PackageDirectory::Installed(
-                        nested
-                            .get(Path::new(&first_pkg.path))
-                            .map_or(&[], Vec::as_slice),
-                    )
-                }
-                SourceOrigin::LocalDirectory => PackageDirectory::LocalSource,
-            };
-
-            if let Some(cache) = project_cache_ref {
-                let any_candidate = group.members.iter().any(|(scan_index, package_index, _)| {
-                    cache.has_candidate(
-                        &analysis_keys[*scan_index],
-                        &discovery.packages[*package_index],
-                    )
-                });
-                let fingerprint = if any_candidate {
-                    lpm_security::behavioral::package_input_fingerprint_from_open_dir(
-                        &group.representative_dir,
-                        contents,
-                    )
-                    .ok()
-                } else {
-                    None
-                };
-                for member in group.members {
-                    let (scan_index, package_index, source_path) = member;
-                    let key = &analysis_keys[scan_index];
-                    let package = &discovery.packages[package_index];
-                    if let Some(cached) = fingerprint
-                        .as_deref()
-                        .and_then(|fp| cache.get(key, package, fp))
-                    {
-                        results.push(LoadedAnalysis {
-                            scan_index,
-                            package_index,
-                            analysis: cached,
-                            cache_fingerprint: None,
-                            source_path,
-                        });
-                    } else {
-                        cache_misses.push((scan_index, package_index, source_path));
-                    }
-                }
-            } else {
-                cache_misses = group.members;
+    let analyze_group = |group: WorkGroup| -> Vec<LoadedAnalysis> {
+        let mut results = Vec::with_capacity(group.members.len());
+        let mut cache_misses = Vec::new();
+        let contents = match group.origin {
+            SourceOrigin::Store => PackageDirectory::Published,
+            SourceOrigin::Project => {
+                let first_pkg = &discovery.packages[group.members[0].1];
+                PackageDirectory::Installed(
+                    nested
+                        .get(Path::new(&first_pkg.path))
+                        .map_or(&[], Vec::as_slice),
+                )
             }
+            SourceOrigin::LocalDirectory => PackageDirectory::LocalSource,
+        };
 
-            if !cache_misses.is_empty() {
-                let (analysis, cache_fingerprint) =
-                    lpm_security::behavioral::analyze_package_from_open_dir_with_fingerprint(
-                        &group.representative_dir,
-                        contents,
-                    );
-                let mut analysis = Arc::new(analysis);
-                if let Some(fingerprint) = cache_fingerprint.as_ref() {
-                    analysis = match shared_by_fingerprint.entry(fingerprint.clone()) {
-                        Entry::Occupied(entry) => Arc::clone(entry.get()),
-                        Entry::Vacant(entry) => Arc::clone(&entry.insert(analysis)),
-                    };
-                }
-                for (scan_index, package_index, source_path) in cache_misses {
+        if let Some(cache) = project_cache_ref {
+            let any_candidate = group.members.iter().any(|(scan_index, package_index, _)| {
+                cache.has_candidate(
+                    &analysis_keys[*scan_index],
+                    &discovery.packages[*package_index],
+                )
+            });
+            let fingerprint = if any_candidate {
+                lpm_security::behavioral::package_input_fingerprint_from_open_dir(
+                    &group.representative_dir,
+                    contents,
+                )
+                .ok()
+            } else {
+                None
+            };
+            for member in group.members {
+                let (scan_index, package_index, source_path) = member;
+                let key = &analysis_keys[scan_index];
+                let package = &discovery.packages[package_index];
+                if let Some(cached) = fingerprint
+                    .as_deref()
+                    .and_then(|fp| cache.get(key, package, fp))
+                {
                     results.push(LoadedAnalysis {
                         scan_index,
                         package_index,
-                        analysis: Arc::clone(&analysis),
-                        cache_fingerprint: cache_fingerprint.clone(),
+                        analysis: cached,
+                        cache_fingerprint: None,
                         source_path,
                     });
+                } else {
+                    cache_misses.push((scan_index, package_index, source_path));
                 }
             }
+        } else {
+            cache_misses = group.members;
+        }
 
-            results
-        })
-        .collect();
+        if !cache_misses.is_empty() {
+            let (analysis, cache_fingerprint) =
+                lpm_security::behavioral::analyze_package_from_open_dir_with_fingerprint(
+                    &group.representative_dir,
+                    contents,
+                );
+            let mut analysis = Arc::new(analysis);
+            if let Some(fingerprint) = cache_fingerprint.as_ref() {
+                analysis = match shared_by_fingerprint.entry(fingerprint.clone()) {
+                    Entry::Occupied(entry) => Arc::clone(entry.get()),
+                    Entry::Vacant(entry) => Arc::clone(&entry.insert(analysis)),
+                };
+            }
+            for (scan_index, package_index, source_path) in cache_misses {
+                results.push(LoadedAnalysis {
+                    scan_index,
+                    package_index,
+                    analysis: Arc::clone(&analysis),
+                    cache_fingerprint: cache_fingerprint.clone(),
+                    source_path,
+                });
+            }
+        }
 
-    let mut analyses = vec![None; discovery.packages.len()];
-    let mut source_paths = vec![None; discovery.packages.len()];
+        results
+    };
+    let loaded: Vec<LoadedAnalysis> = if groups.len() >= 4 {
+        groups
+            .into_par_iter()
+            .flat_map_iter(analyze_group)
+            .collect()
+    } else {
+        groups.into_iter().flat_map(analyze_group).collect()
+    };
+
+    let mut entries = Vec::with_capacity(loaded.len());
     for loaded in loaded {
         let package = &discovery.packages[loaded.package_index];
         let key = std::mem::take(&mut analysis_keys[loaded.scan_index]);
@@ -786,10 +978,9 @@ fn load_behavioral_analyses_with_index(
                 );
             }
         }
-        analyses[loaded.package_index] = Some(loaded.analysis);
-        if loaded.source_path != Path::new(&package.path) {
-            source_paths[loaded.package_index] = Some(loaded.source_path);
-        }
+        let source_path =
+            (loaded.source_path != Path::new(&package.path)).then_some(loaded.source_path);
+        entries.push((loaded.package_index, loaded.analysis, source_path));
     }
 
     if let Some(cache) = project_cache.as_mut()
@@ -797,9 +988,8 @@ fn load_behavioral_analyses_with_index(
     {
         tracing::debug!("failed to write behavioral analysis cache: {error}");
     }
-    BehavioralAnalyses {
-        analyses,
-        source_paths,
+    SubsetAnalyses {
+        entries,
         not_installed,
     }
 }

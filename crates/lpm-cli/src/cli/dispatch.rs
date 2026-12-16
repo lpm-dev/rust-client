@@ -2285,8 +2285,12 @@ async fn async_main(cli: Cli) -> Result<()> {
                 count,
                 query_verbose,
                 assert_none,
+                expect,
                 format,
             } = args;
+            let expectation = expect.or_else(|| {
+                assert_none.then_some(lpm_security::query::ExpectConstraint::Eq(0))
+            });
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             commands::query::run(
                 &client,
@@ -2295,7 +2299,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 count,
                 cli.json,
                 query_verbose || cli.verbose,
-                assert_none,
+                expectation,
                 format,
             )
             .await

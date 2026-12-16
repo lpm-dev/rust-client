@@ -171,7 +171,7 @@ pub(crate) struct QueryArgs {
     pub(crate) selector: Option<commands::query::QuerySelector>,
 
     /// Show tag counts across all packages, grouped by severity.
-    #[arg(long, conflicts_with_all = ["selector", "assert_none", "query_verbose", "format"])]
+    #[arg(long, conflicts_with_all = ["selector", "assert_none", "expect", "query_verbose", "format"])]
     pub(crate) count: bool,
 
     /// Show tag details for each match. Long form only — `-V`
@@ -181,11 +181,20 @@ pub(crate) struct QueryArgs {
     #[arg(long)]
     pub(crate) query_verbose: bool,
 
-    /// Exit with code 1 if ANY packages match (CI gate).
-    #[arg(long)]
+    /// Exit with code 1 if any packages match or cannot be decided (CI gate; equivalent to `--expect 0`).
+    #[arg(long, conflicts_with = "expect")]
     pub(crate) assert_none: bool,
 
-    /// Output format: list (default) or mermaid (dependency subgraph diagram).
+    /// Assert the match count satisfies a comparison (e.g., `0`, `>0`, `<=3`, `!=1`).
+    #[arg(
+        long,
+        alias = "expect-results",
+        value_name = "EXPR",
+        value_parser = commands::query::parse_expect_constraint
+    )]
+    pub(crate) expect: Option<lpm_security::query::ExpectConstraint>,
+
+    /// Output format: list (default), count (number of matches), or mermaid (dependency subgraph diagram).
     #[arg(long, value_enum, default_value = "list")]
     pub(crate) format: commands::query::QueryFormat,
 }

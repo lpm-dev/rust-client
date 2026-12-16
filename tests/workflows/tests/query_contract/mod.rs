@@ -6,8 +6,11 @@ fn query_rejects_incompatible_count_options() {
     std::fs::create_dir_all(project.path().join("node_modules")).unwrap();
     for args in [
         vec!["query", "--count", "--assert-none"],
+        vec!["query", "--count", "--expect", "0"],
         vec!["query", "--count", "#sample"],
         vec!["query", "--count", "--format", "mermaid"],
+        vec!["query", "--count", "--format", "count"],
+        vec!["query", "#sample", "--assert-none", "--expect", "0"],
     ] {
         let output = lpm(&project).args(&args).output().unwrap();
         assert!(
@@ -32,7 +35,7 @@ fn query_rejects_mermaid_with_json() {
 }
 
 #[test]
-fn query_assertion_json_is_one_result_array() {
+fn query_assertion_json_is_standard_envelope_with_failed_success() {
     let project =
         TempProject::empty(r#"{"name":"q","version":"1.0.0","dependencies":{"sample":"1.0.0"}}"#);
     seed_pkg_with_source(&project, "sample", "1.0.0", SRC_CLEAN);
@@ -42,7 +45,23 @@ fn query_assertion_json_is_one_result_array() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report.as_array().unwrap().len(), 1);
+    insta::assert_json_snapshot!(report, @r###"
+    {
+      "success": false,
+      "selector": "#sample",
+      "count": 1,
+      "undecided": 0,
+      "packages": [
+        {
+          "name": "sample",
+          "version": "1.0.0",
+          "path": "node_modules/sample"
+        }
+      ],
+      "expect": "0",
+      "error_code": "expectation_failed"
+    }
+    "###);
 }
 
 #[test]
@@ -55,8 +74,9 @@ fn query_empty_counts_keep_the_count_schema() {
         .unwrap();
     assert!(output.status.success());
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["success"], true);
     assert_eq!(report["total"], 0);
-    assert_eq!(report["eval"], 0);
+    assert_eq!(report["counts"]["eval"], 0);
 }
 
 #[test]
@@ -137,7 +157,9 @@ fn query_workspace_root_children_use_standalone_root_dependencies() {
         String::from_utf8_lossy(&output.stdout)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report.as_array().unwrap().len(), 1);
+    assert_eq!(report["success"], true);
+    assert_eq!(report["count"], 1);
+    assert_eq!(report["packages"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -162,7 +184,8 @@ fn query_root_children_include_optional_dependencies_from_nested_directories() {
             String::from_utf8_lossy(&output.stdout)
         );
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report.as_array().unwrap().len(), 1);
+        assert_eq!(report["success"], true);
+        assert_eq!(report["packages"].as_array().unwrap().len(), 1);
     }
 }
 
@@ -182,7 +205,8 @@ fn query_exact_versions_accept_semver_build_metadata() {
         String::from_utf8_lossy(&output.stdout)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report.as_array().unwrap().len(), 1);
+    assert_eq!(report["success"], true);
+    assert_eq!(report["packages"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -217,7 +241,8 @@ async fn query_deprecation_uses_the_configured_registry_without_lpm_disclosure()
         String::from_utf8_lossy(&output.stdout)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report.as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["success"], true, "{report}");
+    assert_eq!(report["packages"].as_array().unwrap().len(), 1, "{report}");
     let requests = lpm_registry.server().received_requests().await.unwrap();
     assert!(
         !requests
@@ -288,7 +313,8 @@ fn query_direct_children_include_exact_peer_targets() {
         String::from_utf8_lossy(&output.stdout)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report.as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["success"], true, "{report}");
+    assert_eq!(report["packages"].as_array().unwrap().len(), 1, "{report}");
 }
 
 #[test]
@@ -308,7 +334,8 @@ fn query_virtual_root_anchors_do_not_match_dependency_rows() {
         String::from_utf8_lossy(&output.stdout)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report.as_array().unwrap().len(), 0);
+    assert_eq!(report["success"], true, "{report}");
+    assert_eq!(report["packages"].as_array().unwrap().len(), 0);
 }
 
 #[test]
@@ -342,7 +369,8 @@ fn query_root_selection_accepts_bom_prefixed_manifest() {
         String::from_utf8_lossy(&output.stdout)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report.as_array().unwrap().len(), 1);
+    assert_eq!(report["success"], true, "{report}");
+    assert_eq!(report["packages"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -385,8 +413,9 @@ fn query_root_children_resolve_alias_installation_names() {
                 String::from_utf8_lossy(&output.stdout)
             );
             let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["success"], true, "{alias} {selector}: {report}");
             assert_eq!(
-                report.as_array().unwrap().len(),
+                report["packages"].as_array().unwrap().len(),
                 1,
                 "{alias} {selector}: {report}"
             );
@@ -473,7 +502,8 @@ fn query_member_identity_does_not_require_the_workspace_root_manifest() {
         String::from_utf8_lossy(&output.stdout)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report.as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["success"], true, "{report}");
+    assert_eq!(report["packages"].as_array().unwrap().len(), 1, "{report}");
 }
 
 #[test]
@@ -496,7 +526,8 @@ fn query_package_relationships_do_not_require_a_project_manifest() {
         String::from_utf8_lossy(&output.stdout)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report.as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["success"], true, "{report}");
+    assert_eq!(report["packages"].as_array().unwrap().len(), 1, "{report}");
 }
 
 fn seed_skill(project: &TempProject, package: &str, skill: &str) {
@@ -531,15 +562,25 @@ fn query_selects_packages_by_the_skills_they_ship() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        report,
-        serde_json::json!([{
-            "name": "browser",
-            "version": "1.0.0",
-            "path": "node_modules/browser",
-            "skills": ["browser-core", "browser-qa"],
-        }])
-    );
+    insta::assert_json_snapshot!(report, @r#"
+    {
+      "success": true,
+      "selector": ":skills",
+      "count": 1,
+      "undecided": 0,
+      "packages": [
+        {
+          "name": "browser",
+          "version": "1.0.0",
+          "path": "node_modules/browser",
+          "skills": [
+            "browser-core",
+            "browser-qa"
+          ]
+        }
+      ]
+    }
+    "#);
 
     lpm(&project)
         .args(["query", "#browser:skill(browser-qa)", "--assert-none"])
@@ -602,4 +643,233 @@ fn json_query_with_an_unparseable_selector_is_a_usage_error() {
             .contains("Invalid selector"),
         "{envelope}"
     );
+}
+
+#[test]
+fn query_expect_flag_enforces_comparators_including_on_empty_inventory() {
+    let project = TempProject::empty(
+        r#"{"name":"q","version":"1.0.0","dependencies":{"eval-pkg":"1.0.0","clean-pkg":"1.0.0"}}"#,
+    );
+    seed_pkg_with_source(&project, "eval-pkg", "1.0.0", SRC_EVAL);
+    seed_pkg_with_source(&project, "clean-pkg", "1.0.0", SRC_CLEAN);
+
+    for (flag, expr, should_pass) in [
+        ("--expect", "1", true),
+        ("--expect", ">0", true),
+        ("--expect", "<=1", true),
+        ("--expect-results", ">=1", true),
+        ("--expect", "!=0", true),
+        ("--expect", "0", false),
+        ("--expect", ">1", false),
+        ("--expect", "!=1", false),
+    ] {
+        let output = lpm(&project)
+            .args(["query", ":eval", flag, expr])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            should_pass,
+            "{flag} {expr}: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let invalid = lpm(&project)
+        .args(["query", ":eval", "--expect", "not-a-number", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    let invalid_env: serde_json::Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(invalid_env["error_code"], "usage", "{invalid_env}");
+
+    let empty = TempProject::empty(r#"{"name":"empty","version":"1.0.0"}"#);
+    std::fs::create_dir_all(empty.path().join("node_modules")).unwrap();
+    let empty_fail = lpm(&empty)
+        .args(["query", ":eval", "--expect", ">0", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(empty_fail.status.code(), Some(1));
+    let empty_env: serde_json::Value = serde_json::from_slice(&empty_fail.stdout).unwrap();
+    assert_eq!(empty_env["success"], false, "{empty_env}");
+    assert_eq!(empty_env["count"], 0, "{empty_env}");
+    assert_eq!(empty_env["expect"], ">0", "{empty_env}");
+    assert_eq!(empty_env["error_code"], "expectation_failed", "{empty_env}");
+}
+
+#[test]
+fn query_format_count_emits_integer_and_standard_json_envelope() {
+    let project = TempProject::empty(
+        r#"{"name":"q","version":"1.0.0","dependencies":{"eval-pkg":"1.0.0","net-pkg":"1.0.0","clean-pkg":"1.0.0"}}"#,
+    );
+    seed_pkg_with_source(&project, "eval-pkg", "1.0.0", SRC_EVAL);
+    seed_pkg_with_source(&project, "net-pkg", "1.0.0", SRC_NETWORK);
+    seed_pkg_with_source(&project, "clean-pkg", "1.0.0", SRC_CLEAN);
+
+    let human = lpm(&project)
+        .args(["query", ":is(:eval, :network)", "--format", "count"])
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    assert_eq!(String::from_utf8_lossy(&human.stdout).trim(), "2");
+
+    let json = lpm(&project)
+        .args([
+            "--json",
+            "query",
+            ":is(:eval, :network)",
+            "--format",
+            "count",
+            "--expect",
+            "==2",
+        ])
+        .output()
+        .unwrap();
+    assert!(json.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    insta::assert_json_snapshot!(report, @r#"
+    {
+      "success": true,
+      "selector": ":is(:eval, :network)",
+      "count": 2,
+      "undecided": 0,
+      "expect": "2"
+    }
+    "#);
+}
+
+#[test]
+fn human_name_query_does_not_fail_on_unrelated_package_with_broken_source() {
+    let project = TempProject::empty(
+        r#"{"name":"q","version":"1.0.0","dependencies":{"good-pkg":"1.0.0","broken-pkg":"1.0.0"}}"#,
+    );
+    seed_pkg_with_source(&project, "good-pkg", "1.0.0", SRC_CLEAN);
+    seed_pkg_with_source(&project, "broken-pkg", "1.0.0", "function {");
+
+    let output = lpm(&project).args(["query", "#good-pkg"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "name query must not fail due to unrelated broken package\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("good-pkg@1.0.0"), "{stdout}");
+}
+
+#[test]
+fn query_rejects_excessively_nested_selector_as_usage_error() {
+    let project = TempProject::empty(r#"{"name":"q","version":"1.0.0"}"#);
+    let deep = format!("{}:eval{}", ":not(".repeat(40), ")".repeat(40));
+
+    let output = lpm(&project)
+        .args(["query", &deep, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+}
+
+#[tokio::test]
+async fn query_verbose_json_uses_snake_case_analysis_envelope() {
+    let project =
+        TempProject::empty(r#"{"name":"q","version":"1.0.0","dependencies":{"eval-pkg":"1.0.0"}}"#);
+    seed_pkg_with_source(&project, "eval-pkg", "1.0.0", SRC_EVAL);
+    let mock = MockRegistry::start().await;
+    mock.with_osv_querybatch(vec![vec![]]).await;
+
+    let output = lpm(&project)
+        .env("LPM_OSV_URL", format!("{}/v1/querybatch", mock.url()))
+        .args(["--json", "query", ":eval", "--query-verbose"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    insta::assert_json_snapshot!(report, {
+        ".packages[].analysis.analyzed_at" => "<timestamp>",
+        ".packages[].analysis.schema_version" => "<schema_version>",
+    }, @r#"
+    {
+      "success": true,
+      "selector": ":eval",
+      "count": 1,
+      "undecided": 0,
+      "packages": [
+        {
+          "name": "eval-pkg",
+          "version": "1.0.0",
+          "path": "node_modules/eval-pkg",
+          "analysis": {
+            "schema_version": "<schema_version>",
+            "analyzed_at": "<timestamp>",
+            "source": {
+              "filesystem": false,
+              "network": false,
+              "child_process": false,
+              "environment_vars": false,
+              "eval": true,
+              "native_bindings": false,
+              "crypto": false,
+              "shell": false,
+              "web_socket": false,
+              "dynamic_require": false
+            },
+            "supply_chain": {
+              "obfuscated": false,
+              "possible_obfuscation": false,
+              "high_entropy_strings": false,
+              "minified": false,
+              "telemetry": false,
+              "url_strings": false,
+              "trivial": true,
+              "protestware": false
+            },
+            "manifest": {
+              "git_dependency": false,
+              "http_dependency": false,
+              "wildcard_dependency": false,
+              "copyleft_license": false,
+              "no_license": true,
+              "custom_license": false
+            },
+            "meta": {
+              "files_scanned": 1,
+              "unparsed_files": 0,
+              "input_incomplete": false,
+              "bytes_scanned": 45,
+              "evidence": [
+                {
+                  "rule_id": "eval",
+                  "path": "index.js",
+                  "reason": "Source pattern indicates a capability; execution is not established.",
+                  "file_context": "source",
+                  "line": 1,
+                  "column": 32,
+                  "excerpt": "module.exports = function () { eval('1+1') }\n"
+                }
+              ],
+              "tag_files": {
+                "eval": {
+                  "files": [
+                    "index.js"
+                  ],
+                  "file_count": 1
+                }
+              },
+              "eval_calls": 1
+            }
+          },
+          "has_scripts": false,
+          "is_built": false,
+          "is_vulnerable": false
+        }
+      ]
+    }
+    "#);
 }

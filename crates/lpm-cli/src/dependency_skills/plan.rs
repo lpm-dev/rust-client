@@ -6,7 +6,8 @@ use crate::lpm_skills_config::SecurityProvider;
 use lpm_common::LpmError;
 use lpm_registry::SkillReviewIssue;
 use lpm_security::query::{
-    DepGraph, DepGraphEntry, PackageContext, PseudoClass, Selector, Truth, evaluate_with_key,
+    DepGraph, DepGraphEntry, PackageContext, PseudoClass, QueryCapabilities, Selector, Truth,
+    evaluate_with_key,
 };
 use lpm_skill::{CheckedSkill, SkillDirectoryEntry, SkillPermission, check_skill_directory};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -663,18 +664,27 @@ pub(crate) fn reads_other_packages_skills(policy: &SkillsPolicy) -> bool {
         .any(|entry| reads_parent_skills(&entry.selector))
 }
 
+fn parent_is_only_root_anchor(selector: &Selector) -> bool {
+    match selector {
+        Selector::PseudoClass(PseudoClass::Root | PseudoClass::WorkspaceRoot) => true,
+        Selector::Is(parts) | Selector::Or(parts) => {
+            !parts.is_empty() && parts.iter().all(parent_is_only_root_anchor)
+        }
+        _ => false,
+    }
+}
+
 /// Whether deciding `selector` for a package looks at its parents other
 /// than the root: a `parent > child` whose parent is anything but `:root`
 /// or `:workspace-root`.
 fn reads_parents(selector: &Selector) -> bool {
     match selector {
         Selector::DirectChild { parent, child } => {
-            !matches!(
-                parent.as_ref(),
-                Selector::PseudoClass(PseudoClass::Root | PseudoClass::WorkspaceRoot)
-            ) || reads_parents(child)
+            !parent_is_only_root_anchor(parent) || reads_parents(child)
         }
-        Selector::And(parts) | Selector::Or(parts) => parts.iter().any(reads_parents),
+        Selector::And(parts) | Selector::Or(parts) | Selector::Is(parts) => {
+            parts.iter().any(reads_parents)
+        }
         Selector::Not(inner) => reads_parents(inner),
         Selector::Id(_) | Selector::PseudoClass(_) | Selector::Skill(_) => false,
     }
@@ -688,7 +698,9 @@ fn reads_parent_skills(selector: &Selector) -> bool {
         Selector::DirectChild { parent, child } => {
             parent.uses_skills() || reads_parent_skills(child)
         }
-        Selector::And(parts) | Selector::Or(parts) => parts.iter().any(reads_parent_skills),
+        Selector::And(parts) | Selector::Or(parts) | Selector::Is(parts) => {
+            parts.iter().any(reads_parent_skills)
+        }
         Selector::Not(inner) => reads_parent_skills(inner),
         Selector::Id(_) | Selector::PseudoClass(_) | Selector::Skill(_) => false,
     }
@@ -715,7 +727,7 @@ fn selector_names(selector: &Selector) -> Option<HashSet<String>> {
             .iter()
             .filter_map(selector_names)
             .reduce(|left, right| left.intersection(&right).cloned().collect()),
-        Selector::Or(parts) => {
+        Selector::Or(parts) | Selector::Is(parts) => {
             let mut names = HashSet::new();
             for part in parts {
                 names.extend(selector_names(part)?);
@@ -1997,10 +2009,10 @@ fn decide_importer(
                 .analyses
                 .get(index)
                 .and_then(|analysis| analysis.as_deref()),
-            has_scripts: false,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: None,
+            is_built: None,
+            is_vulnerable: None,
+            is_deprecated: None,
             is_root: false,
             is_workspace_root_dep: false,
             skills: match &shipped[index] {
@@ -2150,10 +2162,10 @@ fn decide_importer(
             version: &set.version,
             path: "",
             analysis: None,
-            has_scripts: false,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: None,
+            is_built: None,
+            is_vulnerable: None,
+            is_deprecated: None,
             is_root: false,
             is_workspace_root_dep: false,
             skills: Some(&names),
@@ -2400,22 +2412,28 @@ fn selector_naming(
             }
         }
         Selector::And(parts) => {
-            let package = parts.iter().any(|part| {
-                selector_naming(part, candidate, key, graph, all_packages, holds) >= Naming::Package
-            });
-            let skill = parts.iter().any(|part| match part {
-                Selector::Skill(names) => candidate
-                    .skill
-                    .is_some_and(|skill| names.iter().any(|name| name == skill)),
-                _ => false,
-            });
-            match (package, skill) {
-                (true, true) => Naming::Skill,
-                (true, false) => Naming::Package,
-                _ => Naming::None,
+            let mut max_naming = Naming::None;
+            let mut has_skill = false;
+            for part in parts {
+                let naming = selector_naming(part, candidate, key, graph, all_packages, holds);
+                if naming > max_naming {
+                    max_naming = naming;
+                }
+                if !has_skill
+                    && names_candidate_skill(part, candidate, key, graph, all_packages, holds)
+                {
+                    has_skill = true;
+                }
+            }
+            if max_naming >= Naming::Skill || (max_naming >= Naming::Package && has_skill) {
+                Naming::Skill
+            } else if max_naming >= Naming::Package {
+                Naming::Package
+            } else {
+                Naming::None
             }
         }
-        Selector::Or(parts) => parts
+        Selector::Or(parts) | Selector::Is(parts) => parts
             .iter()
             .filter(|part| evaluate_with_key(part, candidate, key, graph, all_packages) >= holds)
             .map(|part| selector_naming(part, candidate, key, graph, all_packages, holds))
@@ -2425,6 +2443,32 @@ fn selector_naming(
             selector_naming(child, candidate, key, graph, all_packages, holds)
         }
         Selector::PseudoClass(_) | Selector::Not(_) | Selector::Skill(_) => Naming::None,
+    }
+}
+
+fn names_candidate_skill(
+    selector: &Selector,
+    candidate: &PackageContext<'_>,
+    key: &str,
+    graph: &DepGraph<'_>,
+    all_packages: &HashMap<&str, PackageContext<'_>>,
+    holds: Truth,
+) -> bool {
+    match selector {
+        Selector::Skill(names) => candidate
+            .skill
+            .is_some_and(|skill| names.iter().any(|name| name == skill)),
+        Selector::And(parts) => parts
+            .iter()
+            .any(|part| names_candidate_skill(part, candidate, key, graph, all_packages, holds)),
+        Selector::Or(parts) | Selector::Is(parts) => parts.iter().any(|part| {
+            evaluate_with_key(part, candidate, key, graph, all_packages) >= holds
+                && names_candidate_skill(part, candidate, key, graph, all_packages, holds)
+        }),
+        Selector::DirectChild { child, .. } => {
+            names_candidate_skill(child, candidate, key, graph, all_packages, holds)
+        }
+        Selector::PseudoClass(_) | Selector::Id(_) | Selector::Not(_) => false,
     }
 }
 
@@ -2799,21 +2843,9 @@ fn installed_dependency_names(manifest: &serde_json::Value) -> HashSet<String> {
 }
 
 fn uses_behavioral_tags(selector: &Selector) -> bool {
-    match selector {
-        Selector::PseudoClass(class) => {
-            class.behavioral_policy().is_some()
-                || matches!(
-                    class,
-                    PseudoClass::Critical | PseudoClass::Medium | PseudoClass::Info
-                )
-        }
-        Selector::And(parts) | Selector::Or(parts) => parts.iter().any(uses_behavioral_tags),
-        Selector::Not(inner) => uses_behavioral_tags(inner),
-        Selector::DirectChild { parent, child } => {
-            uses_behavioral_tags(parent) || uses_behavioral_tags(child)
-        }
-        Selector::Id(_) | Selector::Skill(_) => false,
-    }
+    selector
+        .capabilities()
+        .contains(QueryCapabilities::BEHAVIORAL)
 }
 
 #[cfg(test)]
@@ -2958,6 +2990,14 @@ mod tests {
         assert!(!id_names("@scope/a", "a"));
     }
 
+    #[test]
+    fn grouped_selectors_preserve_explicit_skill_naming_through_conjunctions() {
+        assert_eq!(naming_of("#tool:is(:skill(x))", "x"), Naming::Skill);
+        assert_eq!(naming_of(":is(#tool:skill(x)):npm", "x"), Naming::Skill);
+        assert_eq!(naming_of("#tool:is(:skill(x), :npm)", "x"), Naming::Skill);
+        assert_eq!(naming_of("#tool:is(:skill(x), :npm)", "y"), Naming::Package);
+    }
+
     fn naming_of(selector: &str, skill: &str) -> Naming {
         let selector = lpm_security::query::parse_selector(selector).unwrap();
         let skills = vec![skill.to_string()];
@@ -2966,10 +3006,10 @@ mod tests {
             version: "1.0.0",
             path: "",
             analysis: None,
-            has_scripts: false,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: None,
+            is_built: None,
+            is_vulnerable: None,
+            is_deprecated: None,
             is_root: false,
             is_workspace_root_dep: false,
             skills: Some(&skills),
@@ -3000,10 +3040,10 @@ mod tests {
             version: "1.0.0",
             path: "node_modules/tool",
             analysis: None,
-            has_scripts: false,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: None,
+            is_built: None,
+            is_vulnerable: None,
+            is_deprecated: None,
             is_root: false,
             is_workspace_root_dep: false,
             skills: Some(skills),

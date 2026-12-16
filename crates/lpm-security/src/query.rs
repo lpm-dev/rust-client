@@ -24,6 +24,153 @@ use crate::behavioral::PackageAnalysis;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+/// Maximum nesting depth allowed in a parsed selector expression.
+pub const MAX_SELECTOR_DEPTH: usize = 32;
+
+/// Maximum AST nodes allowed in a single parsed selector expression.
+pub const MAX_SELECTOR_NODES: usize = 256;
+
+/// Data and graph capabilities a selector requires to evaluate.
+///
+/// Consumers declare the capabilities they provide, and any selector requiring
+/// an unprovided capability is rejected before evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QueryCapabilities(u32);
+
+impl QueryCapabilities {
+    pub const EMPTY: Self = Self(0);
+    pub const IDENTITY: Self = Self(1 << 0);
+    pub const BEHAVIORAL: Self = Self(1 << 1);
+    pub const SCRIPTS: Self = Self(1 << 2);
+    pub const BUILT: Self = Self(1 << 3);
+    pub const VULNERABILITIES: Self = Self(1 << 4);
+    pub const DEPRECATIONS: Self = Self(1 << 5);
+    pub const SKILLS: Self = Self(1 << 6);
+    pub const SECURITY_VERDICT: Self = Self(1 << 7);
+    pub const DEPENDENCY_GRAPH: Self = Self(1 << 8);
+    pub const ROOT: Self = Self(1 << 9);
+    pub const WORKSPACE_ROOT: Self = Self(1 << 10);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, required: Self) -> bool {
+        (self.0 & required.0) == required.0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Result-count constraint for CI gates (`--expect` / `--assert-none`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectConstraint {
+    Eq(usize),
+    Ne(usize),
+    Gt(usize),
+    Ge(usize),
+    Lt(usize),
+    Le(usize),
+}
+
+impl ExpectConstraint {
+    /// Parse a comparison expression such as `0`, `=0`, `==0`, `!=0`, `>0`,
+    /// `>=1`, `<5`, or `<=3`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("expected a count comparison such as `0`, `>0`, or `<=3`".into());
+        }
+
+        let (op, rest) = if let Some(rest) = trimmed.strip_prefix("==") {
+            ("==", rest)
+        } else if let Some(rest) = trimmed.strip_prefix("!=") {
+            ("!=", rest)
+        } else if let Some(rest) = trimmed.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = trimmed.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = trimmed.strip_prefix('=') {
+            ("=", rest)
+        } else if let Some(rest) = trimmed.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = trimmed.strip_prefix('<') {
+            ("<", rest)
+        } else {
+            ("", trimmed)
+        };
+
+        let digits = rest.trim();
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "invalid expectation `{raw}`: expected an operator (`=`, `!=`, `>`, `>=`, `<`, `<=`) followed by a non-negative integer"
+            ));
+        }
+        let value = digits
+            .parse::<usize>()
+            .map_err(|_| format!("invalid expectation `{raw}`: count is out of range"))?;
+
+        Ok(match op {
+            "" | "=" | "==" => Self::Eq(value),
+            "!=" => Self::Ne(value),
+            ">" => Self::Gt(value),
+            ">=" => Self::Ge(value),
+            "<" => Self::Lt(value),
+            "<=" => Self::Le(value),
+            _ => unreachable!(),
+        })
+    }
+
+    /// Whether the constraint is guaranteed to hold for every count in the
+    /// possible interval `[matched, matched + undecided]`.
+    #[inline]
+    pub fn is_satisfied(self, matched: usize, undecided: usize) -> bool {
+        let max = matched.checked_add(undecided);
+        match self {
+            Self::Eq(n) => undecided == 0 && matched == n,
+            Self::Ne(n) => n < matched || max.is_some_and(|hi| n > hi),
+            Self::Gt(n) => matched > n,
+            Self::Ge(n) => matched >= n,
+            Self::Lt(n) => max.is_some_and(|hi| hi < n),
+            Self::Le(n) => max.is_some_and(|hi| hi <= n),
+        }
+    }
+}
+
+/// First unsupported selector construct reported by a capability allowlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedSelector {
+    PseudoClass(PseudoClass),
+    Feature(&'static str),
+}
+
+impl UnsupportedSelector {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::PseudoClass(class) => class.display_name(),
+            Self::Feature(name) => name,
+        }
+    }
+}
+
+impl fmt::Display for ExpectConstraint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eq(n) => write!(formatter, "{n}"),
+            Self::Ne(n) => write!(formatter, "!={n}"),
+            Self::Gt(n) => write!(formatter, ">{n}"),
+            Self::Ge(n) => write!(formatter, ">={n}"),
+            Self::Lt(n) => write!(formatter, "<{n}"),
+            Self::Le(n) => write!(formatter, "<={n}"),
+        }
+    }
+}
+
 /// A parsed selector expression.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Selector {
@@ -35,6 +182,8 @@ pub enum Selector {
     And(Vec<Selector>),
     /// OR: any sub-selector must match (`:eval,:network`)
     Or(Vec<Selector>),
+    /// Grouped OR: `:is(a, b, ...)`
+    Is(Vec<Selector>),
     /// NOT: the sub-selector must NOT match (`:not(:eval)`)
     Not(Box<Selector>),
     /// Direct dependency combinator: `parent > child`
@@ -48,27 +197,96 @@ pub enum Selector {
 }
 
 impl Selector {
+    /// All data and graph capabilities required to evaluate this selector.
+    pub fn capabilities(&self) -> QueryCapabilities {
+        match self {
+            Self::PseudoClass(class) => class.capabilities(),
+            Self::Id(_) => QueryCapabilities::IDENTITY,
+            Self::Skill(_) => QueryCapabilities::SKILLS,
+            Self::And(parts) | Self::Or(parts) | Self::Is(parts) => {
+                parts.iter().fold(QueryCapabilities::EMPTY, |acc, part| {
+                    acc.union(part.capabilities())
+                })
+            }
+            Self::Not(inner) => inner.capabilities(),
+            Self::DirectChild { parent, child } => QueryCapabilities::DEPENDENCY_GRAPH
+                .union(parent.capabilities())
+                .union(child.capabilities()),
+        }
+    }
+
+    /// Return the first construct in DFS order whose required capabilities are
+    /// not covered by `allowed`. Covers pseudo-classes as well as `:skill()`,
+    /// `#id`, and `>` combinators so consumers fail closed on any missing
+    /// capability.
+    pub fn first_unsupported_capability(
+        &self,
+        allowed: QueryCapabilities,
+    ) -> Option<UnsupportedSelector> {
+        match self {
+            Self::PseudoClass(class) => (!allowed.contains(class.capabilities()))
+                .then_some(UnsupportedSelector::PseudoClass(*class)),
+            Self::Id(_) => (!allowed.contains(QueryCapabilities::IDENTITY))
+                .then_some(UnsupportedSelector::Feature("#id")),
+            Self::Skill(_) => (!allowed.contains(QueryCapabilities::SKILLS))
+                .then_some(UnsupportedSelector::Feature(":skill()")),
+            Self::And(parts) | Self::Or(parts) | Self::Is(parts) => parts
+                .iter()
+                .find_map(|part| part.first_unsupported_capability(allowed)),
+            Self::Not(inner) => inner.first_unsupported_capability(allowed),
+            Self::DirectChild { parent, child } => {
+                if !allowed.contains(QueryCapabilities::DEPENDENCY_GRAPH) {
+                    return Some(UnsupportedSelector::Feature(">"));
+                }
+                parent
+                    .first_unsupported_capability(allowed)
+                    .or_else(|| child.first_unsupported_capability(allowed))
+            }
+        }
+    }
+
+    /// Return the first pseudo-class in DFS order whose capabilities are not
+    /// covered by `allowed`. Prefer [`Self::first_unsupported_capability`] for
+    /// full capability gating.
+    pub fn first_unsupported_pseudo_class(
+        &self,
+        allowed: QueryCapabilities,
+    ) -> Option<PseudoClass> {
+        match self {
+            Self::PseudoClass(class) => (!allowed.contains(class.capabilities())).then_some(*class),
+            Self::Id(_) | Self::Skill(_) => None,
+            Self::And(parts) | Self::Or(parts) | Self::Is(parts) => parts
+                .iter()
+                .find_map(|part| part.first_unsupported_pseudo_class(allowed)),
+            Self::Not(inner) => inner.first_unsupported_pseudo_class(allowed),
+            Self::DirectChild { parent, child } => parent
+                .first_unsupported_pseudo_class(allowed)
+                .or_else(|| child.first_unsupported_pseudo_class(allowed)),
+        }
+    }
+
+    /// Nesting depth of this AST (`0` for leaf atoms).
+    pub fn depth(&self) -> usize {
+        match self {
+            Self::PseudoClass(_) | Self::Id(_) | Self::Skill(_) => 0,
+            Self::And(parts) if parts.is_empty() => 0,
+            Self::And(parts) | Self::Or(parts) => parts.iter().map(Self::depth).max().unwrap_or(0),
+            Self::Is(parts) => 1 + parts.iter().map(Self::depth).max().unwrap_or(0),
+            Self::Not(inner) => 1 + inner.depth(),
+            Self::DirectChild { parent, child } => 1 + parent.depth().max(child.depth()),
+        }
+    }
+
     /// Return whether matching requires dependency or parent relationships.
     pub fn needs_dependency_graph(&self) -> bool {
-        match self {
-            Self::DirectChild { .. } => true,
-            Self::And(parts) | Self::Or(parts) => parts.iter().any(Self::needs_dependency_graph),
-            Self::Not(inner) => inner.needs_dependency_graph(),
-            Self::PseudoClass(_) | Self::Id(_) | Self::Skill(_) => false,
-        }
+        self.capabilities()
+            .contains(QueryCapabilities::DEPENDENCY_GRAPH)
     }
 
     /// Return whether the selector refers to the owning workspace root.
     pub fn uses_workspace_root(&self) -> bool {
-        match self {
-            Self::PseudoClass(PseudoClass::WorkspaceRoot) => true,
-            Self::And(parts) | Self::Or(parts) => parts.iter().any(Self::uses_workspace_root),
-            Self::Not(inner) => inner.uses_workspace_root(),
-            Self::DirectChild { parent, child } => {
-                parent.uses_workspace_root() || child.uses_workspace_root()
-            }
-            Self::PseudoClass(_) | Self::Id(_) | Self::Skill(_) => false,
-        }
+        self.capabilities()
+            .contains(QueryCapabilities::WORKSPACE_ROOT)
     }
 
     /// Whether any pseudo-class in the selector, however nested, satisfies
@@ -76,7 +294,7 @@ impl Selector {
     pub fn uses_pseudo_class(&self, predicate: impl Copy + Fn(PseudoClass) -> bool) -> bool {
         match self {
             Self::PseudoClass(class) => predicate(*class),
-            Self::And(parts) | Self::Or(parts) => {
+            Self::And(parts) | Self::Or(parts) | Self::Is(parts) => {
                 parts.iter().any(|part| part.uses_pseudo_class(predicate))
             }
             Self::Not(inner) => inner.uses_pseudo_class(predicate),
@@ -89,13 +307,7 @@ impl Selector {
 
     /// Return whether matching reads the skills a package ships.
     pub fn uses_skills(&self) -> bool {
-        match self {
-            Self::Skill(_) | Self::PseudoClass(PseudoClass::Skills) => true,
-            Self::And(parts) | Self::Or(parts) => parts.iter().any(Self::uses_skills),
-            Self::Not(inner) => inner.uses_skills(),
-            Self::DirectChild { parent, child } => parent.uses_skills() || child.uses_skills(),
-            Self::PseudoClass(_) | Self::Id(_) => false,
-        }
+        self.capabilities().contains(QueryCapabilities::SKILLS)
     }
 }
 
@@ -119,6 +331,16 @@ impl fmt::Display for Selector {
                     write!(formatter, "{part}")?;
                 }
                 Ok(())
+            }
+            Self::Is(parts) => {
+                formatter.write_str(":is(")?;
+                for (index, part) in parts.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(", ")?;
+                    }
+                    write!(formatter, "{part}")?;
+                }
+                formatter.write_str(")")
             }
             Self::Not(inner) => write!(formatter, ":not({inner})"),
             Self::DirectChild { parent, child } => write!(formatter, "{parent} > {child}"),
@@ -519,12 +741,64 @@ pub enum PseudoClass {
 }
 
 impl PseudoClass {
+    /// Exhaustive classification of the capabilities required to evaluate this
+    /// pseudo-class. Kept without a catch-all arm so every new variant must
+    /// declare its data requirements explicitly.
+    pub const fn capabilities(self) -> QueryCapabilities {
+        match self {
+            Self::Eval
+            | Self::Network
+            | Self::Fs
+            | Self::Shell
+            | Self::ChildProcess
+            | Self::Native
+            | Self::Crypto
+            | Self::DynamicRequire
+            | Self::Env
+            | Self::Ws
+            | Self::Obfuscated
+            | Self::PossibleObfuscation
+            | Self::HighEntropy
+            | Self::Minified
+            | Self::Telemetry
+            | Self::UrlStrings
+            | Self::Trivial
+            | Self::Protestware
+            | Self::CredentialExfiltration
+            | Self::DestructiveFilesystem
+            | Self::DownloadedExecution
+            | Self::EncryptedExecution
+            | Self::GitDep
+            | Self::HttpDep
+            | Self::WildcardDep
+            | Self::Copyleft
+            | Self::NoLicense
+            | Self::CustomLicense
+            | Self::Critical
+            | Self::Medium
+            | Self::Info => QueryCapabilities::BEHAVIORAL,
+            Self::High => QueryCapabilities::BEHAVIORAL
+                .union(QueryCapabilities::SCRIPTS)
+                .union(QueryCapabilities::VULNERABILITIES),
+            Self::Scripts => QueryCapabilities::SCRIPTS,
+            Self::Built => QueryCapabilities::BUILT,
+            Self::Vulnerable => QueryCapabilities::VULNERABILITIES,
+            Self::Deprecated => QueryCapabilities::DEPRECATIONS,
+            Self::Lpm | Self::Npm => QueryCapabilities::IDENTITY,
+            Self::Skills => QueryCapabilities::SKILLS,
+            Self::Malware => QueryCapabilities::SECURITY_VERDICT,
+            Self::Root => QueryCapabilities::ROOT,
+            Self::WorkspaceRoot => QueryCapabilities::WORKSPACE_ROOT,
+        }
+    }
+
     /// Whether only a security verdict decides this selector. `lpm query`
     /// fetches none and refuses such selectors; skills policies get a verdict
     /// from the configured security provider.
     #[inline]
     pub fn needs_security_verdict(self) -> bool {
-        matches!(self, Self::Malware)
+        self.capabilities()
+            .contains(QueryCapabilities::SECURITY_VERDICT)
     }
 
     /// Parse a pseudo-class name (without the leading colon).
@@ -858,102 +1132,179 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// Tokenize a selector string into tokens.
+/// Tokenize a selector string into tokens without intermediate `Vec<char>` or
+/// heap-allocated parenthesis stacks.
 fn tokenize(input: &str) -> Result<Vec<(Token, usize)>, ParseError> {
     let mut tokens = Vec::new();
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0;
-    let mut in_skill_arguments = false;
+    let bytes = input.as_bytes();
+    let mut byte_pos = 0usize;
+    let mut char_pos = 0usize;
+    let mut paren_depth: u32 = 0;
+    let mut raw_arg_mask: u64 = 0;
+    let max_tokens = MAX_SELECTOR_NODES * 4 + 16;
 
-    while i < chars.len() {
-        if in_skill_arguments && is_skill_name_char(chars[i]) {
-            let start = i;
-            while i < chars.len() && is_skill_name_char(chars[i]) {
-                i += 1;
+    while byte_pos < bytes.len() {
+        let in_raw_args = paren_depth > 0 && (raw_arg_mask & (1u64 << (paren_depth - 1))) != 0;
+        let current = input[byte_pos..].chars().next().unwrap();
+
+        if in_raw_args && is_skill_name_char(current) {
+            let start_byte = byte_pos;
+            let start_char = char_pos;
+            while byte_pos < bytes.len() {
+                let ch = input[byte_pos..].chars().next().unwrap();
+                if !is_skill_name_char(ch) {
+                    break;
+                }
+                byte_pos += ch.len_utf8();
+                char_pos += 1;
             }
-            tokens.push((Token::Ident(chars[start..i].iter().collect()), start));
+            push_token(
+                &mut tokens,
+                Token::Ident(input[start_byte..byte_pos].to_owned()),
+                start_char,
+                max_tokens,
+            )?;
             continue;
         }
-        match chars[i] {
+
+        match current {
             ' ' | '\t' => {
-                i += 1;
+                byte_pos += 1;
+                char_pos += 1;
             }
             ':' => {
-                let start = i;
-                i += 1;
-                let name_start = i;
-                while i < chars.len()
-                    && (chars[i].is_alphanumeric() || chars[i] == '-' || chars[i] == '_')
-                {
-                    i += 1;
+                let start_char = char_pos;
+                byte_pos += 1;
+                char_pos += 1;
+                let name_start = byte_pos;
+                while byte_pos < bytes.len() {
+                    let ch = input[byte_pos..].chars().next().unwrap();
+                    if !(ch.is_alphanumeric() || ch == '-' || ch == '_') {
+                        break;
+                    }
+                    byte_pos += ch.len_utf8();
+                    char_pos += 1;
                 }
-                if i == name_start {
+                if byte_pos == name_start {
                     return Err(ParseError {
                         message: "expected pseudo-class name after ':'".into(),
-                        position: start,
+                        position: start_char,
                     });
                 }
-                let name: String = chars[name_start..i].iter().collect();
-                tokens.push((Token::Colon(name), start));
+                push_token(
+                    &mut tokens,
+                    Token::Colon(input[name_start..byte_pos].to_owned()),
+                    start_char,
+                    max_tokens,
+                )?;
             }
             '#' => {
-                let start = i;
-                i += 1;
-                let name_start = i;
-                // Package names can contain @, /, ., -, _
-                while i < chars.len()
-                    && (chars[i].is_alphanumeric()
-                        || chars[i] == '-'
-                        || chars[i] == '_'
-                        || chars[i] == '.'
-                        || chars[i] == '/'
-                        || chars[i] == '@'
-                        || chars[i] == '+')
-                {
-                    i += 1;
+                let start_char = char_pos;
+                byte_pos += 1;
+                char_pos += 1;
+                let name_start = byte_pos;
+                while byte_pos < bytes.len() {
+                    let ch = input[byte_pos..].chars().next().unwrap();
+                    if !(ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | '@' | '+')) {
+                        break;
+                    }
+                    byte_pos += ch.len_utf8();
+                    char_pos += 1;
                 }
-                if i == name_start {
+                if byte_pos == name_start {
                     return Err(ParseError {
                         message: "expected package name after '#'".into(),
-                        position: start,
+                        position: start_char,
                     });
                 }
-                let name: String = chars[name_start..i].iter().collect();
-                tokens.push((Token::Hash(name), start));
+                push_token(
+                    &mut tokens,
+                    Token::Hash(input[name_start..byte_pos].to_owned()),
+                    start_char,
+                    max_tokens,
+                )?;
             }
             ',' => {
-                tokens.push((Token::Comma, i));
-                i += 1;
+                push_token(&mut tokens, Token::Comma, char_pos, max_tokens)?;
+                byte_pos += 1;
+                char_pos += 1;
             }
             '>' => {
-                tokens.push((Token::Gt, i));
-                i += 1;
+                push_token(&mut tokens, Token::Gt, char_pos, max_tokens)?;
+                byte_pos += 1;
+                char_pos += 1;
             }
             '(' => {
-                in_skill_arguments =
-                    matches!(tokens.last(), Some((Token::Colon(name), _)) if name == "skill");
-                tokens.push((Token::LParen, i));
-                i += 1;
+                const {
+                    assert!(MAX_SELECTOR_DEPTH < 63);
+                }
+                let is_raw = matches!(
+                    tokens.last(),
+                    Some((Token::Colon(name), _)) if name == "skill"
+                );
+                let max_paren_depth = if is_raw {
+                    MAX_SELECTOR_DEPTH + 1
+                } else {
+                    MAX_SELECTOR_DEPTH
+                };
+                if paren_depth as usize >= max_paren_depth {
+                    return Err(ParseError {
+                        message: format!(
+                            "selector exceeds maximum nesting depth of {MAX_SELECTOR_DEPTH}"
+                        ),
+                        position: char_pos,
+                    });
+                }
+                if is_raw {
+                    raw_arg_mask |= 1u64 << paren_depth;
+                } else {
+                    raw_arg_mask &= !(1u64 << paren_depth);
+                }
+                paren_depth += 1;
+                push_token(&mut tokens, Token::LParen, char_pos, max_tokens)?;
+                byte_pos += 1;
+                char_pos += 1;
             }
             ')' => {
-                in_skill_arguments = false;
-                tokens.push((Token::RParen, i));
-                i += 1;
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                    raw_arg_mask &= !(1u64 << paren_depth);
+                }
+                push_token(&mut tokens, Token::RParen, char_pos, max_tokens)?;
+                byte_pos += 1;
+                char_pos += 1;
             }
             '*' => {
-                tokens.push((Token::Star, i));
-                i += 1;
+                push_token(&mut tokens, Token::Star, char_pos, max_tokens)?;
+                byte_pos += 1;
+                char_pos += 1;
             }
             c => {
                 return Err(ParseError {
                     message: format!("unexpected character '{c}'"),
-                    position: i,
+                    position: char_pos,
                 });
             }
         }
     }
 
     Ok(tokens)
+}
+
+fn push_token(
+    tokens: &mut Vec<(Token, usize)>,
+    token: Token,
+    position: usize,
+    max_tokens: usize,
+) -> Result<(), ParseError> {
+    if tokens.len() >= max_tokens {
+        return Err(ParseError {
+            message: format!("selector exceeds maximum complexity of {MAX_SELECTOR_NODES} nodes"),
+            position,
+        });
+    }
+    tokens.push((token, position));
+    Ok(())
 }
 
 fn is_skill_name_char(character: char) -> bool {
@@ -975,29 +1326,58 @@ fn is_valid_skill_name(name: &str) -> bool {
 
 /// Recursive-descent parser for selector expressions.
 struct Parser {
-    tokens: Vec<(Token, usize)>,
-    pos: usize,
+    tokens: std::iter::Peekable<std::vec::IntoIter<(Token, usize)>>,
+    depth: usize,
+    nodes: usize,
 }
 
 impl Parser {
     fn new(tokens: Vec<(Token, usize)>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens: tokens.into_iter().peekable(),
+            depth: 0,
+            nodes: 0,
+        }
     }
 
-    fn peek(&self) -> Option<&Token> {
-        self.tokens.get(self.pos).map(|(t, _)| t)
+    fn alloc_node(&mut self, position: usize) -> Result<(), ParseError> {
+        self.nodes += 1;
+        if self.nodes > MAX_SELECTOR_NODES {
+            return Err(ParseError {
+                message: format!(
+                    "selector exceeds maximum complexity of {MAX_SELECTOR_NODES} nodes"
+                ),
+                position,
+            });
+        }
+        Ok(())
     }
 
-    fn position(&self) -> usize {
-        self.tokens.get(self.pos).map_or(0, |(_, p)| *p)
+    fn enter_depth(&mut self, position: usize) -> Result<(), ParseError> {
+        self.depth += 1;
+        if self.depth > MAX_SELECTOR_DEPTH {
+            return Err(ParseError {
+                message: format!("selector exceeds maximum nesting depth of {MAX_SELECTOR_DEPTH}"),
+                position,
+            });
+        }
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn peek(&mut self) -> Option<&Token> {
+        self.tokens.peek().map(|(t, _)| t)
+    }
+
+    fn position(&mut self) -> usize {
+        self.tokens.peek().map_or(0, |(_, p)| *p)
     }
 
     fn advance(&mut self) -> Option<(Token, usize)> {
-        let item = self.tokens.get(self.pos).cloned();
-        if item.is_some() {
-            self.pos += 1;
-        }
-        item
+        self.tokens.next()
     }
 
     fn expect(&mut self, expected: &Token) -> Result<(), ParseError> {
@@ -1017,28 +1397,42 @@ impl Parser {
     /// Parse the full expression: `or_expr`
     fn parse(&mut self) -> Result<Selector, ParseError> {
         let sel = self.parse_or()?;
-        if self.pos < self.tokens.len() {
-            let (t, pos) = &self.tokens[self.pos];
+        if let Some((t, pos)) = self.advance() {
             return Err(ParseError {
                 message: format!("unexpected token {t:?}"),
-                position: *pos,
+                position: pos,
+            });
+        }
+        if sel.depth() > MAX_SELECTOR_DEPTH {
+            return Err(ParseError {
+                message: format!("selector exceeds maximum nesting depth of {MAX_SELECTOR_DEPTH}"),
+                position: 0,
             });
         }
         Ok(sel)
     }
 
-    /// Parse OR expressions: `and_expr (',' and_expr)*`
-    fn parse_or(&mut self) -> Result<Selector, ParseError> {
+    /// Parse a comma-separated list of child-combinator selectors.
+    fn parse_selector_list(&mut self) -> Result<Vec<Selector>, ParseError> {
         let mut parts = vec![self.parse_child()?];
 
         while matches!(self.peek(), Some(Token::Comma)) {
-            self.advance(); // consume ','
+            self.advance();
             parts.push(self.parse_child()?);
         }
+
+        Ok(parts)
+    }
+
+    /// Parse OR expressions: `child_expr (',' child_expr)*`
+    fn parse_or(&mut self) -> Result<Selector, ParseError> {
+        let pos = self.position();
+        let mut parts = self.parse_selector_list()?;
 
         if parts.len() == 1 {
             Ok(parts.pop().unwrap())
         } else {
+            self.alloc_node(pos)?;
             Ok(Selector::Or(parts))
         }
     }
@@ -1046,25 +1440,40 @@ impl Parser {
     /// Parse child combinator: `and_expr ('>' and_expr)*`
     fn parse_child(&mut self) -> Result<Selector, ParseError> {
         let mut left = self.parse_and()?;
+        let mut chain_depth = 0usize;
 
         while matches!(self.peek(), Some(Token::Gt)) {
-            self.advance(); // consume '>'
-            let right = self.parse_and()?;
+            let pos = self.position();
+            self.advance();
+            self.enter_depth(pos)?;
+            chain_depth += 1;
+            let right = match self.parse_and() {
+                Ok(right) => right,
+                Err(error) => {
+                    for _ in 0..chain_depth {
+                        self.leave_depth();
+                    }
+                    return Err(error);
+                }
+            };
+            self.alloc_node(pos)?;
             left = Selector::DirectChild {
                 parent: Box::new(left),
                 child: Box::new(right),
             };
         }
 
+        for _ in 0..chain_depth {
+            self.leave_depth();
+        }
         Ok(left)
     }
 
     /// Parse AND expressions: `atom+` (juxtaposition)
     fn parse_and(&mut self) -> Result<Selector, ParseError> {
+        let pos = self.position();
         let mut parts = vec![self.parse_atom()?];
 
-        // Juxtaposition: `:eval:network` is AND — keep consuming atoms
-        // as long as the next token starts a new atom (colon or hash) but NOT comma/gt
         while matches!(
             self.peek(),
             Some(Token::Colon(_) | Token::Hash(_) | Token::Star)
@@ -1075,26 +1484,41 @@ impl Parser {
         if parts.len() == 1 {
             Ok(parts.pop().unwrap())
         } else {
+            self.alloc_node(pos)?;
             Ok(Selector::And(parts))
         }
     }
 
-    /// Parse an atom: pseudo-class, id, :not(), or *
+    /// Parse an atom: pseudo-class, id, :not(), :is(), :skill(), or *
     fn parse_atom(&mut self) -> Result<Selector, ParseError> {
-        match self.peek().cloned() {
-            Some(Token::Colon(ref name)) => {
-                let name = name.clone();
-                let pos = self.position();
-                self.advance();
-
+        match self.advance() {
+            Some((Token::Colon(name), pos)) => {
                 if name == "not" {
-                    // :not(inner)
-                    self.expect(&Token::LParen)?;
-                    let inner = self.parse_or()?;
-                    self.expect(&Token::RParen)?;
-                    return Ok(Selector::Not(Box::new(inner)));
+                    self.enter_depth(pos)?;
+                    let parsed = (|| {
+                        self.expect(&Token::LParen)?;
+                        let inner = self.parse_or()?;
+                        self.expect(&Token::RParen)?;
+                        self.alloc_node(pos)?;
+                        Ok(Selector::Not(Box::new(inner)))
+                    })();
+                    self.leave_depth();
+                    return parsed;
+                }
+                if name == "is" {
+                    self.enter_depth(pos)?;
+                    let parsed = (|| {
+                        self.expect(&Token::LParen)?;
+                        let parts = self.parse_selector_list()?;
+                        self.expect(&Token::RParen)?;
+                        self.alloc_node(pos)?;
+                        Ok(Selector::Is(parts))
+                    })();
+                    self.leave_depth();
+                    return parsed;
                 }
                 if name == "skill" {
+                    self.alloc_node(pos)?;
                     return self.parse_skill_arguments();
                 }
 
@@ -1102,23 +1526,20 @@ impl Parser {
                     message: format!("unknown pseudo-class ':{name}'"),
                     position: pos,
                 })?;
+                self.alloc_node(pos)?;
                 Ok(Selector::PseudoClass(pc))
             }
-            Some(Token::Hash(_)) => {
-                if let Some((Token::Hash(name), _)) = self.advance() {
-                    Ok(Selector::Id(name))
-                } else {
-                    unreachable!()
-                }
+            Some((Token::Hash(name), pos)) => {
+                self.alloc_node(pos)?;
+                Ok(Selector::Id(name))
             }
-            Some(Token::Star) => {
-                self.advance();
-                // * matches any package — represent as an empty And (always true)
+            Some((Token::Star, pos)) => {
+                self.alloc_node(pos)?;
                 Ok(Selector::And(Vec::new()))
             }
-            Some(token) => Err(ParseError {
+            Some((token, pos)) => Err(ParseError {
                 message: format!("unexpected token {token:?}"),
-                position: self.position(),
+                position: pos,
             }),
             None => Err(ParseError {
                 message: "unexpected end of input".into(),
@@ -1134,6 +1555,7 @@ impl Parser {
         loop {
             match self.advance() {
                 Some((Token::Ident(name), position)) => {
+                    self.alloc_node(position)?;
                     if !is_valid_skill_name(&name) {
                         return Err(ParseError {
                             message: format!(
@@ -1218,14 +1640,14 @@ pub struct PackageContext<'a> {
     pub path: &'a str,
     /// Behavioral analysis (from .lpm-security.json)
     pub analysis: Option<&'a PackageAnalysis>,
-    /// Whether the package has lifecycle scripts
-    pub has_scripts: bool,
-    /// Whether the package has been built (.lpm-built exists)
-    pub is_built: bool,
-    /// Whether the package has known vulnerabilities
-    pub is_vulnerable: bool,
-    /// Whether the package is deprecated
-    pub is_deprecated: bool,
+    /// Whether the package has lifecycle scripts; `None` when not loaded.
+    pub has_scripts: Option<bool>,
+    /// Whether the package has been built (.lpm-built exists); `None` when not loaded.
+    pub is_built: Option<bool>,
+    /// Whether the package has known vulnerabilities; `None` when not loaded.
+    pub is_vulnerable: Option<bool>,
+    /// Whether the package is deprecated; `None` when not loaded.
+    pub is_deprecated: Option<bool>,
     /// Whether this is the root project (not a dependency)
     pub is_root: bool,
     /// Whether this is a direct dependency of the workspace root
@@ -1639,16 +2061,68 @@ impl Truth {
     }
 }
 
+/// Memoization cache for parent evaluations across a fixed `(Selector, DepGraph,
+/// all_packages)` session. Binding `'sel` prevents mutating or dropping the
+/// selector while its node addresses live in the cache.
+pub struct EvalCache<'sel, 'a> {
+    parent_results: HashMap<(*const Selector, &'a str), Truth>,
+    _selector: std::marker::PhantomData<&'sel Selector>,
+}
+
+impl<'sel, 'a> Default for EvalCache<'sel, 'a> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'sel, 'a> EvalCache<'sel, 'a> {
+    pub fn new() -> Self {
+        Self {
+            parent_results: HashMap::new(),
+            _selector: std::marker::PhantomData,
+        }
+    }
+}
+
 /// Evaluate a selector under three-valued logic: a selector that reads data
 /// the package lacks is [`Truth::Unknown`], `:not()` keeps it unknown, a
 /// conjunction is false if any part is false, and a disjunction is true if
 /// any part is true.
-pub fn evaluate_with_key(
+pub fn evaluate_with_key<'a>(
     selector: &Selector,
     pkg: &PackageContext<'_>,
     graph_key: &str,
-    graph: &DepGraph<'_>,
-    all_packages: &HashMap<&str, PackageContext<'_>>,
+    graph: &DepGraph<'a>,
+    all_packages: &HashMap<&'a str, PackageContext<'_>>,
+) -> Truth {
+    if selector.needs_dependency_graph() {
+        let mut cache = EvalCache::new();
+        evaluate_with_cache(selector, pkg, graph_key, graph, all_packages, &mut cache)
+    } else {
+        evaluate_inner(selector, pkg, graph_key, graph, all_packages, None)
+    }
+}
+
+/// Evaluate a selector reusing `cache` for parent-node lookups against
+/// `all_packages`.
+pub fn evaluate_with_cache<'sel, 'a>(
+    selector: &'sel Selector,
+    pkg: &PackageContext<'_>,
+    graph_key: &str,
+    graph: &DepGraph<'a>,
+    all_packages: &HashMap<&'a str, PackageContext<'_>>,
+    cache: &mut EvalCache<'sel, 'a>,
+) -> Truth {
+    evaluate_inner(selector, pkg, graph_key, graph, all_packages, Some(cache))
+}
+
+fn evaluate_inner<'sel, 'a>(
+    selector: &'sel Selector,
+    pkg: &PackageContext<'_>,
+    graph_key: &str,
+    graph: &DepGraph<'a>,
+    all_packages: &HashMap<&'a str, PackageContext<'_>>,
+    mut cache: Option<&mut EvalCache<'sel, 'a>>,
 ) -> Truth {
     match selector {
         Selector::PseudoClass(pc) => evaluate_pseudo_class(*pc, pkg),
@@ -1666,17 +2140,31 @@ pub fn evaluate_with_key(
         Selector::And(parts) => {
             let mut result = Truth::True;
             for part in parts {
-                result = result.and(evaluate_with_key(part, pkg, graph_key, graph, all_packages));
+                result = result.and(evaluate_inner(
+                    part,
+                    pkg,
+                    graph_key,
+                    graph,
+                    all_packages,
+                    cache.as_deref_mut(),
+                ));
                 if result == Truth::False {
                     break;
                 }
             }
             result
         }
-        Selector::Or(parts) => {
+        Selector::Or(parts) | Selector::Is(parts) => {
             let mut result = Truth::False;
             for part in parts {
-                result = result.or(evaluate_with_key(part, pkg, graph_key, graph, all_packages));
+                result = result.or(evaluate_inner(
+                    part,
+                    pkg,
+                    graph_key,
+                    graph,
+                    all_packages,
+                    cache.as_deref_mut(),
+                ));
                 if result == Truth::True {
                     break;
                 }
@@ -1684,47 +2172,176 @@ pub fn evaluate_with_key(
             result
         }
         Selector::Not(inner) => {
-            evaluate_with_key(inner, pkg, graph_key, graph, all_packages).negate()
+            evaluate_inner(inner, pkg, graph_key, graph, all_packages, cache).negate()
         }
         Selector::DirectChild { parent, child } => {
-            // The current package must match `child`, and at least one
-            // of its parents in the graph must match `parent`.
-            let child_truth = evaluate_with_key(child, pkg, graph_key, graph, all_packages);
+            let child_truth = evaluate_inner(
+                child,
+                pkg,
+                graph_key,
+                graph,
+                all_packages,
+                cache.as_deref_mut(),
+            );
             if child_truth == Truth::False {
                 return Truth::False;
             }
-
-            if matches!(
-                parent.as_ref(),
-                Selector::PseudoClass(PseudoClass::WorkspaceRoot)
-            ) {
-                return child_truth.and(Truth::from_bool(
-                    graph.workspace_root_deps.contains(graph_key),
-                ));
-            }
-            if is_root_selector(parent) {
-                return child_truth.and(Truth::from_bool(graph.root_deps.contains(graph_key)));
-            }
-
-            let mut parent_truth = Truth::False;
-            if let Some(parent_keys) = graph.parents.get(graph_key) {
-                for parent_key in parent_keys {
-                    if let Some(parent_pkg) = all_packages.get(parent_key) {
-                        let mut truth =
-                            evaluate_with_key(parent, parent_pkg, parent_key, graph, all_packages);
-                        if graph.uncertain_installs.contains(parent_key) {
-                            truth = truth.and(Truth::Unknown);
-                        }
-                        parent_truth = parent_truth.or(truth);
-                        if parent_truth == Truth::True {
-                            break;
-                        }
-                    }
-                }
-            }
+            let parent_truth = evaluate_parent(parent, graph_key, graph, all_packages, cache);
             child_truth.and(parent_truth)
         }
     }
+}
+
+/// Whether `selector` is an unconditional wildcard (`*`, `**`, `:is(*)`, etc.).
+fn is_unconditional_wildcard(selector: &Selector) -> bool {
+    match selector {
+        Selector::And(parts) => parts.iter().all(is_unconditional_wildcard),
+        Selector::Or(parts) | Selector::Is(parts) => parts.iter().any(is_unconditional_wildcard),
+        _ => false,
+    }
+}
+
+/// Result of evaluating a parent selector against the virtual project/workspace
+/// root. Distinguishes an explicit root anchor from an unconditional wildcard
+/// so bare `*` or `:is(*)` never matches a virtual root while `:root:is(*)`
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VirtualRootOutcome {
+    NoMatch,
+    WildcardOnly,
+    AnchoredMatch,
+}
+
+fn eval_virtual_root(
+    selector: &Selector,
+    graph_key: &str,
+    graph: &DepGraph<'_>,
+) -> VirtualRootOutcome {
+    match selector {
+        Selector::PseudoClass(PseudoClass::WorkspaceRoot) => {
+            if graph.workspace_root_deps.contains(graph_key) {
+                VirtualRootOutcome::AnchoredMatch
+            } else {
+                VirtualRootOutcome::NoMatch
+            }
+        }
+        Selector::PseudoClass(PseudoClass::Root) => {
+            if graph.root_deps.contains(graph_key) {
+                VirtualRootOutcome::AnchoredMatch
+            } else {
+                VirtualRootOutcome::NoMatch
+            }
+        }
+        Selector::Or(parts) | Selector::Is(parts) => {
+            let mut saw_wildcard = false;
+            for part in parts {
+                match eval_virtual_root(part, graph_key, graph) {
+                    VirtualRootOutcome::AnchoredMatch => return VirtualRootOutcome::AnchoredMatch,
+                    VirtualRootOutcome::WildcardOnly => saw_wildcard = true,
+                    VirtualRootOutcome::NoMatch => {}
+                }
+            }
+            if saw_wildcard {
+                VirtualRootOutcome::WildcardOnly
+            } else {
+                VirtualRootOutcome::NoMatch
+            }
+        }
+        Selector::And(parts) => {
+            let mut saw_anchor = false;
+            for part in parts {
+                match eval_virtual_root(part, graph_key, graph) {
+                    VirtualRootOutcome::NoMatch => return VirtualRootOutcome::NoMatch,
+                    VirtualRootOutcome::AnchoredMatch => saw_anchor = true,
+                    VirtualRootOutcome::WildcardOnly => {}
+                }
+            }
+            if saw_anchor {
+                VirtualRootOutcome::AnchoredMatch
+            } else {
+                VirtualRootOutcome::WildcardOnly
+            }
+        }
+        _ => VirtualRootOutcome::NoMatch,
+    }
+}
+
+/// Whether `selector` can only ever match virtual root anchors (combined with
+/// optional unconditional wildcards), so real package parents in
+/// `graph.parents` cannot satisfy it.
+fn is_pure_virtual_root(selector: &Selector) -> bool {
+    match selector {
+        Selector::PseudoClass(PseudoClass::Root | PseudoClass::WorkspaceRoot) => true,
+        Selector::Or(parts) | Selector::Is(parts) => {
+            !parts.is_empty() && parts.iter().all(is_pure_virtual_root)
+        }
+        Selector::And(parts) if !parts.is_empty() => {
+            let mut has_root = false;
+            for part in parts {
+                if is_unconditional_wildcard(part) {
+                    continue;
+                }
+                if !is_pure_virtual_root(part) {
+                    return false;
+                }
+                has_root = true;
+            }
+            has_root
+        }
+        _ => false,
+    }
+}
+
+fn evaluate_parent<'sel, 'a>(
+    parent: &'sel Selector,
+    graph_key: &str,
+    graph: &DepGraph<'a>,
+    all_packages: &HashMap<&'a str, PackageContext<'_>>,
+    mut cache: Option<&mut EvalCache<'sel, 'a>>,
+) -> Truth {
+    if eval_virtual_root(parent, graph_key, graph) == VirtualRootOutcome::AnchoredMatch {
+        return Truth::True;
+    }
+    if is_pure_virtual_root(parent) {
+        return Truth::False;
+    }
+
+    let mut parent_truth = Truth::False;
+    if let Some(parent_keys) = graph.parents.get(graph_key) {
+        let selector_ptr = parent as *const Selector;
+        for &parent_key in parent_keys {
+            if let Some(parent_pkg) = all_packages.get(parent_key) {
+                let mut truth = if let Some(cached) = cache
+                    .as_deref()
+                    .and_then(|c| c.parent_results.get(&(selector_ptr, parent_key)).copied())
+                {
+                    cached
+                } else {
+                    let computed = evaluate_inner(
+                        parent,
+                        parent_pkg,
+                        parent_key,
+                        graph,
+                        all_packages,
+                        cache.as_deref_mut(),
+                    );
+                    if let Some(c) = cache.as_deref_mut() {
+                        c.parent_results
+                            .insert((selector_ptr, parent_key), computed);
+                    }
+                    computed
+                };
+                if graph.uncertain_installs.contains(parent_key) {
+                    truth = truth.and(Truth::Unknown);
+                }
+                parent_truth = parent_truth.or(truth);
+                if parent_truth == Truth::True {
+                    break;
+                }
+            }
+        }
+    }
+    parent_truth
 }
 
 /// Match `#id` selector against a package.
@@ -1756,14 +2373,6 @@ fn matches_id(id: &str, pkg: &PackageContext<'_>) -> bool {
     }
 }
 
-/// Check if a selector is `:root` or `:workspace-root` (used for `>` combinator).
-fn is_root_selector(sel: &Selector) -> bool {
-    matches!(
-        sel,
-        Selector::PseudoClass(PseudoClass::Root | PseudoClass::WorkspaceRoot)
-    )
-}
-
 /// Evaluate a pseudo-class against a package's data.
 fn evaluate_pseudo_class(pc: PseudoClass, pkg: &PackageContext<'_>) -> Truth {
     if pc.behavioral_policy().is_some() {
@@ -1771,10 +2380,10 @@ fn evaluate_pseudo_class(pc: PseudoClass, pkg: &PackageContext<'_>) -> Truth {
     }
 
     match pc {
-        PseudoClass::Scripts => Truth::from_bool(pkg.has_scripts),
-        PseudoClass::Built => Truth::from_bool(pkg.is_built),
-        PseudoClass::Vulnerable => Truth::from_bool(pkg.is_vulnerable),
-        PseudoClass::Deprecated => Truth::from_bool(pkg.is_deprecated),
+        PseudoClass::Scripts => pkg.has_scripts.map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Built => pkg.is_built.map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Vulnerable => pkg.is_vulnerable.map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Deprecated => pkg.is_deprecated.map_or(Truth::Unknown, Truth::from_bool),
         PseudoClass::Lpm => Truth::from_bool(pkg.name.starts_with("@lpm.dev/")),
         PseudoClass::Npm => Truth::from_bool(!pkg.name.starts_with("@lpm.dev/")),
         PseudoClass::Skills if pkg.skill.is_some() => Truth::True,
@@ -2000,10 +2609,10 @@ mod tests {
             version: "1.0.0",
             path: "",
             analysis,
-            has_scripts: false,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: Some(false),
+            is_built: Some(false),
+            is_vulnerable: Some(false),
+            is_deprecated: Some(false),
             is_root: false,
             is_workspace_root_dep: false,
             skills: Some(&[]),
@@ -2353,10 +2962,10 @@ mod tests {
             version: "1.0.0",
             path: "",
             analysis: None,
-            has_scripts: true,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: Some(true),
+            is_built: Some(false),
+            is_vulnerable: Some(false),
+            is_deprecated: Some(false),
             is_root: false,
             is_workspace_root_dep: false,
             skills: Some(&[]),
@@ -2370,7 +2979,7 @@ mod tests {
         assert!(matches(&sel, &pkg, &graph, &all));
 
         let built_pkg = PackageContext {
-            is_built: true,
+            is_built: Some(true),
             ..pkg
         };
         assert!(!matches(&sel, &built_pkg, &graph, &all));
@@ -2489,10 +3098,10 @@ mod tests {
             version: "4.18.2",
             path: "",
             analysis: None,
-            has_scripts: true,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: Some(true),
+            is_built: Some(false),
+            is_vulnerable: Some(false),
+            is_deprecated: Some(false),
             is_root: false,
             is_workspace_root_dep: false,
             skills: Some(&[]),
@@ -2519,7 +3128,7 @@ mod tests {
         // Non-root-dep should not match
         let other_pkg = PackageContext {
             name: "body-parser",
-            has_scripts: true,
+            has_scripts: Some(true),
             ..pkg
         };
         assert!(!matches(&sel, &other_pkg, &graph, &all));
@@ -2534,10 +3143,10 @@ mod tests {
             version: "8.12.0",
             path: "",
             analysis: Some(&analysis),
-            has_scripts: false,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: Some(false),
+            is_built: Some(false),
+            is_vulnerable: Some(false),
+            is_deprecated: Some(false),
             is_root: false,
             is_workspace_root_dep: false,
             skills: Some(&[]),
@@ -2551,10 +3160,10 @@ mod tests {
             version: "5.31.0",
             path: "",
             analysis: Some(&parent_analysis),
-            has_scripts: false,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: Some(false),
+            is_built: Some(false),
+            is_vulnerable: Some(false),
+            is_deprecated: Some(false),
             is_root: false,
             is_workspace_root_dep: false,
             skills: Some(&[]),
@@ -2976,10 +3585,10 @@ mod tests {
             version: "1.0.0",
             path: "",
             analysis: Some(&a_analysis),
-            has_scripts: false,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: Some(false),
+            is_built: Some(false),
+            is_vulnerable: Some(false),
+            is_deprecated: Some(false),
             is_root: false,
             is_workspace_root_dep: false,
             skills: Some(&[]),
@@ -2992,10 +3601,10 @@ mod tests {
             version: "1.0.0",
             path: "",
             analysis: Some(&b_analysis),
-            has_scripts: false,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: Some(false),
+            is_built: Some(false),
+            is_vulnerable: Some(false),
+            is_deprecated: Some(false),
             is_root: false,
             is_workspace_root_dep: false,
             skills: Some(&[]),
@@ -3011,10 +3620,10 @@ mod tests {
                 version: "1.0.0",
                 path: "",
                 analysis: Some(&a_analysis),
-                has_scripts: false,
-                is_built: false,
-                is_vulnerable: false,
-                is_deprecated: false,
+                has_scripts: Some(false),
+                is_built: Some(false),
+                is_vulnerable: Some(false),
+                is_deprecated: Some(false),
                 is_root: false,
                 is_workspace_root_dep: false,
                 skills: Some(&[]),
@@ -3029,10 +3638,10 @@ mod tests {
                 version: "1.0.0",
                 path: "",
                 analysis: Some(&b_analysis),
-                has_scripts: false,
-                is_built: false,
-                is_vulnerable: false,
-                is_deprecated: false,
+                has_scripts: Some(false),
+                is_built: Some(false),
+                is_vulnerable: Some(false),
+                is_deprecated: Some(false),
                 is_root: false,
                 is_workspace_root_dep: false,
                 skills: Some(&[]),
@@ -3082,10 +3691,10 @@ mod tests {
                 version: "1.0.0",
                 path: "",
                 analysis: Some(a),
-                has_scripts: i % 50 == 0,
-                is_built: false,
-                is_vulnerable: false,
-                is_deprecated: false,
+                has_scripts: Some(i % 50 == 0),
+                is_built: Some(false),
+                is_vulnerable: Some(false),
+                is_deprecated: Some(false),
                 is_root: false,
                 is_workspace_root_dep: false,
                 skills: Some(&[]),
@@ -3251,10 +3860,10 @@ mod tests {
             version: "6.14.0",
             path: "node_modules/qs",
             analysis: Some(&eval_analysis),
-            has_scripts: false,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: Some(false),
+            is_built: Some(false),
+            is_vulnerable: Some(false),
+            is_deprecated: Some(false),
             is_root: false,
             is_workspace_root_dep: false,
             skills: Some(&[]),
@@ -3267,10 +3876,10 @@ mod tests {
             version: "4.22.1",
             path: "node_modules/express",
             analysis: Some(&clean_analysis),
-            has_scripts: false,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: Some(false),
+            is_built: Some(false),
+            is_vulnerable: Some(false),
+            is_deprecated: Some(false),
             is_root: false,
             is_workspace_root_dep: false,
             skills: Some(&[]),
@@ -3454,10 +4063,10 @@ mod tests {
             version: "1.0.0",
             path: "node_modules/leftpad", // non-empty!
             analysis: None,
-            has_scripts: false,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: Some(false),
+            is_built: Some(false),
+            is_vulnerable: Some(false),
+            is_deprecated: Some(false),
             is_root: false,
             is_workspace_root_dep: false,
             skills: Some(&[]),
@@ -3469,10 +4078,10 @@ mod tests {
             version: "1.0.0",
             path: "node_modules/qs", // non-empty!
             analysis: None,
-            has_scripts: false,
-            is_built: false,
-            is_vulnerable: false,
-            is_deprecated: false,
+            has_scripts: Some(false),
+            is_built: Some(false),
+            is_vulnerable: Some(false),
+            is_deprecated: Some(false),
             is_root: false,
             is_workspace_root_dep: false,
             skills: Some(&[]),
@@ -3590,10 +4199,10 @@ mod tests {
                 version: &package.version,
                 path: "",
                 analysis: None,
-                has_scripts: false,
-                is_built: false,
-                is_vulnerable: false,
-                is_deprecated: false,
+                has_scripts: Some(false),
+                is_built: Some(false),
+                is_vulnerable: Some(false),
+                is_deprecated: Some(false),
                 is_root: false,
                 is_workspace_root_dep: false,
                 skills: Some(&[]),
@@ -3843,6 +4452,311 @@ mod tests {
         assert!(parse_selector("#a:skill(x)").unwrap().uses_skills());
         assert!(parse_selector(":root > :skills").unwrap().uses_skills());
         assert!(parse_selector(":not(:skill(x))").unwrap().uses_skills());
+        assert!(parse_selector(":is(#a, :skill(x))").unwrap().uses_skills());
         assert!(!parse_selector("#a, :eval").unwrap().uses_skills());
+    }
+
+    #[test]
+    fn unloaded_tristate_facts_evaluate_unknown_even_under_negation() {
+        let mut pkg = make_pkg("pkg", None);
+        pkg.has_scripts = None;
+        pkg.is_built = None;
+        pkg.is_vulnerable = None;
+        pkg.is_deprecated = None;
+
+        for selector in [
+            ":scripts",
+            ":not(:scripts)",
+            ":built",
+            ":not(:built)",
+            ":vulnerable",
+            ":not(:vulnerable)",
+            ":deprecated",
+            ":not(:deprecated)",
+            ":high",
+            ":not(:high)",
+        ] {
+            assert_eq!(evaluate(selector, &pkg), Truth::Unknown, "{selector}");
+        }
+    }
+
+    #[test]
+    fn is_selector_groups_alternatives_strictly_and_round_trips() {
+        let parsed = parse_selector(":root > :is(:eval, :network):not(:built)").unwrap();
+        assert_eq!(
+            parsed.to_string(),
+            ":root > :is(:eval, :network):not(:built)"
+        );
+        assert_eq!(parse_selector(&parsed.to_string()).unwrap(), parsed);
+
+        let mut analysis = default_analysis();
+        analysis.source.network = true;
+        let pkg = make_pkg("net-pkg", Some(&analysis));
+        let mut graph = empty_graph();
+        graph.root_deps.insert("net-pkg");
+        assert_eq!(
+            evaluate_with_key(&parsed, &pkg, "net-pkg", &graph, &HashMap::new()),
+            Truth::True
+        );
+
+        let parent_is = parse_selector(":is(:root, #host) > :network").unwrap();
+        assert_eq!(
+            evaluate_with_key(&parent_is, &pkg, "net-pkg", &graph, &HashMap::new()),
+            Truth::True
+        );
+
+        for invalid in [
+            ":is()",
+            ":is(:unknown)",
+            ":is(:eval, :unknown)",
+            ":is(:eval",
+        ] {
+            assert!(parse_selector(invalid).is_err(), "{invalid} must fail");
+        }
+    }
+
+    #[test]
+    fn nested_raw_skill_arguments_restore_enclosing_selector_mode() {
+        let parsed = parse_selector(":is(:not(:skill(core, qa)), :eval):network").unwrap();
+        assert_eq!(
+            parsed.to_string(),
+            ":is(:not(:skill(core, qa)), :eval):network"
+        );
+        assert_eq!(parse_selector(&parsed.to_string()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn parser_rejects_excessive_nesting_depth_and_node_count() {
+        let deep = format!(
+            "{}:eval{}",
+            ":not(".repeat(MAX_SELECTOR_DEPTH + 1),
+            ")".repeat(MAX_SELECTOR_DEPTH + 1)
+        );
+        let depth_err = parse_selector(&deep).unwrap_err();
+        assert!(
+            depth_err.message.contains("maximum nesting depth"),
+            "{depth_err}"
+        );
+
+        let wide = std::iter::repeat_n(":eval", MAX_SELECTOR_NODES + 1)
+            .collect::<Vec<_>>()
+            .join(",");
+        let nodes_err = parse_selector(&wide).unwrap_err();
+        assert!(
+            nodes_err.message.contains("maximum complexity"),
+            "{nodes_err}"
+        );
+    }
+
+    #[test]
+    fn capabilities_classify_selectors_and_report_first_unsupported_class() {
+        let allowed = QueryCapabilities::IDENTITY
+            .union(QueryCapabilities::BEHAVIORAL)
+            .union(QueryCapabilities::DEPENDENCY_GRAPH)
+            .union(QueryCapabilities::ROOT);
+        let ok = parse_selector(":root > :is(:eval, #express)").unwrap();
+        assert_eq!(ok.first_unsupported_pseudo_class(allowed), None);
+
+        let bad = parse_selector(":root > :is(:eval, :scripts)").unwrap();
+        assert_eq!(
+            bad.first_unsupported_pseudo_class(allowed),
+            Some(PseudoClass::Scripts)
+        );
+
+        let high = parse_selector(":high").unwrap();
+        assert!(high.capabilities().contains(QueryCapabilities::BEHAVIORAL));
+        assert!(high.capabilities().contains(QueryCapabilities::SCRIPTS));
+        assert!(
+            high.capabilities()
+                .contains(QueryCapabilities::VULNERABILITIES)
+        );
+        assert_eq!(
+            high.first_unsupported_pseudo_class(allowed),
+            Some(PseudoClass::High)
+        );
+    }
+
+    #[test]
+    fn expect_constraint_parses_comparators_and_fails_closed_on_undecided_rows() {
+        assert_eq!(
+            ExpectConstraint::parse("0").unwrap(),
+            ExpectConstraint::Eq(0)
+        );
+        assert_eq!(
+            ExpectConstraint::parse("=2").unwrap(),
+            ExpectConstraint::Eq(2)
+        );
+        assert_eq!(
+            ExpectConstraint::parse("==2").unwrap(),
+            ExpectConstraint::Eq(2)
+        );
+        assert_eq!(
+            ExpectConstraint::parse("!=1").unwrap(),
+            ExpectConstraint::Ne(1)
+        );
+        assert_eq!(
+            ExpectConstraint::parse(">0").unwrap(),
+            ExpectConstraint::Gt(0)
+        );
+        assert_eq!(
+            ExpectConstraint::parse(">= 3").unwrap(),
+            ExpectConstraint::Ge(3)
+        );
+        assert_eq!(
+            ExpectConstraint::parse("<5").unwrap(),
+            ExpectConstraint::Lt(5)
+        );
+        assert_eq!(
+            ExpectConstraint::parse("<= 3").unwrap(),
+            ExpectConstraint::Le(3)
+        );
+        for invalid in ["", "-1", ">=abc", "===1", "1..2", "foo"] {
+            assert!(
+                ExpectConstraint::parse(invalid).is_err(),
+                "{invalid} must fail"
+            );
+        }
+
+        assert!(ExpectConstraint::Eq(0).is_satisfied(0, 0));
+        assert!(!ExpectConstraint::Eq(0).is_satisfied(0, 1));
+        assert!(ExpectConstraint::Gt(0).is_satisfied(1, 5));
+        assert!(!ExpectConstraint::Gt(0).is_satisfied(0, 5));
+        assert!(ExpectConstraint::Le(3).is_satisfied(2, 1));
+        assert!(!ExpectConstraint::Le(3).is_satisfied(2, 2));
+        assert!(!ExpectConstraint::Ne(2).is_satisfied(1, 2));
+        assert!(ExpectConstraint::Ne(2).is_satisfied(3, 1));
+        assert!(!ExpectConstraint::Eq(usize::MAX).is_satisfied(usize::MAX, 1));
+        assert!(!ExpectConstraint::Le(usize::MAX).is_satisfied(usize::MAX, 1));
+        assert!(!ExpectConstraint::Lt(usize::MAX).is_satisfied(usize::MAX, 1));
+        assert!(!ExpectConstraint::Ne(usize::MAX).is_satisfied(usize::MAX, 1));
+    }
+
+    #[test]
+    fn parser_bounds_combined_ast_depth_and_skill_argument_count() {
+        let combined = format!(
+            "{}#a{}{}",
+            ":is(".repeat(20),
+            ")".repeat(20),
+            " > *".repeat(20)
+        );
+        let err = parse_selector(&combined).unwrap_err();
+        assert!(err.message.contains("maximum nesting depth"), "{err}");
+
+        let many_skills = format!(
+            ":skill({})",
+            (0..=MAX_SELECTOR_NODES)
+                .map(|i| format!("s{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let err = parse_selector(&many_skills).unwrap_err();
+        assert!(err.message.contains("maximum complexity"), "{err}");
+    }
+
+    #[test]
+    fn first_unsupported_capability_gates_skill_graph_and_id_nodes() {
+        let no_skills = QueryCapabilities::IDENTITY.union(QueryCapabilities::BEHAVIORAL);
+        assert_eq!(
+            parse_selector(":skill(core)")
+                .unwrap()
+                .first_unsupported_capability(no_skills),
+            Some(UnsupportedSelector::Feature(":skill()"))
+        );
+        assert_eq!(
+            parse_selector("#a > #b")
+                .unwrap()
+                .first_unsupported_capability(no_skills),
+            Some(UnsupportedSelector::Feature(">"))
+        );
+        assert_eq!(
+            parse_selector("#a")
+                .unwrap()
+                .first_unsupported_capability(QueryCapabilities::BEHAVIORAL),
+            Some(UnsupportedSelector::Feature("#id"))
+        );
+        assert_eq!(
+            parse_selector("#a:scripts")
+                .unwrap()
+                .first_unsupported_pseudo_class(QueryCapabilities::EMPTY),
+            Some(PseudoClass::Scripts)
+        );
+    }
+
+    #[test]
+    fn max_depth_selector_ending_in_skill_parses_consistently_with_eval() {
+        let depth_eval = format!(
+            "{}:eval{}",
+            ":not(".repeat(MAX_SELECTOR_DEPTH),
+            ")".repeat(MAX_SELECTOR_DEPTH)
+        );
+        let depth_skill = format!(
+            "{}:skill(foo){}",
+            ":not(".repeat(MAX_SELECTOR_DEPTH),
+            ")".repeat(MAX_SELECTOR_DEPTH)
+        );
+        assert!(parse_selector(&depth_eval).is_ok());
+        assert!(parse_selector(&depth_skill).is_ok());
+    }
+
+    #[test]
+    fn compound_root_anchor_matches_direct_dep_without_matching_bare_wildcard() {
+        let pkg = make_pkg("sample", None);
+        let mut graph = empty_graph();
+        graph.root_deps.insert("sample");
+
+        for anchored in [":is(:root)* > #sample", ":root:is(*) > #sample"] {
+            assert_eq!(
+                evaluate_with_key(
+                    &parse_selector(anchored).unwrap(),
+                    &pkg,
+                    "sample",
+                    &graph,
+                    &HashMap::new()
+                ),
+                Truth::True,
+                "{anchored}"
+            );
+        }
+        for unanchored in ["* > #sample", ":is(*) > #sample"] {
+            assert_eq!(
+                evaluate_with_key(
+                    &parse_selector(unanchored).unwrap(),
+                    &pkg,
+                    "sample",
+                    &graph,
+                    &HashMap::new()
+                ),
+                Truth::False,
+                "{unanchored}"
+            );
+        }
+    }
+
+    #[test]
+    fn chained_parent_evaluation_memoizes_diamond_graphs_without_exponential_blowup() {
+        let levels = 30usize;
+        let names: Vec<String> = (0..=levels)
+            .flat_map(|lvl| [format!("l{lvl}a"), format!("l{lvl}b")])
+            .collect();
+        let mut graph = empty_graph();
+        let mut all = HashMap::new();
+        for name in &names {
+            all.insert(name.as_str(), make_pkg(name.as_str(), None));
+        }
+        for lvl in 1..=levels {
+            let p1 = names[(lvl - 1) * 2].as_str();
+            let p2 = names[(lvl - 1) * 2 + 1].as_str();
+            let c1 = names[lvl * 2].as_str();
+            let c2 = names[lvl * 2 + 1].as_str();
+            graph.parents.insert(c1, vec![p1, p2]);
+            graph.parents.insert(c2, vec![p1, p2]);
+        }
+
+        let selector = parse_selector(&format!("#absent{}", " > *".repeat(levels))).unwrap();
+        let leaf = names[levels * 2].as_str();
+        assert_eq!(
+            evaluate_with_key(&selector, &all[leaf], leaf, &graph, &all),
+            Truth::False
+        );
     }
 }
