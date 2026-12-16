@@ -50,7 +50,9 @@ void lpm_relay_release(LPMRelayResult result);
 
 /*
  * Registers or clears the optional Unix-socket upstream dial callback used by
- * sandboxed Relays for local Unix-socket PostgreSQL bindings.
+ * sandboxed Relays for local Unix-socket PostgreSQL bindings. The callback is
+ * read dynamically on each upstream dial; `user_data` must remain valid until
+ * cleared (with no concurrent dials in flight) or until `lpm_relay_destroy`.
  */
 LPMRelayResult lpm_relay_set_unix_dial_callback(
     LPMRelayHandle *handle,
@@ -82,6 +84,10 @@ LPMRelayResult lpm_relay_revoke_session(
     const uint8_t *json,
     size_t json_len
 );
+/*
+ * Revokes all active sessions concurrently within the <= 100 ms target,
+ * flushing final telemetry and scheduling asynchronous PG end-checks.
+ */
 LPMRelayResult lpm_relay_revoke_all(LPMRelayHandle *handle);
 LPMRelayResult lpm_relay_cancel_queries(
     LPMRelayHandle *handle,

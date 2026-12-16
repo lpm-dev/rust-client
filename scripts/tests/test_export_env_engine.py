@@ -1000,12 +1000,47 @@ class MultiLibraryAndReproducibilityTests(unittest.TestCase):
                     xcode_version='Xcode 16.3\nBuild version 16E140\n',
                 )
 
-    def test_pure_rust_library_guard_refuses_c_crates(self):
+    def test_pure_rust_library_guard_refuses_c_crates_native_links_and_build_deps(self):
+        spec = exporter.library_spec('LPMAgentCore')
         with self.assertRaisesRegex(RuntimeError, 'links C crates: aws-lc-sys'):
-            exporter.verify_pure_rust_packages(
-                exporter.library_spec('LPMAgentCore'),
-                [package('aws-lc-sys', version='0.1.0')],
-            )
+            exporter.verify_pure_rust_packages(spec, [package('aws-lc-sys', version='0.1.0')])
+
+        # Any unknown `-sys` crate declaring a Cargo `links` attribute is also refused.
+        native_pkg = dict(package('custom-native-sys', version='0.1.0'), links='custom_native')
+        with self.assertRaisesRegex(RuntimeError, 'links C crates: custom-native-sys'):
+            exporter.verify_pure_rust_packages(spec, [native_pkg])
+
+        # Activated build-dependencies (e.g. optional `cc`) in cargo metadata resolve graph are refused.
+        meta_with_cc = [{
+            'packages': [
+                {'id': 'root', 'name': 'lpm-agent-ffi', 'links': None},
+                {'id': 'sig', 'name': 'signal-hook', 'links': None},
+                {'id': 'cc_pkg', 'name': 'cc', 'links': None},
+            ],
+            'resolve': {
+                'nodes': [
+                    {'id': 'root', 'deps': [{'pkg': 'sig', 'dep_kinds': [{'kind': None}]}]},
+                    {'id': 'sig', 'deps': [{'pkg': 'cc_pkg', 'dep_kinds': [{'kind': 'build'}]}]},
+                    {'id': 'cc_pkg', 'deps': []},
+                ],
+            },
+        }]
+        with self.assertRaisesRegex(RuntimeError, 'links C crates: cc'):
+            exporter.verify_pure_rust_packages(spec, [], metadata_documents=meta_with_cc)
+
+        # Truncated provenance missing required keys fails verification.
+        with tempfile.TemporaryDirectory() as temporary:
+            truncated = Path(temporary) / 'provenance.json'
+            truncated.write_text(json.dumps({'toolchain': '1.23.4'}))
+            with self.assertRaisesRegex(RuntimeError, 'library: expected None.*host: expected None'):
+                exporter.verify_provenance_matches(
+                    truncated,
+                    spec,
+                    '1.23.4',
+                    'aarch64-apple-darwin',
+                    {'aarch64-apple-darwin': '11.0', 'x86_64-apple-darwin': '10.12'},
+                    None,
+                )
 
 
 if __name__ == '__main__':

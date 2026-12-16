@@ -14,11 +14,12 @@ use std::ptr;
 use std::slice;
 use std::sync::Mutex;
 
-use lpm_broker_core::BrokerCore;
 use lpm_broker_core::sessions::{
-    PersistentBrokerState, ResolvedHttpBinding, ResolvedPgBinding, SessionOpenMetadata,
+    PersistentBrokerState, ResolvedHttpBinding, ResolvedPgBinding, SessionApprovalMode,
+    SessionOpenMetadata,
 };
 use lpm_broker_core::windows::WindowKey;
+use lpm_broker_core::{BrokerCore, LockedCacheCallerScope};
 use lpm_broker_protocol::{
     AccountScopeContext, BrokerError, CloseSessionRequest, EnvironmentClass, HomeScope,
     KeychainBatchRequest, ManageRequest, OpenSessionRequest, OperationId, RelayChainedProxy,
@@ -122,9 +123,17 @@ where
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Non-null handle created by `lpm_agent_create` and not yet destroyed.
         let h = unsafe { &*handle };
-        // Recover from poison so revocation, ticks, and system events can never
-        // be permanently wedged after an unexpected panic.
-        let mut guard = h.core.lock().unwrap_or_else(|p| p.into_inner());
+        // Recover from poison by resetting volatile in-memory state (preserving
+        // persistent held bindings, alerts, tombstones, and deadlines) so a
+        // half-mutated port/session map can never be used after a panic.
+        let mut guard = match h.core.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                let mut g = poisoned.into_inner();
+                g.reset_volatile_state_after_panic();
+                g
+            }
+        };
         f(&mut guard)
     }))
     .unwrap_or_else(|_| failure(STATUS_INTERNAL, "panic"))
@@ -182,6 +191,7 @@ pub unsafe extern "C" fn lpm_agent_release(result: LPMAgentResult) {
 struct TickResponse {
     abi_version: u32,
     relay_revokes: Vec<lpm_broker_protocol::RelayRevokeRequest>,
+    dismissed_prompt_ids: Vec<String>,
 }
 
 /// # Safety
@@ -192,10 +202,11 @@ pub unsafe extern "C" fn lpm_agent_tick(
     now_ms: u64,
 ) -> LPMAgentResult {
     with_handle(handle, |core| {
-        let relay_revokes = core.tick(now_ms);
+        let ticked = core.tick(now_ms);
         ok_json(&TickResponse {
             abi_version: ABI_VERSION,
-            relay_revokes,
+            relay_revokes: ticked.relay_revokes,
+            dismissed_prompt_ids: ticked.dismissed_prompt_ids,
         })
     })
 }
@@ -345,9 +356,13 @@ pub unsafe extern "C" fn lpm_agent_request_window(
         {
             return failure(STATUS_INVALID_INPUT, "invalid_window_key");
         }
-        let (decision, _dismissed) =
+        let (decision, dismissed_prompt_ids) =
             core.request_window(input.key, input.waiter_id, input.current_generation, now_ms);
-        ok_json(&decision)
+        ok_json(&serde_json::json!({
+            "abiVersion": ABI_VERSION,
+            "decision": decision,
+            "dismissedPromptIds": dismissed_prompt_ids,
+        }))
     })
 }
 
@@ -376,14 +391,7 @@ pub unsafe extern "C" fn lpm_agent_resolve_prompt(
             return failure(STATUS_INVALID_INPUT, "invalid_json");
         };
         let resolved = if input.approved {
-            core.windows
-                .resolve_prompt_approved(&input.prompt_id, now_ms)
-                .map(|(res, replaced)| {
-                    if let Some(old_wid) = replaced {
-                        core.locked_cache.clear_window(&old_wid);
-                    }
-                    res
-                })
+            core.resolve_prompt_approved(&input.prompt_id, now_ms)
         } else {
             core.windows
                 .resolve_prompt_declined(&input.prompt_id, now_ms)
@@ -499,6 +507,19 @@ pub unsafe extern "C" fn lpm_agent_session_status(
     })
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct QuerySessionLogInput {
+    /// Host-verified peer `homeDigest` (REQUIRED — never optional).
+    home_digest: String,
+    #[serde(default)]
+    vault_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<SessionId>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
 /// # Safety
 /// `handle` must be valid and `json` must point to `json_len` readable bytes.
 #[unsafe(no_mangle)]
@@ -512,10 +533,23 @@ pub unsafe extern "C" fn lpm_agent_query_session_log(
         return failure(STATUS_INVALID_INPUT, "invalid_input");
     };
     with_handle(handle, |core| {
-        let Ok(query) = serde_json::from_slice::<SessionLogQuery>(raw) else {
+        let Ok(input) = serde_json::from_slice::<QuerySessionLogInput>(raw) else {
             return failure(STATUS_INVALID_INPUT, "invalid_json");
         };
-        let entries = core.sessions.query_logs(&query);
+        let scope = HomeScope {
+            home_digest: input.home_digest.clone(),
+            credential_scope: None,
+        };
+        if scope.validate().is_err() {
+            return failure(STATUS_INVALID_INPUT, "invalid_home_digest");
+        }
+        let query = SessionLogQuery {
+            home_digest: Some(input.home_digest.clone()),
+            vault_id: input.vault_id,
+            session_id: input.session_id,
+            limit: input.limit,
+        };
+        let entries = core.sessions.query_logs(&input.home_digest, &query);
         ok_json(&SessionLogResponse {
             ok: true,
             entries,
@@ -970,7 +1004,9 @@ pub unsafe extern "C" fn lpm_agent_open_session(
             Err(err) => return refused_json(&err),
         };
 
+        let opened_session_id = prepared.opened.session_id.clone();
         let Ok(relay_frame) = encode_standalone_relay_grant_frame(prepared.relay_grant) else {
+            core.sessions.abort_failed_open(&opened_session_id);
             return failure(STATUS_SERIALIZATION, "serialization_failed");
         };
 
@@ -1029,7 +1065,10 @@ pub unsafe extern "C" fn lpm_agent_open_session(
             relay_grant_frame_blob,
         }) {
             Ok(bytes) => make_result(STATUS_OK, bytes, None),
-            Err(_) => failure(STATUS_SERIALIZATION, "serialization_failed"),
+            Err(_) => {
+                core.sessions.abort_failed_open(&opened_session_id);
+                failure(STATUS_SERIALIZATION, "serialization_failed")
+            }
         }
     })
 }
@@ -1072,10 +1111,21 @@ pub unsafe extern "C" fn lpm_agent_synthesize_relay_regrants(
 struct LockedCachePutInput {
     home: HomeScope,
     vault_id: String,
+    #[serde(default)]
+    desktop_session_id: String,
     environment_class: EnvironmentClass,
+    #[serde(default)]
+    app_label: String,
+    #[serde(default)]
+    agent_qualifier: Option<String>,
+    #[serde(default)]
+    generation: u64,
     account: String,
     #[serde(default)]
     window_id: Option<String>,
+    /// Explicit approval mode; defaults fail-closed to `require_window`.
+    #[serde(default)]
+    approval_mode: SessionApprovalMode,
     payload_blob: usize,
 }
 
@@ -1105,13 +1155,21 @@ pub unsafe extern "C" fn lpm_agent_locked_cache_put(
         let Some(payload) = get_blob(&decoded.blobs, input.payload_blob) else {
             return failure(STATUS_INVALID_INPUT, "missing_blob");
         };
+        let scope = LockedCacheCallerScope {
+            home: &input.home,
+            vault_id: &input.vault_id,
+            desktop_session_id: &input.desktop_session_id,
+            environment_class: input.environment_class,
+            app_label: &input.app_label,
+            agent_qualifier: input.agent_qualifier.as_deref(),
+            generation: input.generation,
+        };
         let stored = core.locked_cache_put(
-            &input.home,
-            input.vault_id,
-            input.environment_class,
+            &scope,
             input.account,
             input.window_id,
-            Zeroizing::new(payload.to_vec()),
+            input.approval_mode,
+            payload,
             now_ms,
         );
         ok_json(&serde_json::json!({
@@ -1126,7 +1184,15 @@ pub unsafe extern "C" fn lpm_agent_locked_cache_put(
 struct LockedCacheGetInput {
     home: HomeScope,
     vault_id: String,
+    #[serde(default)]
+    desktop_session_id: String,
     environment_class: EnvironmentClass,
+    #[serde(default)]
+    app_label: String,
+    #[serde(default)]
+    agent_qualifier: Option<String>,
+    #[serde(default)]
+    generation: u64,
     account: String,
     #[serde(default)]
     window_id: Option<String>,
@@ -1152,16 +1218,18 @@ pub unsafe extern "C" fn lpm_agent_locked_cache_get(
         if input.home.validate().is_err() {
             return failure(STATUS_INVALID_INPUT, "invalid_home_scope");
         }
+        let scope = LockedCacheCallerScope {
+            home: &input.home,
+            vault_id: &input.vault_id,
+            desktop_session_id: &input.desktop_session_id,
+            environment_class: input.environment_class,
+            app_label: &input.app_label,
+            agent_qualifier: input.agent_qualifier.as_deref(),
+            generation: input.generation,
+        };
         let mut out = OutputFrame::new();
         let payload_blob = core
-            .locked_cache_get(
-                &input.home,
-                &input.vault_id,
-                input.environment_class,
-                &input.account,
-                input.window_id.as_deref(),
-                now_ms,
-            )
+            .locked_cache_get(&scope, &input.account, input.window_id.as_deref(), now_ms)
             .map(|bytes| out.push_zeroizing_bytes(bytes));
         match out.encode(&serde_json::json!({
             "abiVersion": ABI_VERSION,
@@ -1381,6 +1449,39 @@ mod tests {
         };
         assert_eq!(rep_res.status, STATUS_INVALID_INPUT);
         unsafe { lpm_agent_release(rep_res) };
+
+        // Querying session log without host-verified homeDigest is rejected.
+        let bad_log_q = serde_json::to_vec(&serde_json::json!({ "limit": 10 })).unwrap();
+        let bad_log_res =
+            unsafe { lpm_agent_query_session_log(handle, bad_log_q.as_ptr(), bad_log_q.len()) };
+        assert_eq!(bad_log_res.status, STATUS_INVALID_INPUT);
+        unsafe { lpm_agent_release(bad_log_res) };
+
+        // Locked cache put omitting windowId & approvalMode fails closed (stored=false).
+        let mut cache_frame = OutputFrame::new();
+        let cache_blob = cache_frame.push_blob(b"prod-secret".to_vec());
+        let cache_req = cache_frame
+            .encode(&serde_json::json!({
+                "home": { "homeDigest": "a".repeat(64) },
+                "vaultId": "0123456789abcdef0123456789abcdef",
+                "desktopSessionId": "501-aqua",
+                "environmentClass": "production",
+                "appLabel": "Terminal",
+                "generation": 1,
+                "account": "values",
+                "payloadBlob": cache_blob
+            }))
+            .unwrap();
+        let cache_res = unsafe {
+            lpm_agent_locked_cache_put(handle, cache_req.as_ptr(), cache_req.len(), now_ms)
+        };
+        assert_eq!(cache_res.status, STATUS_OK);
+        let cache_val: serde_json::Value = serde_json::from_slice(unsafe {
+            slice::from_raw_parts(cache_res.data, cache_res.data_len)
+        })
+        .unwrap();
+        assert_eq!(cache_val["stored"], serde_json::json!(false));
+        unsafe { lpm_agent_release(cache_res) };
 
         unsafe { lpm_agent_destroy(handle) };
     }

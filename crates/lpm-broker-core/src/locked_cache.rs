@@ -59,6 +59,7 @@ struct CacheEntry {
     payload: LockedBytes,
     accounted_bytes: usize,
     mode: CacheApprovalMode,
+    created_at_ms: u64,
     last_access_seq: u64,
 }
 
@@ -106,7 +107,11 @@ impl LockedScreenCache {
             .iter()
             .filter(|(_, entry)| match &entry.mode {
                 CacheApprovalMode::WindowBound { expires_at_ms, .. } => now_ms >= *expires_at_ms,
-                CacheApprovalMode::ApprovalOff => approval_off_expired,
+                CacheApprovalMode::ApprovalOff => {
+                    approval_off_expired
+                        || now_ms.saturating_sub(entry.created_at_ms)
+                            >= APPROVAL_OFF_POST_LOCK_MAX_MS
+                }
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -118,14 +123,28 @@ impl LockedScreenCache {
 
     /// Inserts or replaces a cached payload, enforcing the 8-project,
     /// 256-entry, and 1 MiB accounted-byte caps via LRU eviction.
+    ///
+    /// While the screen is locked, introducing a new `(home, vault, class)`
+    /// scope is refused so locked-screen agents can only read previously
+    /// cached scopes.
     pub fn put(
         &mut self,
         key: LockedCacheKey,
-        payload: Zeroizing<Vec<u8>>,
+        payload: &[u8],
         mode: CacheApprovalMode,
         now_ms: u64,
     ) -> bool {
         self.reap_expired(now_ms);
+        if self.is_screen_locked() {
+            let scope_exists = self.entries.keys().any(|k| {
+                k.home_digest == key.home_digest
+                    && k.vault_id == key.vault_id
+                    && k.environment_class == key.environment_class
+            });
+            if !scope_exists {
+                return false;
+            }
+        }
         let accounted_bytes = key.metadata_bytes().saturating_add(payload.len());
         if accounted_bytes > MAX_CACHE_TOTAL_BYTES {
             return false;
@@ -167,13 +186,14 @@ impl LockedScreenCache {
         }
 
         self.access_seq = self.access_seq.wrapping_add(1);
-        let locked = LockedBytes::new(payload.to_vec());
+        let locked = LockedBytes::from_slice(payload);
         self.entries.insert(
             key,
             CacheEntry {
                 payload: locked,
                 accounted_bytes,
                 mode,
+                created_at_ms: now_ms,
                 last_access_seq: self.access_seq,
             },
         );
@@ -309,7 +329,7 @@ mod tests {
         for i in 0..MAX_CACHED_PROJECTS {
             assert!(cache.put(
                 key(i, EnvironmentClass::Development, "values"),
-                Zeroizing::new(vec![b'x'; 1024]),
+                &vec![b'x'; 1024],
                 CacheApprovalMode::ApprovalOff,
                 1_000,
             ));
@@ -339,14 +359,24 @@ mod tests {
                 .is_some()
         );
 
-        // Inserting 9th project evicts project 1 (LRU), preserving project 0.
+        // Introducing a brand-new project or class while screen is locked is refused.
+        assert!(!cache.put(
+            key(8, EnvironmentClass::Development, "values"),
+            &vec![b'y'; 1024],
+            CacheApprovalMode::ApprovalOff,
+            1_150,
+        ));
+
+        // Unlocking allows inserting a 9th project, evicting project 1 (LRU) while keeping project 0.
+        cache.on_screen_unlock();
         assert!(cache.put(
             key(8, EnvironmentClass::Development, "values"),
-            Zeroizing::new(vec![b'y'; 1024]),
+            &vec![b'y'; 1024],
             CacheApprovalMode::ApprovalOff,
             1_200,
         ));
         assert_eq!(cache.project_count(), 8);
+        cache.on_screen_lock(1_250);
         assert!(
             cache
                 .get(
@@ -366,10 +396,11 @@ mod tests {
                 .is_some()
         );
 
-        // Inserting a 900 KiB blob forces LRU byte eviction to stay <= 1 MiB.
+        // Unlocking and inserting a 900 KiB blob forces LRU byte eviction to stay <= 1 MiB.
+        cache.on_screen_unlock();
         assert!(cache.put(
             key(0, EnvironmentClass::Production, "big"),
-            Zeroizing::new(vec![b'z'; 900 * 1024]),
+            &vec![b'z'; 900 * 1024],
             CacheApprovalMode::ApprovalOff,
             1_400,
         ));
@@ -378,7 +409,7 @@ mod tests {
         // Single entry larger than 1 MiB is rejected cleanly.
         assert!(!cache.put(
             key(0, EnvironmentClass::Production, "oversize"),
-            Zeroizing::new(vec![0u8; MAX_CACHE_TOTAL_BYTES + 1]),
+            &vec![0u8; MAX_CACHE_TOTAL_BYTES + 1],
             CacheApprovalMode::ApprovalOff,
             1_500,
         ));
@@ -391,7 +422,7 @@ mod tests {
         let prod = key(1, EnvironmentClass::Production, "values");
         assert!(cache.put(
             dev.clone(),
-            Zeroizing::new(b"dev-only".to_vec()),
+            b"dev-only",
             CacheApprovalMode::ApprovalOff,
             1_000,
         ));
@@ -400,12 +431,12 @@ mod tests {
         assert!(cache.get(&prod, None, 2_000).is_none());
         assert!(
             cache
-                .get(&dev, None, 2_000 + APPROVAL_OFF_POST_LOCK_MAX_MS - 1)
+                .get(&dev, None, 1_000 + APPROVAL_OFF_POST_LOCK_MAX_MS - 1)
                 .is_some()
         );
         assert!(
             cache
-                .get(&dev, None, 2_000 + APPROVAL_OFF_POST_LOCK_MAX_MS)
+                .get(&dev, None, 1_000 + APPROVAL_OFF_POST_LOCK_MAX_MS)
                 .is_none()
         );
     }

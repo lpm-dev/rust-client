@@ -82,58 +82,88 @@ pub fn build_pg_standin_env(
         PgUrlSyntax::Uri => {
             let user = percent_encode_component(&binding.user);
             let db = percent_encode_component(&binding.database);
-            let mut url = Zeroizing::new(String::with_capacity(
-                64 + user.len() + session_token.len() + db.len(),
-            ));
+            let encoded_params: Vec<(String, String)> = binding
+                .kept_params
+                .iter()
+                .map(|(k, v)| (percent_encode_query(k), percent_encode_query(v)))
+                .collect();
+            let params_len: usize = encoded_params
+                .iter()
+                .map(|(k, v)| 2 + k.len() + v.len())
+                .sum();
+            let cap = 64 + user.len() + session_token.len() * 3 + db.len() + params_len;
+            let mut url = Zeroizing::new(String::with_capacity(cap));
+            let initial_cap = url.capacity();
             url.push_str("postgresql://");
             url.push_str(&user);
             url.push(':');
             push_percent_encoded_component(&mut url, session_token);
             url.push_str(&format!("@127.0.0.1:{port}/{db}?sslmode=disable"));
-            for (k, v) in &binding.kept_params {
+            for (k, v) in &encoded_params {
                 url.push('&');
-                url.push_str(&percent_encode_query(k));
+                url.push_str(k);
                 url.push('=');
-                url.push_str(&percent_encode_query(v));
+                url.push_str(v);
             }
+            debug_assert_eq!(url.capacity(), initial_cap);
             out.insert(env_key.to_owned(), url);
         }
         PgUrlSyntax::Jdbc => {
             let db = percent_encode_component(&binding.database);
             let user = percent_encode_query(&binding.user);
-            let mut url = Zeroizing::new(String::with_capacity(
-                80 + db.len() + user.len() + session_token.len(),
-            ));
+            let encoded_params: Vec<(String, String)> = binding
+                .kept_params
+                .iter()
+                .map(|(k, v)| (percent_encode_query(k), percent_encode_query(v)))
+                .collect();
+            let params_len: usize = encoded_params
+                .iter()
+                .map(|(k, v)| 2 + k.len() + v.len())
+                .sum();
+            let cap = 80 + db.len() + user.len() + session_token.len() * 3 + params_len;
+            let mut url = Zeroizing::new(String::with_capacity(cap));
+            let initial_cap = url.capacity();
             url.push_str(&format!(
                 "jdbc:postgresql://127.0.0.1:{port}/{db}?user={user}&password="
             ));
             push_percent_encoded_component(&mut url, session_token);
             url.push_str("&sslmode=disable");
-            for (k, v) in &binding.kept_params {
+            for (k, v) in &encoded_params {
                 url.push('&');
-                url.push_str(&percent_encode_query(k));
+                url.push_str(k);
                 url.push('=');
-                url.push_str(&percent_encode_query(v));
+                url.push_str(v);
             }
+            debug_assert_eq!(url.capacity(), initial_cap);
             out.insert(env_key.to_owned(), url);
         }
         PgUrlSyntax::KeywordValue => {
             let db = quote_conninfo_value(&binding.database);
             let user = quote_conninfo_value(&binding.user);
-            let mut conninfo = Zeroizing::new(String::with_capacity(
-                96 + db.len() + user.len() + session_token.len(),
-            ));
+            let quoted_params: Vec<(&str, String)> = binding
+                .kept_params
+                .iter()
+                .map(|(k, v)| (k.as_str(), quote_conninfo_value(v)))
+                .collect();
+            let params_len: usize = quoted_params
+                .iter()
+                .map(|(k, v)| 2 + k.len() + v.len())
+                .sum();
+            let cap = 96 + db.len() + user.len() + session_token.len() * 2 + 2 + params_len;
+            let mut conninfo = Zeroizing::new(String::with_capacity(cap));
+            let initial_cap = conninfo.capacity();
             conninfo.push_str(&format!(
                 "host=127.0.0.1 port={port} dbname={db} user={user} password="
             ));
             push_quoted_conninfo_value(&mut conninfo, session_token);
             conninfo.push_str(" sslmode=disable");
-            for (k, v) in &binding.kept_params {
+            for (k, v) in &quoted_params {
                 conninfo.push(' ');
                 conninfo.push_str(k);
                 conninfo.push('=');
-                conninfo.push_str(&quote_conninfo_value(v));
+                conninfo.push_str(v);
             }
+            debug_assert_eq!(conninfo.capacity(), initial_cap);
             out.insert(env_key.to_owned(), conninfo);
         }
         PgUrlSyntax::DiscreteVars => {

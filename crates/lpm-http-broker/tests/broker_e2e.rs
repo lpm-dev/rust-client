@@ -592,6 +592,7 @@ async fn listener_refuses_origin_form_missing_token_wrong_token_and_local_target
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -692,6 +693,7 @@ async fn h1_h2_compression_scrubbing_grpc_trailers_redaction_and_smuggling_e2e()
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -1033,6 +1035,7 @@ async fn sse_streams_unbuffered_and_revoke_closes_within_100ms() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -1209,6 +1212,7 @@ async fn websocket_phoenix_substitution_extension_stripping_scrubbing_and_revoke
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -1309,6 +1313,7 @@ async fn client_hello_fingerprint_passthrough_and_known_good_protection_e2e() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -1466,6 +1471,7 @@ async fn chained_corporate_proxy_dials_before_connect_200_and_relays_status() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
     let (_, code, head) = open_connect_tunnel(
@@ -1516,6 +1522,7 @@ async fn chained_corporate_proxy_dials_before_connect_200_and_relays_status() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
     let (tcp, code2, _) = open_connect_tunnel(
@@ -1598,6 +1605,7 @@ async fn upstream_requiring_mtls_fails_safe_with_clear_error_code() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -1688,6 +1696,7 @@ async fn heavy_decoder_budget_exhaustion_fails_fast_with_502() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -1826,6 +1835,7 @@ async fn idle_timeout_never_cuts_off_in_flight_slow_requests() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -1915,6 +1925,7 @@ async fn max_connections_cap_holds_for_active_connect_tunnels() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -2009,6 +2020,7 @@ async fn websocket_upgrade_refuses_non_get_method_bypass_and_sanitizes_non_101_r
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -2060,6 +2072,7 @@ async fn websocket_upgrade_refuses_non_get_method_bypass_and_sanitizes_non_101_r
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -2248,6 +2261,7 @@ async fn redaction_required_host_fails_closed_on_jsonp_and_handles_concurrent_re
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -2490,6 +2504,7 @@ async fn streaming_body_standin_past_256kib_returns_403_and_strips_range_and_for
         lifetime: Duration::from_secs(3600),
         proxy_token: None,
         ca_material: None,
+        chained_proxy: None,
     });
     assert!(short_err.is_err());
 
@@ -2519,6 +2534,7 @@ async fn streaming_body_standin_past_256kib_returns_403_and_strips_range_and_for
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 

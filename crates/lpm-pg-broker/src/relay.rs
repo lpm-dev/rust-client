@@ -91,7 +91,9 @@ const REVOKE_FRAME_DRAIN_TIMEOUT: Duration = Duration::from_millis(40);
 /// Maximum time `s2c` spends writing FATAL 57P01 and shutting down on revoke.
 const REVOKE_FATAL_WRITE_TIMEOUT: Duration = Duration::from_millis(25);
 /// Maximum time `revoke()` waits for local connection teardown and fast cancels.
-const REVOKE_TOTAL_WAIT_BUDGET: Duration = Duration::from_millis(85);
+/// Kept strictly below `LPMRelayCore`'s 85 ms concurrent revoke budget so PG
+/// teardown always completes its own drain + force-abort before the outer budget.
+const REVOKE_TOTAL_WAIT_BUDGET: Duration = Duration::from_millis(65);
 /// Maximum time `s2c` drains after clean (non-revoked) `c2s` half-close.
 const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum cancel requests accepted per second per session (per bucket).
@@ -644,10 +646,30 @@ impl PgBrokerSession {
     ///    force-aborts any remaining backpressured connection tasks so no
     ///    upstream socket or open transaction outlives revocation.
     pub async fn revoke(&self) -> usize {
+        self.revoke_with_options(true).await
+    }
+
+    /// Revokes this session with optional upstream `CancelRequest` dispatch.
+    /// Cancellation-safe: even if the caller drops this future early on an
+    /// outer timeout, the drop guard immediately aborts all remaining active
+    /// connection tasks so no upstream socket outlives revocation.
+    pub async fn revoke_with_options(&self, cancel_queries: bool) -> usize {
+        struct AbortOnDrop<'a>(&'a SessionShared);
+        impl Drop for AbortOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.abort_all_active_tasks();
+            }
+        }
+
         self.shared.revoked.store(true, Ordering::Release);
+        let _abort_guard = AbortOnDrop(&self.shared);
         // Snapshot active cancels BEFORE waking relays so fast local teardown
         // cannot unregister an entry before we dispatch its upstream cancel.
-        let entries: Vec<ActiveCancelEntry> = self.shared.active_cancels.lock().clone();
+        let entries: Vec<ActiveCancelEntry> = if cancel_queries {
+            self.shared.active_cancels.lock().clone()
+        } else {
+            Vec::new()
+        };
         let entry_count = entries.len();
         let _ = self.shared.revoke_tx.send(true);
         let accept_handle = self.accept_task.lock().take();
@@ -657,20 +679,24 @@ impl PgBrokerSession {
         }
         let deadline = Instant::now() + REVOKE_TOTAL_WAIT_BUDGET;
 
-        let shared_for_cancels = Arc::clone(&self.shared);
-        let cancel_driver = tokio::spawn(async move {
-            let mut join_set = tokio::task::JoinSet::new();
-            for entry in entries {
-                let shared = Arc::clone(&shared_for_cancels);
-                let sem = Arc::clone(&shared_for_cancels.cancel_forward_semaphore);
-                join_set.spawn(async move {
-                    if let Ok(_permit) = sem.acquire_owned().await {
-                        let _ = forward_upstream_cancel(&shared, &entry).await;
-                    }
-                });
-            }
-            while join_set.join_next().await.is_some() {}
-        });
+        let cancel_driver = if cancel_queries && !entries.is_empty() {
+            let shared_for_cancels = Arc::clone(&self.shared);
+            Some(tokio::spawn(async move {
+                let mut join_set = tokio::task::JoinSet::new();
+                for entry in entries {
+                    let shared = Arc::clone(&shared_for_cancels);
+                    let sem = Arc::clone(&shared_for_cancels.cancel_forward_semaphore);
+                    join_set.spawn(async move {
+                        if let Ok(_permit) = sem.acquire_owned().await {
+                            let _ = forward_upstream_cancel(&shared, &entry).await;
+                        }
+                    });
+                }
+                while join_set.join_next().await.is_some() {}
+            }))
+        } else {
+            None
+        };
 
         let drain_fut = async {
             loop {
@@ -683,13 +709,16 @@ impl PgBrokerSession {
         };
 
         let _ = timeout_at(deadline, async {
-            let _ = tokio::join!(drain_fut, cancel_driver);
+            if let Some(driver) = cancel_driver {
+                let _ = tokio::join!(drain_fut, driver);
+            } else {
+                drain_fut.await;
+            }
         })
         .await;
 
-        // Abort any backpressured/stuck connection tasks so upstream sockets close immediately.
-        self.shared.abort_all_active_tasks();
-
+        // Drop guard also invokes `abort_all_active_tasks()`, ensuring both
+        // normal completion and early future cancellation tear down immediately.
         entry_count
     }
 

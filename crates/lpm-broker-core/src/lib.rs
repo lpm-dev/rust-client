@@ -14,6 +14,8 @@ pub mod sessions;
 pub mod standin;
 pub mod windows;
 
+use std::collections::BTreeSet;
+
 use lpm_broker_protocol::{
     AgentStateSnapshot, BrokerError, BrokerErrorCode, EnvironmentClass, HomeScope, ManageRequest,
     ManageResponse, OpenSessionRequest, RelayChainedProxy, RelayGrantRequest, RelayRevokeRequest,
@@ -26,7 +28,9 @@ use crate::sessions::{
     OperationReplayCache, PreparedSessionOpen, ResolvedHttpBinding, ResolvedPgBinding,
     SessionApprovalMode, SessionManager, SessionOpenMetadata,
 };
-use crate::windows::{WindowAccessDecision, WindowKey, WindowManager, WindowRemoval};
+use crate::windows::{
+    ResolvedPrompt, WindowAccessDecision, WindowKey, WindowManager, WindowRemoval,
+};
 
 /// Side effects produced by a [`BrokerCore::handle_manage`] or lifecycle call
 /// that the Swift Agent host must execute on XPC / UI / Relay.
@@ -38,6 +42,39 @@ pub struct ManageEffects {
     pub woke_waiter_ids: Vec<String>,
 }
 
+/// Side effects drained by [`BrokerCore::tick`].
+#[derive(Debug, Default, Clone)]
+pub struct TickResult {
+    pub relay_revokes: Vec<RelayRevokeRequest>,
+    pub dismissed_prompt_ids: Vec<String>,
+}
+
+/// Full caller scope verified against an active approval window on locked-screen
+/// cache reads and writes.
+#[derive(Debug, Clone)]
+pub struct LockedCacheCallerScope<'a> {
+    pub home: &'a HomeScope,
+    pub vault_id: &'a str,
+    pub desktop_session_id: &'a str,
+    pub environment_class: EnvironmentClass,
+    pub app_label: &'a str,
+    pub agent_qualifier: Option<&'a str>,
+    pub generation: u64,
+}
+
+impl LockedCacheCallerScope<'_> {
+    fn to_window_key(&self) -> WindowKey {
+        WindowKey {
+            home: self.home.clone(),
+            vault_id: self.vault_id.to_owned(),
+            desktop_session_id: self.desktop_session_id.to_owned(),
+            environment_class: self.environment_class,
+            app_label: self.app_label.to_owned(),
+            agent_qualifier: self.agent_qualifier.map(str::to_owned),
+        }
+    }
+}
+
 /// Unified sans-IO state machine for LPM Vault Agent.
 #[derive(Default)]
 pub struct BrokerCore {
@@ -45,6 +82,7 @@ pub struct BrokerCore {
     pub locked_cache: LockedScreenCache,
     pub sessions: SessionManager,
     pub replay_cache: OperationReplayCache,
+    pending_dismissed_prompts: BTreeSet<String>,
 }
 
 impl BrokerCore {
@@ -52,22 +90,45 @@ impl BrokerCore {
         Self::default()
     }
 
+    /// Resets volatile in-memory state (windows, locked-screen cache, sessions,
+    /// port slots) after recovering a poisoned mutex while preserving persistent
+    /// held bindings, alerts, tombstones, and session deadlines.
+    pub fn reset_volatile_state_after_panic(&mut self) {
+        let persistent = self.sessions.export_persistent_state();
+        self.windows = WindowManager::new();
+        self.locked_cache = LockedScreenCache::new();
+        self.sessions = SessionManager::new();
+        self.sessions.import_persistent_state(persistent);
+        self.pending_dismissed_prompts.clear();
+    }
+
     fn apply_window_removal(&mut self, removal: &WindowRemoval) {
         for wid in &removal.ended_window_ids {
             self.locked_cache.clear_window(wid);
+        }
+        for pid in &removal.dismissed_prompt_ids {
+            self.pending_dismissed_prompts.insert(pid.clone());
         }
     }
 
     /// Reaps expired windows, locked-screen cache entries, replay cache
     /// entries, and Level-3 sessions at `now_ms`.
     ///
-    /// Returns any Relay revoke requests for expired sessions.
-    pub fn tick(&mut self, now_ms: u64) -> Vec<RelayRevokeRequest> {
+    /// Drains ALL pending Relay revoke requests and dismissed prompt IDs
+    /// (including any accumulated during earlier status/renew/open/approval calls).
+    pub fn tick(&mut self, now_ms: u64) -> TickResult {
         let removal = self.windows.reap_expired(now_ms);
         self.apply_window_removal(&removal);
         self.locked_cache.reap_expired(now_ms);
         self.replay_cache.reap_expired(now_ms);
-        self.sessions.reap_expired(now_ms)
+        let relay_revokes = self.sessions.drain_pending_relay_revokes(now_ms);
+        let dismissed_prompt_ids = std::mem::take(&mut self.pending_dismissed_prompts)
+            .into_iter()
+            .collect();
+        TickResult {
+            relay_revokes,
+            dismissed_prompt_ids,
+        }
     }
 
     /// Requests approval window access, refusing new prompts while the screen
@@ -83,30 +144,48 @@ impl BrokerCore {
         let (decision, removal) =
             self.windows
                 .request_access(key, waiter_id, current_generation, locked, now_ms);
-        self.apply_window_removal(&removal);
+        for wid in &removal.ended_window_ids {
+            self.locked_cache.clear_window(wid);
+        }
         (decision, removal.dismissed_prompt_ids)
     }
 
-    /// Stores a locked-screen cache entry, verifying live window ownership and
-    /// deriving expiry directly from `self.windows` when `window_id` is `Some`.
+    /// Resolves `prompt_id` as approved after reaping expired prompts,
+    /// synchronizing any replaced window with `locked_cache` and accumulating
+    /// dismissed prompt IDs.
+    pub fn resolve_prompt_approved(
+        &mut self,
+        prompt_id: &str,
+        now_ms: u64,
+    ) -> Option<ResolvedPrompt> {
+        let (resolved, removal) = self.windows.resolve_prompt_approved(prompt_id, now_ms);
+        self.apply_window_removal(&removal);
+        let (prompt, replaced) = resolved?;
+        if let Some(old_wid) = replaced {
+            self.locked_cache.clear_window(&old_wid);
+        }
+        Some(prompt)
+    }
+
+    /// Stores a locked-screen cache entry with explicit fail-closed
+    /// `approval_mode` verification.
     #[allow(clippy::too_many_arguments)]
     pub fn locked_cache_put(
         &mut self,
-        home: &HomeScope,
-        vault_id: String,
-        environment_class: EnvironmentClass,
+        scope: &LockedCacheCallerScope<'_>,
         account: String,
         window_id: Option<String>,
-        payload: Zeroizing<Vec<u8>>,
+        approval_mode: SessionApprovalMode,
+        payload: &[u8],
         now_ms: u64,
     ) -> bool {
-        let mode = match window_id {
-            Some(wid) => {
+        let mode = match (window_id, approval_mode) {
+            (Some(wid), _) => {
+                let expected_key = scope.to_window_key();
                 let (expiry, removal) = self.windows.verify_window_for_scope(
                     &wid,
-                    home,
-                    &vault_id,
-                    environment_class,
+                    &expected_key,
+                    scope.generation,
                     now_ms,
                 );
                 self.apply_window_removal(&removal);
@@ -118,13 +197,14 @@ impl BrokerCore {
                     expires_at_ms,
                 }
             }
-            None => CacheApprovalMode::ApprovalOff,
+            (None, SessionApprovalMode::RequireWindow) => return false,
+            (None, SessionApprovalMode::ApprovalOff) => CacheApprovalMode::ApprovalOff,
         };
         self.locked_cache.put(
             LockedCacheKey {
-                home_digest: home.home_digest.clone(),
-                vault_id,
-                environment_class,
+                home_digest: scope.home.home_digest.clone(),
+                vault_id: scope.vault_id.to_owned(),
+                environment_class: scope.environment_class,
                 account,
             },
             payload,
@@ -135,12 +215,11 @@ impl BrokerCore {
 
     /// Reads a locked-screen cache entry ONLY while the screen is locked and,
     /// when `window_id` is `Some`, ONLY while that window is still live and
-    /// matches `(home, vault_id, environment_class)`.
+    /// matches the caller's full scope (`home`, `vault_id`, `desktop_session_id`,
+    /// `environment_class`, `app_label`, `agent_qualifier`, `generation`).
     pub fn locked_cache_get(
         &mut self,
-        home: &HomeScope,
-        vault_id: &str,
-        environment_class: EnvironmentClass,
+        scope: &LockedCacheCallerScope<'_>,
         account: &str,
         window_id: Option<&str>,
         now_ms: u64,
@@ -151,21 +230,18 @@ impl BrokerCore {
             return None;
         }
         if let Some(wid) = window_id {
-            let (expiry, rem2) = self.windows.verify_window_for_scope(
-                wid,
-                home,
-                vault_id,
-                environment_class,
-                now_ms,
-            );
+            let expected_key = scope.to_window_key();
+            let (expiry, rem2) =
+                self.windows
+                    .verify_window_for_scope(wid, &expected_key, scope.generation, now_ms);
             self.apply_window_removal(&rem2);
             expiry?;
         }
         self.locked_cache.get(
             &LockedCacheKey {
-                home_digest: home.home_digest.clone(),
-                vault_id: vault_id.to_owned(),
-                environment_class,
+                home_digest: scope.home.home_digest.clone(),
+                vault_id: scope.vault_id.to_owned(),
+                environment_class: scope.environment_class,
                 account: account.to_owned(),
             },
             window_id,
@@ -173,9 +249,11 @@ impl BrokerCore {
         )
     }
 
-    /// Opens a Level-3 session after enforcing approval-window liveness and
-    /// scope parity against `self.windows` when `metadata.approval_mode` is
-    /// `RequireWindow` (or whenever `metadata.window_id` is supplied).
+    /// Opens a Level-3 session after enforcing approval-window liveness, full
+    /// caller scope parity (`desktop_session_id`, `app_label`, `agent_qualifier`,
+    /// `environment_class`), and `bindings_generation` equality against
+    /// `self.windows` when `metadata.approval_mode` is `RequireWindow` (or
+    /// whenever `metadata.window_id` is supplied).
     #[allow(clippy::too_many_arguments)]
     pub fn open_session(
         &mut self,
@@ -190,18 +268,25 @@ impl BrokerCore {
             classify_environment(&request.environment, &metadata.sensitive_environments);
         match (&metadata.window_id, metadata.approval_mode) {
             (Some(wid), _) => {
+                let expected_key = WindowKey {
+                    home: request.home.clone(),
+                    vault_id: request.vault_id.clone(),
+                    desktop_session_id: metadata.desktop_session_id.clone(),
+                    environment_class: env_class,
+                    app_label: metadata.app_label.clone(),
+                    agent_qualifier: metadata.agent_qualifier.clone(),
+                };
                 let (expiry, removal) = self.windows.verify_window_for_scope(
                     wid,
-                    &request.home,
-                    &request.vault_id,
-                    env_class,
+                    &expected_key,
+                    metadata.bindings_generation,
                     now_ms,
                 );
                 self.apply_window_removal(&removal);
                 if expiry.is_none() {
                     return Err(BrokerError::new(
                         BrokerErrorCode::ScopeDenied,
-                        "approval window is missing, expired, or does not cover this project and environment class",
+                        "approval window is missing, expired, or does not match caller scope and policy generation",
                     ));
                 }
             }
@@ -225,9 +310,9 @@ impl BrokerCore {
 
     /// Handles a macOS desktop / power lifecycle event.
     ///
-    /// Sleep, Fast User Switching, and Logout clear approval windows,
-    /// locked-screen secret copies, and replay entries, while leaving active
-    /// Level-3 sessions alive for their remaining run lifetime.
+    /// Sleep, Fast User Switching, and Logout clear approval windows and
+    /// locked-screen secret copies, while keeping live Level-3 sessions and
+    /// non-secret mutating operation replay markers intact.
     pub fn handle_system_event(
         &mut self,
         event: SystemLifecycleEvent,
@@ -247,7 +332,6 @@ impl BrokerCore {
                 let removal = self.windows.end_all();
                 effects.dismissed_prompt_ids = removal.dismissed_prompt_ids;
                 self.locked_cache.clear_all();
-                self.replay_cache.clear();
             }
         }
         effects
@@ -291,7 +375,9 @@ impl BrokerCore {
         let mut effects = ManageEffects::default();
         match request {
             ManageRequest::ListState => {
-                effects.relay_revokes = self.tick(now_ms);
+                let ticked = self.tick(now_ms);
+                effects.relay_revokes = ticked.relay_revokes;
+                effects.dismissed_prompt_ids = ticked.dismissed_prompt_ids;
                 let state = self.state_snapshot(now_ms);
                 effects.response = Some(ManageResponse {
                     ok: true,
@@ -645,6 +731,7 @@ mod tests {
             mode: RequestMode::Normal,
         };
         let meta = SessionOpenMetadata {
+            desktop_session_id: "501-aqua".to_owned(),
             app_label: "Terminal".to_owned(),
             agent_qualifier: None,
             window_id: Some(wid),
@@ -667,21 +754,57 @@ mod tests {
     }
 
     #[test]
-    fn open_session_and_locked_cache_enforce_live_window_verification() {
+    fn open_session_and_locked_cache_enforce_full_scope_and_explicit_approval_mode() {
         let mut core = BrokerCore::new();
         let now_ms = 1_800_000_000_000u64;
         let vault_id = "0123456789abcdef0123456789abcdef".to_owned();
+        let home = sample_home();
+
+        let scope = LockedCacheCallerScope {
+            home: &home,
+            vault_id: &vault_id,
+            desktop_session_id: "501-aqua",
+            environment_class: EnvironmentClass::Production,
+            app_label: "Terminal",
+            agent_qualifier: None,
+            generation: 1,
+        };
+
+        // Missing window_id under RequireWindow fails closed (never treated as ApprovalOff).
+        assert!(!core.locked_cache_put(
+            &scope,
+            "values".to_owned(),
+            None,
+            SessionApprovalMode::RequireWindow,
+            b"secret",
+            now_ms,
+        ));
 
         // Bogus window_id fails closed for both locked_cache_put and open_session.
         assert!(!core.locked_cache_put(
-            &sample_home(),
-            vault_id.clone(),
-            EnvironmentClass::Production,
+            &scope,
             "values".to_owned(),
             Some("win_nonexistent".to_owned()),
-            Zeroizing::new(b"secret".to_vec()),
+            SessionApprovalMode::RequireWindow,
+            b"secret",
             now_ms,
         ));
+
+        // Pre-approve for Terminal / 501-aqua / gen 1, then confirm Cursor or gen 2 is rejected.
+        let pre = core.handle_manage(
+            ManageRequest::PreApproveWindow {
+                home: sample_home(),
+                vault_id: vault_id.clone(),
+                desktop_session_id: "501-aqua".to_owned(),
+                environment_class: EnvironmentClass::Production,
+                app_label: "Terminal".to_owned(),
+                agent_qualifier: None,
+                generation: 1,
+                duration_secs: Some(600),
+            },
+            now_ms,
+        );
+        let wid = pre.response.unwrap().created_window_id.unwrap();
 
         let req = OpenSessionRequest {
             home: sample_home(),
@@ -696,18 +819,34 @@ mod tests {
             resume_had_https: false,
             mode: RequestMode::Normal,
         };
-        let bad_meta = SessionOpenMetadata {
-            app_label: "Terminal".to_owned(),
+        let wrong_app_meta = SessionOpenMetadata {
+            desktop_session_id: "501-aqua".to_owned(),
+            app_label: "Cursor".to_owned(),
             agent_qualifier: None,
-            window_id: Some("win_nonexistent".to_owned()),
+            window_id: Some(wid.clone()),
             approval_mode: SessionApprovalMode::RequireWindow,
             bindings_generation: 1,
             sensitive_environments: BTreeSet::new(),
             preload_enabled: true,
         };
         let err = core
-            .open_session(&req, &bad_meta, &[sample_pg()], &[], None, now_ms)
-            .expect_err("forged window_id must be rejected");
+            .open_session(&req, &wrong_app_meta, &[sample_pg()], &[], None, now_ms)
+            .expect_err("window approved for Terminal must not open session for Cursor");
+        assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
+
+        let wrong_gen_meta = SessionOpenMetadata {
+            desktop_session_id: "501-aqua".to_owned(),
+            app_label: "Terminal".to_owned(),
+            agent_qualifier: None,
+            window_id: Some(wid),
+            approval_mode: SessionApprovalMode::RequireWindow,
+            bindings_generation: 2,
+            sensitive_environments: BTreeSet::new(),
+            preload_enabled: true,
+        };
+        let err = core
+            .open_session(&req, &wrong_gen_meta, &[sample_pg()], &[], None, now_ms)
+            .expect_err("window approved for gen 1 must not open session for gen 2");
         assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
     }
 }

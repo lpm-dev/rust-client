@@ -187,24 +187,21 @@ impl WindowManager {
         removal
     }
 
-    /// Verifies that `window_id` is live at `now_ms` AND matches `(home,
-    /// vault_id, required_class)`. Returns `Some(effective_expires_at_ms)` on
-    /// match, plus any reaped window IDs.
+    /// Verifies that `window_id` is live at `now_ms` AND matches the full caller
+    /// scope (`home`, `vault_id`, `desktop_session_id`, `environment_class`,
+    /// `app_label`, `agent_qualifier`) AND `expected_generation`.
+    /// Returns `Some(effective_expires_at_ms)` on match, plus any reaped IDs.
     pub fn verify_window_for_scope(
         &mut self,
         window_id: &str,
-        home: &HomeScope,
-        vault_id: &str,
-        required_class: EnvironmentClass,
+        expected_key: &WindowKey,
+        expected_generation: u64,
         now_ms: u64,
     ) -> (Option<u64>, WindowRemoval) {
         let removal = self.reap_expired(now_ms);
         let expiry = self.key_by_window_id.get(window_id).and_then(|key| {
             let win = self.windows_by_key.get(key)?;
-            if win.key.home == *home
-                && win.key.vault_id == vault_id
-                && win.key.environment_class == required_class
-            {
+            if win.key == *expected_key && win.generation == expected_generation {
                 Some(win.effective_expires_at_ms())
             } else {
                 None
@@ -215,12 +212,13 @@ impl WindowManager {
 
     /// Evaluates access for `key` at `now_ms`.
     ///
-    /// When `screen_locked` is true, existing live windows can still be checked
-    /// (never extending or opening new prompts); if no live window matches,
-    /// returns [`WindowAccessDecision::ScreenLocked`].
+    /// When `screen_locked` is true, existing live windows continue working and
+    /// refresh their 30-minute idle timer (still capped by the 8-hour hard
+    /// limit), while new prompts are refused with
+    /// [`WindowAccessDecision::ScreenLocked`].
     ///
-    /// Returns `(decision, removal)` where `removal.ended_window_ids` lists any
-    /// windows evicted due to expiry or generation mismatch.
+    /// Returns `(decision, removal)` where `removal` lists any windows or
+    /// prompts evicted due to expiry or generation mismatch.
     pub fn request_access(
         &mut self,
         key: WindowKey,
@@ -244,11 +242,9 @@ impl WindowManager {
 
         if let Some(win) = self.windows_by_key.get_mut(&key) {
             win.last_used_at_ms = now_ms;
-            if !screen_locked {
-                win.idle_expires_at_ms = now_ms
-                    .saturating_add(WINDOW_IDLE_TIMEOUT_MS)
-                    .min(win.hard_expires_at_ms);
-            }
+            win.idle_expires_at_ms = now_ms
+                .saturating_add(WINDOW_IDLE_TIMEOUT_MS)
+                .min(win.hard_expires_at_ms);
             return (
                 WindowAccessDecision::Approved {
                     window_id: win.window_id.clone(),
@@ -275,9 +271,17 @@ impl WindowManager {
             );
         }
 
+        let stale_pending = self
+            .pending_by_key
+            .get(&key)
+            .is_some_and(|p| p.generation != current_generation);
+        if stale_pending && let Some(old_prompt) = self.pending_by_key.remove(&key) {
+            self.key_by_prompt_id.remove(&old_prompt.prompt_id);
+            removal.dismissed_prompt_ids.push(old_prompt.prompt_id);
+        }
+
         if let Some(pending) = self.pending_by_key.get_mut(&key) {
             pending.waiter_ids.insert(waiter_id);
-            pending.generation = current_generation;
             return (
                 WindowAccessDecision::NeedsPrompt {
                     prompt_id: pending.prompt_id.clone(),
@@ -343,27 +347,35 @@ impl WindowManager {
         dismissed
     }
 
-    /// Marks `prompt_id` approved by the user, opens the approval window, and
-    /// returns `(resolved, replaced_window_id)`.
+    /// Marks `prompt_id` approved by the user after reaping any expired prompts,
+    /// opens the approval window, and returns `(resolved, removal)`.
     pub fn resolve_prompt_approved(
         &mut self,
         prompt_id: &str,
         now_ms: u64,
-    ) -> Option<(ResolvedPrompt, Option<String>)> {
-        let key = self.key_by_prompt_id.remove(prompt_id)?;
-        let pending = self.pending_by_key.remove(&key)?;
+    ) -> (Option<(ResolvedPrompt, Option<String>)>, WindowRemoval) {
+        let removal = self.reap_expired(now_ms);
+        let Some(key) = self.key_by_prompt_id.remove(prompt_id) else {
+            return (None, removal);
+        };
+        let Some(pending) = self.pending_by_key.remove(&key) else {
+            return (None, removal);
+        };
         self.cooldowns.remove(&key);
         let (win, replaced) = self.open_window_inner(key, pending.generation, None, now_ms);
-        Some((
-            ResolvedPrompt {
-                prompt_id: pending.prompt_id,
-                waiter_ids: pending.waiter_ids.into_iter().collect(),
-                window_id: Some(win.window_id.clone()),
-                expires_at_ms: Some(win.effective_expires_at_ms()),
-                cooldown_until_ms: None,
-            },
-            replaced,
-        ))
+        (
+            Some((
+                ResolvedPrompt {
+                    prompt_id: pending.prompt_id,
+                    waiter_ids: pending.waiter_ids.into_iter().collect(),
+                    window_id: Some(win.window_id.clone()),
+                    expires_at_ms: Some(win.effective_expires_at_ms()),
+                    cooldown_until_ms: None,
+                },
+                replaced,
+            )),
+            removal,
+        )
     }
 
     /// Marks `prompt_id` declined or cancelled by the user, arms the 60-second
@@ -499,7 +511,7 @@ impl WindowManager {
             }
         }
         self.access_seq = self.access_seq.wrapping_add(1);
-        let locked = LockedBytes::new(payload.to_vec());
+        let locked = LockedBytes::from_slice(&payload);
         self.window_copies.insert(
             map_key,
             WindowCopyEntry {
@@ -776,5 +788,51 @@ mod tests {
         let (after, removal) = mgr.request_access(key, "w2".to_owned(), 3, false, 60_000 + 120_000);
         assert!(matches!(after, WindowAccessDecision::NeedsPrompt { .. }));
         assert_eq!(removal.ended_window_ids, vec![summary.window_id]);
+    }
+
+    #[test]
+    fn active_window_refreshes_idle_timer_while_screen_locked_and_expired_prompt_cannot_approve() {
+        let mut mgr = WindowManager::new();
+        let key = sample_key(EnvironmentClass::Development);
+        let (summary, _, _) = mgr.pre_approve(key.clone(), 2, Some(7200), 1_000);
+
+        // Using the window every 20 min while screen is locked keeps it alive past 30 min.
+        let (d1, _) =
+            mgr.request_access(key.clone(), "w1".to_owned(), 2, true, 1_000 + 20 * 60_000);
+        assert!(matches!(d1, WindowAccessDecision::Approved { .. }));
+        let (d2, _) =
+            mgr.request_access(key.clone(), "w1".to_owned(), 2, true, 1_000 + 40 * 60_000);
+        assert!(matches!(d2, WindowAccessDecision::Approved { .. }));
+
+        // Scope check rejects mismatched app, desktop session, or generation.
+        let mut wrong_app = key.clone();
+        wrong_app.app_label = "Cursor".to_owned();
+        assert!(
+            mgr.verify_window_for_scope(&summary.window_id, &wrong_app, 2, 1_000 + 41 * 60_000)
+                .0
+                .is_none()
+        );
+        assert!(
+            mgr.verify_window_for_scope(&summary.window_id, &key, 3, 1_000 + 41 * 60_000)
+                .0
+                .is_none()
+        );
+        assert!(
+            mgr.verify_window_for_scope(&summary.window_id, &key, 2, 1_000 + 41 * 60_000)
+                .0
+                .is_some()
+        );
+
+        // A prompt past PENDING_PROMPT_TTL_MS cannot be approved.
+        let prod_key = sample_key(EnvironmentClass::Production);
+        let (WindowAccessDecision::NeedsPrompt { prompt_id, .. }, _) =
+            mgr.request_access(prod_key, "w-exp".to_owned(), 1, false, 10_000)
+        else {
+            panic!("expected prompt");
+        };
+        let (resolved, removal) =
+            mgr.resolve_prompt_approved(&prompt_id, 10_000 + PENDING_PROMPT_TTL_MS + 1);
+        assert!(resolved.is_none());
+        assert_eq!(removal.dismissed_prompt_ids, vec![prompt_id]);
     }
 }

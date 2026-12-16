@@ -372,13 +372,13 @@ def verify_provenance_matches(provenance_path, spec, channel, host, deployment_t
     """Fails before rebuilding if recorded provenance does not match the current build environment."""
     recorded = json.loads(Path(provenance_path).read_text())
     mismatches = []
-    if recorded.get('library') is not None and recorded.get('library') != spec.name:
+    if recorded.get('library') != spec.name:
         mismatches.append(f"library: expected {recorded.get('library')!r}, got {spec.name!r}")
     if recorded.get('toolchain') != channel:
         mismatches.append(f"toolchain: expected {recorded.get('toolchain')!r}, got {channel!r}")
-    if recorded.get('host') is not None and recorded.get('host') != host:
+    if recorded.get('host') != host:
         mismatches.append(f"host: expected {recorded.get('host')!r}, got {host!r}")
-    if recorded.get('deploymentTargets') is not None and recorded.get('deploymentTargets') != deployment_targets:
+    if recorded.get('deploymentTargets') != deployment_targets:
         mismatches.append(
             f"deploymentTargets: expected {recorded.get('deploymentTargets')!r}, got {deployment_targets!r}"
         )
@@ -398,14 +398,55 @@ def verify_provenance_matches(provenance_path, spec, channel, host, deployment_t
         raise RuntimeError('Build environment does not match recorded provenance: ' + '; '.join(mismatches))
 
 
-FORBIDDEN_PURE_RUST_CRATES = {'aws-lc-sys', 'aws-lc-fips-sys', 'zstd-sys', 'ring', 'openssl-sys', 'cc', 'cmake'}
+FORBIDDEN_PURE_RUST_CRATES = {
+    'aws-lc-sys',
+    'aws-lc-fips-sys',
+    'zstd-sys',
+    'ring',
+    'openssl-sys',
+    'cc',
+    'cmake',
+    'pkg-config',
+    'bindgen',
+    'nasm-rs',
+}
 
 
-def verify_pure_rust_packages(spec, packages):
-    """Machine-checks that libraries declaring `has_c_objects=False` link zero C-building crates."""
+def resolved_normal_and_build_packages(metadata_documents, root_crate):
+    """Walks Cargo's resolved dependency graph (normal + build edges) for `root_crate`."""
+    found = []
+    for doc in metadata_documents or ():
+        resolve = doc.get('resolve') or {}
+        nodes = {node['id']: node for node in resolve.get('nodes', ())}
+        by_id = {pkg['id']: pkg for pkg in doc.get('packages', ())}
+        roots = [pkg['id'] for pkg in doc.get('packages', ()) if pkg.get('name') == root_crate]
+        seen = set()
+        stack = list(roots)
+        while stack:
+            current = stack.pop()
+            if current in seen or current not in nodes:
+                continue
+            seen.add(current)
+            if current in by_id:
+                found.append(by_id[current])
+            for dep in nodes[current].get('deps', ()):
+                kinds = [dk.get('kind') for dk in dep.get('dep_kinds', ())]
+                if not kinds or None in kinds or 'build' in kinds:
+                    stack.append(dep['pkg'])
+    return found
+
+
+def verify_pure_rust_packages(spec, packages, metadata_documents=None):
+    """Machine-checks that libraries declaring `has_c_objects=False` link zero C-building
+    or native-`links` crates across both normal and resolved build dependencies."""
     if spec.has_c_objects:
         return
-    offenders = sorted({pkg['name'] for pkg in packages if pkg['name'] in FORBIDDEN_PURE_RUST_CRATES})
+    all_pkgs = list(packages) + resolved_normal_and_build_packages(metadata_documents, spec.crate)
+    offenders = sorted({
+        pkg['name']
+        for pkg in all_pkgs
+        if pkg['name'] in FORBIDDEN_PURE_RUST_CRATES or pkg.get('links') is not None
+    })
     if offenders:
         raise RuntimeError(
             spec.name + ' is declared pure-Rust (has_c_objects=False) but links C crates: ' + ', '.join(offenders)
@@ -753,7 +794,7 @@ def export_locked(root, target_dir, output, spec=None, verify_provenance=None, a
         ]
         licenses = sysroot / 'share/doc/rust'
         linked = linked_packages(metadata, trees, root_crate=spec.crate)
-        verify_pure_rust_packages(spec, linked)
+        verify_pure_rust_packages(spec, linked, metadata_documents=metadata)
         notices = third_party_notices(
             linked,
             (licenses / 'licenses/MIT.txt').read_text(),
