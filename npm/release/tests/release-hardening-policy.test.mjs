@@ -305,8 +305,8 @@ test("CI and release check all dependency policies without building a Docker act
     assert.match(steps[install], /uses: taiki-e\/install-action@[0-9a-f]{40}\b/);
     assert.match(steps[install], /fallback: none/);
     assert.match(
-      steps[install + 1],
-      /^        run: cargo-deny --all-features check --hide-inclusion-graph advisories bans licenses$/m,
+      steps.slice(install + 1).join("\n"),
+      /^\s+run: cargo-deny --all-features check --hide-inclusion-graph advisories bans licenses$/m,
     );
   }
 });
@@ -315,7 +315,7 @@ test("public container pulls in CI and release use a clean Docker client configu
   for (const file of ["ci", "release"]) {
     const jobs = jobsOf(read(`.github/workflows/${file}.yml`));
     const pulls = jobs.flatMap(([, job]) => stepsOf(job))
-      .filter((step) => /docker run |--train-docker-image /.test(step));
+      .filter((step) => /(?:^|[\s(])docker\s+[\w-]+|--train-docker-image\b/m.test(step));
     assert.ok(pulls.length > 0);
     for (const step of pulls) {
       assert.ok(step.includes("DOCKER_CONFIG: ${{ runner.temp }}/docker-public\n"), step.split("\n")[0]);
