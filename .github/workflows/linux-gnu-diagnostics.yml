@@ -1,0 +1,354 @@
+name: Linux GNU build diagnostics
+on:
+  push:
+    branches: [ci/diagnose-linux-gnu-309]
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  LPM_BUILD_VERSION: "0.91.0-nightly.20261216.309.cdaa3fc"
+  RUSTFLAGS: "-D warnings"
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            binary: lpm-linux-x64
+            timeout_minutes: 180
+            portable_glibc: true
+            build_image: quay.io/pypa/manylinux_2_28_x86_64@sha256:d5f19b5957cf25df7ac15465924cafe2358754a187e510af386bf9596598a372
+            runtime_image: rockylinux/rockylinux:8.10-minimal@sha256:af5fbd460188a87059557422b2c00978f488ac6bc6b78d63a02e2fad040d7733
+            train_image: node:22-bookworm-slim@sha256:7d44e1134e45410e9d513b5b0ca605e0d5b2140eee40fcf77e85f3dded87e4ce
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The fat-LTO link of lpm-rs peaks at about 20 GB on arm64 Linux, whose
+      # runner has 16 GB of memory and 3 GB of swap, and at about 9 GB on x64.
+      # arm64 needs the extra swap, so it stops here when it can't have it,
+      # not in an out-of-memory kill 25 minutes into the build; x64 takes it as
+      # headroom when / has room to spare.
+      - name: Add swap for the release link
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          swap=/lpm-release-swap
+          size_gb=12
+          keep_free_gb=30
+          refuse() {
+            if [ "$RUNNER_ARCH" = ARM64 ]; then
+              echo "::error::$1"
+              exit 1
+            fi
+            echo "::warning::$1; building without extra swap"
+            exit 0
+          }
+          if ! swapon --show=NAME --noheadings | grep -qxF "$swap"; then
+            free_kb=$(df --output=avail -k / | tail -1 | tr -d ' ')
+            case "$free_kb" in
+              '' | *[!0-9]*) refuse "couldn't read the free space on /" ;;
+            esac
+            free_gb=$(( free_kb / 1048576 ))
+            if [ "$free_gb" -lt $(( size_gb + keep_free_gb )) ]; then
+              refuse "only ${free_gb} GB free on /, too little for ${size_gb} GB of swap and the build"
+            fi
+            if ! { sudo install -m 600 /dev/null "$swap" \
+              && sudo fallocate -l "${size_gb}G" "$swap" \
+              && sudo mkswap "$swap" > /dev/null \
+              && sudo swapon "$swap"; }; then
+              sudo rm -f "$swap"
+              refuse "couldn't add ${size_gb} GB of swap at $swap"
+            fi
+          fi
+          swapon --show
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+          components: llvm-tools
+
+      - name: Install Node 22 for PGO training and Linux ABI verification
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Install LLVM BOLT for Linux post-link optimization
+        if: matrix.portable_glibc == true
+        env:
+          LPM_CI_APT_INSTALL_TIMEOUT_SECONDS: "180"
+        run: |
+          bash scripts/ci/install-apt-packages.sh bolt-20 libbolt-20-dev
+          test -f /usr/lib/llvm-20/lib/libbolt_rt_instr.a
+          llvm-bolt-20 --version
+          merge-fdata-20 --version
+
+      - name: Compile instrumented executable
+        env:
+          MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
+        run: |
+          set -euo pipefail
+          PGO_DIR="$RUNNER_TEMP/pgo"
+          (
+            while true; do
+              date -u
+              free -m
+              df -h /
+              ps -eo comm,rss --sort=-rss | sed -n "1,6p"
+              awk '/^pswpout /' /proc/vmstat
+              sleep 30
+            done
+          ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          mkdir -p "$PGO_DIR/profraw" "$PGO_DIR/build-profraw" "$PGO_DIR/train-work"
+          SYSROOT="$(rustc --print sysroot)"
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
+          test -x "$LLVM_PROFDATA"
+
+          ORIG_RUSTFLAGS="$RUSTFLAGS"
+          PASS1_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-generate=/pgo/profraw"
+          if [[ "$MATRIX_TARGET" == aarch64-* ]]; then
+            # Instrumented pass-1 .text can exceed AArch64's 128 MiB BL range under GNU ld.bfd.
+            PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -C link-arg=-Wl,--stub-group-size=67108864"
+          fi
+
+          RUSTFLAGS="$PASS1_RUSTFLAGS" docker run --rm --memory=13g --memory-swap=25g \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD,target=/work" \
+            --mount "type=bind,source=$PGO_DIR,target=/pgo" \
+            --mount "type=bind,source=$HOME/.cargo,target=/cargo" \
+            --mount "type=bind,source=$HOME/.rustup,target=/rustup,readonly" \
+            --workdir /work \
+            --env CARGO_HOME=/cargo \
+            --env CARGO_INCREMENTAL \
+            --env CARGO_TARGET_DIR=/pgo/pass1-target \
+            --env LLVM_PROFILE_FILE=/pgo/build-profraw/build-%p-%m.profraw \
+            --env HOME=/tmp/lpm-home \
+            --env LPM_BUILD_VERSION \
+            --env MATRIX_TARGET \
+            --env RUSTFLAGS \
+            --env RUSTUP_HOME=/rustup \
+            --env RUST_TOOLCHAIN \
+            "${MATRIX_BUILD_IMAGE}" \
+            bash -ceu '
+              export PATH="/cargo/bin:$PATH"
+              cargo "+${RUST_TOOLCHAIN}" rustc \
+                --locked \
+                --release \
+                --target "${MATRIX_TARGET}" \
+                -p lpm-cli \
+                --bin lpm-rs \
+                --features portable-linux \
+                -- -Clto=thin
+            '
+
+          free -m
+          df -h /
+          du -sh "$PGO_DIR"/* || true
+
+      - name: Train executable and merge profiles
+        env:
+          MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
+        run: |
+          set -euo pipefail
+          PGO_DIR="$RUNNER_TEMP/pgo"
+          (
+            while true; do
+              date -u
+              free -m
+              df -h /
+              ps -eo comm,rss --sort=-rss | sed -n "1,6p"
+              awk '/^pswpout /' /proc/vmstat
+              sleep 30
+            done
+          ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          LLVM_PROFDATA="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/ { print $2 }')/bin/llvm-profdata"
+          docker run --rm --memory=13g --memory-swap=25g --network none \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD/scripts/release,target=/scripts,readonly" \
+            --mount "type=bind,source=$PGO_DIR,target=/pgo" \
+            "${MATRIX_TRAIN_IMAGE}" \
+            node /scripts/pgo-train.mjs \
+              --lpm-bin "/pgo/pass1-target/${MATRIX_TARGET}/release/lpm-rs" \
+              --profraw-dir /pgo/profraw \
+              --work-dir /pgo/train-work
+
+          "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
+          rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw" "$PGO_DIR/train-work"
+
+          free -m
+          df -h /
+          du -sh "$PGO_DIR"/* || true
+
+      - name: Link with profile data
+        env:
+          MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
+        run: |
+          set -euo pipefail
+          PGO_DIR="$RUNNER_TEMP/pgo"
+          (
+            while true; do
+              date -u
+              free -m
+              df -h /
+              ps -eo comm,rss --sort=-rss | sed -n "1,6p"
+              awk '/^pswpout /' /proc/vmstat
+              sleep 30
+            done
+          ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          ORIG_RUSTFLAGS="$RUSTFLAGS"
+          # Keep symbols via -Cstrip=none in RUSTFLAGS (not CARGO_PROFILE_RELEASE_STRIP)
+          # so Cargo's -C metadata hashes still match Pass 1.
+          PASS2_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-use=/pgo/merged.profdata -Cstrip=none -C link-arg=-Wl,--emit-relocs"
+          RUSTFLAGS="$PASS2_RUSTFLAGS" docker run --rm --memory=13g --memory-swap=25g \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD,target=/work" \
+            --mount "type=bind,source=$PGO_DIR,target=/pgo,readonly" \
+            --mount "type=bind,source=$HOME/.cargo,target=/cargo" \
+            --mount "type=bind,source=$HOME/.rustup,target=/rustup,readonly" \
+            --workdir /work \
+            --env CARGO_HOME=/cargo \
+            --env CARGO_INCREMENTAL \
+            --env HOME=/tmp/lpm-home \
+            --env LPM_BUILD_VERSION \
+            --env MATRIX_TARGET \
+            --env RUSTFLAGS \
+            --env RUSTUP_HOME=/rustup \
+            --env RUST_TOOLCHAIN \
+            "${MATRIX_BUILD_IMAGE}" \
+            bash -ceu '
+              export PATH="/cargo/bin:$PATH"
+              cargo "+${RUST_TOOLCHAIN}" build \
+                --locked \
+                --release \
+                --target "${MATRIX_TARGET}" \
+                -p lpm-cli \
+                --bin lpm-rs \
+                --features portable-linux
+            '
+
+          free -m
+          df -h /
+          du -sh "$PGO_DIR"/* || true
+
+      - name: Instrument, train and optimize with BOLT
+        env:
+          MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
+        run: |
+          set -euo pipefail
+          PGO_DIR="$RUNNER_TEMP/pgo"
+          (
+            while true; do
+              date -u
+              free -m
+              df -h /
+              ps -eo comm,rss --sort=-rss | sed -n "1,6p"
+              awk '/^pswpout /' /proc/vmstat
+              sleep 30
+            done
+          ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          LLVM_BOLT=llvm-bolt-20 \
+            MERGE_FDATA=merge-fdata-20 \
+            bash scripts/release/bolt-optimize.sh \
+              --input "target/${MATRIX_TARGET}/release/lpm-rs" \
+              --output "$PGO_DIR/lpm-rs-bolt" \
+              --work-dir "$PGO_DIR/bolt-work" \
+              --train-docker-image "${MATRIX_TRAIN_IMAGE}" \
+              --skip-smoke
+          mv -f "$PGO_DIR/lpm-rs-bolt" "target/${MATRIX_TARGET}/release/lpm-rs"
+
+          free -m
+          df -h /
+          du -sh "$PGO_DIR"/* || true
+
+      - name: Stage non-macOS binary
+        if: runner.os != 'macOS'
+        env:
+          MATRIX_BINARY: ${{ matrix.binary }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          cp "target/${MATRIX_TARGET}/release/lpm-rs" "$MATRIX_BINARY"
+          chmod +x "$MATRIX_BINARY"
+
+      - name: Verify GNU Linux ABI ceiling
+        if: matrix.portable_glibc == true
+        env:
+          MATRIX_BINARY: ${{ matrix.binary }}
+        run: >-
+          node npm/release/verify-linux-abi.mjs
+          --binary "${MATRIX_BINARY}"
+          --max-glibc 2.28
+
+      - name: Verify GNU Linux binary on glibc 2.28
+        if: matrix.portable_glibc == true
+        env:
+          MATRIX_BINARY: ${{ matrix.binary }}
+          MATRIX_RUNTIME_IMAGE: ${{ matrix.runtime_image }}
+          RELEASE_VERSION: ${{ env.LPM_BUILD_VERSION }}
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_VERSION}"
+          actual=$(docker run --rm --network none \
+            -v "$PWD:/work:ro" \
+            "${MATRIX_RUNTIME_IMAGE}" \
+            "/work/${MATRIX_BINARY}" --version)
+          test "$actual" = "lpm $VERSION"
+
+      - name: Execute release binary (Linux glibc)
+        if: runner.os == 'Linux' && matrix.target != 'x86_64-unknown-linux-musl'
+        env:
+          MATRIX_BINARY: ${{ matrix.binary }}
+          MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
+          RELEASE_VERSION: ${{ env.LPM_BUILD_VERSION }}
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_VERSION}"
+          actual=$("./${MATRIX_BINARY}" --version)
+          test "$actual" = "lpm $VERSION"
+          SMOKE_DIR="$(mktemp -d "${RUNNER_TEMP}/lpm-smoke.XXXXXX")"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          docker run --rm --network none \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD,target=/work,readonly" \
+            --mount "type=bind,source=$SMOKE_DIR,target=/smoke" \
+            "${MATRIX_TRAIN_IMAGE}" \
+            node /work/scripts/release/pgo-train.mjs \
+              --lpm-bin "/work/${MATRIX_BINARY}" \
+              --work-dir /smoke \
+              --quiet
+
+      - name: Report the release link's memory use
+        if: always() && runner.os == 'Linux'
+        run: |
+          free -m
+          swapon --show
+          awk -v page="$(getconf PAGESIZE)" \
+            '/^pswpout / { printf "swapped out during the job: %d MB\n", $2 * page / 1048576 }' \
+            /proc/vmstat
