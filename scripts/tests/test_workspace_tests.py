@@ -1,8 +1,11 @@
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('workspace_tests', Path(__file__).resolve().parents[1] / 'ci/workspace-tests.py')
 workspace = importlib.util.module_from_spec(spec)
@@ -103,6 +106,56 @@ class WorkspaceCommands(unittest.TestCase):
             with self.assertRaises(ValueError):
                 workspace.commands(mode, packages, part, PACKAGES, {})
 
+    def test_falling_back_to_two_full_builds_emits_an_actions_notice(self):
+        output = io.StringIO()
+        with patch.dict(workspace.os.environ, MODE='full', PACKAGES='', PARTITION='1'), \
+                patch.object(workspace.subprocess, 'check_output', return_value='{"packages": []}'), \
+                patch.object(workspace.os, 'execvp'), contextlib.redirect_stdout(output):
+            workspace.main('build')
+        self.assertIn('::notice::', output.getvalue())
+        self.assertIn('hash', output.getvalue())
+
+    def test_partial_or_overlapping_reports_leave_the_recorded_timings_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / 'weights.json'
+            original = '{"lpm-cli": 12, "lpm-env-ffi": 7}'
+            baseline.write_text(original)
+
+            def report(part, cases):
+                path = root / f'junit-linux-workspace-{part}' / 'junit.xml'
+                path.parent.mkdir(exist_ok=True)
+                suites = ''.join(f'<testsuite name="{suite}"><testcase name="{name}" time="3"/></testsuite>'
+                                 for suite, name in cases)
+                path.write_text(f'<testsuites failures="0" errors="0">{suites}</testsuites>')
+                return path
+
+            report(1, [('lpm-cli', 'first')])
+            with patch.object(workspace, 'WEIGHTS', baseline):
+                for cases, reason in [([('lpm-cli', 'other')], 'coverage'),
+                                      ([('lpm-cli', 'first'), ('lpm-env-ffi', 'second')], 'overlap')]:
+                    report(2, cases)
+                    with self.assertRaisesRegex(ValueError, reason):
+                        workspace.main('timings', root)
+                    self.assertEqual(baseline.read_text(), original)
+                report(2, [('lpm-env-ffi', 'second')])
+                workspace.main('timings', root)
+                self.assertEqual(json.loads(baseline.read_text()), {'lpm-cli': 3, 'lpm-env-ffi': 3})
+
+    def test_even_a_broad_cli_selection_cannot_replace_the_full_workspace_timings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            known = {f'lpm-workflows::suite{i}' for i in range(20)} | {'lpm-env-ffi'}
+            reports = []
+            for part in (0, 1):
+                suites = ''.join(f'<testsuite name="lpm-workflows::suite{i}">'
+                                 f'<testcase name="case" time="3"/></testsuite>' for i in range(part, 20, 2))
+                report = root / f'{part}.xml'
+                report.write_text(f'<testsuites failures="0" errors="0">{suites}</testsuites>')
+                reports.append(report)
+            with self.assertRaisesRegex(ValueError, 'coverage'):
+                workspace.timings(reports, known)
+
     def test_baseline_assigns_positive_whole_seconds_and_omits_one_second_defaults(self):
         weights = json.loads(workspace.WEIGHTS.read_text())
         self.assertTrue(weights)
@@ -121,7 +174,8 @@ class WorkspaceCommands(unittest.TestCase):
             for i, seconds in enumerate([3, 4, 1, 5, 100, 7]):
                 path = Path(directory) / str(i)
                 path.write_text(f'<testsuites failures="0" errors="0"><testsuite name="lpm-cli">'
-                                f'<testcase time="{seconds}"/><testcase time="0.5"/></testsuite></testsuites>')
+                                f'<testcase name="a{i}" time="{seconds}"/><testcase name="b{i}" time="0.5"/>'
+                                f'</testsuite></testsuites>')
                 files.append(path)
             self.assertEqual(workspace.timings(files), {'lpm-cli': 8})
             with self.assertRaises(ValueError):

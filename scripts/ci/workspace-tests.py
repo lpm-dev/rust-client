@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Build and run each test binary on one Linux runner.
 
-Refresh the estimates with successful full or merge queue runs, keeping the
-two junit-linux-workspace reports from each run adjacent in the argument list.
+Refresh the estimates from full or merge queue runs with successful Linux jobs.
+Download each run into a separate directory.
 
-    python3 scripts/ci/workspace-tests.py timings a/1.xml a/2.xml b/1.xml b/2.xml
+    gh run download RUN_ID --pattern 'junit-linux-workspace-*' --dir runs/RUN_ID
+    python3 scripts/ci/workspace-tests.py timings runs/*
 
 Only Cargo determines the inventory. New and short suites each weigh one second.
 """
@@ -22,13 +23,15 @@ import xml.etree.ElementTree as ET
 WEIGHTS = Path(__file__).with_name('linux-test-seconds.json')
 
 
-def timings(reports):
+def timings(reports, known=()):
     """Median summed test seconds per nextest binary across pairs of Linux JUnit reports."""
     if not reports or len(reports) % 2:
         raise ValueError('Expected both workspace reports for each run')
+    known = set(known)
     samples = collections.defaultdict(list)
     for i in range(0, len(reports), 2):
         totals = collections.Counter()
+        seen = set()
         for report in reports[i:i + 2]:
             root = ET.parse(report).getroot()
             if root.tag != 'testsuites' or root.get('failures') != '0' or root.get('errors') != '0':
@@ -36,7 +39,16 @@ def timings(reports):
             if root.find('testsuite/testcase') is None:
                 raise ValueError(f'No test cases in {report}')
             for suite in root.findall('testsuite'):
-                totals[suite.attrib['name']] += sum(float(t.attrib['time']) for t in suite.findall('testcase'))
+                name = suite.attrib['name']
+                for case in suite.findall('testcase'):
+                    key = (name, case.attrib['name'])
+                    if key in seen:
+                        raise ValueError(f'Workspace reports overlap at {key} in {report}')
+                    seen.add(key)
+                    totals[name] += float(case.attrib['time'])
+        # Even a broad pr-cli selection omits lpm-env-ffi by construction.
+        if ('lpm-env-ffi' in known and 'lpm-env-ffi' not in totals) or len(totals.keys() & known) < 0.9 * len(known):
+            raise ValueError(f'Insufficient suite coverage in {reports[i:i + 2]} for a workspace refresh')
         for name, seconds in totals.items():
             samples[name].append(seconds)
     medians = {name: round(statistics.median(values)) for name, values in samples.items()}
@@ -130,7 +142,10 @@ def commands(mode, packages, partition, inventory, weights):
 
 def main(action, *paths):
     if action == 'timings':
-        WEIGHTS.write_text(json.dumps(timings(paths), sort_keys=True, indent=2) + '\n')
+        reports = [Path(run) / f'junit-linux-workspace-{part}' / 'junit.xml'
+                   for run in paths for part in (1, 2)]
+        updated = timings(reports, json.loads(WEIGHTS.read_text()))
+        WEIGHTS.write_text(json.dumps(updated, sort_keys=True, indent=2) + '\n')
         return
     mode = os.environ['MODE']
     inventory = []
@@ -142,7 +157,7 @@ def main(action, *paths):
                                     inventory, json.loads(WEIGHTS.read_text()))
     if action == 'build' and mode != 'pr-leaf':
         if '--partition' in run:
-            print('Using nextest hash partitions for unsupported Cargo targets', flush=True)
+            print('::notice::Unsupported Cargo targets require full builds with nextest hash partitions', flush=True)
         else:
             print(f"Building {build.count('--test')} integration target names and "
                   f"{'library' if '--lib' in build else 'binary'} unit tests", flush=True)
