@@ -42,12 +42,14 @@ pub fn is_disallowed_ui_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{061C}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{202A}'..='\u{202E}'
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
                 | '\u{2066}'..='\u{2069}'
                 | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
         )
 }
 
@@ -1163,10 +1165,18 @@ mod tests {
             .insert("pg-1".to_owned(), Zeroizing::new("short-token".to_owned()));
         assert!(req.validate().is_err());
 
-        // Bidi override characters in command_label must be rejected.
+        // Bidi, line/paragraph separator, zero-width, and tag characters in UI labels must be rejected.
         req.resume_pg_tokens.clear();
-        req.command_label = Some("lpm run build\u{202E}evil".to_owned());
-        assert!(req.validate().is_err());
+        for bad in [
+            "lpm run build\u{202E}evil",
+            "lpm run\u{2028}spoof",
+            "lpm run\u{2029}spoof",
+            "lpm\u{200B}run",
+            "lpm\u{E0041}run",
+        ] {
+            req.command_label = Some(bad.to_owned());
+            assert!(req.validate().is_err(), "expected rejection for {bad:?}");
+        }
     }
 
     #[test]

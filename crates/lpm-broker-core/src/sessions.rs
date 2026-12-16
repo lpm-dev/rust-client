@@ -753,6 +753,7 @@ impl SessionManager {
                                 && v.len() == 64
                                 && v.bytes().all(|b| b.is_ascii_hexdigit())
                         })
+                        .map(|(k, v)| (k, v.to_ascii_lowercase()))
                         .collect();
                     if !clean_digests.is_empty() {
                         self.known_session_token_digests
@@ -767,18 +768,17 @@ impl SessionManager {
     /// queuing Relay revoke requests into `pending_relay_revokes` so callers
     /// that do not drain revokes directly never drop a Relay revoke.
     pub fn reap_expired(&mut self, now_ms: u64) -> Vec<RelayRevokeRequest> {
-        let prev_now_ms = self.last_now_ms;
         self.observe_now_ms(now_ms);
         if let Some(sleep_start) = self.sleeping_since_ms
             && now_ms > sleep_start
         {
-            let step_ms = now_ms.saturating_sub(prev_now_ms.max(sleep_start));
-            if step_ms >= SLEEP_GAP_THRESHOLD_MS {
+            let sleep_delta = now_ms.saturating_sub(sleep_start);
+            if sleep_delta >= SLEEP_GAP_THRESHOLD_MS {
                 self.sleeping_since_ms = None;
                 for session in self.sessions.values_mut() {
                     session.expires_at_ms = session
                         .expires_at_ms
-                        .saturating_add(step_ms)
+                        .saturating_add(sleep_delta)
                         .min(session.hard_expires_at_ms);
                 }
             } else {
@@ -919,6 +919,7 @@ impl SessionManager {
                         },
                     );
                     self.known_session_deadlines.remove(prev_id);
+                    self.known_session_token_digests.remove(prev_id);
                     return Err(BrokerError::default_for(BrokerErrorCode::SessionEnded));
                 }
                 resumed_hard_cap_ms = Some(orig_exp);
@@ -2843,7 +2844,7 @@ mod tests {
     }
 
     #[test]
-    fn pg_resume_preserves_tokens_and_rejects_fresh_open_or_colliding_tokens() {
+    fn pg_resume_preserves_tokens_and_rejects_live_wrong_token_unknown_binding_or_spoofed_id() {
         let mut mgr = SessionManager::new();
         let now_ms = 1_800_000_000_000u64;
         let initial = mgr
@@ -2878,10 +2879,49 @@ mod tests {
             .expect_err("resume_pg_tokens must be refused while predecessor is still live");
         assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
 
-        // After an Agent restart, resuming preserves both port and exact lpms_ session token.
+        // After an Agent restart:
         let exported = mgr.export_persistent_state();
         let mut restarted = SessionManager::new();
         restarted.import_persistent_state(exported);
+
+        // 1. Known predecessor with wrong token is rejected.
+        let mut wrong_tok_req = sample_open_req();
+        wrong_tok_req.resume_session_id = Some(orig_sid.clone());
+        wrong_tok_req.resume_pg_tokens.insert(
+            "pg-main".to_owned(),
+            Zeroizing::new(format!("lpms_{}", "C".repeat(43))),
+        );
+        let wrong_tok_err = restarted
+            .open_session(
+                &wrong_tok_req,
+                &sample_meta(),
+                &[sample_pg()],
+                &[],
+                None,
+                now_ms + 2_000,
+            )
+            .expect_err("wrong resume token for known predecessor must be rejected");
+        assert_eq!(wrong_tok_err.code, BrokerErrorCode::ScopeDenied);
+
+        // 2. Known predecessor with binding key not in predecessor is rejected.
+        let mut unknown_binding_req = sample_open_req();
+        unknown_binding_req.resume_session_id = Some(orig_sid.clone());
+        unknown_binding_req
+            .resume_pg_tokens
+            .insert("pg-other".to_owned(), orig_token.clone());
+        let unknown_binding_err = restarted
+            .open_session(
+                &unknown_binding_req,
+                &sample_meta(),
+                &[sample_pg()],
+                &[],
+                None,
+                now_ms + 3_000,
+            )
+            .expect_err("binding key absent from predecessor must be rejected");
+        assert_eq!(unknown_binding_err.code, BrokerErrorCode::ScopeDenied);
+
+        // 3. Valid resume preserves both port and exact lpms_ session token.
         let mut resume_req = sample_open_req();
         resume_req.resume_session_id = Some(orig_sid);
         resume_req
@@ -2910,7 +2950,7 @@ mod tests {
             orig_token.as_str()
         );
 
-        // Fabricated/unrecognized predecessor ID cannot choose a custom PG token.
+        // 4. Fabricated/unrecognized predecessor ID cannot choose a custom PG token.
         let mut spoof_req = sample_open_req();
         spoof_req.resume_session_id = Some(SessionId::new("ses_unknown_spoof").unwrap());
         spoof_req.resume_pg_tokens.insert(

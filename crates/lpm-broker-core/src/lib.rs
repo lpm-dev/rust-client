@@ -1174,4 +1174,63 @@ mod tests {
         core.tick(now_ms + 61_000);
         assert_eq!(core.sessions.ports().held_count(), 0);
     }
+
+    #[test]
+    fn sleep_survives_when_list_state_or_screen_unlocked_runs_first_after_wake() {
+        let mut core = BrokerCore::new();
+        let now_ms = 1_800_000_000_000u64;
+        let meta = SessionOpenMetadata {
+            desktop_session_id: "501-aqua".to_owned(),
+            app_label: "Terminal".to_owned(),
+            agent_qualifier: None,
+            window_id: None,
+            approval_mode: SessionApprovalMode::ApprovalOff,
+            bindings_generation: 1,
+            sensitive_environments: BTreeSet::new(),
+            preload_enabled: true,
+        };
+        let req = OpenSessionRequest {
+            home: sample_home(),
+            vault_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            environment: "development".to_owned(),
+            project_root: None,
+            command_label: Some("lpm dev".to_owned()),
+            binding_ids: None,
+            requested_lifetime_secs: Some(3_600),
+            resume_ports: BTreeMap::new(),
+            resume_pg_tokens: BTreeMap::new(),
+            resume_session_id: None,
+            resume_had_https: false,
+            mode: RequestMode::Normal,
+        };
+        let opened = core
+            .open_session(&req, &meta, &[sample_pg()], &[], None, now_ms)
+            .expect("open session");
+        let sid = opened.opened.session_id;
+
+        // SystemWillSleep + pre-sleep tick 1 s later, then 20 min of actual sleep.
+        core.handle_system_event(SystemLifecycleEvent::SystemWillSleep, now_ms + 10_000);
+        assert!(core.tick(now_ms + 11_000).relay_revokes.is_empty());
+
+        // On wake, ScreenUnlocked followed by ManageRequest::ListState arrive BEFORE SystemDidWake.
+        let wake_ms = now_ms + 11_000 + 20 * 60 * 1_000;
+        let unlock_eff = core.handle_system_event(SystemLifecycleEvent::ScreenUnlocked, wake_ms);
+        assert!(unlock_eff.relay_revokes.is_empty());
+
+        let list_eff = core.handle_manage(ManageRequest::ListState, wake_ms + 50);
+        assert!(
+            list_eff.relay_revokes.is_empty(),
+            "ListState arriving first after wake must not reap sleeping sessions"
+        );
+        let state = list_eff
+            .response
+            .and_then(|r| r.state)
+            .expect("ListState snapshot");
+        assert_eq!(state.sessions.len(), 1);
+        assert_eq!(state.sessions[0].session_id, sid);
+
+        // Renewing right after wake must succeed.
+        let renew = core.sessions.renew_session(&sid, wake_ms + 100);
+        assert!(renew.ok, "renew after wake must succeed: {renew:?}");
+    }
 }
