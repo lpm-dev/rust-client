@@ -30,7 +30,7 @@ class WorkspaceCommands(unittest.TestCase):
         for mode in ('pr', 'queue', 'full'):
             selections = []
             for part in (1, 2):
-                build, run = workspace.commands(mode, ['lpm-foo'], part, PACKAGES, {})
+                build, run, _ = workspace.commands(mode, ['lpm-foo'], part, PACKAGES, {})
                 self.assertEqual(build[:7], ['cargo', 'nextest', 'run', '--locked', '--workspace',
                                              '--features', 'lpm-cli/internal-test-sigstore-mock'])
                 self.assertEqual(build[-1], '--no-run')
@@ -43,6 +43,19 @@ class WorkspaceCommands(unittest.TestCase):
                 selections.extend(build[7:-1])
             self.assertCountEqual(selections, ['--lib', '--bins'] + ['--test'] * 6 +
                                   ['prompt', 'config', 'install', 'publish', 'new', 'other'])
+
+    def test_examples_link_as_executables_once_and_only_for_selected_packages(self):
+        inventory = PACKAGES + [{'name': 'lpm-demo', 'targets': [target('hello', 'example', test=False)]}]
+        cli = ['lpm-cli', 'lpm-workflows']
+        for mode, selected in [('full', []), ('pr-cli', cli + ['lpm-demo']), ('pr-cli', cli)]:
+            for part in (1, 2):
+                build, run, examples = workspace.commands(mode, selected, part, inventory, {})
+                self.assertNotIn('--examples', build + run)
+                if part == 1 and selected != cli:
+                    self.assertEqual(examples, ['cargo', 'build', '--profile', 'test', '--examples',
+                                                *build[3:build.index('--lib')]])
+                else:
+                    self.assertIsNone(examples)
 
     def test_heavy_suites_split_even_when_they_share_a_target_name_across_packages(self):
         weights = {'lpm-extra::install': 90, 'lpm-workflows::publish': 91,
@@ -57,8 +70,8 @@ class WorkspaceCommands(unittest.TestCase):
     def test_cli_pr_selects_only_its_packages_and_counts_the_cli_binary_test_time(self):
         selected = ['lpm-cli', 'lpm-workflows']
         for part in (1, 2):
-            build, run = workspace.commands('pr-cli', selected, part, PACKAGES,
-                                            {'lpm-cli::bin/lpm-rs': 400, 'lpm-workflows::install': 350})
+            weights = {'lpm-cli::bin/lpm-rs': 400, 'lpm-workflows::install': 350}
+            build, run, _ = workspace.commands('pr-cli', selected, part, PACKAGES, weights)
             self.assertEqual(build[3:8], ['--locked', '-p', 'lpm-cli', '-p', 'lpm-workflows'])
             self.assertEqual(build[3:-1], run[4:-5])
             self.assertNotIn('other', run)
@@ -69,12 +82,14 @@ class WorkspaceCommands(unittest.TestCase):
                       target('custom', 'unknown'), target('wild*')]:
             packages = PACKAGES + [{'name': 'lpm-new', 'targets': [extra]}]
             for part in (1, 2):
-                build, run = workspace.commands('queue', [], part, packages, {})
+                build, run, examples = workspace.commands('queue', [], part, packages, {})
+                self.assertIsNone(examples)
                 self.assertEqual(build[7:], ['--no-run'])
                 self.assertEqual(run[-7:-5], ['--partition', f'hash:{part}/2'])
 
     def test_leaf_pr_runs_once_without_requiring_a_cli(self):
-        build, run = workspace.commands('pr-leaf', ['lpm-env-ffi'], 1, [], {})
+        build, run, examples = workspace.commands('pr-leaf', ['lpm-env-ffi'], 1, [], {})
+        self.assertIsNone(examples)
         self.assertIn('lpm-env-ffi', run)
         self.assertEqual(build[3:-1], run[2:run.index('--no-fail-fast')])
         self.assertNotIn('--partition', run)

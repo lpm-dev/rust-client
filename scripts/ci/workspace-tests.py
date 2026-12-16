@@ -105,20 +105,26 @@ def commands(mode, packages, partition, inventory, weights):
     if mode == 'pr-leaf':
         if 'lpm-cli' in packages or 'lpm-workflows' in packages:
             raise ValueError('CLI workflows require a feature-built binary')
-        return [['cargo', 'nextest', 'run', *selection, '--no-run'], run + selection + options]
+        return [['cargo', 'nextest', 'run', *selection, '--no-run'], run + selection + options, None]
     if mode == 'pr-cli' and not {'lpm-cli', 'lpm-workflows'}.issubset(packages):
         raise ValueError('Missing CLI or workflow tests')
     selection.extend(['--features', 'lpm-cli/internal-test-sigstore-mock'])
     if mode == 'pr-cli':
         inventory = [p for p in inventory if p['name'] in packages]
     parts = partitions(inventory, weights)
+    examples = None
     if parts is None:
         options = ['--partition', f'hash:{partition}/2', *options]
     else:
+        # Explicit test targets drop Cargo's default example links. nextest
+        # --examples would instead build them as test harnesses.
+        if partition == 1 and any(t['kind'] == ['example'] for p in inventory for t in p['targets']):
+            examples = ['cargo', 'build', '--profile', 'test', '--examples', *selection]
         selection.extend(parts[partition - 1])
     return [
         ['cargo', 'nextest', 'run', *selection, '--no-run'],
         ['scripts/ci/with-hermetic-workflow-cli.sh', '--prebuilt', *run, *selection, *options],
+        examples,
     ]
 
 
@@ -132,14 +138,16 @@ def main(action, *paths):
         metadata = subprocess.check_output(['cargo', 'metadata', '--locked', '--offline', '--no-deps',
                                             '--format-version=1'])
         inventory = json.loads(metadata)['packages']
-    build, run = commands(mode, os.environ['PACKAGES'].split(), int(os.environ['PARTITION']),
-                          inventory, json.loads(WEIGHTS.read_text()))
+    build, run, examples = commands(mode, os.environ['PACKAGES'].split(), int(os.environ['PARTITION']),
+                                    inventory, json.loads(WEIGHTS.read_text()))
     if action == 'build' and mode != 'pr-leaf':
         if '--partition' in run:
             print('Using nextest hash partitions for unsupported Cargo targets', flush=True)
         else:
             print(f"Building {build.count('--test')} integration target names and "
                   f"{'library' if '--lib' in build else 'binary'} unit tests", flush=True)
+        if examples:
+            subprocess.run(examples, check=True)
     command = {'build': build, 'run': run}[action]
     os.execvp(command[0], command)
 
