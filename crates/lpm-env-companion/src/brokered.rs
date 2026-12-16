@@ -3102,7 +3102,13 @@ mod tests {
             );
         }
 
-        for denied in ["PATH", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "BASH_ENV"] {
+        for denied in [
+            "PATH",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_ENV",
+            "lpm_session_proxy",
+        ] {
             assert_eq!(
                 validate_brokered_key_name(denied),
                 Err(BrokeredKeyNameError::DeniedEnvironmentVariable),
@@ -3112,7 +3118,7 @@ mod tests {
 
         for reserved in [
             "LPM_TOKEN",
-            "lpm_session_proxy",
+            "LPM_BROKER_SOCKET",
             "HTTPS_PROXY",
             "https_proxy",
             "NO_PROXY",

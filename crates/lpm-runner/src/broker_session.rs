@@ -1601,12 +1601,25 @@ pub fn broker_cache_root() -> Result<PathBuf, LpmError> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        let dir = if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
             && !xdg.is_empty()
         {
-            return Ok(PathBuf::from(xdg).join("lpm"));
-        }
-        Ok(std::env::temp_dir().join("lpm-cache"))
+            let xdg_path = PathBuf::from(xdg);
+            let _ = fs::create_dir_all(&xdg_path);
+            xdg_path.join("lpm")
+        } else {
+            #[cfg(unix)]
+            let suffix = {
+                // SAFETY: `geteuid` has no preconditions and never fails.
+                let euid = unsafe { libc::geteuid() };
+                format!("lpm-cache-{euid}")
+            };
+            #[cfg(not(unix))]
+            let suffix = "lpm-cache".to_owned();
+            std::env::temp_dir().join(suffix)
+        };
+        ensure_dir_0700(&dir)?;
+        Ok(dir)
     }
 }
 
@@ -1735,6 +1748,7 @@ fn process_is_alive(pid: u32) -> bool {
     }
 }
 
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn verify_cache_root(cache_root: &Path) -> Result<(), LpmError> {
     #[cfg(unix)]
     {
@@ -2199,7 +2213,7 @@ fn compute_base_ca_stamp_from_snapshot(snapshot: &BaseCaTrustSnapshot) -> String
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn compute_base_ca_stamp() -> String {
     let snapshot = collect_base_ca_trust_snapshot();
     compute_base_ca_stamp_from_snapshot(&snapshot)
@@ -2459,30 +2473,23 @@ fn write_file_0600(path: &Path, bytes: &[u8]) -> Result<(), LpmError> {
 }
 
 fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), LpmError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut suffix = [0u8; 6];
-    rand::rng().fill_bytes(&mut suffix);
-    let tmp = parent.join(format!(
-        ".tmp-{}-{}",
-        std::process::id(),
-        hex::encode(suffix)
-    ));
-    if let Err(err) = write_file_0600(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(LpmError::env_broker(
+    lpm_common::write_file_atomic_with_options(
+        path,
+        bytes,
+        lpm_common::AtomicWriteOptions::new()
+            .owner_only()
+            .sync_file(),
+    )
+    .map_err(|err| {
+        LpmError::env_broker(
             ENV_BROKER_RELAY_UNAVAILABLE,
             format!("failed to commit {}: {err}", path.display()),
             None,
             Some("broker_session".to_owned()),
             None,
             None,
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 /// Known SDK base-URL environment variables paired with the provider key
