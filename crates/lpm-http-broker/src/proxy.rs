@@ -2,26 +2,26 @@
 //! SSE, gRPC trailers, WebSockets, ClientHello fingerprint passthrough,
 //! chained corporate CONNECT proxies, and <= 100 ms session revocation.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use futures_util::Stream;
 use http::header::{
     ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HOST,
     HeaderName, HeaderValue, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, UPGRADE,
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
-use http_body::Frame;
-use http_body_util::{BodyExt, Full, StreamBody};
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -34,13 +34,13 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use zeroize::Zeroizing;
 
-use crate::ca::{CaError, SessionCa, SessionCaMaterial, build_upstream_client_config};
+use crate::ca::{CaError, SessionCa, SessionCaMaterial, build_upstream_client_config_pair};
 use crate::catalog::{effective_redact_fields, is_admin_class_secret_shape};
 use crate::client_hello::{
     ClientHelloParseResult, FingerprintTable, MAX_CLIENT_HELLO_PEEK_BYTES,
@@ -51,13 +51,14 @@ use crate::decode::{
 };
 use crate::matching::{
     ActiveHttpBinding, BROKER_PORT_BLOCK_END, BROKER_PORT_BLOCK_START, RequestRejection,
-    binding_matches_host, inspect_and_substitute_request, normalize_host,
-    validate_chained_proxy_target, validate_connect_target, validate_resolved_connect_addr,
+    binding_matches_host, check_body_for_standins, inspect_and_substitute_request, normalize_host,
+    validate_chained_proxy_target, validate_connect_target, validate_resolved_chained_proxy_addr,
+    validate_resolved_connect_addr,
 };
 use crate::placeholder::{InjectedForms, PlaceholderError, generate_placeholder};
-use crate::scrub::{ResponseScrubber, redact_json_fields};
+use crate::scrub::{JsonRedactError, ResponseScrubber, StreamScrubber, redact_json_fields};
 use crate::session_log::{SessionLog, SessionLogSnapshot, SessionOutcome};
-use crate::ws::relay_websocket;
+use crate::ws::{broker_ws_config, relay_websocket};
 
 const MAX_CONNECT_HEADER_BYTES: usize = 16 * 1024;
 const CONNECT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,11 +67,16 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_CONNECTIONS: usize = 512;
 const DEFAULT_MAX_DECRYPTED_CONNECTIONS: usize = 256;
-const MAX_JSON_REDACT_BYTES: usize = 16 * 1024 * 1024;
-const RUSTLS_BUFFER_LIMIT_BYTES: usize = 32 * 1024;
+const MAX_JSON_REDACT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_JSON_REDACTIONS: usize = 4;
+const MAX_INSPECT_REQ_BODY_BYTES: usize = 256 * 1024;
+const MAX_DYNAMIC_SCRUB_FORMS: usize = 128;
+const RUSTLS_BUFFER_LIMIT_BYTES: usize = 16 * 1024;
+const H1_MAX_BUF_SIZE: usize = 64 * 1024;
 const H2_INITIAL_STREAM_WINDOW: u32 = 64 * 1024;
 const H2_INITIAL_CONN_WINDOW: u32 = 128 * 1024;
 const H2_MAX_CONCURRENT_STREAMS: u32 = 64;
+const BOUND_HTTPS_PORT: u16 = 443;
 
 #[derive(Debug, Error)]
 pub enum HttpBrokerError {
@@ -110,9 +116,9 @@ impl std::fmt::Debug for ChainedUpstreamProxy {
     }
 }
 
-/// Optional deterministic dial override used exclusively by tests to route
-/// bound hostnames to in-process fake-TLS upstreams without touching DNS or the
-/// public internet.
+/// Optional deterministic dial override compiled ONLY under tests / `test-hooks`
+/// to route bound hostnames to in-process fake-TLS upstreams.
+#[cfg(any(test, feature = "test-hooks"))]
 pub type UpstreamDialOverride =
     Arc<dyn Fn(&str, u16) -> Option<SocketAddr> + Send + Sync + 'static>;
 
@@ -129,6 +135,7 @@ pub struct HttpBrokerConfig {
     pub decoder_budget: Arc<DecoderBudget>,
     pub chained_proxy: Option<ChainedUpstreamProxy>,
     /// Test-only dial override mapping `(host, port) -> SocketAddr`.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub upstream_dial_override: Option<UpstreamDialOverride>,
 }
 
@@ -142,6 +149,7 @@ impl Default for HttpBrokerConfig {
             decode_caps: DecodeCaps::default(),
             decoder_budget: Arc::new(DecoderBudget::default()),
             chained_proxy: None,
+            #[cfg(any(test, feature = "test-hooks"))]
             upstream_dial_override: None,
         }
     }
@@ -186,12 +194,14 @@ struct ActiveSession {
     ca: Arc<SessionCa>,
     bindings: Arc<Vec<ActiveHttpBinding>>,
     scrubber: RwLock<Arc<ResponseScrubber>>,
+    dynamic_forms_added: AtomicUsize,
     fingerprints: Arc<FingerprintTable>,
     log: Arc<SessionLog>,
     upstream_tls_h2: HashMap<String, Arc<rustls::ClientConfig>>,
     upstream_tls_h1: HashMap<String, Arc<rustls::ClientConfig>>,
     default_upstream_tls_h2: Arc<rustls::ClientConfig>,
     default_upstream_tls_h1: Arc<rustls::ClientConfig>,
+    redact_fields_by_host: HashMap<String, Arc<Vec<String>>>,
     revoked: AtomicBool,
     revoke_tx: watch::Sender<bool>,
     next_task_id: AtomicU64,
@@ -214,6 +224,14 @@ impl ActiveSession {
         self.bindings
             .iter()
             .any(|b| binding_matches_host(&b.binding, host))
+    }
+
+    fn env_keys_for_host(&self, host: &str) -> Vec<String> {
+        self.bindings
+            .iter()
+            .filter(|b| binding_matches_host(&b.binding, host))
+            .map(|b| b.env_key.clone())
+            .collect()
     }
 
     fn upstream_tls_for_host(&self, host: &str, h2: bool) -> Arc<rustls::ClientConfig> {
@@ -241,10 +259,14 @@ impl ActiveSession {
         }
     }
 
-    fn redact_fields_for_host(&self, host: &str) -> Vec<String> {
+    fn redact_fields_for_host(&self, host: &str) -> Option<Arc<Vec<String>>> {
+        let norm = normalize_host(host);
+        if let Some(cached) = self.redact_fields_by_host.get(&norm) {
+            return (!cached.is_empty()).then(|| Arc::clone(cached));
+        }
         let mut fields = Vec::new();
         for active in self.bindings.iter() {
-            if !binding_matches_host(&active.binding, host) {
+            if !binding_matches_host(&active.binding, &norm) {
                 continue;
             }
             for f in effective_redact_fields(
@@ -256,16 +278,41 @@ impl ActiveSession {
                 }
             }
         }
-        fields
+        (!fields.is_empty()).then(|| Arc::new(fields))
     }
 
-    fn add_extra_scrub_forms(&self, extra: &[Zeroizing<Vec<u8>>]) {
+    /// Adds dynamic Basic-auth scrub forms only when not already present,
+    /// enforcing a hard per-session cap so random usernames cannot grow the
+    /// automaton without bound.
+    fn try_add_extra_scrub_forms(&self, extra: &[Zeroizing<Vec<u8>>]) -> Result<(), ()> {
         if extra.is_empty() {
-            return;
+            return Ok(());
+        }
+        // Fast read-lock check: zero write lock / rebuild when all forms already exist.
+        {
+            let guard = self.scrubber.read();
+            if extra.iter().all(|f| guard.contains_form(f.as_slice())) {
+                return Ok(());
+            }
         }
         let mut guard = self.scrubber.write();
-        let next = Arc::new(guard.with_extra_forms(extra));
+        let novel: Vec<Zeroizing<Vec<u8>>> = extra
+            .iter()
+            .filter(|f| !guard.contains_form(f.as_slice()))
+            .cloned()
+            .collect();
+        if novel.is_empty() {
+            return Ok(());
+        }
+        let current_dyn = self.dynamic_forms_added.load(Ordering::Acquire);
+        if current_dyn.saturating_add(novel.len()) > MAX_DYNAMIC_SCRUB_FORMS {
+            return Err(());
+        }
+        self.dynamic_forms_added
+            .fetch_add(novel.len(), Ordering::AcqRel);
+        let next = Arc::new(guard.with_extra_forms(&novel));
         *guard = next;
+        Ok(())
     }
 
     fn current_scrubber(&self) -> Arc<ResponseScrubber> {
@@ -313,12 +360,47 @@ impl Drop for SessionTaskGuard {
     }
 }
 
+/// Spawns a session-tracked Tokio task using a deadlock-free oneshot handoff
+/// for `SessionTaskGuard` so `revoke_and_drain()` aborts and drains it cleanly
+/// and an inline future drop during runtime shutdown cannot self-deadlock.
+fn spawn_tracked_session_task<F>(session: &Arc<ActiveSession>, fut: F) -> bool
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if session.is_revoked() {
+        return false;
+    }
+    let task_id = session.next_task_id.fetch_add(1, Ordering::Relaxed);
+    let (guard_tx, guard_rx) = tokio::sync::oneshot::channel::<SessionTaskGuard>();
+    let handle = tokio::spawn(async move {
+        let Ok(_guard) = guard_rx.await else {
+            return;
+        };
+        fut.await;
+    });
+    let guard = {
+        let mut tasks = session.active_tasks.lock();
+        if session.is_revoked() {
+            handle.abort();
+            return false;
+        }
+        if handle.is_finished() {
+            return false;
+        }
+        tasks.insert(task_id, handle.abort_handle());
+        SessionTaskGuard::enter(session, task_id)
+    };
+    let _ = guard_tx.send(guard);
+    true
+}
+
 struct ServerShared {
     listen_addr: SocketAddr,
     config: HttpBrokerConfig,
     sessions: RwLock<HashMap<String, Arc<ActiveSession>>>,
     conn_semaphore: Arc<Semaphore>,
     decrypted_semaphore: Arc<Semaphore>,
+    json_redact_semaphore: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -337,7 +419,6 @@ impl ServerShared {
         }
         let sessions = self.sessions.read();
         let mut matched: Option<Arc<ActiveSession>> = None;
-        // Scan all sessions in constant time per token without short-circuiting.
         for sess in sessions.values() {
             if !sess.is_revoked() && sess.matches_token(token.as_bytes()) {
                 matched = Some(Arc::clone(sess));
@@ -355,7 +436,7 @@ pub struct HttpBrokerServer {
 
 impl HttpBrokerServer {
     /// Starts the shared loopback listener in the broker port block (`23552..=23615`)
-    /// or on `config.bind_port`.
+    /// or on `config.bind_port`, with no address-reuse options.
     pub async fn start(config: HttpBrokerConfig) -> Result<Self, HttpBrokerError> {
         let (listener, listen_addr) = bind_loopback_listener(config.bind_port)?;
         if let Some(chain) = &config.chained_proxy {
@@ -367,6 +448,7 @@ impl HttpBrokerServer {
             listen_addr,
             conn_semaphore: Arc::new(Semaphore::new(config.max_connections.max(1))),
             decrypted_semaphore: Arc::new(Semaphore::new(config.max_decrypted_connections.max(1))),
+            json_redact_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_JSON_REDACTIONS)),
             config,
             sessions: RwLock::new(HashMap::new()),
             shutdown_tx,
@@ -385,146 +467,32 @@ impl HttpBrokerServer {
         self.shared.listen_addr
     }
 
+    /// Async wrapper around `add_session` that offloads blocking OS trust-store
+    /// loads (`SystemTrustedCerts`) to Tokio's blocking pool so worker threads
+    /// never stall.
+    pub async fn add_session_async(
+        &self,
+        spec: HttpSessionSpec,
+    ) -> Result<HttpSessionInfo, HttpBrokerError> {
+        let needs_blocking = spec.bindings.iter().any(|g| {
+            matches!(
+                g.binding.upstream_trust,
+                HttpUpstreamTrust::SystemTrustedCerts {}
+            )
+        });
+        if !needs_blocking {
+            return self.add_session(spec);
+        }
+        let shared = Arc::clone(&self.shared);
+        tokio::task::spawn_blocking(move || add_session_impl(&shared, spec))
+            .await
+            .map_err(|e| HttpBrokerError::BindFailed(format!("session open task failed: {e}")))?
+    }
+
     /// Registers a new brokered HTTPS session and returns its proxy URL, root CA
     /// PEM, portable CA material, and per-key stand-in map.
     pub fn add_session(&self, spec: HttpSessionSpec) -> Result<HttpSessionInfo, HttpBrokerError> {
-        if self.shared.sessions.read().contains_key(&spec.session_id) {
-            return Err(HttpBrokerError::DuplicateSession(spec.session_id));
-        }
-
-        let mut active_bindings = Vec::with_capacity(spec.bindings.len());
-        let mut all_hosts = Vec::new();
-        let mut all_scrub_forms: Vec<Zeroizing<Vec<u8>>> = Vec::new();
-        let mut standins = HashMap::with_capacity(spec.bindings.len());
-        let mut upstream_tls_h2 = HashMap::new();
-        let mut upstream_tls_h1 = HashMap::new();
-
-        for grant in spec.bindings {
-            grant
-                .binding
-                .validate()
-                .map_err(|e| HttpBrokerError::InvalidBinding {
-                    env_key: grant.env_key.clone(),
-                    reason: e.to_string(),
-                })?;
-
-            // Enforce admin-class shape check even if caller forgot `is_admin_class`.
-            if is_admin_class_secret_shape(&grant.real_secret)
-                && !matches!(
-                    grant.binding.path_policy,
-                    lpm_env_companion::brokered::HttpPathPolicy::AllowList { .. }
-                )
-            {
-                return Err(HttpBrokerError::InvalidBinding {
-                    env_key: grant.env_key,
-                    reason:
-                        "admin-class credential shape requires an explicit allow-list path policy"
-                            .to_owned(),
-                });
-            }
-
-            let standin = match grant.standin {
-                Some(s) if !s.is_empty() => s,
-                _ => generate_placeholder(&grant.binding.placeholder, &grant.real_secret)?,
-            };
-
-            let basic_users: Vec<String> = grant
-                .binding
-                .placements
-                .iter()
-                .filter_map(|p| match p {
-                    HttpPlacement::BasicPassword { username: Some(u) } => Some(u.clone()),
-                    _ => None,
-                })
-                .collect();
-            let has_basic_user = grant
-                .binding
-                .placements
-                .iter()
-                .any(|p| matches!(p, HttpPlacement::BasicUsername {}));
-
-            let forms =
-                InjectedForms::from_secret(&grant.real_secret, &basic_users, has_basic_user);
-            all_scrub_forms.extend(forms.forms().iter().cloned());
-
-            let cfg_h2 =
-                build_upstream_client_config(&grant.binding.upstream_trust, &[b"h2", b"http/1.1"])?;
-            let cfg_h1 =
-                build_upstream_client_config(&grant.binding.upstream_trust, &[b"http/1.1"])?;
-            for h in &grant.binding.hosts {
-                let norm = normalize_host(h);
-                upstream_tls_h2.insert(norm.clone(), Arc::clone(&cfg_h2));
-                upstream_tls_h1.insert(norm, Arc::clone(&cfg_h1));
-                all_hosts.push(h.clone());
-            }
-
-            standins.insert(grant.env_key.clone(), standin.clone());
-            active_bindings.push(ActiveHttpBinding {
-                env_key: grant.env_key,
-                binding: grant.binding,
-                standin,
-                real_secret: grant.real_secret,
-            });
-        }
-
-        let ca = match spec.ca_material {
-            Some(mat) => Arc::new(SessionCa::from_material(mat)?),
-            None => Arc::new(SessionCa::generate(&all_hosts, spec.lifetime)?),
-        };
-
-        let proxy_token = spec.proxy_token.unwrap_or_else(generate_256bit_hex_token);
-        let proxy_url = Zeroizing::new(format!(
-            "http://lpm:{}@127.0.0.1:{}",
-            proxy_token.as_str(),
-            self.shared.listen_addr.port()
-        ));
-
-        let default_upstream_tls_h2 = build_upstream_client_config(
-            &HttpUpstreamTrust::BundledRoots {},
-            &[b"h2", b"http/1.1"],
-        )?;
-        let default_upstream_tls_h1 =
-            build_upstream_client_config(&HttpUpstreamTrust::BundledRoots {}, &[b"http/1.1"])?;
-
-        let (revoke_tx, _) = watch::channel(false);
-        let root_cert_pem = ca.root_cert_pem().to_owned();
-        let ca_material = ca.material().clone();
-
-        let session = Arc::new(ActiveSession {
-            proxy_token: proxy_token.clone(),
-            ca,
-            bindings: Arc::new(active_bindings),
-            scrubber: RwLock::new(Arc::new(ResponseScrubber::new(all_scrub_forms))),
-            fingerprints: Arc::new(FingerprintTable::new()),
-            log: Arc::new(SessionLog::new()),
-            upstream_tls_h2,
-            upstream_tls_h1,
-            default_upstream_tls_h2,
-            default_upstream_tls_h1,
-            revoked: AtomicBool::new(false),
-            revoke_tx,
-            next_task_id: AtomicU64::new(1),
-            active_tasks: Mutex::new(HashMap::new()),
-            active_count: AtomicU64::new(0),
-            drained: Notify::new(),
-        });
-
-        {
-            let mut map = self.shared.sessions.write();
-            if map.contains_key(&spec.session_id) {
-                return Err(HttpBrokerError::DuplicateSession(spec.session_id));
-            }
-            map.insert(spec.session_id.clone(), session);
-        }
-
-        Ok(HttpSessionInfo {
-            session_id: spec.session_id,
-            proxy_url,
-            proxy_token,
-            root_cert_pem,
-            ca_material,
-            standins,
-        })
+        add_session_impl(&self.shared, spec)
     }
 
     /// Returns a snapshot of the session's structured log, observed hosts, and
@@ -578,6 +546,221 @@ impl Drop for HttpBrokerServer {
     }
 }
 
+fn add_session_impl(
+    shared: &ServerShared,
+    spec: HttpSessionSpec,
+) -> Result<HttpSessionInfo, HttpBrokerError> {
+    if shared.sessions.read().contains_key(&spec.session_id) {
+        return Err(HttpBrokerError::DuplicateSession(spec.session_id));
+    }
+
+    let mut active_bindings = Vec::with_capacity(spec.bindings.len());
+    let mut all_hosts = Vec::new();
+    let mut all_scrub_forms: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+    let mut standins = HashMap::with_capacity(spec.bindings.len());
+    let mut upstream_tls_h2 = HashMap::new();
+    let mut upstream_tls_h1 = HashMap::new();
+
+    // Deduplicate upstream TLS configs within this session so 10 bindings sharing
+    // BundledRoots, SystemTrustedCerts, or an identical CustomCa load roots ONCE.
+    let (default_upstream_tls_h2, default_upstream_tls_h1) =
+        build_upstream_client_config_pair(&HttpUpstreamTrust::BundledRoots {})?;
+    let mut cached_system_tls: Option<(Arc<rustls::ClientConfig>, Arc<rustls::ClientConfig>)> =
+        None;
+    let mut cached_custom_tls: HashMap<
+        String,
+        (Arc<rustls::ClientConfig>, Arc<rustls::ClientConfig>),
+    > = HashMap::new();
+
+    for grant in spec.bindings {
+        grant
+            .binding
+            .validate()
+            .map_err(|e| HttpBrokerError::InvalidBinding {
+                env_key: grant.env_key.clone(),
+                reason: e.to_string(),
+            })?;
+
+        if is_admin_class_secret_shape(&grant.real_secret)
+            && !matches!(
+                grant.binding.path_policy,
+                lpm_env_companion::brokered::HttpPathPolicy::AllowList { .. }
+            )
+        {
+            return Err(HttpBrokerError::InvalidBinding {
+                env_key: grant.env_key,
+                reason: "admin-class credential shape requires an explicit allow-list path policy"
+                    .to_owned(),
+            });
+        }
+
+        let standin = match grant.standin {
+            Some(s) => {
+                if s.is_empty()
+                    || s.as_bytes() == grant.real_secret.as_slice()
+                    || s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                {
+                    return Err(HttpBrokerError::InvalidBinding {
+                        env_key: grant.env_key,
+                        reason: "supplied stand-in is empty, contains control bytes, or equals the real secret"
+                            .to_owned(),
+                    });
+                }
+                s
+            }
+            None => generate_placeholder(&grant.binding.placeholder, &grant.real_secret)?,
+        };
+
+        let basic_users: Vec<String> = grant
+            .binding
+            .placements
+            .iter()
+            .filter_map(|p| match p {
+                HttpPlacement::BasicPassword { username: Some(u) } => Some(u.clone()),
+                _ => None,
+            })
+            .collect();
+        let has_basic_user = grant
+            .binding
+            .placements
+            .iter()
+            .any(|p| matches!(p, HttpPlacement::BasicUsername {}));
+
+        let forms = InjectedForms::from_secret(&grant.real_secret, &basic_users, has_basic_user);
+        all_scrub_forms.extend(forms.forms().iter().cloned());
+
+        let (cfg_h2, cfg_h1) = match &grant.binding.upstream_trust {
+            HttpUpstreamTrust::BundledRoots {} => (
+                Arc::clone(&default_upstream_tls_h2),
+                Arc::clone(&default_upstream_tls_h1),
+            ),
+            HttpUpstreamTrust::SystemTrustedCerts {} => {
+                if let Some((ref h2, ref h1)) = cached_system_tls {
+                    (Arc::clone(h2), Arc::clone(h1))
+                } else {
+                    let pair = build_upstream_client_config_pair(
+                        &HttpUpstreamTrust::SystemTrustedCerts {},
+                    )?;
+                    cached_system_tls = Some((Arc::clone(&pair.0), Arc::clone(&pair.1)));
+                    pair
+                }
+            }
+            HttpUpstreamTrust::CustomCa { ca_pem } => {
+                if let Some((h2, h1)) = cached_custom_tls.get(ca_pem) {
+                    (Arc::clone(h2), Arc::clone(h1))
+                } else {
+                    let pair = build_upstream_client_config_pair(&grant.binding.upstream_trust)?;
+                    cached_custom_tls
+                        .insert(ca_pem.clone(), (Arc::clone(&pair.0), Arc::clone(&pair.1)));
+                    pair
+                }
+            }
+        };
+
+        for h in &grant.binding.hosts {
+            let norm = normalize_host(h);
+            upstream_tls_h2.insert(norm.clone(), Arc::clone(&cfg_h2));
+            upstream_tls_h1.insert(norm, Arc::clone(&cfg_h1));
+            all_hosts.push(h.clone());
+        }
+
+        standins.insert(grant.env_key.clone(), standin.clone());
+        active_bindings.push(ActiveHttpBinding {
+            env_key: grant.env_key,
+            binding: grant.binding,
+            standin,
+            real_secret: grant.real_secret,
+        });
+    }
+
+    let ca = match spec.ca_material {
+        Some(mat) => {
+            let restored = SessionCa::from_material(mat)?;
+            if !restored.covers_hosts(&all_hosts) {
+                return Err(HttpBrokerError::Ca(CaError::InvalidHost(
+                    "restored session CA permitted hosts do not cover all session bindings"
+                        .to_owned(),
+                )));
+            }
+            Arc::new(restored)
+        }
+        None => Arc::new(SessionCa::generate(&all_hosts, spec.lifetime)?),
+    };
+
+    // Pre-compute effective response JSON redaction field lists per bound exact host.
+    let mut redact_fields_by_host: HashMap<String, Arc<Vec<String>>> = HashMap::new();
+    for host in &all_hosts {
+        let norm = normalize_host(host);
+        if norm.starts_with("*.") {
+            continue;
+        }
+        let mut fields = Vec::new();
+        for active in &active_bindings {
+            if !binding_matches_host(&active.binding, &norm) {
+                continue;
+            }
+            for f in effective_redact_fields(
+                active.binding.preset_id.as_deref(),
+                &active.binding.redact_response_fields,
+            ) {
+                if !fields.iter().any(|existing| existing == &f) {
+                    fields.push(f);
+                }
+            }
+        }
+        redact_fields_by_host.insert(norm, Arc::new(fields));
+    }
+
+    let proxy_token = spec.proxy_token.unwrap_or_else(generate_256bit_hex_token);
+    let proxy_url = Zeroizing::new(format!(
+        "http://lpm:{}@127.0.0.1:{}",
+        proxy_token.as_str(),
+        shared.listen_addr.port()
+    ));
+
+    let (revoke_tx, _) = watch::channel(false);
+    let root_cert_pem = ca.root_cert_pem().to_owned();
+    let ca_material = ca.material().clone();
+
+    let session = Arc::new(ActiveSession {
+        proxy_token: proxy_token.clone(),
+        ca,
+        bindings: Arc::new(active_bindings),
+        scrubber: RwLock::new(Arc::new(ResponseScrubber::new(all_scrub_forms))),
+        dynamic_forms_added: AtomicUsize::new(0),
+        fingerprints: Arc::new(FingerprintTable::new()),
+        log: Arc::new(SessionLog::new()),
+        upstream_tls_h2,
+        upstream_tls_h1,
+        default_upstream_tls_h2,
+        default_upstream_tls_h1,
+        redact_fields_by_host,
+        revoked: AtomicBool::new(false),
+        revoke_tx,
+        next_task_id: AtomicU64::new(1),
+        active_tasks: Mutex::new(HashMap::new()),
+        active_count: AtomicU64::new(0),
+        drained: Notify::new(),
+    });
+
+    {
+        let mut map = shared.sessions.write();
+        if map.contains_key(&spec.session_id) {
+            return Err(HttpBrokerError::DuplicateSession(spec.session_id));
+        }
+        map.insert(spec.session_id.clone(), session);
+    }
+
+    Ok(HttpSessionInfo {
+        session_id: spec.session_id,
+        proxy_url,
+        proxy_token,
+        root_cert_pem,
+        ca_material,
+        standins,
+    })
+}
+
 fn generate_256bit_hex_token() -> Zeroizing<String> {
     let mut bytes = Zeroizing::new([0u8; 32]);
     rand::rng().fill(bytes.as_mut());
@@ -611,8 +794,9 @@ fn bind_loopback_listener(
 }
 
 fn bind_single_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
+    // Bind loopback strictly without address-reuse options (`SO_REUSEADDR` / `SO_REUSEPORT`)
+    // so Windows port-block scanning cannot collide or permit same-host hijacking.
     let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     socket.listen(1024)?;
@@ -644,15 +828,18 @@ async fn accept_loop(
                 let _ = stream.set_nodelay(true);
                 let srv = Arc::clone(&shared);
                 tokio::spawn(async move {
-                    let _conn_permit = conn_permit;
-                    handle_client_tcp(stream, srv).await;
+                    handle_client_tcp(stream, conn_permit, srv).await;
                 });
             }
         }
     }
 }
 
-async fn handle_client_tcp(mut stream: TcpStream, shared: Arc<ServerShared>) {
+async fn handle_client_tcp(
+    mut stream: TcpStream,
+    conn_permit: OwnedSemaphorePermit,
+    shared: Arc<ServerShared>,
+) {
     let mut buf = Vec::with_capacity(1024);
     let header_end = match timeout(
         CONNECT_HEADER_TIMEOUT,
@@ -728,9 +915,22 @@ async fn handle_client_tcp(mut stream: TcpStream, shared: Arc<ServerShared>) {
         return;
     }
 
+    // Enforce exact port (443) for bound HTTPS API hosts so an unrelated service
+    // on another port of the same hostname can never receive brokered credentials.
+    if session.is_bound_host(&target_host) && target_port != BOUND_HTTPS_PORT {
+        let _ = write_raw_status(
+            &mut stream,
+            403,
+            "Forbidden",
+            &[],
+            "CONNECT to bound HTTPS host requires port 443",
+        )
+        .await;
+        return;
+    }
+
     session.log.record_observed_host(&target_host);
 
-    // Spawn tracked session task using deadlock-free oneshot guard handoff.
     if session.is_revoked() {
         let _ = write_raw_status(
             &mut stream,
@@ -743,16 +943,14 @@ async fn handle_client_tcp(mut stream: TcpStream, shared: Arc<ServerShared>) {
         return;
     }
 
-    let task_id = session.next_task_id.fetch_add(1, Ordering::Relaxed);
-    let (guard_tx, guard_rx) = tokio::sync::oneshot::channel::<SessionTaskGuard>();
+    // Transfer `conn_permit` into the tracked session task so `max_connections`
+    // holds for the full lifetime of the tunnel / decrypted connection / WebSocket.
     let task_session = Arc::clone(&session);
     let task_shared = Arc::clone(&shared);
-    let handle = tokio::spawn(async move {
-        let Ok(_guard) = guard_rx.await else {
-            return;
-        };
+    spawn_tracked_session_task(&session, async move {
         handle_authenticated_connect(
             stream,
+            conn_permit,
             leftover,
             target_host,
             target_port,
@@ -761,23 +959,11 @@ async fn handle_client_tcp(mut stream: TcpStream, shared: Arc<ServerShared>) {
         )
         .await;
     });
-    let guard = {
-        let mut tasks = session.active_tasks.lock();
-        if session.is_revoked() {
-            handle.abort();
-            return;
-        }
-        if handle.is_finished() {
-            return;
-        }
-        tasks.insert(task_id, handle.abort_handle());
-        SessionTaskGuard::enter(&session, task_id)
-    };
-    let _ = guard_tx.send(guard);
 }
 
 async fn handle_authenticated_connect(
     mut client_stream: TcpStream,
+    conn_permit: OwnedSemaphorePermit,
     leftover: Vec<u8>,
     target_host: String,
     target_port: u16,
@@ -788,7 +974,7 @@ async fn handle_authenticated_connect(
     let revoke_rx = session.revoke_tx.subscribe();
 
     if !is_bound {
-        // Unbound host: dial upstream (or chained corporate proxy) BEFORE sending 200.
+        let _keep_conn_permit = conn_permit;
         let upstream =
             match dial_upstream_tcp(&target_host, target_port, &shared, Some(&mut client_stream))
                 .await
@@ -811,9 +997,10 @@ async fn handle_authenticated_connect(
             return;
         }
         let started = Instant::now();
-        let bytes = tunnel_bidirectional(
+        let bytes = tunnel_bidirectional_idle(
             PrefixedIo::new(leftover, client_stream),
             upstream,
+            shared.config.idle_timeout,
             revoke_rx,
         )
         .await;
@@ -830,9 +1017,8 @@ async fn handle_authenticated_connect(
         return;
     }
 
-    // Bound host: if a chained corporate proxy is configured, establish the
-    // upstream CONNECT tunnel BEFORE answering 200 so chain errors (407/403/502)
-    // are relayed cleanly per Appendix F.
+    // Dial any chained corporate proxy before answering 200 so upstream proxy
+    // errors (e.g. 407/403/502) are relayed verbatim.
     let pre_dialed_chain: Option<TcpStream> = if shared.config.chained_proxy.is_some() {
         match dial_upstream_tcp(&target_host, target_port, &shared, Some(&mut client_stream)).await
         {
@@ -854,7 +1040,7 @@ async fn handle_authenticated_connect(
         None
     };
 
-    let Ok(_dec_permit) = Arc::clone(&shared.decrypted_semaphore).try_acquire_owned() else {
+    let Ok(dec_permit) = Arc::clone(&shared.decrypted_semaphore).try_acquire_owned() else {
         let _ = write_raw_status(
             &mut client_stream,
             503,
@@ -878,16 +1064,17 @@ async fn handle_authenticated_connect(
         };
 
     let Some(ch) = parsed_ch else {
-        // Non-TLS traffic on a bound host is closed safely.
         return;
     };
 
-    // Check fingerprint passthrough table.
+    // Fingerprint passthrough check.
     let now = Instant::now();
     if session
         .fingerprints
         .should_passthrough(&target_host, ch.fingerprint, now)
     {
+        drop(dec_permit);
+        let _keep_conn_permit = conn_permit;
         let upstream = match pre_dialed_chain {
             Some(s) => s,
             None => match dial_upstream_tcp(&target_host, target_port, &shared, None).await {
@@ -896,9 +1083,10 @@ async fn handle_authenticated_connect(
             },
         };
         let started = Instant::now();
-        let bytes = tunnel_bidirectional(
+        let bytes = tunnel_bidirectional_idle(
             PrefixedIo::new(peeked_bytes, client_stream),
             upstream,
+            shared.config.idle_timeout,
             revoke_rx,
         )
         .await;
@@ -915,20 +1103,17 @@ async fn handle_authenticated_connect(
         return;
     }
 
-    // Enforce exact SNI == CONNECT host before TLS accept.
-    if let Some(ref sni) = ch.sni
-        && normalize_host(sni) != normalize_host(&target_host)
-    {
+    // Enforce exact SNI == CONNECT host strictly BEFORE TLS accept so missing or
+    // mismatched SNI closes immediately without being misclassified as CA rejection.
+    let Some(ref sni) = ch.sni else {
+        return;
+    };
+    if normalize_host(sni) != normalize_host(&target_host) {
         return;
     }
 
-    let alpn: &[&[u8]] = if ch.alpn.iter().any(|p| p == b"h2") {
-        &[b"h2", b"http/1.1"]
-    } else {
-        &[b"http/1.1"]
-    };
-
-    let Ok(server_cfg) = session.ca.server_config_for_host(&target_host, alpn) else {
+    let allow_h2 = ch.alpn.iter().any(|p| p == b"h2");
+    let Ok(server_cfg) = session.ca.server_config_for_host(&target_host, allow_h2) else {
         return;
     };
     let acceptor = TlsAcceptor::from(server_cfg);
@@ -948,6 +1133,7 @@ async fn handle_authenticated_connect(
                     .log
                     .record_passthrough_failure(PassthroughFailureEvent {
                         host: target_host.clone(),
+                        affected_keys: session.env_keys_for_host(&target_host),
                         fingerprint_hex: ch.fingerprint.to_hex(),
                         reason: format!("TLS handshake rejected session CA: {err}"),
                     });
@@ -957,7 +1143,6 @@ async fn handle_authenticated_connect(
         Err(_) => return,
     };
 
-    // Tune rustls buffer limit to keep per-connection memory within <= 96 KiB budget.
     tls_stream
         .get_mut()
         .1
@@ -965,8 +1150,8 @@ async fn handle_authenticated_connect(
 
     let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
 
-    // Wait for first decrypted byte before marking fingerprint known-good!
-    // If client closes without data within 2 s, record CA-rejection failure (Appendix F).
+    // Wait for the first decrypted byte before promoting this fingerprint to
+    // known-good. A close without application data within 2 s counts as CA rejection.
     let handshake_done_at = Instant::now();
     let mut first_buf = [0u8; 1];
     let mut first_revoke = revoke_rx.clone();
@@ -988,6 +1173,7 @@ async fn handle_authenticated_connect(
                         .log
                         .record_passthrough_failure(PassthroughFailureEvent {
                             host: target_host.clone(),
+                            affected_keys: session.env_keys_for_host(&target_host),
                             fingerprint_hex: ch.fingerprint.to_hex(),
                             reason: "client closed TLS connection before sending application data"
                                 .to_owned(),
@@ -996,11 +1182,10 @@ async fn handle_authenticated_connect(
             }
             return;
         }
-        Err(_) => return, // idle timeout
+        Err(_) => return,
         Ok(Ok(n)) => first_buf[..n].to_vec(),
     };
 
-    // Decrypted request bytes arrived -> mark fingerprint permanently known-good for this session!
     session.fingerprints.mark_known_good(ch.fingerprint);
 
     let tracked_io = TokioIo::new(PrefixedIo::new(first_bytes, tls_stream));
@@ -1011,9 +1196,12 @@ async fn handle_authenticated_connect(
         session: Arc::clone(&session),
         shared: Arc::clone(&shared),
         pre_dialed_chain: tokio::sync::Mutex::new(pre_dialed_chain),
-        upstream_h2: tokio::sync::Mutex::new(None),
-        upstream_h1: tokio::sync::Mutex::new(None),
+        h2_dial_lock: tokio::sync::Mutex::new(()),
+        upstream_h2: Mutex::new(None),
+        upstream_h1: Mutex::new(None),
+        in_flight: AtomicUsize::new(0),
         last_activity: Mutex::new(Instant::now()),
+        permits: Mutex::new(Some((conn_permit, dec_permit))),
     });
 
     let idle_timeout = shared.config.idle_timeout;
@@ -1035,10 +1223,7 @@ async fn handle_authenticated_connect(
         );
         tokio::pin!(conn);
         loop {
-            let sleep_until = {
-                let last = *conn_ctx.last_activity.lock();
-                last + idle_timeout
-            };
+            let sleep_until = next_idle_deadline(&conn_ctx, idle_timeout);
             tokio::select! {
                 biased;
                 _ = wait_revoked(&mut conn_revoke) => {
@@ -1046,7 +1231,10 @@ async fn handle_authenticated_connect(
                     break;
                 }
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(sleep_until)) => {
-                    if conn_ctx.last_activity.lock().elapsed() >= idle_timeout {
+                    // Never expire while any request/stream is still in flight.
+                    if conn_ctx.in_flight.load(Ordering::Acquire) == 0
+                        && conn_ctx.last_activity.lock().elapsed() >= idle_timeout
+                    {
                         break;
                     }
                 }
@@ -1055,7 +1243,7 @@ async fn handle_authenticated_connect(
         }
     } else {
         let mut builder = hyper::server::conn::http1::Builder::new();
-        builder.keep_alive(true);
+        builder.keep_alive(true).max_buf_size(H1_MAX_BUF_SIZE);
         let svc_ctx = Arc::clone(&conn_ctx);
         let conn = builder
             .serve_connection(
@@ -1068,10 +1256,7 @@ async fn handle_authenticated_connect(
             .with_upgrades();
         tokio::pin!(conn);
         loop {
-            let sleep_until = {
-                let last = *conn_ctx.last_activity.lock();
-                last + idle_timeout
-            };
+            let sleep_until = next_idle_deadline(&conn_ctx, idle_timeout);
             tokio::select! {
                 biased;
                 _ = wait_revoked(&mut conn_revoke) => {
@@ -1079,13 +1264,26 @@ async fn handle_authenticated_connect(
                     break;
                 }
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(sleep_until)) => {
-                    if conn_ctx.last_activity.lock().elapsed() >= idle_timeout {
+                    if conn_ctx.in_flight.load(Ordering::Acquire) == 0
+                        && conn_ctx.last_activity.lock().elapsed() >= idle_timeout
+                    {
                         break;
                     }
                 }
                 _ = &mut conn => break,
             }
         }
+    }
+}
+
+fn next_idle_deadline(ctx: &BoundConnectionContext, idle_timeout: Duration) -> Instant {
+    if ctx.in_flight.load(Ordering::Acquire) > 0 {
+        Instant::now() + idle_timeout
+    } else {
+        let last = *ctx.last_activity.lock();
+        let target = last + idle_timeout;
+        let now = Instant::now();
+        if target > now { target } else { now }
     }
 }
 
@@ -1096,11 +1294,120 @@ struct BoundConnectionContext {
     session: Arc<ActiveSession>,
     shared: Arc<ServerShared>,
     pre_dialed_chain: tokio::sync::Mutex<Option<TcpStream>>,
-    /// Reusable H2 upstream sender (multiplexed) for keep-alive performance.
-    upstream_h2: tokio::sync::Mutex<Option<hyper::client::conn::http2::SendRequest<Incoming>>>,
-    /// Reusable H1 upstream sender for sequential keep-alive requests.
-    upstream_h1: tokio::sync::Mutex<Option<hyper::client::conn::http1::SendRequest<Incoming>>>,
+    h2_dial_lock: tokio::sync::Mutex<()>,
+    upstream_h2: Mutex<Option<hyper::client::conn::http2::SendRequest<UpstreamReqBody>>>,
+    upstream_h1: Mutex<Option<hyper::client::conn::http1::SendRequest<UpstreamReqBody>>>,
+    in_flight: AtomicUsize,
     last_activity: Mutex<Instant>,
+    /// Connection & decrypted-connection permits, transferred into WebSocket relay
+    /// tasks on upgrade so upgraded WebSockets stay counted against global caps.
+    permits: Mutex<Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>>,
+}
+
+struct InFlightGuard {
+    ctx: Arc<BoundConnectionContext>,
+}
+
+impl InFlightGuard {
+    fn enter(ctx: &Arc<BoundConnectionContext>) -> Self {
+        ctx.in_flight.fetch_add(1, Ordering::AcqRel);
+        *ctx.last_activity.lock() = Instant::now();
+        Self {
+            ctx: Arc::clone(ctx),
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        *self.ctx.last_activity.lock() = Instant::now();
+        self.ctx.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Request body forwarded to upstream after pre-checking the first 256 KiB for
+/// stand-in leakage and streaming any remaining bytes through a chunk scanner.
+enum UpstreamReqBody {
+    Empty,
+    Buffered(Option<Bytes>),
+    Streaming {
+        prefix: Option<Bytes>,
+        inner: Incoming,
+        tail: Vec<u8>,
+        max_standin_len: usize,
+        bindings: Arc<Vec<ActiveHttpBinding>>,
+        connect_host: String,
+        ctx: Arc<BoundConnectionContext>,
+    },
+}
+
+impl Body for UpstreamReqBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match &mut *self {
+            Self::Empty => Poll::Ready(None),
+            Self::Buffered(opt) => match opt.take() {
+                Some(b) if !b.is_empty() => Poll::Ready(Some(Ok(Frame::data(b)))),
+                _ => Poll::Ready(None),
+            },
+            Self::Streaming {
+                prefix,
+                inner,
+                tail,
+                max_standin_len,
+                bindings,
+                connect_host,
+                ctx,
+            } => {
+                if let Some(p) = prefix.take()
+                    && !p.is_empty()
+                {
+                    return Poll::Ready(Some(Ok(Frame::data(p))));
+                }
+                match Pin::new(inner).poll_frame(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(None) => Poll::Ready(None),
+                    Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(io::Error::other(e)))),
+                    Poll::Ready(Some(Ok(frame))) => {
+                        *ctx.last_activity.lock() = Instant::now();
+                        if let Some(data) = frame.data_ref()
+                            && !data.is_empty()
+                        {
+                            let mut check_buf = Vec::with_capacity(tail.len() + data.len());
+                            check_buf.extend_from_slice(tail);
+                            check_buf.extend_from_slice(data);
+                            if let Err(rej) =
+                                check_body_for_standins(&check_buf, connect_host, bindings)
+                            {
+                                return Poll::Ready(Some(Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    rej.code,
+                                ))));
+                            }
+                            let keep = max_standin_len.saturating_sub(1).min(check_buf.len());
+                            tail.clear();
+                            tail.extend_from_slice(&check_buf[check_buf.len() - keep..]);
+                        }
+                        Poll::Ready(Some(Ok(frame)))
+                    }
+                }
+            }
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Empty => SizeHint::with_exact(0),
+            Self::Buffered(Some(b)) => SizeHint::with_exact(b.len() as u64),
+            Self::Buffered(None) => SizeHint::with_exact(0),
+            Self::Streaming { .. } => SizeHint::default(),
+        }
+    }
 }
 
 type ProxyBody = http_body_util::combinators::BoxBody<Bytes, io::Error>;
@@ -1126,11 +1433,219 @@ fn json_error_response(status: StatusCode, code: &str, message: &str) -> Respons
         .expect("valid error response")
 }
 
+/// Inline streaming `http_body::Body` wrapper performing decoding, prefiltered
+/// scrubbing (zero-copy on clean identity chunks), trailer scrubbing, H1 sender
+/// return on EOF, in-flight accounting, and session logging without spawning a
+/// per-response task or `mpsc` channel.
+struct ScrubbedResponseBody {
+    initial_frames: VecDeque<Frame<Bytes>>,
+    up_body: Option<Incoming>,
+    decoder: Option<ResponseDecoder>,
+    stream_scrubber: StreamScrubber,
+    scrubber: Arc<ResponseScrubber>,
+    deferred_trailers: Option<HeaderMap>,
+    decode_buf: Vec<u8>,
+    total_bytes: u64,
+    finished: bool,
+    log_ctx: Option<ResponseLogCtx>,
+    _in_flight: InFlightGuard,
+    return_h1: Option<(
+        Arc<BoundConnectionContext>,
+        hyper::client::conn::http1::SendRequest<UpstreamReqBody>,
+    )>,
+    revoke_rx: watch::Receiver<bool>,
+}
+
+struct ResponseLogCtx {
+    ctx: Arc<BoundConnectionContext>,
+    binding_key: Option<String>,
+    method: String,
+    canonical_path: String,
+    status: u16,
+    started: Instant,
+    outcome: SessionOutcome,
+}
+
+impl ScrubbedResponseBody {
+    fn emit_log(&mut self) {
+        if let Some(info) = self.log_ctx.take() {
+            info.ctx.session.log.record_request(
+                info.binding_key,
+                &info.ctx.connect_host,
+                &info.method,
+                &info.canonical_path,
+                Some(info.status),
+                self.total_bytes,
+                info.started.elapsed().as_millis() as u64,
+                info.outcome,
+            );
+        }
+    }
+
+    fn return_h1_if_reusable(&mut self) {
+        if let Some((ctx, sender)) = self.return_h1.take()
+            && !sender.is_closed()
+        {
+            *ctx.upstream_h1.lock() = Some(sender);
+        }
+    }
+}
+
+impl Drop for ScrubbedResponseBody {
+    fn drop(&mut self) {
+        self.emit_log();
+    }
+}
+
+impl Body for ScrubbedResponseBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        // SAFETY: all fields are `Unpin` (`Incoming` is `Unpin` in hyper 1).
+        let this = self.get_mut();
+
+        if *this.revoke_rx.borrow() {
+            this.finished = true;
+            this.up_body = None;
+            this.return_h1 = None;
+            this.emit_log();
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "session revoked",
+            ))));
+        }
+
+        if let Some(frame) = this.initial_frames.pop_front() {
+            if let Some(d) = frame.data_ref() {
+                this.total_bytes = this.total_bytes.saturating_add(d.len() as u64);
+            }
+            return Poll::Ready(Some(Ok(frame)));
+        }
+
+        if this.finished {
+            if let Some(tr) = this.deferred_trailers.take() {
+                return Poll::Ready(Some(Ok(Frame::trailers(tr))));
+            }
+            return Poll::Ready(None);
+        }
+
+        loop {
+            let Some(ref mut up_body) = this.up_body else {
+                this.finished = true;
+                break;
+            };
+            match Pin::new(up_body).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Err(e))) => {
+                    this.finished = true;
+                    this.up_body = None;
+                    this.return_h1 = None;
+                    this.emit_log();
+                    return Poll::Ready(Some(Err(io::Error::other(e))));
+                }
+                Poll::Ready(Some(Ok(frame))) => {
+                    *this._in_flight.ctx.last_activity.lock() = Instant::now();
+                    match frame.into_data() {
+                        Ok(data) => {
+                            if data.is_empty() {
+                                continue;
+                            }
+                            let is_identity = this
+                                .decoder
+                                .as_ref()
+                                .is_none_or(ResponseDecoder::is_identity);
+                            if is_identity {
+                                if let Some(out_bytes) = this.stream_scrubber.push_bytes(data) {
+                                    this.total_bytes =
+                                        this.total_bytes.saturating_add(out_bytes.len() as u64);
+                                    return Poll::Ready(Some(Ok(Frame::data(out_bytes))));
+                                }
+                                continue;
+                            }
+                            this.decode_buf.clear();
+                            if let Some(ref mut dec) = this.decoder
+                                && let Err(e) = dec.push(&data, &mut this.decode_buf)
+                            {
+                                this.finished = true;
+                                this.up_body = None;
+                                this.return_h1 = None;
+                                this.emit_log();
+                                return Poll::Ready(Some(Err(io::Error::other(e.to_string()))));
+                            }
+                            if !this.decode_buf.is_empty() {
+                                let mut scrubbed = Vec::with_capacity(this.decode_buf.len());
+                                this.stream_scrubber.push(&this.decode_buf, &mut scrubbed);
+                                if this.decode_buf.capacity() > 64 * 1024 {
+                                    this.decode_buf.clear();
+                                    this.decode_buf.shrink_to(16 * 1024);
+                                }
+                                if !scrubbed.is_empty() {
+                                    this.total_bytes =
+                                        this.total_bytes.saturating_add(scrubbed.len() as u64);
+                                    return Poll::Ready(Some(Ok(Frame::data(Bytes::from(
+                                        scrubbed,
+                                    )))));
+                                }
+                            }
+                            continue;
+                        }
+                        Err(frame) => {
+                            if let Ok(mut tr) = frame.into_trailers() {
+                                this.scrubber.scrub_headers(&mut tr);
+                                this.deferred_trailers = Some(tr);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                Poll::Ready(None) => {
+                    this.up_body = None;
+                    this.finished = true;
+                    // Upstream body is completely drained; safe to return H1 keep-alive sender.
+                    this.return_h1_if_reusable();
+                    break;
+                }
+            }
+        }
+
+        // Flush remaining decoder tail and scrubber holdback before emitting trailers.
+        this.decode_buf.clear();
+        if let Some(dec) = this.decoder.take()
+            && let Err(e) = dec.finish(&mut this.decode_buf)
+        {
+            this.emit_log();
+            return Poll::Ready(Some(Err(io::Error::other(e.to_string()))));
+        }
+        let final_bytes = if !this.decode_buf.is_empty() {
+            let mut out = Vec::with_capacity(this.decode_buf.len());
+            this.stream_scrubber.push(&this.decode_buf, &mut out);
+            this.stream_scrubber.finish(&mut out);
+            (!out.is_empty()).then(|| Bytes::from(out))
+        } else {
+            this.stream_scrubber.finish_bytes()
+        };
+        this.emit_log();
+
+        if let Some(bytes) = final_bytes {
+            this.total_bytes = this.total_bytes.saturating_add(bytes.len() as u64);
+            return Poll::Ready(Some(Ok(Frame::data(bytes))));
+        }
+        if let Some(tr) = this.deferred_trailers.take() {
+            return Poll::Ready(Some(Ok(Frame::trailers(tr))));
+        }
+        Poll::Ready(None)
+    }
+}
+
 async fn handle_bound_http_request(
     req: Request<Incoming>,
     ctx: Arc<BoundConnectionContext>,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
-    *ctx.last_activity.lock() = Instant::now();
+    let in_flight = InFlightGuard::enter(&ctx);
     if ctx.session.is_revoked() {
         return Ok(json_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1144,8 +1659,6 @@ async fn handle_bound_http_request(
     let method = parts.method.clone();
     let is_ws_upgrade = !ctx.is_http2 && is_websocket_upgrade_request(&parts.headers);
 
-    // Validate authority, canonicalize/fold path, enforce placement/endpoint/path/minting/method-override,
-    // and substitute stand-ins in headers & query.
     let sub_outcome = match inspect_and_substitute_request(
         &method,
         &mut parts.uri,
@@ -1171,40 +1684,92 @@ async fn handle_bound_http_request(
             return Ok(json_error_response(rej.status, rej.code, &rej.message));
         }
     };
-    let req = Request::from_parts(parts, body);
+
+    if !sub_outcome.extra_scrub_forms.is_empty()
+        && ctx
+            .session
+            .try_add_extra_scrub_forms(&sub_outcome.extra_scrub_forms)
+            .is_err()
+    {
+        ctx.session.log.record_request(
+            sub_outcome.substituted_keys.first().cloned(),
+            &ctx.connect_host,
+            method.as_str(),
+            &sub_outcome.canonical_path,
+            Some(403),
+            0,
+            started.elapsed().as_millis() as u64,
+            SessionOutcome::PlacementMismatch,
+        );
+        return Ok(json_error_response(
+            StatusCode::FORBIDDEN,
+            "credential_placement_mismatch",
+            "session dynamic Basic username limit reached",
+        ));
+    }
 
     for key in &sub_outcome.substituted_keys {
         ctx.session.log.record_binding_use(key);
     }
-    if !sub_outcome.extra_scrub_forms.is_empty() {
-        ctx.session
-            .add_extra_scrub_forms(&sub_outcome.extra_scrub_forms);
-    }
 
     if is_ws_upgrade {
+        let req = Request::from_parts(parts, body);
         return Ok(handle_websocket_upgrade(req, ctx, sub_outcome.canonical_path, started).await);
     }
+
+    // Inspect request body for stand-ins (up to 256 KiB pre-forward, streaming
+    // scanner for larger uploads) so stand-ins in bodies get 403 before anything
+    // reaches upstream.
+    let mut revoke_rx = ctx.session.revoke_tx.subscribe();
+    let up_body_req =
+        match prepare_inspected_request_body(&method, body, &ctx, &mut revoke_rx).await {
+            Ok(b) => b,
+            Err(BodyPrepError::Rejected(rej)) => {
+                let outcome = rejection_to_outcome(&rej);
+                ctx.session.log.record_request(
+                    rej.binding_key.clone(),
+                    &ctx.connect_host,
+                    method.as_str(),
+                    &sub_outcome.canonical_path,
+                    Some(rej.status.as_u16()),
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    outcome,
+                );
+                return Ok(json_error_response(rej.status, rej.code, &rej.message));
+            }
+            Err(BodyPrepError::Revoked) => {
+                return Ok(json_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "session_revoked",
+                    "broker session revoked",
+                ));
+            }
+            Err(BodyPrepError::ReadError(msg)) => {
+                return Ok(json_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "request_body_error",
+                    &msg,
+                ));
+            }
+        };
 
     let primary_binding_key = sub_outcome.substituted_keys.first().cloned();
     let scrubber = ctx.session.current_scrubber();
 
-    // Prepare upstream request headers:
-    // - Strip hop-by-hop headers EXCEPT `TE: trailers` (required for gRPC).
-    // - Rewrite `Accept-Encoding` to `gzip, deflate`.
-    let mut up_headers = req.headers().clone();
-    sanitize_request_headers(&mut up_headers, &ctx.connect_host, ctx.connect_port);
-
-    let path_and_query = req
-        .uri()
+    let path_and_query = parts
+        .uri
         .path_and_query()
         .map_or("/", |pq| pq.as_str())
         .to_owned();
-    // Reuse keep-alive upstream connection (H2 multiplexed or H1 sequential) or dial fresh.
-    let up_resp =
-        match forward_upstream_request(&ctx, &method, &path_and_query, up_headers, req.into_body())
+    let mut up_headers = parts.headers;
+    sanitize_request_headers(&mut up_headers, &ctx.connect_host, ctx.connect_port);
+
+    let (up_resp, return_h1) =
+        match forward_upstream_request(&ctx, &method, &path_and_query, up_headers, up_body_req)
             .await
         {
-            Ok(resp) => resp,
+            Ok(v) => v,
             Err((code, msg)) => {
                 ctx.session.log.record_request(
                     primary_binding_key,
@@ -1220,8 +1785,9 @@ async fn handle_bound_http_request(
             }
         };
 
-    let status = up_resp.status();
-    let mut resp_headers = up_resp.headers().clone();
+    let (resp_parts, mut up_body) = up_resp.into_parts();
+    let status = resp_parts.status;
+    let mut resp_headers = resp_parts.headers;
     strip_hop_by_hop_response_headers(&mut resp_headers);
     scrubber.scrub_headers(&mut resp_headers);
 
@@ -1231,12 +1797,17 @@ async fn handle_bound_http_request(
         SessionOutcome::Substituted
     };
 
-    // Never decode HEAD, 204, 304, or 1xx responses (§8).
+    // Never decode HEAD, 204, 304, or 1xx responses.
     if method == Method::HEAD
         || status == StatusCode::NO_CONTENT
         || status == StatusCode::NOT_MODIFIED
         || status.is_informational()
     {
+        if let Some(sender) = return_h1
+            && !sender.is_closed()
+        {
+            *ctx.upstream_h1.lock() = Some(sender);
+        }
         ctx.session.log.record_request(
             primary_binding_key,
             &ctx.connect_host,
@@ -1281,42 +1852,50 @@ async fn handle_bound_http_request(
         }
     };
 
-    let mut decoder = match ResponseDecoder::new(
-        encoding,
-        &ctx.shared.config.decoder_budget,
-        ctx.shared.config.decode_caps,
-    ) {
-        Ok(d) => d,
-        Err(e) => {
-            ctx.session.log.record_request(
-                primary_binding_key,
-                &ctx.connect_host,
-                method.as_str(),
-                &sub_outcome.canonical_path,
-                Some(502),
-                0,
-                started.elapsed().as_millis() as u64,
-                SessionOutcome::DecodeRefused,
-            );
-            return Ok(json_error_response(
-                StatusCode::BAD_GATEWAY,
-                "decoder_budget_exhausted",
-                &e.to_string(),
-            ));
-        }
-    };
-
     let redact_fields = ctx.session.redact_fields_for_host(&ctx.connect_host);
     let is_json_response = resp_headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
 
-    let mut up_body = up_resp.into_body();
-    let mut revoke_rx = ctx.session.revoke_tx.subscribe();
+    // Fail-closed, concurrency-bounded, incrementally capped JSON field redaction path.
+    if let Some(ref redact_list) = redact_fields
+        && is_json_response
+    {
+        let Ok(_json_permit) = Arc::clone(&ctx.shared.json_redact_semaphore).try_acquire_owned()
+        else {
+            return Ok(json_error_response(
+                StatusCode::BAD_GATEWAY,
+                "json_redaction_budget_exhausted",
+                "concurrent JSON redaction budget exhausted",
+            ));
+        };
+        let json_caps = DecodeCaps {
+            max_decoded_bytes: MAX_JSON_REDACT_BYTES as u64,
+            max_expansion_ratio: ctx.shared.config.decode_caps.max_expansion_ratio,
+        };
+        let mut decoder =
+            match ResponseDecoder::new(encoding, &ctx.shared.config.decoder_budget, json_caps) {
+                Ok(d) => d,
+                Err(e) => {
+                    ctx.session.log.record_request(
+                        primary_binding_key,
+                        &ctx.connect_host,
+                        method.as_str(),
+                        &sub_outcome.canonical_path,
+                        Some(502),
+                        0,
+                        started.elapsed().as_millis() as u64,
+                        SessionOutcome::DecodeRefused,
+                    );
+                    return Ok(json_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "decoder_budget_exhausted",
+                        &e.to_string(),
+                    ));
+                }
+            };
 
-    // JSON field redaction path (buffered up to MAX_JSON_REDACT_BYTES).
-    if !redact_fields.is_empty() && is_json_response {
         let mut decoded_all = Vec::new();
         let mut trailers_opt: Option<HeaderMap> = None;
         loop {
@@ -1333,6 +1912,7 @@ async fn handle_bound_http_request(
             };
             match next_frame {
                 Some(Ok(frame)) => {
+                    *ctx.last_activity.lock() = Instant::now();
                     if let Some(data) = frame.data_ref() {
                         if let Err(e) = decoder.push(data, &mut decoded_all) {
                             return Ok(json_error_response(
@@ -1370,43 +1950,116 @@ async fn handle_bound_http_request(
                 &e.to_string(),
             ));
         }
-        let (scrubbed, _) = scrubber.scrub_slice(&decoded_all);
-        let final_bytes = match redact_json_fields(&scrubbed, &redact_fields) {
-            Some((redacted, _)) => redacted,
-            None => scrubbed,
+        if let Some(sender) = return_h1
+            && !sender.is_closed()
+        {
+            *ctx.upstream_h1.lock() = Some(sender);
+        }
+
+        // Scrub without allocating on clean bodies; drop `decoded_all` early when replaced.
+        let scrubbed_buf = match scrubber.scrub_slice_cow(&decoded_all) {
+            (Cow::Borrowed(_), _) => decoded_all,
+            (Cow::Owned(owned), _) => {
+                drop(decoded_all);
+                owned
+            }
         };
+
+        let final_bytes = match redact_json_fields(&scrubbed_buf, redact_list) {
+            Ok(Some(redacted)) => {
+                drop(scrubbed_buf);
+                redacted
+            }
+            Ok(None) => scrubbed_buf,
+            Err(JsonRedactError::InvalidJson | JsonRedactError::SerializeFailed) => {
+                // Fail closed when a redaction-required JSON response cannot be parsed.
+                ctx.session.log.record_request(
+                    primary_binding_key,
+                    &ctx.connect_host,
+                    method.as_str(),
+                    &sub_outcome.canonical_path,
+                    Some(502),
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    SessionOutcome::DecodeRefused,
+                );
+                return Ok(json_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "response_redaction_failed",
+                    "JSON response could not be parsed for mandatory field redaction",
+                ));
+            }
+        };
+
         resp_headers.remove(CONTENT_ENCODING);
         resp_headers.remove(CONTENT_LENGTH);
         weaken_strong_etag(&mut resp_headers);
-        let total_len = final_bytes.len() as u64;
-        ctx.session.log.record_request(
-            primary_binding_key,
-            &ctx.connect_host,
-            method.as_str(),
-            &sub_outcome.canonical_path,
-            Some(status.as_u16()),
-            total_len,
-            started.elapsed().as_millis() as u64,
-            outcome,
-        );
-        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(2);
-        let _ = tx.try_send(Ok(Frame::data(Bytes::from(final_bytes))));
-        if let Some(tr) = trailers_opt {
-            let _ = tx.try_send(Ok(Frame::trailers(tr)));
+
+        let mut initial = VecDeque::with_capacity(2);
+        if !final_bytes.is_empty() {
+            initial.push_back(Frame::data(Bytes::from(final_bytes)));
         }
+        let body = ScrubbedResponseBody {
+            initial_frames: initial,
+            up_body: None,
+            decoder: None,
+            stream_scrubber: scrubber.stream(),
+            scrubber,
+            deferred_trailers: trailers_opt,
+            decode_buf: Vec::new(),
+            total_bytes: 0,
+            finished: true,
+            log_ctx: Some(ResponseLogCtx {
+                ctx: Arc::clone(&ctx),
+                binding_key: primary_binding_key,
+                method: method.to_string(),
+                canonical_path: sub_outcome.canonical_path,
+                status: status.as_u16(),
+                started,
+                outcome,
+            }),
+            _in_flight: in_flight,
+            return_h1: None,
+            revoke_rx,
+        };
         let mut resp = Response::builder()
             .status(status)
-            .body(StreamBody::new(ReceiverStream(rx)).boxed())
+            .body(body.boxed())
             .unwrap();
         *resp.headers_mut() = resp_headers;
         return Ok(resp);
     }
 
-    // Streaming path: decode first non-empty compressed chunk BEFORE sending
-    // response headers so brotli lgwin > 22, zstd window > 23, or corrupt streams
-    // produce a clean 502 Bad Gateway (Appendix F).
+    let mut decoder = match ResponseDecoder::new(
+        encoding,
+        &ctx.shared.config.decoder_budget,
+        ctx.shared.config.decode_caps,
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            ctx.session.log.record_request(
+                primary_binding_key,
+                &ctx.connect_host,
+                method.as_str(),
+                &sub_outcome.canonical_path,
+                Some(502),
+                0,
+                started.elapsed().as_millis() as u64,
+                SessionOutcome::DecodeRefused,
+            );
+            return Ok(json_error_response(
+                StatusCode::BAD_GATEWAY,
+                "decoder_budget_exhausted",
+                &e.to_string(),
+            ));
+        }
+    };
+
+    // Decode first non-empty compressed chunk BEFORE sending response headers so
+    // brotli lgwin > 22, zstd window > 23, corrupt streams, or cap breaches return 502.
     let mut stream_scrubber = scrubber.stream();
-    let mut initial_frames: Vec<Frame<Bytes>> = Vec::new();
+    let mut initial_frames: VecDeque<Frame<Bytes>> = VecDeque::new();
+    let mut deferred_trailers: Option<HeaderMap> = None;
     let mut upstream_eof = false;
 
     if encoding != ContentEncoding::Identity {
@@ -1425,6 +2078,7 @@ async fn handle_bound_http_request(
             };
             match next_frame {
                 Some(Ok(frame)) => {
+                    *ctx.last_activity.lock() = Instant::now();
                     if let Some(data) = frame.data_ref() {
                         if data.is_empty() {
                             continue;
@@ -1450,13 +2104,13 @@ async fn handle_bound_http_request(
                             let mut scrubbed_out = Vec::with_capacity(decoded_first.len());
                             stream_scrubber.push(&decoded_first, &mut scrubbed_out);
                             if !scrubbed_out.is_empty() {
-                                initial_frames.push(Frame::data(Bytes::from(scrubbed_out)));
+                                initial_frames.push_back(Frame::data(Bytes::from(scrubbed_out)));
                             }
                             break;
                         }
                     } else if let Ok(mut tr) = frame.into_trailers() {
                         scrubber.scrub_headers(&mut tr);
-                        initial_frames.push(Frame::trailers(tr));
+                        deferred_trailers = Some(tr);
                     }
                 }
                 Some(Err(e)) => {
@@ -1497,10 +2151,8 @@ async fn handle_bound_http_request(
             }
             stream_scrubber.finish(&mut scrubbed_out);
             if !scrubbed_out.is_empty() {
-                initial_frames.push(Frame::data(Bytes::from(scrubbed_out)));
+                initial_frames.push_back(Frame::data(Bytes::from(scrubbed_out)));
             }
-            // Replace decoder with an already-finished Identity decoder so the pump
-            // does not call finish() a second time.
             decoder = ResponseDecoder::new(
                 ContentEncoding::Identity,
                 &ctx.shared.config.decoder_budget,
@@ -1510,121 +2162,131 @@ async fn handle_bound_http_request(
         }
     }
 
-    // Decoded or scrubbed bodies send identity over loopback, drop Content-Length,
-    // and weaken strong ETags (§8).
     if encoding != ContentEncoding::Identity || !scrubber.is_empty() {
         resp_headers.remove(CONTENT_ENCODING);
         resp_headers.remove(CONTENT_LENGTH);
         weaken_strong_etag(&mut resp_headers);
     }
 
-    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(8);
+    let (body_up, body_dec, body_return_h1) = if upstream_eof {
+        if let Some(sender) = return_h1
+            && !sender.is_closed()
+        {
+            *ctx.upstream_h1.lock() = Some(sender);
+        }
+        (None, None, None)
+    } else {
+        (
+            Some(up_body),
+            Some(decoder),
+            return_h1.map(|s| (Arc::clone(&ctx), s)),
+        )
+    };
 
-    // Spawn streaming pump tied to `revoke_rx`.
-    let pump_ctx = Arc::clone(&ctx);
-    let pump_scrubber = Arc::clone(&scrubber);
-    let pump_path = sub_outcome.canonical_path.clone();
-    let pump_method = method.to_string();
-    tokio::spawn(async move {
-        let mut total_bytes = 0u64;
-        for frame in initial_frames {
-            if let Some(d) = frame.data_ref() {
-                total_bytes = total_bytes.saturating_add(d.len() as u64);
-            }
-            if tx.send(Ok(frame)).await.is_err() {
-                return;
-            }
-        }
-
-        let mut decode_buf = Vec::new();
-        let mut scrub_buf = Vec::new();
-        let mut deferred_trailers: Option<HeaderMap> = None;
-
-        if !upstream_eof {
-            loop {
-                let next_frame = tokio::select! {
-                    biased;
-                    _ = wait_revoked(&mut revoke_rx) => {
-                        let _ = tx.send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "session revoked"))).await;
-                        return;
-                    }
-                    f = up_body.frame() => f,
-                };
-                match next_frame {
-                    Some(Ok(frame)) => {
-                        *pump_ctx.last_activity.lock() = Instant::now();
-                        if let Some(data) = frame.data_ref() {
-                            if data.is_empty() {
-                                continue;
-                            }
-                            decode_buf.clear();
-                            if let Err(e) = decoder.push(data, &mut decode_buf) {
-                                let _ = tx.send(Err(io::Error::other(e.to_string()))).await;
-                                return;
-                            }
-                            if !decode_buf.is_empty() {
-                                scrub_buf.clear();
-                                stream_scrubber.push(&decode_buf, &mut scrub_buf);
-                                if !scrub_buf.is_empty() {
-                                    total_bytes =
-                                        total_bytes.saturating_add(scrub_buf.len() as u64);
-                                    let bytes = Bytes::copy_from_slice(&scrub_buf);
-                                    if tx.send(Ok(Frame::data(bytes))).await.is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                        } else if let Ok(mut tr) = frame.into_trailers() {
-                            pump_scrubber.scrub_headers(&mut tr);
-                            deferred_trailers = Some(tr);
-                        }
-                    }
-                    Some(Err(e)) => {
-                        let _ = tx.send(Err(io::Error::other(e.to_string()))).await;
-                        return;
-                    }
-                    None => break,
-                }
-            }
-        }
-
-        // Flush remaining decoder tail and scrubber holdback before trailers.
-        decode_buf.clear();
-        if let Err(e) = decoder.finish(&mut decode_buf) {
-            let _ = tx.send(Err(io::Error::other(e.to_string()))).await;
-            return;
-        }
-        scrub_buf.clear();
-        if !decode_buf.is_empty() {
-            stream_scrubber.push(&decode_buf, &mut scrub_buf);
-        }
-        stream_scrubber.finish(&mut scrub_buf);
-        if !scrub_buf.is_empty() {
-            total_bytes = total_bytes.saturating_add(scrub_buf.len() as u64);
-            let _ = tx.send(Ok(Frame::data(Bytes::from(scrub_buf)))).await;
-        }
-        if let Some(tr) = deferred_trailers {
-            let _ = tx.send(Ok(Frame::trailers(tr))).await;
-        }
-
-        pump_ctx.session.log.record_request(
-            primary_binding_key,
-            &pump_ctx.connect_host,
-            &pump_method,
-            &pump_path,
-            Some(status.as_u16()),
-            total_bytes,
-            started.elapsed().as_millis() as u64,
+    let body = ScrubbedResponseBody {
+        initial_frames,
+        up_body: body_up,
+        decoder: body_dec,
+        stream_scrubber,
+        scrubber,
+        deferred_trailers,
+        decode_buf: Vec::new(),
+        total_bytes: 0,
+        finished: upstream_eof,
+        log_ctx: Some(ResponseLogCtx {
+            ctx: Arc::clone(&ctx),
+            binding_key: primary_binding_key,
+            method: method.to_string(),
+            canonical_path: sub_outcome.canonical_path,
+            status: status.as_u16(),
+            started,
             outcome,
-        );
-    });
+        }),
+        _in_flight: in_flight,
+        return_h1: body_return_h1,
+        revoke_rx,
+    };
 
     let mut resp = Response::builder()
         .status(status)
-        .body(StreamBody::new(ReceiverStream(rx)).boxed())
+        .body(body.boxed())
         .unwrap();
     *resp.headers_mut() = resp_headers;
     Ok(resp)
+}
+
+enum BodyPrepError {
+    Rejected(RequestRejection),
+    Revoked,
+    ReadError(String),
+}
+
+async fn prepare_inspected_request_body(
+    method: &Method,
+    mut body: Incoming,
+    ctx: &Arc<BoundConnectionContext>,
+    revoke_rx: &mut watch::Receiver<bool>,
+) -> Result<UpstreamReqBody, BodyPrepError> {
+    // Skip body buffering completely when the body is guaranteed empty.
+    if body.is_end_stream()
+        || (matches!(*method, Method::GET | Method::HEAD) && body.size_hint().upper() == Some(0))
+    {
+        return Ok(UpstreamReqBody::Empty);
+    }
+
+    let mut prefix = Vec::new();
+    let mut eof = false;
+
+    while prefix.len() < MAX_INSPECT_REQ_BODY_BYTES {
+        let next = tokio::select! {
+            biased;
+            _ = wait_revoked(revoke_rx) => return Err(BodyPrepError::Revoked),
+            f = body.frame() => f,
+        };
+        match next {
+            Some(Ok(frame)) => {
+                *ctx.last_activity.lock() = Instant::now();
+                if let Some(data) = frame.data_ref() {
+                    prefix.extend_from_slice(data);
+                }
+            }
+            Some(Err(e)) => return Err(BodyPrepError::ReadError(e.to_string())),
+            None => {
+                eof = true;
+                break;
+            }
+        }
+    }
+
+    check_body_for_standins(&prefix, &ctx.connect_host, &ctx.session.bindings)
+        .map_err(BodyPrepError::Rejected)?;
+
+    if eof {
+        if prefix.is_empty() {
+            Ok(UpstreamReqBody::Empty)
+        } else {
+            Ok(UpstreamReqBody::Buffered(Some(Bytes::from(prefix))))
+        }
+    } else {
+        let max_standin_len = ctx
+            .session
+            .bindings
+            .iter()
+            .map(|b| b.standin.len())
+            .max()
+            .unwrap_or(0);
+        let keep = max_standin_len.saturating_sub(1).min(prefix.len());
+        let tail = prefix[prefix.len() - keep..].to_vec();
+        Ok(UpstreamReqBody::Streaming {
+            prefix: Some(Bytes::from(prefix)),
+            inner: body,
+            tail,
+            max_standin_len,
+            bindings: Arc::clone(&ctx.session.bindings),
+            connect_host: ctx.connect_host.clone(),
+            ctx: Arc::clone(ctx),
+        })
+    }
 }
 
 async fn handle_websocket_upgrade(
@@ -1640,6 +2302,16 @@ async fn handle_websocket_upgrade(
     {
         Some(k) => k.to_owned(),
         None => {
+            ctx.session.log.record_request(
+                None,
+                &ctx.connect_host,
+                "GET",
+                &canonical_path,
+                Some(400),
+                0,
+                started.elapsed().as_millis() as u64,
+                SessionOutcome::UpstreamError,
+            );
             return json_error_response(
                 StatusCode::BAD_REQUEST,
                 "invalid_websocket_upgrade",
@@ -1648,7 +2320,6 @@ async fn handle_websocket_upgrade(
         }
     };
 
-    // Strip Sec-WebSocket-Extensions so permessage-deflate is never negotiated.
     let path_and_query = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
     let ws_url = format!(
         "wss://{}:{}{}",
@@ -1658,6 +2329,16 @@ async fn handle_websocket_upgrade(
     let mut up_ws_req = match tungstenite::client::IntoClientRequest::into_client_request(ws_url) {
         Ok(r) => r,
         Err(e) => {
+            ctx.session.log.record_request(
+                None,
+                &ctx.connect_host,
+                "GET",
+                &canonical_path,
+                Some(502),
+                0,
+                started.elapsed().as_millis() as u64,
+                SessionOutcome::UpstreamError,
+            );
             return json_error_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream_ws_failed",
@@ -1666,7 +2347,8 @@ async fn handle_websocket_upgrade(
         }
     };
 
-    // Copy safe client headers (including substituted Authorization / apikey / Sec-WebSocket-Protocol).
+    // Strip Sec-WebSocket-Extensions (disables permessage-deflate) and all
+    // proxy/hop-by-hop headers before forwarding the upgrade request.
     for (name, val) in req.headers() {
         let n = name.as_str();
         if n.eq_ignore_ascii_case("sec-websocket-extensions")
@@ -1675,6 +2357,11 @@ async fn handle_websocket_upgrade(
             || n.eq_ignore_ascii_case("connection")
             || n.eq_ignore_ascii_case("upgrade")
             || n.eq_ignore_ascii_case("host")
+            || n.eq_ignore_ascii_case("proxy-authorization")
+            || n.eq_ignore_ascii_case("proxy-authenticate")
+            || n.eq_ignore_ascii_case("keep-alive")
+            || n.eq_ignore_ascii_case("transfer-encoding")
+            || n.eq_ignore_ascii_case("te")
         {
             continue;
         }
@@ -1684,28 +2371,85 @@ async fn handle_websocket_upgrade(
     let (up_tls, _) = match dial_upstream_tls(&ctx, false).await {
         Ok(v) => v,
         Err(msg) => {
+            ctx.session.log.record_request(
+                None,
+                &ctx.connect_host,
+                "GET",
+                &canonical_path,
+                Some(502),
+                0,
+                started.elapsed().as_millis() as u64,
+                SessionOutcome::UpstreamError,
+            );
             return json_error_response(StatusCode::BAD_GATEWAY, "upstream_ws_failed", &msg);
         }
     };
 
-    let (upstream_ws, up_ws_resp) = match tokio_tungstenite::client_async(up_ws_req, up_tls).await {
-        Ok(v) => v,
-        Err(e) => {
-            return json_error_response(
-                StatusCode::BAD_GATEWAY,
-                "upstream_ws_failed",
-                &e.to_string(),
-            );
-        }
-    };
+    let ws_cfg = broker_ws_config();
+    let (upstream_ws, up_ws_resp) =
+        match tokio_tungstenite::client_async_with_config(up_ws_req, up_tls, Some(ws_cfg)).await {
+            Ok(v) => v,
+            Err(tungstenite::Error::Http(resp)) => {
+                let status = resp.status();
+                let scrubber = ctx.session.current_scrubber();
+                let mut hdrs = resp.headers().clone();
+                strip_hop_by_hop_response_headers(&mut hdrs);
+                scrubber.scrub_headers(&mut hdrs);
+                let body_bytes = resp
+                    .into_body()
+                    .map(|b| scrubber.scrub_slice(&b).0)
+                    .unwrap_or_default();
+                ctx.session.log.record_request(
+                    None,
+                    &ctx.connect_host,
+                    "GET",
+                    &canonical_path,
+                    Some(status.as_u16()),
+                    body_bytes.len() as u64,
+                    started.elapsed().as_millis() as u64,
+                    SessionOutcome::UpstreamError,
+                );
+                let mut out = Response::builder()
+                    .status(status)
+                    .body(full_body(body_bytes))
+                    .unwrap();
+                *out.headers_mut() = hdrs;
+                return out;
+            }
+            Err(e) => {
+                ctx.session.log.record_request(
+                    None,
+                    &ctx.connect_host,
+                    "GET",
+                    &canonical_path,
+                    Some(502),
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    SessionOutcome::UpstreamError,
+                );
+                return json_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_ws_failed",
+                    &e.to_string(),
+                );
+            }
+        };
 
+    let scrubber = ctx.session.current_scrubber();
     let accept_key = tungstenite::handshake::derive_accept_key(client_sec_ws_key.as_bytes());
-    let selected_protocol = up_ws_resp.headers().get("sec-websocket-protocol").cloned();
+    let selected_protocol = up_ws_resp.headers().get("sec-websocket-protocol").map(|v| {
+        let (cow, _) = scrubber.scrub_slice_cow(v.as_bytes());
+        HeaderValue::from_bytes(cow.as_ref())
+            .unwrap_or_else(|_| HeaderValue::from_static("[redacted]"))
+    });
     let on_upgrade = hyper::upgrade::on(&mut req);
+    let transferred_permits = ctx.permits.lock().take();
 
     let relay_ctx = Arc::clone(&ctx);
     let relay_path = canonical_path.clone();
-    tokio::spawn(async move {
+    let session = Arc::clone(&ctx.session);
+    spawn_tracked_session_task(&session, async move {
+        let _permits = transferred_permits;
         let Ok(upgraded) = on_upgrade.await else {
             return;
         };
@@ -1713,7 +2457,7 @@ async fn handle_websocket_upgrade(
         let client_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
             client_io,
             tungstenite::protocol::Role::Server,
-            None,
+            Some(ws_cfg),
         )
         .await;
         let scrubber = relay_ctx.session.current_scrubber();
@@ -1725,6 +2469,7 @@ async fn handle_websocket_upgrade(
             relay_path.clone(),
             Arc::clone(&relay_ctx.session.bindings),
             scrubber,
+            relay_ctx.shared.config.idle_timeout,
             revoke_rx,
         )
         .await;
@@ -1769,7 +2514,6 @@ fn is_websocket_upgrade_request(headers: &HeaderMap) -> bool {
 }
 
 fn sanitize_request_headers(headers: &mut HeaderMap, connect_host: &str, connect_port: u16) {
-    // Remove hop-by-hop headers while preserving `TE: trailers` for gRPC.
     let keep_te_trailers = headers
         .get_all(TE)
         .iter()
@@ -1809,8 +2553,15 @@ fn sanitize_request_headers(headers: &mut HeaderMap, connect_host: &str, connect
         headers.insert(TE, HeaderValue::from_static("trailers"));
     }
 
-    // Rewrite Accept-Encoding to `gzip, deflate` (§8).
+    // Rewrite Accept-Encoding to `gzip, deflate`, and force uncompressed gRPC
+    // messages so gRPC payloads are always scannable by the response scrubber.
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate"));
+    if headers.contains_key("grpc-accept-encoding") {
+        headers.insert(
+            HeaderName::from_static("grpc-accept-encoding"),
+            HeaderValue::from_static("identity"),
+        );
+    }
 
     let host_val = if connect_port == 443 {
         connect_host.to_owned()
@@ -1901,60 +2652,82 @@ async fn forward_upstream_request(
     method: &Method,
     path_and_query: &str,
     up_headers: HeaderMap,
-    body: Incoming,
-) -> Result<Response<Incoming>, (&'static str, String)> {
-    // 1. Try cached H2 multiplexed sender first.
-    {
-        let mut h2_guard = ctx.upstream_h2.lock().await;
-        if let Some(sender) = h2_guard.as_mut() {
-            if sender.ready().await.is_ok() {
-                let mut cloned = sender.clone();
-                drop(h2_guard);
-                let req = build_upstream_req(
-                    method,
-                    path_and_query,
-                    &ctx.connect_host,
-                    ctx.connect_port,
-                    true,
-                    up_headers,
-                    body,
-                )?;
-                return cloned
-                    .send_request(req)
-                    .await
-                    .map_err(classify_upstream_hyper_error);
-            }
-            *h2_guard = None;
-        }
-    }
-
-    // 2. Try cached H1 keep-alive sender.
-    {
-        let taken = ctx.upstream_h1.lock().await.take();
-        if let Some(mut sender) = taken
-            && sender.ready().await.is_ok()
-        {
+    body: UpstreamReqBody,
+) -> Result<
+    (
+        Response<Incoming>,
+        Option<hyper::client::conn::http1::SendRequest<UpstreamReqBody>>,
+    ),
+    (&'static str, String),
+> {
+    // 1. Fast check for an already-open multiplexed H2 sender.
+    let cached_h2 = ctx.upstream_h2.lock().clone();
+    if let Some(mut sender) = cached_h2 {
+        if sender.ready().await.is_ok() {
             let req = build_upstream_req(
                 method,
                 path_and_query,
                 &ctx.connect_host,
                 ctx.connect_port,
-                false,
+                true,
                 up_headers,
                 body,
             )?;
-            let res = sender
+            let resp = sender
                 .send_request(req)
                 .await
-                .map_err(classify_upstream_hyper_error);
-            if res.is_ok() && !sender.is_closed() {
-                *ctx.upstream_h1.lock().await = Some(sender);
-            }
-            return res;
+                .map_err(classify_upstream_hyper_error)?;
+            return Ok((resp, None));
         }
+        *ctx.upstream_h2.lock() = None;
     }
 
-    // 3. Dial fresh upstream TLS connection.
+    // 2. Try an idle H1 keep-alive sender (only returned to pool after its
+    //    previous response body has fully finished draining!).
+    let taken_h1 = ctx.upstream_h1.lock().take();
+    if let Some(mut sender) = taken_h1
+        && sender.ready().await.is_ok()
+    {
+        let req = build_upstream_req(
+            method,
+            path_and_query,
+            &ctx.connect_host,
+            ctx.connect_port,
+            false,
+            up_headers,
+            body,
+        )?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(classify_upstream_hyper_error)?;
+        return Ok((resp, Some(sender)));
+    }
+
+    // 3. Coalesce concurrent cold upstream dials via `h2_dial_lock` so K
+    //    concurrent H2 client streams share a single upstream TLS+H2 dial.
+    let _dial_guard = ctx.h2_dial_lock.lock().await;
+    let rechecked_h2 = ctx.upstream_h2.lock().clone();
+    if let Some(mut sender) = rechecked_h2
+        && sender.ready().await.is_ok()
+    {
+        drop(_dial_guard);
+        let req = build_upstream_req(
+            method,
+            path_and_query,
+            &ctx.connect_host,
+            ctx.connect_port,
+            true,
+            up_headers,
+            body,
+        )?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(classify_upstream_hyper_error)?;
+        return Ok((resp, None));
+    }
+
     let (up_tls, up_h2) = dial_upstream_tls(ctx, true)
         .await
         .map_err(classify_upstream_tls_error)?;
@@ -1970,14 +2743,15 @@ async fn forward_upstream_request(
             .handshake(io)
             .await
             .map_err(classify_upstream_hyper_error)?;
-        tokio::spawn(async move {
+        spawn_tracked_session_task(&ctx.session, async move {
             tokio::select! {
                 biased;
                 _ = wait_revoked(&mut revoke_rx) => {}
                 _ = conn => {}
             }
         });
-        *ctx.upstream_h2.lock().await = Some(sender.clone());
+        *ctx.upstream_h2.lock() = Some(sender.clone());
+        drop(_dial_guard);
         let req = build_upstream_req(
             method,
             path_and_query,
@@ -1987,15 +2761,20 @@ async fn forward_upstream_request(
             up_headers,
             body,
         )?;
-        sender
+        let resp = sender
             .send_request(req)
             .await
-            .map_err(classify_upstream_hyper_error)
+            .map_err(classify_upstream_hyper_error)?;
+        Ok((resp, None))
     } else {
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        drop(_dial_guard);
+        let mut builder = hyper::client::conn::http1::Builder::new();
+        builder.max_buf_size(H1_MAX_BUF_SIZE);
+        let (mut sender, conn) = builder
+            .handshake(io)
             .await
             .map_err(classify_upstream_hyper_error)?;
-        tokio::spawn(async move {
+        spawn_tracked_session_task(&ctx.session, async move {
             tokio::select! {
                 biased;
                 _ = wait_revoked(&mut revoke_rx) => {}
@@ -2011,14 +2790,11 @@ async fn forward_upstream_request(
             up_headers,
             body,
         )?;
-        let res = sender
+        let resp = sender
             .send_request(req)
             .await
-            .map_err(classify_upstream_hyper_error);
-        if res.is_ok() && !sender.is_closed() {
-            *ctx.upstream_h1.lock().await = Some(sender);
-        }
-        res
+            .map_err(classify_upstream_hyper_error)?;
+        Ok((resp, Some(sender)))
     }
 }
 
@@ -2029,8 +2805,8 @@ fn build_upstream_req(
     connect_port: u16,
     up_h2: bool,
     mut up_headers: HeaderMap,
-    body: Incoming,
-) -> Result<Request<Incoming>, (&'static str, String)> {
+    body: UpstreamReqBody,
+) -> Result<Request<UpstreamReqBody>, (&'static str, String)> {
     let up_req_uri: Uri = if up_h2 {
         let authority = if connect_port == 443 {
             connect_host.to_owned()
@@ -2111,21 +2887,61 @@ async fn dial_upstream_tcp(
     relay_status_to_client: Option<&mut TcpStream>,
 ) -> Result<TcpStream, DialFailure> {
     if let Some(chain) = &shared.config.chained_proxy {
-        let mut stream = timeout(
+        // Resolve chained proxy hostname and validate every resolved address
+        // against LPM's own listener and broker port block before dialing.
+        let clean_chain_host = chain
+            .host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(chain.host.as_str());
+        let resolved_addrs = timeout(
             UPSTREAM_DIAL_TIMEOUT,
-            TcpStream::connect((chain.host.as_str(), chain.port)),
+            tokio::net::lookup_host((clean_chain_host, chain.port)),
         )
         .await
         .map_err(|_| {
             DialFailure::Error(
                 StatusCode::BAD_GATEWAY,
-                "chained upstream proxy connect timed out".to_owned(),
+                "chained upstream proxy DNS resolution timed out".to_owned(),
             )
         })?
         .map_err(|e| {
             DialFailure::Error(
                 StatusCode::BAD_GATEWAY,
-                format!("chained upstream proxy connect failed: {e}"),
+                format!("chained upstream proxy DNS resolution failed: {e}"),
+            )
+        })?;
+
+        let mut valid_chain_addrs = Vec::new();
+        for addr in resolved_addrs {
+            if let Err(reason) = validate_resolved_chained_proxy_addr(addr, shared.listen_addr) {
+                return Err(DialFailure::Error(StatusCode::FORBIDDEN, reason.to_owned()));
+            }
+            valid_chain_addrs.push(addr);
+        }
+        if valid_chain_addrs.is_empty() {
+            return Err(DialFailure::Error(
+                StatusCode::BAD_GATEWAY,
+                "chained upstream proxy resolved to no addresses".to_owned(),
+            ));
+        }
+
+        let mut stream_opt = None;
+        let mut last_err = None;
+        for addr in valid_chain_addrs {
+            match timeout(UPSTREAM_DIAL_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(s)) => {
+                    stream_opt = Some(s);
+                    break;
+                }
+                Ok(Err(e)) => last_err = Some(e.to_string()),
+                Err(_) => last_err = Some("chained upstream proxy connect timed out".to_owned()),
+            }
+        }
+        let mut stream = stream_opt.ok_or_else(|| {
+            DialFailure::Error(
+                StatusCode::BAD_GATEWAY,
+                last_err.unwrap_or_else(|| "chained upstream proxy connect failed".to_owned()),
             )
         })?;
         let _ = stream.set_nodelay(true);
@@ -2206,6 +3022,7 @@ async fn dial_upstream_tcp(
         return Ok(stream);
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(override_fn) = &shared.config.upstream_dial_override
         && let Some(addr) = override_fn(host, port)
     {
@@ -2311,20 +3128,107 @@ async fn peek_client_hello(
     }
 }
 
-async fn tunnel_bidirectional<A, B>(mut a: A, mut b: B, mut revoke_rx: watch::Receiver<bool>) -> u64
+/// Bidirectional tunnel with an activity-resetting idle timeout and revoke handling.
+async fn tunnel_bidirectional_idle<A, B>(
+    a: A,
+    b: B,
+    idle_timeout: Duration,
+    mut revoke_rx: watch::Receiver<bool>,
+) -> u64
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    tokio::select! {
-        biased;
-        _ = wait_revoked(&mut revoke_rx) => 0,
-        res = tokio::io::copy_bidirectional(&mut a, &mut b) => {
-            match res {
-                Ok((c2u, u2c)) => c2u.saturating_add(u2c),
-                Err(_) => 0,
+    let origin = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let mut tracked_a = ActivityIo {
+        inner: a,
+        origin,
+        last_ms: Arc::clone(&last_activity_ms),
+    };
+    let mut tracked_b = ActivityIo {
+        inner: b,
+        origin,
+        last_ms: Arc::clone(&last_activity_ms),
+    };
+    let copy_fut = tokio::io::copy_bidirectional(&mut tracked_a, &mut tracked_b);
+    tokio::pin!(copy_fut);
+
+    let idle_ms = u64::try_from(idle_timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    loop {
+        let last = last_activity_ms.load(Ordering::Acquire);
+        let now = u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let remaining = idle_ms.saturating_sub(now.saturating_sub(last)).max(1);
+        tokio::select! {
+            biased;
+            _ = wait_revoked(&mut revoke_rx) => return 0,
+            res = &mut copy_fut => {
+                return match res {
+                    Ok((c2u, u2c)) => c2u.saturating_add(u2c),
+                    Err(_) => 0,
+                };
+            }
+            _ = tokio::time::sleep(Duration::from_millis(remaining)) => {
+                let latest = last_activity_ms.load(Ordering::Acquire);
+                let cur = u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if cur.saturating_sub(latest) >= idle_ms {
+                    return 0;
+                }
             }
         }
+    }
+}
+
+struct ActivityIo<T> {
+    inner: T,
+    origin: Instant,
+    last_ms: Arc<AtomicU64>,
+}
+
+impl<T> ActivityIo<T> {
+    #[inline]
+    fn touch(&self) {
+        let ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.store(ms, Ordering::Release);
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.touch();
+        }
+        res
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
+            self.touch();
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -2474,16 +3378,5 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<T> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-/// Thin `Stream` adapter over `tokio::sync::mpsc::Receiver` for `StreamBody`.
-struct ReceiverStream<T>(mpsc::Receiver<T>);
-
-impl<T> Stream for ReceiverStream<T> {
-    type Item = T;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx)
     }
 }

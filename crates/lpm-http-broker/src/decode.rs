@@ -1,13 +1,16 @@
-//! Streaming response Content-Encoding decoders with strict memory budgets,
-//! brotli lgwin <= 22 header inspection, zstd window_log_max(23), and size/ratio caps.
+//! Streaming response Content-Encoding decoders with incremental output caps
+//! (`CappedWriter`), brotli `WBITS <= 22` header inspection, zstd `window_log_max(23)`
+//! with exact frame-completion verification, multi-member gzip, and a fail-fast
+//! memory/concurrency budget for unsolicited heavy decoders.
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::sync::Arc;
 
 use brotli_decompressor::DecompressorWriter;
-use flate2::write::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::write::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use parking_lot::Mutex;
 use thiserror::Error;
+use zstd_safe::{DCtx, InBuffer, OutBuffer};
 
 /// Maximum permitted brotli window log (lgwin 22 = 4 MiB window, ~12 MiB peak decoder RAM).
 pub const MAX_BROTLI_LGWIN: u8 = 22;
@@ -26,6 +29,8 @@ pub const DEFAULT_MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_EXPANSION_RATIO: u64 = 100;
 /// Minimum decoded bytes before expansion-ratio cap applies (avoids false positives on tiny JSON).
 pub const RATIO_CHECK_MIN_OUTPUT: u64 = 1024 * 1024;
+/// Scratch output chunk size for zstd incremental streaming.
+const ZSTD_STEP_BUF_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentEncoding {
@@ -89,8 +94,11 @@ pub fn parse_content_encoding<'a>(
 /// Inspects the first byte of an RFC 7932 brotli stream to extract `WBITS` (lgwin)
 /// BEFORE allocating a brotli decoder state.
 ///
-/// Returns `Ok(wbits)` for standard RFC 7932 windows `10..=24`, or
-/// `Err(DecodeError::BrotliWindowTooLarge(25))` for RFC 7932 Large Window streams.
+/// RFC 7932 Section 9.1 bit layout (LSB-first):
+/// - `bit0 == 0` -> `WBITS = 16`
+/// - `bit0 == 1`, `bits[1..=3] = n != 0` -> `WBITS = 17 + n` (`18..=24`)
+/// - `bit0 == 1`, `bits[1..=3] == 0`, `bits[4..=6] = m != 0` -> `WBITS = 8 + m` (`10..=15`)
+/// - `bit0 == 1`, `bits[1..=6] == 0` -> `WBITS = 17` (bit 7 is the first meta-block bit)
 pub fn parse_brotli_wbits(first_byte: u8) -> Result<u8, DecodeError> {
     if (first_byte & 1) == 0 {
         return Ok(16);
@@ -103,12 +111,7 @@ pub fn parse_brotli_wbits(first_byte: u8) -> Result<u8, DecodeError> {
     if m != 0 {
         return Ok(8 + m);
     }
-    if (first_byte & 0x80) == 0 {
-        Ok(17)
-    } else {
-        // Large Window Brotli (WBITS > 24).
-        Err(DecodeError::BrotliWindowTooLarge(25))
-    }
+    Ok(17)
 }
 
 /// Shared non-blocking memory & concurrency budget for unsolicited `br` and `zstd`
@@ -199,25 +202,193 @@ impl Default for DecodeCaps {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapBreach {
+    Size(u64),
+    Ratio,
+}
+
+/// Incremental `std::io::Write` sink enforcing `max_decoded_bytes` and
+/// `max_expansion_ratio` BEFORE extending its reusable buffer, preventing a
+/// single compressed bomb chunk from allocating past the cap.
+struct CappedWriter {
+    buf: Vec<u8>,
+    caps: DecodeCaps,
+    compressed_in: u64,
+    decoded_out: u64,
+    breach: Option<CapBreach>,
+}
+
+impl CappedWriter {
+    fn new(caps: DecodeCaps) -> Self {
+        Self {
+            buf: Vec::new(),
+            caps,
+            compressed_in: 0,
+            decoded_out: 0,
+            breach: None,
+        }
+    }
+
+    fn record_input(&mut self, len: usize) {
+        self.compressed_in = self.compressed_in.saturating_add(len as u64);
+    }
+
+    fn drain_into(&mut self, out: &mut Vec<u8>) {
+        if !self.buf.is_empty() {
+            out.extend_from_slice(&self.buf);
+            self.buf.clear();
+            if self.buf.capacity() > 64 * 1024 {
+                self.buf.shrink_to(16 * 1024);
+            }
+        }
+    }
+
+    fn take_breach_error(&mut self) -> Option<DecodeError> {
+        self.breach.take().map(|b| match b {
+            CapBreach::Size(cap) => DecodeError::SizeCapExceeded(cap),
+            CapBreach::Ratio => DecodeError::RatioCapExceeded,
+        })
+    }
+
+    fn check_increment(&mut self, add_len: usize) -> Result<(), CapBreach> {
+        let next = self.decoded_out.saturating_add(add_len as u64);
+        if next > self.caps.max_decoded_bytes {
+            return Err(CapBreach::Size(self.caps.max_decoded_bytes));
+        }
+        if next >= RATIO_CHECK_MIN_OUTPUT
+            && self.compressed_in > 0
+            && next / self.compressed_in > self.caps.max_expansion_ratio
+        {
+            return Err(CapBreach::Ratio);
+        }
+        self.decoded_out = next;
+        Ok(())
+    }
+}
+
+impl Write for CappedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if let Some(breach) = self.breach {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cap breached: {breach:?}"),
+            ));
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if let Err(breach) = self.check_increment(data.len()) {
+            self.breach = Some(breach);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decompression cap exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ZstdStreamDecoder {
+    dctx: DCtx<'static>,
+    caps: DecodeCaps,
+    compressed_in: u64,
+    decoded_out: u64,
+    saw_input: bool,
+    frame_complete: bool,
+    step_buf: Vec<u8>,
+}
+
+// `zstd_safe::DCtx<'static>` wraps a heap-allocated `ZSTD_DCtx` pointer which
+// libzstd permits moving across threads when owned exclusively (`&mut self`).
+unsafe impl Send for ZstdStreamDecoder {}
+
+impl ZstdStreamDecoder {
+    fn new(caps: DecodeCaps) -> Result<Self, DecodeError> {
+        let mut dctx = DCtx::create();
+        dctx.set_parameter(zstd_safe::DParameter::WindowLogMax(MAX_ZSTD_WINDOW_LOG))
+            .map_err(|code| {
+                DecodeError::CorruptStream(zstd_safe::get_error_name(code).to_owned())
+            })?;
+        Ok(Self {
+            dctx,
+            caps,
+            compressed_in: 0,
+            decoded_out: 0,
+            saw_input: false,
+            frame_complete: true,
+            step_buf: vec![0u8; ZSTD_STEP_BUF_BYTES],
+        })
+    }
+
+    fn push(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> Result<(), DecodeError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        self.saw_input = true;
+        self.compressed_in = self.compressed_in.saturating_add(chunk.len() as u64);
+
+        let mut in_buf = InBuffer::around(chunk);
+        while in_buf.pos() < chunk.len() {
+            let mut out_buf = OutBuffer::around(&mut self.step_buf);
+            let hint = self
+                .dctx
+                .decompress_stream(&mut out_buf, &mut in_buf)
+                .map_err(|code| {
+                    DecodeError::CorruptStream(zstd_safe::get_error_name(code).to_owned())
+                })?;
+            let produced = out_buf.as_slice();
+            if !produced.is_empty() {
+                let next = self.decoded_out.saturating_add(produced.len() as u64);
+                if next > self.caps.max_decoded_bytes {
+                    return Err(DecodeError::SizeCapExceeded(self.caps.max_decoded_bytes));
+                }
+                if next >= RATIO_CHECK_MIN_OUTPUT
+                    && self.compressed_in > 0
+                    && next / self.compressed_in > self.caps.max_expansion_ratio
+                {
+                    return Err(DecodeError::RatioCapExceeded);
+                }
+                self.decoded_out = next;
+                out.extend_from_slice(produced);
+            }
+            self.frame_complete = hint == 0;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), DecodeError> {
+        if self.saw_input && !self.frame_complete {
+            return Err(DecodeError::CorruptStream(
+                "truncated zstd frame".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Streaming decoder wrapper enforcing window caps, concurrency/memory budgets,
-/// maximum output size, and expansion ratio.
+/// incremental maximum output size, and expansion ratio.
 pub struct ResponseDecoder {
     inner: DecoderKind,
     _permit: Option<DecoderPermit>,
     caps: DecodeCaps,
-    compressed_in: u64,
-    decoded_out: u64,
 }
 
 enum DecoderKind {
     Identity,
-    Gzip(GzDecoder<Vec<u8>>),
+    Gzip(MultiGzDecoder<CappedWriter>),
     DeflatePending,
-    DeflateZlib(ZlibDecoder<Vec<u8>>),
-    DeflateRaw(DeflateDecoder<Vec<u8>>),
+    DeflateZlib(ZlibDecoder<CappedWriter>),
+    DeflateRaw(DeflateDecoder<CappedWriter>),
     BrotliPending,
-    Brotli(Box<DecompressorWriter<Vec<u8>>>),
-    Zstd(zstd::stream::write::Decoder<'static, Vec<u8>>),
+    Brotli(Box<DecompressorWriter<CappedWriter>>),
+    Zstd(Box<ZstdStreamDecoder>),
 }
 
 impl ResponseDecoder {
@@ -229,54 +400,62 @@ impl ResponseDecoder {
         let permit = budget.try_acquire(encoding)?;
         let inner = match encoding {
             ContentEncoding::Identity => DecoderKind::Identity,
-            ContentEncoding::Gzip => DecoderKind::Gzip(GzDecoder::new(Vec::new())),
+            ContentEncoding::Gzip => {
+                DecoderKind::Gzip(MultiGzDecoder::new(CappedWriter::new(caps)))
+            }
             ContentEncoding::Deflate => DecoderKind::DeflatePending,
             ContentEncoding::Brotli => DecoderKind::BrotliPending,
-            ContentEncoding::Zstd => {
-                let mut dec = zstd::stream::write::Decoder::new(Vec::new())
-                    .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-                dec.window_log_max(MAX_ZSTD_WINDOW_LOG)
-                    .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-                DecoderKind::Zstd(dec)
-            }
+            ContentEncoding::Zstd => DecoderKind::Zstd(Box::new(ZstdStreamDecoder::new(caps)?)),
         };
         Ok(Self {
             inner,
             _permit: permit,
             caps,
-            compressed_in: 0,
-            decoded_out: 0,
         })
     }
 
-    /// Feeds compressed input bytes and appends decoded bytes to `out`.
+    pub fn is_identity(&self) -> bool {
+        matches!(self.inner, DecoderKind::Identity)
+    }
+
+    /// Feeds compressed input bytes and appends decoded bytes to `out`, enforcing
+    /// size and expansion-ratio caps incrementally before allocation grows.
     pub fn push(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> Result<(), DecodeError> {
         if chunk.is_empty() {
             return Ok(());
         }
-        self.compressed_in = self.compressed_in.saturating_add(chunk.len() as u64);
 
         if matches!(self.inner, DecoderKind::Identity) {
             out.extend_from_slice(chunk);
-            self.decoded_out = self.decoded_out.saturating_add(chunk.len() as u64);
             return Ok(());
         }
 
         // Lazy initialization for Deflate (zlib vs raw) and Brotli (WBITS header check).
         if matches!(self.inner, DecoderKind::DeflatePending) {
-            let mut z = ZlibDecoder::new(Vec::new());
-            if z.write_all(chunk).is_ok() && z.flush().is_ok() {
-                let produced = std::mem::take(z.get_mut());
-                self.inner = DecoderKind::DeflateZlib(z);
-                return self.record_and_emit(produced, out);
+            let mut z = ZlibDecoder::new(CappedWriter::new(self.caps));
+            z.get_mut().record_input(chunk.len());
+            match z.write_all(chunk).and_then(|()| z.flush()) {
+                Ok(()) => {
+                    z.get_mut().drain_into(out);
+                    self.inner = DecoderKind::DeflateZlib(z);
+                    return Ok(());
+                }
+                Err(_) => {
+                    if let Some(cap_err) = z.get_mut().take_breach_error() {
+                        return Err(cap_err);
+                    }
+                }
             }
-            let mut raw = DeflateDecoder::new(Vec::new());
-            raw.write_all(chunk)
-                .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-            let _ = raw.flush();
-            let produced = std::mem::take(raw.get_mut());
+            let mut raw = DeflateDecoder::new(CappedWriter::new(self.caps));
+            raw.get_mut().record_input(chunk.len());
+            let res = raw.write_all(chunk).and_then(|()| raw.flush());
+            if let Some(cap_err) = raw.get_mut().take_breach_error() {
+                return Err(cap_err);
+            }
+            res.map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
+            raw.get_mut().drain_into(out);
             self.inner = DecoderKind::DeflateRaw(raw);
-            return self.record_and_emit(produced, out);
+            return Ok(());
         }
 
         if matches!(self.inner, DecoderKind::BrotliPending) {
@@ -284,98 +463,109 @@ impl ResponseDecoder {
             if wbits > MAX_BROTLI_LGWIN {
                 return Err(DecodeError::BrotliWindowTooLarge(wbits));
             }
-            let dec = DecompressorWriter::new(Vec::new(), 4096);
+            let dec = DecompressorWriter::new(CappedWriter::new(self.caps), 4096);
             self.inner = DecoderKind::Brotli(Box::new(dec));
         }
 
-        let produced = match &mut self.inner {
+        match &mut self.inner {
             DecoderKind::Identity | DecoderKind::DeflatePending | DecoderKind::BrotliPending => {
                 unreachable!()
             }
             DecoderKind::Gzip(dec) => {
-                dec.write_all(chunk)
-                    .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-                dec.flush()
-                    .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-                std::mem::take(dec.get_mut())
+                dec.get_mut().record_input(chunk.len());
+                let res = dec.write_all(chunk).and_then(|()| dec.flush());
+                if let Some(cap_err) = dec.get_mut().take_breach_error() {
+                    return Err(cap_err);
+                }
+                res.map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
+                dec.get_mut().drain_into(out);
+                Ok(())
             }
             DecoderKind::DeflateZlib(dec) => {
-                dec.write_all(chunk)
-                    .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-                dec.flush()
-                    .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-                std::mem::take(dec.get_mut())
+                dec.get_mut().record_input(chunk.len());
+                let res = dec.write_all(chunk).and_then(|()| dec.flush());
+                if let Some(cap_err) = dec.get_mut().take_breach_error() {
+                    return Err(cap_err);
+                }
+                res.map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
+                dec.get_mut().drain_into(out);
+                Ok(())
             }
             DecoderKind::DeflateRaw(dec) => {
-                dec.write_all(chunk)
-                    .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-                dec.flush()
-                    .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-                std::mem::take(dec.get_mut())
+                dec.get_mut().record_input(chunk.len());
+                let res = dec.write_all(chunk).and_then(|()| dec.flush());
+                if let Some(cap_err) = dec.get_mut().take_breach_error() {
+                    return Err(cap_err);
+                }
+                res.map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
+                dec.get_mut().drain_into(out);
+                Ok(())
             }
             DecoderKind::Brotli(dec) => {
-                dec.write_all(chunk)
-                    .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-                dec.flush()
-                    .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-                std::mem::take(dec.get_mut())
+                dec.get_mut().record_input(chunk.len());
+                let res = dec.write_all(chunk).and_then(|()| dec.flush());
+                if let Some(cap_err) = dec.get_mut().take_breach_error() {
+                    return Err(cap_err);
+                }
+                res.map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
+                dec.get_mut().drain_into(out);
+                Ok(())
             }
-            DecoderKind::Zstd(dec) => {
-                dec.write_all(chunk)
-                    .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-                dec.flush()
-                    .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-                std::mem::take(dec.get_mut())
-            }
-        };
-
-        self.record_and_emit(produced, out)
+            DecoderKind::Zstd(dec) => dec.push(chunk, out),
+        }
     }
 
     /// Finalizes the stream and emits any remaining decoded tail bytes.
     pub fn finish(mut self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
         let inner = std::mem::replace(&mut self.inner, DecoderKind::Identity);
-        let produced = match inner {
+        match inner {
             DecoderKind::Identity | DecoderKind::DeflatePending | DecoderKind::BrotliPending => {
-                return Ok(());
+                Ok(())
             }
-            DecoderKind::Gzip(dec) => dec
-                .finish()
-                .map_err(|e| DecodeError::CorruptStream(e.to_string()))?,
-            DecoderKind::DeflateZlib(dec) => dec
-                .finish()
-                .map_err(|e| DecodeError::CorruptStream(e.to_string()))?,
-            DecoderKind::DeflateRaw(dec) => dec
-                .finish()
-                .map_err(|e| DecodeError::CorruptStream(e.to_string()))?,
+            DecoderKind::Gzip(mut dec) => {
+                let res = dec.try_finish();
+                if let Some(cap_err) = dec.get_mut().take_breach_error() {
+                    return Err(cap_err);
+                }
+                res.map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
+                dec.get_mut().drain_into(out);
+                Ok(())
+            }
+            DecoderKind::DeflateZlib(mut dec) => {
+                let res = dec.try_finish();
+                if let Some(cap_err) = dec.get_mut().take_breach_error() {
+                    return Err(cap_err);
+                }
+                res.map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
+                dec.get_mut().drain_into(out);
+                Ok(())
+            }
+            DecoderKind::DeflateRaw(mut dec) => {
+                let res = dec.try_finish();
+                if let Some(cap_err) = dec.get_mut().take_breach_error() {
+                    return Err(cap_err);
+                }
+                res.map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
+                dec.get_mut().drain_into(out);
+                Ok(())
+            }
             DecoderKind::Brotli(mut dec) => {
-                dec.flush()
-                    .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-                dec.into_inner()
-                    .map_err(|_| DecodeError::CorruptStream("truncated brotli stream".to_owned()))?
+                let flush_res = dec.flush();
+                if let Some(cap_err) = dec.get_mut().take_breach_error() {
+                    return Err(cap_err);
+                }
+                flush_res.map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
+                let mut writer = dec.into_inner().map_err(|_| {
+                    DecodeError::CorruptStream("truncated brotli stream".to_owned())
+                })?;
+                if let Some(cap_err) = writer.take_breach_error() {
+                    return Err(cap_err);
+                }
+                writer.drain_into(out);
+                Ok(())
             }
-            DecoderKind::Zstd(mut dec) => {
-                dec.flush()
-                    .map_err(|e| DecodeError::CorruptStream(e.to_string()))?;
-                dec.into_inner()
-            }
-        };
-        self.record_and_emit(produced, out)
-    }
-
-    fn record_and_emit(&mut self, produced: Vec<u8>, out: &mut Vec<u8>) -> Result<(), DecodeError> {
-        self.decoded_out = self.decoded_out.saturating_add(produced.len() as u64);
-        if self.decoded_out > self.caps.max_decoded_bytes {
-            return Err(DecodeError::SizeCapExceeded(self.caps.max_decoded_bytes));
+            DecoderKind::Zstd(dec) => dec.finish(),
         }
-        if self.decoded_out >= RATIO_CHECK_MIN_OUTPUT
-            && self.compressed_in > 0
-            && self.decoded_out / self.compressed_in > self.caps.max_expansion_ratio
-        {
-            return Err(DecodeError::RatioCapExceeded);
-        }
-        out.extend_from_slice(&produced);
-        Ok(())
     }
 }
 
@@ -406,10 +596,26 @@ mod tests {
     }
 
     #[test]
-    fn brotli_decoder_rejects_lgwin_above_22_and_accepts_lgwin_22() {
+    fn brotli_decoder_accepts_lgwin_17_and_22_and_rejects_above_22() {
         let budget = Arc::new(DecoderBudget::default());
 
-        // Compress with lgwin=22 -> accepted.
+        // RFC 7932 lgwin=17 has bits[0..7] = 0b0000001; bit 7 is ISLAST so 0x81 is valid lgwin=17!
+        assert_eq!(parse_brotli_wbits(0x01).unwrap(), 17);
+        assert_eq!(parse_brotli_wbits(0x81).unwrap(), 17);
+        let mut br17 = Vec::new();
+        {
+            let mut enc = brotli::CompressorWriter::new(&mut br17, 4096, 4, 17);
+            enc.write_all(b"hello brotli window 17").unwrap();
+        }
+        assert_eq!(parse_brotli_wbits(br17[0]).unwrap(), 17);
+        let mut dec17 =
+            ResponseDecoder::new(ContentEncoding::Brotli, &budget, DecodeCaps::default()).unwrap();
+        let mut out17 = Vec::new();
+        dec17.push(&br17, &mut out17).unwrap();
+        dec17.finish(&mut out17).unwrap();
+        assert_eq!(out17, b"hello brotli window 17");
+
+        // lgwin=22 -> accepted.
         let mut br22 = Vec::new();
         {
             let mut enc = brotli::CompressorWriter::new(&mut br22, 4096, 4, 22);
@@ -423,7 +629,7 @@ mod tests {
         dec.finish(&mut out).unwrap();
         assert_eq!(out, b"hello brotli window 22 payload");
 
-        // Compress with lgwin=24 -> rejected before allocating brotli decoder.
+        // lgwin=24 -> rejected before allocating brotli decoder.
         let mut br24 = Vec::new();
         {
             let mut enc = brotli::CompressorWriter::new(&mut br24, 4096, 4, 24);
@@ -442,7 +648,6 @@ mod tests {
     #[test]
     fn decoder_budget_fails_fast_when_heavy_slots_or_memory_exhausted() {
         let budget = Arc::new(DecoderBudget::new(4, 36 * 1024 * 1024));
-        // Three brotli decoders reserve 3 * 12 MiB = 36 MiB; fourth fails fast.
         let p1 = budget
             .try_acquire(ContentEncoding::Brotli)
             .unwrap()
@@ -465,31 +670,76 @@ mod tests {
     }
 
     #[test]
-    fn gzip_and_zstd_decoders_enforce_size_and_ratio_caps() {
+    fn decoders_enforce_caps_incrementally_and_handle_multi_gzip_and_truncated_zstd() {
         let budget = Arc::new(DecoderBudget::default());
 
-        // Gzip bomb (2 MiB of zeros compresses to ~2 KiB -> ratio > 100x).
-        let zeros = vec![0u8; 2 * 1024 * 1024];
-        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
-        gz.write_all(&zeros).unwrap();
-        let compressed = gz.finish().unwrap();
-
-        let mut dec =
-            ResponseDecoder::new(ContentEncoding::Gzip, &budget, DecodeCaps::default()).unwrap();
-        let mut out = Vec::new();
+        // 1. 32 MiB zero bomb compressed with zstd (~100 bytes) under 1 MiB cap must fail
+        // incrementally with out.len() strictly <= 1 MiB (never expands to 32 MiB!).
+        let zeros = vec![0u8; 32 * 1024 * 1024];
+        let zstd_bomb = zstd::stream::encode_all(&zeros[..], 3).unwrap();
+        let ratio_caps = DecodeCaps {
+            max_decoded_bytes: 2 * 1024 * 1024,
+            max_expansion_ratio: 100,
+        };
+        let mut zdec = ResponseDecoder::new(ContentEncoding::Zstd, &budget, ratio_caps).unwrap();
+        let mut zout = Vec::new();
         assert!(matches!(
-            dec.push(&compressed, &mut out),
+            zdec.push(&zstd_bomb, &mut zout),
             Err(DecodeError::RatioCapExceeded)
         ));
+        assert!(zout.len() <= 1024 * 1024);
 
-        // Zstd streaming level 3 round-trip works with window_log_max(23).
-        let payload = b"zstd streaming response with secret".repeat(128);
-        let zstd_bytes = zstd::stream::encode_all(&payload[..], 3).unwrap();
-        let mut zdec =
+        let size_caps = DecodeCaps {
+            max_decoded_bytes: 512 * 1024,
+            max_expansion_ratio: 100,
+        };
+        let mut zdec2 = ResponseDecoder::new(ContentEncoding::Zstd, &budget, size_caps).unwrap();
+        let mut zout2 = Vec::new();
+        assert!(matches!(
+            zdec2.push(&zstd_bomb, &mut zout2),
+            Err(DecodeError::SizeCapExceeded(524_288))
+        ));
+        assert!(zout2.len() <= 512 * 1024);
+
+        // 2. Gzip bomb under 512 KiB size cap aborts incrementally inside CappedWriter.
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&zeros[..4 * 1024 * 1024]).unwrap();
+        let gz_bomb = gz.finish().unwrap();
+        let mut gdec = ResponseDecoder::new(ContentEncoding::Gzip, &budget, size_caps).unwrap();
+        let mut gout = Vec::new();
+        assert!(matches!(
+            gdec.push(&gz_bomb, &mut gout),
+            Err(DecodeError::SizeCapExceeded(524_288))
+        ));
+        assert!(gout.is_empty());
+
+        // 3. Multi-member gzip decodes all members cleanly.
+        let mut multi_gz = Vec::new();
+        for part in [b"member-one-".as_slice(), b"member-two".as_slice()] {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(part).unwrap();
+            multi_gz.extend_from_slice(&enc.finish().unwrap());
+        }
+        let mut mdec =
+            ResponseDecoder::new(ContentEncoding::Gzip, &budget, DecodeCaps::default()).unwrap();
+        let mut mout = Vec::new();
+        mdec.push(&multi_gz, &mut mout).unwrap();
+        mdec.finish(&mut mout).unwrap();
+        assert_eq!(mout, b"member-one-member-two");
+
+        // 4. Truncated zstd frame is rejected at finish().
+        let valid_zstd =
+            zstd::stream::encode_all(&b"hello zstd streaming payload".repeat(32)[..], 3).unwrap();
+        let truncated = &valid_zstd[..valid_zstd.len() - 4];
+        let mut tdec =
             ResponseDecoder::new(ContentEncoding::Zstd, &budget, DecodeCaps::default()).unwrap();
-        let mut zout = Vec::new();
-        zdec.push(&zstd_bytes, &mut zout).unwrap();
-        zdec.finish(&mut zout).unwrap();
-        assert_eq!(zout, payload);
+        let mut tout = Vec::new();
+        let push_res = tdec.push(truncated, &mut tout);
+        if push_res.is_ok() {
+            assert!(matches!(
+                tdec.finish(&mut tout),
+                Err(DecodeError::CorruptStream(_))
+            ));
+        }
     }
 }

@@ -156,7 +156,7 @@ proptest! {
             &bindings,
         );
         if !payload.contains(standin) {
-            prop_assert!(matches!(res, WsFrameAction::Forward(_)));
+            prop_assert_eq!(res, WsFrameAction::Forward);
         }
     }
 }

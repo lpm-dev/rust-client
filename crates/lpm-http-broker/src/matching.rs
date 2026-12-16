@@ -171,9 +171,9 @@ pub fn validate_resolved_connect_addr(
 
 /// Validates a chained corporate upstream proxy address.
 ///
-/// Per Appendix F, non-LPM loopback proxies (cntlm, Px, Zscaler) are ALLOWED;
-/// only LPM's own listener or the broker port block (`23552..=23615`) on local
-/// addresses is refused.
+/// Non-LPM loopback proxies (cntlm, Px, Zscaler) are permitted; only LPM's own
+/// listener or the broker port block (`23552..=23615`) on local addresses is
+/// refused.
 pub fn validate_chained_proxy_target(
     host: &str,
     port: u16,
@@ -189,16 +189,7 @@ pub fn validate_chained_proxy_target(
     let norm = normalize_host(clean);
     let is_local = norm == "localhost"
         || norm.ends_with(".localhost")
-        || norm.parse::<IpAddr>().is_ok_and(|ip| {
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || match ip {
-                    IpAddr::V6(v6) => v6
-                        .to_ipv4_mapped()
-                        .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified()),
-                    IpAddr::V4(_) => false,
-                }
-        })
+        || norm.parse::<IpAddr>().is_ok_and(is_local_bind_ip)
         || looks_like_numeric_ip_shorthand(&norm);
     if is_local
         && (port == own_listen_addr.port()
@@ -207,6 +198,31 @@ pub fn validate_chained_proxy_target(
         return Err("chained upstream proxy cannot target LPM's listener or broker port block");
     }
     Ok(())
+}
+
+/// Validates a DNS-resolved chained corporate proxy `SocketAddr`.
+pub fn validate_resolved_chained_proxy_addr(
+    addr: SocketAddr,
+    own_listen_addr: SocketAddr,
+) -> Result<(), &'static str> {
+    if is_local_bind_ip(addr.ip())
+        && (addr.port() == own_listen_addr.port()
+            || (BROKER_PORT_BLOCK_START..=BROKER_PORT_BLOCK_END).contains(&addr.port()))
+    {
+        return Err("chained upstream proxy resolved to LPM's listener or broker port block");
+    }
+    Ok(())
+}
+
+fn is_local_bind_ip(ip: IpAddr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || match ip {
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified()),
+            IpAddr::V4(_) => false,
+        }
 }
 
 fn looks_like_numeric_ip_shorthand(norm: &str) -> bool {
@@ -494,6 +510,11 @@ pub fn canonicalize_and_fold_path(raw_path: &str) -> Result<ParsedPath, RequestR
         {
             return Err(reject("decoded path segment contains disallowed byte"));
         }
+        // Refuse any remaining valid `%HH` percent-escape after single decoding
+        // (catches mixed double/triple encodings such as `%25%32%65` and `%25%32%66`).
+        if contains_percent_escape(decoded.as_bytes()) {
+            return Err(reject("double-encoded percent-escape in request path"));
+        }
         // Check dot-segments and matrix-param dot-segments (`.;`, `..;`).
         let before_semi = decoded.split(';').next().unwrap_or(decoded);
         if before_semi == "." || before_semi == ".." {
@@ -556,7 +577,19 @@ fn from_hex_digit(b: u8) -> Option<u8> {
     }
 }
 
-/// Checks if a request carries a method-override header or `_method` query param.
+fn contains_percent_escape(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' && decode_hex_pair(bytes[i + 1], bytes[i + 2]).is_some() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Checks if a request carries a method-override header or `_method` query param
+/// (including percent-encoded query keys such as `%5Fmethod` or `_m%65thod`).
 pub fn has_method_override(headers: &HeaderMap, query: Option<&str>) -> bool {
     for &name in METHOD_OVERRIDE_HEADERS {
         if headers.contains_key(name) {
@@ -565,9 +598,15 @@ pub fn has_method_override(headers: &HeaderMap, query: Option<&str>) -> bool {
     }
     if let Some(q) = query {
         for pair in q.split('&') {
-            let key = pair.split('=').next().unwrap_or("");
-            if key.eq_ignore_ascii_case("_method") {
+            let raw_key = pair.split('=').next().unwrap_or("");
+            if raw_key.eq_ignore_ascii_case("_method") {
                 return true;
+            }
+            if raw_key.contains('%') {
+                let decoded = percent_decode_str(raw_key).decode_utf8_lossy();
+                if decoded.eq_ignore_ascii_case("_method") {
+                    return true;
+                }
             }
         }
     }
@@ -657,6 +696,7 @@ pub fn inspect_and_substitute_request(
     // First scan EVERY binding in the session to detect endpoint mismatches
     // (sending a stand-in bound to host B over host A's tunnel) and unauthorized
     // placements anywhere in path, headers, or query.
+    let decoded_basics = decode_all_basic_auths(headers);
     let mut found_any_standin = false;
     let mut matched_bindings: Vec<usize> = Vec::new();
 
@@ -670,6 +710,7 @@ pub fn inspect_and_substitute_request(
             &parsed_path.canonical,
             raw_query.as_deref(),
             headers,
+            &decoded_basics,
             s,
         );
         if !present {
@@ -698,7 +739,7 @@ pub fn inspect_and_substitute_request(
     }
 
     // Method-override headers or `_method` query param are refused on any request
-    // carrying a stand-in (Appendix F).
+    // carrying a stand-in.
     if has_method_override(headers, raw_query.as_deref()) {
         return Err(RequestRejection::new(
             StatusCode::BAD_REQUEST,
@@ -879,11 +920,68 @@ enum SubstitutionTarget {
     QueryParamReplace { pair_idx: usize, param_name: String },
 }
 
+/// Inspects a request body buffer for ANY active session binding's stand-in.
+///
+/// A stand-in in an HTTP request body is never an allowed placement:
+/// - Stand-in for another bound host -> `403 credential_endpoint_mismatch`.
+/// - Stand-in for this bound host -> `403 credential_placement_mismatch`.
+pub fn check_body_for_standins(
+    body: &[u8],
+    connect_host: &str,
+    bindings: &[ActiveHttpBinding],
+) -> Result<(), RequestRejection> {
+    if body.is_empty() || bindings.is_empty() {
+        return Ok(());
+    }
+    for active in bindings {
+        let needle = active.standin.as_bytes();
+        if needle.is_empty() || body.len() < needle.len() {
+            continue;
+        }
+        if body.windows(needle.len()).any(|w| w == needle) {
+            if !binding_matches_host(&active.binding, connect_host) {
+                return Err(RequestRejection::new(
+                    StatusCode::FORBIDDEN,
+                    "credential_endpoint_mismatch",
+                    format!(
+                        "stand-in for {} sent in body to non-bound host {}",
+                        active.env_key, connect_host
+                    ),
+                    Some(active.env_key.clone()),
+                ));
+            }
+            return Err(RequestRejection::new(
+                StatusCode::FORBIDDEN,
+                "credential_placement_mismatch",
+                format!(
+                    "stand-in for {} is not allowed in the request body",
+                    active.env_key
+                ),
+                Some(active.env_key.clone()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_all_basic_auths(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for hv in headers.get_all(AUTHORIZATION) {
+        if let Ok(v) = hv.to_str()
+            && let Some(pair) = decode_basic_auth(v)
+        {
+            out.push(pair);
+        }
+    }
+    out
+}
+
 fn request_contains_standin(
     raw_path: &str,
     canonical_path: &str,
     raw_query: Option<&str>,
     headers: &HeaderMap,
+    decoded_basics: &[(String, String)],
     standin: &str,
 ) -> bool {
     if raw_path.contains(standin) || canonical_path.contains(standin) {
@@ -899,17 +997,15 @@ fn request_contains_standin(
             return true;
         }
     }
-    for (name, val) in headers {
-        let Ok(v) = val.to_str() else {
-            continue;
-        };
-        if v.contains(standin) {
+    for val in headers.values() {
+        if let Ok(v) = val.to_str()
+            && v.contains(standin)
+        {
             return true;
         }
-        if name == AUTHORIZATION
-            && let Some(decoded) = decode_basic_auth(v)
-            && (decoded.0.contains(standin) || decoded.1.contains(standin))
-        {
+    }
+    for (u, p) in decoded_basics {
+        if u.contains(standin) || p.contains(standin) {
             return true;
         }
     }
@@ -1150,13 +1246,17 @@ fn match_authorization_placement(
                 .iter()
                 .any(|p| matches!(p, HttpPlacement::BasicUsername {}))
         {
+            // Static `real:` form is already pre-registered in `add_session()`.
             let encoded = STANDARD.encode(format!("{real_str}:"));
-            extra_scrub_forms.push(Zeroizing::new(encoded.as_bytes().to_vec()));
             return Some(format!("{scheme} {encoded}"));
         }
         if pass == standin && !user.contains(standin) {
+            let mut dynamic_username = false;
             let allowed_basic_pw = placements.iter().any(|p| match p {
-                HttpPlacement::BasicPassword { username: None } => true,
+                HttpPlacement::BasicPassword { username: None } => {
+                    dynamic_username = true;
+                    true
+                }
                 HttpPlacement::BasicPassword {
                     username: Some(expected),
                 } => user == *expected,
@@ -1168,7 +1268,11 @@ fn match_authorization_placement(
                 pair.push(b':');
                 pair.extend_from_slice(real_str.as_bytes());
                 let encoded = STANDARD.encode(pair.as_slice());
-                extra_scrub_forms.push(Zeroizing::new(encoded.as_bytes().to_vec()));
+                // Only dynamic (unpinned) usernames need runtime scrubber registration;
+                // pinned usernames are already pre-registered in `add_session()`.
+                if dynamic_username {
+                    extra_scrub_forms.push(Zeroizing::new(encoded.as_bytes().to_vec()));
+                }
                 return Some(format!("{scheme} {encoded}"));
             }
         }

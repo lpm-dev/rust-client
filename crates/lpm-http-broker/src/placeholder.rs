@@ -1,8 +1,6 @@
 //! Format-preserving HTTP credential stand-in generator and injected-form
 //! derivation for response scrubbing.
 
-use std::collections::BTreeSet;
-
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use lpm_env_companion::brokered::{
@@ -225,28 +223,34 @@ impl InjectedForms {
         basic_usernames: &[String],
         include_basic_user: bool,
     ) -> Self {
-        let mut unique = BTreeSet::<Vec<u8>>::new();
+        let mut forms = Vec::<Zeroizing<Vec<u8>>>::new();
+        let mut push_unique = |bytes: Vec<u8>| {
+            if !bytes.is_empty()
+                && !forms
+                    .iter()
+                    .any(|existing| existing.as_slice() == bytes.as_slice())
+            {
+                forms.push(Zeroizing::new(bytes));
+            }
+        };
         if !real_secret.is_empty() {
-            unique.insert(real_secret.to_vec());
+            push_unique(real_secret.to_vec());
         }
         if let Ok(s) = std::str::from_utf8(real_secret) {
-            let query_enc = utf8_percent_encode(s, QUERY_VALUE_ENCODE_SET).to_string();
-            if !query_enc.is_empty() {
-                unique.insert(query_enc.into_bytes());
-            }
-            let strict_enc = utf8_percent_encode(s, NON_ALPHANUMERIC).to_string();
-            if !strict_enc.is_empty() {
-                unique.insert(strict_enc.into_bytes());
-            }
-            if let Ok(json_quoted) = serde_json::to_string(s)
-                && json_quoted.len() >= 2
-            {
-                let inner = &json_quoted[1..json_quoted.len() - 1];
-                if !inner.is_empty() {
-                    unique.insert(inner.as_bytes().to_vec());
-                }
-                if inner.contains('/') {
-                    unique.insert(inner.replace('/', r"\/").into_bytes());
+            let query_enc =
+                Zeroizing::new(utf8_percent_encode(s, QUERY_VALUE_ENCODE_SET).to_string());
+            push_unique(query_enc.as_bytes().to_vec());
+            let strict_enc = Zeroizing::new(utf8_percent_encode(s, NON_ALPHANUMERIC).to_string());
+            push_unique(strict_enc.as_bytes().to_vec());
+            if let Ok(quoted) = serde_json::to_string(s) {
+                let json_quoted = Zeroizing::new(quoted);
+                if json_quoted.len() >= 2 {
+                    let inner = &json_quoted[1..json_quoted.len() - 1];
+                    push_unique(inner.as_bytes().to_vec());
+                    if inner.contains('/') {
+                        let slashed = Zeroizing::new(inner.replace('/', r"\/"));
+                        push_unique(slashed.as_bytes().to_vec());
+                    }
                 }
             }
         }
@@ -255,15 +259,16 @@ impl InjectedForms {
             pair.extend_from_slice(user.as_bytes());
             pair.push(b':');
             pair.extend_from_slice(real_secret);
-            unique.insert(STANDARD.encode(pair.as_slice()).into_bytes());
+            let encoded = Zeroizing::new(STANDARD.encode(pair.as_slice()));
+            push_unique(encoded.as_bytes().to_vec());
         }
         if include_basic_user {
             let mut pair = Zeroizing::new(Vec::with_capacity(real_secret.len() + 1));
             pair.extend_from_slice(real_secret);
             pair.push(b':');
-            unique.insert(STANDARD.encode(pair.as_slice()).into_bytes());
+            let encoded = Zeroizing::new(STANDARD.encode(pair.as_slice()));
+            push_unique(encoded.as_bytes().to_vec());
         }
-        let forms = unique.into_iter().map(Zeroizing::new).collect();
         Self { forms }
     }
 

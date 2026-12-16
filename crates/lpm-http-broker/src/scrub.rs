@@ -1,11 +1,14 @@
 //! High-speed streaming response scrubber with rare 4-byte window prefiltering
-//! (SIMD Teddy <= 64 windows, DFA beyond), prefix-only hold-back, header/trailer
-//! scrubbing, and JSON response field redaction.
+//! (SIMD Teddy <= 64 windows, DFA beyond), prefix-only hold-back, overlapping
+//! match merging, zero-copy `Bytes` fast path, header/trailer scrubbing, and
+//! fail-closed JSON response field redaction.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
+use bytes::Bytes;
 use http::HeaderMap;
 use http::header::HeaderValue;
 use serde_json::Value;
@@ -15,31 +18,27 @@ pub const REDACTED_MARKER: &[u8] = b"[redacted]";
 pub const REDACTED_STR: &str = "[redacted]";
 const PREFILTER_WINDOW_LEN: usize = 4;
 const TEDDY_MAX_WINDOWS: usize = 64;
+const SCRATCH_SHRINK_THRESHOLD: usize = 64 * 1024;
 
 /// Compiled immutable scrubber shared across all connections in a session.
 pub struct ResponseScrubber {
     forms: Vec<Zeroizing<Vec<u8>>>,
     max_form_len: usize,
-    /// When every form has length >= 4, we use the rare 4-byte window prefilter
-    /// (Teddy <= 64 windows, DFA beyond) and verify full matches on hit.
-    /// Otherwise we fall back to direct Aho-Corasick over the full forms.
-    engine: MatchEngine,
+    /// Rare 4-byte window prefilter for all forms of length >= 4.
+    long_prefilter: Option<PrefilterEngine>,
+    /// Direct DFA for any rare `< 4`-byte forms so they never disable the
+    /// 4-byte prefilter for normal secrets in the same session.
+    short_ac: Option<AhoCorasick>,
     /// Fast lookup of whether any form begins with byte `b`.
     starts_with_byte: [bool; 256],
     /// Form indices grouped by their first byte, for exact prefix-only hold-back.
     forms_by_first_byte: Vec<Vec<usize>>,
 }
 
-enum MatchEngine {
-    Empty,
-    Prefilter {
-        ac: AhoCorasick,
-        /// For each prefilter pattern ID, the list of `(form_index, offset_in_form)`.
-        candidates: Vec<Vec<(usize, usize)>>,
-    },
-    Direct {
-        ac: AhoCorasick,
-    },
+struct PrefilterEngine {
+    ac: AhoCorasick,
+    /// For each prefilter pattern ID, the list of `(form_index, offset_in_form)`.
+    candidates: Vec<Vec<(usize, usize)>>,
 }
 
 impl std::fmt::Debug for ResponseScrubber {
@@ -68,13 +67,13 @@ impl ResponseScrubber {
             return Self {
                 forms,
                 max_form_len: 0,
-                engine: MatchEngine::Empty,
+                long_prefilter: None,
+                short_ac: None,
                 starts_with_byte: [false; 256],
                 forms_by_first_byte: vec![Vec::new(); 256],
             };
         }
 
-        // Sort longest-first so verification prefers longest match at a position.
         forms.sort_by(|a, b| {
             b.len()
                 .cmp(&a.len())
@@ -90,13 +89,13 @@ impl ResponseScrubber {
             forms_by_first_byte[b].push(idx);
         }
 
-        let all_long_enough = forms.iter().all(|f| f.len() >= PREFILTER_WINDOW_LEN);
-        let engine = if all_long_enough {
-            let mut window_to_id: HashMap<[u8; PREFILTER_WINDOW_LEN], usize> = HashMap::new();
-            let mut windows: Vec<[u8; PREFILTER_WINDOW_LEN]> = Vec::new();
-            let mut candidates: Vec<Vec<(usize, usize)>> = Vec::new();
+        let mut window_to_id: HashMap<[u8; PREFILTER_WINDOW_LEN], usize> = HashMap::new();
+        let mut windows: Vec<[u8; PREFILTER_WINDOW_LEN]> = Vec::new();
+        let mut candidates: Vec<Vec<(usize, usize)>> = Vec::new();
+        let mut short_slices: Vec<&[u8]> = Vec::new();
 
-            for (form_idx, form) in forms.iter().enumerate() {
+        for (form_idx, form) in forms.iter().enumerate() {
+            if form.len() >= PREFILTER_WINDOW_LEN {
                 let (off, win) = select_rarest_window(form.as_slice());
                 let pat_id = if let Some(&id) = window_to_id.get(&win) {
                     id
@@ -108,10 +107,16 @@ impl ResponseScrubber {
                     id
                 };
                 candidates[pat_id].push((form_idx, off));
+            } else {
+                short_slices.push(form.as_slice());
             }
+        }
 
-            // aho-corasick automatically engages SIMD Teddy as its prefilter for
-            // <= 64 4-byte patterns; beyond 64 windows we force a DFA.
+        let long_prefilter = if windows.is_empty() {
+            None
+        } else {
+            // aho-corasick engages SIMD Teddy automatically for <= 64 4-byte patterns;
+            // beyond 64 windows we select a DFA.
             let mut builder = AhoCorasickBuilder::new();
             builder.match_kind(MatchKind::Standard).prefilter(true);
             if windows.len() > TEDDY_MAX_WINDOWS {
@@ -126,25 +131,39 @@ impl ResponseScrubber {
                         .build(&windows)
                 })
                 .expect("valid prefilter windows");
+            Some(PrefilterEngine { ac, candidates })
+        };
 
-            MatchEngine::Prefilter { ac, candidates }
+        let short_ac = if short_slices.is_empty() {
+            None
         } else {
-            let slices: Vec<&[u8]> = forms.iter().map(|f| f.as_slice()).collect();
-            let ac = AhoCorasickBuilder::new()
-                .match_kind(MatchKind::LeftmostLongest)
-                .kind(Some(AhoCorasickKind::DFA))
-                .build(&slices)
-                .expect("valid direct forms");
-            MatchEngine::Direct { ac }
+            Some(
+                AhoCorasickBuilder::new()
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .kind(Some(AhoCorasickKind::DFA))
+                    .build(&short_slices)
+                    .expect("valid short forms"),
+            )
         };
 
         Self {
             forms,
             max_form_len,
-            engine,
+            long_prefilter,
+            short_ac,
             starts_with_byte,
             forms_by_first_byte,
         }
+    }
+
+    pub fn form_count(&self) -> usize {
+        self.forms.len()
+    }
+
+    pub fn contains_form(&self, form: &[u8]) -> bool {
+        self.forms
+            .iter()
+            .any(|existing| existing.as_slice() == form)
     }
 
     /// Returns a new scrubber that includes `extra` forms alongside the existing ones.
@@ -158,62 +177,89 @@ impl ResponseScrubber {
         self.forms.is_empty()
     }
 
-    /// Scrubs a complete byte buffer in one shot. Returns `(scrubbed_bytes, any_redacted)`.
-    pub fn scrub_slice(&self, input: &[u8]) -> (Vec<u8>, bool) {
-        if self.forms.is_empty() || input.is_empty() {
-            return (input.to_vec(), false);
+    /// Returns true if `buf` has NO possible match according to the prefilter(s).
+    #[inline]
+    fn fast_no_hit(&self, buf: &[u8]) -> bool {
+        if let Some(ref pre) = self.long_prefilter
+            && pre.ac.find(buf).is_some()
+        {
+            return false;
         }
-        let matches = self.find_all_matches(input);
+        if let Some(ref short) = self.short_ac
+            && short.find(buf).is_some()
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Returns true if `buf` contains at least one complete injected form.
+    pub fn has_match(&self, buf: &[u8]) -> bool {
+        if self.forms.is_empty() || buf.is_empty() || self.fast_no_hit(buf) {
+            return false;
+        }
+        !self.find_merged_matches(buf).is_empty()
+    }
+
+    /// Scrubs `input` without allocating when no injected form is present.
+    pub fn scrub_slice_cow<'a>(&self, input: &'a [u8]) -> (Cow<'a, [u8]>, bool) {
+        if self.forms.is_empty() || input.is_empty() || self.fast_no_hit(input) {
+            return (Cow::Borrowed(input), false);
+        }
+        let matches = self.find_merged_matches(input);
         if matches.is_empty() {
-            return (input.to_vec(), false);
+            return (Cow::Borrowed(input), false);
         }
         let mut out = Vec::with_capacity(input.len());
         let mut cursor = 0usize;
         for (start, end) in matches {
-            if start < cursor {
-                continue;
-            }
             out.extend_from_slice(&input[cursor..start]);
             out.extend_from_slice(REDACTED_MARKER);
             cursor = end;
         }
         out.extend_from_slice(&input[cursor..]);
-        (out, true)
+        (Cow::Owned(out), true)
     }
 
-    /// Scrubs all header values in `headers` in-place. Returns true if any header changed.
+    /// Scrubs a complete byte buffer in one shot. Returns `(scrubbed_bytes, any_redacted)`.
+    pub fn scrub_slice(&self, input: &[u8]) -> (Vec<u8>, bool) {
+        let (cow, hit) = self.scrub_slice_cow(input);
+        (cow.into_owned(), hit)
+    }
+
+    /// Scrubs all header values in `headers` in-place. Zero allocations when no
+    /// header matches any secret form.
     pub fn scrub_headers(&self, headers: &mut HeaderMap) -> bool {
-        if self.forms.is_empty() {
+        if self.forms.is_empty() || headers.is_empty() {
             return false;
         }
-        let mut changed = false;
-        let keys: Vec<_> = headers.keys().cloned().collect();
-        for key in keys {
-            let orig_vals: Vec<Vec<u8>> = headers
-                .get_all(&key)
-                .iter()
-                .map(|v| v.as_bytes().to_vec())
-                .collect();
-            let mut any_val_changed = false;
-            let mut new_vals = Vec::with_capacity(orig_vals.len());
-            for bytes in orig_vals {
-                let (scrubbed, hit) = self.scrub_slice(&bytes);
-                if hit {
-                    any_val_changed = true;
-                }
-                new_vals.push(scrubbed);
-            }
-            if any_val_changed {
-                changed = true;
-                headers.remove(&key);
-                for bytes in new_vals {
-                    let hv = HeaderValue::from_bytes(&bytes)
-                        .unwrap_or_else(|_| HeaderValue::from_static(REDACTED_STR));
-                    headers.append(&key, hv);
-                }
+        // Read-only scan first: zero heap allocations on clean responses.
+        let mut dirty_keys = Vec::new();
+        for (name, val) in headers.iter() {
+            if self.has_match(val.as_bytes()) && !dirty_keys.iter().any(|existing| existing == name)
+            {
+                dirty_keys.push(name.clone());
             }
         }
-        changed
+        if dirty_keys.is_empty() {
+            return false;
+        }
+        for key in dirty_keys {
+            let new_vals: Vec<HeaderValue> = headers
+                .get_all(&key)
+                .iter()
+                .map(|v| {
+                    let (cow, _) = self.scrub_slice_cow(v.as_bytes());
+                    HeaderValue::from_bytes(cow.as_ref())
+                        .unwrap_or_else(|_| HeaderValue::from_static(REDACTED_STR))
+                })
+                .collect();
+            headers.remove(&key);
+            for hv in new_vals {
+                headers.append(&key, hv);
+            }
+        }
+        true
     }
 
     /// Starts a stateful streaming scrubber with prefix-only hold-back.
@@ -226,50 +272,43 @@ impl ResponseScrubber {
         }
     }
 
-    /// Finds all non-overlapping leftmost-longest full-form matches in `buf`.
-    fn find_all_matches(&self, buf: &[u8]) -> Vec<(usize, usize)> {
-        match &self.engine {
-            MatchEngine::Empty => Vec::new(),
-            MatchEngine::Direct { ac } => ac.find_iter(buf).map(|m| (m.start(), m.end())).collect(),
-            MatchEngine::Prefilter { ac, candidates } => {
-                // Fast check: no prefilter window appears anywhere in `buf`.
-                let mut iter = ac.find_overlapping_iter(buf);
-                let Some(first) = iter.next() else {
-                    return Vec::new();
-                };
-                let mut raw_hits: Vec<(usize, usize)> = Vec::new();
+    /// Finds all full-form matches in `buf` and MERGES overlapping intervals so
+    /// the non-overlapping tail of a second overlapping form can never leak.
+    fn find_merged_matches(&self, buf: &[u8]) -> Vec<(usize, usize)> {
+        let mut raw_hits: Vec<(usize, usize)> = Vec::new();
+        if let Some(ref pre) = self.long_prefilter {
+            for m in pre.ac.find_overlapping_iter(buf) {
                 self.verify_window_hit(
                     buf,
-                    first.pattern().as_usize(),
-                    first.start(),
-                    candidates,
+                    m.pattern().as_usize(),
+                    m.start(),
+                    &pre.candidates,
                     &mut raw_hits,
                 );
-                for m in iter {
-                    self.verify_window_hit(
-                        buf,
-                        m.pattern().as_usize(),
-                        m.start(),
-                        candidates,
-                        &mut raw_hits,
-                    );
-                }
-                if raw_hits.is_empty() {
-                    return Vec::new();
-                }
-                // Sort by start ascending, then length descending (leftmost-longest).
-                raw_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-                let mut resolved = Vec::with_capacity(raw_hits.len());
-                let mut cursor = 0usize;
-                for (start, end) in raw_hits {
-                    if start >= cursor {
-                        resolved.push((start, end));
-                        cursor = end;
-                    }
-                }
-                resolved
             }
         }
+        if let Some(ref short) = self.short_ac {
+            for m in short.find_overlapping_iter(buf) {
+                raw_hits.push((m.start(), m.end()));
+            }
+        }
+        if raw_hits.is_empty() {
+            return Vec::new();
+        }
+        raw_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_hits.len());
+        for (start, end) in raw_hits {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                continue;
+            }
+            merged.push((start, end));
+        }
+        merged
     }
 
     fn verify_window_hit(
@@ -318,7 +357,8 @@ impl ResponseScrubber {
     }
 }
 
-/// Stateful streaming scrubber with exact prefix-only hold-back.
+/// Stateful streaming scrubber with exact prefix-only hold-back and a zero-copy
+/// `Bytes` fast path for identity streams.
 pub struct StreamScrubber {
     scrubber: Arc<ResponseScrubber>,
     holdback: Vec<u8>,
@@ -329,6 +369,35 @@ pub struct StreamScrubber {
 impl StreamScrubber {
     pub fn any_redacted(&self) -> bool {
         self.any_redacted
+    }
+
+    /// Zero-copy fast path for `Bytes` chunks on identity streams: when holdback
+    /// is empty and no prefilter window hits, returns `chunk` directly (or
+    /// `chunk.split_to(...)` if a short prefix tail must be held) without copying.
+    pub fn push_bytes(&mut self, mut chunk: Bytes) -> Option<Bytes> {
+        if chunk.is_empty() {
+            return None;
+        }
+        if self.scrubber.forms.is_empty() {
+            return Some(chunk);
+        }
+        if self.holdback.is_empty() && self.scrubber.fast_no_hit(&chunk) {
+            let tail = self.scrubber.longest_prefix_tail(&chunk);
+            if tail == 0 {
+                return Some(chunk);
+            }
+            let emit_end = chunk.len() - tail;
+            let emit = chunk.split_to(emit_end);
+            self.holdback.extend_from_slice(&chunk);
+            return if emit.is_empty() { None } else { Some(emit) };
+        }
+        let mut out = Vec::with_capacity(self.holdback.len() + chunk.len());
+        self.push(&chunk, &mut out);
+        if out.is_empty() {
+            None
+        } else {
+            Some(Bytes::from(out))
+        }
     }
 
     /// Processes `chunk`, appending immediately flushable scrubbed bytes to `out`
@@ -342,58 +411,89 @@ impl StreamScrubber {
             return;
         }
 
-        // Zero-copy fast path: empty holdback + no match in chunk.
-        if self.holdback.is_empty() {
-            let fast_no_hit = match &self.scrubber.engine {
-                MatchEngine::Empty => true,
-                MatchEngine::Prefilter { ac, .. } => ac.find(chunk).is_none(),
-                MatchEngine::Direct { ac } => ac.find(chunk).is_none(),
-            };
-            if fast_no_hit {
-                let tail = self.scrubber.longest_prefix_tail(chunk);
-                let emit_end = chunk.len() - tail;
-                out.extend_from_slice(&chunk[..emit_end]);
-                if tail > 0 {
-                    self.holdback.extend_from_slice(&chunk[emit_end..]);
-                }
-                return;
+        if self.holdback.is_empty() && self.scrubber.fast_no_hit(chunk) {
+            let tail = self.scrubber.longest_prefix_tail(chunk);
+            let emit_end = chunk.len() - tail;
+            out.extend_from_slice(&chunk[..emit_end]);
+            if tail > 0 {
+                self.holdback.extend_from_slice(&chunk[emit_end..]);
             }
+            return;
         }
 
-        // Slow path: holdback present or prefilter hit in chunk.
         self.scratch.clear();
         self.scratch.extend_from_slice(&self.holdback);
         self.scratch.extend_from_slice(chunk);
         self.holdback.clear();
 
-        let matches = self.scrubber.find_all_matches(&self.scratch);
-        let mut cursor = 0usize;
-        if !matches.is_empty() {
-            self.any_redacted = true;
-            for (start, end) in matches {
-                if start < cursor {
-                    continue;
+        let matches = self.scrubber.find_merged_matches(&self.scratch);
+        // If a suffix starting inside the final match is a strict prefix of
+        // another form, hold from that match's start until the next chunk or
+        // finish() so cross-chunk overlapping forms merge cleanly into one
+        // `[redacted]` without leaking the second form's tail.
+        let mut emit_matches = matches.as_slice();
+        let mut defer_from: Option<usize> = None;
+        if let Some(&(last_start, last_end)) = matches.last() {
+            let check_from = last_start + 1;
+            if check_from < self.scratch.len() {
+                let overlap_tail = self
+                    .scrubber
+                    .longest_prefix_tail(&self.scratch[check_from..]);
+                let tail_start = self.scratch.len() - overlap_tail;
+                if overlap_tail > 0 && tail_start < last_end {
+                    emit_matches = &matches[..matches.len() - 1];
+                    defer_from = Some(last_start);
                 }
+            }
+        }
+
+        let mut cursor = 0usize;
+        if !emit_matches.is_empty() {
+            self.any_redacted = true;
+            for &(start, end) in emit_matches {
                 out.extend_from_slice(&self.scratch[cursor..start]);
                 out.extend_from_slice(REDACTED_MARKER);
                 cursor = end;
             }
         }
-        let remainder = &self.scratch[cursor..];
-        let tail = self.scrubber.longest_prefix_tail(remainder);
-        let emit_end = remainder.len() - tail;
-        out.extend_from_slice(&remainder[..emit_end]);
-        if tail > 0 {
-            self.holdback.extend_from_slice(&remainder[emit_end..]);
+
+        if let Some(hold_start) = defer_from {
+            out.extend_from_slice(&self.scratch[cursor..hold_start]);
+            self.holdback.extend_from_slice(&self.scratch[hold_start..]);
+        } else {
+            let remainder = &self.scratch[cursor..];
+            let tail = self.scrubber.longest_prefix_tail(remainder);
+            let emit_end = remainder.len() - tail;
+            out.extend_from_slice(&remainder[..emit_end]);
+            if tail > 0 {
+                self.holdback.extend_from_slice(&remainder[emit_end..]);
+            }
+        }
+        if self.scratch.capacity() > SCRATCH_SHRINK_THRESHOLD {
+            self.scratch.clear();
+            self.scratch.shrink_to(16 * 1024);
         }
     }
 
-    /// Flushes any held-back partial prefix bytes at end-of-stream.
+    /// Flushes any held-back partial prefix or deferred overlapping match at end-of-stream.
     pub fn finish(&mut self, out: &mut Vec<u8>) {
         if !self.holdback.is_empty() {
-            out.extend_from_slice(&self.holdback);
+            let (cow, hit) = self.scrubber.scrub_slice_cow(&self.holdback);
+            if hit {
+                self.any_redacted = true;
+            }
+            out.extend_from_slice(cow.as_ref());
             self.holdback.clear();
         }
+    }
+
+    pub fn finish_bytes(&mut self) -> Option<Bytes> {
+        if self.holdback.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.holdback.len());
+        self.finish(&mut out);
+        (!out.is_empty()).then(|| Bytes::from(out))
     }
 }
 
@@ -408,7 +508,6 @@ fn select_rarest_window(form: &[u8]) -> (usize, [u8; PREFILTER_WINDOW_LEN]) {
         for &b in win {
             score += byte_rarity_score(b);
         }
-        // Mild preference for distinct bytes inside the 4-byte window.
         if win[0] != win[1] && win[1] != win[2] && win[2] != win[3] && win[0] != win[2] {
             score += 4;
         }
@@ -437,38 +536,65 @@ fn byte_rarity_score(b: u8) -> i32 {
     }
 }
 
-/// Recursively redacts any JSON object field matching `redact_fields` (case-exact
-/// or case-insensitive match on field name) to `"[redacted]"`.
-///
-/// Returns `Some((redacted_json_bytes, changed))` if `body` parses as JSON, or
-/// `None` if `body` is not valid JSON.
-pub fn redact_json_fields(body: &[u8], redact_fields: &[String]) -> Option<(Vec<u8>, bool)> {
-    if redact_fields.is_empty() || body.is_empty() {
-        return None;
-    }
-    let mut val: Value = serde_json::from_slice(body).ok()?;
-    let changed = redact_value(&mut val, redact_fields);
-    if !changed {
-        return Some((body.to_vec(), false));
-    }
-    let bytes = serde_json::to_vec(&val).ok()?;
-    Some((bytes, true))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonRedactError {
+    /// Body was not a single valid JSON value (e.g., NDJSON, BOM, JSONP, or malformed).
+    InvalidJson,
+    SerializeFailed,
 }
 
-fn redact_value(val: &mut Value, redact_fields: &[String]) -> bool {
+/// Recursively redacts any JSON object field matching `redact_fields` (exact,
+/// case-insensitive, or underscore-stripped camelCase/snake_case match such as
+/// `auth_token` / `authToken`) to `"[redacted]"`.
+///
+/// Fails closed (`Err(JsonRedactError::InvalidJson)`) if `body` is non-empty and
+/// does not parse as a single JSON value. Returns `Ok(None)` when valid JSON
+/// contained no matching fields.
+pub fn redact_json_fields(
+    body: &[u8],
+    redact_fields: &[String],
+) -> Result<Option<Vec<u8>>, JsonRedactError> {
+    if redact_fields.is_empty() || body.is_empty() {
+        return Ok(None);
+    }
+    let mut val: Value = serde_json::from_slice(body).map_err(|_| JsonRedactError::InvalidJson)?;
+    let normalized_targets: Vec<String> = redact_fields
+        .iter()
+        .map(|f| normalize_field_key(f))
+        .collect();
+    let changed = redact_value(&mut val, redact_fields, &normalized_targets);
+    if !changed {
+        return Ok(None);
+    }
+    let bytes = serde_json::to_vec(&val).map_err(|_| JsonRedactError::SerializeFailed)?;
+    Ok(Some(bytes))
+}
+
+fn normalize_field_key(name: &str) -> String {
+    name.bytes()
+        .filter(|&b| b != b'_' && b != b'-')
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect()
+}
+
+fn redact_value(val: &mut Value, redact_fields: &[String], normalized_targets: &[String]) -> bool {
     match val {
         Value::Object(map) => {
             let mut changed = false;
             for (k, v) in map.iter_mut() {
-                if redact_fields
+                let matches_field = redact_fields
                     .iter()
                     .any(|target| target == k || target.eq_ignore_ascii_case(k))
-                {
+                    || {
+                        let norm = normalize_field_key(k);
+                        normalized_targets.iter().any(|t| t == &norm)
+                    };
+                if matches_field {
                     if !matches!(v, Value::Null) {
                         *v = Value::String(REDACTED_STR.to_owned());
                         changed = true;
                     }
-                } else if redact_value(v, redact_fields) {
+                } else if redact_value(v, redact_fields, normalized_targets) {
                     changed = true;
                 }
             }
@@ -477,7 +603,7 @@ fn redact_value(val: &mut Value, redact_fields: &[String]) -> bool {
         Value::Array(items) => {
             let mut changed = false;
             for item in items.iter_mut() {
-                if redact_value(item, redact_fields) {
+                if redact_value(item, redact_fields, normalized_targets) {
                     changed = true;
                 }
             }
@@ -498,12 +624,10 @@ mod tests {
         let mut stream = scrubber.stream();
         let mut out = Vec::new();
 
-        // Plain SSE event with no prefix match flushes immediately with zero holdback.
         stream.push(b"data: {\"delta\":\"hello\"}\n\n", &mut out);
         assert_eq!(out, b"data: {\"delta\":\"hello\"}\n\n");
         out.clear();
 
-        // Split the secret across 3 arbitrary chunks.
         stream.push(b"prefix SuperSec", &mut out);
         assert_eq!(out, b"prefix ");
         out.clear();
@@ -521,7 +645,29 @@ mod tests {
     }
 
     #[test]
-    fn scrubber_redacts_headers_and_json_fields() {
+    fn scrubber_merges_overlapping_forms_without_leaking_tail() {
+        let f1 = b"abcdefQ1Z2X3";
+        let f2 = b"Q1Z2X3KJWV98YYTT";
+        let scrubber = Arc::new(ResponseScrubber::new(vec![
+            Zeroizing::new(f1.to_vec()),
+            Zeroizing::new(f2.to_vec()),
+        ]));
+        let input = b"before abcdefQ1Z2X3KJWV98YYTT after";
+        let (oneshot, hit) = scrubber.scrub_slice(input);
+        assert!(hit);
+        assert_eq!(oneshot, b"before [redacted] after");
+
+        let mut stream = scrubber.stream();
+        let mut streamed = Vec::new();
+        for ch in input.chunks(5) {
+            stream.push(ch, &mut streamed);
+        }
+        stream.finish(&mut streamed);
+        assert_eq!(streamed, b"before [redacted] after");
+    }
+
+    #[test]
+    fn scrubber_redacts_headers_and_json_fields_and_fails_closed_on_malformed_json() {
         let scrubber = ResponseScrubber::new(vec![Zeroizing::new(b"tok_9A8B7C6D5E4F".to_vec())]);
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -543,13 +689,26 @@ mod tests {
         );
 
         let body =
-            br#"{"sid":"AC1","auth_token":"real_twilio_auth_token","nested":{"secret":"s1"}}"#;
-        let (redacted, changed) =
-            redact_json_fields(body, &["auth_token".to_owned(), "secret".to_owned()]).unwrap();
-        assert!(changed);
+            br#"{"sid":"AC1","auth_token":"real1","authToken":"real2","nested":{"secret":"s1"}}"#;
+        let redacted = redact_json_fields(body, &["auth_token".to_owned(), "secret".to_owned()])
+            .unwrap()
+            .expect("should redact");
         let v: Value = serde_json::from_slice(&redacted).unwrap();
         assert_eq!(v["sid"], "AC1");
         assert_eq!(v["auth_token"], "[redacted]");
+        assert_eq!(v["authToken"], "[redacted]");
         assert_eq!(v["nested"]["secret"], "[redacted]");
+
+        // NDJSON / BOM / JSONP fail closed instead of returning unredacted bytes.
+        let ndjson = b"{\"auth_token\":\"s1\"}\n{\"auth_token\":\"s2\"}\n";
+        assert_eq!(
+            redact_json_fields(ndjson, &["auth_token".to_owned()]),
+            Err(JsonRedactError::InvalidJson)
+        );
+        let bom_json = b"\xEF\xBB\xBF{\"auth_token\":\"s1\"}";
+        assert_eq!(
+            redact_json_fields(bom_json, &["auth_token".to_owned()]),
+            Err(JsonRedactError::InvalidJson)
+        );
     }
 }

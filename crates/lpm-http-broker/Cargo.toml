@@ -50,8 +50,13 @@ zeroize = "1"
 zstd = { workspace = true }
 zstd-safe = "8"
 
+[features]
+default = []
+test-hooks = []
+
 [dev-dependencies]
 brotli = "9"
+lpm-http-broker = { path = ".", features = ["test-hooks"] }
 proptest = { workspace = true }
 
 [lints]

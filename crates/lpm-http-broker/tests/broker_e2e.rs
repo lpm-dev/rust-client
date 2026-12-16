@@ -336,10 +336,16 @@ async fn spawn_fake_http_upstream(
                                 let (tx, rx) = mpsc::channel(4);
                                 let sec = secret.clone();
                                 let te_hdr = te;
+                                let grpc_ae = req
+                                    .headers()
+                                    .get("grpc-accept-encoding")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_owned();
                                 tokio::spawn(async move {
                                     let _ = tx
                                         .send(Ok(Frame::data(Bytes::from(format!(
-                                            "grpc-body te={te_hdr}"
+                                            "grpc-body te={te_hdr} gae={grpc_ae}"
                                         )))))
                                         .await;
                                     let mut tr = HeaderMap::new();
@@ -356,8 +362,23 @@ async fn spawn_fake_http_upstream(
                                     .body(BodyExt::boxed(StreamBody::new(ReceiverStream(rx))))
                                     .unwrap()
                             }
-                            "/2010-04-01/Accounts/AC1.json" => {
-                                let body = r#"{"sid":"AC1","auth_token":"real_twilio_auth_token_secret","friendly_name":"prod"}"#;
+                            "/v1/slow" => {
+                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(make_box_body("slow-ok"))
+                                    .unwrap()
+                            }
+                            "/2010-04-01/Accounts/AC1/Messages.json" => {
+                                let body = r#"{"sid":"SM1","auth_token":"real_twilio_auth_token_secret","friendly_name":"prod"}"#;
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(make_box_body(body))
+                                    .unwrap()
+                            }
+                            "/2010-04-01/Accounts/AC1/Ndjson.json" => {
+                                let body = "{\"auth_token\":\"s1\"}\n{\"auth_token\":\"s2\"}\n";
                                 Response::builder()
                                     .status(StatusCode::OK)
                                     .header(CONTENT_TYPE, "application/json")
@@ -652,12 +673,13 @@ async fn h1_h2_compression_scrubbing_grpc_trailers_redaction_and_smuggling_e2e()
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get("x-leaked").unwrap(), "[redacted]");
 
-    // 4. gRPC request: `TE: trailers` forwarded AND trailers scrubbed.
+    // 4. gRPC request: `TE: trailers` forwarded, `grpc-accept-encoding` forced to `identity`, and trailers scrubbed.
     let req = Request::builder()
         .method(Method::POST)
         .uri("https://api.openai.com/v1/grpc")
         .header(AUTHORIZATION, format!("Bearer {openai_standin}"))
         .header(TE, "trailers")
+        .header("grpc-accept-encoding", "gzip, deflate")
         .body(make_box_body(Bytes::new()))
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();
@@ -667,36 +689,82 @@ async fn h1_h2_compression_scrubbing_grpc_trailers_redaction_and_smuggling_e2e()
         .trailers()
         .expect("gRPC trailers must be forwarded")
         .clone();
-    assert_eq!(collected.to_bytes().as_ref(), b"grpc-body te=trailers");
+    assert_eq!(
+        collected.to_bytes().as_ref(),
+        b"grpc-body te=trailers gae=identity"
+    );
     assert_eq!(trailers.get("grpc-status").unwrap(), "0");
     assert_eq!(trailers.get("grpc-message").unwrap(), "err [redacted]");
 
-    // 5. Minting refusal & smuggling: upstream hit count must NOT increase!
+    // 5. Minting refusal, mixed double-encoding, encoded `_method`, and body stand-in checks:
+    //    upstream hit count must NOT increase!
     let hits_before = hits.load(Ordering::SeqCst);
-    for (method, path, expected_status, expected_code) in [
+    for (method, path, body_bytes, expected_status, expected_code) in [
         (
             Method::POST,
             "/V1/Organization//Admin_Api_Keys;x=1.json",
+            Bytes::new(),
             StatusCode::FORBIDDEN,
             "credential_path_mismatch",
         ),
         (
             Method::GET,
             "/v1/models/%252e%252e/admin_api_keys",
+            Bytes::new(),
             StatusCode::BAD_REQUEST,
             "credential_path_rejected",
         ),
+        (
+            Method::POST,
+            "/v1/organization%25%32%66admin_api_keys",
+            Bytes::new(),
+            StatusCode::BAD_REQUEST,
+            "credential_path_rejected",
+        ),
+        (
+            Method::GET,
+            "/v1/%25%32%65%25%32%65/organization/admin_api_keys",
+            Bytes::new(),
+            StatusCode::BAD_REQUEST,
+            "credential_path_rejected",
+        ),
+        (
+            Method::GET,
+            "/v1/models?%5Fmethod=POST",
+            Bytes::new(),
+            StatusCode::BAD_REQUEST,
+            "credential_method_override_refused",
+        ),
+        (
+            Method::POST,
+            "/v1/chat/completions",
+            Bytes::from(format!(r#"{{"leak":"{openai_standin}"}}"#)),
+            StatusCode::FORBIDDEN,
+            "credential_placement_mismatch",
+        ),
+        (
+            Method::POST,
+            "/v1/chat/completions",
+            Bytes::from(format!(r#"{{"leak":"{twilio_standin}"}}"#)),
+            StatusCode::FORBIDDEN,
+            "credential_endpoint_mismatch",
+        ),
     ] {
-        let req = Request::builder()
+        let mut builder = Request::builder()
             .method(method)
-            .uri(format!("https://api.openai.com{path}"))
-            .header(AUTHORIZATION, format!("Bearer {openai_standin}"))
-            .body(make_box_body(Bytes::new()))
-            .unwrap();
+            .uri(format!("https://api.openai.com{path}"));
+        if body_bytes.is_empty() {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {openai_standin}"));
+        }
+        let req = builder.body(make_box_body(body_bytes)).unwrap();
         let resp = sender.send_request(req).await.unwrap();
-        assert_eq!(resp.status(), expected_status);
+        assert_eq!(resp.status(), expected_status, "path {path}");
         let b = resp.into_body().collect().await.unwrap().to_bytes();
-        assert!(std::str::from_utf8(&b).unwrap().contains(expected_code));
+        assert!(
+            std::str::from_utf8(&b).unwrap().contains(expected_code),
+            "expected {expected_code} for {path}, got {}",
+            String::from_utf8_lossy(&b)
+        );
     }
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -704,7 +772,17 @@ async fn h1_h2_compression_scrubbing_grpc_trailers_redaction_and_smuggling_e2e()
         "refused requests must never reach upstream"
     );
 
-    // 6. Twilio GET /2010-04-01/Accounts/AC1.json -> `auth_token` redacted!
+    // 6. Bound host CONNECT on non-443 port must be refused with 403.
+    let (_, non443_code, _) = open_connect_tunnel(
+        server.listen_addr(),
+        sess.proxy_token.as_str(),
+        "api.openai.com:8443",
+    )
+    .await;
+    assert_eq!(non443_code, 403);
+
+    // 7. Twilio account read is refused (XML & JSON), deeper sub-resource succeeds with
+    //    JSON `auth_token` redaction, and malformed NDJSON fails closed with 502.
     let (tw_tcp, tw_code, _) = open_connect_tunnel(
         server.listen_addr(),
         sess.proxy_token.as_str(),
@@ -723,9 +801,32 @@ async fn h1_h2_compression_scrubbing_grpc_trailers_redaction_and_smuggling_e2e()
         let _ = tw_conn.await;
     });
     let basic = STANDARD.encode(format!("SK1234567890:{twilio_standin}"));
+
+    // Single-account read (both XML and JSON) must be refused with 403.
+    for acc_path in [
+        "/2010-04-01/Accounts/AC1",
+        "/2010-04-01/Accounts/AC1.xml",
+        "/2010-04-01/Accounts/AC1.json",
+    ] {
+        let acc_req = Request::builder()
+            .method(Method::GET)
+            .uri(acc_path)
+            .header(HOST, "api.twilio.com")
+            .header(AUTHORIZATION, format!("Basic {basic}"))
+            .body(make_box_body(Bytes::new()))
+            .unwrap();
+        let acc_resp = tw_sender.send_request(acc_req).await.unwrap();
+        assert_eq!(
+            acc_resp.status(),
+            StatusCode::FORBIDDEN,
+            "Twilio account read {acc_path} must be refused"
+        );
+    }
+
+    // Deeper sub-resource passes and redacts `auth_token` in JSON.
     let tw_req = Request::builder()
-        .method(Method::GET)
-        .uri("/2010-04-01/Accounts/AC1.json")
+        .method(Method::POST)
+        .uri("/2010-04-01/Accounts/AC1/Messages.json")
         .header(HOST, "api.twilio.com")
         .header(AUTHORIZATION, format!("Basic {basic}"))
         .body(make_box_body(Bytes::new()))
@@ -734,8 +835,19 @@ async fn h1_h2_compression_scrubbing_grpc_trailers_redaction_and_smuggling_e2e()
     assert_eq!(tw_resp.status(), StatusCode::OK);
     let tw_body = tw_resp.into_body().collect().await.unwrap().to_bytes();
     let tw_json: serde_json::Value = serde_json::from_slice(&tw_body).unwrap();
-    assert_eq!(tw_json["sid"], "AC1");
+    assert_eq!(tw_json["sid"], "SM1");
     assert_eq!(tw_json["auth_token"], "[redacted]");
+
+    // Malformed / NDJSON on a redaction-required host must fail closed with 502.
+    let ndjson_req = Request::builder()
+        .method(Method::GET)
+        .uri("/2010-04-01/Accounts/AC1/Ndjson.json")
+        .header(HOST, "api.twilio.com")
+        .header(AUTHORIZATION, format!("Basic {basic}"))
+        .body(make_box_body(Bytes::new()))
+        .unwrap();
+    let ndjson_resp = tw_sender.send_request(ndjson_req).await.unwrap();
+    assert_eq!(ndjson_resp.status(), StatusCode::BAD_GATEWAY);
 
     // Verify session log has zero secret leakage and recorded observed hosts + usage.
     let log = server.session_log("e2e-main").unwrap();
@@ -1106,6 +1218,10 @@ async fn client_hello_fingerprint_passthrough_and_known_good_protection_e2e() {
     tokio::time::sleep(Duration::from_millis(40)).await;
     let snap = server.session_log("fp-sess").unwrap();
     assert_eq!(snap.passthrough_failures.len(), 1);
+    assert_eq!(
+        snap.passthrough_failures[0].affected_keys,
+        vec!["OPENAI_API_KEY".to_owned()]
+    );
 
     // 2nd attempt with the SAME ClientHello fingerprint: passes through undecrypted directly
     // to upstream (which presents `fake_ca`'s cert -> succeeds!).
@@ -1541,4 +1657,185 @@ fn mixed_10_key_scrubber_preserves_zero_leaks_and_high_throughput() {
     stream.finish(&mut out);
     assert!(total_bytes > 8 * 1024 * 1024);
     assert!(stream.any_redacted());
+}
+
+#[tokio::test]
+async fn idle_timeout_never_cuts_off_in_flight_slow_requests() {
+    let fake_ca = FakeUpstreamCa::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let up_addr = spawn_fake_http_upstream(
+        fake_ca.server_config(&["api.openai.com"], &[b"h2", b"http/1.1"], false),
+        hits,
+        "real_slow_secret_1234567890".to_owned(),
+    )
+    .await;
+
+    // 150 ms idle timeout vs 350 ms upstream response delay: must succeed!
+    let server = HttpBrokerServer::start(HttpBrokerConfig {
+        bind_port: Some(0),
+        idle_timeout: Duration::from_millis(150),
+        upstream_dial_override: Some(Arc::new(move |host, _| {
+            (host == "api.openai.com").then_some(up_addr)
+        })),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let sess = server
+        .add_session(HttpSessionSpec {
+            session_id: "slow-sess".to_owned(),
+            bindings: vec![HttpBindingGrant {
+                env_key: "OPENAI_API_KEY".to_owned(),
+                binding: HttpBinding {
+                    hosts: vec!["api.openai.com".to_owned()],
+                    placements: vec![HttpPlacement::AuthorizationBearer {}],
+                    path_policy: HttpPathPolicy::DenyList { denied: vec![] },
+                    preset_id: Some("openai".to_owned()),
+                    placeholder: HttpPlaceholderKind::SameClassRandom {
+                        charset: PlaceholderCharset::Alphanumeric,
+                        length: 32,
+                    },
+                    upstream_trust: HttpUpstreamTrust::CustomCa {
+                        ca_pem: fake_ca.ca_pem.clone(),
+                    },
+                    redact_response_fields: vec![],
+                    is_admin_class: false,
+                },
+                real_secret: Zeroizing::new(b"real_slow_secret_1234567890".to_vec()),
+                standin: None,
+            }],
+            lifetime: Duration::from_secs(3600),
+            proxy_token: None,
+            ca_material: None,
+        })
+        .unwrap();
+
+    let (tcp, code, _) = open_connect_tunnel(
+        server.listen_addr(),
+        sess.proxy_token.as_str(),
+        "api.openai.com:443",
+    )
+    .await;
+    assert_eq!(code, 200);
+    let tls = TlsConnector::from(client_tls_for_pem(&sess.root_cert_pem, &[b"h2"]))
+        .connect(ServerName::try_from("api.openai.com").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("https://api.openai.com/v1/slow")
+        .header(
+            AUTHORIZATION,
+            format!("Bearer {}", sess.standins["OPENAI_API_KEY"]),
+        )
+        .body(make_box_body(Bytes::new()))
+        .unwrap();
+    let resp = sender
+        .send_request(req)
+        .await
+        .expect("in-flight slow request must not be cut off");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), b"slow-ok");
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn max_connections_cap_holds_for_active_connect_tunnels() {
+    let fake_ca = FakeUpstreamCa::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let up_addr = spawn_fake_http_upstream(
+        fake_ca.server_config(&["api.openai.com"], &[b"http/1.1"], false),
+        hits,
+        "real_cap_secret_1234567890".to_owned(),
+    )
+    .await;
+
+    let server = HttpBrokerServer::start(HttpBrokerConfig {
+        bind_port: Some(0),
+        max_connections: 2,
+        upstream_dial_override: Some(Arc::new(move |host, _| {
+            (host == "api.openai.com").then_some(up_addr)
+        })),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let sess = server
+        .add_session(HttpSessionSpec {
+            session_id: "cap-sess".to_owned(),
+            bindings: vec![HttpBindingGrant {
+                env_key: "OPENAI_API_KEY".to_owned(),
+                binding: HttpBinding {
+                    hosts: vec!["api.openai.com".to_owned()],
+                    placements: vec![HttpPlacement::AuthorizationBearer {}],
+                    path_policy: HttpPathPolicy::DenyList { denied: vec![] },
+                    preset_id: Some("openai".to_owned()),
+                    placeholder: HttpPlaceholderKind::SameClassRandom {
+                        charset: PlaceholderCharset::Alphanumeric,
+                        length: 32,
+                    },
+                    upstream_trust: HttpUpstreamTrust::CustomCa {
+                        ca_pem: fake_ca.ca_pem.clone(),
+                    },
+                    redact_response_fields: vec![],
+                    is_admin_class: false,
+                },
+                real_secret: Zeroizing::new(b"real_cap_secret_1234567890".to_vec()),
+                standin: None,
+            }],
+            lifetime: Duration::from_secs(3600),
+            proxy_token: None,
+            ca_material: None,
+        })
+        .unwrap();
+
+    // Open 2 live tunnels and hold them open.
+    let (t1, c1, _) = open_connect_tunnel(
+        server.listen_addr(),
+        sess.proxy_token.as_str(),
+        "api.openai.com:443",
+    )
+    .await;
+    let (t2, c2, _) = open_connect_tunnel(
+        server.listen_addr(),
+        sess.proxy_token.as_str(),
+        "api.openai.com:443",
+    )
+    .await;
+    assert_eq!(c1, 200);
+    assert_eq!(c2, 200);
+
+    // 3rd simultaneous connection must be dropped immediately while t1 & t2 remain open.
+    let mut t3 = TcpStream::connect(server.listen_addr()).await.unwrap();
+    let auth = STANDARD.encode(format!("lpm:{}", sess.proxy_token.as_str()));
+    let _ = t3
+        .write_all(
+            format!(
+                "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_millis(500), t3.read(&mut buf))
+        .await
+        .expect("3rd connection must close promptly when cap is reached")
+        .unwrap_or(0);
+    assert_eq!(
+        n, 0,
+        "3rd connection must be closed when max_connections=2 is full"
+    );
+
+    drop((t1, t2));
+    server.shutdown().await;
 }

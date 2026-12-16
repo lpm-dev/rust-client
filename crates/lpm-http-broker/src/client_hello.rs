@@ -14,7 +14,7 @@ pub const FAILURE_TTL: Duration = Duration::from_secs(60);
 /// Window after TLS accept during which an empty close counts as a CA rejection.
 pub const POST_HANDSHAKE_CLOSE_WINDOW: Duration = Duration::from_secs(2);
 
-const MAX_KNOWN_GOOD_FINGERPRINTS: usize = 1_024;
+const MAX_KNOWN_GOOD_FINGERPRINTS: usize = 4_096;
 const MAX_FAILED_FINGERPRINT_ENTRIES: usize = 1_024;
 
 /// Canonical SHA-256 fingerprint of a TLS ClientHello's non-random structure:
@@ -369,6 +369,7 @@ fn hash_u16_slice(ctx: &mut Context, values: &[u16]) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PassthroughFailureEvent {
     pub host: String,
+    pub affected_keys: Vec<String>,
     pub fingerprint_hex: String,
     pub reason: String,
 }

@@ -30,7 +30,17 @@ impl MintingDenyRule {
         self.segments
             .iter()
             .zip(folded_segments.iter())
-            .all(|(&pat, &seg)| pat == "*" || pat == seg)
+            .all(|(&pat, &seg)| {
+                if pat == "*" {
+                    true
+                } else if pat == "v*" {
+                    seg.len() >= 2
+                        && seg.starts_with('v')
+                        && seg[1..].bytes().all(|b| b.is_ascii_digit())
+                } else {
+                    pat == seg
+                }
+            })
     }
 }
 
@@ -71,6 +81,11 @@ const OPENAI_MINTING: &[MintingDenyRule] = &[
         segments: &["v1", "organization", "users", "*", "api_keys"],
         exact: false,
     },
+    MintingDenyRule {
+        methods: POST_ONLY,
+        segments: &["v1", "realtime", "client_secrets"],
+        exact: false,
+    },
 ];
 
 const ANTHROPIC_MINTING: &[MintingDenyRule] = &[
@@ -95,6 +110,11 @@ const SUPABASE_MINTING: &[MintingDenyRule] = &[
     MintingDenyRule {
         methods: ANY_METHOD,
         segments: &["v1", "projects", "*", "api-keys"],
+        exact: false,
+    },
+    MintingDenyRule {
+        methods: ANY_METHOD,
+        segments: &["v1", "projects", "*", "cli", "login-role"],
         exact: false,
     },
     MintingDenyRule {
@@ -160,6 +180,34 @@ const GITHUB_MINTING: &[MintingDenyRule] = &[
     },
     MintingDenyRule {
         methods: POST_ONLY,
+        segments: &[
+            "repos",
+            "*",
+            "*",
+            "actions",
+            "runners",
+            "generate-jitconfig",
+        ],
+        exact: false,
+    },
+    MintingDenyRule {
+        methods: POST_ONLY,
+        segments: &["orgs", "*", "actions", "runners", "generate-jitconfig"],
+        exact: false,
+    },
+    MintingDenyRule {
+        methods: POST_ONLY,
+        segments: &[
+            "enterprises",
+            "*",
+            "actions",
+            "runners",
+            "generate-jitconfig",
+        ],
+        exact: false,
+    },
+    MintingDenyRule {
+        methods: POST_ONLY,
         segments: &["app", "installations", "*", "access_tokens"],
         exact: false,
     },
@@ -173,12 +221,7 @@ const GITHUB_MINTING: &[MintingDenyRule] = &[
 const VERCEL_MINTING: &[MintingDenyRule] = &[
     MintingDenyRule {
         methods: POST_PUT,
-        segments: &["v2", "user", "tokens"],
-        exact: false,
-    },
-    MintingDenyRule {
-        methods: POST_PUT,
-        segments: &["v3", "user", "tokens"],
+        segments: &["v*", "user", "tokens"],
         exact: false,
     },
     MintingDenyRule {
@@ -233,8 +276,15 @@ const TWILIO_MINTING: &[MintingDenyRule] = &[
         exact: false,
     },
     MintingDenyRule {
-        methods: GET_POST,
+        methods: ANY_METHOD,
         segments: &["2010-04-01", "accounts"],
+        exact: true,
+    },
+    // Account & subaccount reads/updates return `auth_token` in XML or JSON;
+    // deeper sub-resources (`.../accounts/{sid}/messages`) remain permitted.
+    MintingDenyRule {
+        methods: ANY_METHOD,
+        segments: &["2010-04-01", "accounts", "*"],
         exact: true,
     },
     MintingDenyRule {
@@ -243,8 +293,13 @@ const TWILIO_MINTING: &[MintingDenyRule] = &[
         exact: false,
     },
     MintingDenyRule {
-        methods: GET_POST,
+        methods: ANY_METHOD,
         segments: &["accounts"],
+        exact: true,
+    },
+    MintingDenyRule {
+        methods: ANY_METHOD,
+        segments: &["accounts", "*"],
         exact: true,
     },
 ];
@@ -514,11 +569,29 @@ mod tests {
             "GET",
             &["2010-04-01", "accounts"]
         ));
-        // Reading a specific account is allowed through so response redaction strips `auth_token`.
-        assert!(!is_minting_route_denied(
+        // Account and subaccount reads return `auth_token` (in XML or JSON) and must be refused,
+        // while deeper sub-resources like Messages remain permitted.
+        assert!(is_minting_route_denied(
             Some("twilio"),
             "GET",
             &["2010-04-01", "accounts", "ac1"]
+        ));
+        assert!(!is_minting_route_denied(
+            Some("twilio"),
+            "POST",
+            &["2010-04-01", "accounts", "ac1", "messages"]
+        ));
+        // Vercel version wildcard catches v2, v3, v4, etc.
+        assert!(is_minting_route_denied(
+            Some("vercel"),
+            "POST",
+            &["v4", "user", "tokens"]
+        ));
+        // Supabase Management API CLI login-role route is denied.
+        assert!(is_minting_route_denied(
+            Some("supabase"),
+            "POST",
+            &["v1", "projects", "myref", "cli", "login-role"]
         ));
         assert!(is_minting_route_denied(
             Some("github"),

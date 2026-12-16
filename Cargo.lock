@@ -3925,6 +3925,7 @@ dependencies = [
  "hyper-util",
  "lpm-broker-protocol",
  "lpm-env-companion",
+ "lpm-http-broker",
  "parking_lot 0.13.0",
  "percent-encoding",
  "proptest",

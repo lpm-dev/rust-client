@@ -2,7 +2,7 @@
 //! and upstream TLS client configuration builders.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -16,7 +16,7 @@ use rcgen::{
 };
 use rustls::RootCertStore;
 use rustls::client::ClientConfig;
-use rustls::crypto::aws_lc_rs;
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello as RustlsClientHello, ResolvesServerCert, ServerConfig};
 use rustls::sign::CertifiedKey;
@@ -26,8 +26,38 @@ use zeroize::Zeroizing;
 
 /// Clock skew backdate applied to generated session certificates.
 const CERT_BACKDATE_SECS: i64 = 300;
-/// Maximum number of cached leaf certificates per session CA.
+/// Maximum number of cached leaf certificates / server configs per session CA.
 const MAX_CACHED_LEAVES: usize = 256;
+
+fn shared_crypto_provider() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(aws_lc_rs::default_provider())))
+}
+
+fn cached_bundled_roots_config(allow_h2: bool) -> Result<Arc<ClientConfig>, CaError> {
+    static BUNDLED_H2: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    static BUNDLED_H1: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    let slot = if allow_h2 { &BUNDLED_H2 } else { &BUNDLED_H1 };
+    if let Some(existing) = slot.get() {
+        return Ok(Arc::clone(existing));
+    }
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    let alpn: &[&[u8]] = if allow_h2 {
+        &[b"h2", b"http/1.1"]
+    } else {
+        &[b"http/1.1"]
+    };
+    let mut config = ClientConfig::builder_with_provider(shared_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CaError::TlsConfig(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    let arc = Arc::new(config);
+    let _ = slot.set(Arc::clone(&arc));
+    Ok(arc)
+}
 
 #[derive(Debug, Error)]
 pub enum CaError {
@@ -79,6 +109,7 @@ pub struct SessionCa {
     intermediate_cert_der: CertificateDer<'static>,
     intermediate_issuer: Issuer<'static, KeyPair>,
     leaf_cache: RwLock<HashMap<String, Arc<CertifiedKey>>>,
+    server_config_cache: RwLock<HashMap<(String, bool), Arc<ServerConfig>>>,
 }
 
 impl SessionCa {
@@ -168,6 +199,7 @@ impl SessionCa {
             intermediate_cert_der,
             intermediate_issuer,
             leaf_cache: RwLock::new(HashMap::new()),
+            server_config_cache: RwLock::new(HashMap::new()),
         })
     }
 
@@ -188,6 +220,20 @@ impl SessionCa {
             intermediate_cert_der,
             intermediate_issuer,
             leaf_cache: RwLock::new(HashMap::new()),
+            server_config_cache: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Returns true if this CA's permitted host set covers every host in `required_hosts`.
+    pub fn covers_hosts(&self, required_hosts: &[String]) -> bool {
+        let Ok(required) = normalize_permitted_hosts(required_hosts) else {
+            return false;
+        };
+        required.iter().all(|req| {
+            self.material
+                .permitted_hosts
+                .iter()
+                .any(|p| p == req || req.ends_with(&format!(".{p}")))
         })
     }
 
@@ -221,7 +267,7 @@ impl SessionCa {
 
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::NoCa;
-        // Explicitly empty DN (no CN) per §8.
+        // Leaf certificates carry SAN and AKI only, with no CN.
         params.distinguished_name = DistinguishedName::new();
         params.subject_alt_names = vec![SanType::DnsName(
             canonical
@@ -241,10 +287,9 @@ impl SessionCa {
             .signed_by(&leaf_key, &self.intermediate_issuer)
             .map_err(|e| CaError::CertGeneration(e.to_string()))?;
 
-        let signing_key = aws_lc_rs::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
-            PrivatePkcs8KeyDer::from(leaf_key_der.to_vec()),
-        ))
-        .map_err(|e| CaError::TlsConfig(e.to_string()))?;
+        let pkcs8_der = PrivatePkcs8KeyDer::from(leaf_key_der.as_slice());
+        let signing_key = aws_lc_rs::sign::any_supported_type(&PrivateKeyDer::Pkcs8(pkcs8_der))
+            .map_err(|e| CaError::TlsConfig(e.to_string()))?;
 
         let certified = Arc::new(CertifiedKey::new(
             vec![
@@ -265,32 +310,48 @@ impl SessionCa {
         Ok(certified)
     }
 
-    /// Builds a `rustls::ServerConfig` that serves `[leaf, intermediate]` ONLY when
-    /// the TLS client's SNI matches `connect_host` exactly (case-insensitive, trailing
-    /// dot stripped). Missing or mismatched SNI aborts the TLS handshake.
+    /// Builds or returns a cached `rustls::ServerConfig` that serves `[leaf, intermediate]`
+    /// ONLY when the TLS client's SNI matches `connect_host` exactly (case-insensitive,
+    /// trailing dot stripped). Missing or mismatched SNI aborts the TLS handshake.
     pub fn server_config_for_host(
         &self,
         connect_host: &str,
-        alpn_protocols: &[&[u8]],
+        allow_h2: bool,
     ) -> Result<Arc<ServerConfig>, CaError> {
         let expected_host = canonicalize_dns_host(connect_host)?;
+        let cache_key = (expected_host.clone(), allow_h2);
+        if let Some(existing) = self.server_config_cache.read().get(&cache_key) {
+            return Ok(Arc::clone(existing));
+        }
+
         let cert_key = self.leaf_for_host(&expected_host)?;
         let resolver = Arc::new(ExactSniCertResolver {
             expected_host,
             cert_key,
         });
-        let provider = Arc::new(aws_lc_rs::default_provider());
-        let mut config = ServerConfig::builder_with_provider(provider)
+        let mut config = ServerConfig::builder_with_provider(shared_crypto_provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| CaError::TlsConfig(e.to_string()))?
             .with_no_client_auth()
             .with_cert_resolver(resolver);
-        config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
-        // Disable session tickets/resumption cache to avoid cross-boundary fingerprint drift
-        // and keep per-connection memory minimal.
+        config.alpn_protocols = if allow_h2 {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        } else {
+            vec![b"http/1.1".to_vec()]
+        };
         config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
-        Ok(Arc::new(config))
+        let arc = Arc::new(config);
+
+        let mut cache = self.server_config_cache.write();
+        if let Some(existing) = cache.get(&cache_key) {
+            return Ok(Arc::clone(existing));
+        }
+        if cache.len() >= MAX_CACHED_LEAVES {
+            cache.clear();
+        }
+        cache.insert(cache_key, Arc::clone(&arc));
+        Ok(arc)
     }
 }
 
@@ -312,12 +373,62 @@ impl ResolvesServerCert for ExactSniCertResolver {
     }
 }
 
-/// Builds an upstream `rustls::ClientConfig` strictly from the binding's trust
-/// setting. Child environment CA variables are never consulted.
+/// Builds an upstream `rustls::ClientConfig` from the binding's trust setting.
+/// Reuses process-wide cached configs for `BundledRoots`.
 pub fn build_upstream_client_config(
     trust: &HttpUpstreamTrust,
     alpn_protocols: &[&[u8]],
 ) -> Result<Arc<ClientConfig>, CaError> {
+    if matches!(trust, HttpUpstreamTrust::BundledRoots {}) {
+        if alpn_protocols == [b"h2".as_slice(), b"http/1.1".as_slice()] {
+            return cached_bundled_roots_config(true);
+        }
+        if alpn_protocols == [b"http/1.1".as_slice()] {
+            return cached_bundled_roots_config(false);
+        }
+    }
+
+    let roots = load_trust_roots(trust)?;
+    let mut config = ClientConfig::builder_with_provider(shared_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CaError::TlsConfig(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+    Ok(Arc::new(config))
+}
+
+/// Builds both H2+H1 and H1-only upstream TLS configs sharing a single parsed
+/// `RootCertStore` (avoids redundant OS trust store loads or PEM parsing).
+pub fn build_upstream_client_config_pair(
+    trust: &HttpUpstreamTrust,
+) -> Result<(Arc<ClientConfig>, Arc<ClientConfig>), CaError> {
+    if matches!(trust, HttpUpstreamTrust::BundledRoots {}) {
+        return Ok((
+            cached_bundled_roots_config(true)?,
+            cached_bundled_roots_config(false)?,
+        ));
+    }
+    let shared_roots = Arc::new(load_trust_roots(trust)?);
+    let provider = shared_crypto_provider();
+    let mut h2 = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CaError::TlsConfig(e.to_string()))?
+        .with_root_certificates(Arc::clone(&shared_roots))
+        .with_no_client_auth();
+    h2.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+    let mut h1 = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CaError::TlsConfig(e.to_string()))?
+        .with_root_certificates(shared_roots)
+        .with_no_client_auth();
+    h1.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    Ok((Arc::new(h2), Arc::new(h1)))
+}
+
+fn load_trust_roots(trust: &HttpUpstreamTrust) -> Result<RootCertStore, CaError> {
     let mut roots = RootCertStore::empty();
     match trust {
         HttpUpstreamTrust::BundledRoots {} => {
@@ -356,15 +467,7 @@ pub fn build_upstream_client_config(
             }
         }
     }
-
-    let provider = Arc::new(aws_lc_rs::default_provider());
-    let mut config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| CaError::TlsConfig(e.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
-    Ok(Arc::new(config))
+    Ok(roots)
 }
 
 /// Parses one or more `-----BEGIN CERTIFICATE-----` PEM blocks into DER certificates.

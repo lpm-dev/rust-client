@@ -15,7 +15,8 @@ use crate::client_hello::PassthroughFailureEvent;
 const MAX_LOG_ENTRIES: usize = 2_048;
 const MAX_OBSERVED_HOSTS: usize = 512;
 const MAX_PASSTHROUGH_EVENTS: usize = 128;
-const MAX_LOGGED_PATH_BYTES: usize = 128;
+const MAX_LOGGED_PATH_BYTES: usize = 64;
+const MAX_LOGGED_PATH_SEGMENTS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -153,16 +154,28 @@ fn status_to_class(code: u16) -> String {
     format!("{}xx", code / 100)
 }
 
-/// Strips any query/fragment (defensively, even though caller passes canonical
-/// path) and caps length to `MAX_LOGGED_PATH_BYTES`.
+/// Strips any query/fragment and truncates to at most 2 path segments / 64 bytes
+/// so command arguments encoded in REST paths (e.g. Upstash) are never logged.
 fn sanitize_path_prefix(path: &str) -> String {
     let without_query = path.split(['?', '#']).next().unwrap_or("/");
-    if without_query.len() <= MAX_LOGGED_PATH_BYTES {
-        return without_query.to_owned();
+    let mut prefix = String::new();
+    for seg in without_query
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .take(MAX_LOGGED_PATH_SEGMENTS)
+    {
+        prefix.push('/');
+        prefix.push_str(seg);
+    }
+    if prefix.is_empty() {
+        prefix.push('/');
+    }
+    if prefix.len() <= MAX_LOGGED_PATH_BYTES {
+        return prefix;
     }
     let mut end = MAX_LOGGED_PATH_BYTES;
-    while end > 0 && !without_query.is_char_boundary(end) {
+    while end > 0 && !prefix.is_char_boundary(end) {
         end -= 1;
     }
-    without_query[..end].to_owned()
+    prefix[..end].to_owned()
 }
