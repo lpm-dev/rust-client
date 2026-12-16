@@ -71,12 +71,29 @@ pub(crate) fn parse_duration_secs(raw: &str) -> Result<u64, LpmError> {
     })
 }
 
+fn normalize_project_path(path: PathBuf) -> PathBuf {
+    if let Some(plain) = path
+        .to_str()
+        .and_then(crate::project_fs::plain_drive_path)
+    {
+        PathBuf::from(plain)
+    } else {
+        path
+    }
+}
+
+fn canonicalize_project_path(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(normalize_project_path)
+}
+
 pub(crate) fn detect_current_project() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
     let mut cur = cwd.as_path();
     loop {
         if cur.join("package.json").is_file() || cur.join("lpm.json").is_file() {
-            return Some(std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf()));
+            return Some(
+                canonicalize_project_path(cur).unwrap_or_else(|_| cur.to_path_buf()),
+            );
         }
         cur = cur.parent()?;
     }
@@ -117,13 +134,13 @@ pub(crate) fn cmd_add(args: CronAddArgs, json_output: bool) -> Result<(), LpmErr
         JobScope::Global
     } else {
         let dir = match args.cwd.as_ref() {
-            Some(p) => std::fs::canonicalize(p).map_err(|error| LpmError::Cron {
+            Some(p) => canonicalize_project_path(p).map_err(|error| LpmError::Cron {
                 code: "cron.project_missing",
                 message: format!("invalid --cwd {}: {error}", p.display()),
             })?,
             None => detect_current_project().unwrap_or_else(|| {
                 std::env::current_dir()
-                    .and_then(std::fs::canonicalize)
+                    .and_then(|d| canonicalize_project_path(&d))
                     .unwrap_or_else(|_| PathBuf::from("."))
             }),
         };
@@ -477,7 +494,7 @@ pub(crate) fn cmd_update(args: CronUpdateArgs, json_output: bool) -> Result<(), 
         updated.tz = Some(tz_name.clone());
     }
     if let Some(ref new_cwd) = args.cwd {
-        let canonical = std::fs::canonicalize(new_cwd).map_err(|error| LpmError::Cron {
+        let canonical = canonicalize_project_path(new_cwd).map_err(|error| LpmError::Cron {
             code: "cron.project_missing",
             message: format!("invalid --cwd {}: {error}", new_cwd.display()),
         })?;
@@ -1174,7 +1191,7 @@ fn selector_scope_filter(project: Option<&Path>, global: bool) -> Option<Option<
     if global {
         Some(None)
     } else if let Some(p) = project {
-        let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let canonical = canonicalize_project_path(p).unwrap_or_else(|_| p.to_path_buf());
         Some(Some(canonical))
     } else {
         None
@@ -1290,5 +1307,17 @@ mod tests {
         assert_eq!(parse_duration_secs("45").unwrap(), 45);
         assert!(parse_duration_secs("").is_err());
         assert!(parse_duration_secs("10x").is_err());
+    }
+
+    #[test]
+    fn normalize_project_path_strips_windows_verbatim_drive_prefix() {
+        assert_eq!(
+            normalize_project_path(PathBuf::from(r"\\?\C:\Temp\lpm-cron-win-proj")),
+            PathBuf::from(r"C:\Temp\lpm-cron-win-proj")
+        );
+        assert_eq!(
+            normalize_project_path(PathBuf::from("/tmp/project")),
+            PathBuf::from("/tmp/project")
+        );
     }
 }

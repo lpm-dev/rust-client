@@ -627,6 +627,12 @@ fn run_child_with_timeout_and_logs(
     }
 
     #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(super::tick::WINDOWS_CRON_CREATION_FLAGS);
+    }
+
+    #[cfg(windows)]
     let process_job = lpm_common::process_job::ProcessJob::new().ok();
 
     let mut child = cmd.spawn().map_err(LpmError::Io)?;

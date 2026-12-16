@@ -9,6 +9,15 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Win32 `CREATE_NO_WINDOW` (`0x0800_0000`).
+///
+/// Must NOT be combined with `DETACHED_PROCESS`: Win32 ignores
+/// `CREATE_NO_WINDOW` when `DETACHED_PROCESS` is also set, leaving the runner
+/// without a hidden console so every child console program (`cmd`,
+/// `powershell`, `node`) flashes a visible terminal window and steals focus.
+#[cfg(any(test, windows))]
+pub(crate) const WINDOWS_CRON_CREATION_FLAGS: u32 = 0x0800_0000;
+
 /// Fast pre-clap argv matcher for `lpm internal-cron-tick --home <dir> [--now <epoch>]`.
 pub(crate) fn argv_fast_internal_cron_tick<I, S>(args: I) -> Option<(PathBuf, Option<i64>)>
 where
@@ -140,23 +149,15 @@ fn spawn_detached_runner(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
-        // Try breaking away from Task Scheduler's job object so the detached
-        // runner outlives the tick task; fall back if the parent job forbids breakaway.
+        // Task Scheduler's job object has no kill-on-close limit (`LimitFlags=0`),
+        // so the worker survives tick exit naturally. Using `CREATE_NO_WINDOW`
+        // alone (without `DETACHED_PROCESS`) gives the worker a hidden console
+        // that child console processes inherit instead of flashing visible windows.
         let mut cmd = build_cmd();
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB);
-        match cmd.spawn() {
-            Ok(_) => Ok(()),
-            Err(_) => {
-                let mut fallback = build_cmd();
-                fallback.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-                fallback.spawn()?;
-                Ok(())
-            }
-        }
+        cmd.creation_flags(WINDOWS_CRON_CREATION_FLAGS);
+        cmd.spawn()?;
+        Ok(())
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -195,5 +196,13 @@ mod tests {
         );
         assert_eq!(argv_fast_internal_cron_tick(["lpm", "cron", "list"]), None);
         assert_eq!(argv_fast_internal_cron_tick(["lpm", "internal-cron-tick"]), None);
+    }
+
+    #[test]
+    fn windows_creation_flags_set_create_no_window_without_detached_process() {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        assert_ne!(WINDOWS_CRON_CREATION_FLAGS & CREATE_NO_WINDOW, 0);
+        assert_eq!(WINDOWS_CRON_CREATION_FLAGS & DETACHED_PROCESS, 0);
     }
 }
