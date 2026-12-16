@@ -681,6 +681,14 @@ fn is_unquoted_multipart_delim(b: u8) -> bool {
         )
 }
 
+#[inline]
+fn is_allowed_rfc2231_charset(charset: &[u8]) -> bool {
+    matches!(
+        charset,
+        b"" | b"utf-8" | b"utf8" | b"us-ascii" | b"ascii" | b"iso-8859-1" | b"latin1" | b"latin-1"
+    )
+}
+
 /// Maximum non-whitespace scan window for a single multipart `name*=` or
 /// escaped-quote candidate before failing closed.
 pub const MULTIPART_OVERRIDE_WINDOW: usize = 128;
@@ -908,6 +916,8 @@ enum MpState {
         quotes_seen: u8,
         len: usize,
         quoted: bool,
+        charset: [u8; 12],
+        charset_len: u8,
         nested_name: u8,
         nested_prev_ident: bool,
         plain: FormOverrideScanner,
@@ -974,17 +984,15 @@ impl MultipartOverrideScanner {
         mut quotes_seen: u8,
         mut len: usize,
         quoted: bool,
+        mut charset: [u8; 12],
+        mut charset_len: u8,
         mut nested_name: u8,
         nested_prev_ident: bool,
         mut plain: FormOverrideScanner,
     ) -> bool {
-        if matches!(b, b';' | b'\r' | b'\n' | 0) || (quoted && b == b'"') {
-            let matched = quotes_seen == 0 && plain.finish();
-            self.state = MpState::Idle;
-            return matched;
-        }
-        // Track any nested `name[*]=` appearing inside the RFC 2231 prefix so
-        // an unclosed prefix can never swallow a following `name=` parameter.
+        // Track any nested `name[*]=` appearing inside the RFC 2231 prefix BEFORE
+        // checking unprefixed delimiters (such as `=`) so `name*=name=_method`
+        // can never swallow the second `name=`.
         let nested_hit = match nested_name {
             0 => {
                 if !nested_prev_ident && b.eq_ignore_ascii_case(&b'n') {
@@ -1023,9 +1031,35 @@ impl MultipartOverrideScanner {
             self.state = MpState::Idle;
             return true;
         }
+        // Before the first `'`, this may be an unprefixed `name*=_method` or
+        // `name*="_method"` value or the start of `charset'lang'value`. After
+        // the first `'` (`quotes_seen == 1`), only the second `'`, a nested
+        // `name[*]=`, or the 128-byte cap ends the language tag, because
+        // Go/Django keep scanning past `;`, `"`, CR, LF, and NUL.
+        if quotes_seen == 0 {
+            let ends_unprefixed = if quoted {
+                b == b'"' || b == 0 || ((b == b'\r' || b == b'\n') && plain.started)
+            } else {
+                is_unquoted_multipart_delim(b)
+            };
+            if ends_unprefixed {
+                let matched = plain.finish();
+                self.state = MpState::Idle;
+                return matched;
+            }
+        }
         let next_prev_ident = is_mp_ident(b);
 
         if b == b'\'' {
+            if quotes_seen == 0
+                && ((charset_len as usize) > charset.len()
+                    || !is_allowed_rfc2231_charset(&charset[..charset_len as usize]))
+            {
+                // Fail closed on any charset outside ASCII-compatible supersets
+                // (e.g. `cp037`, `utf-16`) where `_method` is encoded differently.
+                self.state = MpState::Idle;
+                return true;
+            }
             quotes_seen += 1;
             len += 1;
             if quotes_seen == 2 {
@@ -1044,6 +1078,8 @@ impl MultipartOverrideScanner {
                 quotes_seen,
                 len,
                 quoted,
+                charset,
+                charset_len,
                 nested_name,
                 nested_prev_ident: next_prev_ident,
                 plain,
@@ -1052,6 +1088,12 @@ impl MultipartOverrideScanner {
         } else {
             if quotes_seen == 0 {
                 plain.push_key_byte(b);
+                if (charset_len as usize) < charset.len() {
+                    charset[charset_len as usize] = b.to_ascii_lowercase();
+                    charset_len += 1;
+                } else {
+                    charset_len = (charset.len() + 1) as u8;
+                }
             }
             len += 1;
             if len >= MULTIPART_OVERRIDE_WINDOW {
@@ -1062,6 +1104,8 @@ impl MultipartOverrideScanner {
                 quotes_seen,
                 len,
                 quoted,
+                charset,
+                charset_len,
                 nested_name,
                 nested_prev_ident: next_prev_ident,
                 plain,
@@ -1108,14 +1152,21 @@ impl MultipartOverrideScanner {
             MpState::AfterName { is_ext } => {
                 if !is_ext && b == b'*' {
                     self.state = MpState::AfterName { is_ext: true };
+                    false
+                } else if is_ext && b.is_ascii_digit() {
+                    // Fail closed on RFC 2231 continuations (`name*0=`, `name*0*=`, `name*1=`).
+                    self.state = MpState::Idle;
+                    true
                 } else if is_c_space(b) {
                     self.state = MpState::AfterName { is_ext };
+                    false
                 } else if b == b'=' {
                     self.state = MpState::AfterEq { is_ext };
+                    false
                 } else {
                     self.enter_idle(b);
+                    false
                 }
-                false
             }
             MpState::AfterEq { is_ext } => {
                 if is_c_space(b) {
@@ -1127,13 +1178,25 @@ impl MultipartOverrideScanner {
                             quotes_seen: 0,
                             len: 0,
                             quoted: true,
+                            charset: [0; 12],
+                            charset_len: 0,
                             nested_name: 0,
                             nested_prev_ident: false,
                             plain: FormOverrideScanner::new(),
                         };
                         false
                     } else {
-                        self.push_ext_prefix(b, 0, 0, false, 0, false, FormOverrideScanner::new())
+                        self.push_ext_prefix(
+                            b,
+                            0,
+                            0,
+                            false,
+                            [0; 12],
+                            0,
+                            0,
+                            false,
+                            FormOverrideScanner::new(),
+                        )
                     }
                 } else if b == b'"' || b == b'\'' {
                     self.state = MpState::Quoted {
@@ -1153,6 +1216,8 @@ impl MultipartOverrideScanner {
                 quotes_seen,
                 len,
                 quoted,
+                charset,
+                charset_len,
                 nested_name,
                 nested_prev_ident,
                 plain,
@@ -1161,6 +1226,8 @@ impl MultipartOverrideScanner {
                 quotes_seen,
                 len,
                 quoted,
+                charset,
+                charset_len,
                 nested_name,
                 nested_prev_ident,
                 plain,
@@ -1170,11 +1237,21 @@ impl MultipartOverrideScanner {
                 mut non_ws,
                 quoted,
             } => {
-                if matches!(b, b';' | b'\r' | b'\n') || (quoted && b == b'"') {
+                if !scanner.started && (is_c_space(b) || b == b'+') {
+                    scanner.push_key_byte(b);
+                    self.state = MpState::ExtValue {
+                        scanner,
+                        non_ws,
+                        quoted,
+                    };
+                    false
+                } else if (quoted && (b == b'"' || b == b';' || b == b'\r' || b == b'\n'))
+                    || (!quoted && is_unquoted_multipart_delim(b))
+                {
                     let matched = scanner.finish();
                     self.state = MpState::Idle;
                     matched
-                } else if matches!(b, b' ' | b'\t' | b'+' | 0x0b | 0x0c) {
+                } else if quoted && matches!(b, b' ' | b'\t' | b'+' | 0x0b | 0x0c) {
                     scanner.push_key_byte(b);
                     self.state = MpState::ExtValue {
                         scanner,
@@ -1256,7 +1333,7 @@ impl MultipartOverrideScanner {
                         };
                         false
                     }
-                } else if b == quote || b == b'\r' || b == b'\n' || b == 0 {
+                } else if b == quote || b == 0 || (started && (b == b'\r' || b == b'\n')) {
                     let matched = len == 7;
                     self.state = MpState::Idle;
                     matched
@@ -2557,6 +2634,11 @@ mod tests {
                 true,
             ),
             (
+                "immediately nested name= after name*=",
+                b"name*=name=_method".to_vec(),
+                true,
+            ),
+            (
                 "name*= without charset prefix",
                 b"name*=_method".to_vec(),
                 true,
@@ -2579,6 +2661,98 @@ mod tests {
             (
                 "unquoted tspecial quote terminator",
                 b"name=_method\"".to_vec(),
+                true,
+            ),
+            (
+                "rfc2231 quoted lang tag with semicolon",
+                b"name*=\"utf-8';'_method\"".to_vec(),
+                true,
+            ),
+            (
+                "rfc2231 unquoted lang tag with quote and semicolon",
+                b"name*=utf-8'\";'_method".to_vec(),
+                true,
+            ),
+            (
+                "rfc2231 quoted lang tag with inner quote",
+                b"name*=\"utf-8'\"'_method".to_vec(),
+                true,
+            ),
+            (
+                "rfc2231 lang tag with NUL",
+                b"name*=utf-8'\0'_method".to_vec(),
+                true,
+            ),
+            (
+                "rfc2231 lang tag with LF",
+                b"name*=utf-8'\n'_method".to_vec(),
+                true,
+            ),
+            (
+                "rfc2231 lang tag with CR",
+                b"name*=utf-8'\r'_method".to_vec(),
+                true,
+            ),
+            (
+                "unquoted ext value followed by space",
+                b"name*=utf-8''_method x".to_vec(),
+                true,
+            ),
+            (
+                "unquoted ext value followed by slash",
+                b"name*=utf-8''_method/x".to_vec(),
+                true,
+            ),
+            (
+                "unquoted ext value followed by paren",
+                b"name*=utf-8''_method(c)".to_vec(),
+                true,
+            ),
+            (
+                "unprefixed ext value followed by space",
+                b"name*=_method x".to_vec(),
+                true,
+            ),
+            (
+                "unprefixed ext value followed by slash",
+                b"name*=_method/x".to_vec(),
+                true,
+            ),
+            (
+                "rfc2231 continuation name*0",
+                b"name*0=_method".to_vec(),
+                true,
+            ),
+            (
+                "rfc2231 continuation split",
+                b"name*0=\"_met\"; name*1=\"hod\"".to_vec(),
+                true,
+            ),
+            (
+                "rfc2231 continuation extended",
+                b"name*0*=utf-8''_met; name*1*=hod".to_vec(),
+                true,
+            ),
+            (
+                "benign filename*0 continuation",
+                b"filename*0=\"report\"; filename*1=\".pdf\"".to_vec(),
+                false,
+            ),
+            ("quoted leading LF", b"name=\"\n_method\"".to_vec(), true),
+            ("quoted leading CR", b"name=\"\r_method\"".to_vec(), true),
+            (
+                "ext value leading LF",
+                b"name*=utf-8''\n_method".to_vec(),
+                true,
+            ),
+            (
+                "non-ascii charset cp037",
+                b"name*=cp037''%6D%94%85%A3%88%96%84".to_vec(),
+                true,
+            ),
+            (
+                "non-ascii charset utf-16",
+                b"name*=utf-16''%00%5f%00m".to_vec(),
                 true,
             ),
             (
