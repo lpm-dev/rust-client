@@ -627,6 +627,11 @@ pub fn body_has_form_method_override(content_type: Option<&str>, body: &[u8]) ->
     false
 }
 
+/// Maximum non-whitespace scan window for a single multipart `name` / `name*`
+/// parameter candidate before failing closed. Exported so streaming request body
+/// inspection sizes its seam overlap identically.
+pub const MULTIPART_OVERRIDE_WINDOW: usize = 128;
+
 /// Returns true if `content_type` is a form or `multipart/*` type (or missing)
 /// where a `_method` override could appear past the pre-buffered body prefix.
 pub fn content_type_may_carry_method_override(content_type: Option<&str>) -> bool {
@@ -645,7 +650,235 @@ pub fn is_multipart_media_type(media_type: &str) -> bool {
 
 #[inline]
 pub fn extract_media_type(content_type: Option<&str>) -> &str {
-    content_type.map_or("", |ct| ct.split([';', ',']).next().unwrap_or("").trim())
+    content_type.map_or("", |ct| {
+        ct.trim_start()
+            .split([';', ',', ' ', '\t'])
+            .next()
+            .unwrap_or("")
+            .trim()
+    })
+}
+
+/// Streaming O(1)-memory scanner for `application/x-www-form-urlencoded`
+/// `_method` / `.method` override keys across arbitrary frame boundaries.
+///
+/// Tracks `&`/`;` and `=` boundaries continuously so splitting a legitimate
+/// key like `payment_method=card` across frames never causes a false positive,
+/// while splitting `&_method=DELETE` (even with percent-encoding or whitespace
+/// padding) across arbitrary frames is always detected.
+#[derive(Clone, Debug)]
+pub struct FormOverrideScanner {
+    in_key: bool,
+    buf: [u8; 8],
+    len: usize,
+    started: bool,
+    trailing_ws: bool,
+    mismatch: bool,
+    nul_seen: bool,
+    pct_state: u8,
+    pct_hi: u8,
+}
+
+impl Default for FormOverrideScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FormOverrideScanner {
+    pub fn new() -> Self {
+        Self {
+            in_key: true,
+            buf: [0; 8],
+            len: 0,
+            started: false,
+            trailing_ws: false,
+            mismatch: false,
+            nul_seen: false,
+            pct_state: 0,
+            pct_hi: 0,
+        }
+    }
+
+    fn reset_key(&mut self) {
+        self.in_key = true;
+        self.len = 0;
+        self.started = false;
+        self.trailing_ws = false;
+        self.mismatch = false;
+        self.nul_seen = false;
+        self.pct_state = 0;
+        self.pct_hi = 0;
+    }
+
+    fn push_decoded_byte(&mut self, b: u8) {
+        if self.mismatch || self.nul_seen {
+            return;
+        }
+        if b == 0 {
+            self.nul_seen = true;
+            return;
+        }
+        if b.is_ascii_whitespace() {
+            if self.started {
+                self.trailing_ws = true;
+            }
+            return;
+        }
+        if self.trailing_ws || self.len >= 7 {
+            self.mismatch = true;
+            return;
+        }
+        self.started = true;
+        self.buf[self.len] = b.to_ascii_lowercase();
+        self.len += 1;
+    }
+
+    fn flush_incomplete_pct(&mut self) {
+        match self.pct_state {
+            1 => {
+                self.pct_state = 0;
+                self.push_decoded_byte(b'%');
+            }
+            2 => {
+                let hi = self.pct_hi;
+                self.pct_state = 0;
+                self.push_decoded_byte(b'%');
+                self.push_decoded_byte(hi);
+            }
+            _ => {}
+        }
+    }
+
+    fn current_key_matches(&mut self) -> bool {
+        if !self.in_key {
+            return false;
+        }
+        self.flush_incomplete_pct();
+        !self.mismatch
+            && self.len == 7
+            && (&self.buf[..7] == b"_method" || &self.buf[..7] == b".method")
+    }
+
+    /// Feeds `chunk` and returns `true` as soon as a `_method` / `.method` key
+    /// is completed by `=`, `&`, or `;`.
+    pub fn push(&mut self, chunk: &[u8]) -> bool {
+        for &raw in chunk {
+            if raw == b'&' || raw == b';' {
+                if self.current_key_matches() {
+                    return true;
+                }
+                self.reset_key();
+                continue;
+            }
+            if !self.in_key {
+                continue;
+            }
+            if raw == b'=' {
+                if self.current_key_matches() {
+                    return true;
+                }
+                self.in_key = false;
+                continue;
+            }
+            if self.mismatch || self.nul_seen {
+                continue;
+            }
+            match self.pct_state {
+                0 => {
+                    if raw == b'%' {
+                        self.pct_state = 1;
+                    } else if raw == b'+' {
+                        self.push_decoded_byte(b' ');
+                    } else {
+                        self.push_decoded_byte(raw);
+                    }
+                }
+                1 => {
+                    if raw.is_ascii_hexdigit() {
+                        self.pct_hi = raw;
+                        self.pct_state = 2;
+                    } else {
+                        self.pct_state = 0;
+                        self.push_decoded_byte(b'%');
+                        if raw == b'%' {
+                            self.pct_state = 1;
+                        } else if raw == b'+' {
+                            self.push_decoded_byte(b' ');
+                        } else {
+                            self.push_decoded_byte(raw);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(dec) = decode_hex_pair(self.pct_hi, raw) {
+                        self.pct_state = 0;
+                        self.push_decoded_byte(dec);
+                    } else {
+                        let hi = self.pct_hi;
+                        self.pct_state = 0;
+                        self.push_decoded_byte(b'%');
+                        self.push_decoded_byte(hi);
+                        if raw == b'%' {
+                            self.pct_state = 1;
+                        } else if raw == b'+' {
+                            self.push_decoded_byte(b' ');
+                        } else {
+                            self.push_decoded_byte(raw);
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Finalizes at end-of-body so a bare `_method` key without `=` is caught.
+    pub fn finish(&mut self) -> bool {
+        self.current_key_matches()
+    }
+}
+
+/// Updates `tail` to hold the last `max_len` bytes of `(tail || bytes)` with
+/// consecutive ASCII space/tab runs collapsed to a single `b' '`, bounding
+/// allocation to `max_len` bytes regardless of chunk size.
+pub fn update_collapsed_tail_horizontal_ws(tail: &mut Vec<u8>, bytes: &[u8], max_len: usize) {
+    if max_len == 0 || bytes.is_empty() {
+        return;
+    }
+    let mut from_new = Vec::with_capacity(max_len);
+    let mut prev_ws = false;
+    for &b in bytes.iter().rev() {
+        if matches!(b, b' ' | b'\t') {
+            if !prev_ws {
+                from_new.push(b' ');
+                prev_ws = true;
+            }
+        } else {
+            from_new.push(b);
+            prev_ws = false;
+        }
+        if from_new.len() == max_len {
+            break;
+        }
+    }
+    from_new.reverse();
+    if from_new.len() >= max_len {
+        tail.clear();
+        tail.extend_from_slice(&from_new);
+        return;
+    }
+    // Avoid duplicate space across the boundary between old `tail` and `from_new`.
+    let trim_old_ws = tail.last().is_some_and(|&b| matches!(b, b' ' | b'\t'))
+        && from_new.first().is_some_and(|&b| matches!(b, b' ' | b'\t'));
+    if trim_old_ws {
+        tail.pop();
+    }
+    let total = tail.len() + from_new.len();
+    if total > max_len {
+        tail.drain(..(total - max_len));
+    }
+    tail.extend_from_slice(&from_new);
 }
 
 fn form_pairs_have_method_override(pairs: &str) -> bool {
@@ -653,113 +886,128 @@ fn form_pairs_have_method_override(pairs: &str) -> bool {
 }
 
 fn form_bytes_have_method_override(bytes: &[u8]) -> bool {
-    for pair in bytes.split(|&b| b == b'&' || b == b';') {
-        let raw_key = pair.split(|&b| b == b'=').next().unwrap_or(b"");
-        if decoded_form_key_is_method_override(raw_key) {
-            return true;
-        }
-    }
-    false
+    let mut scanner = FormOverrideScanner::new();
+    scanner.push(bytes) || scanner.finish()
 }
 
-/// Zero-allocation comparison of a raw form key (decoding `+` as space and
-/// `%HH` escapes on the fly, trimming leading/trailing ASCII whitespace)
-/// against `_method` and PHP's `.method` alias.
-fn decoded_form_key_is_method_override(raw_key: &[u8]) -> bool {
-    let mut buf = [0u8; 8];
-    let mut len = 0usize;
-    let mut started = false;
-    let mut trailing_ws = false;
-
-    let mut i = 0usize;
-    while i < raw_key.len() {
-        let b = if raw_key[i] == b'%'
-            && i + 2 < raw_key.len()
-            && let Some(dec) = decode_hex_pair(raw_key[i + 1], raw_key[i + 2])
-        {
-            i += 3;
-            dec
-        } else if raw_key[i] == b'+' {
-            i += 1;
-            b' '
-        } else {
-            let v = raw_key[i];
-            i += 1;
-            v
-        };
-        if b == 0 {
-            // Stop at NUL because PHP and C-backed form parsers truncate keys at `\0`.
-            break;
-        }
-        if b.is_ascii_whitespace() {
-            if started {
-                trailing_ws = true;
-            }
-            continue;
-        }
-        if trailing_ws {
-            return false;
-        }
-        started = true;
-        if len >= 7 {
-            return false;
-        }
-        buf[len] = b.to_ascii_lowercase();
-        len += 1;
-    }
-
-    len == 7 && (&buf[..7] == b"_method" || &buf[..7] == b".method")
-}
-
-/// Strict O(N) scan for multipart `_method` part names: each `name` / `name*`
-/// candidate inspects a bounded local window (at most 128 bytes / never past
-/// end-of-line or `;`) so adversarial repeated `name=x` / `name*=` payloads
-/// remain strictly linear-time.
+/// Strict O(N) fail-closed scan for multipart `_method` / `.method` part names.
+///
+/// Whitespace runs are skipped outside the per-candidate step budget because
+/// whitespace bytes can never begin `name`, so each whitespace byte is visited
+/// at most once across the buffer. Any `name*=` or escaped-quote candidate
+/// that exhausts `MULTIPART_OVERRIDE_WINDOW` non-whitespace bytes without
+/// resolving fails closed (`true`).
 fn multipart_bytes_have_method_override(bytes: &[u8]) -> bool {
-    const MAX_CANDIDATE_SCAN: usize = 128;
+    multipart_bytes_have_method_override_counted(bytes).0
+}
 
-    let mut i = 0;
+fn multipart_bytes_have_method_override_counted(bytes: &[u8]) -> (bool, usize) {
+    let mut steps = 0usize;
+    let mut i = 0usize;
     while i + 5 < bytes.len() {
-        if bytes[i..i + 4].eq_ignore_ascii_case(b"name") {
-            let limit = (i + MAX_CANDIDATE_SCAN).min(bytes.len());
+        steps += 1;
+        // Require a non-identifier preceding byte so `filename*=` or `username=`
+        // is never misclassified as the `name` parameter.
+        let prev_is_ident = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'_'
+                || bytes[i - 1] == b'-');
+        if !prev_is_ident && bytes[i..i + 4].eq_ignore_ascii_case(b"name") {
             let mut j = i + 4;
-            let is_ext = if j < limit && bytes[j] == b'*' {
+            let is_ext = if j < bytes.len() && bytes[j] == b'*' {
                 j += 1;
+                steps += 1;
                 true
             } else {
                 false
             };
-            while j < limit && bytes[j].is_ascii_whitespace() {
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
+                steps += 1;
             }
-            if j < limit && bytes[j] == b'=' {
+            if j < bytes.len() && bytes[j] == b'=' {
                 j += 1;
-                while j < limit && bytes[j].is_ascii_whitespace() {
+                steps += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
+                    steps += 1;
                 }
                 if is_ext {
-                    // RFC 2231 `charset'lang'value` bounded strictly to the current
-                    // parameter/header line (`limit`, stopping at `\r`/`\n`/`;`).
-                    let param_end = bytes[j..limit]
-                        .iter()
-                        .position(|&b| matches!(b, b';' | b'\r' | b'\n'))
-                        .map_or(limit, |off| j + off);
-                    let slice = &bytes[j..param_end];
-                    if let Some(first_sq) = slice.iter().position(|&b| b == b'\'') {
-                        let after_first = first_sq + 1;
-                        if let Some(second_sq) =
-                            slice[after_first..].iter().position(|&b| b == b'\'')
-                        {
-                            let val = &slice[after_first + second_sq + 1..];
-                            if decoded_form_key_is_method_override(val) {
-                                return true;
+                    // RFC 2231 `charset'lang'value`: scan for the two single quotes
+                    // within `MULTIPART_OVERRIDE_WINDOW` bytes on this header line.
+                    // Exhausting the window without `;`/`\r`/`\n`/EOF fails closed.
+                    let prefix_limit = (j + MULTIPART_OVERRIDE_WINDOW).min(bytes.len());
+                    let mut p = j;
+                    let mut first_sq: Option<usize> = None;
+                    let mut second_sq: Option<usize> = None;
+                    let mut hit_delim = false;
+                    while p < prefix_limit {
+                        steps += 1;
+                        let b = bytes[p];
+                        if matches!(b, b';' | b'\r' | b'\n') {
+                            hit_delim = true;
+                            break;
+                        }
+                        if b == b'\'' {
+                            if first_sq.is_none() {
+                                first_sq = Some(p);
+                            } else {
+                                second_sq = Some(p);
+                                break;
                             }
                         }
+                        p += 1;
+                    }
+                    let Some(sq2) = second_sq else {
+                        if !hit_delim && p == j + MULTIPART_OVERRIDE_WINDOW && p < bytes.len() {
+                            return (true, steps);
+                        }
+                        i += 1;
+                        continue;
+                    };
+                    let mut k = sq2 + 1;
+                    // Skip leading horizontal whitespace and `+` outside the step
+                    // budget (neither can start `name`, so each is visited once).
+                    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t' | b'+') {
+                        k += 1;
+                        steps += 1;
+                    }
+                    let mut scanner = FormOverrideScanner::new();
+                    let mut non_ws = 0usize;
+                    while k < bytes.len() {
+                        let b = bytes[k];
+                        if matches!(b, b';' | b'\r' | b'\n') {
+                            break;
+                        }
+                        if matches!(b, b' ' | b'\t' | b'+') {
+                            steps += 1;
+                            k += 1;
+                            if scanner.push(&[b]) {
+                                return (true, steps);
+                            }
+                            continue;
+                        }
+                        if non_ws >= MULTIPART_OVERRIDE_WINDOW {
+                            return (true, steps);
+                        }
+                        steps += 1;
+                        non_ws += 1;
+                        k += 1;
+                        if scanner.push(&[b]) {
+                            return (true, steps);
+                        }
+                        if scanner.mismatch || scanner.nul_seen {
+                            break;
+                        }
+                    }
+                    if scanner.finish() {
+                        return (true, steps);
                     }
                 } else {
-                    let quote = if j < limit && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let quote = if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
                         let q = bytes[j];
                         j += 1;
+                        steps += 1;
                         Some(q)
                     } else {
                         None
@@ -770,26 +1018,44 @@ fn multipart_bytes_have_method_override(bytes: &[u8]) -> bool {
                     let mut trailing_ws = false;
                     let mut mismatch = false;
                     let mut valid_end = false;
+                    let mut non_ws_steps = 0usize;
                     let mut k = j;
-                    while k < limit {
-                        let b = bytes[k];
-                        if let Some(q) = quote {
+                    if let Some(q) = quote {
+                        while k < bytes.len() {
+                            let b = bytes[k];
                             if b == q {
                                 valid_end = true;
                                 break;
                             }
                             if b == b'\r' || b == b'\n' {
+                                valid_end = true;
                                 break;
                             }
-                            let ch = if b == b'\\' && k + 1 < limit {
+                            if matches!(b, b' ' | b'\t') {
+                                steps += 1;
                                 k += 1;
-                                bytes[k]
+                                if started {
+                                    trailing_ws = true;
+                                }
+                                continue;
+                            }
+                            if non_ws_steps >= MULTIPART_OVERRIDE_WINDOW {
+                                return (true, steps);
+                            }
+                            let ch = if b == b'\\' && k + 1 < bytes.len() {
+                                steps += 2;
+                                non_ws_steps += 2;
+                                k += 1;
+                                let next = bytes[k];
+                                k += 1;
+                                next
                             } else {
+                                steps += 1;
+                                non_ws_steps += 1;
+                                k += 1;
                                 b
                             };
-                            k += 1;
                             if ch == 0 {
-                                // Truncate at NUL (PHP behavior).
                                 valid_end = true;
                                 break;
                             }
@@ -806,12 +1072,15 @@ fn multipart_bytes_have_method_override(bytes: &[u8]) -> bool {
                             started = true;
                             unescaped[ulen] = ch.to_ascii_lowercase();
                             ulen += 1;
-                        } else {
-                            if matches!(b, b';' | b'\r' | b'\n' | b' ' | b'\t') {
-                                valid_end = true;
-                                break;
-                            }
-                            if b == 0 {
+                        }
+                        if k == bytes.len() {
+                            valid_end = true;
+                        }
+                    } else {
+                        while k < bytes.len() {
+                            steps += 1;
+                            let b = bytes[k];
+                            if matches!(b, b';' | b'\r' | b'\n' | b' ' | b'\t' | 0) {
                                 valid_end = true;
                                 break;
                             }
@@ -823,23 +1092,23 @@ fn multipart_bytes_have_method_override(bytes: &[u8]) -> bool {
                             ulen += 1;
                             k += 1;
                         }
-                    }
-                    if quote.is_none() && k == bytes.len() {
-                        valid_end = true;
+                        if k == bytes.len() {
+                            valid_end = true;
+                        }
                     }
                     if valid_end
                         && !mismatch
                         && ulen == 7
                         && (&unescaped[..7] == b"_method" || &unescaped[..7] == b".method")
                     {
-                        return true;
+                        return (true, steps);
                     }
                 }
             }
         }
         i += 1;
     }
-    false
+    (false, steps)
 }
 
 /// Evaluates `HttpPathPolicy` against `(method_upper, parsed_path)`.
@@ -1919,29 +2188,108 @@ mod tests {
             b"_method=DELETE"
         ));
 
-        // Linear-time guard: adversarial repeated `name=x` and `name*=` 256 KiB
-        // multipart bodies must complete in linear time (never quadratic).
-        let repeated_name = b"name=x".repeat((256 * 1024) / 6);
-        let t0 = std::time::Instant::now();
-        assert!(!body_has_form_method_override(
-            Some("multipart/form-data; boundary=abc"),
-            &repeated_name
-        ));
-        assert!(
-            t0.elapsed() < std::time::Duration::from_millis(250),
-            "multipart scan on repeated name=x took {:?} (expected linear time)",
-            t0.elapsed()
+        // Padded whitespace, long RFC 2231 language tags, unterminated quotes,
+        // and space-suffixed Content-Type must all fail closed.
+        let ws200 = " ".repeat(200);
+        let lang200 = "a".repeat(200);
+        for (label, body) in [
+            ("spaces after =", format!("; name={ws200}\"_method\"")),
+            ("spaces before =", format!("; name{ws200}=\"_method\"")),
+            (
+                "spaces before unquoted",
+                format!("; name={ws200}_method\r\n"),
+            ),
+            (
+                "long rfc2231 lang tag",
+                format!("; name*=utf-8'{lang200}'_method\r\n"),
+            ),
+            (
+                "spaces after name*=",
+                format!("; name*={ws200}utf-8''_method\r\n"),
+            ),
+            ("spaces inside quotes", format!("; name=\"{ws200}_method\"")),
+            (
+                "unterminated quote before CRLF",
+                "; name=\"_method\r\n".to_owned(),
+            ),
+        ] {
+            assert!(
+                body_has_form_method_override(
+                    Some("multipart/form-data; boundary=abc"),
+                    body.as_bytes()
+                ),
+                "expected multipart _method detection for case: {label}"
+            );
+        }
+
+        // Benign `filename*=` with a long filename/tag must NOT false-positive.
+        let benign_filename = format!(
+            "--abc\r\nContent-Disposition: form-data; name=\"upload\"; filename*=UTF-8'{}'report.pdf\r\n\r\nhello\r\n--abc--",
+            "x".repeat(200)
         );
-        let repeated_ext = b"name*=".repeat((256 * 1024) / 6);
-        let t1 = std::time::Instant::now();
         assert!(!body_has_form_method_override(
             Some("multipart/form-data; boundary=abc"),
-            &repeated_ext
+            benign_filename.as_bytes()
         ));
+
+        // Space-suffixed media type still triggers form scanning.
+        assert!(body_has_form_method_override(
+            Some("application/x-www-form-urlencoded x"),
+            b"a=1&_method=DELETE"
+        ));
+
+        // Streaming FormOverrideScanner: splitting `payment_method=card` across
+        // frames never false-positives, while splitting `&_method=DELETE` (even
+        // inside `%5F`) across frames is always caught.
+        let mut s_ok = FormOverrideScanner::new();
+        assert!(!s_ok.push(b"a=1&payment"));
+        assert!(!s_ok.push(b"_method=card&b=2"));
+        assert!(!s_ok.finish());
+
+        let mut s_bad = FormOverrideScanner::new();
+        assert!(!s_bad.push(b"a=1&%5"));
+        assert!(s_bad.push(b"Fmethod=DELETE"));
+
+        // Deterministic O(N) step-count bounds on adversarial 256 KiB inputs
+        // (independent of CI runner CPU speed).
+        let repeated_name = b"name=x;".repeat((256 * 1024) / 7);
+        let (found_name, steps_name) = multipart_bytes_have_method_override_counted(&repeated_name);
+        assert!(!found_name);
         assert!(
-            t1.elapsed() < std::time::Duration::from_millis(250),
-            "multipart scan on repeated name*= took {:?} (expected linear time)",
-            t1.elapsed()
+            steps_name <= repeated_name.len() * 4,
+            "repeated name=x took {steps_name} steps for {} bytes",
+            repeated_name.len()
+        );
+
+        let repeated_ext_valid = b"name*=utf-8''x;".repeat((256 * 1024) / 15);
+        let (found_ext_valid, steps_ext_valid) =
+            multipart_bytes_have_method_override_counted(&repeated_ext_valid);
+        assert!(!found_ext_valid);
+        assert!(
+            steps_ext_valid <= repeated_ext_valid.len() * 4,
+            "repeated name*=utf-8''x; took {steps_ext_valid} steps for {} bytes",
+            repeated_ext_valid.len()
+        );
+
+        // Unbroken adversarial `name*=` padding without quotes/delimiters fails closed in O(1).
+        let repeated_ext_unbroken = b"name*=".repeat((256 * 1024) / 6);
+        let (found_ext_unbroken, steps_ext_unbroken) =
+            multipart_bytes_have_method_override_counted(&repeated_ext_unbroken);
+        assert!(found_ext_unbroken);
+        assert!(
+            steps_ext_unbroken <= MULTIPART_OVERRIDE_WINDOW * 4,
+            "unbroken name*= took {steps_ext_unbroken} steps (expected O(1) fail-closed)"
+        );
+
+        // Padded whitespace runs stay strictly linear (each space visited once).
+        let padded_benign = format!("name={ws200}\"safe\";").repeat(1024);
+        let (found_padded, steps_padded) =
+            multipart_bytes_have_method_override_counted(padded_benign.as_bytes());
+        assert!(!found_padded);
+        assert!(
+            steps_padded <= padded_benign.len() * 4,
+            "padded benign multipart took {steps_padded} steps for {} bytes",
+            padded_benign.len()
         );
     }
 }

@@ -2579,8 +2579,9 @@ async fn streaming_body_standin_past_256kib_returns_403_and_strips_range_and_for
     );
     assert_eq!(hits.load(Ordering::SeqCst), hits_before_form);
 
-    // 2b. Duplicate, comma-joined, or non-ASCII Content-Type headers on authenticated
-    //     requests are refused with 400.
+    // 2b. Duplicate, comma-joined, non-ASCII, or space-suffixed Content-Type headers
+    //     on authenticated requests are refused with 400 credential_method_override_refused
+    //     without touching upstream.
     let dup_ct_req = Request::builder()
         .method(Method::POST)
         .uri("https://api.openai.com/v1/upload")
@@ -2591,7 +2592,13 @@ async fn streaming_body_standin_past_256kib_returns_403_and_strips_range_and_for
         .unwrap();
     let dup_ct_resp = sender.send_request(dup_ct_req).await.unwrap();
     assert_eq!(dup_ct_resp.status(), StatusCode::BAD_REQUEST);
-    let _ = dup_ct_resp.into_body().collect().await.unwrap();
+    let dup_ct_body = dup_ct_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        std::str::from_utf8(&dup_ct_body)
+            .unwrap()
+            .contains("credential_method_override_refused")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_form);
 
     let obs_ct_req = Request::builder()
         .method(Method::POST)
@@ -2608,7 +2615,13 @@ async fn streaming_body_standin_past_256kib_returns_403_and_strips_range_and_for
         .unwrap();
     let obs_ct_resp = sender.send_request(obs_ct_req).await.unwrap();
     assert_eq!(obs_ct_resp.status(), StatusCode::BAD_REQUEST);
-    let _ = obs_ct_resp.into_body().collect().await.unwrap();
+    let obs_ct_body = obs_ct_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        std::str::from_utf8(&obs_ct_body)
+            .unwrap()
+            .contains("credential_method_override_refused")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_form);
 
     let comma_ct_req = Request::builder()
         .method(Method::POST)
@@ -2624,10 +2637,100 @@ async fn streaming_body_standin_past_256kib_returns_403_and_strips_range_and_for
         .unwrap();
     let comma_ct_resp = sender.send_request(comma_ct_req).await.unwrap();
     assert_eq!(comma_ct_resp.status(), StatusCode::BAD_REQUEST);
-    let _ = comma_ct_resp.into_body().collect().await.unwrap();
+    let comma_ct_body = comma_ct_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert!(
+        std::str::from_utf8(&comma_ct_body)
+            .unwrap()
+            .contains("credential_method_override_refused")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_form);
+
+    let space_ct_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.openai.com/v1/upload")
+        .header(AUTHORIZATION, format!("Bearer {standin}"))
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded x")
+        .body(make_box_body("a=1&_method=DELETE"))
+        .unwrap();
+    let space_ct_resp = sender.send_request(space_ct_req).await.unwrap();
+    assert_eq!(space_ct_resp.status(), StatusCode::BAD_REQUEST);
+    let space_ct_body = space_ct_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert!(
+        std::str::from_utf8(&space_ct_body)
+            .unwrap()
+            .contains("credential_method_override_refused")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_form);
 
     // 2c. Streamed authenticated form body > 256 KiB with `_method=DELETE` past 256 KiB
-    //     is refused with 400 credential_method_override_refused.
+    //     is refused with 400 credential_method_override_refused, while splitting
+    //     `payment_method=card` across frames succeeds without false positive.
+    let (ok_tx, ok_rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        for _ in 0..7 {
+            let _ = ok_tx
+                .send(Ok(Frame::data(Bytes::from(vec![b'x'; 40 * 1024]))))
+                .await;
+        }
+        let _ = ok_tx
+            .send(Ok(Frame::data(Bytes::from_static(b"&payment"))))
+            .await;
+        let _ = ok_tx
+            .send(Ok(Frame::data(Bytes::from_static(b"_method=card"))))
+            .await;
+    });
+    let ok_form_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.openai.com/v1/upload")
+        .header(AUTHORIZATION, format!("Bearer {standin}"))
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(BodyExt::boxed(StreamBody::new(ReceiverStream(ok_rx))))
+        .unwrap();
+    let ok_form_resp = sender.send_request(ok_form_req).await.unwrap();
+    assert_eq!(ok_form_resp.status(), StatusCode::OK);
+    let _ = ok_form_resp.into_body().collect().await.unwrap();
+
+    // 2d. Streamed authenticated multipart body > 256 KiB with padded `name=` +
+    //     200 spaces + `"_method"` split across frames is refused with 400.
+    let (mp_tx, mp_rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        for _ in 0..7 {
+            let _ = mp_tx
+                .send(Ok(Frame::data(Bytes::from(vec![b'x'; 40 * 1024]))))
+                .await;
+        }
+        let mut f1 = b"\r\n--abc\r\nContent-Disposition: form-data; name=".to_vec();
+        f1.extend(std::iter::repeat_n(b' ', 100));
+        let mut f2 = vec![b' '; 100];
+        f2.extend_from_slice(b"\"_method\"\r\n\r\nDELETE\r\n--abc--");
+        let _ = mp_tx.send(Ok(Frame::data(Bytes::from(f1)))).await;
+        let _ = mp_tx.send(Ok(Frame::data(Bytes::from(f2)))).await;
+    });
+    let big_mp_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.openai.com/v1/upload")
+        .header(AUTHORIZATION, format!("Bearer {standin}"))
+        .header(CONTENT_TYPE, "multipart/form-data; boundary=abc")
+        .body(BodyExt::boxed(StreamBody::new(ReceiverStream(mp_rx))))
+        .unwrap();
+    let big_mp_resp = sender.send_request(big_mp_req).await.unwrap();
+    assert_eq!(big_mp_resp.status(), StatusCode::BAD_REQUEST);
+    let big_mp_body = big_mp_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        std::str::from_utf8(&big_mp_body)
+            .unwrap()
+            .contains("credential_method_override_refused")
+    );
     let (ftx, frx) = mpsc::channel(8);
     tokio::spawn(async move {
         for _ in 0..7 {
