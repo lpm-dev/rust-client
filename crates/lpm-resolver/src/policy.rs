@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ReleaseAgeExclusion {
+pub enum PackagePolicyExclusion {
     Package(CanonicalKey),
     Version {
         package: CanonicalKey,
@@ -17,7 +17,74 @@ pub enum ReleaseAgeExclusion {
     Scope(String),
 }
 
-impl ReleaseAgeExclusion {
+pub type ReleaseAgeExclusion = PackagePolicyExclusion;
+pub type TrustPolicyExclusion = PackagePolicyExclusion;
+
+#[derive(Debug, Default)]
+struct PackagePolicyExclusionSet {
+    packages: HashSet<CanonicalKey>,
+    versions: HashMap<CanonicalKey, HashSet<NpmVersion>>,
+    scopes: HashSet<String>,
+    workspace_key: String,
+}
+
+impl PackagePolicyExclusionSet {
+    fn from_iter(excludes: impl IntoIterator<Item = PackagePolicyExclusion>) -> Option<Arc<Self>> {
+        let mut set = Self::default();
+        let mut canonical_keys = Vec::new();
+        for exclude in excludes {
+            canonical_keys.push(exclude.to_string());
+            match exclude {
+                PackagePolicyExclusion::Package(package) => {
+                    set.packages.insert(package);
+                }
+                PackagePolicyExclusion::Version { package, version } => {
+                    set.versions.entry(package).or_default().insert(version);
+                }
+                PackagePolicyExclusion::Scope(prefix) => {
+                    set.scopes.insert(prefix);
+                }
+            }
+        }
+        if canonical_keys.is_empty() {
+            return None;
+        }
+        canonical_keys.sort();
+        canonical_keys.dedup();
+        set.workspace_key = canonical_keys.join("\0");
+        Some(Arc::new(set))
+    }
+
+    #[inline]
+    fn matches_package(&self, package: &CanonicalKey) -> bool {
+        if self.packages.contains(package) {
+            return true;
+        }
+        if self.scopes.is_empty() {
+            return false;
+        }
+        match package {
+            CanonicalKey::Npm { name } => name
+                .starts_with('@')
+                .then(|| name.find('/'))
+                .flatten()
+                .is_some_and(|slash| self.scopes.contains(&name[..=slash])),
+            CanonicalKey::Lpm { .. } => self.scopes.contains("@lpm.dev/"),
+            CanonicalKey::Root => false,
+        }
+    }
+
+    #[inline]
+    fn matches_version(&self, package: &CanonicalKey, version: &NpmVersion) -> bool {
+        self.matches_package(package)
+            || self
+                .versions
+                .get(package)
+                .is_some_and(|versions| versions.contains(version))
+    }
+}
+
+impl PackagePolicyExclusion {
     pub fn matches(&self, package: &CanonicalKey, version: Option<&NpmVersion>) -> bool {
         match self {
             Self::Package(excluded) => excluded == package,
@@ -34,13 +101,13 @@ impl ReleaseAgeExclusion {
     }
 }
 
-impl From<CanonicalKey> for ReleaseAgeExclusion {
+impl From<CanonicalKey> for PackagePolicyExclusion {
     fn from(package: CanonicalKey) -> Self {
         Self::Package(package)
     }
 }
 
-impl std::fmt::Display for ReleaseAgeExclusion {
+impl std::fmt::Display for PackagePolicyExclusion {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Package(package) => package.fmt(formatter),
@@ -50,7 +117,7 @@ impl std::fmt::Display for ReleaseAgeExclusion {
     }
 }
 
-impl std::str::FromStr for ReleaseAgeExclusion {
+impl std::str::FromStr for PackagePolicyExclusion {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
@@ -189,6 +256,9 @@ pub struct ResolverPolicy {
     release_time_only_packages: Option<Arc<HashSet<CanonicalKey>>>,
     ignore_missing_release_time: bool,
     trust_policy: TrustPolicyMode,
+    trust_policy_exclude: Option<Arc<PackagePolicyExclusionSet>>,
+    trust_policy_ignore_after_secs: Option<u64>,
+    trust_policy_ignore_after_cutoff_unix: Option<i64>,
     /// Whether [`Self::cached_metadata_window`] may grant a window.
     cached_metadata_reuse: bool,
 }
@@ -203,6 +273,9 @@ impl Default for ResolverPolicy {
             release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy: TrustPolicyMode::Off,
+            trust_policy_exclude: None,
+            trust_policy_ignore_after_secs: None,
+            trust_policy_ignore_after_cutoff_unix: None,
             cached_metadata_reuse: true,
         }
     }
@@ -218,6 +291,13 @@ impl ResolverPolicy {
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         excludes.sort();
+        let trust_excludes_key = if self.trust_policy.is_no_downgrade() {
+            self.trust_policy_exclude
+                .as_deref()
+                .map_or("", |set| set.workspace_key.as_str())
+        } else {
+            ""
+        };
         let release_age_scope = if self.cutoff_unix.is_none() {
             "disabled"
         } else if self.minimum_release_age_packages.is_none() {
@@ -226,13 +306,15 @@ impl ResolverPolicy {
             "direct"
         };
         format!(
-            "{}|{:?}|{:?}|{}|{}|{}",
+            "{}|{:?}|{:?}|{}|{}|{}|{}|{:?}",
             self.minimum_release_age_secs,
             self.cutoff_unix,
             self.trust_policy,
             self.ignore_missing_release_time,
             excludes.join("\0"),
             release_age_scope,
+            trust_excludes_key,
+            self.trust_policy_ignore_after_cutoff_unix,
         )
     }
 
@@ -352,8 +434,36 @@ impl ResolverPolicy {
             release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy,
+            trust_policy_exclude: None,
+            trust_policy_ignore_after_secs: None,
+            trust_policy_ignore_after_cutoff_unix: None,
             cached_metadata_reuse: true,
         }
+    }
+
+    #[must_use]
+    pub fn with_trust_policy_excludes(
+        mut self,
+        excludes: impl IntoIterator<Item = TrustPolicyExclusion>,
+    ) -> Self {
+        self.trust_policy_exclude = PackagePolicyExclusionSet::from_iter(excludes);
+        self
+    }
+
+    #[must_use]
+    pub fn with_trust_policy_ignore_after_secs(
+        mut self,
+        secs: Option<u64>,
+        now_unix: Option<i64>,
+    ) -> Self {
+        let secs = secs.filter(|&value| value > 0);
+        self.trust_policy_ignore_after_secs = secs;
+        self.trust_policy_ignore_after_cutoff_unix = secs.map(|value| {
+            let now = now_unix.unwrap_or_else(|| OffsetDateTime::now_utc().unix_timestamp());
+            let age_secs = i64::try_from(value).unwrap_or(i64::MAX);
+            now.saturating_sub(age_secs)
+        });
+        self
     }
 
     #[cfg(test)]
@@ -370,6 +480,9 @@ impl ResolverPolicy {
             release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy,
+            trust_policy_exclude: None,
+            trust_policy_ignore_after_secs: None,
+            trust_policy_ignore_after_cutoff_unix: None,
             cached_metadata_reuse: true,
         }
     }
@@ -389,6 +502,9 @@ impl ResolverPolicy {
             release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy,
+            trust_policy_exclude: None,
+            trust_policy_ignore_after_secs: None,
+            trust_policy_ignore_after_cutoff_unix: None,
             cached_metadata_reuse: true,
         }
     }
@@ -408,6 +524,9 @@ impl ResolverPolicy {
             release_time_only_packages: None,
             ignore_missing_release_time: true,
             trust_policy,
+            trust_policy_exclude: None,
+            trust_policy_ignore_after_secs: None,
+            trust_policy_ignore_after_cutoff_unix: None,
             cached_metadata_reuse: true,
         }
     }
@@ -532,6 +651,81 @@ impl ResolverPolicy {
     #[inline]
     pub fn requires_trust_history(&self) -> bool {
         self.trust_policy.is_no_downgrade()
+    }
+
+    #[inline]
+    pub fn has_trust_policy_excludes(&self) -> bool {
+        self.trust_policy_exclude.is_some()
+    }
+
+    #[inline]
+    pub fn trust_policy_excluded(&self, package: &CanonicalKey) -> bool {
+        self.trust_policy_exclude
+            .as_deref()
+            .is_some_and(|set| set.matches_package(package))
+    }
+
+    #[inline]
+    pub fn trust_policy_version_excluded(
+        &self,
+        package: &CanonicalKey,
+        version: &NpmVersion,
+    ) -> bool {
+        self.trust_policy_exclude
+            .as_deref()
+            .is_some_and(|set| set.matches_version(package, version))
+    }
+
+    #[inline]
+    pub fn trust_policy_applies_to_package(&self, package: &CanonicalKey) -> bool {
+        self.trust_policy.is_no_downgrade() && !self.trust_policy_excluded(package)
+    }
+
+    #[inline]
+    pub fn trust_policy_applies_to_version(
+        &self,
+        package: &CanonicalKey,
+        version: &NpmVersion,
+    ) -> bool {
+        self.trust_policy.is_no_downgrade() && !self.trust_policy_version_excluded(package, version)
+    }
+
+    pub fn trust_policy_applies_to_published_version(
+        &self,
+        package: &CanonicalKey,
+        version: &NpmVersion,
+        published_at: Option<&str>,
+    ) -> bool {
+        if !self.trust_policy_applies_to_version(package, version) {
+            return false;
+        }
+        if let Some(cutoff) = self.trust_policy_ignore_after_cutoff_unix
+            && published_at
+                .and_then(parse_npm_time_unix)
+                .is_some_and(|published_unix| published_unix <= cutoff)
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub fn trust_policy_ignore_after_secs(&self) -> Option<u64> {
+        self.trust_policy_ignore_after_secs
+    }
+
+    #[inline]
+    pub fn trust_policy_ignore_after_cutoff_unix(&self) -> Option<i64> {
+        self.trust_policy_ignore_after_cutoff_unix
+    }
+
+    pub fn trust_policy_ignore_after_exempts_timestamp(&self, published_at: Option<&str>) -> bool {
+        let Some(cutoff) = self.trust_policy_ignore_after_cutoff_unix else {
+            return false;
+        };
+        published_at
+            .and_then(parse_npm_time_unix)
+            .is_some_and(|published_unix| published_unix <= cutoff)
     }
 
     pub fn release_time_status(&self, published_at: Option<&str>) -> ReleaseTimeStatus {

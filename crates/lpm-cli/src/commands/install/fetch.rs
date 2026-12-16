@@ -756,7 +756,7 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) current_lockfile_patches: &'a lpm_lockfile::LockfilePatches,
     pub(super) lockfile_provenance:
         &'a std::collections::BTreeMap<String, lpm_lockfile::LockedProvenance>,
-    pub(super) trust_no_downgrade: bool,
+    pub(super) trust_policy: &'a lpm_resolver::ResolverPolicy,
     pub(super) used_lockfile: bool,
     pub(super) verified_local_archives: HashMap<PathBuf, (u64, std::time::SystemTime)>,
     pub(super) fresh_non_registry_materialized: HashSet<String>,
@@ -962,6 +962,33 @@ fn provenance_downgrade_error(name: &str, version: &str, reason: &str) -> LpmErr
     ))
 }
 
+pub(super) fn trust_downgrade_applies_to_package(
+    pkg: &InstallPackage,
+    policy: &lpm_resolver::ResolverPolicy,
+) -> bool {
+    if !policy.trust_policy().is_no_downgrade() {
+        return false;
+    }
+    let has_excludes = policy.has_trust_policy_excludes();
+    let cutoff = policy.trust_policy_ignore_after_cutoff_unix();
+    if !has_excludes && cutoff.is_none() {
+        return true;
+    }
+    if !has_excludes {
+        return !policy
+            .trust_policy_ignore_after_exempts_timestamp(pkg.registry_published_at.as_deref());
+    }
+    let canonical = lpm_resolver::CanonicalKey::from_dep_name(&pkg.name);
+    if let Ok(version) = lpm_resolver::NpmVersion::parse(&pkg.version) {
+        return policy.trust_policy_applies_to_published_version(
+            &canonical,
+            &version,
+            pkg.registry_published_at.as_deref(),
+        );
+    }
+    policy.trust_policy_applies_to_package(&canonical)
+}
+
 pub(super) async fn run_online_fetch_phase(
     input: OnlineFetchPhaseInput<'_>,
 ) -> Result<OnlineFetchPhaseResult, LpmError> {
@@ -990,7 +1017,7 @@ pub(super) async fn run_online_fetch_phase(
         current_patches,
         current_lockfile_patches,
         lockfile_provenance,
-        trust_no_downgrade,
+        trust_policy,
         used_lockfile,
         verified_local_archives,
         fresh_non_registry_materialized,
@@ -2056,11 +2083,31 @@ pub(super) async fn run_online_fetch_phase(
     let availability_mode = crate::provenance_fetch::AvailabilityMode::from_config(
         global_config.get_sigstore_availability().as_deref(),
     )?;
+    let trust_no_downgrade = trust_policy.trust_policy().is_no_downgrade();
+    let pkg_subject_to_trust_policy: Option<Vec<bool>> = if trust_no_downgrade
+        && (trust_policy.has_trust_policy_excludes()
+            || trust_policy
+                .trust_policy_ignore_after_cutoff_unix()
+                .is_some())
+    {
+        Some(
+            packages
+                .iter()
+                .map(|pkg| trust_downgrade_applies_to_package(pkg, trust_policy))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let any_package_subject_to_trust_policy = match &pkg_subject_to_trust_policy {
+        Some(flags) => flags.iter().any(|&applies| applies),
+        None => trust_no_downgrade && !packages.is_empty(),
+    };
     // Waiving drift waives the comparison with an approval's provenance,
     // not strict availability, which still needs each package's evidence.
     if !drift_ignore_policy.ignores_all()
         || verification_scope.verifies_all()
-        || trust_no_downgrade
+        || any_package_subject_to_trust_policy
         || availability_mode.is_strict()
     {
         let trusted = lpm_security::SecurityPolicy::from_package_json(
@@ -2077,7 +2124,10 @@ pub(super) async fn run_online_fetch_phase(
             lpm_workspace::TrustedDependencies::Rich(map) if !map.is_empty()
         );
 
-        if has_rich_approvals || verification_scope.verifies_all() || trust_no_downgrade {
+        if has_rich_approvals
+            || verification_scope.verifies_all()
+            || any_package_subject_to_trust_policy
+        {
             let cache_root = lpm_root.cache_metadata_attestations();
             let http = (!used_lockfile)
                 .then(crate::provenance_bundle::ProvenanceHttpClient::build)
@@ -2087,7 +2137,7 @@ pub(super) async fn run_online_fetch_phase(
                 })?;
 
             let mut drifted: Vec<DriftedPackage> = Vec::new();
-            let prior_verified_names = if trust_no_downgrade {
+            let prior_verified_names = if any_package_subject_to_trust_policy {
                 locked_provenance_names(lockfile_provenance)
             } else {
                 HashSet::new()
@@ -2137,6 +2187,10 @@ pub(super) async fn run_online_fetch_phase(
                     if !install_package_is_registry_source(p) {
                         continue;
                     }
+                    let pkg_trust_no_downgrade = match &pkg_subject_to_trust_policy {
+                        Some(flags) => flags[pkg_idx],
+                        None => trust_no_downgrade,
+                    };
                     let provenance_reference = trusted.provenance_reference_for_candidate(
                         &p.name,
                         &p.version,
@@ -2145,7 +2199,7 @@ pub(super) async fn run_online_fetch_phase(
                     );
                     if provenance_reference.is_none()
                         && !verification_scope.verifies_all()
-                        && !trust_no_downgrade
+                        && !pkg_trust_no_downgrade
                         && !(availability_mode.is_strict()
                             && trusted
                                 .binding_for_artifact(
@@ -2163,14 +2217,14 @@ pub(super) async fn run_online_fetch_phase(
                         .is_some_and(|_| drift_ignore_policy.ignores_name(&p.name));
                     if drift_waived
                         && !verification_scope.verifies_all()
-                        && !trust_no_downgrade
+                        && !pkg_trust_no_downgrade
                         && !availability_mode.is_strict()
                     {
                         continue;
                     }
                     let skip_verify = verify_policy.should_skip_verification_for(&p.name);
                     if skip_verify
-                        && trust_no_downgrade
+                        && pkg_trust_no_downgrade
                         && prior_verified_names.contains(p.name.as_str())
                     {
                         continue;
@@ -2308,9 +2362,13 @@ pub(super) async fn run_online_fetch_phase(
             }
 
             for (pkg_idx, p) in packages.iter().enumerate() {
+                let pkg_trust_no_downgrade = match &pkg_subject_to_trust_policy {
+                    Some(flags) => flags[pkg_idx],
+                    None => trust_no_downgrade,
+                };
                 let prior_verified = prior_verified_names.contains(p.name.as_str());
                 if !install_package_is_registry_source(p) {
-                    if trust_no_downgrade && prior_verified && !used_lockfile {
+                    if pkg_trust_no_downgrade && prior_verified && !used_lockfile {
                         return Err(provenance_downgrade_error(
                             &p.name,
                             &p.version,
@@ -2330,7 +2388,7 @@ pub(super) async fn run_online_fetch_phase(
                 // couldn't be fetched, whose approval recorded none.
                 if provenance_reference.is_none()
                     && !verification_scope.verifies_all()
-                    && !trust_no_downgrade
+                    && !pkg_trust_no_downgrade
                     && !(availability_mode.is_strict()
                         && trusted
                             .binding_for_artifact(&p.name, &p.version, p.integrity.as_deref(), None)
@@ -2366,7 +2424,7 @@ pub(super) async fn run_online_fetch_phase(
                 };
                 if drift_waived
                     && !verification_scope.verifies_all()
-                    && !trust_no_downgrade
+                    && !pkg_trust_no_downgrade
                     && !availability_mode.is_strict()
                 {
                     continue;
@@ -2399,7 +2457,7 @@ pub(super) async fn run_online_fetch_phase(
                     );
                     Some(snapshot)
                 } else if verify_policy.should_skip_verification_for(&p.name) {
-                    if trust_no_downgrade && prior_verified {
+                    if pkg_trust_no_downgrade && prior_verified {
                         return Err(provenance_downgrade_error(
                             &p.name,
                             &p.version,
@@ -2427,7 +2485,7 @@ pub(super) async fn run_online_fetch_phase(
                             (Some(snap), status)
                         }
                         FreshProvenanceOutcome::Absent => {
-                            if trust_no_downgrade && prior_verified {
+                            if pkg_trust_no_downgrade && prior_verified {
                                 return Err(provenance_downgrade_error(
                                     &p.name,
                                     &p.version,
@@ -2448,7 +2506,7 @@ pub(super) async fn run_online_fetch_phase(
                             )
                         }
                         FreshProvenanceOutcome::TransportDegraded => {
-                            if trust_no_downgrade && prior_verified {
+                            if pkg_trust_no_downgrade && prior_verified {
                                 return Err(provenance_downgrade_error(
                                     &p.name,
                                     &p.version,
@@ -2463,7 +2521,7 @@ pub(super) async fn run_online_fetch_phase(
                             (None, lpm_common::ProvenanceStatus::TransportDegraded)
                         }
                         FreshProvenanceOutcome::VerificationRejected(reason) => {
-                            if trust_no_downgrade && prior_verified {
+                            if pkg_trust_no_downgrade && prior_verified {
                                 return Err(provenance_downgrade_error(
                                     &p.name,
                                     &p.version,
@@ -4456,7 +4514,7 @@ pub(super) fn pick_speculative_version_with_policy(
     policy: &lpm_resolver::ResolverPolicy,
 ) -> Option<(String, String, Option<String>)> {
     let canonical = lpm_resolver::CanonicalKey::from_dep_name(package_name);
-    if meta.info.needs_trust_metadata(policy) {
+    if meta.info.needs_trust_metadata(&canonical, policy) {
         return None;
     }
     let check_release_age =

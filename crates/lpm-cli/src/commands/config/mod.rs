@@ -53,13 +53,15 @@ use wizards::{
     run_release_age_configuration_wizard, run_release_age_policy_wizard, run_release_age_wizard,
     run_sandbox_wizard, run_scripts_wizard, run_signatures_wizard, run_sigstore_wizard,
     run_skills_wizard, run_socket_wizard, run_source_analysis_wizard, run_triage_wizard,
-    run_trust_policy_wizard, run_typosquat_wizard, run_vercel_wizard,
+    run_trust_policy_ignore_after_wizard, run_trust_policy_wizard, run_typosquat_wizard,
+    run_vercel_wizard,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GenericSetTarget {
     Scalar,
     ReleaseAgeExcludeList,
+    TrustPolicyExcludeList,
     Sandbox,
     Sigstore,
     Firewall,
@@ -103,6 +105,7 @@ fn remove_lpm_dev_skills_setting(table: &mut toml::value::Table) -> bool {
 fn generic_set_target(key: &str) -> GenericSetTarget {
     match key {
         crate::commands::release_age_exclude::USER_KEY => GenericSetTarget::ReleaseAgeExcludeList,
+        crate::commands::trust_policy_exclude::USER_KEY => GenericSetTarget::TrustPolicyExcludeList,
         "sandbox" => GenericSetTarget::Sandbox,
         "sigstore" => GenericSetTarget::Sigstore,
         "firewall" => GenericSetTarget::Firewall,
@@ -133,6 +136,8 @@ pub(crate) const ACTIONS: &[&str] = &[
     "sigstore",
     "signatures",
     "trust-policy",
+    "trust-policy-ignore-after",
+    "trust-policy-exclude",
     "typosquat",
     "firewall",
     "integrity",
@@ -157,6 +162,7 @@ pub(crate) const SET_ACTIONS: &[&str] = &[
     "sigstore",
     "signatures",
     "trust-policy",
+    "trust-policy-ignore-after",
     "typosquat",
     "firewall",
     "integrity",
@@ -186,6 +192,8 @@ enum ConfigAction {
     Sigstore,
     Signatures,
     TrustPolicy,
+    TrustPolicyIgnoreAfter,
+    TrustPolicyExclude,
     Typosquat,
     Firewall,
     Integrity,
@@ -223,6 +231,8 @@ impl ConfigAction {
             "sigstore" => Self::Sigstore,
             "signatures" => Self::Signatures,
             "trust-policy" => Self::TrustPolicy,
+            "trust-policy-ignore-after" => Self::TrustPolicyIgnoreAfter,
+            "trust-policy-exclude" => Self::TrustPolicyExclude,
             "typosquat" => Self::Typosquat,
             "firewall" => Self::Firewall,
             "integrity" => Self::Integrity,
@@ -318,6 +328,19 @@ pub async fn run(
         ConfigAction::TrustPolicy => {
             return run_trust_policy_wizard(&config_path, set, json_output).await;
         }
+        ConfigAction::TrustPolicyIgnoreAfter => {
+            return run_trust_policy_ignore_after_wizard(&config_path, set, json_output).await;
+        }
+        ConfigAction::TrustPolicyExclude => {
+            let operation =
+                crate::commands::trust_policy_exclude::parse_config_operation(key, value, set)?;
+            return crate::commands::trust_policy_exclude::run_user(
+                &config_path,
+                operation,
+                json_output,
+            )
+            .await;
+        }
         ConfigAction::Typosquat => {
             return run_typosquat_wizard(&config_path, set, json_output).await;
         }
@@ -396,6 +419,11 @@ pub async fn run(
                 GenericSetTarget::ReleaseAgeExcludeList => {
                     return Err(LpmError::Config(format!(
                         "`lpm config set {key} {value}` cannot write an array setting. Use `lpm config release-age-exclude add {value}` instead"
+                    )));
+                }
+                GenericSetTarget::TrustPolicyExcludeList => {
+                    return Err(LpmError::Config(format!(
+                        "`lpm config set {key} {value}` cannot write an array setting. Use `lpm config trust-policy-exclude add {value}` instead"
                     )));
                 }
                 GenericSetTarget::SkillSetting => {
@@ -559,6 +587,21 @@ pub async fn run(
                             &format!("lpm config set {key} {}", requested.as_str()),
                         )?;
                     }
+                    crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY => {
+                        let requested =
+                            crate::trust_policy_config::parse_trust_policy_ignore_after(value)?;
+                        let current_req =
+                            crate::trust_policy_config::trust_policy_ignore_after_request(config)?;
+                        let current_config = (current_req.source
+                            == crate::trust_policy_config::TrustPolicyRequestSource::Config)
+                            .then_some(current_req.secs);
+                        crate::security_approval::authorize_persistent_trust_policy_ignore_after(
+                            requested,
+                            current_config,
+                            json_output,
+                            &format!("lpm config set {key} {value}"),
+                        )?;
+                    }
                     INTEGRITY_KEY => {
                         parse_integrity_policy_selection(value)?;
                     }
@@ -579,6 +622,14 @@ pub async fn run(
                             == TyposquatGuardSelection::Default
                     {
                         table.remove(key);
+                    } else if key == crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY {
+                        let stored_secs =
+                            crate::trust_policy_config::parse_trust_policy_ignore_after(value)?
+                                .unwrap_or(0);
+                        table.insert(
+                            key.to_string(),
+                            toml::Value::Integer(i64::try_from(stored_secs).unwrap_or(i64::MAX)),
+                        );
                     } else {
                         let value = if matches!(
                             key,
@@ -637,6 +688,11 @@ pub async fn run(
                     serde_json::Value::String(
                         parse_typosquat_guard_selection(value)?.as_str().to_string(),
                     )
+                } else if key == crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY {
+                    serde_json::json!(
+                        crate::trust_policy_config::parse_trust_policy_ignore_after(value)?
+                            .unwrap_or(0)
+                    )
                 } else {
                     serde_json::Value::String(value.to_string())
                 };
@@ -650,15 +706,17 @@ pub async fn run(
         }
         ConfigAction::Delete => {
             let key = key.ok_or_else(|| LpmError::Config("missing key".into()))?;
-            let (existed, floor_weakened) =
-                if matches!(key, AUTO_INSTALL_LPM_SKILLS_KEY | LPM_DEV_PACKAGES_SETTING) {
-                    update_config(&config_path, |config| {
-                        let existed = remove_lpm_dev_skills_setting(config.table_mut());
-                        Ok(((existed, false), existed))
-                    })
-                    .await?
-                } else {
-                    update_config(&config_path, |config| {
+            let (existed, floor_weakened) = if matches!(
+                key,
+                AUTO_INSTALL_LPM_SKILLS_KEY | LPM_DEV_PACKAGES_SETTING
+            ) {
+                update_config(&config_path, |config| {
+                    let existed = remove_lpm_dev_skills_setting(config.table_mut());
+                    Ok(((existed, false), existed))
+                })
+                .await?
+            } else {
+                update_config(&config_path, |config| {
                 if config_value_at_path(config.table(), key).is_none() {
                     return Ok(((false, false), false));
                 }
@@ -738,6 +796,31 @@ pub async fn run(
                             )?;
                         }
                     }
+                    crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY => {
+                        let current_req =
+                            crate::trust_policy_config::trust_policy_ignore_after_request(config)?;
+                        let current_config = (current_req.source
+                            == crate::trust_policy_config::TrustPolicyRequestSource::Config)
+                            .then_some(current_req.secs);
+                        let effective =
+                            crate::security_approval::load_effective_authorized_posture()?;
+                        let post_delete = if effective.sources.trust_policy_ignore_after_secs
+                            == crate::security_approval::PostureSourceKind::ManagedPolicy
+                        {
+                            effective.posture.trust_policy_ignore_after_secs()
+                        } else {
+                            None
+                        };
+                        crate::security_approval::authorize_persistent_trust_policy_ignore_after(
+                            post_delete,
+                            current_config,
+                            json_output,
+                            &format!("lpm config delete {key}"),
+                        )?;
+                    }
+                    crate::trust_policy_config::TRUST_POLICY_EXCLUDE_KEY => {
+                        crate::security_approval::authorize_persistent_trust_policy_exclude_clear()?;
+                    }
                     _ => {}
                 }
                 if let Some(after) =
@@ -749,7 +832,7 @@ pub async fn run(
                 Ok(((existed, floor_weakened), existed))
             })
             .await?
-                };
+            };
             if floor_weakened {
                 crate::security_approval::record_force_floor_removed();
             }
@@ -848,7 +931,7 @@ fn validate_action_arguments(
         }
         Some(Some(ConfigAction::Set)) => key.is_none() || value.is_none() || set.is_some(),
         Some(Some(ConfigAction::List)) => key.is_some() || value.is_some() || set.is_some(),
-        Some(Some(ConfigAction::ReleaseAgeExclude)) => false,
+        Some(Some(ConfigAction::ReleaseAgeExclude | ConfigAction::TrustPolicyExclude)) => false,
         // A focused setting or editor: `--set` at most.
         Some(Some(_)) => key.is_some() || value.is_some(),
         // An unknown action is refused by name.

@@ -162,6 +162,14 @@ fn security_status_json_defaults_to_project_target() {
         envelope["status"]["floor_sources"]["trust_policy"],
         serde_json::json!("builtin-default")
     );
+    assert_eq!(
+        envelope["status"]["effective_floor"]["trust_policy_ignore_after_secs"],
+        serde_json::json!(0)
+    );
+    assert_eq!(
+        envelope["status"]["floor_sources"]["trust_policy_ignore_after_secs"],
+        serde_json::json!("builtin-default")
+    );
 }
 
 #[test]
@@ -894,6 +902,37 @@ fn disabling_firewall_preserves_managed_trust_policy() {
     );
     let saved: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(saved["trust-policy"].as_str(), Some("no-downgrade"));
+    assert!(saved.get("firewall").is_none());
+}
+
+#[test]
+fn disabling_firewall_preserves_managed_trust_policy_ignore_after() {
+    let project = TempProject::empty(r#"{"name":"managed-trust-ignore-after","version":"1.0.0"}"#);
+    let path = project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        "trust-policy-ignore-after-secs = 2592000\n[firewall]\nmode = \"enforce\"\n",
+    )
+    .unwrap();
+    let output = lpm(&project)
+        .args(["security", "protect", "disable", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        path.exists(),
+        "firewall removal deleted trust-policy-ignore-after-secs protection"
+    );
+    let saved: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(
+        saved["trust-policy-ignore-after-secs"].as_integer(),
+        Some(2_592_000)
+    );
     assert!(saved.get("firewall").is_none());
 }
 

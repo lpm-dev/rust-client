@@ -45,16 +45,23 @@ pub use approval::{
     authorize_persistent_release_age_exclusion, authorize_persistent_release_age_policy,
     authorize_persistent_sandbox_mode, authorize_persistent_script_policy,
     authorize_persistent_sigstore, authorize_persistent_socket_firewall,
-    authorize_persistent_trust_policy, authorize_persistent_typosquat_guard,
-    ensure_global_trust_authorized, ensure_global_trust_candidate_authorized_from_trust,
-    ensure_project_policy_authorized, ensure_project_scope_candidate_authorized,
-    ensure_project_trust_candidate_authorized,
+    authorize_persistent_trust_policy, authorize_persistent_trust_policy_exclude_clear,
+    authorize_persistent_trust_policy_exclusion, authorize_persistent_trust_policy_ignore_after,
+    authorize_persistent_typosquat_guard, ensure_global_trust_authorized,
+    ensure_global_trust_candidate_authorized_from_trust, ensure_project_policy_authorized,
+    ensure_project_scope_candidate_authorized, ensure_project_trust_candidate_authorized,
     ensure_runtime_install_time_source_analysis_authorized, ensure_runtime_sigstore_posture,
-    ensure_runtime_sigstore_posture_for_global, ensure_runtime_typosquat_guard_config_authorized,
-    record_project_scope_candidate_narrowing, reject_firewall_policies_a_managed_policy_holds,
-    reject_saves_a_managed_policy_holds, resolve_runtime_socket_firewall,
-    resolve_runtime_trust_policy, resolve_runtime_trust_policy_with_effective,
-    tighten_persistent_npm_firewall_policies,
+    ensure_runtime_sigstore_posture_for_global,
+    ensure_runtime_trust_policy_excludes_authorized_with_effective,
+    ensure_runtime_typosquat_guard_config_authorized, record_project_scope_candidate_narrowing,
+    reject_firewall_policies_a_managed_policy_holds, reject_saves_a_managed_policy_holds,
+    resolve_runtime_socket_firewall, resolve_runtime_trust_policy_ignore_after_with_effective,
+    resolve_runtime_trust_policy_with_effective, tighten_persistent_npm_firewall_policies,
+};
+#[cfg(test)]
+pub(crate) use approval::{
+    ensure_runtime_trust_policy_excludes_authorized, resolve_runtime_trust_policy,
+    resolve_runtime_trust_policy_ignore_after,
 };
 pub(crate) use firewall_bypass::{
     FirewallBypassAdded, FirewallBypassApproval, FirewallBypassCommit, FirewallBypassRequests,
@@ -66,7 +73,7 @@ pub(crate) use firewall_bypass::{
 #[cfg(test)]
 pub(crate) use firewall_bypass::{add_firewall_bypass_rules, commit_firewall_bypass_rules};
 pub use helpers::format_unlock_duration;
-pub(crate) use helpers::project_dir_is_global_install;
+pub(crate) use helpers::{project_dir_is_global_install, quote_shell_arg};
 pub(crate) use managed_policy::{
     ManagedPolicyCache, current_or_new_managed_policy_cache, new_managed_policy_cache,
     scope_managed_policy_cache,

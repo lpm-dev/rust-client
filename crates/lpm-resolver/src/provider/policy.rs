@@ -103,23 +103,36 @@ pub(crate) fn release_age_status_for_version_unprofiled(
 }
 
 pub(crate) fn trust_downgrade_violation(
+    package: &CanonicalKey,
     info: &CachedPackageInfo,
     version: &NpmVersion,
+    policy: &ResolverPolicy,
 ) -> Option<String> {
     let start = std::time::Instant::now();
-    let violation = trust_downgrade_violation_unprofiled(info, version);
+    let violation = trust_downgrade_violation_unprofiled(package, info, version, policy);
     crate::profile::record_trust_policy_check(start.elapsed(), violation.is_some());
     violation
 }
 
 pub(crate) fn trust_downgrade_violation_unprofiled(
+    package: &CanonicalKey,
     info: &CachedPackageInfo,
     version: &NpmVersion,
+    policy: &ResolverPolicy,
 ) -> Option<String> {
-    if info.trust_is_empty() {
+    if !policy.trust_policy().is_no_downgrade()
+        || info.trust_is_empty()
+        || policy.trust_policy_version_excluded(package, version)
+    {
         return None;
     }
     let published_unix = info.published_at_unix_for(version)?;
+    if policy
+        .trust_policy_ignore_after_cutoff_unix()
+        .is_some_and(|cutoff| published_unix <= cutoff)
+    {
+        return None;
+    }
     let current_evidence = info.trust_evidence_for(version);
     if current_evidence == Some(TrustEvidence::StagedPublish) {
         return None;
@@ -163,7 +176,7 @@ pub(crate) fn version_allowed_by_policy(
         release_age_status_for_version(package, info, version, policy),
         ReleaseTimeStatus::Allowed
     ) && (!policy.trust_policy().is_no_downgrade()
-        || trust_downgrade_violation(info, version).is_none())
+        || trust_downgrade_violation(package, info, version, policy).is_none())
 }
 
 pub(crate) fn select_override_target(
@@ -186,7 +199,7 @@ pub(crate) fn select_override_target(
             }
         }
         if policy.trust_policy().is_no_downgrade()
-            && let Some(reason) = trust_downgrade_violation(info, version)
+            && let Some(reason) = trust_downgrade_violation(package, info, version, policy)
         {
             return Some(OverrideTargetRejection::TrustPolicy(reason));
         }

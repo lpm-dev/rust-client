@@ -13,7 +13,7 @@ pub struct GlobalConfig {
 }
 
 impl GlobalConfig {
-    pub(in crate::commands::config) fn from_value(value: toml::Value) -> Result<Self, LpmError> {
+    pub(crate) fn from_value(value: toml::Value) -> Result<Self, LpmError> {
         match value {
             toml::Value::Table(table) => {
                 let config = Self { table };
@@ -70,6 +70,8 @@ impl GlobalConfig {
 
     pub(crate) fn validate_security_controls(&self) -> Result<(), LpmError> {
         self.get_trust_policy()?;
+        crate::trust_policy_config::read_trust_policy_ignore_after_secs(self)?;
+        crate::trust_policy_config::validate_trust_policy_excludes(self)?;
         if self.get_value("force-security-floor").is_some()
             && self.get_bool("force-security-floor").is_none()
         {

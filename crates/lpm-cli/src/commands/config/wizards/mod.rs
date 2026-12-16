@@ -108,7 +108,7 @@ pub(in crate::commands::config) use source_analysis::run_source_analysis_wizard;
 pub(in crate::commands::config) use triage::run_triage_wizard;
 pub(crate) use trust_policy::TRUST_POLICY_KEY;
 pub(in crate::commands::config) use trust_policy::{
-    parse_trust_policy_value, run_trust_policy_wizard,
+    parse_trust_policy_value, run_trust_policy_ignore_after_wizard, run_trust_policy_wizard,
 };
 #[cfg(test)]
 pub(in crate::commands::config) use typosquat::read_typosquat_guard_override;

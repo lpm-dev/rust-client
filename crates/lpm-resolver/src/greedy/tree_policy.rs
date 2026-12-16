@@ -283,5 +283,5 @@ fn candidate_allowed(
         release_age_status_for_version(canonical, info, version, policy),
         ReleaseTimeStatus::Allowed
     ) && (!policy.trust_policy().is_no_downgrade()
-        || trust_downgrade_violation(info, version).is_none())
+        || trust_downgrade_violation(canonical, info, version, policy).is_none())
 }

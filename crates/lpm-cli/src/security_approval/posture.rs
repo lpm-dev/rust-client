@@ -145,6 +145,19 @@ pub fn load_effective_authorized_posture() -> Result<EffectiveAuthorizedPosture,
         if let Some(trust_policy) = policy.trust_policy {
             posture.trust_policy = trust_policy.as_str().to_string();
             sources.trust_policy = PostureSourceKind::ManagedPolicy;
+            if trust_policy.is_no_downgrade() {
+                // Managed no-downgrade owns exclusions and defaults ignore-after to none
+                // so pre-existing local exceptions cannot weaken the managed floor.
+                posture.trust_policy_exclude.clear();
+                if policy.trust_policy_ignore_after_secs.is_none() {
+                    posture.trust_policy_ignore_after_secs = None;
+                    sources.trust_policy_ignore_after_secs = PostureSourceKind::ManagedPolicy;
+                }
+            }
+        }
+        if let Some(ignore_after) = policy.trust_policy_ignore_after_secs {
+            posture.trust_policy_ignore_after_secs = ignore_after;
+            sources.trust_policy_ignore_after_secs = PostureSourceKind::ManagedPolicy;
         }
     }
 
@@ -299,6 +312,40 @@ fn active_runtime_overrides(
             control: crate::trust_policy_config::TRUST_POLICY_KEY.to_string(),
             value: requested_trust_policy.mode.as_str().to_string(),
             source: "~/.lpm/config.toml trust-policy".to_string(),
+        });
+    }
+    let requested_ignore_after =
+        crate::trust_policy_config::trust_policy_ignore_after_request(&global)?;
+    if matches!(
+        requested_ignore_after.source,
+        crate::trust_policy_config::TrustPolicyRequestSource::Config
+    ) && requested_ignore_after.secs != effective.posture.trust_policy_ignore_after_secs()
+    {
+        overrides.push(RuntimeOverride {
+            control: crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY.to_string(),
+            value: crate::trust_policy_config::format_trust_policy_ignore_after(
+                requested_ignore_after.secs,
+            ),
+            source: "~/.lpm/config.toml trust-policy-ignore-after-secs".to_string(),
+        });
+    }
+    let configured_excludes =
+        crate::trust_policy_config::read_trust_policy_excludes_strings(&global)?;
+    let approved_excludes: std::collections::HashSet<&str> = effective
+        .posture
+        .trust_policy_exclude
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let unapproved_excludes: Vec<String> = configured_excludes
+        .into_iter()
+        .filter(|selector| !approved_excludes.contains(selector.as_str()))
+        .collect();
+    if !unapproved_excludes.is_empty() {
+        overrides.push(RuntimeOverride {
+            control: crate::trust_policy_config::TRUST_POLICY_EXCLUDE_KEY.to_string(),
+            value: unapproved_excludes.join(", "),
+            source: "~/.lpm/config.toml trust-policy-exclude".to_string(),
         });
     }
     Ok(overrides)

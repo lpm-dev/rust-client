@@ -60,7 +60,8 @@ impl From<SignalsEcosystem> for lpm_security::behavioral::release::Ecosystem {
 #[derive(Args)]
 pub(crate) struct ConfigArgs {
     /// Action: get, set, delete (alias: unset), list (alias: ls), scripts,
-    /// triage, sandbox, sigstore, signatures, trust-policy, typosquat,
+    /// triage, sandbox, sigstore, signatures, trust-policy,
+    /// trust-policy-ignore-after, trust-policy-exclude, typosquat,
     /// firewall, integrity, release-age, release-age-policy,
     /// release-age-exclude, source-analysis, skills, lpm-skills, npm-skills,
     /// lpm-dev, lpm-insights, socket, vercel.
@@ -72,10 +73,10 @@ pub(crate) struct ConfigArgs {
     pub(crate) value: Option<String>,
     /// Non-interactive value for the `scripts` / `triage` /
     /// `sandbox` / `sigstore` / `signatures` / `trust-policy` /
-    /// `typosquat` / `firewall` / `integrity` / `release-age` /
-    /// `release-age-policy` / `source-analysis` / `lpm-skills` /
-    /// `npm-skills` / `lpm-insights` wizards. Required when stdin
-    /// is not a TTY. Examples:
+    /// `trust-policy-ignore-after` / `typosquat` / `firewall` / `integrity` /
+    /// `release-age` / `release-age-policy` / `source-analysis` /
+    /// `lpm-skills` / `npm-skills` / `lpm-insights` wizards. Required when
+    /// stdin is not a TTY. Examples:
     ///   `lpm config scripts --set triage`
     ///   `lpm config triage --set claude-cli`
     ///   `lpm config sandbox --set strict`
@@ -84,6 +85,7 @@ pub(crate) struct ConfigArgs {
     ///   `lpm config sigstore --set availability=strict`
     ///   `lpm config signatures --set true`
     ///   `lpm config trust-policy --set no-downgrade`
+    ///   `lpm config trust-policy-ignore-after --set 180d`
     ///   `lpm config typosquat --set default`
     ///   `lpm config firewall --set enforce`
     ///   `lpm config integrity --set tree`

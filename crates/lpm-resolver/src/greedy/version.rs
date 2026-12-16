@@ -63,6 +63,7 @@ fn find_best_version_with_policy_impl(
     record_policy_profile: bool,
 ) -> VersionPick {
     let mut first_policy_block: Option<VersionPick> = None;
+    let check_trust = !info.trust_is_empty() && policy.trust_policy_applies_to_package(canonical);
     for v in versions_by_npm_preference(info, range) {
         let release_age_status = if record_policy_profile {
             release_age_status_for_version(canonical, info, v, policy)
@@ -89,11 +90,11 @@ fn find_best_version_with_policy_impl(
                 continue;
             }
         }
-        if policy.trust_policy().is_no_downgrade()
+        if check_trust
             && let Some(reason) = if record_policy_profile {
-                trust_downgrade_violation(info, v)
+                trust_downgrade_violation(canonical, info, v, policy)
             } else {
-                trust_downgrade_violation_unprofiled(info, v)
+                trust_downgrade_violation_unprofiled(canonical, info, v, policy)
             }
         {
             if first_policy_block.is_none() {

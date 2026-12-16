@@ -26,7 +26,7 @@ const GROUP_NETWORK: &str = "Network";
 const GROUP_EXTENSIONS: &str = "Local policy extensions";
 const GROUP_ADDITIONAL: &str = "Additional saved values";
 
-const STATIC_CONFIG_ENTRY_COUNT: usize = 38;
+const STATIC_CONFIG_ENTRY_COUNT: usize = 40;
 const LEGACY_CONFIG_PATHS: &[&str] = &[
     "firewall.npm.policies.static_only_suspicious",
     "noSkills",
@@ -789,6 +789,71 @@ fn add_security_entries(
         "trust-policy",
         trust_policy.as_str(),
         trust_policy_source,
+        GROUP_SECURITY,
+    ));
+
+    let ignore_after_req = crate::trust_policy_config::trust_policy_ignore_after_request(global)?;
+    let (ignore_after, ignore_after_source) = match ignore_after_req.source {
+        crate::trust_policy_config::TrustPolicyRequestSource::Config => select_security_value(
+            ignore_after_req.secs,
+            user_source,
+            posture.posture.trust_policy_ignore_after_secs(),
+            posture.sources.trust_policy_ignore_after_secs,
+            crate::trust_policy_config::trust_policy_ignore_after_loosens,
+        ),
+        crate::trust_policy_config::TrustPolicyRequestSource::Default => {
+            if !matches!(
+                posture.sources.trust_policy_ignore_after_secs,
+                PostureSourceKind::BuiltinDefault
+            ) {
+                (
+                    posture.posture.trust_policy_ignore_after_secs(),
+                    posture_source(posture.sources.trust_policy_ignore_after_secs).to_string(),
+                )
+            } else {
+                (None, DEFAULT_SOURCE.to_string())
+            }
+        }
+    };
+    entries.push(EffectiveConfigEntry::new(
+        crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY,
+        ignore_after.unwrap_or(0),
+        ignore_after_source,
+        GROUP_SECURITY,
+    ));
+
+    let configured_trust_excludes =
+        crate::trust_policy_config::read_trust_policy_excludes_strings(global)?;
+    let (trust_excludes, trust_excludes_source) = if posture.sources.trust_policy
+        == PostureSourceKind::ManagedPolicy
+        && posture.posture.trust_policy().is_no_downgrade()
+    {
+        (
+            Vec::new(),
+            posture_source(posture.sources.trust_policy).to_string(),
+        )
+    } else {
+        let approved: std::collections::HashSet<&str> = posture
+            .posture
+            .trust_policy_exclude
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let effective_excludes: Vec<String> = configured_trust_excludes
+            .into_iter()
+            .filter(|selector| approved.contains(selector.as_str()))
+            .collect();
+        let source = if effective_excludes.is_empty() {
+            DEFAULT_SOURCE.to_string()
+        } else {
+            user_source.to_string()
+        };
+        (effective_excludes, source)
+    };
+    entries.push(EffectiveConfigEntry::new(
+        crate::trust_policy_config::TRUST_POLICY_EXCLUDE_KEY,
+        serde_json::json!(trust_excludes),
+        trust_excludes_source,
         GROUP_SECURITY,
     ));
 

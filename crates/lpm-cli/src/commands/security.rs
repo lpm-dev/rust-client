@@ -674,6 +674,26 @@ fn print_security_status(status: &security_approval::SecurityStatus) {
             floor.trust_policy.clone(),
             sources.trust_policy,
         ),
+        (
+            "trust policy ignore after",
+            crate::trust_policy_config::format_trust_policy_ignore_after(
+                Some(floor.trust_policy_ignore_after_secs).filter(|&v| v > 0),
+            ),
+            sources.trust_policy_ignore_after_secs,
+        ),
+        (
+            "trust policy exclude",
+            if floor.trust_policy_exclude.is_empty() {
+                "none".to_owned()
+            } else {
+                floor.trust_policy_exclude.join(", ")
+            },
+            if floor.trust_policy_exclude.is_empty() {
+                security_approval::PostureSourceKind::BuiltinDefault
+            } else {
+                security_approval::PostureSourceKind::ApprovedStore
+            },
+        ),
     ] {
         let value = if source == security_approval::PostureSourceKind::BuiltinDefault {
             install_ui::dim(&value)

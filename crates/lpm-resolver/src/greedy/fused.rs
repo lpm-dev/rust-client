@@ -1934,7 +1934,9 @@ impl MetadataFetchScheduler {
             } else {
                 if pending.exact_version.is_some()
                     && reads_public_npm(&pending.client, &pending.route_table, &pending.canonical)
-                    && (pending.policy.requires_trust_history()
+                    && (pending
+                        .policy
+                        .trust_policy_applies_to_package(&pending.canonical)
                         || pending
                             .policy
                             .release_times_needed_for_package(&pending.canonical))
@@ -4132,8 +4134,13 @@ pub(super) async fn resolve_fused_pass(
                         None => info_arc.needs_platform_metadata(),
                     }
                 };
-                let needs_supplemental =
-                    info_arc.needs_policy_metadata(&edge.canonical, &policy) || needs_platform;
+                let needs_supplemental = info_arc.needs_trust_metadata_for_version(
+                    &edge.canonical,
+                    edge.range.exact_version_ref(),
+                    &policy,
+                ) || info_arc
+                    .needs_release_time_metadata(&edge.canonical, &policy)
+                    || needs_platform;
                 if needs_supplemental && matches!(&edge.canonical, CanonicalKey::Npm { .. }) {
                     let edge_exact_version = edge.range.exact_version_ref().map(|v| v.to_string());
                     let request = MetadataFetchKey {

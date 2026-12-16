@@ -1143,8 +1143,48 @@ impl CachedPackageInfo {
         self.release_times_predate_packument
     }
 
-    pub fn needs_trust_metadata(&self, policy: &ResolverPolicy) -> bool {
-        policy.requires_trust_history() && !self.trust_metadata_complete
+    pub fn needs_trust_metadata(&self, package: &CanonicalKey, policy: &ResolverPolicy) -> bool {
+        self.needs_trust_metadata_for_version(package, None, policy)
+    }
+
+    pub fn needs_trust_metadata_for_version(
+        &self,
+        package: &CanonicalKey,
+        exact_version: Option<&NpmVersion>,
+        policy: &ResolverPolicy,
+    ) -> bool {
+        if self.trust_metadata_complete {
+            return false;
+        }
+        let applies = match exact_version {
+            Some(version) => policy.trust_policy_applies_to_version(package, version),
+            None => policy.trust_policy_applies_to_package(package),
+        };
+        if !applies {
+            return false;
+        }
+        if let Some(cutoff) = policy.trust_policy_ignore_after_cutoff_unix() {
+            if let Some(version) = exact_version
+                && self
+                    .published_at_unix_for(version)
+                    .is_some_and(|ts| ts <= cutoff)
+            {
+                return false;
+            }
+            if self.release_metadata_complete
+                && !self.release_times_predate_packument
+                && !self.core.versions.is_empty()
+                && self.release.records.len() == self.core.versions.len()
+                && self
+                    .release
+                    .records
+                    .iter()
+                    .all(|record| record.published_at_unix.is_some_and(|ts| ts <= cutoff))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn needs_release_time_metadata(
@@ -1168,7 +1208,8 @@ impl CachedPackageInfo {
     }
 
     pub fn needs_policy_metadata(&self, package: &CanonicalKey, policy: &ResolverPolicy) -> bool {
-        self.needs_trust_metadata(policy) || self.needs_release_time_metadata(package, policy)
+        self.needs_trust_metadata(package, policy)
+            || self.needs_release_time_metadata(package, policy)
     }
 
     pub fn needs_platform_metadata(&self) -> bool {
@@ -2674,10 +2715,14 @@ mod tests {
             ),
         ]);
 
+        let pkg = CanonicalKey::npm("@scope/demo");
+        let policy = ResolverPolicy::new(0, crate::TrustPolicyMode::NoDowngrade);
         let check = |ver: &str| {
             crate::provider::trust_downgrade_violation_unprofiled(
+                &pkg,
                 &info,
                 &NpmVersion::parse(ver).unwrap(),
+                &policy,
             )
         };
         assert!(
@@ -2695,6 +2740,113 @@ mod tests {
         assert!(
             check("2.0.0").is_none(),
             "stable release must ignore earlier prerelease StagedPublish"
+        );
+
+        let exact_excluded = policy
+            .clone()
+            .with_trust_policy_excludes(["@scope/demo@1.1.0"
+                .parse::<crate::TrustPolicyExclusion>()
+                .unwrap()]);
+        assert!(
+            crate::provider::trust_downgrade_violation_unprofiled(
+                &pkg,
+                &info,
+                &NpmVersion::parse("1.1.0").unwrap(),
+                &exact_excluded,
+            )
+            .is_none(),
+            "exact-version trust exclusion exempts only the pinned version"
+        );
+        assert!(
+            crate::provider::trust_downgrade_violation_unprofiled(
+                &pkg,
+                &info,
+                &NpmVersion::parse("2.0.0-beta.1").unwrap(),
+                &exact_excluded,
+            )
+            .is_some(),
+            "exact-version trust exclusion still blocks other downgraded versions"
+        );
+
+        let scope_excluded = policy.clone().with_trust_policy_excludes(["@scope/*"
+            .parse::<crate::TrustPolicyExclusion>()
+            .unwrap()]);
+        assert!(
+            crate::provider::trust_downgrade_violation_unprofiled(
+                &pkg,
+                &info,
+                &NpmVersion::parse("1.1.0").unwrap(),
+                &scope_excluded,
+            )
+            .is_none()
+        );
+        assert!(!scope_excluded.trust_policy_applies_to_package(&pkg));
+
+        // 2025-01-03T00:00:00Z = 1_735_862_400; 2025-01-04T00:00:00Z = 1_735_948_800
+        let ignore_after = policy
+            .clone()
+            .with_trust_policy_ignore_after_secs(Some(86_400), Some(1_735_948_800));
+        assert!(
+            crate::provider::trust_downgrade_violation_unprofiled(
+                &pkg,
+                &info,
+                &NpmVersion::parse("1.1.0").unwrap(),
+                &ignore_after,
+            )
+            .is_none(),
+            "version published at or before ignore-after cutoff is exempt"
+        );
+        assert!(
+            crate::provider::trust_downgrade_violation_unprofiled(
+                &pkg,
+                &info,
+                &NpmVersion::parse("2.0.0-beta.1").unwrap(),
+                &ignore_after,
+            )
+            .is_some(),
+            "version published after ignore-after cutoff is still blocked"
+        );
+        assert_ne!(
+            policy.workspace_resolution_key(),
+            exact_excluded.workspace_resolution_key()
+        );
+        assert_ne!(
+            policy.workspace_resolution_key(),
+            ignore_after.workspace_resolution_key()
+        );
+
+        let mut contradictory = manifest("1.0.0");
+        contradictory.dist.published_at = Some("2026-01-10T00:00:00.000Z".to_string());
+        contradictory.dist.published_at_unix = parse_npm_time_unix("2026-01-10T00:00:00.000Z");
+        let mut stale_modified_info = info_from(vec![contradictory]);
+        stale_modified_info.trust_metadata_complete = false;
+        stale_modified_info.release_metadata_complete = true;
+        stale_modified_info.modified = Some("2025-01-01T00:00:00.000Z".to_string());
+        stale_modified_info.modified_unix = parse_npm_time_unix("2025-01-01T00:00:00.000Z");
+        let cutoff_policy = ResolverPolicy::new(0, crate::TrustPolicyMode::NoDowngrade)
+            .with_trust_policy_ignore_after_secs(
+                Some(30 * 86_400),
+                parse_npm_time_unix("2026-01-11T00:00:00.000Z"),
+            );
+        assert!(
+            stale_modified_info.needs_trust_metadata(&pkg, &cutoff_policy),
+            "stale package modified timestamp must not skip trust hydration when version timestamp is newer than cutoff"
+        );
+        assert!(
+            stale_modified_info.needs_trust_metadata_for_version(
+                &pkg,
+                Some(&NpmVersion::parse("1.0.0").unwrap()),
+                &exact_excluded,
+            ),
+            "non-excluded pinned version must still request trust hydration"
+        );
+        assert!(
+            !stale_modified_info.needs_trust_metadata_for_version(
+                &pkg,
+                Some(&NpmVersion::parse("1.1.0").unwrap()),
+                &exact_excluded,
+            ),
+            "exact-version exclusion should skip trust hydration for that pinned version"
         );
     }
 

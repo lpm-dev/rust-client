@@ -47,16 +47,11 @@ pub(crate) fn is_up_to_date(
     crate::npm_firewall_config::config_policy_profile(&global)?;
     crate::lpm_insights_config::read_fetch_lpm_security_insights(&global)?;
     super::socket_firewall::SocketFirewall::authorize(&global, project_dir, json_output)?;
-    let trust_req = crate::trust_policy_config::trust_policy_request(&global)?;
-    if trust_req.source == crate::trust_policy_config::TrustPolicyRequestSource::Config
-        && !trust_req.mode.is_no_downgrade()
-    {
-        crate::security_approval::resolve_runtime_trust_policy(
-            project_dir,
-            json_output,
-            trust_req,
-        )?;
-    }
+    crate::trust_policy_config::authorize_runtime_trust_policy_config(
+        &global,
+        project_dir,
+        json_output,
+    )?;
     if super::peer::resolve_strict_peer_dependencies(None, &package, &global) {
         return Ok(false);
     }
@@ -862,18 +857,12 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             .map_err(|e| format!("insights config: {e}"))?;
         super::socket_firewall::SocketFirewall::authorize(&global, root, options.json_output)
             .map_err(|e| format!("Socket.dev firewall: {e}"))?;
-        let trust_req = crate::trust_policy_config::trust_policy_request(&global)
-            .map_err(|e| format!("trust policy: {e}"))?;
-        if trust_req.source == crate::trust_policy_config::TrustPolicyRequestSource::Config
-            && !trust_req.mode.is_no_downgrade()
-        {
-            crate::security_approval::resolve_runtime_trust_policy(
-                root,
-                options.json_output,
-                trust_req,
-            )
-            .map_err(|e| format!("trust policy: {e}"))?;
-        }
+        crate::trust_policy_config::authorize_runtime_trust_policy_config(
+            &global,
+            root,
+            options.json_output,
+        )
+        .map_err(|e| format!("trust policy: {e}"))?;
         if super::peer::resolve_strict_peer_dependencies(
             options.strict_peer_dependencies_override,
             &workspace.root_package,
@@ -1189,16 +1178,11 @@ pub(crate) fn try_workspace_up_to_date(
     crate::npm_firewall_config::config_policy_profile(&global)?;
     crate::lpm_insights_config::read_fetch_lpm_security_insights(&global)?;
     super::socket_firewall::SocketFirewall::authorize(&global, workspace_root, json_output)?;
-    let trust_req = crate::trust_policy_config::trust_policy_request(&global)?;
-    if trust_req.source == crate::trust_policy_config::TrustPolicyRequestSource::Config
-        && !trust_req.mode.is_no_downgrade()
-    {
-        crate::security_approval::resolve_runtime_trust_policy(
-            workspace_root,
-            json_output,
-            trust_req,
-        )?;
-    }
+    crate::trust_policy_config::authorize_runtime_trust_policy_config(
+        &global,
+        workspace_root,
+        json_output,
+    )?;
     if super::peer::resolve_strict_peer_dependencies(None, &package, &global) {
         return Ok(None);
     }

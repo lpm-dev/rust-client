@@ -27,6 +27,7 @@ pub enum PersistentSecuritySetting {
     InstallTimeSourceAnalysis(bool),
     SocketFirewall(bool),
     TrustPolicy(lpm_resolver::TrustPolicyMode),
+    TrustPolicyIgnoreAfterSecs(Option<u64>),
 }
 
 impl PersistentSecuritySetting {
@@ -76,6 +77,13 @@ impl PersistentSecuritySetting {
                 requested.loosens(posture.trust_policy()),
                 sources.trust_policy,
             ),
+            Self::TrustPolicyIgnoreAfterSecs(requested) => (
+                crate::trust_policy_config::trust_policy_ignore_after_loosens(
+                    requested,
+                    posture.trust_policy_ignore_after_secs(),
+                ),
+                sources.trust_policy_ignore_after_secs,
+            ),
         }
     }
 
@@ -90,7 +98,9 @@ impl PersistentSecuritySetting {
             Self::FirewallMode(_) => ApprovalScope::FirewallDisable,
             Self::InstallTimeSourceAnalysis(_) => ApprovalScope::SourceAnalysisDisable,
             Self::SocketFirewall(_) => ApprovalScope::SocketFirewallDisable,
-            Self::TrustPolicy(_) => ApprovalScope::TrustPolicyDisable,
+            Self::TrustPolicy(_) | Self::TrustPolicyIgnoreAfterSecs(_) => {
+                ApprovalScope::TrustPolicyDisable
+            }
         }
     }
 
@@ -147,6 +157,13 @@ impl PersistentSecuritySetting {
                 crate::trust_policy_config::TRUST_POLICY_KEY,
                 requested.as_str().to_owned(),
                 posture.trust_policy().as_str().to_owned(),
+            ),
+            Self::TrustPolicyIgnoreAfterSecs(requested) => (
+                crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY,
+                crate::trust_policy_config::format_trust_policy_ignore_after(requested),
+                crate::trust_policy_config::format_trust_policy_ignore_after(
+                    posture.trust_policy_ignore_after_secs(),
+                ),
             ),
         }
     }
@@ -287,6 +304,14 @@ pub(super) fn managed_policy_blocks_scope(
         {
             Some(crate::trust_policy_config::TRUST_POLICY_KEY)
         }
+        ApprovalScope::TrustPolicyDisable
+            if matches!(
+                effective.sources.trust_policy_ignore_after_secs,
+                PostureSourceKind::ManagedPolicy
+            ) =>
+        {
+            Some(crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY)
+        }
         _ => None,
     }?;
     Some(managed_policy_scope_error(
@@ -336,7 +361,11 @@ pub(super) fn managed_policy_blocks_scope_direct(
         ApprovalScope::SocketFirewallDisable if policy.socket_firewall.is_some() => {
             Some(crate::socket_config::FIREWALL_SETTING)
         }
-        ApprovalScope::TrustPolicyDisable if policy.trust_policy.is_some() => {
+        ApprovalScope::TrustPolicyDisable
+            if policy
+                .trust_policy
+                .is_some_and(|mode| mode.is_no_downgrade()) =>
+        {
             Some(crate::trust_policy_config::TRUST_POLICY_KEY)
         }
         _ => None,
@@ -1271,6 +1300,7 @@ pub fn authorize_persistent_trust_policy(
     persist_authorized_posture(&posture)
 }
 
+#[cfg(test)]
 pub fn resolve_runtime_trust_policy(
     project_dir: &Path,
     json_output: bool,
@@ -1326,6 +1356,271 @@ pub fn resolve_runtime_trust_policy_with_effective(
         &[],
     )?;
     Ok(request.mode)
+}
+
+pub fn authorize_persistent_trust_policy_ignore_after(
+    requested: Option<u64>,
+    current_config: Option<Option<u64>>,
+    json_output: bool,
+    command_hint: &str,
+) -> Result<(), LpmError> {
+    let requested = requested.filter(|&v| v > 0);
+    let current_config = current_config.map(|v| v.filter(|&secs| secs > 0));
+    let effective = load_effective_authorized_posture()?;
+    let current = effective.posture.trust_policy_ignore_after_secs();
+    let weakens_current =
+        crate::trust_policy_config::trust_policy_ignore_after_loosens(requested, current);
+    PersistentSecuritySetting::TrustPolicyIgnoreAfterSecs(requested)
+        .refuse_where_managed(&effective)?;
+    if weakens_current
+        && let Some(err) =
+            managed_policy_blocks_scope(&effective, ApprovalScope::TrustPolicyDisable)
+    {
+        record_persistent_guarded_attempt(
+            ApprovalScope::TrustPolicyDisable,
+            false,
+            &err.to_string(),
+        );
+        return Err(err);
+    }
+
+    let mut posture = if effective.managed_policy.is_some() {
+        load_authorized_posture()?
+    } else {
+        effective.posture.clone()
+    };
+    let local_window = posture.trust_policy_ignore_after_secs();
+    let weakens_local =
+        crate::trust_policy_config::trust_policy_ignore_after_loosens(requested, local_window);
+    let weakens_config = current_config.is_some_and(|configured| {
+        crate::trust_policy_config::trust_policy_ignore_after_loosens(requested, configured)
+    });
+    if weakens_current || weakens_local || weakens_config {
+        let formatted = crate::trust_policy_config::format_trust_policy_ignore_after(requested);
+        confirm_persistent_weakening(
+            ApprovalScope::TrustPolicyDisable,
+            json_output,
+            command_hint,
+            &format!(
+                "Persisting `trust-policy-ignore-after = {formatted}` weakens the approved trust-policy posture."
+            ),
+        )?;
+    } else if local_window == requested
+        && (requested.is_none()
+            || matches!(
+                effective.approved_posture_source,
+                PostureSourceKind::ApprovedStore
+            ))
+    {
+        return Ok(());
+    }
+    posture.trust_policy_ignore_after_secs = requested;
+    persist_authorized_posture(&posture)
+}
+
+pub fn authorize_persistent_trust_policy_exclusion(
+    selector: &str,
+    adding: bool,
+    json_output: bool,
+    command_hint: &str,
+) -> Result<(), LpmError> {
+    let effective = load_effective_authorized_posture()?;
+    if adding
+        && let Some(err) =
+            managed_policy_blocks_scope(&effective, ApprovalScope::TrustPolicyDisable)
+    {
+        record_persistent_guarded_attempt(
+            ApprovalScope::TrustPolicyDisable,
+            false,
+            &err.to_string(),
+        );
+        return Err(err);
+    }
+
+    let mut posture = load_authorized_posture()?;
+    if adding {
+        if posture
+            .trust_policy_exclude
+            .iter()
+            .any(|approved| approved == selector)
+        {
+            return Ok(());
+        }
+        confirm_persistent_weakening(
+            ApprovalScope::TrustPolicyDisable,
+            json_output,
+            command_hint,
+            &format!(
+                "Persisting trust-policy exclusion `{selector}` bypasses trust-downgrade checks for matching packages."
+            ),
+        )?;
+        posture.trust_policy_exclude.push(selector.to_string());
+        posture.trust_policy_exclude.sort();
+        posture.trust_policy_exclude.dedup();
+    } else {
+        let before = posture.trust_policy_exclude.len();
+        posture
+            .trust_policy_exclude
+            .retain(|approved| approved != selector);
+        if posture.trust_policy_exclude.len() == before {
+            return Ok(());
+        }
+    }
+    persist_authorized_posture(&posture)
+}
+
+pub fn authorize_persistent_trust_policy_exclude_clear() -> Result<(), LpmError> {
+    let mut posture = load_authorized_posture()?;
+    if posture.trust_policy_exclude.is_empty() {
+        return Ok(());
+    }
+    posture.trust_policy_exclude.clear();
+    persist_authorized_posture(&posture)
+}
+
+#[cfg(test)]
+pub fn resolve_runtime_trust_policy_ignore_after(
+    project_dir: &Path,
+    json_output: bool,
+    request: crate::trust_policy_config::TrustPolicyIgnoreAfterRequest,
+) -> Result<Option<u64>, LpmError> {
+    let effective = load_effective_authorized_posture()?;
+    resolve_runtime_trust_policy_ignore_after_with_effective(
+        &effective,
+        project_dir,
+        json_output,
+        request,
+    )
+}
+
+pub fn resolve_runtime_trust_policy_ignore_after_with_effective(
+    effective: &EffectiveAuthorizedPosture,
+    project_dir: &Path,
+    json_output: bool,
+    request: crate::trust_policy_config::TrustPolicyIgnoreAfterRequest,
+) -> Result<Option<u64>, LpmError> {
+    let approved = effective.posture.trust_policy_ignore_after_secs();
+    let requested = request.secs.filter(|&v| v > 0);
+    match request.source {
+        crate::trust_policy_config::TrustPolicyRequestSource::Default => return Ok(approved),
+        crate::trust_policy_config::TrustPolicyRequestSource::Config
+            if !crate::trust_policy_config::trust_policy_ignore_after_loosens(
+                requested, approved,
+            ) =>
+        {
+            return Ok(requested);
+        }
+        crate::trust_policy_config::TrustPolicyRequestSource::Config => {}
+    }
+    if effective.sources.trust_policy_ignore_after_secs == PostureSourceKind::ManagedPolicy
+        && let Some(policy) = effective.managed_policy.as_ref()
+    {
+        let err = managed_policy_scope_error(
+            policy,
+            ApprovalScope::TrustPolicyDisable,
+            crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY,
+        );
+        record_audit_event(
+            AuditRecord::new(
+                "guarded-attempt",
+                false,
+                vec![ApprovalScope::TrustPolicyDisable.as_str().to_string()],
+            )
+            .project_root(canonical_project_root(project_dir))
+            .source(ApprovalSource::GlobalConfig)
+            .detail("runtime trust-policy-ignore-after is weaker than managed policy".to_string()),
+        );
+        return Err(err);
+    }
+    if let Some(err) = managed_policy_blocks_scope(effective, ApprovalScope::TrustPolicyDisable) {
+        record_audit_event(
+            AuditRecord::new(
+                "guarded-attempt",
+                false,
+                vec![ApprovalScope::TrustPolicyDisable.as_str().to_string()],
+            )
+            .project_root(canonical_project_root(project_dir))
+            .source(ApprovalSource::GlobalConfig)
+            .detail("runtime trust-policy-ignore-after is weaker than managed policy".to_string()),
+        );
+        return Err(err);
+    }
+    ensure_project_unlock(
+        ApprovalScope::TrustPolicyDisable,
+        project_dir,
+        json_output,
+        ApprovalSource::GlobalConfig,
+        "The persisted global `trust-policy-ignore-after-secs` weakens the approved trust-policy posture for this project.",
+        None,
+        &[],
+    )?;
+    Ok(requested)
+}
+
+#[cfg(test)]
+pub fn ensure_runtime_trust_policy_excludes_authorized(
+    project_dir: &Path,
+    json_output: bool,
+    configured: &[String],
+) -> Result<(), LpmError> {
+    if configured.is_empty() {
+        return Ok(());
+    }
+    let effective = load_effective_authorized_posture()?;
+    ensure_runtime_trust_policy_excludes_authorized_with_effective(
+        &effective,
+        project_dir,
+        json_output,
+        configured,
+    )
+}
+
+pub fn ensure_runtime_trust_policy_excludes_authorized_with_effective(
+    effective: &EffectiveAuthorizedPosture,
+    project_dir: &Path,
+    json_output: bool,
+    configured: &[String],
+) -> Result<(), LpmError> {
+    if configured.is_empty() {
+        return Ok(());
+    }
+    let approved_set: std::collections::HashSet<&str> = effective
+        .posture
+        .trust_policy_exclude
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let unapproved: Vec<String> = configured
+        .iter()
+        .filter(|selector| !approved_set.contains(selector.as_str()))
+        .cloned()
+        .collect();
+    if unapproved.is_empty() {
+        return Ok(());
+    }
+    if let Some(err) = managed_policy_blocks_scope(effective, ApprovalScope::TrustPolicyDisable) {
+        record_audit_event(
+            AuditRecord::new(
+                "guarded-attempt",
+                false,
+                vec![ApprovalScope::TrustPolicyDisable.as_str().to_string()],
+            )
+            .project_root(canonical_project_root(project_dir))
+            .packages(unapproved)
+            .source(ApprovalSource::GlobalConfig)
+            .detail("runtime trust-policy-exclude is blocked by managed policy".to_string()),
+        );
+        return Err(err);
+    }
+    ensure_project_unlock(
+        ApprovalScope::TrustPolicyDisable,
+        project_dir,
+        json_output,
+        ApprovalSource::GlobalConfig,
+        "The persisted global `trust-policy-exclude` bypasses trust-downgrade checks for unapproved packages in this project.",
+        None,
+        &unapproved,
+    )
 }
 
 pub fn ensure_runtime_install_time_source_analysis_authorized(

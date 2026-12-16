@@ -149,6 +149,10 @@ pub struct AuthorizedPosture {
     pub socket_firewall: bool,
     #[serde(default = "default_trust_policy_string")]
     pub trust_policy: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust_policy_exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_policy_ignore_after_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -165,6 +169,9 @@ pub struct AuthorizedPostureView {
     pub install_time_source_analysis: bool,
     pub socket_firewall: bool,
     pub trust_policy: String,
+    pub trust_policy_ignore_after_secs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust_policy_exclude: Vec<String>,
 }
 
 fn default_release_age_policy_string() -> String {
@@ -211,6 +218,8 @@ impl Default for AuthorizedPosture {
             install_time_source_analysis: default_install_time_source_analysis(),
             socket_firewall: crate::socket_config::DEFAULT_FIREWALL,
             trust_policy: default_trust_policy_string(),
+            trust_policy_exclude: Vec::new(),
+            trust_policy_ignore_after_secs: None,
         }
     }
 }
@@ -272,6 +281,10 @@ impl AuthorizedPosture {
             .unwrap_or(lpm_resolver::TrustPolicyMode::NoDowngrade)
     }
 
+    pub fn trust_policy_ignore_after_secs(&self) -> Option<u64> {
+        self.trust_policy_ignore_after_secs.filter(|&v| v > 0)
+    }
+
     pub fn to_view(&self) -> AuthorizedPostureView {
         AuthorizedPostureView {
             script_policy: self.script_policy.clone(),
@@ -288,6 +301,8 @@ impl AuthorizedPosture {
             install_time_source_analysis: self.install_time_source_analysis,
             socket_firewall: self.socket_firewall,
             trust_policy: self.trust_policy().as_str().to_string(),
+            trust_policy_ignore_after_secs: self.trust_policy_ignore_after_secs().unwrap_or(0),
+            trust_policy_exclude: self.trust_policy_exclude.clone(),
         }
     }
 }
@@ -314,6 +329,7 @@ pub struct EffectivePostureSources {
     pub install_time_source_analysis: PostureSourceKind,
     pub socket_firewall: PostureSourceKind,
     pub trust_policy: PostureSourceKind,
+    pub trust_policy_ignore_after_secs: PostureSourceKind,
 }
 
 impl EffectivePostureSources {
@@ -331,6 +347,7 @@ impl EffectivePostureSources {
             install_time_source_analysis: base,
             socket_firewall: base,
             trust_policy: base,
+            trust_policy_ignore_after_secs: base,
         }
     }
 }
@@ -493,6 +510,8 @@ pub(super) struct ManagedPolicy {
     pub(super) install_time_source_analysis: Option<bool>,
     pub(super) socket_firewall: Option<bool>,
     pub(super) trust_policy: Option<lpm_resolver::TrustPolicyMode>,
+    /// `Some(None)` means the managed policy explicitly sets `0` (enforce on all ages).
+    pub(super) trust_policy_ignore_after_secs: Option<Option<u64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
