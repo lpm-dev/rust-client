@@ -52,7 +52,10 @@ def timings(reports, known=()):
         for name, seconds in totals.items():
             samples[name].append(seconds)
     medians = {name: round(statistics.median(values)) for name, values in samples.items()}
-    return {name: seconds for name, seconds in medians.items() if seconds > 1}
+    weights = {name: seconds for name, seconds in medians.items() if seconds > 1}
+    if not weights:
+        raise ValueError('No suites exceeded the default timing weight')
+    return weights
 
 
 def partitions(packages, weights):
@@ -84,7 +87,7 @@ def partitions(packages, weights):
 
     # An integration test from lpm-cli makes Cargo build the real executable
     # that with-hermetic-workflow-cli.sh stages on each runner.
-    if len(cli) < 2:
+    if len(cli) < 2 or not all(loads):
         return None
 
     def assign(index, name):

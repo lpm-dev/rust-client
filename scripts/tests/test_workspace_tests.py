@@ -90,6 +90,14 @@ class WorkspaceCommands(unittest.TestCase):
                 self.assertEqual(build[7:], ['--no-run'])
                 self.assertEqual(run[-7:-5], ['--partition', f'hash:{part}/2'])
 
+    def test_missing_library_or_binary_targets_keep_the_default_build(self):
+        for missing in ('lib', 'bin'):
+            inventory = [{'name': 'lpm-cli', 'targets': [
+                t for t in PACKAGES[0]['targets'] if t['kind'] != [missing]
+            ]}, PACKAGES[1]]
+            with self.subTest(missing=missing):
+                self.assertIsNone(workspace.partitions(inventory, {}))
+
     def test_leaf_pr_runs_once_without_requiring_a_cli(self):
         build, run, examples = workspace.commands('pr-leaf', ['lpm-env-ffi'], 1, [], {})
         self.assertIsNone(examples)
@@ -167,6 +175,17 @@ class WorkspaceCommands(unittest.TestCase):
             path.write_text('<testsuites failures="0" errors="0"/>')
             with self.assertRaises(ValueError):
                 workspace.timings([path, path])
+
+    def test_reports_with_only_short_suites_cannot_erase_all_weights(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for part in (1, 2):
+                path = Path(directory) / f'{part}.xml'
+                path.write_text(f'<testsuites failures="0" errors="0"><testsuite name="lpm-cli">'
+                                f'<testcase name="case{part}" time="0.2"/></testsuite></testsuites>')
+                reports.append(path)
+            with self.assertRaises(ValueError):
+                workspace.timings(reports)
 
     def test_timings_sum_both_reports_before_taking_the_median_across_runs(self):
         with tempfile.TemporaryDirectory() as directory:
