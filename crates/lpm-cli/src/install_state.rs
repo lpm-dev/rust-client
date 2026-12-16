@@ -1173,12 +1173,15 @@ pub fn check_install_state_with_content(project_dir: &Path, pkg_content: &str) -
             Ok(false) => SecurityAnalysisPolicy::Disabled,
             Err(_) => return invalid_integrity_state(project_dir, pkg_content, linker_mode),
         };
+    let Ok(engine_key) = crate::commands::install::dev_dependency_engine_key(project_dir) else {
+        return invalid_integrity_state(project_dir, pkg_content, linker_mode);
+    };
     check_install_state_with_linker_integrity_dependency_engine_and_security_analysis(
         project_dir,
         pkg_content,
         linker_mode,
         object_integrity_policy,
-        "none",
+        &engine_key,
         lpm_store::StoreVersion::from_env(),
         security_analysis_policy,
     )

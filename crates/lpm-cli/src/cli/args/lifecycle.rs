@@ -614,6 +614,10 @@ pub(crate) struct UninstallArgs {
     #[arg(long, short = 'y')]
     pub(crate) yes: bool,
 
+    /// Allow removal in CI even when the project or workspace has a lockfile.
+    #[arg(long, conflicts_with = "global")]
+    pub(crate) no_frozen_lockfile: bool,
+
     /// remove a globally-installed package.
     /// Mutually exclusive with `--filter` / `-w` / `--fail-if-no-match`
     /// (those are project-scoped).

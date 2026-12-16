@@ -2944,3 +2944,43 @@ fn walkdir_contains(root: &std::path::Path, name: &str) -> bool {
             || (entry.file_type().is_ok_and(|kind| kind.is_dir()) && walkdir_contains(&path, name))
     })
 }
+
+#[tokio::test]
+async fn dev_reuses_an_install_with_dependency_node_engines_after_a_script_edit() {
+    let registry = MockRegistry::start().await;
+    registry.with_manifest_package(
+        serde_json::json!({"name":"dev-engine-dep","version":"1.0.0","engines":{"node":">=0.10.0"}}), &[]
+    ).await;
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    let install = lpm_with_registry(&project, &registry.url())
+        .args([
+            "install",
+            "dev-engine-dep",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .unwrap();
+    assert!(install.status.success(), "{install:?}");
+    let state = project.read_file(".lpm/install-hash");
+    assert!(
+        state.lines().any(|line| line.starts_with("e:1:")),
+        "{state}"
+    );
+    let mut pkg: serde_json::Value =
+        serde_json::from_str(&project.read_file("package.json")).unwrap();
+    pkg["scripts"] = serde_json::json!({"dev":"node --version"});
+    project.write_file("package.json", &pkg.to_string());
+    for _ in 0..2 {
+        let output = lpm_with_registry(&project, &registry.url())
+            .args(["dev", "--no-open", "--no-dashboard"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("Dependencies out of date") && stderr.contains("up to date"),
+            "{stderr}"
+        );
+    }
+}

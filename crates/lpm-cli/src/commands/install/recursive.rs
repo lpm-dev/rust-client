@@ -1423,22 +1423,22 @@ async fn run_workspace_target_install(
     let capture = options
         .json_output
         .then(|| report_capture::new_summary_capture(TARGET_REPORT_FIELDS));
-    let caller_context = if locked_integrities.is_some() || options.firewall_bypass_report.is_some()
-    {
-        Some(super::InstallCallerContext {
-            route_table: Some(super::source_resolution::load_install_route_table(
-                &plan.path, &client,
-            )?),
-            policy_project_dir: None,
-            expected_root: None,
-            locked_integrities,
-            firewall_bypass_root: None,
-            firewall_bypass_report: options.firewall_bypass_report.clone(),
-            manifest_finalizer: None,
-        })
+    let route_table = if locked_integrities.is_some() || options.firewall_bypass_report.is_some() {
+        Some(super::source_resolution::load_install_route_table(
+            &plan.path, &client,
+        )?)
     } else {
         None
     };
+    let caller_context = Some(super::InstallCallerContext {
+        route_table,
+        policy_project_dir: None,
+        expected_root: None,
+        integrity_source: super::IntegritySource::Workspace(locked_integrities),
+        firewall_bypass_root: None,
+        firewall_bypass_report: options.firewall_bypass_report.clone(),
+        manifest_finalizer: None,
+    });
     let install = super::boxed_future(|| {
         assert_send(super::defer_dependency_skills(
             run_with_options_with_lpm_root(

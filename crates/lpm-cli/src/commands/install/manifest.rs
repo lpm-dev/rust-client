@@ -1944,6 +1944,38 @@ pub async fn run_install_filtered_add(
         true, // has_packages — install_filtered_add is only called with non-empty packages
     )?;
 
+    let Some(workspace_root_for_config) = targets.workspace_root else {
+        return run_add_packages(
+            client,
+            cwd,
+            packages,
+            save_dev,
+            json_output,
+            yes,
+            allow_new,
+            force,
+            save_flags,
+            catalog_name_override,
+            script_policy_override,
+            advisor_override,
+            min_release_age_override,
+            min_release_age_exclude,
+            drift_ignore_policy,
+            verify_policy,
+            strict_peer_dependencies_override,
+            no_engine_strict,
+            omit_policy,
+            strict_sandbox,
+            no_sandbox,
+            verbose,
+            audit_after_install,
+            timing,
+            lpm_skills_preference,
+            install_options,
+        )
+        .await;
+    };
+
     // 2. Empty result handling (--fail-if-no-match mirrors ).
     //
     // When the filter set returns empty and any filter looks like a bare
@@ -1979,11 +2011,6 @@ pub async fn run_install_filtered_add(
         .iter()
         .map(|m| crate::commands::install_targets::install_root_for(m).to_path_buf())
         .collect();
-    let workspace_root_for_config: PathBuf =
-        crate::workspace_discovery_cache::find_workspace_root(cwd)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| cwd.to_path_buf());
     let reviewed = crate::typosquat_guard::guard_explicit_package_specs(
         &workspace_root_for_config,
         packages,

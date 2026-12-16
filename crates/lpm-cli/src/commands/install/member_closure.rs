@@ -792,16 +792,27 @@ fn place_of_project(project_dir: &Path) -> Result<ProjectPlace, LpmError> {
     let workspace_error = |error: lpm_workspace::WorkspaceError| {
         LpmError::Workspace(format!("workspace discovery failed: {error}"))
     };
-    let Some(root) = crate::workspace_discovery_cache::find_workspace_root(project_dir)
-        .map_err(workspace_error)?
+    if let Some(workspace) = crate::workspace_discovery_cache::active_workspace(project_dir) {
+        return Ok(
+            if workspace_declares_project(&workspace.root, project_dir)? {
+                ProjectPlace::Declared(workspace.root.clone())
+            } else {
+                ProjectPlace::Undeclared
+            },
+        );
+    }
+    let Some(location) =
+        lpm_workspace::find_workspace_location(project_dir).map_err(workspace_error)?
     else {
         return Ok(ProjectPlace::Standalone);
     };
-    Ok(if workspace_declares_project(&root, project_dir)? {
-        ProjectPlace::Declared(root)
-    } else {
-        ProjectPlace::Undeclared
-    })
+    Ok(
+        if location.root == project_dir || location.member == Some(project_dir) {
+            ProjectPlace::Declared(location.root)
+        } else {
+            ProjectPlace::Undeclared
+        },
+    )
 }
 
 /// Whether the workspace at `root` declares the project at `project_dir`:
@@ -840,22 +851,29 @@ fn undeclared_folder_links(graph: &mut WorkspaceLinkGraph<'_>, project_dir: &Pat
 /// they change the project at `project_dir`, frozen when it has a lockfile,
 /// as its install decides.
 pub(crate) fn refuse_package_specs_when_frozen(project_dir: &Path) -> Result<(), LpmError> {
-    let workspace_error = |error: lpm_workspace::WorkspaceError| {
-        LpmError::Workspace(format!("workspace discovery failed: {error}"))
-    };
-    let frozen = match crate::workspace_discovery_cache::find_workspace_root(project_dir)
-        .map_err(workspace_error)?
-    {
-        Some(root) => workspace_freezes_package_specs(&root, project_dir)?,
-        None => super::workspace_lockfile::exists(&project_dir.join(lpm_lockfile::LOCKFILE_NAME)),
-    };
-    if frozen {
+    if package_changes_frozen(project_dir)? {
         return Err(LpmError::Lockfile(
             "frozen installs do not accept package specs. Run `lpm install` locally to update package.json and lpm.lock, or pass --no-frozen-lockfile for a mutable install."
                 .into(),
         ));
     }
     Ok(())
+}
+
+pub(crate) fn package_changes_frozen(project_dir: &Path) -> Result<bool, LpmError> {
+    let workspace_error = |error: lpm_workspace::WorkspaceError| {
+        LpmError::Workspace(format!("workspace discovery failed: {error}"))
+    };
+    Ok(
+        match crate::workspace_discovery_cache::find_workspace_root(project_dir)
+            .map_err(workspace_error)?
+        {
+            Some(root) => workspace_freezes_package_specs(&root, project_dir)?,
+            None => {
+                super::workspace_lockfile::exists(&project_dir.join(lpm_lockfile::LOCKFILE_NAME))
+            }
+        },
+    )
 }
 
 /// Whether `Auto` freezes, in CI, the installs of the workspace at `root`,

@@ -2465,3 +2465,78 @@ fn a_publish_directory_installs_without_the_workspace_projects_its_owner_links()
     }
     assert!(!project.path().join("lpm.lock").exists());
 }
+
+#[tokio::test]
+async fn ci_uninstall_preserves_a_locked_project_unless_explicitly_mutable() {
+    let registry = MockRegistry::start().await;
+    mount_ms(&registry).await;
+    let project =
+        TempProject::empty(r#"{"name":"app","version":"1.0.0","dependencies":{"ms":"2.1.3"}}"#);
+    install_once(&project, &registry).await;
+    let before = nested_workspace_files(&project);
+    let output = lpm_with_registry(&project, &registry.url())
+        .env("CI", "true")
+        .args(["uninstall", "ms", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--no-frozen-lockfile"),
+        "{output:?}"
+    );
+    assert_eq!(nested_workspace_files(&project), before);
+    assert!(project.file_exists("node_modules/ms/package.json"));
+    let output = lpm_with_registry(&project, &registry.url())
+        .env("CI", "true")
+        .args(["uninstall", "ms", "--no-frozen-lockfile"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!project.read_file("package.json").contains("\"ms\""));
+}
+
+#[test]
+fn ci_uninstall_from_a_member_honors_the_workspace_lockfile() {
+    let project = workspace_with_a_folder_inside_a_member();
+    install_workspace_once(&project);
+    let before = nested_workspace_files(&project);
+    for args in [
+        vec!["uninstall", "ms"],
+        vec!["uninstall", "ms", "-w"],
+        vec!["uninstall", "ms", "--filter", "lib"],
+    ] {
+        let output = lpm(&project)
+            .env("CI", "true")
+            .current_dir(project.path().join("packages/lib"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains("--no-frozen-lockfile"),
+            "{output:?}"
+        );
+        assert_eq!(nested_workspace_files(&project), before);
+    }
+}
+
+#[test]
+fn broken_siblings_do_not_mask_an_undeclared_folder_when_changing_packages() {
+    for (command, sibling) in [("install", "{"), ("uninstall", r#"{"name":"lib"}"#)] {
+        let project = workspace_with_a_folder_inside_a_member();
+        project.write_file("packages/sibling/package.json", sibling);
+        let before = nested_workspace_files(&project);
+        let output = lpm(&project)
+            .env_remove("CI")
+            .current_dir(project.path().join(NESTED_FOLDER))
+            .args([command, "ms"])
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains("doesn't declare it"),
+            "{output:?}"
+        );
+        assert_eq!(nested_workspace_files(&project), before);
+    }
+}

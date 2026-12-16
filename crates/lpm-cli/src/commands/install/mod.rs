@@ -104,12 +104,12 @@ pub(crate) use lockfile::{requested_range_for_locked_lookup, select_locked_root_
 #[cfg(test)]
 pub(crate) use manifest::finalize_packages_in_manifest;
 use manifest::*;
-pub(crate) use manifest::{AddInstallOptions, run_add_packages, run_install_filtered_add};
+pub(crate) use manifest::{AddInstallOptions, run_install_filtered_add};
 #[cfg(test)]
 pub(crate) use manifest::{StagedKind, stage_packages_to_manifest};
 pub(crate) use member_closure::{
     FrozenPreflight, copied_workspace_peer_names, forget_frozen_member_preflight,
-    refuse_package_specs_when_frozen, validate_frozen_member_install,
+    package_changes_frozen, refuse_package_specs_when_frozen, validate_frozen_member_install,
     workspace_linked_dependency_names,
 };
 use package::*;
@@ -132,8 +132,8 @@ use skills::*;
 pub(crate) use socket_firewall::SocketMaterialization;
 pub(crate) use source_resolution::registry_source_url_for;
 use source_resolution::*;
-pub(crate) use state::UnrepeatableInstall;
 use state::*;
+pub(crate) use state::{UnrepeatableInstall, dev_dependency_engine_key};
 use swift::*;
 use test_support::{
     maybe_test_audit_after_install_should_fail, maybe_test_panic,
@@ -469,12 +469,19 @@ pub(crate) struct ExpectedInstallRoot {
 pub(crate) use locked_integrity::LockedIntegrities;
 pub(crate) use source_resolution::load_install_route_table;
 
+#[derive(Default)]
+pub(crate) enum IntegritySource {
+    #[default]
+    Detect,
+    Workspace(Option<Arc<LockedIntegrities>>),
+}
+
 pub(crate) struct InstallCallerContext<'a> {
     /// The routes the caller already loaded, or `None` to load them here.
     pub(crate) route_table: Option<RouteTable>,
     pub(crate) policy_project_dir: Option<&'a Path>,
     pub(crate) expected_root: Option<ExpectedInstallRoot>,
-    pub(crate) locked_integrities: Option<Arc<LockedIntegrities>>,
+    pub(crate) integrity_source: IntegritySource,
     pub(crate) firewall_bypass_root: Option<&'a Path>,
     /// Where the install hands what LPM Firewall bypass rules let through.
     pub(crate) firewall_bypass_report: Option<Arc<FirewallBypassReport>>,
@@ -489,7 +496,7 @@ impl From<RouteTable> for InstallCallerContext<'_> {
             route_table: Some(route_table),
             policy_project_dir: None,
             expected_root: None,
-            locked_integrities: None,
+            integrity_source: IntegritySource::Detect,
             firewall_bypass_root: None,
             firewall_bypass_report: None,
             manifest_finalizer: None,
@@ -505,7 +512,7 @@ impl<'a> InstallCallerContext<'a> {
             route_table: None,
             policy_project_dir: None,
             expected_root: None,
-            locked_integrities: None,
+            integrity_source: IntegritySource::Detect,
             firewall_bypass_root: None,
             firewall_bypass_report: Some(report),
             manifest_finalizer: None,
@@ -1370,26 +1377,30 @@ async fn run_install_pipeline(
         .as_ref()
         .and_then(|context| context.policy_project_dir)
         .unwrap_or(project_dir);
-    let (preloaded_route_table, manifest_finalizer, mut expectations) = caller_context
-        .map(|context| {
-            (
-                context.route_table,
-                context.manifest_finalizer,
-                InstallExpectations {
-                    root: context.expected_root,
-                    locked_integrities: context.locked_integrities,
-                    firewall_bypass_root: context.firewall_bypass_root.map(Path::to_path_buf),
-                    firewall_bypass_report: context.firewall_bypass_report,
-                },
-            )
-        })
-        .unwrap_or_default();
+    let (preloaded_route_table, manifest_finalizer, integrity_source, mut expectations) =
+        caller_context
+            .map(|context| {
+                (
+                    context.route_table,
+                    context.manifest_finalizer,
+                    context.integrity_source,
+                    InstallExpectations {
+                        root: context.expected_root,
+                        locked_integrities: None,
+                        firewall_bypass_root: context.firewall_bypass_root.map(Path::to_path_buf),
+                        firewall_bypass_report: context.firewall_bypass_report,
+                    },
+                )
+            })
+            .unwrap_or_default();
     let workspace_root = crate::workspace_discovery_cache::find_workspace_root(project_dir)
         .map_err(|error| LpmError::Workspace(error.to_string()))?;
     let transaction_root = workspace_root
         .clone()
         .unwrap_or_else(|| project_dir.to_path_buf());
-    if expectations.locked_integrities.is_none() {
+    if let IntegritySource::Workspace(locked) = integrity_source {
+        expectations.locked_integrities = locked;
+    } else {
         // The lockfile this install replaces: the workspace's, for its root
         // or a member it declares (a recursive install's discovery scope
         // knows its members); otherwise the one the project reads, as for a

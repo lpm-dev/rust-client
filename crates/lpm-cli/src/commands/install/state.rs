@@ -1108,36 +1108,7 @@ fn dependency_engine_freshness_key_for_state(
             return cached.key.to_string();
         }
 
-        let probed_fingerprint = policy.probe_node_runtime_fingerprint();
-        let decision = decide_dependency_engine_freshness(
-            cached.key,
-            cached.runtime_fingerprint,
-            probed_fingerprint.as_deref(),
-            policy.can_reuse_constrained_freshness_key(cached.key),
-            || {
-                let key = policy.constrained_freshness_key();
-                let runtime_fingerprint = policy
-                    .resolved_node_runtime_fingerprint()
-                    .map(str::to_owned);
-                ResolvedDependencyEngineFreshness {
-                    key,
-                    runtime_fingerprint,
-                }
-            },
-        );
-        if let RuntimeFingerprintUpdate::Replace(runtime_fingerprint) =
-            &decision.runtime_fingerprint_update
-            && let Err(error) = crate::install_state::refresh_install_hash_node_runtime_fingerprint(
-                project_dir,
-                cached.key,
-                runtime_fingerprint.as_deref(),
-            )
-        {
-            tracing::debug!(
-                "failed to refresh cached Node runtime fingerprint after revalidation: {error}"
-            );
-        }
-        return decision.key;
+        return revalidate_dependency_engine_key(project_dir, cached, policy);
     }
 
     if workspace_lockfile::active() {
@@ -1151,6 +1122,73 @@ fn dependency_engine_freshness_key_for_state(
         .unwrap_or_default();
         policy.freshness_key(&lockfile)
     }
+}
+
+pub(crate) fn dev_dependency_engine_key(project_dir: &Path) -> Result<Cow<'static, str>, LpmError> {
+    let state = lpm_common::read_text_file_capped(
+        &project_dir.join(".lpm/install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .ok();
+    let Some(cached) = state
+        .as_deref()
+        .and_then(parse_cached_dependency_engine_state)
+    else {
+        return Ok(Cow::Borrowed("none"));
+    };
+    match cached.key {
+        "none" => return Ok(Cow::Borrowed("none")),
+        "legacy" => return Ok(Cow::Borrowed("legacy")),
+        _ => {}
+    }
+    let policy = crate::engine_check::prepare_dependency_policy_reusing(
+        project_dir,
+        false,
+        true,
+        crate::engine_check::NodeVersionReuse::recorded(cached.observed_node()),
+    )?;
+    Ok(Cow::Owned(revalidate_dependency_engine_key(
+        project_dir,
+        cached,
+        &policy,
+    )))
+}
+
+fn revalidate_dependency_engine_key(
+    project_dir: &Path,
+    cached: CachedDependencyEngineState<'_>,
+    policy: &crate::engine_check::DependencyEnginePolicy,
+) -> String {
+    let probed_fingerprint = policy.probe_node_runtime_fingerprint();
+    let decision = decide_dependency_engine_freshness(
+        cached.key,
+        cached.runtime_fingerprint,
+        probed_fingerprint.as_deref(),
+        policy.can_reuse_constrained_freshness_key(cached.key),
+        || {
+            let key = policy.constrained_freshness_key();
+            let runtime_fingerprint = policy
+                .resolved_node_runtime_fingerprint()
+                .map(str::to_owned);
+            ResolvedDependencyEngineFreshness {
+                key,
+                runtime_fingerprint,
+            }
+        },
+    );
+    if let RuntimeFingerprintUpdate::Replace(runtime_fingerprint) =
+        &decision.runtime_fingerprint_update
+        && let Err(error) = crate::install_state::refresh_install_hash_node_runtime_fingerprint(
+            project_dir,
+            cached.key,
+            runtime_fingerprint.as_deref(),
+        )
+    {
+        tracing::debug!(
+            "failed to refresh cached Node runtime fingerprint after revalidation: {error}"
+        );
+    }
+    decision.key
 }
 
 pub(super) struct CachedDependencyEngineState<'a> {

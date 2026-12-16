@@ -1406,8 +1406,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                         }).await
                     }
                 }
-            } else if !filter.is_empty() || !filter_prod.is_empty() || workspace_root {
-                // explicit filter or -w flag → workspace-aware path.
+            } else {
                 commands::install::run_install_filtered_add(
                     &client,
                     &cwd,
@@ -1443,82 +1442,6 @@ async fn async_main(cli: Cli) -> Result<()> {
                     add_options,
                 )
                 .await
-            } else {
-                // No explicit flags. The new filtered path also handles the
-                // "inside a workspace member directory" case via target
-                // resolution — so we ALWAYS prefer it for workspace mode.
-                // For pure standalone projects with NO workspace, the
-                // legacy `run_add_packages` is still preferred for standalone
-                // projects; the workspace path now preserves the same
-                // per-package ecosystem routing after target selection.
-                let workspace = lpm_workspace::discover_workspace(&cwd).ok().flatten();
-                if workspace.is_some() {
-                    commands::install::run_install_filtered_add(
-                        &client,
-                        &cwd,
-                        &packages,
-                        save_dev,
-                        &filter,
-                        &filter_prod,
-                        &changed_files_ignore_pattern,
-                        &test_pattern,
-                        workspace_root,
-                        fail_if_no_match,
-                        yes,
-                        cli.json,
-                        eff_allow_new,
-                        force,
-                        save_flags,
-                        catalog.as_deref(),
-                        cli_script_policy_override,
-                        advisor.clone(),
-                        min_release_age_override,
-                        &min_release_age_exclude,
-                        drift_ignore_policy,
-                        verify_policy,
-                        cli_strict_peer_dependencies,
-                        no_engine_strict,
-                        omit_policy,
-                        strict_sandbox || paranoid,
-                        no_sandbox,
-                        cli.verbose,
-                        eff_audit_after_install,
-                        timing,
-                        lpm_skills_preference,
-                        add_options,
-                    )
-                    .await
-                } else {
-                    commands::install::run_add_packages(
-                        &client,
-                        &cwd,
-                        &packages,
-                        save_dev,
-                        cli.json,
-                        yes,
-                        eff_allow_new,
-                        force,
-                        save_flags,
-                        catalog.as_deref(),
-                        cli_script_policy_override,
-                        advisor.clone(),
-                        min_release_age_override,
-                        &min_release_age_exclude,
-                        drift_ignore_policy,
-                        verify_policy,
-                        cli_strict_peer_dependencies,
-                        no_engine_strict,
-                        omit_policy,
-                        strict_sandbox || paranoid,
-                        no_sandbox,
-                        cli.verbose,
-                        eff_audit_after_install,
-                        timing,
-                        lpm_skills_preference,
-                        add_options,
-                    )
-                    .await
-                }
             };
             installed?;
             // Refreshes listed scripts run inside the install left to it.
@@ -1534,6 +1457,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 workspace_root,
                 fail_if_no_match,
                 yes,
+                no_frozen_lockfile,
                 global,
             } = *args;
             // `lpm uninstall -g <pkg>` routes to the
@@ -1564,6 +1488,12 @@ async fn async_main(cli: Cli) -> Result<()> {
                     &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
                     cli.json,
                 );
+                if !no_frozen_lockfile && commands::install::install_running_in_ci()
+                    && commands::install::package_changes_frozen(&cwd)? {
+                    return Err(lpm_common::LpmError::Lockfile(
+                        "CI freezes the lockfile. Run `lpm uninstall` locally and commit the changes, or pass --no-frozen-lockfile to allow removal in CI.".into()
+                    ));
+                }
                 commands::uninstall::run(
                     &client,
                     &cwd,
