@@ -262,25 +262,23 @@ test("GNU Linux requires extra swap for linking and BOLT while musl can continue
       assert.equal(added.status, 0, added.output);
       assert.match(added.log, /^sudo fallocate -l 12G \/lpm-release-swap$/m);
       assert.match(added.log, /^swapon \/lpm-release-swap$/m);
+
+      const lowSpace = run(arch, short);
+      assert.equal(lowSpace.status, 1, lowSpace.output);
+      assert.match(lowSpace.output, /::error::only 20 GB free on \//);
+      assert.doesNotMatch(lowSpace.log, /fallocate/);
+
+      const failed = run(arch, plenty, { swaponFails: "yes" });
+      assert.equal(failed.status, 1, failed.output);
+      assert.match(failed.output, /::error::couldn't add 12 GB of swap/);
+      assert.match(failed.log, /^sudo rm -f \/lpm-release-swap$/m);
     }
 
-    const armShort = run("ARM64", short);
-    assert.equal(armShort.status, 1, armShort.output);
-    assert.match(armShort.output, /::error::only 20 GB free on \//);
-    assert.doesNotMatch(armShort.log, /fallocate/);
-    const x64Short = run("X64", short);
-    assert.equal(x64Short.status, 1, x64Short.output);
     const muslShort = run("X64", short, { portable: "false" });
     assert.equal(muslShort.status, 0, muslShort.output);
     assert.match(muslShort.output, /::warning::only 20 GB free on \/.*; building without extra swap/);
-    assert.doesNotMatch(x64Short.log + muslShort.log, /fallocate/);
+    assert.doesNotMatch(muslShort.log, /fallocate/);
 
-    const armFailed = run("ARM64", plenty, { swaponFails: "yes" });
-    assert.equal(armFailed.status, 1, armFailed.output);
-    assert.match(armFailed.output, /::error::couldn't add 12 GB of swap/);
-    assert.match(armFailed.log, /^sudo rm -f \/lpm-release-swap$/m);
-    const x64Failed = run("X64", plenty, { swaponFails: "yes" });
-    assert.equal(x64Failed.status, 1, x64Failed.output);
     const muslFailed = run("X64", plenty, { portable: "false", swaponFails: "yes" });
     assert.equal(muslFailed.status, 0, muslFailed.output);
     assert.match(muslFailed.output, /::warning::couldn't add 12 GB of swap.*; building without extra swap/);
@@ -325,13 +323,16 @@ test("the GNU Linux build limits only x64 and stages the optimized binary only o
       'test "$1" = systemd-run',
       'echo "$*" >> wrapped',
       'while [ "$1" != env ]; do shift; done',
-      'exec "$@"',
+      'exec env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$PWD" "$@"',
     ].join("\n"));
     write("scripts/release/bolt-optimize.sh", [
+      'if [ -f wrapped ]; then test -z "${RUNNER_TEMP:-}"; fi',
+      'test "$LLVM_BOLT" = llvm-bolt-20',
+      'test "$MERGE_FDATA" = merge-fdata-20',
       'test "$LLVM_STRIP" = /sysroot/lib/rustlib/triple/bin/llvm-strip',
       'test "$3" = --output',
       'echo optimized > "$4"',
-      'exit "$RESULT"',
+      'exit "$(cat result)"',
     ].join("\n"));
     for (const arch of ["ARM64", "X64"]) {
       const target = path.join(root, "target", arch, "release");
@@ -339,11 +340,12 @@ test("the GNU Linux build limits only x64 and stages the optimized binary only o
       const binary = path.join(target, "lpm-rs");
       fs.writeFileSync(binary, "input");
       for (const code of [7, 0]) {
+        fs.writeFileSync(path.join(root, "result"), String(code));
         const run = spawnSync("bash", ["-c", script], {
           cwd: root,
           encoding: "utf8",
           env: { PATH: root + ":/usr/bin:/bin", RUNNER_TEMP: root, RUNNER_ARCH: arch,
-            MATRIX_TARGET: arch, MATRIX_TRAIN_IMAGE: "node", RESULT: String(code) },
+            MATRIX_TARGET: arch, MATRIX_TRAIN_IMAGE: "node" },
         });
         assert.equal(run.status, code, run.stderr);
         assert.equal(fs.readFileSync(binary, "utf8").trim(), code ? "input" : "optimized");
