@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regression test verifying that two-pass PGO keeps Cargo `-C metadata` hashes
-# identical between Pass 1 (`-Clto=thin` in RUSTFLAGS) and Pass 2 (`-Cstrip=none`
+# identical between Pass 1 (`-Clto=thin` on the binary) and Pass 2 (`-Cstrip=none`
 # in RUSTFLAGS) with `[profile.release]` unchanged.
 set -euo pipefail
 
@@ -44,6 +44,10 @@ cat >"$WS_DIR/dep/Cargo.toml" <<'EOF'
 name = "pgo_dep"
 version = "0.1.0"
 edition = "2021"
+
+# oxc_sourcemap builds both outputs from the same source.
+[lib]
+crate-type = ["lib", "cdylib"]
 EOF
 
 cat >"$WS_DIR/dep/src/lib.rs" <<'EOF'
@@ -89,8 +93,8 @@ EOF
 	cd "$WS_DIR"
 	CARGO_TARGET_DIR="$TMP_DIR/pass1-target" \
 		LLVM_PROFILE_FILE="$BUILD_PROFRAW_DIR/build-%p-%m.profraw" \
-		RUSTFLAGS="-Cprofile-generate=$PROFRAW_DIR -Clto=thin" \
-		cargo build --release --bin pgo_app --quiet
+		RUSTFLAGS="-Cprofile-generate=$PROFRAW_DIR" \
+		cargo rustc --release -p pgo_app --bin pgo_app --quiet -- -Clto=thin
 
 	PASS1_BIN="$TMP_DIR/pass1-target/release/pgo_app"
 	LLVM_PROFILE_FILE="$PROFRAW_DIR/app-%p-%m.profraw" "$PASS1_BIN" 100 >/dev/null

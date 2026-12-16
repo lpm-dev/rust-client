@@ -1099,3 +1099,17 @@ test("signing and notarization require immutable IDs from the jobs that uploaded
   assert.match(jobs.get("sign-windows"), /artifact-ids: \$\{\{ needs.build-windows.outputs.x64 \}\},\$\{\{ needs.build-windows.outputs.arm64 \}\}/);
   assert.doesNotMatch(jobs.get("sign-windows"), /pattern: unsigned/);
 });
+
+test("PGO training applies thin LTO only to the CLI executable on every release platform", () => {
+  const workflow = read(".github/workflows/release.yml");
+  const training = runScripts(workflow).filter(({ script }) => script.includes("-Cprofile-generate="));
+  assert.equal(training.length, 4);
+  for (const { script, line } of training) {
+    const commands = script.replaceAll(/\\\n +/g, " ").split("\n").filter((command) => command.includes("-Clto="));
+    assert.equal(commands.length, 1, `expected one LTO override in the step at line ${line}`);
+    assert.match(commands[0], /cargo .*rustc .*--bin lpm-rs .*-- -Clto=thin(?: |$)/);
+  }
+  const local = read("scripts/pgo-build.sh");
+  assert.doesNotMatch(local, /-Cprofile-generate=.*-Clto=/);
+  assert.match(local, /cargo rustc .* -- -Clto="\$PASS1_LTO"/);
+});
