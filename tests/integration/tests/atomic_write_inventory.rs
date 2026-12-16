@@ -383,8 +383,12 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "renames a whole abandoned streamed-object staging directory, whose lock the sweep holds, to a fresh randomized trash name for removal; it never rewrites file contents",
     ),
     (
-        "crates/lpm-store/src/v2/store.rs::replace_entry",
-        "renames a complete staged link-entry directory into place after removing a published entry that can't be moved aside; it never rewrites file contents",
+        "crates/lpm-store/src/v2/store.rs::finish_entry_swap",
+        "publishes a staged link entry and attempts to restore the previous entry on failure",
+    ),
+    (
+        "crates/lpm-store/src/v2/store.rs::move_entry_aside",
+        "moves a complete link-entry directory to a sibling before replacing it",
     ),
     (
         "crates/lpm-store/src/v2/store.rs::swap_into_place_by_renames",

@@ -10835,10 +10835,10 @@ fn a_failed_rename_swap_puts_the_old_entry_back() {
     std::fs::create_dir_all(&target).unwrap();
     std::fs::write(target.join("index.js"), b"old").unwrap();
 
-    assert!(matches!(
-        swap_into_place_by_renames(&dir.path().join("missing-stage"), &target),
-        Err(RenameSwapError::MoveIn(_))
-    ));
+    assert!(
+        swap_into_place_by_renames(&dir.path().join("missing-stage"), &target, move_entry_aside)
+            .is_err()
+    );
     assert_eq!(std::fs::read(target.join("index.js")).unwrap(), b"old");
     let entries: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
@@ -10858,7 +10858,7 @@ fn a_rename_swap_replaces_the_old_entry() {
     std::fs::create_dir(&staged).unwrap();
     std::fs::write(staged.join("new.js"), "new").unwrap();
 
-    swap_into_place_by_renames(&staged, &target).unwrap();
+    swap_into_place_by_renames(&staged, &target, move_entry_aside).unwrap();
 
     assert_eq!(
         std::fs::read_to_string(target.join("new.js")).unwrap(),
@@ -10889,7 +10889,7 @@ fn a_rename_swap_over_a_file_or_a_link_leaves_no_leftover() {
         std::fs::create_dir(&staged).unwrap();
         std::fs::write(staged.join("index.js"), "new").unwrap();
 
-        swap_into_place_by_renames(&staged, &target).unwrap();
+        swap_into_place_by_renames(&staged, &target, move_entry_aside).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(target.join("index.js")).unwrap(),
@@ -11064,4 +11064,160 @@ fn a_directory_swapped_into_place_replaces_the_old_tree() {
         .map(|entry| entry.file_name())
         .collect();
     assert_eq!(leftovers, vec![std::ffi::OsString::from("entry")]);
+}
+
+#[test]
+fn populate_replaces_a_regular_file_at_the_link_entry_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let sri = synthetic_sri(b"file-at-entry");
+    let object_dir = write_object(&store, &sri, &[("package.json", b"{}")]);
+    let key = arc_key("d", "0.0.1");
+    let target = store.paths().link_dir(&key);
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, b"incomplete").unwrap();
+    let entry = populate_link_entry_source(
+        &store,
+        LinkEntryRequest {
+            graph_key: key.clone(),
+            source_sri: sri,
+            object_dir,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        },
+    )
+    .unwrap();
+    assert!(entry.freshly_populated && is_complete_link_entry(&entry.link_dir, &key));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_move_aside_failure_preserves_the_original_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    // The entry fits, but its temporary sibling exceeds the filesystem name limit.
+    let target = dir.path().join("x".repeat(250));
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("old.js"), b"old").unwrap();
+    assert!(replace_entry(&dir.path().join("missing-stage"), &target).is_err());
+    assert_eq!(std::fs::read(target.join("old.js")).unwrap(), b"old");
+}
+
+#[cfg(windows)]
+#[test]
+fn an_open_file_prevents_replacement_without_deleting_its_neighbors() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    let staged = dir.path().join("stage");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::create_dir(&staged).unwrap();
+    std::fs::write(target.join("a.js"), b"old").unwrap();
+    let _held = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(target.join("z.js"))
+        .unwrap();
+    let error = replace_entry(&staged, &target).unwrap_err();
+    assert!(error.to_string().contains("close"), "{error}");
+    assert!(staged.is_dir());
+    assert_eq!(std::fs::read(target.join("a.js")).unwrap(), b"old");
+}
+
+#[test]
+fn failed_entry_rollback_reports_both_errors_and_the_recovery_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    let aside = tmp_sibling(&target);
+    std::fs::create_dir(&aside).unwrap();
+    std::fs::write(aside.join("old.js"), b"old").unwrap();
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("concurrent.js"), b"other").unwrap();
+    let error = finish_entry_swap(&dir.path().join("missing-stage"), &target, &aside).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("restore") && message.contains(&aside.display().to_string()),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(aside.join("old.js")).unwrap(), b"old");
+    assert_eq!(
+        std::fs::read(target.join("concurrent.js")).unwrap(),
+        b"other"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn replacement_retries_when_a_short_lived_reader_releases_the_entry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    let staged = dir.path().join("stage");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::create_dir(&staged).unwrap();
+    std::fs::write(staged.join("new.js"), b"new").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(target.join("old.js"))
+        .unwrap();
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(75));
+        drop(held);
+    });
+    let result = replace_entry(&staged, &target);
+    reader.join().unwrap();
+    result.unwrap();
+    assert_eq!(std::fs::read(target.join("new.js")).unwrap(), b"new");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_delete_sharing_reader_can_only_see_a_complete_entry_after_replacement() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    let staged = dir.path().join("stage");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::create_dir(&staged).unwrap();
+    std::fs::write(staged.join("new.js"), b"new").unwrap();
+    std::fs::write(target.join("a.js"), b"old").unwrap();
+    std::fs::write(target.join("z.js"), b"old").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(target.join("z.js"))
+        .unwrap();
+    // Some filesystems permit the directory rename with this handle open.
+    if let Err(error) = replace_entry(&staged, &target) {
+        assert!(error.to_string().contains("close"), "{error}");
+        assert_eq!(std::fs::read(target.join("a.js")).unwrap(), b"old");
+        assert_eq!(std::fs::read(target.join("z.js")).unwrap(), b"old");
+        drop(held);
+        replace_entry(&staged, &target).unwrap();
+    }
+    assert_eq!(std::fs::read(target.join("new.js")).unwrap(), b"new");
+    assert!(!target.join("a.js").exists());
+    assert!(!target.join("z.js").exists());
+}
+
+#[test]
+fn cross_layer_move_aside_still_publishes_the_staged_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("entry");
+    let staged = dir.path().join("stage");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::create_dir(&staged).unwrap();
+    std::fs::write(target.join("old.js"), b"old").unwrap();
+    std::fs::write(staged.join("new.js"), b"new").unwrap();
+    swap_into_place_by_renames(&staged, &target, |_, _| {
+        Err(std::io::ErrorKind::CrossesDevices.into())
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(target.join("new.js")).unwrap(), b"new");
+    assert!(!target.join("old.js").exists());
 }

@@ -305,6 +305,12 @@ impl LinkMeta {
         ) {
             Ok(read) => read,
             Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
+            Err(lpm_common::BoundedReadError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotADirectory
+                    && link_dir.symlink_metadata().is_ok_and(|meta| meta.is_file()) =>
+            {
+                return Ok(None);
+            }
             Err(error) => return Err(map_link_meta_read_error(&path, error)),
         };
         Self::parse_and_validate(&path, &bytes, metadata.modified().ok()).map(Some)

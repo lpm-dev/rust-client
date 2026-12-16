@@ -592,57 +592,88 @@ pub struct LinkEntryRequest {
     pub platform: Arc<LinkMetaPlatform>,
 }
 
-/// Puts the staged `staged` in the place of the existing entry `target`.
-/// Where the OS swaps two entries in one call (Linux, macOS), `target` isn't
-/// moved away first, so a process loading from it, such as a consumer of an
-/// injected copy that a refresh replaces, doesn't find it missing between
-/// two renames. Linux makes the swap atomic. The old entry, left at
-/// `staged`, is then removed, whatever kind of entry it was. Where the swap
-/// fails, for any reason, the two renames of [`swap_into_place_by_renames`]
-/// run instead. An entry that can't be moved aside, such as one in an
-/// overlay filesystem's lower layer, can still be removed: it is then
-/// removed first, and `staged` renamed in. When `staged` couldn't be moved
-/// in after `target` was moved aside, `target` is put back.
+/// Prefer a single swap so readers never see a gap between two renames.
 fn replace_entry(staged: &Path, target: &Path) -> std::io::Result<()> {
     if exchange_entries(staged, target) {
         let _ = lpm_common::remove_path_entry(staged);
         return Ok(());
     }
-    match swap_into_place_by_renames(staged, target) {
-        Ok(()) => Ok(()),
-        Err(RenameSwapError::MoveAside) => {
+    swap_into_place_by_renames(staged, target, move_entry_aside)
+}
+
+fn move_entry_aside(target: &Path, aside: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        // A reader may hold the directory briefly. Retry only the first rename,
+        // while the complete old entry is still in place.
+        let mut delays = [5, 15, 50, 150].into_iter();
+        loop {
+            match std::fs::rename(target, aside) {
+                Err(error)
+                    if matches!(
+                        error.raw_os_error().map(|code| code as u32),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                    ) =>
+                {
+                    let Some(ms) = delays.next() else {
+                        return Err(std::io::Error::new(
+                            error.kind(),
+                            format!(
+                                "{error}. Check permissions and close any programs using {} before retrying",
+                                target.display()
+                            ),
+                        ));
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    std::fs::rename(target, aside)
+}
+
+fn swap_into_place_by_renames(
+    staged: &Path,
+    target: &Path,
+    move_aside: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let aside = tmp_sibling(target);
+    match move_aside(target, &aside) {
+        Ok(()) => finish_entry_swap(staged, target, &aside),
+        Err(error) if error.kind() == ErrorKind::NotFound => std::fs::rename(staged, target),
+        // Overlay filesystems can refuse a rename out of a lower layer.
+        // Other errors, especially sharing violations, must leave the entry intact.
+        Err(error) if error.kind() == ErrorKind::CrossesDevices => {
             match lpm_common::remove_path_entry(target) {
                 Ok(()) => {}
-                // Already gone, as when another install moved it.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
             std::fs::rename(staged, target)
         }
-        Err(RenameSwapError::MoveIn(error)) => Err(error),
+        Err(error) => Err(error),
     }
 }
 
-/// Which rename of [`swap_into_place_by_renames`] failed.
-#[derive(Debug)]
-enum RenameSwapError {
-    /// `target` couldn't be moved aside; nothing changed.
-    MoveAside,
-    /// `staged` couldn't take `target`'s place; `target` was put back.
-    MoveIn(std::io::Error),
-}
-
-/// Moves `target` aside, renames `staged` into its place, and removes the
-/// entry moved aside, or puts it back if `staged` couldn't take its place.
-/// A leftover moved aside is a staging entry a later sweep removes.
-fn swap_into_place_by_renames(staged: &Path, target: &Path) -> Result<(), RenameSwapError> {
-    let aside = tmp_sibling(target);
-    std::fs::rename(target, &aside).map_err(|_| RenameSwapError::MoveAside)?;
+fn finish_entry_swap(staged: &Path, target: &Path, aside: &Path) -> std::io::Result<()> {
     if let Err(error) = std::fs::rename(staged, target) {
-        let _ = std::fs::rename(&aside, target);
-        return Err(RenameSwapError::MoveIn(error));
+        if let Err(rollback) = std::fs::rename(aside, target) {
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "failed to replace {}: {error}. Failed to restore the previous entry from {}: {rollback}",
+                    target.display(),
+                    aside.display()
+                ),
+            ));
+        }
+        return Err(error);
     }
-    let _ = lpm_common::remove_path_entry(&aside);
+    let _ = lpm_common::remove_path_entry(aside);
     Ok(())
 }
 
@@ -3467,7 +3498,8 @@ impl Store {
         };
 
         let rename_start = std::time::Instant::now();
-        let rename_result = if stale_entry && final_dir.symlink_metadata().is_ok() {
+        let replacing = stale_entry && final_dir.symlink_metadata().is_ok();
+        let rename_result = if replacing {
             replace_entry(&tmp_dir, &final_dir)
         } else {
             std::fs::rename(&tmp_dir, &final_dir)
@@ -3485,6 +3517,13 @@ impl Store {
                     ..timings
                 },
             }),
+            Err(error) if replacing => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                Err(LpmError::Store(format!(
+                    "failed to replace virtual-store link entry at {}: {error}",
+                    final_dir.display()
+                )))
+            }
             Err(e) => {
                 let recovery_start = std::time::Instant::now();
                 if let Some(hit) = link_entry_is_reusable(
