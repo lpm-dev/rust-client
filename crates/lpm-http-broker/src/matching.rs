@@ -606,36 +606,114 @@ pub fn has_method_override(headers: &HeaderMap, query: Option<&str>) -> bool {
     false
 }
 
-/// Checks whether a `application/x-www-form-urlencoded` request body carries a
-/// `_method` parameter (raw or percent-encoded).
+/// Checks whether a request body carries a `_method` override parameter in
+/// `application/x-www-form-urlencoded`, `multipart/form-data`, or an untyped
+/// body. Operates directly on raw bytes so non-UTF-8 bytes or chunk boundaries
+/// can never make the check fail open.
 pub fn body_has_form_method_override(content_type: Option<&str>, body: &[u8]) -> bool {
-    let Some(ct) = content_type else {
-        return false;
-    };
-    let media_type = ct.split(';').next().unwrap_or("").trim();
-    if !media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+    if body.is_empty() {
         return false;
     }
-    let Ok(s) = std::str::from_utf8(body) else {
-        return false;
-    };
-    form_pairs_have_method_override(s)
+    let media_type = content_type.map_or("", |ct| ct.split(';').next().unwrap_or("").trim());
+    if media_type.eq_ignore_ascii_case("multipart/form-data") {
+        return multipart_bytes_have_method_override(body);
+    }
+    if media_type.is_empty() || media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+    {
+        return form_bytes_have_method_override(body);
+    }
+    false
+}
+
+/// Returns true if `content_type` is a form or multipart type (or missing)
+/// where a `_method` override could appear past the pre-buffered body prefix.
+pub fn content_type_may_carry_method_override(content_type: Option<&str>) -> bool {
+    let media_type = content_type.map_or("", |ct| ct.split(';').next().unwrap_or("").trim());
+    media_type.is_empty()
+        || media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        || media_type.eq_ignore_ascii_case("multipart/form-data")
 }
 
 fn form_pairs_have_method_override(pairs: &str) -> bool {
-    for pair in pairs.split(['&', ';']) {
-        let raw_key = pair.split('=').next().unwrap_or("");
-        if raw_key.eq_ignore_ascii_case("_method") {
+    form_bytes_have_method_override(pairs.as_bytes())
+}
+
+fn form_bytes_have_method_override(bytes: &[u8]) -> bool {
+    for pair in bytes.split(|&b| b == b'&' || b == b';') {
+        let raw_key = pair.split(|&b| b == b'=').next().unwrap_or(b"");
+        let trimmed = trim_ascii_bytes(raw_key);
+        if trimmed.eq_ignore_ascii_case(b"_method") {
             return true;
         }
-        if raw_key.contains('%') {
-            let decoded = percent_decode_str(raw_key).decode_utf8_lossy();
-            if decoded.eq_ignore_ascii_case("_method") {
+        if trimmed.contains(&b'%') {
+            let decoded: Vec<u8> = percent_encoding::percent_decode(trimmed).collect();
+            if trim_ascii_bytes(&decoded).eq_ignore_ascii_case(b"_method") {
                 return true;
             }
         }
     }
     false
+}
+
+fn multipart_bytes_have_method_override(bytes: &[u8]) -> bool {
+    // Match `name="_method"`, `name='_method'`, or `name=_method` case-insensitively
+    // across raw multipart headers without requiring whole-body UTF-8 validity.
+    let mut i = 0;
+    while i + 5 < bytes.len() {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"name") {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let quote = if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let q = bytes[j];
+                    j += 1;
+                    Some(q)
+                } else {
+                    None
+                };
+                if j + 7 <= bytes.len() && bytes[j..j + 7].eq_ignore_ascii_case(b"_method") {
+                    let after = j + 7;
+                    let valid_end = match quote {
+                        Some(q) => after < bytes.len() && bytes[after] == q,
+                        None => {
+                            after == bytes.len()
+                                || matches!(bytes[after], b';' | b'\r' | b'\n' | b' ' | b'\t')
+                        }
+                    };
+                    if valid_end {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = s.split_first() {
+        if first.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = s.split_last() {
+        if last.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
 }
 
 /// Evaluates `HttpPathPolicy` against `(method_upper, parsed_path)`.
@@ -954,7 +1032,7 @@ pub struct StandinScanner {
 }
 
 impl StandinScanner {
-    pub fn new(bindings: &[ActiveHttpBinding]) -> Self {
+    pub fn new(bindings: &[ActiveHttpBinding]) -> Result<Self, String> {
         let mut patterns: Vec<&[u8]> = Vec::new();
         let mut pattern_to_binding: Vec<usize> = Vec::new();
         let mut max_standin_len = 0usize;
@@ -970,16 +1048,18 @@ impl StandinScanner {
         let ac = if patterns.is_empty() {
             None
         } else {
-            AhoCorasickBuilder::new()
-                .match_kind(MatchKind::Standard)
-                .build(&patterns)
-                .ok()
+            Some(
+                AhoCorasickBuilder::new()
+                    .match_kind(MatchKind::Standard)
+                    .build(&patterns)
+                    .map_err(|e| format!("failed to build stand-in scanner: {e}"))?,
+            )
         };
-        Self {
+        Ok(Self {
             ac,
             pattern_to_binding,
             max_standin_len,
-        }
+        })
     }
 
     pub fn max_standin_len(&self) -> usize {
@@ -1040,7 +1120,15 @@ pub fn check_body_for_standins(
     connect_host: &str,
     bindings: &[ActiveHttpBinding],
 ) -> Result<(), RequestRejection> {
-    StandinScanner::new(bindings).check_bytes(body, connect_host, bindings)
+    let scanner = StandinScanner::new(bindings).map_err(|msg| {
+        RequestRejection::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "credential_unusable",
+            msg,
+            None,
+        )
+    })?;
+    scanner.check_bytes(body, connect_host, bindings)
 }
 
 fn decode_all_basic_auths(headers: &HeaderMap) -> Vec<(String, String)> {
@@ -1650,6 +1738,19 @@ mod tests {
         assert!(body_has_form_method_override(
             Some("application/x-www-form-urlencoded"),
             b"foo=bar;%5Fmethod=PUT"
+        ));
+        assert!(body_has_form_method_override(
+            Some("application/x-www-form-urlencoded"),
+            b"a=\xff&_method=DELETE"
+        ));
+        assert!(body_has_form_method_override(
+            Some("application/x-www-form-urlencoded"),
+            b"a=1& _method=DELETE"
+        ));
+        assert!(body_has_form_method_override(None, b"a=1&_method=DELETE"));
+        assert!(body_has_form_method_override(
+            Some("multipart/form-data; boundary=abc"),
+            b"--abc\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nDELETE\r\n--abc--"
         ));
         assert!(!body_has_form_method_override(
             Some("application/json"),

@@ -325,23 +325,24 @@ impl SessionCa {
         if cert_dns.is_empty() {
             return Err(CaError::NoPermittedHosts);
         }
-        let all_covered = normalized_hosts.iter().all(|req| {
-            cert_dns
-                .iter()
-                .any(|p| p == req || req.ends_with(&format!(".{p}")))
-        });
-        if !all_covered {
+        let normalized_cert_dns = normalize_permitted_hosts(&cert_dns)?;
+        if normalized_cert_dns != normalized_hosts {
             return Err(CaError::InvalidHost(
-                "intermediate certificate NameConstraints do not cover material.permitted_hosts"
+                "intermediate certificate NameConstraints must exactly match material.permitted_hosts"
                     .to_owned(),
             ));
         }
-        // Pin `material.permitted_hosts` to the certificate's actual enforced DNS subtrees.
-        material.permitted_hosts = normalize_permitted_hosts(&cert_dns)?;
+        material.permitted_hosts = normalized_cert_dns;
 
         let pkcs8 = PrivatePkcs8KeyDer::from(material.intermediate_key_der.as_slice());
         let inter_key = KeyPair::from_pkcs8_der_and_sign_algo(&pkcs8, &PKCS_ECDSA_P256_SHA256)
             .map_err(|e| CaError::CertGeneration(e.to_string()))?;
+        if inter_key.public_key_raw() != inter_x509.public_key().subject_public_key.as_ref() {
+            return Err(CaError::CertGeneration(
+                "intermediate private key does not match intermediate certificate public key"
+                    .to_owned(),
+            ));
+        }
         let intermediate_cert_der = CertificateDer::from(material.intermediate_cert_der.clone());
         let intermediate_issuer = Issuer::from_ca_cert_der(&intermediate_cert_der, inter_key)
             .map_err(|e| CaError::CertGeneration(e.to_string()))?;
@@ -775,12 +776,28 @@ mod tests {
         expired.not_after_unix = 1;
         assert!(SessionCa::from_material(expired).is_err());
 
-        // 2. Claimed permitted_hosts not covered by cert's NameConstraints is refused.
+        // 2. Claimed permitted_hosts not matching cert's NameConstraints is refused
+        //    (both missing coverage and hidden extra permitted hosts).
         let mut uncovered = ca.material().clone();
         uncovered.permitted_hosts.push("api.stripe.com".to_owned());
         assert!(SessionCa::from_material(uncovered).is_err());
 
-        // 3. Unconstrained intermediate cert (no NameConstraints) is refused.
+        let ca_two = SessionCa::generate(
+            &["api.openai.com".to_owned(), "api.stripe.com".to_owned()],
+            Duration::from_secs(3600),
+        )
+        .expect("generate two-host CA");
+        let mut widened = ca_two.material().clone();
+        widened.permitted_hosts = vec!["api.openai.com".to_owned()];
+        assert!(SessionCa::from_material(widened).is_err());
+
+        // 3. Mismatched intermediate private key vs certificate public key is refused.
+        let mut wrong_key = ca.material().clone();
+        let other_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        wrong_key.intermediate_key_der = Zeroizing::new(other_key.serialize_der());
+        assert!(SessionCa::from_material(wrong_key).is_err());
+
+        // 4. Unconstrained intermediate cert (no NameConstraints) is refused.
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let mut bad_params = CertificateParams::default();
         bad_params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Constrained(0));

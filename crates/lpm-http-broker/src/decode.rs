@@ -364,9 +364,20 @@ impl ZstdStreamDecoder {
                 self.decoded_out = next;
                 out.extend_from_slice(out_buf.as_slice());
             }
-            self.frame_complete = hint == 0;
-            let no_progress = in_buf.pos() == prev_pos && produced_len == 0;
-            if no_progress || (in_buf.pos() >= chunk.len() && produced_len < ZSTD_STEP_BUF_BYTES) {
+            let made_progress = in_buf.pos() > prev_pos || produced_len > 0;
+            if made_progress {
+                self.frame_complete = hint == 0;
+            }
+            // Stop once all bytes in `chunk` are consumed and either libzstd
+            // finished the frame (`hint == 0`) or did not fill `step_buf`.
+            // Avoiding an extra empty-input call after `hint == 0` prevents
+            // libzstd from resetting to the next frame header and returning a
+            // nonzero hint that would falsely mark a complete 16 KiB-aligned
+            // frame as truncated.
+            if !made_progress
+                || (in_buf.pos() >= chunk.len()
+                    && (hint == 0 || produced_len < ZSTD_STEP_BUF_BYTES))
+            {
                 break;
             }
         }
@@ -401,7 +412,9 @@ impl ZstdStreamDecoder {
                 self.decoded_out = next;
                 out.extend_from_slice(out_buf.as_slice());
             }
-            self.frame_complete = hint == 0;
+            if produced_len > 0 || hint == 0 {
+                self.frame_complete = hint == 0;
+            }
             if produced_len == 0 {
                 break;
             }
@@ -870,6 +883,40 @@ mod tests {
             dec.finish(&mut out)
                 .unwrap_or_else(|e| panic!("empty body for {enc:?} must finish cleanly: {e}"));
             assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn zstd_exact_16kib_multiples_decode_without_false_truncation() {
+        let budget = Arc::new(DecoderBudget::default());
+        for size in [16 * 1024usize, 32 * 1024, 64 * 1024, 128 * 1024] {
+            // Non-repetitive byte pattern so expansion ratio stays well below cap.
+            let payload: Vec<u8> = (0..size)
+                .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xff) as u8)
+                .collect();
+            let compressed = zstd::stream::encode_all(payload.as_slice(), 3).unwrap();
+
+            // 1. Single-push decode.
+            let mut dec =
+                ResponseDecoder::new(ContentEncoding::Zstd, &budget, DecodeCaps::default())
+                    .unwrap();
+            let mut out = Vec::new();
+            dec.push(&compressed, &mut out).unwrap();
+            dec.finish(&mut out)
+                .unwrap_or_else(|e| panic!("single push failed for {size} bytes: {e}"));
+            assert_eq!(out, payload);
+
+            // 2. Multi-chunk push decode (1 KiB compressed chunks).
+            let mut dec2 =
+                ResponseDecoder::new(ContentEncoding::Zstd, &budget, DecodeCaps::default())
+                    .unwrap();
+            let mut out2 = Vec::new();
+            for ch in compressed.chunks(1024) {
+                dec2.push(ch, &mut out2).unwrap();
+            }
+            dec2.finish(&mut out2)
+                .unwrap_or_else(|e| panic!("chunked push failed for {size} bytes: {e}"));
+            assert_eq!(out2, payload);
         }
     }
 }

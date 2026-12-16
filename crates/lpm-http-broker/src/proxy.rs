@@ -52,8 +52,9 @@ use crate::decode::{
 use crate::matching::{
     ActiveHttpBinding, BROKER_PORT_BLOCK_END, BROKER_PORT_BLOCK_START, RequestRejection,
     StandinScanner, binding_matches_host, body_has_form_method_override,
-    inspect_and_substitute_request, normalize_host, validate_chained_proxy_target,
-    validate_connect_target, validate_resolved_chained_proxy_addr, validate_resolved_connect_addr,
+    content_type_may_carry_method_override, inspect_and_substitute_request, normalize_host,
+    validate_chained_proxy_target, validate_connect_target, validate_resolved_chained_proxy_addr,
+    validate_resolved_connect_addr,
 };
 use crate::placeholder::{InjectedForms, PlaceholderError, generate_placeholder};
 use crate::scrub::{JsonRedactError, ResponseScrubber, StreamScrubber, redact_json_fields};
@@ -67,9 +68,13 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_CONNECTIONS: usize = 512;
 const DEFAULT_MAX_DECRYPTED_CONNECTIONS: usize = 256;
-const MAX_JSON_REDACT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_JSON_REDACT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_JSON_REDACTIONS: usize = 16;
+const JSON_REDACT_BYTE_UNIT: usize = 64 * 1024;
+const JSON_REDACT_TOTAL_BYTE_UNITS: usize = (8 * 1024 * 1024) / JSON_REDACT_BYTE_UNIT;
 const JSON_REDACT_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+const JSON_REDACT_BLOCKING_THRESHOLD: usize = 128 * 1024;
+const MAX_STREAM_REDACT_LINE_BYTES: usize = 256 * 1024;
 const MIN_SUPPLIED_STANDIN_LEN: usize = 16;
 const MAX_INSPECT_REQ_BODY_BYTES: usize = 256 * 1024;
 const MAX_DYNAMIC_SCRUB_FORMS: usize = 128;
@@ -404,6 +409,7 @@ struct ServerShared {
     conn_semaphore: Arc<Semaphore>,
     decrypted_semaphore: Arc<Semaphore>,
     json_redact_semaphore: Arc<Semaphore>,
+    json_redact_byte_budget: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -452,6 +458,7 @@ impl HttpBrokerServer {
             conn_semaphore: Arc::new(Semaphore::new(config.max_connections.max(1))),
             decrypted_semaphore: Arc::new(Semaphore::new(config.max_decrypted_connections.max(1))),
             json_redact_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_JSON_REDACTIONS)),
+            json_redact_byte_budget: Arc::new(Semaphore::new(JSON_REDACT_TOTAL_BYTE_UNITS)),
             config,
             sessions: RwLock::new(HashMap::new()),
             shutdown_tx,
@@ -597,32 +604,6 @@ fn add_session_impl(
             });
         }
 
-        let standin = match grant.standin {
-            Some(s) => {
-                let s_bytes = s.as_bytes();
-                let real_bytes = grant.real_secret.as_slice();
-                let contains_or_contained = (!real_bytes.is_empty()
-                    && s_bytes.len() >= real_bytes.len()
-                    && s_bytes.windows(real_bytes.len()).any(|w| w == real_bytes))
-                    || (!s_bytes.is_empty()
-                        && real_bytes.len() >= s_bytes.len()
-                        && real_bytes.windows(s_bytes.len()).any(|w| w == s_bytes));
-                if s.len() < MIN_SUPPLIED_STANDIN_LEN
-                    || s_bytes == real_bytes
-                    || contains_or_contained
-                    || s_bytes.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0)
-                {
-                    return Err(HttpBrokerError::InvalidBinding {
-                        env_key: grant.env_key,
-                        reason: "supplied stand-in must be at least 16 bytes, contain no control bytes, and not overlap with the real secret"
-                            .to_owned(),
-                    });
-                }
-                s
-            }
-            None => generate_placeholder(&grant.binding.placeholder, &grant.real_secret)?,
-        };
-
         let basic_users: Vec<String> = grant
             .binding
             .placements
@@ -639,6 +620,34 @@ fn add_session_impl(
             .any(|p| matches!(p, HttpPlacement::BasicUsername {}));
 
         let forms = InjectedForms::from_secret(&grant.real_secret, &basic_users, has_basic_user);
+
+        let standin = match grant.standin {
+            Some(s) => {
+                let s_bytes = s.as_bytes();
+                let overlaps_any_form = forms.forms().iter().any(|form| {
+                    let f = form.as_slice();
+                    (!f.is_empty()
+                        && s_bytes.len() >= f.len()
+                        && s_bytes.windows(f.len()).any(|w| w == f))
+                        || (!s_bytes.is_empty()
+                            && f.len() >= s_bytes.len()
+                            && f.windows(s_bytes.len()).any(|w| w == s_bytes))
+                });
+                if s.len() < MIN_SUPPLIED_STANDIN_LEN
+                    || overlaps_any_form
+                    || s_bytes.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0)
+                {
+                    return Err(HttpBrokerError::InvalidBinding {
+                        env_key: grant.env_key,
+                        reason: "supplied stand-in must be at least 16 bytes, contain no control bytes, and not overlap with any encoded form of the real secret"
+                            .to_owned(),
+                    });
+                }
+                s
+            }
+            None => generate_placeholder(&grant.binding.placeholder, &grant.real_secret)?,
+        };
+
         all_scrub_forms.extend(forms.forms().iter().cloned());
 
         let (cfg_h2, cfg_h1) = match &grant.binding.upstream_trust {
@@ -715,7 +724,14 @@ fn add_session_impl(
         }
     }
 
-    let standin_scanner = Arc::new(StandinScanner::new(&active_bindings));
+    let standin_scanner = Arc::new(StandinScanner::new(&active_bindings).map_err(|reason| {
+        HttpBrokerError::InvalidBinding {
+            env_key: active_bindings
+                .first()
+                .map_or_else(String::new, |b| b.env_key.clone()),
+            reason,
+        }
+    })?);
 
     let ca = match spec.ca_material {
         Some(mat) => {
@@ -1370,6 +1386,15 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Optional streaming `_method` override check for large authenticated form or
+/// multipart uploads exceeding the 256 KiB pre-buffered prefix.
+#[derive(Clone, Copy)]
+enum StreamMethodOverrideMode {
+    None,
+    FormUrlEncoded,
+    Multipart,
+}
+
 /// Request body forwarded to upstream after pre-checking the first 256 KiB for
 /// stand-in leakage and streaming any remaining bytes through a chunk scanner.
 enum UpstreamReqBody {
@@ -1383,6 +1408,7 @@ enum UpstreamReqBody {
         scanner: Arc<StandinScanner>,
         bindings: Arc<Vec<ActiveHttpBinding>>,
         connect_host: String,
+        method_override_mode: StreamMethodOverrideMode,
         rejection: Arc<Mutex<Option<RequestRejection>>>,
         ctx: Arc<BoundConnectionContext>,
     },
@@ -1410,6 +1436,7 @@ impl Body for UpstreamReqBody {
                 scanner,
                 bindings,
                 connect_host,
+                method_override_mode,
                 rejection,
                 ctx,
             } => {
@@ -1427,8 +1454,34 @@ impl Body for UpstreamReqBody {
                         if let Some(data) = frame.data_ref()
                             && !data.is_empty()
                         {
-                            let max_len = scanner.max_standin_len();
-                            let overlap = max_len.saturating_sub(1);
+                            let min_override_overlap = match *method_override_mode {
+                                StreamMethodOverrideMode::None => 0,
+                                StreamMethodOverrideMode::FormUrlEncoded
+                                | StreamMethodOverrideMode::Multipart => 32,
+                            };
+                            let overlap = scanner
+                                .max_standin_len()
+                                .saturating_sub(1)
+                                .max(min_override_overlap);
+                            let check_override = |buf: &[u8]| -> Option<RequestRejection> {
+                                let ct = match *method_override_mode {
+                                    StreamMethodOverrideMode::None => return None,
+                                    StreamMethodOverrideMode::FormUrlEncoded => {
+                                        Some("application/x-www-form-urlencoded")
+                                    }
+                                    StreamMethodOverrideMode::Multipart => {
+                                        Some("multipart/form-data")
+                                    }
+                                };
+                                body_has_form_method_override(ct, buf).then(|| {
+                                    RequestRejection::new(
+                                        StatusCode::BAD_REQUEST,
+                                        "credential_method_override_refused",
+                                        "_method form parameter is refused on authenticated requests",
+                                        None,
+                                    )
+                                })
+                            };
                             if !tail.is_empty() && overlap > 0 {
                                 seam_buf.clear();
                                 seam_buf.extend_from_slice(tail);
@@ -1444,8 +1497,24 @@ impl Body for UpstreamReqBody {
                                         code,
                                     ))));
                                 }
+                                if let Some(rej) = check_override(seam_buf) {
+                                    let code = rej.code;
+                                    *rejection.lock() = Some(rej);
+                                    return Poll::Ready(Some(Err(io::Error::new(
+                                        io::ErrorKind::PermissionDenied,
+                                        code,
+                                    ))));
+                                }
                             }
                             if let Err(rej) = scanner.check_bytes(data, connect_host, bindings) {
+                                let code = rej.code;
+                                *rejection.lock() = Some(rej);
+                                return Poll::Ready(Some(Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    code,
+                                ))));
+                            }
+                            if let Some(rej) = check_override(data) {
                                 let code = rej.code;
                                 *rejection.lock() = Some(rej);
                                 return Poll::Ready(Some(Err(io::Error::new(
@@ -1507,21 +1576,229 @@ fn json_error_response(status: StatusCode, code: &str, message: &str) -> Respons
         .expect("valid error response")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedactionMode {
+    /// Parse and re-serialize a single JSON document (fail closed on JSONP,
+    /// text/plain, HTML, XML, NDJSON-as-JSON, or missing Content-Type).
+    SingleJsonDocument,
+    /// Stream NDJSON / JSONL line by line, redacting each non-empty line fail-closed.
+    StreamingNdjson,
+    /// Stream SSE (`text/event-stream`), redacting JSON `data:` lines fail-closed.
+    StreamingSse,
+    /// True binary media types (audio, image, video, font, octet-stream, pdf, zip,
+    /// gzip, wasm): stream through the decoder + byte scrubber.
+    BinaryByteScrub,
+}
+
+fn classify_redaction_mode(headers: &HeaderMap) -> RedactionMode {
+    let Some(raw_ct) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return RedactionMode::SingleJsonDocument;
+    };
+    let mt = raw_ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mt == "text/event-stream" {
+        return RedactionMode::StreamingSse;
+    }
+    if matches!(
+        mt.as_str(),
+        "application/x-ndjson" | "application/ndjson" | "application/jsonl"
+    ) {
+        return RedactionMode::StreamingNdjson;
+    }
+    if mt.starts_with("image/")
+        || mt.starts_with("audio/")
+        || mt.starts_with("video/")
+        || mt.starts_with("font/")
+        || matches!(
+            mt.as_str(),
+            "application/octet-stream"
+                | "application/pdf"
+                | "application/zip"
+                | "application/gzip"
+                | "application/wasm"
+        )
+    {
+        return RedactionMode::BinaryByteScrub;
+    }
+    RedactionMode::SingleJsonDocument
+}
+
+#[derive(Clone, Copy)]
+enum StreamLineMode {
+    Ndjson,
+    Sse,
+}
+
+/// Fail-closed line-by-line JSON field redactor for streaming NDJSON and SSE
+/// responses on redaction-required hosts.
+struct StreamLineRedactor {
+    mode: StreamLineMode,
+    redact_fields: Arc<Vec<String>>,
+    pending: Vec<u8>,
+}
+
+impl StreamLineRedactor {
+    fn new(mode: StreamLineMode, redact_fields: Arc<Vec<String>>) -> Self {
+        Self {
+            mode,
+            redact_fields,
+            pending: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> Result<(), io::Error> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let mut rest = chunk;
+        while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+            let segment = &rest[..=nl];
+            if self.pending.len().saturating_add(segment.len()) > MAX_STREAM_REDACT_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "streaming JSON redaction line exceeded 256 KiB cap",
+                ));
+            }
+            if self.pending.is_empty() {
+                self.process_line(segment, true, out)?;
+            } else {
+                self.pending.extend_from_slice(segment);
+                let line = std::mem::take(&mut self.pending);
+                self.process_line(&line, true, out)?;
+            }
+            rest = &rest[nl + 1..];
+        }
+        if !rest.is_empty() {
+            if self.pending.len().saturating_add(rest.len()) > MAX_STREAM_REDACT_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "streaming JSON redaction line exceeded 256 KiB cap",
+                ));
+            }
+            self.pending.extend_from_slice(rest);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), io::Error> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let line = std::mem::take(&mut self.pending);
+        self.process_line(&line, false, out)
+    }
+
+    fn process_line(
+        &self,
+        raw_line: &[u8],
+        had_newline: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<(), io::Error> {
+        let (content, ending): (&[u8], &[u8]) = if had_newline {
+            if let Some(stripped) = raw_line.strip_suffix(b"\r\n") {
+                (stripped, b"\r\n")
+            } else if let Some(stripped) = raw_line.strip_suffix(b"\n") {
+                (stripped, b"\n")
+            } else {
+                (raw_line, b"")
+            }
+        } else {
+            (raw_line, b"")
+        };
+
+        match self.mode {
+            StreamLineMode::Ndjson => {
+                let trimmed = trim_ws(content);
+                if trimmed.is_empty() {
+                    out.extend_from_slice(raw_line);
+                    return Ok(());
+                }
+                match redact_json_fields(trimmed, &self.redact_fields) {
+                    Ok(Some(redacted)) => {
+                        out.extend_from_slice(&redacted);
+                        out.extend_from_slice(ending);
+                        Ok(())
+                    }
+                    Ok(None) => {
+                        out.extend_from_slice(raw_line);
+                        Ok(())
+                    }
+                    Err(_) => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "NDJSON line could not be parsed for mandatory field redaction",
+                    )),
+                }
+            }
+            StreamLineMode::Sse => {
+                if let Some(payload) = content.strip_prefix(b"data:") {
+                    let trimmed = trim_ws(payload);
+                    if trimmed != b"[DONE]"
+                        && (trimmed.starts_with(b"{") || trimmed.starts_with(b"["))
+                    {
+                        return match redact_json_fields(trimmed, &self.redact_fields) {
+                            Ok(Some(redacted)) => {
+                                out.extend_from_slice(b"data: ");
+                                out.extend_from_slice(&redacted);
+                                out.extend_from_slice(ending);
+                                Ok(())
+                            }
+                            Ok(None) => {
+                                out.extend_from_slice(raw_line);
+                                Ok(())
+                            }
+                            Err(_) => Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "SSE JSON data line could not be parsed for mandatory field redaction",
+                            )),
+                        };
+                    }
+                }
+                out.extend_from_slice(raw_line);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn trim_ws(mut b: &[u8]) -> &[u8] {
+    while let Some((&f, rest)) = b.split_first() {
+        if f.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&l, rest)) = b.split_last() {
+        if l.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    b
+}
+
 /// Inline streaming `http_body::Body` wrapper performing decoding, prefiltered
-/// scrubbing (zero-copy on clean identity chunks), trailer scrubbing, H1 sender
-/// return on EOF, in-flight accounting, and session logging without spawning a
-/// per-response task or `mpsc` channel.
+/// scrubbing (zero-copy on clean identity chunks), optional streaming line
+/// redaction (NDJSON/SSE), trailer scrubbing, H1 sender return on EOF, in-flight
+/// accounting, and session logging without spawning a per-response task.
 struct ScrubbedResponseBody {
     initial_frames: VecDeque<Frame<Bytes>>,
     up_body: Option<Incoming>,
     decoder: Option<ResponseDecoder>,
     stream_scrubber: StreamScrubber,
+    line_redactor: Option<StreamLineRedactor>,
     scrubber: Arc<ResponseScrubber>,
     deferred_trailers: Option<HeaderMap>,
     decode_buf: Vec<u8>,
     total_bytes: u64,
     finished: bool,
     log_ctx: Option<ResponseLogCtx>,
+    stream_rejection: Option<Arc<Mutex<Option<RequestRejection>>>>,
     _in_flight: InFlightGuard,
     return_h1: Option<(
         Arc<BoundConnectionContext>,
@@ -1541,7 +1818,23 @@ struct ResponseLogCtx {
 }
 
 impl ScrubbedResponseBody {
+    fn check_stream_rejection(&mut self) -> Option<RequestRejection> {
+        let rej = self
+            .stream_rejection
+            .as_ref()
+            .and_then(|slot| slot.lock().take())?;
+        if let Some(ref mut info) = self.log_ctx {
+            info.outcome = rejection_to_outcome(&rej);
+            info.status = rej.status.as_u16();
+            if rej.binding_key.is_some() {
+                info.binding_key = rej.binding_key.clone();
+            }
+        }
+        Some(rej)
+    }
+
     fn emit_log(&mut self) {
+        let _ = self.check_stream_rejection();
         if let Some(info) = self.log_ctx.take() {
             info.ctx.session.log.record_request(
                 info.binding_key,
@@ -1594,6 +1887,18 @@ impl Body for ScrubbedResponseBody {
             ))));
         }
 
+        if let Some(rej) = this.check_stream_rejection() {
+            this.finished = true;
+            this.up_body = None;
+            this.decoder = None;
+            this.return_h1 = None;
+            this.emit_log();
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                rej.code,
+            ))));
+        }
+
         if let Some(frame) = this.initial_frames.pop_front() {
             if let Some(d) = frame.data_ref() {
                 this.total_bytes = this.total_bytes.saturating_add(d.len() as u64);
@@ -1634,35 +1939,56 @@ impl Body for ScrubbedResponseBody {
                                 .decoder
                                 .as_ref()
                                 .is_none_or(ResponseDecoder::is_identity);
-                            if is_identity {
-                                if let Some(out_bytes) = this.stream_scrubber.push_bytes(data) {
-                                    this.total_bytes =
-                                        this.total_bytes.saturating_add(out_bytes.len() as u64);
-                                    return Poll::Ready(Some(Ok(Frame::data(out_bytes))));
-                                }
-                                continue;
-                            }
-                            this.decode_buf.clear();
-                            if let Some(ref mut dec) = this.decoder
-                                && let Err(e) = dec.push(&data, &mut this.decode_buf)
-                            {
-                                this.finished = true;
-                                this.up_body = None;
-                                this.decoder = None;
-                                this.return_h1 = None;
-                                this.emit_log();
-                                return Poll::Ready(Some(Err(io::Error::other(e.to_string()))));
-                            }
-                            if !this.decode_buf.is_empty() {
-                                let decoded_bytes =
-                                    Bytes::from(std::mem::take(&mut this.decode_buf));
-                                if let Some(out_bytes) =
-                                    this.stream_scrubber.push_bytes(decoded_bytes)
+                            let scrubbed_opt = if is_identity {
+                                this.stream_scrubber.push_bytes(data)
+                            } else {
+                                this.decode_buf.clear();
+                                if let Some(ref mut dec) = this.decoder
+                                    && let Err(e) = dec.push(&data, &mut this.decode_buf)
                                 {
-                                    this.total_bytes =
-                                        this.total_bytes.saturating_add(out_bytes.len() as u64);
-                                    return Poll::Ready(Some(Ok(Frame::data(out_bytes))));
+                                    this.finished = true;
+                                    this.up_body = None;
+                                    this.decoder = None;
+                                    this.return_h1 = None;
+                                    this.emit_log();
+                                    return Poll::Ready(Some(Err(io::Error::other(e.to_string()))));
                                 }
+                                if !this.decode_buf.is_empty() {
+                                    let decoded_bytes =
+                                        Bytes::from(std::mem::take(&mut this.decode_buf));
+                                    this.stream_scrubber.push_bytes(decoded_bytes)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(scrubbed_bytes) = scrubbed_opt {
+                                if let Some(ref mut lr) = this.line_redactor {
+                                    let mut redacted_out = Vec::with_capacity(scrubbed_bytes.len());
+                                    if let Err(e) = lr.push(&scrubbed_bytes, &mut redacted_out) {
+                                        this.finished = true;
+                                        this.up_body = None;
+                                        this.decoder = None;
+                                        this.return_h1 = None;
+                                        if let Some(ref mut info) = this.log_ctx {
+                                            info.outcome = SessionOutcome::DecodeRefused;
+                                            info.status = 502;
+                                        }
+                                        this.emit_log();
+                                        return Poll::Ready(Some(Err(e)));
+                                    }
+                                    if !redacted_out.is_empty() {
+                                        this.total_bytes = this
+                                            .total_bytes
+                                            .saturating_add(redacted_out.len() as u64);
+                                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(
+                                            redacted_out,
+                                        )))));
+                                    }
+                                    continue;
+                                }
+                                this.total_bytes =
+                                    this.total_bytes.saturating_add(scrubbed_bytes.len() as u64);
+                                return Poll::Ready(Some(Ok(Frame::data(scrubbed_bytes))));
                             }
                             continue;
                         }
@@ -1685,7 +2011,8 @@ impl Body for ScrubbedResponseBody {
             }
         }
 
-        // Flush remaining decoder tail and scrubber holdback before emitting trailers.
+        // Flush remaining decoder tail, scrubber holdback, and optional line redactor
+        // before emitting trailers.
         this.decode_buf.clear();
         if let Some(dec) = this.decoder.take()
             && let Err(e) = dec.finish(&mut this.decode_buf)
@@ -1693,13 +2020,38 @@ impl Body for ScrubbedResponseBody {
             this.emit_log();
             return Poll::Ready(Some(Err(io::Error::other(e.to_string()))));
         }
-        let final_bytes = if !this.decode_buf.is_empty() {
+        let scrubbed_final = if !this.decode_buf.is_empty() {
             let mut out = Vec::with_capacity(this.decode_buf.len());
             this.stream_scrubber.push(&this.decode_buf, &mut out);
             this.stream_scrubber.finish(&mut out);
             (!out.is_empty()).then(|| Bytes::from(out))
         } else {
             this.stream_scrubber.finish_bytes()
+        };
+
+        let final_bytes = if let Some(ref mut lr) = this.line_redactor {
+            let mut out = Vec::new();
+            if let Some(bytes) = scrubbed_final
+                && let Err(e) = lr.push(&bytes, &mut out)
+            {
+                if let Some(ref mut info) = this.log_ctx {
+                    info.outcome = SessionOutcome::DecodeRefused;
+                    info.status = 502;
+                }
+                this.emit_log();
+                return Poll::Ready(Some(Err(e)));
+            }
+            if let Err(e) = lr.finish(&mut out) {
+                if let Some(ref mut info) = this.log_ctx {
+                    info.outcome = SessionOutcome::DecodeRefused;
+                    info.status = 502;
+                }
+                this.emit_log();
+                return Poll::Ready(Some(Err(e)));
+            }
+            (!out.is_empty()).then(|| Bytes::from(out))
+        } else {
+            scrubbed_final
         };
 
         if let Some(bytes) = final_bytes {
@@ -1765,6 +2117,27 @@ async fn handle_bound_http_request(
     let primary_binding_key = sub_outcome.substituted_keys.first().cloned();
 
     if is_ws_upgrade {
+        if ctx
+            .session
+            .redact_fields_for_host(&ctx.connect_host)
+            .is_some()
+        {
+            ctx.session.log.record_request(
+                primary_binding_key,
+                &ctx.connect_host,
+                "GET",
+                &sub_outcome.canonical_path,
+                Some(403),
+                0,
+                started.elapsed().as_millis() as u64,
+                SessionOutcome::PathMismatch,
+            );
+            return Ok(json_error_response(
+                StatusCode::FORBIDDEN,
+                "websocket_not_allowed_on_redacted_host",
+                "WebSocket upgrades are refused on hosts requiring response field redaction",
+            ));
+        }
         let has_nonzero_cl = parts
             .headers
             .get_all(CONTENT_LENGTH)
@@ -1826,19 +2199,16 @@ async fn handle_bound_http_request(
     // Inspect request body BEFORE registering dynamic Basic scrub forms or
     // recording binding usage so rejected requests leave zero session side effects.
     let mut revoke_rx = ctx.session.revoke_tx.subscribe();
-    let stream_rejection: Arc<Mutex<Option<RequestRejection>>> = Arc::new(Mutex::new(None));
     let req_content_type = parts
         .headers
         .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
-    let up_body_req = match prepare_inspected_request_body(
+        .and_then(|v| v.to_str().ok());
+    let (up_body_req, stream_rejection) = match prepare_inspected_request_body(
         &method,
-        req_content_type.as_deref(),
+        req_content_type,
         !sub_outcome.substituted_keys.is_empty(),
         body,
         &ctx,
-        Arc::clone(&stream_rejection),
         &mut revoke_rx,
     )
     .await
@@ -1916,7 +2286,7 @@ async fn handle_bound_http_request(
             .await
         {
             Ok(v) => {
-                if let Some(rej) = stream_rejection.lock().take() {
+                if let Some(rej) = stream_rejection.as_ref().and_then(|s| s.lock().take()) {
                     let outcome = rejection_to_outcome(&rej);
                     ctx.session.log.record_request(
                         rej.binding_key.clone().or(primary_binding_key),
@@ -1933,7 +2303,7 @@ async fn handle_bound_http_request(
                 v
             }
             Err((code, msg)) => {
-                if let Some(rej) = stream_rejection.lock().take() {
+                if let Some(rej) = stream_rejection.as_ref().and_then(|s| s.lock().take()) {
                     let outcome = rejection_to_outcome(&rej);
                     ctx.session.log.record_request(
                         rej.binding_key.clone().or(primary_binding_key),
@@ -2029,11 +2399,15 @@ async fn handle_bound_http_request(
     };
 
     let redact_fields = ctx.session.redact_fields_for_host(&ctx.connect_host);
+    let redaction_mode = redact_fields
+        .as_ref()
+        .map(|_| classify_redaction_mode(&resp_headers));
 
-    // Fail-closed, concurrency-bounded, incrementally capped JSON field redaction path.
-    // Runs unconditionally on redaction-required hosts regardless of Content-Type so
-    // JSONP / text/plain / mislabeled payloads can never bypass mandatory redaction.
-    if let Some(ref redact_list) = redact_fields {
+    // Fail-closed, slot- and byte-budget-bounded JSON document redaction path for
+    // JSON, JSONP, text, XML, or untyped responses on redaction-required hosts.
+    if let Some(ref redact_list) = redact_fields
+        && redaction_mode == Some(RedactionMode::SingleJsonDocument)
+    {
         let json_permit_res =
             match Arc::clone(&ctx.shared.json_redact_semaphore).try_acquire_owned() {
                 Ok(p) => Ok(p),
@@ -2074,6 +2448,49 @@ async fn handle_bound_http_request(
                 "concurrent JSON redaction budget exhausted",
             ));
         };
+        let initial_byte_permit =
+            match Arc::clone(&ctx.shared.json_redact_byte_budget).try_acquire_owned() {
+                Ok(p) => Ok(p),
+                Err(_) => {
+                    let sem = Arc::clone(&ctx.shared.json_redact_byte_budget);
+                    tokio::select! {
+                        biased;
+                        _ = wait_revoked(&mut revoke_rx) => {
+                            return Ok(json_error_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "session_revoked",
+                                "broker session revoked",
+                            ));
+                        }
+                        res = timeout(JSON_REDACT_WAIT_TIMEOUT, sem.acquire_owned()) => {
+                            match res {
+                                Ok(Ok(p)) => Ok(p),
+                                _ => Err(()),
+                            }
+                        }
+                    }
+                }
+            };
+        let Ok(first_unit) = initial_byte_permit else {
+            ctx.session.log.record_request(
+                primary_binding_key,
+                &ctx.connect_host,
+                method.as_str(),
+                &sub_outcome.canonical_path,
+                Some(502),
+                0,
+                started.elapsed().as_millis() as u64,
+                SessionOutcome::DecodeRefused,
+            );
+            return Ok(json_error_response(
+                StatusCode::BAD_GATEWAY,
+                "json_redaction_budget_exhausted",
+                "JSON redaction memory budget exhausted",
+            ));
+        };
+        let mut held_byte_permits = vec![first_unit];
+        let mut reserved_units: usize = 1;
+
         let json_caps = DecodeCaps {
             max_decoded_bytes: MAX_JSON_REDACT_BYTES as u64,
             max_expansion_ratio: ctx.shared.config.decode_caps.max_expansion_ratio,
@@ -2102,6 +2519,7 @@ async fn handle_bound_http_request(
 
         let mut decoded_all = Vec::new();
         let mut trailers_opt: Option<HeaderMap> = None;
+        let idle_timeout = ctx.shared.config.idle_timeout;
         loop {
             let next_frame = tokio::select! {
                 biased;
@@ -2112,12 +2530,52 @@ async fn handle_bound_http_request(
                         "broker session revoked",
                     ));
                 }
-                f = up_body.frame() => f,
+                res = timeout(idle_timeout, up_body.frame()) => match res {
+                    Ok(f) => f,
+                    Err(_) => {
+                        ctx.session.log.record_request(
+                            primary_binding_key,
+                            &ctx.connect_host,
+                            method.as_str(),
+                            &sub_outcome.canonical_path,
+                            Some(502),
+                            0,
+                            started.elapsed().as_millis() as u64,
+                            SessionOutcome::UpstreamError,
+                        );
+                        return Ok(json_error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "upstream_body_timeout",
+                            "upstream stalled while buffering response for JSON redaction",
+                        ));
+                    }
+                },
             };
             match next_frame {
                 Some(Ok(frame)) => {
                     *ctx.last_activity.lock() = Instant::now();
                     if let Some(data) = frame.data_ref() {
+                        // Pre-check Identity chunks before extending `decoded_all` to avoid
+                        // `Vec` doubling overshoot right before returning 502.
+                        if encoding == ContentEncoding::Identity
+                            && decoded_all.len().saturating_add(data.len()) > MAX_JSON_REDACT_BYTES
+                        {
+                            ctx.session.log.record_request(
+                                primary_binding_key,
+                                &ctx.connect_host,
+                                method.as_str(),
+                                &sub_outcome.canonical_path,
+                                Some(502),
+                                0,
+                                started.elapsed().as_millis() as u64,
+                                SessionOutcome::DecodeRefused,
+                            );
+                            return Ok(json_error_response(
+                                StatusCode::BAD_GATEWAY,
+                                "response_too_large_for_redaction",
+                                "JSON response exceeded redaction size cap",
+                            ));
+                        }
                         if let Err(e) = decoder.push(data, &mut decoded_all) {
                             ctx.session.log.record_request(
                                 primary_binding_key,
@@ -2151,6 +2609,36 @@ async fn handle_bound_http_request(
                                 "response_too_large_for_redaction",
                                 "JSON response exceeded redaction size cap",
                             ));
+                        }
+                        let needed_units = decoded_all.len().div_ceil(JSON_REDACT_BYTE_UNIT).max(1);
+                        if needed_units > reserved_units {
+                            let extra =
+                                u32::try_from(needed_units - reserved_units).unwrap_or(u32::MAX);
+                            match Arc::clone(&ctx.shared.json_redact_byte_budget)
+                                .try_acquire_many_owned(extra)
+                            {
+                                Ok(p) => {
+                                    held_byte_permits.push(p);
+                                    reserved_units = needed_units;
+                                }
+                                Err(_) => {
+                                    ctx.session.log.record_request(
+                                        primary_binding_key,
+                                        &ctx.connect_host,
+                                        method.as_str(),
+                                        &sub_outcome.canonical_path,
+                                        Some(502),
+                                        0,
+                                        started.elapsed().as_millis() as u64,
+                                        SessionOutcome::DecodeRefused,
+                                    );
+                                    return Ok(json_error_response(
+                                        StatusCode::BAD_GATEWAY,
+                                        "json_redaction_budget_exhausted",
+                                        "JSON redaction memory budget exhausted",
+                                    ));
+                                }
+                            }
                         }
                     } else if let Ok(mut tr) = frame.into_trailers() {
                         scrubber.scrub_headers(&mut tr);
@@ -2194,6 +2682,23 @@ async fn handle_bound_http_request(
                 &e.to_string(),
             ));
         }
+        if decoded_all.len() > MAX_JSON_REDACT_BYTES {
+            ctx.session.log.record_request(
+                primary_binding_key,
+                &ctx.connect_host,
+                method.as_str(),
+                &sub_outcome.canonical_path,
+                Some(502),
+                0,
+                started.elapsed().as_millis() as u64,
+                SessionOutcome::DecodeRefused,
+            );
+            return Ok(json_error_response(
+                StatusCode::BAD_GATEWAY,
+                "response_too_large_for_redaction",
+                "JSON response exceeded redaction size cap",
+            ));
+        }
         if let Some(sender) = return_h1
             && !sender.is_closed()
         {
@@ -2209,12 +2714,23 @@ async fn handle_bound_http_request(
             }
         };
 
-        let final_bytes = match redact_json_fields(&scrubbed_buf, redact_list) {
-            Ok(Some(redacted)) => {
-                drop(scrubbed_buf);
-                redacted
-            }
-            Ok(None) => scrubbed_buf,
+        let redact_res = if scrubbed_buf.len() >= JSON_REDACT_BLOCKING_THRESHOLD {
+            let fields = Arc::clone(redact_list);
+            tokio::task::spawn_blocking(move || {
+                let res = redact_json_fields(&scrubbed_buf, &fields);
+                (scrubbed_buf, res)
+            })
+            .await
+            .map_or(Err(JsonRedactError::SerializeFailed), |(orig, res)| {
+                res.map(|opt| opt.unwrap_or(orig))
+            })
+        } else {
+            redact_json_fields(&scrubbed_buf, redact_list).map(|opt| opt.unwrap_or(scrubbed_buf))
+        };
+        drop(held_byte_permits);
+
+        let final_bytes = match redact_res {
+            Ok(bytes) => bytes,
             Err(JsonRedactError::InvalidJson | JsonRedactError::SerializeFailed) => {
                 // Fail closed when a redaction-required JSON response cannot be parsed.
                 ctx.session.log.record_request(
@@ -2248,6 +2764,7 @@ async fn handle_bound_http_request(
             up_body: None,
             decoder: None,
             stream_scrubber: scrubber.stream(),
+            line_redactor: None,
             scrubber,
             deferred_trailers: trailers_opt,
             decode_buf: Vec::new(),
@@ -2262,6 +2779,7 @@ async fn handle_bound_http_request(
                 started,
                 outcome,
             }),
+            stream_rejection,
             _in_flight: in_flight,
             return_h1: None,
             revoke_rx,
@@ -2273,6 +2791,16 @@ async fn handle_bound_http_request(
         *resp.headers_mut() = resp_headers;
         return Ok(resp);
     }
+
+    let mut line_redactor = match (redact_fields, redaction_mode) {
+        (Some(fields), Some(RedactionMode::StreamingNdjson)) => {
+            Some(StreamLineRedactor::new(StreamLineMode::Ndjson, fields))
+        }
+        (Some(fields), Some(RedactionMode::StreamingSse)) => {
+            Some(StreamLineRedactor::new(StreamLineMode::Sse, fields))
+        }
+        _ => None,
+    };
 
     let mut decoder = match ResponseDecoder::new(
         encoding,
@@ -2348,7 +2876,33 @@ async fn handle_bound_http_request(
                             let mut scrubbed_out = Vec::with_capacity(decoded_first.len());
                             stream_scrubber.push(&decoded_first, &mut scrubbed_out);
                             if !scrubbed_out.is_empty() {
-                                initial_frames.push_back(Frame::data(Bytes::from(scrubbed_out)));
+                                if let Some(ref mut lr) = line_redactor {
+                                    let mut redacted_out = Vec::with_capacity(scrubbed_out.len());
+                                    if let Err(e) = lr.push(&scrubbed_out, &mut redacted_out) {
+                                        ctx.session.log.record_request(
+                                            primary_binding_key,
+                                            &ctx.connect_host,
+                                            method.as_str(),
+                                            &sub_outcome.canonical_path,
+                                            Some(502),
+                                            0,
+                                            started.elapsed().as_millis() as u64,
+                                            SessionOutcome::DecodeRefused,
+                                        );
+                                        return Ok(json_error_response(
+                                            StatusCode::BAD_GATEWAY,
+                                            "response_redaction_failed",
+                                            &e.to_string(),
+                                        ));
+                                    }
+                                    if !redacted_out.is_empty() {
+                                        initial_frames
+                                            .push_back(Frame::data(Bytes::from(redacted_out)));
+                                    }
+                                } else {
+                                    initial_frames
+                                        .push_back(Frame::data(Bytes::from(scrubbed_out)));
+                                }
                             }
                             break;
                         }
@@ -2394,7 +2948,48 @@ async fn handle_bound_http_request(
                 stream_scrubber.push(&tail_decoded, &mut scrubbed_out);
             }
             stream_scrubber.finish(&mut scrubbed_out);
-            if !scrubbed_out.is_empty() {
+            if let Some(ref mut lr) = line_redactor {
+                let mut redacted_out = Vec::new();
+                if !scrubbed_out.is_empty()
+                    && let Err(e) = lr.push(&scrubbed_out, &mut redacted_out)
+                {
+                    ctx.session.log.record_request(
+                        primary_binding_key,
+                        &ctx.connect_host,
+                        method.as_str(),
+                        &sub_outcome.canonical_path,
+                        Some(502),
+                        0,
+                        started.elapsed().as_millis() as u64,
+                        SessionOutcome::DecodeRefused,
+                    );
+                    return Ok(json_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "response_redaction_failed",
+                        &e.to_string(),
+                    ));
+                }
+                if let Err(e) = lr.finish(&mut redacted_out) {
+                    ctx.session.log.record_request(
+                        primary_binding_key,
+                        &ctx.connect_host,
+                        method.as_str(),
+                        &sub_outcome.canonical_path,
+                        Some(502),
+                        0,
+                        started.elapsed().as_millis() as u64,
+                        SessionOutcome::DecodeRefused,
+                    );
+                    return Ok(json_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "response_redaction_failed",
+                        &e.to_string(),
+                    ));
+                }
+                if !redacted_out.is_empty() {
+                    initial_frames.push_back(Frame::data(Bytes::from(redacted_out)));
+                }
+            } else if !scrubbed_out.is_empty() {
                 initial_frames.push_back(Frame::data(Bytes::from(scrubbed_out)));
             }
             decoder = ResponseDecoder::new(
@@ -2406,7 +3001,7 @@ async fn handle_bound_http_request(
         }
     }
 
-    if encoding != ContentEncoding::Identity || !scrubber.is_empty() {
+    if encoding != ContentEncoding::Identity || !scrubber.is_empty() || line_redactor.is_some() {
         resp_headers.remove(CONTENT_ENCODING);
         resp_headers.remove(CONTENT_LENGTH);
         weaken_strong_etag(&mut resp_headers);
@@ -2432,6 +3027,7 @@ async fn handle_bound_http_request(
         up_body: body_up,
         decoder: body_dec,
         stream_scrubber,
+        line_redactor,
         scrubber,
         deferred_trailers,
         decode_buf: Vec::new(),
@@ -2446,6 +3042,7 @@ async fn handle_bound_http_request(
             started,
             outcome,
         }),
+        stream_rejection,
         _in_flight: in_flight,
         return_h1: body_return_h1,
         revoke_rx,
@@ -2471,14 +3068,19 @@ async fn prepare_inspected_request_body(
     has_substituted_keys: bool,
     mut body: Incoming,
     ctx: &Arc<BoundConnectionContext>,
-    stream_rejection: Arc<Mutex<Option<RequestRejection>>>,
     revoke_rx: &mut watch::Receiver<bool>,
-) -> Result<UpstreamReqBody, BodyPrepError> {
+) -> Result<
+    (
+        UpstreamReqBody,
+        Option<Arc<Mutex<Option<RequestRejection>>>>,
+    ),
+    BodyPrepError,
+> {
     // Skip body buffering completely when the body is guaranteed empty.
     if body.is_end_stream()
         || (matches!(*method, Method::GET | Method::HEAD) && body.size_hint().upper() == Some(0))
     {
-        return Ok(UpstreamReqBody::Empty);
+        return Ok((UpstreamReqBody::Empty, None));
     }
 
     // Stream bidirectional gRPC requests immediately without 256 KiB pre-buffering
@@ -2492,17 +3094,22 @@ async fn prepare_inspected_request_body(
     });
     if is_grpc {
         let max_len = ctx.session.standin_scanner.max_standin_len();
-        return Ok(UpstreamReqBody::Streaming {
-            prefix: None,
-            inner: body,
-            tail: Vec::with_capacity(max_len),
-            seam_buf: Vec::with_capacity(max_len.saturating_mul(2)),
-            scanner: Arc::clone(&ctx.session.standin_scanner),
-            bindings: Arc::clone(&ctx.session.bindings),
-            connect_host: ctx.connect_host.clone(),
-            rejection: stream_rejection,
-            ctx: Arc::clone(ctx),
-        });
+        let rejection = Arc::new(Mutex::new(None));
+        return Ok((
+            UpstreamReqBody::Streaming {
+                prefix: None,
+                inner: body,
+                tail: Vec::with_capacity(max_len),
+                seam_buf: Vec::with_capacity(max_len.saturating_mul(2)),
+                scanner: Arc::clone(&ctx.session.standin_scanner),
+                bindings: Arc::clone(&ctx.session.bindings),
+                connect_host: ctx.connect_host.clone(),
+                method_override_mode: StreamMethodOverrideMode::None,
+                rejection: Arc::clone(&rejection),
+                ctx: Arc::clone(ctx),
+            },
+            Some(rejection),
+        ));
     }
 
     let mut prefix = Vec::new();
@@ -2549,25 +3156,50 @@ async fn prepare_inspected_request_body(
 
     if eof {
         if prefix.is_empty() {
-            Ok(UpstreamReqBody::Empty)
+            Ok((UpstreamReqBody::Empty, None))
         } else {
-            Ok(UpstreamReqBody::Buffered(Some(Bytes::from(prefix))))
+            Ok((UpstreamReqBody::Buffered(Some(Bytes::from(prefix))), None))
         }
     } else {
+        let method_override_mode =
+            if has_substituted_keys && content_type_may_carry_method_override(content_type) {
+                let mt = content_type.map_or("", |ct| ct.split(';').next().unwrap_or("").trim());
+                if mt.eq_ignore_ascii_case("multipart/form-data") {
+                    StreamMethodOverrideMode::Multipart
+                } else {
+                    StreamMethodOverrideMode::FormUrlEncoded
+                }
+            } else {
+                StreamMethodOverrideMode::None
+            };
+        let min_override_overlap = match method_override_mode {
+            StreamMethodOverrideMode::None => 0,
+            StreamMethodOverrideMode::FormUrlEncoded | StreamMethodOverrideMode::Multipart => 32,
+        };
         let max_standin_len = ctx.session.standin_scanner.max_standin_len();
-        let keep = max_standin_len.saturating_sub(1).min(prefix.len());
+        let keep = max_standin_len
+            .saturating_sub(1)
+            .max(min_override_overlap)
+            .min(prefix.len());
         let tail = prefix[prefix.len() - keep..].to_vec();
-        Ok(UpstreamReqBody::Streaming {
-            prefix: Some(Bytes::from(prefix)),
-            inner: body,
-            tail,
-            seam_buf: Vec::with_capacity(max_standin_len.saturating_mul(2)),
-            scanner: Arc::clone(&ctx.session.standin_scanner),
-            bindings: Arc::clone(&ctx.session.bindings),
-            connect_host: ctx.connect_host.clone(),
-            rejection: stream_rejection,
-            ctx: Arc::clone(ctx),
-        })
+        let rejection = Arc::new(Mutex::new(None));
+        Ok((
+            UpstreamReqBody::Streaming {
+                prefix: Some(Bytes::from(prefix)),
+                inner: body,
+                tail,
+                seam_buf: Vec::with_capacity(
+                    max_standin_len.max(min_override_overlap).saturating_mul(2),
+                ),
+                scanner: Arc::clone(&ctx.session.standin_scanner),
+                bindings: Arc::clone(&ctx.session.bindings),
+                connect_host: ctx.connect_host.clone(),
+                method_override_mode,
+                rejection: Arc::clone(&rejection),
+                ctx: Arc::clone(ctx),
+            },
+            Some(rejection),
+        ))
     }
 }
 
@@ -2695,13 +3327,10 @@ async fn handle_websocket_upgrade(
                 // failed WebSocket upgrade: they bypass content decoding and mandatory
                 // JSON field redaction. Return only a safe synthesized JSON error.
                 let raw_status = resp.status();
-                let safe_status = if raw_status.is_informational()
-                    || raw_status == StatusCode::NO_CONTENT
-                    || raw_status == StatusCode::NOT_MODIFIED
-                {
-                    StatusCode::BAD_GATEWAY
-                } else {
+                let safe_status = if raw_status.is_client_error() || raw_status.is_server_error() {
                     raw_status
+                } else {
+                    StatusCode::BAD_GATEWAY
                 };
                 ctx.session.log.record_request(
                     primary_binding_key,

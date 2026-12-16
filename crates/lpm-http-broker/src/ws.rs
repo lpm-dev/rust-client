@@ -95,7 +95,6 @@ where
                 break;
             }
             c_msg = c_stream.next() => {
-                idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                 match c_msg {
                     Some(Ok(msg)) => {
                         let out_msg = match msg {
@@ -125,7 +124,10 @@ where
                                 let _ = timeout(WS_REVOKE_CLOSE_TIMEOUT, u_sink.send(Message::Close(frame))).await;
                                 break;
                             }
-                            Message::Frame(_) => continue,
+                            Message::Frame(_) => {
+                                idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                                continue;
+                            }
                         };
                         if send_or_revoke(&mut u_sink, out_msg, idle_timeout, &mut revoke_rx).await.is_err() {
                             break;
@@ -139,7 +141,6 @@ where
                 }
             }
             u_msg = u_stream.next() => {
-                idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                 match u_msg {
                     Some(Ok(msg)) => {
                         let out_msg = match msg {
@@ -203,7 +204,10 @@ where
                                 let _ = timeout(WS_REVOKE_CLOSE_TIMEOUT, c_sink.send(Message::Close(scrubbed_frame))).await;
                                 break;
                             }
-                            Message::Frame(_) => continue,
+                            Message::Frame(_) => {
+                                idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                                continue;
+                            }
                         };
                         if send_or_revoke(&mut c_sink, out_msg, idle_timeout, &mut revoke_rx).await.is_err() {
                             break;

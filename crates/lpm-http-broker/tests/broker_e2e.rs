@@ -407,6 +407,32 @@ async fn spawn_fake_http_upstream(
                                     .body(make_box_body(body))
                                     .unwrap()
                             }
+                            "/2010-04-01/Accounts/AC1/Stream.ndjson" => {
+                                let body = "{\"id\":1,\"auth_token\":\"ndjson_tok_1\"}\n{\"id\":2,\"auth_token\":\"ndjson_tok_2\"}\n";
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/x-ndjson")
+                                    .body(make_box_body(body))
+                                    .unwrap()
+                            }
+                            "/2010-04-01/Accounts/AC1/Events.sse" => {
+                                let body = ": heartbeat\n\ndata: {\"event\":\"ready\",\"auth_token\":\"sse_tok_1\"}\n\ndata: [DONE]\n\n";
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "text/event-stream")
+                                    .body(make_box_body(body))
+                                    .unwrap()
+                            }
+                            "/2010-04-01/Accounts/AC1/Recording.mp3" => {
+                                let mut raw = vec![0xffu8, 0xfb, 0x90, 0x00, 0x11, 0x22];
+                                raw.extend_from_slice(secret.as_bytes());
+                                raw.extend_from_slice(&[0x33, 0x44]);
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "audio/mpeg")
+                                    .body(make_box_body(raw))
+                                    .unwrap()
+                            }
                             "/v1/ws-reject" => {
                                 let raw = format!(
                                     r#"{{"auth_token":"leaked_ws_auth_token","raw":"{secret}"}}"#
@@ -2034,11 +2060,59 @@ async fn websocket_upgrade_refuses_non_get_method_bypass_and_sanitizes_non_101_r
             text.starts_with("method=DELETE "),
             "non-GET request with WS headers must NOT be rewritten to GET; got {text}"
         );
+
+        // 1b. GET WebSocket upgrade carrying a non-zero Content-Length is refused with 400.
+        let body_ws_req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/ws-reject")
+            .header(HOST, "api.clerk.com")
+            .header(
+                AUTHORIZATION,
+                format!("Bearer {}", sess2.standins["CLERK_SECRET_KEY"]),
+            )
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("sec-websocket-version", "13")
+            .header("content-length", "5")
+            .body(make_box_body("hello"))
+            .unwrap();
+        let body_ws_resp = sender.send_request(body_ws_req).await.unwrap();
+        assert_eq!(body_ws_resp.status(), StatusCode::BAD_REQUEST);
+        let _ = body_ws_resp.into_body().collect().await.unwrap();
+
+        // 1c. Failed GET WebSocket upgrade on a non-redacted host (non-101 upstream reply
+        //     with gzipped secret) must return a safe synthesized JSON error with NO raw
+        //     upstream body and NO Content-Encoding header.
+        let rej_req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/ws-reject")
+            .header(HOST, "api.clerk.com")
+            .header(
+                AUTHORIZATION,
+                format!("Bearer {}", sess2.standins["CLERK_SECRET_KEY"]),
+            )
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("sec-websocket-version", "13")
+            .body(make_box_body(Bytes::new()))
+            .unwrap();
+        let rej_resp = sender.send_request(rej_req).await.unwrap();
+        assert_eq!(rej_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            rej_resp.headers().get(CONTENT_ENCODING).is_none(),
+            "synthesized WS rejection must not forward upstream Content-Encoding"
+        );
+        let rej_body = rej_resp.into_body().collect().await.unwrap().to_bytes();
+        let rej_text = std::str::from_utf8(&rej_body).unwrap();
+        assert!(rej_text.contains("upstream_ws_rejected"));
+        assert!(!rej_text.contains("real_clerk_secret_112233445566"));
+        assert!(!rej_text.contains("leaked_ws_auth_token"));
     }
 
-    // 2. Failed GET WebSocket upgrade (non-101 upstream reply with gzipped secret +
-    //    unredacted `auth_token` JSON field) must return a safe synthesized JSON error
-    //    with NO raw upstream body and NO Content-Encoding header.
+    // 2. WebSocket upgrades on hosts requiring response field redaction (`api.twilio.com`)
+    //    are refused fail-closed with 403 before dialing upstream.
     {
         let (tcp, code, _) = open_connect_tunnel(
             server.listen_addr(),
@@ -2070,16 +2144,10 @@ async fn websocket_upgrade_refuses_non_get_method_bypass_and_sanitizes_non_101_r
             .body(make_box_body(Bytes::new()))
             .unwrap();
         let resp = sender.send_request(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert!(
-            resp.headers().get(CONTENT_ENCODING).is_none(),
-            "synthesized WS rejection must not forward upstream Content-Encoding"
-        );
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let text = std::str::from_utf8(&body).unwrap();
-        assert!(text.contains("upstream_ws_rejected"));
-        assert!(!text.contains(real_twilio));
-        assert!(!text.contains("leaked_ws_auth_token"));
+        assert!(text.contains("websocket_not_allowed_on_redacted_host"));
     }
 
     server.shutdown().await;
@@ -2175,6 +2243,57 @@ async fn redaction_required_host_fails_closed_on_jsonp_and_handles_concurrent_re
     let jsonp_text = std::str::from_utf8(&jsonp_body).unwrap();
     assert!(jsonp_text.contains("response_redaction_failed"));
     assert!(!jsonp_text.contains("leaked_jsonp_secret"));
+
+    // 1b. NDJSON (`application/x-ndjson`) on a redaction-required host streams
+    //     line-by-line with every line's `auth_token` redacted.
+    let nd_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://api.twilio.com/2010-04-01/Accounts/AC1/Stream.ndjson")
+        .header(AUTHORIZATION, format!("Basic {basic}"))
+        .body(make_box_body(Bytes::new()))
+        .unwrap();
+    let nd_resp = sender.send_request(nd_req).await.unwrap();
+    assert_eq!(nd_resp.status(), StatusCode::OK);
+    let nd_body = nd_resp.into_body().collect().await.unwrap().to_bytes();
+    let nd_text = std::str::from_utf8(&nd_body).unwrap();
+    assert!(!nd_text.contains("ndjson_tok_1"));
+    assert!(!nd_text.contains("ndjson_tok_2"));
+    assert_eq!(nd_text.matches("[redacted]").count(), 2);
+
+    // 1c. SSE (`text/event-stream`) on a redaction-required host redacts JSON `data:`
+    //     lines while keeping comments and non-JSON `data: [DONE]` intact.
+    let sse_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://api.twilio.com/2010-04-01/Accounts/AC1/Events.sse")
+        .header(AUTHORIZATION, format!("Basic {basic}"))
+        .body(make_box_body(Bytes::new()))
+        .unwrap();
+    let sse_resp = sender.send_request(sse_req).await.unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_body = sse_resp.into_body().collect().await.unwrap().to_bytes();
+    let sse_text = std::str::from_utf8(&sse_body).unwrap();
+    assert!(!sse_text.contains("sse_tok_1"));
+    assert!(sse_text.contains("[redacted]"));
+    assert!(sse_text.contains("data: [DONE]"));
+    assert!(sse_text.contains(": heartbeat"));
+
+    // 1d. True binary media (`audio/mpeg`) on a redaction-required host streams
+    //     through the byte scrubber instead of failing JSON parse.
+    let bin_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://api.twilio.com/2010-04-01/Accounts/AC1/Recording.mp3")
+        .header(AUTHORIZATION, format!("Basic {basic}"))
+        .body(make_box_body(Bytes::new()))
+        .unwrap();
+    let bin_resp = sender.send_request(bin_req).await.unwrap();
+    assert_eq!(bin_resp.status(), StatusCode::OK);
+    let bin_body = bin_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(bin_body.starts_with(&[0xff, 0xfb, 0x90, 0x00, 0x11, 0x22]));
+    assert!(
+        !bin_body
+            .windows(real_twilio.len())
+            .any(|w| w == real_twilio.as_bytes())
+    );
 
     // 2. 8 concurrent JSON redactions on the same host all succeed with 200 and
     //    redacted `auth_token`.

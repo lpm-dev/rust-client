@@ -564,10 +564,10 @@ pub fn redact_json_fields(
         .iter()
         .map(|f| normalize_field_key_bytes(f))
         .collect();
-    let changed = redact_value(&mut val, redact_fields, &normalized_targets);
-    if !changed {
-        return Ok(None);
-    }
+    let _ = redact_value(&mut val, redact_fields, &normalized_targets);
+    // Always re-serialize parsed JSON on redaction-required hosts so shadowed
+    // duplicate keys at any nesting level (`{"data":{"auth_token":"REAL"},"data":null}`)
+    // are guaranteed stripped from the emitted wire bytes.
     let bytes = serde_json::to_vec(&val).map_err(|_| JsonRedactError::SerializeFailed)?;
     Ok(Some(bytes))
 }
@@ -775,6 +775,26 @@ mod tests {
             !std::str::from_utf8(&out2)
                 .unwrap()
                 .contains("REAL_ESC_SECRET")
+        );
+
+        let dup_parent = br#"{"data":{"auth_token":"REAL_PARENT_SECRET"},"data":null}"#;
+        let out3 = redact_json_fields(dup_parent, &["auth_token".to_owned()])
+            .unwrap()
+            .expect("must re-serialize shadowed parent duplicate");
+        assert!(
+            !std::str::from_utf8(&out3)
+                .unwrap()
+                .contains("REAL_PARENT_SECRET")
+        );
+
+        let dup_parent_obj = br#"{"data":{"auth_token":"REAL_PARENT_OBJ"},"data":{"x":1}}"#;
+        let out4 = redact_json_fields(dup_parent_obj, &["auth_token".to_owned()])
+            .unwrap()
+            .expect("must re-serialize shadowed parent object duplicate");
+        assert!(
+            !std::str::from_utf8(&out4)
+                .unwrap()
+                .contains("REAL_PARENT_OBJ")
         );
     }
 }
