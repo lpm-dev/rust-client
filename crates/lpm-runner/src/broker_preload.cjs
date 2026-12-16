@@ -144,9 +144,16 @@
       if (schemeIdx !== -1) entry = entry.slice(schemeIdx + 3);
       const slashIdx = entry.indexOf('/');
       if (slashIdx !== -1) entry = entry.slice(0, slashIdx);
-      const colonIdx = entry.lastIndexOf(':');
-      if (colonIdx > 0 && entry.indexOf(':') === colonIdx && !entry.includes(']')) {
-        entry = entry.slice(0, colonIdx);
+      if (entry.startsWith('[')) {
+        const closeBracket = entry.indexOf(']');
+        if (closeBracket !== -1) {
+          entry = entry.slice(1, closeBracket);
+        }
+      } else {
+        const colonIdx = entry.lastIndexOf(':');
+        if (colonIdx > 0 && entry.indexOf(':') === colonIdx) {
+          entry = entry.slice(0, colonIdx);
+        }
       }
       entry = entry.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
       if (!entry) continue;
@@ -278,6 +285,10 @@
       }
       const tlsOptsOut = Object.assign({}, tlsOpts, {
         socket: rawSock,
+        // Keep `host` set so Node verifies IP-literal certificate SANs against
+        // `targetHost` instead of falling back to `'localhost'` when `servername`
+        // is omitted for IP literals.
+        host: targetHost,
       });
       const candidateSni = tlsOpts.servername || targetHost;
       if (candidateSni && net.isIP(candidateSni) === 0) {

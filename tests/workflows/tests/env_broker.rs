@@ -692,6 +692,67 @@ fn parallel_threads_opening_same_broker_session_coalesce_to_one_open_rpc() {
 
 #[cfg(unix)]
 #[test]
+fn parallel_threads_coalesce_failed_broker_open_into_single_rpc() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("agent-singleflight-fail.sock");
+
+    let mut state = lpm_broker_client::fake_agent::FakeAgentState::default();
+    state.level3_sessions_enabled = true;
+    state.prompt_delay = Duration::from_millis(80);
+    state.level3_open_fault = Some(BrokerError::default_for(BrokerErrorCode::CredentialHeld));
+
+    let agent = lpm_broker_client::fake_agent::FakeBrokerAgent::start(sock.clone(), state).unwrap();
+    let _sock_guard = BrokerSocketEnvGuard::set(&sock);
+    let brokered = Arc::new(sample_pg_mirror());
+    let root = tmp.path().to_path_buf();
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+
+    let mut handles = Vec::new();
+    for idx in 0..4 {
+        let barrier = Arc::clone(&barrier);
+        let brokered = Arc::clone(&brokered);
+        let root = root.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            BrokerRuntimeGuard::open_for_layers(
+                &root,
+                "development",
+                "development",
+                Some("0123456789abcdef0123456789abcdef"),
+                &brokered,
+                None,
+                Some(&format!("lpm task worker-{idx}")),
+                None,
+                &[],
+                &[],
+                &HashMap::new(),
+                BrokerPolicy::Open,
+            )
+            .err()
+            .expect("all concurrent callers must receive the coalesced failure")
+        }));
+    }
+
+    for h in handles {
+        let err = h.join().expect("worker thread panicked");
+        match err {
+            LpmError::EnvBroker(ctx) => assert_eq!(ctx.code, ENV_BROKER_CREDENTIAL_HELD),
+            other => panic!("expected EnvBroker(credential_held), got {other:?}"),
+        }
+    }
+
+    let st_arc = agent.state();
+    let st = st_arc.lock().unwrap();
+    assert_eq!(
+        st.level3_open_requests.len(),
+        1,
+        "failed single-flight open must coalesce all 4 concurrent callers into 1 OpenSession RPC"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn broker_session_errors_surface_exact_env_broker_codes_without_secrets() {
     let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();

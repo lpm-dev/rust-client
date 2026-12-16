@@ -350,6 +350,10 @@ fn handle_connection(
                 }
             }
             BrokerWireRequest::OpenSession(req) => {
+                let prompt_delay = state.lock().unwrap().prompt_delay;
+                if !prompt_delay.is_zero() {
+                    thread::sleep(prompt_delay);
+                }
                 let resp = {
                     let mut st = state.lock().unwrap();
                     if !st.level3_sessions_enabled {

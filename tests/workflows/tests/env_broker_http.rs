@@ -946,6 +946,247 @@ function doWsUpgrade(opts) {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn https_broker_node_preload_verifies_ip_literal_ws_tls_certificate_against_ip_san() {
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    use hyper::service::service_fn;
+    use hyper::{Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use std::net::IpAddr;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsAcceptor;
+
+    let node_ver = std::process::Command::new("node").arg("-v").output();
+    let Ok(node_out) = node_ver else {
+        return;
+    };
+    if !node_out.status.success() {
+        return;
+    }
+    let ver_str = String::from_utf8_lossy(&node_out.stdout);
+    let ver_parts: Vec<u32> = ver_str
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    let supported_node = match ver_parts.as_slice() {
+        [22, minor, ..] => *minor >= 21,
+        [24, minor, ..] => *minor >= 5,
+        [major, ..] => *major >= 25,
+        _ => false,
+    };
+    if !supported_node {
+        return;
+    }
+
+    // Build a root CA + leaf cert whose ONLY SAN is IP 192.0.2.10 (RFC 5737).
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "LPM IP Test Root CA");
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_pem = ca_cert.pem();
+
+    let mut leaf_params = rcgen::CertificateParams::default();
+    leaf_params.is_ca = rcgen::IsCa::NoCa;
+    leaf_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "192.0.2.10");
+    leaf_params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress(IpAddr::V4(
+            std::net::Ipv4Addr::new(192, 0, 2, 10),
+        )));
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+    let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![leaf_cert.der().clone()],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let upstream_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = upstream_listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let io = TokioIo::new(tls);
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(|req| async move {
+                            let ws_key = req
+                                .headers()
+                                .get("sec-websocket-key")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            let accept =
+                                tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                                    ws_key.as_bytes(),
+                                );
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::SWITCHING_PROTOCOLS)
+                                    .header("upgrade", "websocket")
+                                    .header("connection", "Upgrade")
+                                    .header("sec-websocket-accept", accept)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            )
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    // Blind CONNECT tunnel proxy forwarding any CONNECT target to our local IP-SAN TLS upstream.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut client, _)) = proxy_listener.accept().await {
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let Ok(n) = client.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let Ok(mut upstream) = TcpStream::connect(upstream_addr).await else {
+                    return;
+                };
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let preload_path = tmp.path().join("lpm-proxy-preload.cjs");
+    let ca_path = tmp.path().join("ip-ca.pem");
+    fs::write(&preload_path, BROKER_PRELOAD_SCRIPT).unwrap();
+    fs::write(&ca_path, ca_pem).unwrap();
+
+    let node_options = merge_trusted_node_options(None, &preload_path);
+    let proxy_url = format!("http://127.0.0.1:{}", proxy_addr.port());
+
+    let js_script = r#"
+const https = require("node:https");
+
+function doWs(hostname) {
+  return new Promise((resolve) => {
+    const req = https.request({
+      hostname,
+      port: 443,
+      path: "/ws",
+      createConnection() {
+        throw new Error("ws createConnection must be replaced");
+      },
+      headers: {
+        Upgrade: "websocket",
+        Connection: "Upgrade",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version": "13",
+      },
+    });
+    req.on("upgrade", (res, sock) => {
+      sock.destroy();
+      resolve({ ok: true, status: res.statusCode });
+    });
+    req.on("error", (err) => {
+      resolve({ ok: false, code: err.code || "", message: String(err.message || err) });
+    });
+    req.end();
+  });
+}
+
+(async () => {
+  const matched = await doWs("192.0.2.10");
+  const mismatched = await doWs("192.0.2.11");
+  console.log(JSON.stringify({ matched, mismatched }));
+  process.exit(0);
+})();
+"#;
+
+    let ca_str = ca_path.to_string_lossy().into_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("node")
+            .arg("-e")
+            .arg(js_script)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("NO_PROXY", "127.0.0.1,localhost,[::1]:8080")
+            .env("NODE_USE_ENV_PROXY", "1")
+            .env("NODE_EXTRA_CA_CERTS", &ca_str)
+            .env("NODE_OPTIONS", &node_options)
+            .output()
+            .expect("spawn node for IP-literal TLS check")
+    })
+    .await
+    .unwrap();
+
+    proxy_task.abort();
+    upstream_task.abort();
+
+    let stderr_str = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "node IP-literal check failed: stdout={} stderr={stderr_str}",
+        String::from_utf8_lossy(&output.stdout),
+    );
+    assert!(
+        !stderr_str.contains("DEP0123"),
+        "IP-literal TLS upgrade must not emit DEP0123: {stderr_str}"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse JSON output");
+    assert_eq!(
+        parsed["matched"]["ok"], true,
+        "matching IP SAN 192.0.2.10 must upgrade cleanly: {parsed}"
+    );
+    assert_eq!(parsed["matched"]["status"], 101);
+    assert_eq!(
+        parsed["mismatched"]["ok"], false,
+        "wrong IP 192.0.2.11 must be rejected: {parsed}"
+    );
+    assert_eq!(
+        parsed["mismatched"]["code"], "ERR_TLS_CERT_ALTNAME_INVALID",
+        "wrong IP must fail certificate SAN check: {parsed}"
+    );
+}
+
+#[cfg(unix)]
 fn decode_single_pem(pem: &str) -> Vec<u8> {
     use base64::Engine as _;
     let b64: String = pem

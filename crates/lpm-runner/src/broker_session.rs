@@ -93,32 +93,140 @@ struct SharedSessionKey {
     endpoint_key: Option<String>,
 }
 
+#[derive(Clone)]
+enum SharedOpenError {
+    EnvBroker {
+        code: &'static str,
+        message: String,
+        key: Option<String>,
+        stage: Option<String>,
+        target: Option<String>,
+        retry_after_secs: Option<u64>,
+    },
+    Other(String),
+}
+
+impl SharedOpenError {
+    fn from_error(err: &LpmError) -> Self {
+        match err {
+            LpmError::EnvBroker(ctx) => Self::EnvBroker {
+                code: ctx.code,
+                message: ctx.message.clone(),
+                key: ctx.key.clone(),
+                stage: ctx.stage.clone(),
+                target: ctx.target.clone(),
+                retry_after_secs: ctx.retry_after_secs,
+            },
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    fn to_lpm_error(&self) -> LpmError {
+        match self {
+            Self::EnvBroker {
+                code,
+                message,
+                key,
+                stage,
+                target,
+                retry_after_secs,
+            } => LpmError::env_broker(
+                code,
+                message.clone(),
+                key.clone(),
+                stage.clone(),
+                target.clone(),
+                *retry_after_secs,
+            ),
+            Self::Other(msg) => LpmError::env_broker(
+                ENV_BROKER_RELAY_UNAVAILABLE,
+                msg.clone(),
+                None,
+                Some("broker_session".to_owned()),
+                None,
+                None,
+            ),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum SharedOpenOutcome {
+    Live(Arc<BrokerSessionInner>),
+    Failed(SharedOpenError),
+}
+
+struct SharedInFlightSlot {
+    state: Mutex<Option<SharedOpenOutcome>>,
+    cvar: Condvar,
+}
+
+impl SharedInFlightSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn finish(&self, outcome: SharedOpenOutcome) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(outcome);
+        self.cvar.notify_all();
+    }
+
+    fn wait(&self) -> SharedOpenOutcome {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(outcome) = guard.as_ref() {
+                return outcome.clone();
+            }
+            guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 enum SharedSessionEntry {
-    InFlight(Arc<(Mutex<bool>, Condvar)>),
+    InFlight(Arc<SharedInFlightSlot>),
     Live(Weak<BrokerSessionInner>),
 }
 
-/// RAII guard that removes an `InFlight` placeholder from `SHARED_SESSIONS` and
-/// wakes all waiting parallel tasks if opening fails, panics, or finishes.
+/// RAII guard that transitions an `InFlight` placeholder in `SHARED_SESSIONS`
+/// to either `Live` (on success) or removes it while publishing the error to
+/// all waiters in the same concurrent wave so failures never trigger duplicate
+/// prompts or sequential retries.
 struct SharedOpenGuard {
     key: SharedSessionKey,
-    notify: Arc<(Mutex<bool>, Condvar)>,
+    slot: Arc<SharedInFlightSlot>,
     committed: bool,
 }
 
 impl SharedOpenGuard {
-    fn commit(mut self, inner: &Arc<BrokerSessionInner>) {
-        if let Ok(mut shared) = SHARED_SESSIONS.lock() {
+    fn commit_live(mut self, inner: &Arc<BrokerSessionInner>) {
+        {
+            let mut shared = SHARED_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
             shared.insert(
                 self.key.clone(),
                 SharedSessionEntry::Live(Arc::downgrade(inner)),
             );
         }
         self.committed = true;
-        let (lock, cvar) = &*self.notify;
-        if let Ok(mut done) = lock.lock() {
-            *done = true;
-            cvar.notify_all();
+        self.slot.finish(SharedOpenOutcome::Live(Arc::clone(inner)));
+    }
+
+    fn commit_error(mut self, err: &LpmError) {
+        self.remove_in_flight_entry();
+        self.committed = true;
+        self.slot
+            .finish(SharedOpenOutcome::Failed(SharedOpenError::from_error(err)));
+    }
+
+    fn remove_in_flight_entry(&self) {
+        let mut shared = SHARED_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(SharedSessionEntry::InFlight(existing)) = shared.get(&self.key)
+            && Arc::ptr_eq(existing, &self.slot)
+        {
+            shared.remove(&self.key);
         }
     }
 }
@@ -126,17 +234,11 @@ impl SharedOpenGuard {
 impl Drop for SharedOpenGuard {
     fn drop(&mut self) {
         if !self.committed {
-            if let Ok(mut shared) = SHARED_SESSIONS.lock()
-                && let Some(SharedSessionEntry::InFlight(existing)) = shared.get(&self.key)
-                && Arc::ptr_eq(existing, &self.notify)
-            {
-                shared.remove(&self.key);
-            }
-            let (lock, cvar) = &*self.notify;
-            if let Ok(mut done) = lock.lock() {
-                *done = true;
-                cvar.notify_all();
-            }
+            self.remove_in_flight_entry();
+            self.slot
+                .finish(SharedOpenOutcome::Failed(SharedOpenError::Other(
+                    "broker session open aborted unexpectedly".to_owned(),
+                )));
         }
     }
 }
@@ -159,7 +261,8 @@ static WEBPKI_ROOTS_DIGEST: LazyLock<String> = LazyLock::new(|| {
 /// Closes every active Level-3 broker session registered in this process and
 /// deletes their per-run `0700` directories.
 pub fn close_all_active_sessions(cancel_queries: bool) {
-    if let Ok(mut shared) = SHARED_SESSIONS.lock() {
+    {
+        let mut shared = SHARED_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
         shared.retain(|_, entry| matches!(entry, SharedSessionEntry::InFlight(_)));
     }
     let sessions: Vec<Arc<BrokerSessionInner>> = {
@@ -237,12 +340,11 @@ struct BrokerSessionInner {
 
 impl BrokerSessionInner {
     fn close_now(&self, cancel_queries: bool) {
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Some(key) = &self.shared_key
-            && let Ok(mut shared) = SHARED_SESSIONS.lock()
-        {
+        if let Some(key) = &self.shared_key {
+            let mut shared = SHARED_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
             let matches_self = match shared.get(key) {
                 Some(SharedSessionEntry::Live(weak)) => weak
                     .upgrade()
@@ -255,10 +357,9 @@ impl BrokerSessionInner {
         }
         {
             let (lock, cvar) = &*self.stop_signal;
-            if let Ok(mut stopped) = lock.lock() {
-                *stopped = true;
-                cvar.notify_all();
-            }
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
         }
 
         // Send CloseSession with a short non-interactive timeout and remove
@@ -282,7 +383,7 @@ impl BrokerSessionInner {
         // interactive PG resume approval open is in flight; `attempt_pg_resume`
         // closes any late-returned session itself when `self.closed` is set.
         if !cancel_queries
-            && !self.resume_in_flight.load(Ordering::Acquire)
+            && !self.resume_in_flight.load(Ordering::SeqCst)
             && let Ok(mut handle_slot) = self.renew_thread.lock()
             && let Some(handle) = handle_slot.take()
             && handle.thread().id() != thread::current().id()
@@ -567,9 +668,9 @@ pub fn open_broker_session_if_needed(
 
     // Single-flight lookup/claim on `SHARED_SESSIONS` so concurrent parallel
     // workspace tasks for the same `(vault, env, bindings)` share ONE open RPC,
-    // ONE approval prompt, and ONE port allocation.
+    // ONE approval prompt, ONE port allocation, and ONE error outcome on failure.
     let in_flight_guard = loop {
-        let wait_notify = {
+        let wait_slot = {
             let mut shared = SHARED_SESSIONS
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -580,7 +681,7 @@ pub fn open_broker_session_if_needed(
             match shared.get(&shared_key) {
                 Some(SharedSessionEntry::Live(weak)) => {
                     if let Some(existing) = weak.upgrade()
-                        && !existing.closed.load(Ordering::Acquire)
+                        && !existing.closed.load(Ordering::SeqCst)
                     {
                         let trusted_env =
                             existing.trusted_env_for_caller(existing_trusted_node_options);
@@ -598,95 +699,132 @@ pub fn open_broker_session_if_needed(
                             banners,
                         }));
                     }
-                    let notify = Arc::new((Mutex::new(false), Condvar::new()));
+                    let slot = Arc::new(SharedInFlightSlot::new());
                     shared.insert(
                         shared_key.clone(),
-                        SharedSessionEntry::InFlight(Arc::clone(&notify)),
+                        SharedSessionEntry::InFlight(Arc::clone(&slot)),
                     );
                     break SharedOpenGuard {
                         key: shared_key.clone(),
-                        notify,
+                        slot,
                         committed: false,
                     };
                 }
-                Some(SharedSessionEntry::InFlight(notify)) => Some(Arc::clone(notify)),
+                Some(SharedSessionEntry::InFlight(slot)) => Some(Arc::clone(slot)),
                 None => {
-                    let notify = Arc::new((Mutex::new(false), Condvar::new()));
+                    let slot = Arc::new(SharedInFlightSlot::new());
                     shared.insert(
                         shared_key.clone(),
-                        SharedSessionEntry::InFlight(Arc::clone(&notify)),
+                        SharedSessionEntry::InFlight(Arc::clone(&slot)),
                     );
                     break SharedOpenGuard {
                         key: shared_key.clone(),
-                        notify,
+                        slot,
                         committed: false,
                     };
                 }
             }
         };
-        if let Some(notify) = wait_notify {
-            let (lock, cvar) = &*notify;
-            if let Ok(mut done) = lock.lock() {
-                while !*done {
-                    done = match cvar.wait(done) {
-                        Ok(g) => g,
-                        Err(e) => e.into_inner(),
-                    };
+        if let Some(slot) = wait_slot {
+            match slot.wait() {
+                SharedOpenOutcome::Live(existing) => {
+                    if !existing.closed.load(Ordering::SeqCst) {
+                        let trusted_env =
+                            existing.trusted_env_for_caller(existing_trusted_node_options);
+                        let session_token_inputs = existing.session_token_inputs.clone();
+                        let banners = collect_broker_banners(
+                            &existing.initial_opened,
+                            mirror_entries,
+                            child_vars_for_warnings,
+                            banner_command_hint,
+                        );
+                        return Ok(Some(BrokerSessionSetup {
+                            session: ActiveBrokerSession { inner: existing },
+                            trusted_env,
+                            session_token_inputs,
+                            banners,
+                        }));
+                    }
+                }
+                SharedOpenOutcome::Failed(shared_err) => {
+                    return Err(shared_err.to_lpm_error());
                 }
             }
         }
     };
 
-    let home = lpm_vault::home_scope_for_current_process().map_err(|err| {
-        LpmError::env_broker(
-            ENV_BROKER_SCOPE_DENIED,
-            err,
-            None,
-            Some("broker_session".to_owned()),
-            None,
-            None,
-        )
-    })?;
+    let open_result: Result<BrokerSessionSetup, LpmError> = (|| {
+        let home = lpm_vault::home_scope_for_current_process().map_err(|err| {
+            LpmError::env_broker(
+                ENV_BROKER_SCOPE_DENIED,
+                err,
+                None,
+                Some("broker_session".to_owned()),
+                None,
+                None,
+            )
+        })?;
 
-    let safe_label = command_label.and_then(sanitize_command_label);
-    let base_request = OpenSessionRequest {
-        home,
-        vault_id,
-        environment: effective_env.to_owned(),
-        project_root: Some(project_dir.to_string_lossy().into_owned()),
-        command_label: safe_label,
-        binding_ids: normalized_binding_ids,
-        requested_lifetime_secs: None,
-        resume_ports: BTreeMap::new(),
-        resume_pg_tokens: BTreeMap::new(),
-        resume_session_id: None,
-        resume_had_https: false,
-        mode: RequestMode::Normal,
-    };
+        let safe_label = command_label.and_then(sanitize_command_label);
+        let base_request = OpenSessionRequest {
+            home,
+            vault_id,
+            environment: effective_env.to_owned(),
+            project_root: Some(project_dir.to_string_lossy().into_owned()),
+            command_label: safe_label,
+            binding_ids: normalized_binding_ids,
+            requested_lifetime_secs: None,
+            resume_ports: BTreeMap::new(),
+            resume_pg_tokens: BTreeMap::new(),
+            resume_session_id: None,
+            resume_had_https: false,
+            mode: RequestMode::Normal,
+        };
 
-    let mut client = BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"));
-    let opened = open_session_with_locked_screen_fallback(&mut client, &base_request)?;
+        let mut client = BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"));
+        let opened = open_session_with_locked_screen_fallback(&mut client, &base_request)?;
+        let opened_sid = opened.session_id.clone();
 
-    let parent_env: HashMap<String, String> = if opened.http_proxy.is_some() {
-        std::env::vars().collect()
-    } else {
-        HashMap::new()
-    };
-    let cache_root = broker_cache_root()?;
-    let setup = materialize_broker_session_setup_inner(
-        opened,
-        base_request,
-        &cache_root,
-        mirror_entries,
-        banner_command_hint,
-        &normalized_domains,
-        existing_trusted_node_options,
-        &parent_env,
-        child_vars_for_warnings,
-        Some(shared_key),
-    )?;
-    in_flight_guard.commit(&setup.session.inner);
-    Ok(Some(setup))
+        let parent_env: HashMap<String, String> = if opened.http_proxy.is_some() {
+            std::env::vars().collect()
+        } else {
+            HashMap::new()
+        };
+        let setup_res = broker_cache_root().and_then(|cache_root| {
+            materialize_broker_session_setup_inner(
+                opened,
+                base_request,
+                &cache_root,
+                mirror_entries,
+                banner_command_hint,
+                &normalized_domains,
+                existing_trusted_node_options,
+                &parent_env,
+                child_vars_for_warnings,
+                Some(shared_key),
+            )
+        });
+        if setup_res.is_err() {
+            let mut cleanup_client = BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"))
+                .with_request_timeout(CLOSE_RPC_TIMEOUT);
+            let _ = cleanup_client.close_session(&CloseSessionRequest {
+                session_id: opened_sid,
+                cancel_queries: true,
+            });
+        }
+        setup_res
+    })();
+
+    match open_result {
+        Ok(setup) => {
+            in_flight_guard.commit_live(&setup.session.inner);
+            Ok(Some(setup))
+        }
+        Err(err) => {
+            in_flight_guard.commit_error(&err);
+            Err(err)
+        }
+    }
 }
 
 fn brokered_env_present(brokered: &lpm_vault::EffectiveBrokered, env: &str) -> bool {
@@ -1079,10 +1217,13 @@ fn handle_renewal_failure(
             }
 
             // Keep retrying transient helper silence through the remaining
-            // lease window so brief CPU starvation never abandons a live HTTPS
-            // session prematurely.
+            // lease window (with at least `MAX_TRANSIENT_RENEW_FAILURES` retries
+            // after sleep/wake or a local clock jump) so brief CPU starvation
+            // never abandons a live HTTPS session prematurely.
             if inner.had_https {
-                if now_unix_ms() < inner.expires_at_ms.load(Ordering::Relaxed) {
+                if now_unix_ms() < inner.expires_at_ms.load(Ordering::Relaxed)
+                    || *consecutive_transient_failures < MAX_TRANSIENT_RENEW_FAILURES
+                {
                     return true;
                 }
                 eprintln!(
@@ -1145,15 +1286,19 @@ fn attempt_pg_resume(
 
     // Resuming after an Agent restart may require interactive approval when
     // Approval is On, so use a normal-timeout client here while marking
-    // `resume_in_flight` so `close_now` does not stall exit behind it.
+    // `resume_in_flight` (SeqCst before re-checking `closed`) so `close_now`
+    // never stalls exit behind it.
     struct ResumeInFlightGuard<'a>(&'a AtomicBool);
     impl Drop for ResumeInFlightGuard<'_> {
         fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
+            self.0.store(false, Ordering::SeqCst);
         }
     }
-    inner.resume_in_flight.store(true, Ordering::Release);
+    inner.resume_in_flight.store(true, Ordering::SeqCst);
     let _in_flight = ResumeInFlightGuard(&inner.resume_in_flight);
+    if inner.closed.load(Ordering::SeqCst) {
+        return false;
+    }
 
     let mut resume_client = BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"));
     match resume_client.open_session(&resume_req) {
@@ -1161,9 +1306,20 @@ fn attempt_pg_resume(
             let Some(resumed) = resp.session else {
                 return false;
             };
-            if inner.closed.load(Ordering::Acquire) {
-                // The caller closed this session while our resume open was in
-                // flight: close the newly created session so it is not orphaned.
+            // Check `closed` while holding `session_id` so a concurrent
+            // `close_now` either observes `resumed.session_id` and closes it,
+            // or sets `closed = true` first and we close `resumed.session_id`
+            // here — zero orphan window.
+            let installed = {
+                let mut sid_guard = inner.session_id.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.closed.load(Ordering::SeqCst) {
+                    false
+                } else {
+                    *sid_guard = resumed.session_id.clone();
+                    true
+                }
+            };
+            if !installed {
                 let mut cleanup_client =
                     BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"))
                         .with_request_timeout(CLOSE_RPC_TIMEOUT);
@@ -1172,9 +1328,6 @@ fn attempt_pg_resume(
                     cancel_queries: true,
                 });
                 return false;
-            }
-            if let Ok(mut sid_guard) = inner.session_id.lock() {
-                *sid_guard = resumed.session_id;
             }
             inner
                 .expires_at_ms
@@ -1308,9 +1461,12 @@ fn no_proxy_entry_matches_any_bound_host(entry: &str, normalized_bound: &[String
     if let Some((before_slash, _)) = norm.split_once('/') {
         norm = before_slash.to_owned();
     }
-    // Strip optional `:port` or `:*` on single-colon (non-IPv6) entries.
-    if !norm.contains(']')
-        && let Some((host_part, port_part)) = norm.rsplit_once(':')
+    // Strip optional `:port` or `:*` on bracketed IPv6 or single-colon entries.
+    if norm.starts_with('[')
+        && let Some(close_idx) = norm.find(']')
+    {
+        norm = norm[1..close_idx].to_owned();
+    } else if let Some((host_part, port_part)) = norm.rsplit_once(':')
         && !host_part.contains(':')
         && (port_part == "*"
             || (!port_part.is_empty() && port_part.chars().all(|c| c.is_ascii_digit())))
@@ -1758,6 +1914,15 @@ pub fn ensure_cached_base_ca_bundle(cache_root: &Path) -> Result<PathBuf, LpmErr
         return Ok(bundle_path);
     }
 
+    if !snapshot.complete
+        && verify_secure_cached_file(&bundle_path)?
+        && verify_secure_cached_file(&stamp_path)?
+    {
+        // Keep reusing the last complete bundle instead of overwriting it with
+        // a partial snapshot while Security.framework enumeration failed.
+        return Ok(bundle_path);
+    }
+
     let pem = build_base_ca_bundle_pem(&snapshot);
     write_file_atomic_0600(&bundle_path, pem.as_bytes())?;
     if snapshot.complete {
@@ -1789,12 +1954,14 @@ fn open_lock_file_0600(path: &Path) -> Result<fs::File, LpmError> {
     })
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MacosSslTrustDecision {
     TrustRoot,
     Deny,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MacosTrustEntryResult {
     TrustRoot,
@@ -1804,6 +1971,7 @@ enum MacosTrustEntryResult {
     Invalid,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MacosTrustEntry {
     policy_name: Option<String>,
@@ -1825,7 +1993,7 @@ struct BaseCaTrustSnapshot {
 ///   `kSecTrustSettingsPolicyString`, ignores `Unspecified` / `Invalid` (so
 ///   a User `Unspecified` entry never shadows an Admin `Deny`), and lets
 ///   `Deny` win over `TrustRoot`/`TrustAsRoot` within the same domain.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn evaluate_macos_ssl_trust_entries(entries: &[MacosTrustEntry]) -> Option<MacosSslTrustDecision> {
     if entries.is_empty() {
         return Some(MacosSslTrustDecision::TrustRoot);
@@ -1985,20 +2153,21 @@ fn macos_ssl_trust_decision_for_cert(
                 unsafe { CFType::wrap_under_get_rule(*ptr) }.downcast::<CFString>()
             })
             .map(|s| s.to_string());
-        let raw_result = dict
-            .find(settings_result_key.as_CFTypeRef().cast())
-            .and_then(|ptr| {
+        let result = match dict.find(settings_result_key.as_CFTypeRef().cast()) {
+            None => MacosTrustEntryResult::TrustRoot,
+            Some(ptr) => {
                 // SAFETY: Dictionary values are valid borrowed `CFTypeRef`s.
-                unsafe { CFType::wrap_under_get_rule(*ptr) }.downcast::<CFNumber>()
-            })
-            .and_then(|num| num.to_i64())
-            .unwrap_or_else(|| i64::from(TRUST_ROOT));
-        let result = match u32::try_from(raw_result) {
-            Ok(TRUST_ROOT) => MacosTrustEntryResult::TrustRoot,
-            Ok(TRUST_AS_ROOT) => MacosTrustEntryResult::TrustAsRoot,
-            Ok(DENY) => MacosTrustEntryResult::Deny,
-            Ok(UNSPECIFIED) => MacosTrustEntryResult::Unspecified,
-            _ => MacosTrustEntryResult::Invalid,
+                let raw = unsafe { CFType::wrap_under_get_rule(*ptr) }
+                    .downcast::<CFNumber>()
+                    .and_then(|num| num.to_i64());
+                match raw.and_then(|v| u32::try_from(v).ok()) {
+                    Some(TRUST_ROOT) => MacosTrustEntryResult::TrustRoot,
+                    Some(TRUST_AS_ROOT) => MacosTrustEntryResult::TrustAsRoot,
+                    Some(DENY) => MacosTrustEntryResult::Deny,
+                    Some(UNSPECIFIED) => MacosTrustEntryResult::Unspecified,
+                    _ => MacosTrustEntryResult::Invalid,
+                }
+            }
         };
         entries.push(MacosTrustEntry {
             policy_name,
