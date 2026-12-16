@@ -193,7 +193,8 @@ test("every Linux release build links with the swap the arm64 link needs", () =>
   assert.notEqual(swap, -1, "the build job must add swap before linking");
   assert.match(steps[swap], /\n        if: runner\.os == 'Linux'\n/);
   assert.match(steps[swap], /sudo swapon "\$swap"/);
-  assert.match(steps[swap], /if \[ "\$RUNNER_ARCH" = ARM64 \]; then\n\s+echo "::error::\$1"\n\s+exit 1/);
+  assert.ok(steps[swap].includes("PORTABLE_GLIBC: ${{ matrix.portable_glibc }}"));
+  assert.match(steps[swap], /if \[ "\$PORTABLE_GLIBC" = true \]; then\n\s+echo "::error::\$1"\n\s+exit 1/);
   for (const name of [
     "Build portable GNU Linux binary",
     "Build static musl binary",
@@ -205,7 +206,7 @@ test("every Linux release build links with the swap the arm64 link needs", () =>
   }
 });
 
-test("the swap step stops an arm64 build that can't have its swap and lets x64 build without it", {
+test("GNU Linux requires extra swap for linking and BOLT while musl can continue without it", {
   skip: process.platform === "win32" && "runs the swap step with bash",
 }, () => {
   const build = jobSource(read(".github/workflows/release.yml"), "build", "notarize-macos");
@@ -232,7 +233,7 @@ test("the swap step stops an arm64 build that can't have its swap and lets x64 b
     ].join("\n"),
   );
   stub("sudo", 'echo "sudo $*" >> "$LOG"\n[ "$1" = swapon ] && { shift; exec swapon "$@"; }\nexit 0');
-  const run = (arch, freeKb, { active = "no", swaponFails = "no" } = {}) => {
+  const run = (arch, freeKb, { active = "no", swaponFails = "no", portable = "true" } = {}) => {
     const log = path.join(directory, "log");
     fs.writeFileSync(log, "");
     const result = spawnSync("bash", [script], {
@@ -240,6 +241,7 @@ test("the swap step stops an arm64 build that can't have its swap and lets x64 b
       env: {
         PATH: `${bin}:/usr/bin:/bin`,
         RUNNER_ARCH: arch,
+        PORTABLE_GLIBC: portable,
         FREE_KB: freeKb,
         ACTIVE: active,
         SWAPON_FAILS: swaponFails,
@@ -267,17 +269,21 @@ test("the swap step stops an arm64 build that can't have its swap and lets x64 b
     assert.match(armShort.output, /::error::only 20 GB free on \//);
     assert.doesNotMatch(armShort.log, /fallocate/);
     const x64Short = run("X64", short);
-    assert.equal(x64Short.status, 0, x64Short.output);
-    assert.match(x64Short.output, /::warning::only 20 GB free on \/.*; building without extra swap/);
-    assert.doesNotMatch(x64Short.log, /fallocate/);
+    assert.equal(x64Short.status, 1, x64Short.output);
+    const muslShort = run("X64", short, { portable: "false" });
+    assert.equal(muslShort.status, 0, muslShort.output);
+    assert.match(muslShort.output, /::warning::only 20 GB free on \/.*; building without extra swap/);
+    assert.doesNotMatch(x64Short.log + muslShort.log, /fallocate/);
 
     const armFailed = run("ARM64", plenty, { swaponFails: "yes" });
     assert.equal(armFailed.status, 1, armFailed.output);
     assert.match(armFailed.output, /::error::couldn't add 12 GB of swap/);
     assert.match(armFailed.log, /^sudo rm -f \/lpm-release-swap$/m);
     const x64Failed = run("X64", plenty, { swaponFails: "yes" });
-    assert.equal(x64Failed.status, 0, x64Failed.output);
-    assert.match(x64Failed.output, /::warning::couldn't add 12 GB of swap.*; building without extra swap/);
+    assert.equal(x64Failed.status, 1, x64Failed.output);
+    const muslFailed = run("X64", plenty, { portable: "false", swaponFails: "yes" });
+    assert.equal(muslFailed.status, 0, muslFailed.output);
+    assert.match(muslFailed.output, /::warning::couldn't add 12 GB of swap.*; building without extra swap/);
 
     const unreadable = run("ARM64", "unknown");
     assert.equal(unreadable.status, 1, unreadable.output);
@@ -288,6 +294,66 @@ test("the swap step stops an arm64 build that can't have its swap and lets x64 b
     assert.equal(active.log, "", "an active swap file is left as it is");
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("Linux x64 runs BOLT separately as the runner user with memory left for GitHub Actions", () => {
+  const steps = stepsOf(new Map(jobsOf(read(".github/workflows/release.yml"))).get("build"));
+  const link = steps.findIndex((step) => step.startsWith("name: Build portable GNU Linux binary\n"));
+  const bolt = steps.findIndex((step) => step.includes("bash scripts/release/bolt-optimize.sh"));
+  const stage = steps.findIndex((step) => step.startsWith("name: Stage non-macOS binary\n"));
+  assert.ok(link >= 0 && link < bolt && bolt < stage);
+  assert.match(steps[bolt], /if: matrix\.portable_glibc == true/);
+  assert.match(steps[bolt], /if \[ "\$RUNNER_ARCH" = X64 \]; then/);
+  assert.match(steps[bolt], /sudo systemd-run --wait --pipe --collect/);
+  assert.ok(steps[bolt].includes('--uid="$(id -un)"'));
+  assert.ok(steps[bolt].includes("--property=MemoryMax=13G --property=MemorySwapMax=12G"));
+  assert.ok(steps[bolt].includes('mv -f "$BOLT_DIR/lpm-rs-bolt" "target/${MATRIX_TARGET}/release/lpm-rs"'));
+});
+
+test("the GNU Linux build limits only x64 and stages the optimized binary only on success", {
+  skip: process.platform === "win32" && "exercises the Linux workflow step with bash",
+}, () => {
+  const build = new Map(jobsOf(read(".github/workflows/release.yml"))).get("build");
+  const { script } = runScripts(build).find(({ script }) => script.includes("bash scripts/release/bolt-optimize.sh"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lpm-bolt-"));
+  const write = (name, body) => fs.writeFileSync(path.join(root, name), "#!/bin/bash\nset -eu\n" + body, { mode: 0o755 });
+  try {
+    fs.mkdirSync(path.join(root, "scripts/release"), { recursive: true });
+    write("rustc", 'if [ "$1" = --print ]; then echo /sysroot; else echo "host: triple"; fi');
+    write("sudo", [
+      'test "$1" = systemd-run',
+      'echo "$*" >> wrapped',
+      'while [ "$1" != env ]; do shift; done',
+      'exec "$@"',
+    ].join("\n"));
+    write("scripts/release/bolt-optimize.sh", [
+      'test "$LLVM_STRIP" = /sysroot/lib/rustlib/triple/bin/llvm-strip',
+      'test "$3" = --output',
+      'echo optimized > "$4"',
+      'exit "$RESULT"',
+    ].join("\n"));
+    for (const arch of ["ARM64", "X64"]) {
+      const target = path.join(root, "target", arch, "release");
+      fs.mkdirSync(target, { recursive: true });
+      const binary = path.join(target, "lpm-rs");
+      fs.writeFileSync(binary, "input");
+      for (const code of [7, 0]) {
+        const run = spawnSync("bash", ["-c", script], {
+          cwd: root,
+          encoding: "utf8",
+          env: { PATH: root + ":/usr/bin:/bin", RUNNER_TEMP: root, RUNNER_ARCH: arch,
+            MATRIX_TARGET: arch, MATRIX_TRAIN_IMAGE: "node", RESULT: String(code) },
+        });
+        assert.equal(run.status, code, run.stderr);
+        assert.equal(fs.readFileSync(binary, "utf8").trim(), code ? "input" : "optimized");
+      }
+      const wrapped = path.join(root, "wrapped");
+      if (arch === "ARM64") assert.ok(!fs.existsSync(wrapped));
+      else assert.equal(fs.readFileSync(wrapped, "utf8").match(/MemoryMax=13G/g)?.length, 2);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
