@@ -32,7 +32,7 @@ pub use session::{
     RelayRevokeRequest, RelayRevokeResponse, RelaySessionCaMaterial, RelayWireRequest,
     RelayWireResponse, RenewSessionRequest, RenewSessionResponse, SessionEndReason, SessionId,
     SessionLogEntryKind, SessionLogQuery, SessionLogResponse, SessionStatusRequest,
-    SessionStatusResponse, SystemLifecycleEvent, is_valid_pg_session_token,
+    SessionStatusResponse, SystemLifecycleEvent, is_disallowed_ui_char, is_valid_pg_session_token,
 };
 
 /// Current CLI-to-Agent wire protocol version.

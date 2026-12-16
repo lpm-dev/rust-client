@@ -38,6 +38,10 @@ pub const MAX_SESSION_LIFETIME_MS: u64 = MAX_BINDING_LIFETIME_SECS * 1_000;
 /// for the full 12-hour hard cap.
 pub const DEFAULT_SESSION_LEASE_SECS: u64 = 5 * 60;
 pub const DEFAULT_SESSION_LEASE_MS: u64 = DEFAULT_SESSION_LEASE_SECS * 1_000;
+/// Minimum wall-clock jump while `sleeping_since_ms` is armed that proves the
+/// host actually suspended (ignoring short pre-sleep ticks between
+/// `NSWorkspace.willSleepNotification` and CPU suspension).
+const SLEEP_GAP_THRESHOLD_MS: u64 = 60_000;
 /// Default per-binding concurrent PostgreSQL connection cap.
 pub const DEFAULT_PG_MAX_CONNECTIONS: u32 = 32;
 /// Maximum structured log entries retained in the Agent ring buffer.
@@ -146,13 +150,16 @@ pub struct PersistedEndedSession {
     pub pg_binding_ids: Vec<String>,
 }
 
-/// Persisted non-secret hard deadline for an active session so repeated
-/// Agent restarts + PG resumes can never extend past the original 12-hour cap.
+/// Persisted non-secret hard deadline and PG session-token digests for an
+/// active session so repeated Agent restarts + PG resumes can never extend past
+/// the original 12-hour cap and can only preserve authentic prior PG tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PersistedSessionDeadline {
     pub session_id: SessionId,
     pub hard_expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pg_token_digests: BTreeMap<String, String>,
 }
 
 /// Non-secret held-binding, alert, tombstone, and session-deadline state
@@ -392,6 +399,12 @@ impl LockedRelayGrant {
     }
 }
 
+struct ResumedPredecessor {
+    session_id: SessionId,
+    hard_expires_at_ms: Option<u64>,
+    pg_token_digests: Option<BTreeMap<String, String>>,
+}
+
 struct LiveSession {
     session_id: SessionId,
     home_digest: String,
@@ -415,7 +428,7 @@ struct LiveSession {
     http_env_keys: BTreeSet<String>,
     touched_databases: BTreeSet<String>,
     binding_use_counts: BTreeMap<String, u64>,
-    resumed_from: Option<(SessionId, Option<u64>)>,
+    resumed_from: Option<ResumedPredecessor>,
 }
 
 impl LiveSession {
@@ -486,6 +499,10 @@ pub struct SessionManager {
     /// Non-secret hard-expiry deadlines imported across Agent restarts so
     /// resumed sessions can never extend past their original 12-hour cap.
     known_session_deadlines: BTreeMap<SessionId, u64>,
+    /// Non-secret SHA-256 digests (`binding_id -> hex(sha256(token))`) for
+    /// active/vanished PG sessions so `resume_pg_tokens` can only preserve
+    /// tokens that actually belonged to the vanished predecessor session.
+    known_session_token_digests: BTreeMap<SessionId, BTreeMap<String, String>>,
     /// Relay revoke requests queued whenever any method reaps an expired
     /// session, drained by `BrokerCore::tick` so no revoke is ever dropped.
     pending_relay_revokes: BTreeMap<SessionId, RelayRevokeRequest>,
@@ -542,6 +559,23 @@ impl SessionManager {
         self.sleeping_since_ms = Some(now_ms);
     }
 
+    /// Explicitly finishes a sleep pause on wake, extending live leases by the
+    /// elapsed sleep duration (clamped to each session's 12-hour hard cap).
+    pub fn on_system_wake(&mut self, now_ms: u64) {
+        if let Some(sleep_start) = self.sleeping_since_ms.take()
+            && now_ms > sleep_start
+        {
+            let sleep_delta = now_ms - sleep_start;
+            for session in self.sessions.values_mut() {
+                session.expires_at_ms = session
+                    .expires_at_ms
+                    .saturating_add(sleep_delta)
+                    .min(session.hard_expires_at_ms);
+            }
+        }
+        self.reap_expired(now_ms);
+    }
+
     #[cfg(test)]
     pub(crate) fn allocate_test_orphan_ports(
         &mut self,
@@ -588,9 +622,23 @@ impl SessionManager {
         let mut active_session_deadlines: Vec<PersistedSessionDeadline> = self
             .sessions
             .iter()
-            .map(|(sid, s)| PersistedSessionDeadline {
-                session_id: sid.clone(),
-                hard_expires_at_ms: s.hard_expires_at_ms,
+            .map(|(sid, s)| {
+                let pg_token_digests = s
+                    .grant
+                    .pg_bindings
+                    .iter()
+                    .map(|pg| {
+                        (
+                            pg.binding_id.clone(),
+                            sha256_hex(pg.session_token.as_slice()),
+                        )
+                    })
+                    .collect();
+                PersistedSessionDeadline {
+                    session_id: sid.clone(),
+                    hard_expires_at_ms: s.hard_expires_at_ms,
+                    pg_token_digests,
+                }
             })
             .collect();
         for (sid, &deadline) in &self.known_session_deadlines {
@@ -598,6 +646,11 @@ impl SessionManager {
                 active_session_deadlines.push(PersistedSessionDeadline {
                     session_id: sid.clone(),
                     hard_expires_at_ms: deadline,
+                    pg_token_digests: self
+                        .known_session_token_digests
+                        .get(sid)
+                        .cloned()
+                        .unwrap_or_default(),
                 });
             }
         }
@@ -690,7 +743,22 @@ impl SessionManager {
         {
             if !self.ended_sessions.contains_key(&dl.session_id) {
                 self.known_session_deadlines
-                    .insert(dl.session_id, dl.hard_expires_at_ms);
+                    .insert(dl.session_id.clone(), dl.hard_expires_at_ms);
+                if !dl.pg_token_digests.is_empty() {
+                    let clean_digests: BTreeMap<String, String> = dl
+                        .pg_token_digests
+                        .into_iter()
+                        .filter(|(k, v)| {
+                            !k.is_empty()
+                                && v.len() == 64
+                                && v.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                        .collect();
+                    if !clean_digests.is_empty() {
+                        self.known_session_token_digests
+                            .insert(dl.session_id, clean_digests);
+                    }
+                }
             }
         }
     }
@@ -699,17 +767,25 @@ impl SessionManager {
     /// queuing Relay revoke requests into `pending_relay_revokes` so callers
     /// that do not drain revokes directly never drop a Relay revoke.
     pub fn reap_expired(&mut self, now_ms: u64) -> Vec<RelayRevokeRequest> {
+        let prev_now_ms = self.last_now_ms;
         self.observe_now_ms(now_ms);
         if let Some(sleep_start) = self.sleeping_since_ms
             && now_ms > sleep_start
         {
-            self.sleeping_since_ms = None;
-            let sleep_delta = now_ms - sleep_start;
-            for session in self.sessions.values_mut() {
-                session.expires_at_ms = session
-                    .expires_at_ms
-                    .saturating_add(sleep_delta)
-                    .min(session.hard_expires_at_ms);
+            let step_ms = now_ms.saturating_sub(prev_now_ms.max(sleep_start));
+            if step_ms >= SLEEP_GAP_THRESHOLD_MS {
+                self.sleeping_since_ms = None;
+                for session in self.sessions.values_mut() {
+                    session.expires_at_ms = session
+                        .expires_at_ms
+                        .saturating_add(step_ms)
+                        .min(session.hard_expires_at_ms);
+                }
+            } else {
+                // Pre-sleep ticks between `willSleepNotification` and CPU
+                // suspension keep advancing `sleeping_since_ms` rather than
+                // disarming the sleep pause prematurely.
+                self.sleeping_since_ms = Some(now_ms);
             }
         }
         self.ports.reap_expired_holds(now_ms);
@@ -724,6 +800,8 @@ impl SessionManager {
             .retain(|_, info| now_ms.saturating_sub(info.ended_at_ms) < ENDED_SESSION_TOMBSTONE_MS);
         self.known_session_deadlines
             .retain(|_, &mut exp| now_ms < exp.saturating_add(ENDED_SESSION_TOMBSTONE_MS));
+        self.known_session_token_digests
+            .retain(|sid, _| self.known_session_deadlines.contains_key(sid));
 
         let expired_ids: Vec<SessionId> = self
             .sessions
@@ -991,17 +1069,40 @@ impl SessionManager {
         let expires_at_ms = now_ms.saturating_add(lease_ttl_ms).min(hard_expires_at_ms);
 
         // Validate resumed PostgreSQL tokens before allocating ports so we
-        // never leak allocations on duplicate or colliding tokens.
+        // never leak allocations on duplicate, colliding, or unauthenticated tokens.
         if is_pg_resume && !request.resume_pg_tokens.is_empty() {
             if !active_http.is_empty() {
                 return Err(BrokerError::default_for(BrokerErrorCode::RestartRequired));
             }
+            let expected_digests = request
+                .resume_session_id
+                .as_ref()
+                .and_then(|prev_id| self.known_session_token_digests.get(prev_id))
+                .ok_or_else(|| {
+                    BrokerError::new(
+                        BrokerErrorCode::ScopeDenied,
+                        "resume_pg_tokens requires a recognized prior session record",
+                    )
+                })?;
             let mut batch_tokens = BTreeSet::new();
-            for token in request.resume_pg_tokens.values() {
+            for (binding_id, token) in &request.resume_pg_tokens {
                 if !is_valid_pg_session_token(token) {
                     return Err(BrokerError::new(
                         BrokerErrorCode::ScopeDenied,
                         "invalid PostgreSQL resume token format",
+                    ));
+                }
+                let expected = expected_digests.get(binding_id).ok_or_else(|| {
+                    BrokerError::new(
+                        BrokerErrorCode::ScopeDenied,
+                        "PostgreSQL resume token does not match prior session bindings",
+                    )
+                })?;
+                let actual = sha256_hex(token.as_bytes());
+                if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+                    return Err(BrokerError::new(
+                        BrokerErrorCode::ScopeDenied,
+                        "PostgreSQL resume token does not match prior session digest",
                     ));
                 }
                 if !batch_tokens.insert(token.as_bytes()) {
@@ -1228,6 +1329,7 @@ impl SessionManager {
         // for `abort_failed_open` to restore it if the initial Relay grant fails.
         let resumed_from = if is_pg_resume && let Some(prev_id) = &request.resume_session_id {
             let prev_deadline = self.known_session_deadlines.remove(prev_id);
+            let prev_digests = self.known_session_token_digests.remove(prev_id);
             self.insert_ended_tombstone(
                 prev_id.clone(),
                 EndedSessionInfo {
@@ -1240,11 +1342,25 @@ impl SessionManager {
                     scrub_secrets: Vec::new(),
                 },
             );
-            Some((prev_id.clone(), prev_deadline))
+            Some(ResumedPredecessor {
+                session_id: prev_id.clone(),
+                hard_expires_at_ms: prev_deadline,
+                pg_token_digests: prev_digests,
+            })
         } else {
             None
         };
 
+        let pg_digests: BTreeMap<String, String> = locked_grant
+            .pg_bindings
+            .iter()
+            .map(|pg| {
+                (
+                    pg.binding_id.clone(),
+                    sha256_hex(pg.session_token.as_slice()),
+                )
+            })
+            .collect();
         let live = LiveSession {
             session_id: session_id.clone(),
             home_digest: request.home.home_digest.clone(),
@@ -1270,6 +1386,10 @@ impl SessionManager {
         };
         self.known_session_deadlines
             .insert(session_id.clone(), hard_expires_at_ms);
+        if !pg_digests.is_empty() {
+            self.known_session_token_digests
+                .insert(session_id.clone(), pg_digests);
+        }
         self.sessions.insert(session_id, live);
 
         Ok(PreparedSessionOpen {
@@ -1283,14 +1403,20 @@ impl SessionManager {
         let removed = self.sessions.remove(session_id);
         let existed = removed.is_some();
         if let Some(live) = removed
-            && let Some((prev_id, prev_deadline)) = live.resumed_from
+            && let Some(prev) = live.resumed_from
         {
-            self.ended_sessions.remove(&prev_id);
-            if let Some(orig_exp) = prev_deadline {
-                self.known_session_deadlines.insert(prev_id, orig_exp);
+            self.ended_sessions.remove(&prev.session_id);
+            if let Some(orig_exp) = prev.hard_expires_at_ms {
+                self.known_session_deadlines
+                    .insert(prev.session_id.clone(), orig_exp);
+            }
+            if let Some(orig_digests) = prev.pg_token_digests {
+                self.known_session_token_digests
+                    .insert(prev.session_id, orig_digests);
             }
         }
         self.known_session_deadlines.remove(session_id);
+        self.known_session_token_digests.remove(session_id);
         self.ports.abort_session(session_id);
         existed
     }
@@ -1469,6 +1595,7 @@ impl SessionManager {
         now_ms: u64,
     ) {
         self.known_session_deadlines.remove(sid);
+        self.known_session_token_digests.remove(sid);
         self.insert_ended_tombstone(
             sid.clone(),
             EndedSessionInfo {
@@ -2057,6 +2184,23 @@ impl OperationReplayCache {
         self.entries.clear();
         self.order.clear();
     }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn compute_pg_credential_group_key(host: &str, port: u16, user: &str) -> String {
@@ -2660,15 +2804,24 @@ mod tests {
             Some(now_ms + 120_000 + DEFAULT_SESSION_LEASE_MS)
         );
 
-        // Sleep 20 minutes starting at +130s; session remains live on wake with remaining lease.
+        // Sleep 20 minutes starting at +130s, WITH pre-sleep ticks arriving at
+        // +130.5s and +131s before actual suspension; session MUST survive wake!
         mgr.on_system_sleep(now_ms + 130_000);
-        let wake_ms = now_ms + 130_000 + 20 * 60 * 1_000;
+        assert!(mgr.session_status(&sid, now_ms + 130_500).active);
+        assert!(mgr.reap_expired(now_ms + 131_000).is_empty());
+        let wake_ms = now_ms + 131_000 + 20 * 60 * 1_000;
         let after_wake = mgr.renew_session(&sid, wake_ms);
         assert!(after_wake.ok);
         assert_eq!(
             after_wake.expires_at_ms,
             Some(wake_ms + DEFAULT_SESSION_LEASE_MS)
         );
+
+        // Also test explicit `on_system_wake` after a short 15-second sleep with pre-sleep tick.
+        mgr.on_system_sleep(wake_ms + 1_000);
+        assert!(mgr.reap_expired(wake_ms + 1_500).is_empty());
+        mgr.on_system_wake(wake_ms + 16_500);
+        assert!(mgr.session_status(&sid, wake_ms + 17_000).active);
 
         // Keep renewing periodically until near the 1-hour hard cap; renewal clamps to hard cap.
         let mut cursor = wake_ms;
@@ -2757,22 +2910,23 @@ mod tests {
             orig_token.as_str()
         );
 
-        // Another resumed session trying to collide with the now-live token is rejected.
-        let mut collide_req = sample_open_req();
-        collide_req.resume_session_id = Some(SessionId::new("ses_other_vanished").unwrap());
-        collide_req
-            .resume_pg_tokens
-            .insert("pg-main".to_owned(), orig_token);
-        let collide_err = restarted
+        // Fabricated/unrecognized predecessor ID cannot choose a custom PG token.
+        let mut spoof_req = sample_open_req();
+        spoof_req.resume_session_id = Some(SessionId::new("ses_unknown_spoof").unwrap());
+        spoof_req.resume_pg_tokens.insert(
+            "pg-main".to_owned(),
+            Zeroizing::new(format!("lpms_{}", "B".repeat(43))),
+        );
+        let spoof_err = restarted
             .open_session(
-                &collide_req,
+                &spoof_req,
                 &sample_meta(),
                 &[sample_pg()],
                 &[],
                 None,
                 now_ms + 6_000,
             )
-            .expect_err("colliding resume token must be refused");
-        assert_eq!(collide_err.code, BrokerErrorCode::ScopeDenied);
+            .expect_err("fabricated predecessor ID must not be allowed to supply resume_pg_tokens");
+        assert_eq!(spoof_err.code, BrokerErrorCode::ScopeDenied);
     }
 }

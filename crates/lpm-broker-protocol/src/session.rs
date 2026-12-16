@@ -36,6 +36,21 @@ pub const MAX_LOG_FIELD_BYTES: usize = 256;
 pub const PG_SESSION_TOKEN_PREFIX: &str = "lpms_";
 pub const PG_SESSION_TOKEN_RANDOM_CHARS: usize = 43;
 
+/// Returns true iff `c` is a disallowed control or Unicode bidi/format
+/// character that could spoof UI approval labels or inject terminal escapes.
+pub fn is_disallowed_ui_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 /// Returns true iff `token` matches the exact 256-bit PostgreSQL session token format.
 pub fn is_valid_pg_session_token(token: &str) -> bool {
     let Some(suffix) = token.strip_prefix(PG_SESSION_TOKEN_PREFIX) else {
@@ -162,15 +177,17 @@ impl OpenSessionRequest {
         lpm_env::resolver::validate_env_name(&self.environment)
             .map_err(|err| format!("invalid environment name: {err}"))?;
         if let Some(root) = &self.project_root
-            && (root.len() > 512 || root.chars().any(char::is_control))
-        {
-            return Err("project_root exceeds 512 bytes or contains control characters".to_owned());
-        }
-        if let Some(label) = &self.command_label
-            && (label.len() > 256 || label.chars().any(char::is_control))
+            && (root.len() > 512 || root.chars().any(is_disallowed_ui_char))
         {
             return Err(
-                "command_label exceeds 256 bytes or contains control characters".to_owned(),
+                "project_root exceeds 512 bytes or contains control/bidi characters".to_owned(),
+            );
+        }
+        if let Some(label) = &self.command_label
+            && (label.len() > 256 || label.chars().any(is_disallowed_ui_char))
+        {
+            return Err(
+                "command_label exceeds 256 bytes or contains control/bidi characters".to_owned(),
             );
         }
         if let Some(ids) = &self.binding_ids {
@@ -494,6 +511,7 @@ pub enum SystemLifecycleEvent {
     ScreenLocked,
     ScreenUnlocked,
     SystemWillSleep,
+    SystemDidWake,
     FastUserSwitchedOut,
     SessionLoggingOut,
 }
@@ -1143,6 +1161,11 @@ mod tests {
 
         req.resume_pg_tokens
             .insert("pg-1".to_owned(), Zeroizing::new("short-token".to_owned()));
+        assert!(req.validate().is_err());
+
+        // Bidi override characters in command_label must be rejected.
+        req.resume_pg_tokens.clear();
+        req.command_label = Some("lpm run build\u{202E}evil".to_owned());
         assert!(req.validate().is_err());
     }
 

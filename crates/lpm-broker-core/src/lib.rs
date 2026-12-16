@@ -345,6 +345,9 @@ impl BrokerCore {
                 self.locked_cache.clear_all();
                 self.sessions.on_system_sleep(now_ms);
             }
+            SystemLifecycleEvent::SystemDidWake => {
+                self.sessions.on_system_wake(now_ms);
+            }
             SystemLifecycleEvent::FastUserSwitchedOut | SystemLifecycleEvent::SessionLoggingOut => {
                 let removal = self.windows.end_all();
                 effects.dismissed_prompt_ids = removal.dismissed_prompt_ids;
