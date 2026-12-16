@@ -1467,3 +1467,1174 @@ fn query_from_lockfile_refuses_node_modules_fallback_and_omits_unloaded_vulnerab
         pkgs[0]
     );
 }
+
+#[test]
+fn query_graph_operators_traverse_transitively_and_survive_cycles() {
+    let project = TempProject::without_package_json();
+    let integrity = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let id_a = lpm_common::PackageInstanceId::derive(
+        "alpha",
+        "1.0.0",
+        "registry+https://registry.npmjs.org",
+        "root/alpha",
+    );
+    let id_b = lpm_common::PackageInstanceId::derive(
+        "beta",
+        "1.0.0",
+        "registry+https://registry.npmjs.org",
+        "root/alpha/beta",
+    );
+    let id_c = lpm_common::PackageInstanceId::derive(
+        "gamma",
+        "1.0.0",
+        "registry+https://registry.npmjs.org",
+        "root/alpha/beta/gamma",
+    );
+
+    let mut pkg_a = lpm_lockfile::LockedPackage {
+        instance_id: Some(id_a),
+        name: "alpha".into(),
+        version: "1.0.0".into(),
+        source: Some("registry+https://registry.npmjs.org".into()),
+        integrity: Some(integrity.into()),
+        ..Default::default()
+    };
+    pkg_a.dependencies.push("beta@1.0.0".into());
+    pkg_a.dependency_targets.insert("beta".into(), id_b);
+
+    let mut pkg_b = lpm_lockfile::LockedPackage {
+        instance_id: Some(id_b),
+        name: "beta".into(),
+        version: "1.0.0".into(),
+        source: Some("registry+https://registry.npmjs.org".into()),
+        integrity: Some(integrity.into()),
+        ..Default::default()
+    };
+    pkg_b.dependencies.push("gamma@1.0.0".into());
+    pkg_b.dependency_targets.insert("gamma".into(), id_c);
+
+    // Cycle back from gamma -> beta.
+    let mut pkg_c = lpm_lockfile::LockedPackage {
+        instance_id: Some(id_c),
+        name: "gamma".into(),
+        version: "1.0.0".into(),
+        source: Some("registry+https://registry.npmjs.org".into()),
+        integrity: Some(integrity.into()),
+        ..Default::default()
+    };
+    pkg_c.dependencies.push("beta@1.0.0".into());
+    pkg_c.dependency_targets.insert("beta".into(), id_b);
+
+    let mut lockfile = lpm_lockfile::Lockfile {
+        metadata: lpm_lockfile::LockfileMetadata {
+            lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
+            resolved_with: None,
+            auto_isolated_peer_conflicts: false,
+        },
+        packages: vec![pkg_a, pkg_b, pkg_c],
+        ..Default::default()
+    };
+    lockfile.root_resolutions.insert(
+        "alpha".into(),
+        lpm_lockfile::LockedRootResolution {
+            instance_id: Some(id_a),
+            package: "alpha".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+        },
+    );
+    let mut imp = lpm_lockfile::ImporterSnapshot::default();
+    imp.dependencies.insert("alpha".into(), "1.0.0".into());
+    lockfile.importers.insert(".".into(), imp);
+    lockfile
+        .write_to_file(&project.path().join("lpm.lock"))
+        .unwrap();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"graph-ops","version":"1.0.0","dependencies":{"alpha":"1.0.0"}}"#,
+    )
+    .unwrap();
+
+    let run_names = |selector: &str| -> Vec<String> {
+        let out = lpm(&project)
+            .args(["--json", "query", "--from-lockfile", selector])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "query `{selector}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut names: Vec<String> = report["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    assert_eq!(run_names("#alpha >> #gamma"), vec!["gamma"]);
+    assert_eq!(run_names(":root >> #gamma"), vec!["gamma"]);
+    assert_eq!(run_names(":has(#gamma)"), vec!["beta"]);
+    assert_eq!(
+        run_names(":depends-on(#gamma)"),
+        vec!["alpha", "beta", "gamma"]
+    );
+}
+
+#[test]
+fn query_explain_json_envelope_and_human_output_include_path_predicates_and_tag_files() {
+    let project = TempProject::without_package_json();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"explain-demo","version":"1.0.0","dependencies":{"wrapper":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("package-lock.json"),
+        r#"{
+  "name": "explain-demo",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "explain-demo",
+      "version": "1.0.0",
+      "dependencies": { "wrapper": "1.0.0" }
+    },
+    "node_modules/wrapper": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/wrapper/-/wrapper-1.0.0.tgz",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+      "dependencies": { "risky": "2.0.0" }
+    },
+    "node_modules/risky": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/risky/-/risky-2.0.0.tgz",
+      "integrity": "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=="
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let wrapper_dir = project.path().join("node_modules/wrapper");
+    let risky_dir = project.path().join("node_modules/risky");
+    std::fs::create_dir_all(&wrapper_dir).unwrap();
+    std::fs::create_dir_all(&risky_dir).unwrap();
+    std::fs::write(
+        wrapper_dir.join("package.json"),
+        r#"{"name":"wrapper","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(wrapper_dir.join("index.js"), "module.exports = 1;\n").unwrap();
+    std::fs::write(
+        risky_dir.join("package.json"),
+        r#"{"name":"risky","version":"2.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        risky_dir.join("index.js"),
+        "module.exports = function(x) { return eval(x); };\n",
+    )
+    .unwrap();
+
+    let json_out = lpm(&project)
+        .args(["--json", "query", "--explain", ":prod:eval"])
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "json --explain failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&json_out.stdout),
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    insta::assert_json_snapshot!(envelope, @r#"
+    {
+      "success": true,
+      "selector": ":prod:eval",
+      "count": 1,
+      "undecided": 0,
+      "packages": [
+        {
+          "name": "risky",
+          "version": "2.0.0",
+          "path": "node_modules/risky",
+          "explanation": {
+            "path_from_root": [
+              "root",
+              "wrapper@1.0.0",
+              "risky@2.0.0"
+            ],
+            "matched_predicates": [
+              ":prod",
+              ":eval"
+            ],
+            "tag_files": {
+              ":eval": {
+                "files": [
+                  "index.js"
+                ],
+                "file_count": 1
+              }
+            }
+          }
+        }
+      ]
+    }
+    "#);
+
+    let human_out = lpm(&project)
+        .args(["query", "--explain", ":prod:eval"])
+        .output()
+        .unwrap();
+    assert!(human_out.status.success());
+    let human_stdout = String::from_utf8_lossy(&human_out.stdout);
+    assert!(
+        human_stdout.contains("root -> wrapper@1.0.0 -> risky@2.0.0"),
+        "expected shortest path in human --explain output, got:\n{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains(":prod, :eval"),
+        "expected matched predicates in human --explain output, got:\n{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("index.js"),
+        "expected file evidence in human --explain output, got:\n{human_stdout}"
+    );
+
+    // Undecided packages under --explain appear in `undecided_packages` with identity fields in JSON mode.
+    let undecided_out = lpm(&project)
+        .args(["--json", "query", "--explain", ":provenance"])
+        .output()
+        .unwrap();
+    assert!(undecided_out.status.success());
+    let undecided_json: serde_json::Value = serde_json::from_slice(&undecided_out.stdout).unwrap();
+    insta::assert_json_snapshot!(undecided_json, @r#"
+    {
+      "success": true,
+      "selector": ":provenance",
+      "count": 0,
+      "undecided": 2,
+      "packages": [],
+      "undecided_packages": [
+        {
+          "name": "risky",
+          "version": "2.0.0",
+          "path": "node_modules/risky",
+          "reasons": [
+            "lockfile metadata unavailable for ':provenance'"
+          ]
+        },
+        {
+          "name": "wrapper",
+          "version": "1.0.0",
+          "path": "node_modules/wrapper",
+          "reasons": [
+            "lockfile metadata unavailable for ':provenance'"
+          ]
+        }
+      ]
+    }
+    "#);
+}
+
+#[test]
+fn query_against_file_and_git_ref_detects_added_and_changed_packages_and_rejects_flag_refs() {
+    let project = TempProject::without_package_json();
+    let int_v1_owned = integrity_for(b"baseline-v1");
+    let int_v2_owned = integrity_for(b"tampered-v2");
+    let int_bumped_v2_owned = integrity_for(b"bumped-v2");
+    let int_v1 = int_v1_owned.as_str();
+    let int_v2 = int_v2_owned.as_str();
+    let int_bumped_v2 = int_bumped_v2_owned.as_str();
+    let source = "registry+https://registry.npmjs.org";
+
+    let make_lockfile =
+        |mut packages: Vec<lpm_lockfile::LockedPackage>,
+         roots: Vec<(&str, lpm_common::PackageInstanceId, &str)>| {
+            packages.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version)));
+            let mut lf = lpm_lockfile::Lockfile {
+                metadata: lpm_lockfile::LockfileMetadata {
+                    lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
+                    resolved_with: None,
+                    auto_isolated_peer_conflicts: false,
+                },
+                packages,
+                ..Default::default()
+            };
+            let mut imp = lpm_lockfile::ImporterSnapshot::default();
+            for (name, id, version) in roots {
+                lf.root_resolutions.insert(
+                    name.into(),
+                    lpm_lockfile::LockedRootResolution {
+                        instance_id: Some(id),
+                        package: name.into(),
+                        version: version.into(),
+                        source: Some(source.into()),
+                    },
+                );
+                imp.dependencies.insert(name.into(), version.into());
+            }
+            lf.importers.insert(".".into(), imp);
+            lf
+        };
+
+    let stable_id = lpm_common::PackageInstanceId::derive("stable", "1.0.0", source, "root/stable");
+    let bumped_v1_id =
+        lpm_common::PackageInstanceId::derive("bumped", "1.0.0", source, "root/bumped");
+    let bumped_v2_id =
+        lpm_common::PackageInstanceId::derive("bumped", "2.0.0", source, "root/bumped");
+    let tampered_id =
+        lpm_common::PackageInstanceId::derive("tampered", "1.0.0", source, "root/tampered");
+    let added_id =
+        lpm_common::PackageInstanceId::derive("brand-new", "1.0.0", source, "root/brand-new");
+
+    let baseline_lf = make_lockfile(
+        vec![
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(stable_id),
+                name: "stable".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+                integrity: Some(int_v1.into()),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(bumped_v1_id),
+                name: "bumped".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+                integrity: Some(int_v1.into()),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(tampered_id),
+                name: "tampered".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+                integrity: Some(int_v1.into()),
+                ..Default::default()
+            },
+        ],
+        vec![
+            ("stable", stable_id, "1.0.0"),
+            ("bumped", bumped_v1_id, "1.0.0"),
+            ("tampered", tampered_id, "1.0.0"),
+        ],
+    );
+
+    let current_lf = make_lockfile(
+        vec![
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(stable_id),
+                name: "stable".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+                integrity: Some(int_v1.into()),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(bumped_v2_id),
+                name: "bumped".into(),
+                version: "2.0.0".into(),
+                source: Some(source.into()),
+                integrity: Some(int_bumped_v2.into()),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(tampered_id),
+                name: "tampered".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+                integrity: Some(int_v2.into()),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(added_id),
+                name: "brand-new".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+                integrity: Some(int_v1.into()),
+                ..Default::default()
+            },
+        ],
+        vec![
+            ("stable", stable_id, "1.0.0"),
+            ("bumped", bumped_v2_id, "2.0.0"),
+            ("tampered", tampered_id, "1.0.0"),
+            ("brand-new", added_id, "1.0.0"),
+        ],
+    );
+
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"diff-demo","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    // Commit baseline lpm.lock in a temporary git repository.
+    baseline_lf
+        .write_to_file(&project.path().join("lpm.lock"))
+        .unwrap();
+    baseline_lf
+        .write_to_file(&project.path().join("baseline.lock"))
+        .unwrap();
+
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(project.path())
+            .env("GIT_AUTHOR_NAME", "LPM Test")
+            .env("GIT_AUTHOR_EMAIL", "test@lpm.dev")
+            .env("GIT_COMMITTER_NAME", "LPM Test")
+            .env("GIT_COMMITTER_EMAIL", "test@lpm.dev")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&status.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "lpm.lock", "package.json"]);
+    git(&["commit", "-q", "-m", "baseline"]);
+
+    // Overwrite lpm.lock with the updated lockfile.
+    current_lf
+        .write_to_file(&project.path().join("lpm.lock"))
+        .unwrap();
+
+    let run_diff_names = |selector: &str, against: &str| -> Vec<String> {
+        let out = lpm(&project)
+            .args([
+                "--json",
+                "query",
+                "--from-lockfile",
+                "--against",
+                against,
+                selector,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "query `{selector}` --against `{against}` failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut names: Vec<String> = report["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // Both explicit file path and git ref (`HEAD`) produce identical semantic diffs.
+    for against in ["baseline.lock", "HEAD"] {
+        assert_eq!(run_diff_names(":added", against), vec!["brand-new"]);
+        assert_eq!(
+            run_diff_names(":changed", against),
+            vec!["bumped", "tampered"]
+        );
+        assert_eq!(run_diff_names(":changed(version)", against), vec!["bumped"]);
+        assert_eq!(
+            run_diff_names(":changed(integrity)", against),
+            vec!["tampered"]
+        );
+    }
+
+    // Missing --against must fail with a clear error.
+    let missing_flag = lpm(&project)
+        .args(["query", "--from-lockfile", ":added"])
+        .output()
+        .unwrap();
+    assert!(!missing_flag.status.success());
+    assert!(String::from_utf8_lossy(&missing_flag.stderr).contains("--against"));
+
+    // Leading-dash git refs must be rejected before invoking git.
+    let bad_ref = lpm(&project)
+        .args(["query", "--from-lockfile", "--against=-malicious", ":added"])
+        .output()
+        .unwrap();
+    assert!(!bad_ref.status.success());
+    assert!(String::from_utf8_lossy(&bad_ref.stderr).contains("invalid `--against`"));
+}
+
+#[test]
+fn query_inventory_selectors_classify_overridden_missing_and_platform_skipped_packages() {
+    let project = TempProject::without_package_json();
+    let source = "registry+https://registry.npmjs.org";
+    let integrity = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let present_id =
+        lpm_common::PackageInstanceId::derive("present", "2.0.0", source, "root/present");
+    let missing_id =
+        lpm_common::PackageInstanceId::derive("absent-pkg", "1.0.0", source, "root/absent-pkg");
+    let skipped_id =
+        lpm_common::PackageInstanceId::derive("other-os-pkg", "1.0.0", source, "root/other-os-pkg");
+
+    let mut lockfile = lpm_lockfile::Lockfile {
+        metadata: lpm_lockfile::LockfileMetadata {
+            lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
+            resolved_with: None,
+            auto_isolated_peer_conflicts: false,
+        },
+        packages: vec![
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(missing_id),
+                name: "absent-pkg".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+                integrity: Some(integrity.into()),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(skipped_id),
+                name: "other-os-pkg".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+                integrity: Some(integrity.into()),
+                optional: true,
+                os: vec!["nonexistent-os-xyz".into()],
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(present_id),
+                name: "present".into(),
+                version: "2.0.0".into(),
+                source: Some(source.into()),
+                integrity: Some(integrity.into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    for (name, id, ver) in [
+        ("present", present_id, "2.0.0"),
+        ("absent-pkg", missing_id, "1.0.0"),
+        ("other-os-pkg", skipped_id, "1.0.0"),
+    ] {
+        lockfile.root_resolutions.insert(
+            name.into(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(id),
+                package: name.into(),
+                version: ver.into(),
+                source: Some(source.into()),
+            },
+        );
+    }
+    let mut imp = lpm_lockfile::ImporterSnapshot::default();
+    imp.dependencies.insert("present".into(), "^1.0.0".into());
+    imp.dependencies.insert("absent-pkg".into(), "1.0.0".into());
+    imp.optional_dependencies
+        .insert("other-os-pkg".into(), "1.0.0".into());
+    imp.lpm_overrides.insert("present".into(), "2.0.0".into());
+    lockfile.importers.insert(".".into(), imp);
+    lockfile
+        .write_to_file(&project.path().join("lpm.lock"))
+        .unwrap();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"inv-demo","version":"1.0.0","dependencies":{"present":"^1.0.0","absent-pkg":"1.0.0"},"optionalDependencies":{"other-os-pkg":"1.0.0"},"lpm":{"overrides":{"present":"2.0.0"}}}"#,
+    )
+    .unwrap();
+
+    // Install only `present` on disk so `absent-pkg` is missing and `other-os-pkg` is platform-skipped.
+    let present_dir = project.path().join("node_modules/present");
+    std::fs::create_dir_all(&present_dir).unwrap();
+    std::fs::write(
+        present_dir.join("package.json"),
+        r#"{"name":"present","version":"2.0.0"}"#,
+    )
+    .unwrap();
+
+    let run_names = |args: &[&str]| -> Vec<String> {
+        let out = lpm(&project).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "args {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut names: Vec<String> = report["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    assert_eq!(
+        run_names(&["--json", "query", "--from-lockfile", ":overridden"]),
+        vec!["present"]
+    );
+    assert_eq!(
+        run_names(&["--json", "query", ":missing"]),
+        vec!["absent-pkg"]
+    );
+    assert_eq!(
+        run_names(&["--json", "query", ":platform-skipped"]),
+        vec!["other-os-pkg"]
+    );
+
+    // `--from-lockfile` must reject `:missing` and `:platform-skipped`.
+    for selector in [":missing", ":platform-skipped"] {
+        let rejected = lpm(&project)
+            .args(["query", "--from-lockfile", selector])
+            .output()
+            .unwrap();
+        assert!(
+            !rejected.status.success(),
+            "`{selector}` must be rejected with --from-lockfile"
+        );
+    }
+}
+
+#[test]
+fn query_mermaid_renders_dependency_graph_for_npm_lockfile_projects() {
+    let project = TempProject::without_package_json();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"npm-mermaid","version":"1.0.0","dependencies":{"mid":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("package-lock.json"),
+        r#"{
+  "name": "npm-mermaid",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "npm-mermaid",
+      "version": "1.0.0",
+      "dependencies": { "mid": "1.0.0" }
+    },
+    "node_modules/mid": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/mid/-/mid-1.0.0.tgz",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+      "dependencies": { "leaf": "2.0.0" }
+    },
+    "node_modules/leaf": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/leaf/-/leaf-2.0.0.tgz",
+      "integrity": "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=="
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let out = lpm(&project)
+        .args(["query", "--from-lockfile", "#mid", "--format", "mermaid"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "npm mermaid query failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("graph TD\n"), "got:\n{stdout}");
+    assert!(stdout.contains("mid@1.0.0"), "got:\n{stdout}");
+    assert!(stdout.contains("leaf@2.0.0"), "got:\n{stdout}");
+    assert!(
+        stdout.contains("-->"),
+        "expected dependency edge, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn query_against_workspace_root_union_lockfile_matches_itself_without_false_additions() {
+    let project = TempProject::without_package_json();
+    let source = "registry+https://registry.npmjs.org";
+    let int_root = integrity_for(b"ws-root-dep");
+    let int_root_tampered = integrity_for(b"ws-root-dep-tampered");
+    let int_member = integrity_for(b"ws-member-dep");
+    let root_id =
+        lpm_common::PackageInstanceId::derive("root-tool", "1.0.0", source, "root/root-tool");
+    let member_id =
+        lpm_common::PackageInstanceId::derive("member-lib", "1.0.0", source, "app/member-lib");
+
+    let build_union = |root_integrity: &str| {
+        let mut root_standalone = lpm_lockfile::Lockfile::default();
+        root_standalone.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        root_standalone.packages.push(lpm_lockfile::LockedPackage {
+            instance_id: Some(root_id),
+            name: "root-tool".into(),
+            version: "1.0.0".into(),
+            source: Some(source.into()),
+            integrity: Some(root_integrity.into()),
+            ..Default::default()
+        });
+        root_standalone.root_resolutions.insert(
+            "root-tool".into(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(root_id),
+                package: "root-tool".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+            },
+        );
+        let mut root_snap = lpm_lockfile::ImporterSnapshot::default();
+        root_snap
+            .dependencies
+            .insert("root-tool".into(), "1.0.0".into());
+        root_standalone.importers.insert(".".into(), root_snap);
+
+        let mut member_standalone = lpm_lockfile::Lockfile::default();
+        member_standalone.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        member_standalone
+            .packages
+            .push(lpm_lockfile::LockedPackage {
+                instance_id: Some(member_id),
+                name: "member-lib".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+                integrity: Some(int_member.clone()),
+                ..Default::default()
+            });
+        member_standalone.root_resolutions.insert(
+            "member-lib".into(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(member_id),
+                package: "member-lib".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+            },
+        );
+        let mut member_snap = lpm_lockfile::ImporterSnapshot::default();
+        member_snap
+            .dependencies
+            .insert("member-lib".into(), "1.0.0".into());
+        member_standalone.importers.insert(".".into(), member_snap);
+
+        let mut union = lpm_lockfile::Lockfile::default();
+        union.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        union.absorb_importer(".", root_standalone).unwrap();
+        union
+            .absorb_importer("packages/app", member_standalone)
+            .unwrap();
+        union
+    };
+
+    let current = build_union(&int_root);
+    let tampered = build_union(&int_root_tampered);
+    current
+        .write_to_file(&project.path().join("lpm.lock"))
+        .unwrap();
+    current
+        .write_to_file(&project.path().join("baseline.lock"))
+        .unwrap();
+    tampered
+        .write_to_file(&project.path().join("tampered.lock"))
+        .unwrap();
+    std::fs::create_dir_all(project.path().join("packages/app")).unwrap();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"ws-root","private":true,"workspaces":["packages/*"],"dependencies":{"root-tool":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("packages/app/package.json"),
+        r#"{"name":"app","version":"1.0.0","dependencies":{"member-lib":"1.0.0"}}"#,
+    )
+    .unwrap();
+
+    for selector in [":added", ":changed", ":changed(integrity)"] {
+        let out = lpm(&project)
+            .args([
+                "--json",
+                "query",
+                "--from-lockfile",
+                "--against",
+                "baseline.lock",
+                selector,
+                "--expect",
+                "0",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "workspace-root self-diff `{selector}` failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Integrity change on root-tool must be detected against tampered baseline.
+    let changed_out = lpm(&project)
+        .args([
+            "--json",
+            "query",
+            "--from-lockfile",
+            "--against",
+            "tampered.lock",
+            ":changed(integrity)",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        changed_out.status.success(),
+        "workspace-root changed(integrity) failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&changed_out.stdout),
+        String::from_utf8_lossy(&changed_out.stderr)
+    );
+    let changed_json: serde_json::Value = serde_json::from_slice(&changed_out.stdout).unwrap();
+    let changed_names: Vec<&str> = changed_json["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(changed_names, vec!["root-tool"]);
+}
+
+#[test]
+fn query_npm_missing_matches_required_absent_packages_and_tolerates_missing_or_scripts_union() {
+    let project = TempProject::without_package_json();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"npm-missing","version":"1.0.0","dependencies":{"present":"1.0.0","required-gone":"1.0.0"},"optionalDependencies":{"opt-gone":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("package-lock.json"),
+        r#"{
+  "name": "npm-missing",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "npm-missing",
+      "version": "1.0.0",
+      "dependencies": { "present": "1.0.0", "required-gone": "1.0.0" },
+      "optionalDependencies": { "opt-gone": "1.0.0" }
+    },
+    "node_modules/present": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/present/-/present-1.0.0.tgz",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    },
+    "node_modules/required-gone": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/required-gone/-/required-gone-1.0.0.tgz",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    },
+    "node_modules/opt-gone": {
+      "version": "1.0.0",
+      "optional": true,
+      "resolved": "https://registry.npmjs.org/opt-gone/-/opt-gone-1.0.0.tgz",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    // Only install `present` (with a postinstall script); leave `required-gone` and `opt-gone` absent.
+    // Record npm's hidden lockfile with `present` and `required-gone` (omitting `opt-gone`, as npm
+    // does for platform-excluded optional dependencies) so `opt-gone` is `NotInstalled` while
+    // `required-gone` is `LocalMissing`.
+    let present_dir = project.path().join("node_modules/present");
+    std::fs::create_dir_all(&present_dir).unwrap();
+    std::fs::write(
+        present_dir.join("package.json"),
+        r#"{"name":"present","version":"1.0.0","scripts":{"postinstall":"echo hi"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("node_modules/.package-lock.json"),
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "node_modules/present": { "version": "1.0.0" },
+    "node_modules/required-gone": { "version": "1.0.0" }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let missing_out = lpm(&project)
+        .args(["--json", "query", ":missing"])
+        .output()
+        .unwrap();
+    assert!(
+        missing_out.status.success(),
+        "npm `:missing` query failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&missing_out.stdout),
+        String::from_utf8_lossy(&missing_out.stderr)
+    );
+    let missing_json: serde_json::Value = serde_json::from_slice(&missing_out.stdout).unwrap();
+    let names: Vec<&str> = missing_json["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["required-gone"]);
+
+    // Union `:missing,:scripts` must succeed without aborting when opening absent package directories.
+    let union_out = lpm(&project)
+        .args(["--json", "query", ":missing,:scripts"])
+        .output()
+        .unwrap();
+    assert!(
+        union_out.status.success(),
+        "`:missing,:scripts` failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&union_out.stdout),
+        String::from_utf8_lossy(&union_out.stderr)
+    );
+    let union_json: serde_json::Value = serde_json::from_slice(&union_out.stdout).unwrap();
+    let mut union_names: Vec<&str> = union_json["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    union_names.sort();
+    assert_eq!(union_names, vec!["present", "required-gone"]);
+}
+
+#[test]
+fn query_workspace_member_self_diff_preserves_distinct_same_coordinate_root_instances() {
+    let project = TempProject::without_package_json();
+    let source = "registry+https://registry.npmjs.org";
+    let int_shared = integrity_for(b"shared-pkg");
+    let int_peer_a = integrity_for(b"peer-17");
+    let int_peer_b = integrity_for(b"peer-18");
+
+    let peer_17_id = lpm_common::PackageInstanceId::derive("peer", "17.0.0", source, "peer-17");
+    let peer_18_id = lpm_common::PackageInstanceId::derive("peer", "18.0.0", source, "peer-18");
+    let member_shared_id =
+        lpm_common::PackageInstanceId::derive("shared", "1.0.0", source, "shared-with-17");
+    let root_shared_id =
+        lpm_common::PackageInstanceId::derive("shared", "1.0.0", source, "shared-with-18");
+
+    // Workspace root has shared@1.0.0 with peer@18.0.0.
+    let mut root_standalone = lpm_lockfile::Lockfile::default();
+    root_standalone.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+    let mut root_shared = lpm_lockfile::LockedPackage {
+        instance_id: Some(root_shared_id),
+        name: "shared".into(),
+        version: "1.0.0".into(),
+        source: Some(source.into()),
+        integrity: Some(int_shared.clone()),
+        ..Default::default()
+    };
+    root_shared
+        .dependency_targets
+        .insert("peer".into(), peer_18_id);
+    root_shared.dependencies.push("peer@18.0.0".into());
+    let peer_18 = lpm_lockfile::LockedPackage {
+        instance_id: Some(peer_18_id),
+        name: "peer".into(),
+        version: "18.0.0".into(),
+        source: Some(source.into()),
+        integrity: Some(int_peer_b),
+        ..Default::default()
+    };
+    root_standalone.packages = vec![peer_18, root_shared];
+    root_standalone.root_resolutions.insert(
+        "shared".into(),
+        lpm_lockfile::LockedRootResolution {
+            instance_id: Some(root_shared_id),
+            package: "shared".into(),
+            version: "1.0.0".into(),
+            source: Some(source.into()),
+        },
+    );
+    let mut root_snap = lpm_lockfile::ImporterSnapshot::default();
+    root_snap
+        .dependencies
+        .insert("shared".into(), "1.0.0".into());
+    root_standalone.importers.insert(".".into(), root_snap);
+
+    // Workspace member has shared@1.0.0 with peer@17.0.0 and declares an override for `shared`.
+    let mut member_standalone = lpm_lockfile::Lockfile::default();
+    member_standalone.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+    let mut member_shared = lpm_lockfile::LockedPackage {
+        instance_id: Some(member_shared_id),
+        name: "shared".into(),
+        version: "1.0.0".into(),
+        source: Some(source.into()),
+        integrity: Some(int_shared),
+        ..Default::default()
+    };
+    member_shared
+        .dependency_targets
+        .insert("peer".into(), peer_17_id);
+    member_shared.dependencies.push("peer@17.0.0".into());
+    let peer_17 = lpm_lockfile::LockedPackage {
+        instance_id: Some(peer_17_id),
+        name: "peer".into(),
+        version: "17.0.0".into(),
+        source: Some(source.into()),
+        integrity: Some(int_peer_a),
+        ..Default::default()
+    };
+    member_standalone.packages = vec![peer_17, member_shared];
+    member_standalone.root_resolutions.insert(
+        "shared".into(),
+        lpm_lockfile::LockedRootResolution {
+            instance_id: Some(member_shared_id),
+            package: "shared".into(),
+            version: "1.0.0".into(),
+            source: Some(source.into()),
+        },
+    );
+    let mut member_snap = lpm_lockfile::ImporterSnapshot::default();
+    member_snap
+        .dependencies
+        .insert("shared".into(), "1.0.0".into());
+    member_snap
+        .overrides
+        .insert("shared".into(), "1.0.0".into());
+    member_standalone.importers.insert(".".into(), member_snap);
+
+    let mut union = lpm_lockfile::Lockfile::default();
+    union.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+    union.absorb_importer(".", root_standalone).unwrap();
+    union
+        .absorb_importer("packages/app", member_standalone)
+        .unwrap();
+    union
+        .write_to_file(&project.path().join("lpm.lock"))
+        .unwrap();
+    union
+        .write_to_file(&project.path().join("baseline.lock"))
+        .unwrap();
+
+    let member_dir = project.path().join("packages/app");
+    std::fs::create_dir_all(&member_dir).unwrap();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"ws-root","private":true,"workspaces":["packages/*"],"dependencies":{"shared":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        member_dir.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","dependencies":{"shared":"1.0.0"},"overrides":{"shared":"1.0.0"}}"#,
+    )
+    .unwrap();
+
+    // Self-diff from the member directory with `:workspace-root >> :changed(dependencies)`
+    // must report zero changes because the baseline retains both distinct instance IDs.
+    let diff_out = lpm(&project)
+        .current_dir(&member_dir)
+        .args([
+            "--json",
+            "query",
+            "--from-lockfile",
+            "--against",
+            "../../baseline.lock",
+            ":workspace-root >> :changed(dependencies)",
+            "--expect",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        diff_out.status.success(),
+        "workspace-member self-diff failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&diff_out.stdout),
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+
+    // Workspace-root-only `shared` instance must use the root's override policy (none),
+    // NOT the member's `overrides: { "shared": "1.0.0" }`.
+    let override_out = lpm(&project)
+        .current_dir(&member_dir)
+        .args([
+            "--json",
+            "query",
+            "--from-lockfile",
+            ":workspace-root > :overridden",
+            "--expect",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        override_out.status.success(),
+        "workspace-root `:overridden` leaked member override policy\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&override_out.stdout),
+        String::from_utf8_lossy(&override_out.stderr)
+    );
+}
+
+#[test]
+fn query_empty_inventory_rejects_malformed_baseline_and_unused_against_flag() {
+    let project = TempProject::without_package_json();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"empty-app","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let empty_lock = lpm_lockfile::Lockfile::default();
+    empty_lock
+        .write_to_file(&project.path().join("lpm.lock"))
+        .unwrap();
+    std::fs::write(
+        project.path().join("malformed.lock"),
+        "this is = [not valid toml",
+    )
+    .unwrap();
+
+    // Malformed baseline must fail even when the current inventory has zero packages.
+    let bad_baseline = lpm(&project)
+        .args([
+            "--json",
+            "query",
+            "--from-lockfile",
+            "--against",
+            "malformed.lock",
+            ":changed",
+            "--expect",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_baseline.status.success(),
+        "malformed baseline must fail on empty inventory\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&bad_baseline.stdout),
+        String::from_utf8_lossy(&bad_baseline.stderr)
+    );
+
+    // `--against` without `:added` or `:changed` must be rejected rather than silently ignored.
+    let unused_against = lpm(&project)
+        .args([
+            "--json",
+            "query",
+            "--from-lockfile",
+            "--against",
+            "lpm.lock",
+            ":prod",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !unused_against.status.success(),
+        "`--against` without diff selector must fail\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&unused_against.stdout),
+        String::from_utf8_lossy(&unused_against.stderr)
+    );
+}

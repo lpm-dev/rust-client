@@ -6,8 +6,8 @@ use crate::lpm_skills_config::SecurityProvider;
 use lpm_common::LpmError;
 use lpm_registry::SkillReviewIssue;
 use lpm_security::query::{
-    DepGraph, DepGraphEntry, PackageContext, PseudoClass, QueryCapabilities, Selector, Truth,
-    evaluate_with_key,
+    DepGraph, DepGraphEntry, EvalCache, PackageContext, PseudoClass, QueryCapabilities, Selector,
+    Truth, evaluate_with_cache,
 };
 use lpm_skill::{CheckedSkill, SkillDirectoryEntry, SkillPermission, check_skill_directory};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -682,6 +682,7 @@ fn reads_parents(selector: &Selector) -> bool {
         Selector::DirectChild { parent, child } => {
             !parent_is_only_root_anchor(parent) || reads_parents(child)
         }
+        Selector::Descendant { .. } | Selector::Has(_) | Selector::DependsOn(_) => true,
         Selector::And(parts) | Selector::Or(parts) | Selector::Is(parts) => {
             parts.iter().any(reads_parents)
         }
@@ -699,7 +700,8 @@ fn reads_parents(selector: &Selector) -> bool {
         | Selector::Engine { .. }
         | Selector::Domain(_)
         | Selector::TestOnly(_)
-        | Selector::Skill(_) => false,
+        | Selector::Skill(_)
+        | Selector::Changed(_) => false,
     }
 }
 
@@ -708,9 +710,12 @@ fn reads_parents(selector: &Selector) -> bool {
 /// `:skill()`.
 fn reads_parent_skills(selector: &Selector) -> bool {
     match selector {
-        Selector::DirectChild { parent, child } => {
-            parent.uses_skills() || reads_parent_skills(child)
-        }
+        Selector::DirectChild { parent, child }
+        | Selector::Descendant {
+            ancestor: parent,
+            descendant: child,
+        } => parent.uses_skills() || reads_parent_skills(child),
+        Selector::Has(inner) | Selector::DependsOn(inner) => inner.uses_skills(),
         Selector::And(parts) | Selector::Or(parts) | Selector::Is(parts) => {
             parts.iter().any(reads_parent_skills)
         }
@@ -728,7 +733,8 @@ fn reads_parent_skills(selector: &Selector) -> bool {
         | Selector::Engine { .. }
         | Selector::Domain(_)
         | Selector::TestOnly(_)
-        | Selector::Skill(_) => false,
+        | Selector::Skill(_)
+        | Selector::Changed(_) => false,
     }
 }
 
@@ -760,8 +766,14 @@ fn selector_names(selector: &Selector) -> Option<HashSet<String>> {
             }
             Some(names)
         }
-        Selector::DirectChild { child, .. } => selector_names(child),
+        Selector::DirectChild { child, .. }
+        | Selector::Descendant {
+            descendant: child, ..
+        } => selector_names(child),
         Selector::Not(_)
+        | Selector::Has(_)
+        | Selector::DependsOn(_)
+        | Selector::Changed(_)
         | Selector::PseudoClass(_)
         | Selector::Attr(_)
         | Selector::Semver(_)
@@ -1997,26 +2009,68 @@ fn decide_importer(
             .map(DiscoveredPackage::analysis_key)
             .collect()
     } else {
-        packages
-            .iter()
-            .map(|package| package.path.clone())
-            .collect()
+        let mut path_counts: HashMap<&str, usize> = HashMap::new();
+        for package in packages {
+            *path_counts.entry(package.path.as_str()).or_insert(0) += 1;
+        }
+        let has_duplicates = path_counts.values().any(|&count| count > 1);
+        if has_duplicates {
+            packages
+                .iter()
+                .enumerate()
+                .map(|(index, package)| {
+                    if path_counts.get(package.path.as_str()).copied().unwrap_or(0) > 1 {
+                        format!("{}#{index}", package.path)
+                    } else {
+                        package.path.clone()
+                    }
+                })
+                .collect()
+        } else {
+            packages
+                .iter()
+                .map(|package| package.path.clone())
+                .collect()
+        }
     };
     let graph_keys: Vec<&str> = graph_key_storage.iter().map(String::as_str).collect();
     let entries: Vec<DepGraphEntry<'_>>;
+    let snapshot_key_refs: Vec<Option<&str>>;
     let mut graph = if let Some(lockfile) = inventory.discovery.retained_lpm_lockfile() {
         DepGraph::from_lpm_instances(&lockfile.packages, &graph_keys, &lockfile.root_resolutions)
     } else {
         entries = packages
             .iter()
-            .map(|package| DepGraphEntry {
+            .zip(graph_keys.iter().copied())
+            .map(|(package, key)| DepGraphEntry {
                 name: &package.name,
                 version: &package.version,
-                path: &package.path,
+                path: key,
                 dependencies: &package.dependencies,
             })
             .collect();
-        DepGraph::from_instances(&entries, &importer.root_dependency_names)
+        snapshot_key_refs = inventory
+            .discovery
+            .pnpm_snapshot_keys
+            .iter()
+            .map(Option::as_deref)
+            .collect();
+        let mut graph = DepGraph::from_instances_with_snapshot_keys(
+            &entries,
+            &snapshot_key_refs,
+            &importer.root_dependency_names,
+        );
+        if !importer.root_dependency_names.is_empty() {
+            let (definite_roots, uncertain_roots) =
+                crate::commands::query::classify_foreign_root_membership(
+                    inventory,
+                    &importer.root_dependency_names,
+                    &graph_keys,
+                );
+            graph.set_root_deps(definite_roots);
+            graph.set_uncertain_root_deps(uncertain_roots);
+        }
+        graph
     };
     graph.set_workspace_root_deps(
         graph_keys
@@ -2030,10 +2084,14 @@ fn decide_importer(
         graph_keys
             .iter()
             .zip(packages)
-            .filter(|(_, package)| {
-                package.installed == Some(crate::commands::audit::discovery::Installation::Unknown)
+            .enumerate()
+            .filter(|&(index, (_, package))| {
+                crate::commands::audit::discovery::is_uncertain_or_absent_for_graph(
+                    inventory.discovery.manager,
+                    package,
+                ) || inventory.not_installed.get(index).copied().unwrap_or(false)
             })
-            .map(|(key, _)| *key)
+            .map(|(_, (key, _))| *key)
             .collect(),
     );
 
@@ -2111,6 +2169,7 @@ fn decide_importer(
             }
         }
     }
+    let mut eval_cache = EvalCache::new();
     for &(_, _, index) in &scanned.unlisted {
         let package = &packages[index];
         let lpm_dev = is_lpm_dev(&package.name);
@@ -2138,6 +2197,7 @@ fn decide_importer(
                 &graph,
                 &all_packages,
                 automatic_naming(automatic, set, skill),
+                &mut eval_cache,
             );
             let allows = match ruling.decision {
                 Decision::Allowed(naming) => naming >= *requires,
@@ -2177,6 +2237,7 @@ fn decide_importer(
                     &graph,
                     &all_packages,
                     automatic_naming(automatic, set, skill),
+                    &mut eval_cache,
                 )
             } else {
                 Ruling::NOT_ALLOWED
@@ -2224,6 +2285,7 @@ fn decide_importer(
                     &graph,
                     &all_packages,
                     automatic_naming(scope.automatic_lpm_dev, Some(set), skill),
+                    &mut eval_cache,
                 )
             } else {
                 Ruling::NOT_ALLOWED
@@ -2344,18 +2406,19 @@ impl Ruling {
 /// allowed as specifically as the allowing entries name it. `automatic`
 /// allows it with no entry, as LPM.dev dependencies are, as specifically as
 /// [`automatic_naming`] says.
-fn decide(
-    policy: &SkillsPolicy,
+fn decide<'sel, 'pkg>(
+    policy: &'sel SkillsPolicy,
     candidate: &PackageContext<'_>,
     key: &str,
-    graph: &DepGraph<'_>,
-    all_packages: &HashMap<&str, PackageContext<'_>>,
+    graph: &DepGraph<'pkg>,
+    all_packages: &HashMap<&'pkg str, PackageContext<'_>>,
     automatic: Option<Naming>,
+    cache: &mut EvalCache<'sel, 'pkg>,
 ) -> Ruling {
     let mut denied = Truth::False;
     let mut open_denials = 0;
     for entry in &policy.deny {
-        match evaluate_with_key(&entry.selector, candidate, key, graph, all_packages) {
+        match evaluate_with_cache(&entry.selector, candidate, key, graph, all_packages, cache) {
             Truth::True => {
                 return Ruling {
                     decision: Decision::Denied,
@@ -2374,7 +2437,8 @@ fn decide(
     let mut naming = Naming::None;
     let mut possible_naming = Naming::None;
     for entry in &policy.allow {
-        let truth = evaluate_with_key(&entry.selector, candidate, key, graph, all_packages);
+        let truth =
+            evaluate_with_cache(&entry.selector, candidate, key, graph, all_packages, cache);
         if truth != Truth::False {
             possible_naming = possible_naming.max(selector_naming(
                 &entry.selector,
@@ -2383,6 +2447,7 @@ fn decide(
                 graph,
                 all_packages,
                 Truth::Unknown,
+                cache,
             ));
         }
         if truth == Truth::True {
@@ -2393,6 +2458,7 @@ fn decide(
                 graph,
                 all_packages,
                 Truth::True,
+                cache,
             ));
         }
         allowed = allowed.max(truth);
@@ -2436,13 +2502,14 @@ fn automatic_naming(
 /// `#pkg:skill(name)` names the skill. With `Truth::Unknown`, a `,` branch
 /// that can't be decided yet counts, for how the entry may name it once
 /// data arrives.
-fn selector_naming(
-    selector: &Selector,
+fn selector_naming<'sel, 'pkg>(
+    selector: &'sel Selector,
     candidate: &PackageContext<'_>,
     key: &str,
-    graph: &DepGraph<'_>,
-    all_packages: &HashMap<&str, PackageContext<'_>>,
+    graph: &DepGraph<'pkg>,
+    all_packages: &HashMap<&'pkg str, PackageContext<'_>>,
     holds: Truth,
+    cache: &mut EvalCache<'sel, 'pkg>,
 ) -> Naming {
     match selector {
         Selector::Id(id) => {
@@ -2456,12 +2523,21 @@ fn selector_naming(
             let mut max_naming = Naming::None;
             let mut has_skill = false;
             for part in parts {
-                let naming = selector_naming(part, candidate, key, graph, all_packages, holds);
+                let naming =
+                    selector_naming(part, candidate, key, graph, all_packages, holds, cache);
                 if naming > max_naming {
                     max_naming = naming;
                 }
                 if !has_skill
-                    && names_candidate_skill(part, candidate, key, graph, all_packages, holds)
+                    && names_candidate_skill(
+                        part,
+                        candidate,
+                        key,
+                        graph,
+                        all_packages,
+                        holds,
+                        cache,
+                    )
                 {
                     has_skill = true;
                 }
@@ -2474,17 +2550,32 @@ fn selector_naming(
                 Naming::None
             }
         }
-        Selector::Or(parts) | Selector::Is(parts) => parts
-            .iter()
-            .filter(|part| evaluate_with_key(part, candidate, key, graph, all_packages) >= holds)
-            .map(|part| selector_naming(part, candidate, key, graph, all_packages, holds))
-            .max()
-            .unwrap_or(Naming::None),
-        Selector::DirectChild { child, .. } => {
-            selector_naming(child, candidate, key, graph, all_packages, holds)
+        Selector::Or(parts) | Selector::Is(parts) => {
+            let mut best = Naming::None;
+            for part in parts {
+                if evaluate_with_cache(part, candidate, key, graph, all_packages, cache) >= holds {
+                    best = best.max(selector_naming(
+                        part,
+                        candidate,
+                        key,
+                        graph,
+                        all_packages,
+                        holds,
+                        cache,
+                    ));
+                }
+            }
+            best
         }
+        Selector::DirectChild { child, .. }
+        | Selector::Descendant {
+            descendant: child, ..
+        } => selector_naming(child, candidate, key, graph, all_packages, holds, cache),
         Selector::PseudoClass(_)
         | Selector::Not(_)
+        | Selector::Has(_)
+        | Selector::DependsOn(_)
+        | Selector::Changed(_)
         | Selector::Attr(_)
         | Selector::Semver(_)
         | Selector::SourceType(_)
@@ -2500,31 +2591,36 @@ fn selector_naming(
     }
 }
 
-fn names_candidate_skill(
-    selector: &Selector,
+fn names_candidate_skill<'sel, 'pkg>(
+    selector: &'sel Selector,
     candidate: &PackageContext<'_>,
     key: &str,
-    graph: &DepGraph<'_>,
-    all_packages: &HashMap<&str, PackageContext<'_>>,
+    graph: &DepGraph<'pkg>,
+    all_packages: &HashMap<&'pkg str, PackageContext<'_>>,
     holds: Truth,
+    cache: &mut EvalCache<'sel, 'pkg>,
 ) -> bool {
     match selector {
         Selector::Skill(names) => candidate
             .skill
             .is_some_and(|skill| names.iter().any(|name| name == skill)),
-        Selector::And(parts) => parts
-            .iter()
-            .any(|part| names_candidate_skill(part, candidate, key, graph, all_packages, holds)),
-        Selector::Or(parts) | Selector::Is(parts) => parts.iter().any(|part| {
-            evaluate_with_key(part, candidate, key, graph, all_packages) >= holds
-                && names_candidate_skill(part, candidate, key, graph, all_packages, holds)
+        Selector::And(parts) => parts.iter().any(|part| {
+            names_candidate_skill(part, candidate, key, graph, all_packages, holds, cache)
         }),
-        Selector::DirectChild { child, .. } => {
-            names_candidate_skill(child, candidate, key, graph, all_packages, holds)
-        }
+        Selector::Or(parts) | Selector::Is(parts) => parts.iter().any(|part| {
+            evaluate_with_cache(part, candidate, key, graph, all_packages, cache) >= holds
+                && names_candidate_skill(part, candidate, key, graph, all_packages, holds, cache)
+        }),
+        Selector::DirectChild { child, .. }
+        | Selector::Descendant {
+            descendant: child, ..
+        } => names_candidate_skill(child, candidate, key, graph, all_packages, holds, cache),
         Selector::PseudoClass(_)
         | Selector::Id(_)
         | Selector::Not(_)
+        | Selector::Has(_)
+        | Selector::DependsOn(_)
+        | Selector::Changed(_)
         | Selector::Attr(_)
         | Selector::Semver(_)
         | Selector::SourceType(_)
@@ -2887,6 +2983,8 @@ fn copy_context<'a>(context: &PackageContext<'a>) -> PackageContext<'a> {
         manifest: context.manifest,
         is_trusted: context.is_trusted,
         now_unix_secs: context.now_unix_secs,
+        diff: context.diff,
+        inventory: context.inventory,
     }
 }
 
@@ -3090,6 +3188,7 @@ mod tests {
             ..Default::default()
         };
         let graph = DepGraph::empty();
+        let mut cache = EvalCache::new();
         selector_naming(
             &selector,
             &context,
@@ -3097,6 +3196,7 @@ mod tests {
             &graph,
             &HashMap::new(),
             Truth::True,
+            &mut cache,
         )
     }
 
@@ -3135,6 +3235,7 @@ mod tests {
             deny_unreadable: false,
         };
         let skills = vec!["tool".to_string()];
+        let mut cache = EvalCache::new();
         let ruling = decide(
             &policy,
             &context(&skills),
@@ -3142,6 +3243,7 @@ mod tests {
             &DepGraph::empty(),
             &HashMap::new(),
             None,
+            &mut cache,
         );
         assert!(matches!(ruling.decision, Decision::Denied), "{ruling:?}");
     }
@@ -3156,6 +3258,7 @@ mod tests {
                 targets: super::super::policy::Targets::Auto,
                 deny_unreadable: false,
             };
+            let mut cache = EvalCache::new();
             decide(
                 &policy,
                 &context(&skills),
@@ -3163,6 +3266,7 @@ mod tests {
                 &DepGraph::empty(),
                 &HashMap::new(),
                 None,
+                &mut cache,
             )
         };
 
@@ -3322,5 +3426,88 @@ mod tests {
         assert_eq!(naming_of("*", "x"), Naming::None);
         assert_eq!(naming_of("#other, #tool:skill(x)", "x"), Naming::Skill);
         assert_eq!(naming_of(":root > #tool", "x"), Naming::Package);
+    }
+
+    #[test]
+    fn missing_foreign_dependency_makes_has_and_depends_on_policy_undecided() {
+        use crate::commands::audit::discovery::{DiscoveryResult, ManagerKind, ScanMode};
+
+        let mut parent = discovered("parent");
+        parent.path = "node_modules/parent".into();
+        parent.scan_mode = ScanMode::FullLocal;
+        parent.dependencies = vec![("missing-dep".into(), "1.0.0".into())];
+
+        let mut missing_dep = discovered("missing-dep");
+        missing_dep.path = "node_modules/missing-dep".into();
+        missing_dep.scan_mode = ScanMode::LocalMissing;
+
+        let mut discovery = DiscoveryResult::nothing_installed(PathBuf::from("/tmp/skills-npm"));
+        discovery.manager = ManagerKind::Npm;
+        discovery.is_degraded = false;
+        discovery.packages = vec![parent, missing_dep];
+        let inventory = PackageInventory::from_lockfile_only(discovery);
+
+        let importer = Importer {
+            inventory,
+            is_lpm: false,
+            root_dependency_names: HashSet::from(["parent".to_string()]),
+            declared_names: HashSet::from(["parent".to_string()]),
+            sets: Vec::new(),
+            added: HashSet::new(),
+        };
+        let scanned = Scanned {
+            directories: vec![None, None],
+            skills: vec![vec![("guide".to_string(), Origin::Directory)], Vec::new()],
+            shipped: vec![Shipped::Listed, Shipped::Listed],
+            sets: vec![None, None],
+            orphans: Vec::new(),
+            unlisted: Vec::new(),
+            problems: Vec::new(),
+            incomplete: false,
+            releases: vec![None, None],
+        };
+        let policy = SkillsPolicy {
+            allow: vec![entry("#parent:has(#missing-dep)")],
+            deny: Vec::new(),
+            targets: super::super::policy::Targets::Auto,
+            deny_unreadable: false,
+        };
+        let recorded = RecordedSkills::default();
+        let sources = Sources {
+            lpm_dev: true,
+            other: true,
+            provider: SecurityProvider::None,
+            offline: false,
+        };
+        let scope = Scope {
+            policy: &policy,
+            mode: PlanMode::Inspect,
+            enabled: sources,
+            read: sources,
+            named: None,
+            only: None,
+            reads_others: false,
+            recorded: &recorded,
+            book: None,
+            reads_malware: false,
+            automatic_lpm_dev: false,
+        };
+        let mut decided = Vec::new();
+        let mut judged = Judged::default();
+        decide_importer(
+            &importer,
+            0,
+            &scanned,
+            &scope,
+            &RootDependencies::default(),
+            &mut decided,
+            &mut judged,
+        );
+        assert_eq!(decided.len(), 1);
+        assert!(
+            matches!(decided[0].decision, Decision::Unknown),
+            "a missing foreign dependency must not produce a definite `:has(...)` decision; got {:?}",
+            decided[0].decision
+        );
     }
 }

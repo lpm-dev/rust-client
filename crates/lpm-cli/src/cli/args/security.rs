@@ -171,7 +171,7 @@ pub(crate) struct QueryArgs {
     pub(crate) selector: Option<commands::query::QuerySelector>,
 
     /// Show tag counts across all packages, grouped by severity.
-    #[arg(long, conflicts_with_all = ["selector", "assert_none", "expect", "query_verbose", "format", "from_lockfile"])]
+    #[arg(long, conflicts_with_all = ["selector", "assert_none", "expect", "query_verbose", "format", "from_lockfile", "explain", "against"])]
     pub(crate) count: bool,
 
     /// Show tag details for each match. Long form only — `-V`
@@ -201,6 +201,14 @@ pub(crate) struct QueryArgs {
     /// Answer lockfile-native selectors directly from the lockfile without acquiring the store lock or reading installed files.
     #[arg(long)]
     pub(crate) from_lockfile: bool,
+
+    /// Explain why each package matched (shortest path from root, matched predicates, behavioral file evidence, and undecided reasons).
+    #[arg(long)]
+    pub(crate) explain: bool,
+
+    /// Compare the current lockfile against a baseline lockfile path or git ref (enables `:added` and `:changed`).
+    #[arg(long, value_name = "REF_OR_PATH")]
+    pub(crate) against: Option<String>,
 }
 
 #[derive(Args)]

@@ -328,9 +328,16 @@ fn read_targets(
 /// the security provider only about the packages whose skills it decides.
 fn malware_before_child(selector: &Selector) -> bool {
     match selector {
-        Selector::DirectChild { parent, child } => {
+        Selector::DirectChild { parent, child }
+        | Selector::Descendant {
+            ancestor: parent,
+            descendant: child,
+        } => {
             parent.uses_pseudo_class(PseudoClass::needs_security_verdict)
                 || malware_before_child(child)
+        }
+        Selector::Has(inner) | Selector::DependsOn(inner) => {
+            inner.uses_pseudo_class(PseudoClass::needs_security_verdict)
         }
         Selector::And(parts) | Selector::Or(parts) | Selector::Is(parts) => {
             parts.iter().any(malware_before_child)
@@ -349,12 +356,13 @@ fn malware_before_child(selector: &Selector) -> bool {
         | Selector::Engine { .. }
         | Selector::Domain(_)
         | Selector::TestOnly(_)
-        | Selector::Skill(_) => false,
+        | Selector::Skill(_)
+        | Selector::Changed(_) => false,
     }
 }
 
 /// A `:root` or `:workspace-root` in `selector` other than as the parent of
-/// `>`: on its own it names the project, never a package, so it decides
+/// `>` or `>>`: on its own it names the project, never a package, so it decides
 /// nothing.
 fn standalone_root(selector: &Selector) -> Option<PseudoClass> {
     match selector {
@@ -374,14 +382,19 @@ fn standalone_root(selector: &Selector) -> Option<PseudoClass> {
         | Selector::Engine { .. }
         | Selector::Domain(_)
         | Selector::TestOnly(_)
-        | Selector::Skill(_) => None,
+        | Selector::Skill(_)
+        | Selector::Changed(_) => None,
         Selector::And(parts) | Selector::Or(parts) | Selector::Is(parts) => {
             parts.iter().find_map(standalone_root)
         }
-        Selector::Not(inner) => standalone_root(inner),
-        Selector::DirectChild { parent, child } => {
-            standalone_root_in_parent(parent).or_else(|| standalone_root(child))
+        Selector::Not(inner) | Selector::Has(inner) | Selector::DependsOn(inner) => {
+            standalone_root(inner)
         }
+        Selector::DirectChild { parent, child }
+        | Selector::Descendant {
+            ancestor: parent,
+            descendant: child,
+        } => standalone_root_in_parent(parent).or_else(|| standalone_root(child)),
     }
 }
 

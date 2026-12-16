@@ -21,7 +21,7 @@
 //! - `:info` = `:fs` OR `:crypto` OR `:env` OR `:ws` OR `:possible-obfuscation` OR `:high-entropy` OR `:telemetry` OR `:trivial` OR `:copyleft` OR `:custom-license` OR `:minified` OR `:url-strings`
 
 use crate::behavioral::PackageAnalysis;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -59,6 +59,8 @@ impl QueryCapabilities {
     pub const LOCKFILE_METADATA: Self = Self(1 << 13);
     pub const MANIFEST_METADATA: Self = Self(1 << 14);
     pub const TRUST: Self = Self(1 << 15);
+    pub const DIFF: Self = Self(1 << 16);
+    pub const INVENTORY: Self = Self(1 << 17);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -551,6 +553,42 @@ impl EngineKind {
     }
 }
 
+/// Semantic lockfile diff field for `:changed(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiffField {
+    Version,
+    Integrity,
+    Provenance,
+    Source,
+    Patch,
+    Dependencies,
+}
+
+impl DiffField {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "version" => Some(Self::Version),
+            "integrity" => Some(Self::Integrity),
+            "provenance" => Some(Self::Provenance),
+            "source" => Some(Self::Source),
+            "patch" => Some(Self::Patch),
+            "dependencies" => Some(Self::Dependencies),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Version => "version",
+            Self::Integrity => "integrity",
+            Self::Provenance => "provenance",
+            Self::Source => "source",
+            Self::Patch => "patch",
+            Self::Dependencies => "dependencies",
+        }
+    }
+}
+
 /// Pre-parsed strict semver range for `:semver(...)`.
 #[derive(Debug, Clone)]
 pub struct SemverSelector {
@@ -635,6 +673,17 @@ pub enum Selector {
         parent: Box<Selector>,
         child: Box<Selector>,
     },
+    /// Transitive descendant combinator: `ancestor >> descendant`
+    Descendant {
+        ancestor: Box<Selector>,
+        descendant: Box<Selector>,
+    },
+    /// Direct child predicate: `:has(<sel>)` (matches packages with a direct child matching `<sel>`)
+    Has(Box<Selector>),
+    /// Transitive dependency predicate: `:depends-on(<sel>)` (matches packages transitively depending on `<sel>`)
+    DependsOn(Box<Selector>),
+    /// Semantic lockfile diff predicate: `:changed(integrity, provenance, ...)`
+    Changed(Vec<DiffField>),
     /// Match one of the named Agent Skills (`:skill(a, b)`): the skill under
     /// evaluation when one is, otherwise any skill the package ships.
     Skill(Vec<String>),
@@ -656,6 +705,7 @@ impl Selector {
             | Self::Engine { .. } => QueryCapabilities::LOCKFILE_METADATA,
             Self::Script(_) => QueryCapabilities::MANIFEST_METADATA,
             Self::Domain(_) | Self::TestOnly(_) => QueryCapabilities::BEHAVIORAL,
+            Self::Changed(_) => QueryCapabilities::DIFF,
             Self::Skill(_) => QueryCapabilities::SKILLS,
             Self::And(parts) | Self::Or(parts) | Self::Is(parts) => {
                 parts.iter().fold(QueryCapabilities::EMPTY, |acc, part| {
@@ -666,12 +716,21 @@ impl Selector {
             Self::DirectChild { parent, child } => QueryCapabilities::DEPENDENCY_GRAPH
                 .union(parent.capabilities())
                 .union(child.capabilities()),
+            Self::Descendant {
+                ancestor,
+                descendant,
+            } => QueryCapabilities::DEPENDENCY_GRAPH
+                .union(ancestor.capabilities())
+                .union(descendant.capabilities()),
+            Self::Has(inner) | Self::DependsOn(inner) => {
+                QueryCapabilities::DEPENDENCY_GRAPH.union(inner.capabilities())
+            }
         }
     }
 
     /// Return the first construct in DFS order whose required capabilities are
     /// not covered by `allowed`. Covers pseudo-classes as well as attributes,
-    /// parameterized selectors, `#id`, and `>` combinators so consumers fail
+    /// parameterized selectors, `#id`, and graph combinators so consumers fail
     /// closed on any missing capability.
     pub fn first_unsupported_capability(
         &self,
@@ -714,6 +773,8 @@ impl Selector {
                 .then_some(UnsupportedSelector::Feature(":domain()")),
             Self::TestOnly(_) => (!allowed.contains(QueryCapabilities::BEHAVIORAL))
                 .then_some(UnsupportedSelector::Feature(":test-only()")),
+            Self::Changed(_) => (!allowed.contains(QueryCapabilities::DIFF))
+                .then_some(UnsupportedSelector::Feature(":changed()")),
             Self::Skill(_) => (!allowed.contains(QueryCapabilities::SKILLS))
                 .then_some(UnsupportedSelector::Feature(":skill()")),
             Self::And(parts) | Self::Or(parts) | Self::Is(parts) => parts
@@ -727,6 +788,29 @@ impl Selector {
                 parent
                     .first_unsupported_capability(allowed)
                     .or_else(|| child.first_unsupported_capability(allowed))
+            }
+            Self::Descendant {
+                ancestor,
+                descendant,
+            } => {
+                if !allowed.contains(QueryCapabilities::DEPENDENCY_GRAPH) {
+                    return Some(UnsupportedSelector::Feature(">>"));
+                }
+                ancestor
+                    .first_unsupported_capability(allowed)
+                    .or_else(|| descendant.first_unsupported_capability(allowed))
+            }
+            Self::Has(inner) => {
+                if !allowed.contains(QueryCapabilities::DEPENDENCY_GRAPH) {
+                    return Some(UnsupportedSelector::Feature(":has()"));
+                }
+                inner.first_unsupported_capability(allowed)
+            }
+            Self::DependsOn(inner) => {
+                if !allowed.contains(QueryCapabilities::DEPENDENCY_GRAPH) {
+                    return Some(UnsupportedSelector::Feature(":depends-on()"));
+                }
+                inner.first_unsupported_capability(allowed)
             }
         }
     }
@@ -752,14 +836,23 @@ impl Selector {
             | Self::Engine { .. }
             | Self::Domain(_)
             | Self::TestOnly(_)
+            | Self::Changed(_)
             | Self::Skill(_) => None,
             Self::And(parts) | Self::Or(parts) | Self::Is(parts) => parts
                 .iter()
                 .find_map(|part| part.first_unsupported_pseudo_class(allowed)),
-            Self::Not(inner) => inner.first_unsupported_pseudo_class(allowed),
+            Self::Not(inner) | Self::Has(inner) | Self::DependsOn(inner) => {
+                inner.first_unsupported_pseudo_class(allowed)
+            }
             Self::DirectChild { parent, child } => parent
                 .first_unsupported_pseudo_class(allowed)
                 .or_else(|| child.first_unsupported_pseudo_class(allowed)),
+            Self::Descendant {
+                ancestor,
+                descendant,
+            } => ancestor
+                .first_unsupported_pseudo_class(allowed)
+                .or_else(|| descendant.first_unsupported_pseudo_class(allowed)),
         }
     }
 
@@ -779,12 +872,17 @@ impl Selector {
             | Self::Engine { .. }
             | Self::Domain(_)
             | Self::TestOnly(_)
+            | Self::Changed(_)
             | Self::Skill(_) => 0,
             Self::And(parts) if parts.is_empty() => 0,
             Self::And(parts) | Self::Or(parts) => parts.iter().map(Self::depth).max().unwrap_or(0),
             Self::Is(parts) => 1 + parts.iter().map(Self::depth).max().unwrap_or(0),
-            Self::Not(inner) => 1 + inner.depth(),
+            Self::Not(inner) | Self::Has(inner) | Self::DependsOn(inner) => 1 + inner.depth(),
             Self::DirectChild { parent, child } => 1 + parent.depth().max(child.depth()),
+            Self::Descendant {
+                ancestor,
+                descendant,
+            } => 1 + ancestor.depth().max(descendant.depth()),
         }
     }
 
@@ -808,10 +906,16 @@ impl Selector {
             Self::And(parts) | Self::Or(parts) | Self::Is(parts) => {
                 parts.iter().any(|part| part.uses_pseudo_class(predicate))
             }
-            Self::Not(inner) => inner.uses_pseudo_class(predicate),
+            Self::Not(inner) | Self::Has(inner) | Self::DependsOn(inner) => {
+                inner.uses_pseudo_class(predicate)
+            }
             Self::DirectChild { parent, child } => {
                 parent.uses_pseudo_class(predicate) || child.uses_pseudo_class(predicate)
             }
+            Self::Descendant {
+                ancestor,
+                descendant,
+            } => ancestor.uses_pseudo_class(predicate) || descendant.uses_pseudo_class(predicate),
             Self::Id(_)
             | Self::Attr(_)
             | Self::Semver(_)
@@ -824,6 +928,7 @@ impl Selector {
             | Self::Engine { .. }
             | Self::Domain(_)
             | Self::TestOnly(_)
+            | Self::Changed(_)
             | Self::Skill(_) => false,
         }
     }
@@ -968,6 +1073,22 @@ impl fmt::Display for Selector {
             }
             Self::Not(inner) => write!(formatter, ":not({inner})"),
             Self::DirectChild { parent, child } => write!(formatter, "{parent} > {child}"),
+            Self::Descendant {
+                ancestor,
+                descendant,
+            } => write!(formatter, "{ancestor} >> {descendant}"),
+            Self::Has(inner) => write!(formatter, ":has({inner})"),
+            Self::DependsOn(inner) => write!(formatter, ":depends-on({inner})"),
+            Self::Changed(fields) => {
+                formatter.write_str(":changed(")?;
+                for (index, field) in fields.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(", ")?;
+                    }
+                    formatter.write_str(field.as_str())?;
+                }
+                formatter.write_str(")")
+            }
             Self::Skill(names) => write!(formatter, ":skill({})", names.join(", ")),
         }
     }
@@ -1374,6 +1495,15 @@ pub enum PseudoClass {
     MultiInstance,
     MultiSource,
     Trusted,
+    Overridden,
+
+    // Semantic lockfile diff selectors (require `--against`)
+    Added,
+    Changed,
+
+    // Explicit inventory-state selectors (include absent/skipped rows)
+    Missing,
+    PlatformSkipped,
 
     // Severity aliases (expand to OR of constituent tags)
     Critical,
@@ -1450,8 +1580,11 @@ impl PseudoClass {
             | Self::Platform
             | Self::MultiVersion
             | Self::MultiInstance
-            | Self::MultiSource => QueryCapabilities::LOCKFILE_METADATA,
+            | Self::MultiSource
+            | Self::Overridden => QueryCapabilities::LOCKFILE_METADATA,
             Self::Trusted => QueryCapabilities::TRUST,
+            Self::Added | Self::Changed => QueryCapabilities::DIFF,
+            Self::Missing | Self::PlatformSkipped => QueryCapabilities::INVENTORY,
             Self::Root => QueryCapabilities::ROOT,
             Self::WorkspaceRoot => QueryCapabilities::WORKSPACE_ROOT,
         }
@@ -1531,6 +1664,11 @@ impl PseudoClass {
             "multi-instance" => Some(Self::MultiInstance),
             "multi-source" => Some(Self::MultiSource),
             "trusted" => Some(Self::Trusted),
+            "overridden" => Some(Self::Overridden),
+            "added" => Some(Self::Added),
+            "changed" => Some(Self::Changed),
+            "missing" => Some(Self::Missing),
+            "platform-skipped" => Some(Self::PlatformSkipped),
 
             // Severity aliases
             "critical" => Some(Self::Critical),
@@ -1600,6 +1738,11 @@ impl PseudoClass {
             Self::MultiInstance => ":multi-instance",
             Self::MultiSource => ":multi-source",
             Self::Trusted => ":trusted",
+            Self::Overridden => ":overridden",
+            Self::Added => ":added",
+            Self::Changed => ":changed",
+            Self::Missing => ":missing",
+            Self::PlatformSkipped => ":platform-skipped",
             Self::Critical => ":critical",
             Self::High => ":high",
             Self::Medium => ":medium",
@@ -1713,7 +1856,7 @@ impl PseudoClass {
             Self::Scripts | Self::Vulnerable => Severity::High,
             Self::Critical | Self::Malware => Severity::Critical,
             Self::High => Severity::High,
-            Self::Medium => Severity::Medium,
+            Self::Medium | Self::Missing => Severity::Medium,
             Self::Info => Severity::Info,
             // State/special have no severity
             Self::Built
@@ -1736,6 +1879,10 @@ impl PseudoClass {
             | Self::MultiInstance
             | Self::MultiSource
             | Self::Trusted
+            | Self::Overridden
+            | Self::Added
+            | Self::Changed
+            | Self::PlatformSkipped
             | Self::Root
             | Self::WorkspaceRoot => Severity::Info,
             _ => unreachable!("behavioral tags return from their shared policy"),
@@ -1853,6 +2000,8 @@ enum Token {
     Comma,
     /// `>` (direct child combinator)
     Gt,
+    /// `>>` (transitive descendant combinator)
+    GtGt,
     /// `(` opening paren
     LParen,
     /// `)` closing paren
@@ -1887,6 +2036,7 @@ fn is_raw_arg_pseudo(name: &str) -> bool {
             | "engine"
             | "domain"
             | "test-only"
+            | "changed"
     )
 }
 
@@ -2269,9 +2419,15 @@ fn tokenize(input: &str) -> Result<Vec<(Token, usize)>, ParseError> {
                 char_pos += 1;
             }
             '>' => {
-                push_token(&mut tokens, Token::Gt, char_pos, max_tokens)?;
-                byte_pos += 1;
-                char_pos += 1;
+                if bytes.get(byte_pos + 1) == Some(&b'>') {
+                    push_token(&mut tokens, Token::GtGt, char_pos, max_tokens)?;
+                    byte_pos += 2;
+                    char_pos += 2;
+                } else {
+                    push_token(&mut tokens, Token::Gt, char_pos, max_tokens)?;
+                    byte_pos += 1;
+                    char_pos += 1;
+                }
             }
             '(' => {
                 const {
@@ -2515,14 +2671,14 @@ impl Parser {
         }
     }
 
-    /// Parse child combinator: `and_expr ('>' and_expr)*`
+    /// Parse child/descendant combinators: `and_expr (('>' | '>>') and_expr)*`
     fn parse_child(&mut self) -> Result<Selector, ParseError> {
         let mut left = self.parse_and()?;
         let mut chain_depth = 0usize;
 
-        while matches!(self.peek(), Some(Token::Gt)) {
+        while matches!(self.peek(), Some(Token::Gt | Token::GtGt)) {
             let pos = self.position();
-            self.advance();
+            let is_descendant = matches!(self.advance(), Some((Token::GtGt, _)));
             self.enter_depth(pos)?;
             chain_depth += 1;
             let right = match self.parse_and() {
@@ -2535,9 +2691,16 @@ impl Parser {
                 }
             };
             self.alloc_node(pos)?;
-            left = Selector::DirectChild {
-                parent: Box::new(left),
-                child: Box::new(right),
+            left = if is_descendant {
+                Selector::Descendant {
+                    ancestor: Box::new(left),
+                    descendant: Box::new(right),
+                }
+            } else {
+                Selector::DirectChild {
+                    parent: Box::new(left),
+                    child: Box::new(right),
+                }
             };
         }
 
@@ -2595,6 +2758,48 @@ impl Parser {
                     })();
                     self.leave_depth();
                     return parsed;
+                }
+                if name == "has" {
+                    self.enter_depth(pos)?;
+                    let parsed = (|| {
+                        self.expect(&Token::LParen)?;
+                        let inner = self.parse_or()?;
+                        self.expect(&Token::RParen)?;
+                        self.alloc_node(pos)?;
+                        Ok(Selector::Has(Box::new(inner)))
+                    })();
+                    self.leave_depth();
+                    return parsed;
+                }
+                if name == "depends-on" {
+                    self.enter_depth(pos)?;
+                    let parsed = (|| {
+                        self.expect(&Token::LParen)?;
+                        let inner = self.parse_or()?;
+                        self.expect(&Token::RParen)?;
+                        self.alloc_node(pos)?;
+                        Ok(Selector::DependsOn(Box::new(inner)))
+                    })();
+                    self.leave_depth();
+                    return parsed;
+                }
+                if name == "changed" && matches!(self.peek(), Some(Token::LParen)) {
+                    self.alloc_node(pos)?;
+                    let args = self.parse_arg_list("changed")?;
+                    let mut fields = Vec::with_capacity(args.len());
+                    for (raw, arg_pos) in args {
+                        let normalized = raw.trim().to_ascii_lowercase();
+                        let field = DiffField::from_name(&normalized).ok_or_else(|| ParseError {
+                            message: format!(
+                                "unknown diff field '{raw}' in :changed(); expected one of version, integrity, provenance, source, patch, dependencies"
+                            ),
+                            position: arg_pos,
+                        })?;
+                        if !fields.contains(&field) {
+                            fields.push(field);
+                        }
+                    }
+                    return Ok(Selector::Changed(fields));
                 }
                 if name == "skill" {
                     self.alloc_node(pos)?;
@@ -3074,6 +3279,67 @@ pub struct PackageLockfileFacts<'a> {
     pub is_multi_version: Option<bool>,
     pub is_multi_instance: Option<bool>,
     pub is_multi_source: Option<bool>,
+    pub is_overridden: Option<bool>,
+}
+
+/// Semantic lockfile diff facts for one package compared against a baseline (`--against`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackageDiffFacts {
+    pub is_added: Option<bool>,
+    pub any_changed: Option<bool>,
+    pub version_changed: Option<bool>,
+    pub integrity_changed: Option<bool>,
+    pub provenance_changed: Option<bool>,
+    pub source_changed: Option<bool>,
+    pub patch_changed: Option<bool>,
+    pub dependencies_changed: Option<bool>,
+}
+
+impl PackageDiffFacts {
+    pub fn field_changed(&self, field: DiffField) -> Option<bool> {
+        if self.is_added == Some(true) {
+            return Some(false);
+        }
+        match field {
+            DiffField::Version => self.version_changed,
+            DiffField::Integrity => self.integrity_changed,
+            DiffField::Provenance => self.provenance_changed,
+            DiffField::Source => self.source_changed,
+            DiffField::Patch => self.patch_changed,
+            DiffField::Dependencies => self.dependencies_changed,
+        }
+    }
+
+    pub fn changed_truth(&self) -> Truth {
+        if self.is_added == Some(true) {
+            return Truth::False;
+        }
+        if let Some(any) = self.any_changed {
+            return Truth::from_bool(any);
+        }
+        let mut result = Truth::False;
+        for field in [
+            self.version_changed,
+            self.integrity_changed,
+            self.provenance_changed,
+            self.source_changed,
+            self.patch_changed,
+            self.dependencies_changed,
+        ] {
+            result = result.or(field.map_or(Truth::Unknown, Truth::from_bool));
+            if result == Truth::True {
+                return Truth::True;
+            }
+        }
+        result
+    }
+}
+
+/// Installation-state inventory facts for one package (`:missing`, `:platform-skipped`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackageInventoryFacts {
+    pub is_missing: Option<bool>,
+    pub is_platform_skipped: Option<bool>,
 }
 
 /// Package-manifest metadata read from the package's `package.json`.
@@ -3135,6 +3401,10 @@ pub struct PackageContext<'a> {
     pub is_trusted: Option<bool>,
     /// Reference UTC timestamp (seconds since UNIX epoch) used for `:age(...)`.
     pub now_unix_secs: Option<i64>,
+    /// Semantic lockfile diff facts (`:added`, `:changed`, `:changed(...)`).
+    pub diff: Option<&'a PackageDiffFacts>,
+    /// Installation-state inventory facts (`:missing`, `:platform-skipped`).
+    pub inventory: Option<&'a PackageInventoryFacts>,
 }
 
 /// How the dependency graph is keyed.
@@ -3608,11 +3878,20 @@ impl Truth {
     }
 }
 
-/// Memoization cache for parent evaluations and parsed engine ranges across a
+/// Number of repeated traversal queries on a single `>>` or `:depends-on()`
+/// sub-selector before switching from single-source BFS to a cached
+/// whole-graph `O(V + E)` propagation table.
+const GRAPH_TABLE_PROMOTION_THRESHOLD: usize = 16;
+
+/// Memoization cache for graph evaluations and parsed engine ranges across a
 /// fixed `(Selector, DepGraph, all_packages)` session. Binding `'sel` prevents
 /// mutating or dropping the selector while its node addresses live in the cache.
 pub struct EvalCache<'sel, 'a> {
-    parent_results: HashMap<(*const Selector, &'a str), Truth>,
+    node_results: HashMap<(*const Selector, &'a str), Truth>,
+    ancestor_stats: HashMap<*const Selector, (usize, usize)>,
+    ancestor_tables: HashMap<*const Selector, HashMap<&'a str, Truth>>,
+    depends_on_stats: HashMap<*const Selector, (usize, usize)>,
+    depends_on_tables: HashMap<*const Selector, HashMap<&'a str, Truth>>,
     engine_ranges: HashMap<String, Option<lpm_semver::StrictVersionReq>>,
     _selector: std::marker::PhantomData<&'sel Selector>,
 }
@@ -3626,7 +3905,11 @@ impl<'sel, 'a> Default for EvalCache<'sel, 'a> {
 impl<'sel, 'a> EvalCache<'sel, 'a> {
     pub fn new() -> Self {
         Self {
-            parent_results: HashMap::new(),
+            node_results: HashMap::new(),
+            ancestor_stats: HashMap::new(),
+            ancestor_tables: HashMap::new(),
+            depends_on_stats: HashMap::new(),
+            depends_on_tables: HashMap::new(),
             engine_ranges: HashMap::new(),
             _selector: std::marker::PhantomData,
         }
@@ -3854,6 +4137,46 @@ fn evaluate_inner<'sel, 'a>(
             let parent_truth = evaluate_parent(parent, graph_key, graph, all_packages, cache);
             child_truth.and(parent_truth)
         }
+        Selector::Descendant {
+            ancestor,
+            descendant,
+        } => {
+            let desc_truth = evaluate_inner(
+                descendant,
+                pkg,
+                graph_key,
+                graph,
+                all_packages,
+                cache.as_deref_mut(),
+            );
+            if desc_truth == Truth::False {
+                return Truth::False;
+            }
+            let ancestor_truth = evaluate_ancestor(ancestor, graph_key, graph, all_packages, cache);
+            desc_truth.and(ancestor_truth)
+        }
+        Selector::Has(inner) => evaluate_has(inner, pkg, graph_key, graph, all_packages, cache),
+        Selector::DependsOn(inner) => {
+            evaluate_depends_on(inner, pkg, graph_key, graph, all_packages, cache)
+        }
+        Selector::Changed(fields) => match pkg.diff {
+            None => Truth::Unknown,
+            Some(diff) => {
+                if diff.is_added == Some(true) {
+                    return Truth::False;
+                }
+                let mut result = Truth::False;
+                for &field in fields {
+                    result = result.or(diff
+                        .field_changed(field)
+                        .map_or(Truth::Unknown, Truth::from_bool));
+                    if result == Truth::True {
+                        break;
+                    }
+                }
+                result
+            }
+        },
     }
 }
 
@@ -3970,6 +4293,44 @@ fn is_pure_virtual_root(selector: &Selector) -> bool {
     }
 }
 
+#[inline]
+fn install_certainty(graph: &DepGraph<'_>, key: &str) -> Truth {
+    if graph.uncertain_installs.contains(key) {
+        Truth::Unknown
+    } else {
+        Truth::True
+    }
+}
+
+fn evaluate_node_cached<'sel, 'a>(
+    selector: &'sel Selector,
+    node_key: &'a str,
+    graph: &DepGraph<'a>,
+    all_packages: &HashMap<&'a str, PackageContext<'_>>,
+    mut cache: Option<&mut EvalCache<'sel, 'a>>,
+) -> Option<Truth> {
+    let node_pkg = all_packages.get(node_key)?;
+    let selector_ptr = selector as *const Selector;
+    if let Some(cached) = cache
+        .as_deref()
+        .and_then(|c| c.node_results.get(&(selector_ptr, node_key)).copied())
+    {
+        return Some(cached);
+    }
+    let computed = evaluate_inner(
+        selector,
+        node_pkg,
+        node_key,
+        graph,
+        all_packages,
+        cache.as_deref_mut(),
+    );
+    if let Some(c) = cache {
+        c.node_results.insert((selector_ptr, node_key), computed);
+    }
+    Some(computed)
+}
+
 fn evaluate_parent<'sel, 'a>(
     parent: &'sel Selector,
     graph_key: &str,
@@ -3995,32 +4356,15 @@ fn evaluate_parent<'sel, 'a>(
         Truth::False
     };
     if let Some(parent_keys) = graph.parents.get(graph_key) {
-        let selector_ptr = parent as *const Selector;
         for &parent_key in parent_keys {
-            if let Some(parent_pkg) = all_packages.get(parent_key) {
-                let mut truth = if let Some(cached) = cache
-                    .as_deref()
-                    .and_then(|c| c.parent_results.get(&(selector_ptr, parent_key)).copied())
-                {
-                    cached
-                } else {
-                    let computed = evaluate_inner(
-                        parent,
-                        parent_pkg,
-                        parent_key,
-                        graph,
-                        all_packages,
-                        cache.as_deref_mut(),
-                    );
-                    if let Some(c) = cache.as_deref_mut() {
-                        c.parent_results
-                            .insert((selector_ptr, parent_key), computed);
-                    }
-                    computed
-                };
-                if graph.uncertain_installs.contains(parent_key) {
-                    truth = truth.and(Truth::Unknown);
-                }
+            if let Some(mut truth) = evaluate_node_cached(
+                parent,
+                parent_key,
+                graph,
+                all_packages,
+                cache.as_deref_mut(),
+            ) {
+                truth = truth.and(install_certainty(graph, parent_key));
                 parent_truth = parent_truth.or(truth);
                 if parent_truth == Truth::True {
                     break;
@@ -4029,6 +4373,422 @@ fn evaluate_parent<'sel, 'a>(
         }
     }
     parent_truth
+}
+
+fn evaluate_ancestor<'sel, 'a>(
+    ancestor: &'sel Selector,
+    graph_key: &str,
+    graph: &DepGraph<'a>,
+    all_packages: &HashMap<&'a str, PackageContext<'_>>,
+    mut cache: Option<&mut EvalCache<'sel, 'a>>,
+) -> Truth {
+    let selector_ptr = ancestor as *const Selector;
+    if let Some(c) = cache.as_deref_mut() {
+        if let Some(table) = c.ancestor_tables.get(&selector_ptr) {
+            return table.get(graph_key).copied().unwrap_or(Truth::False);
+        }
+        let (calls, visited) = *c.ancestor_stats.entry(selector_ptr).or_insert((0, 0));
+        let next_calls = calls + 1;
+        c.ancestor_stats.insert(selector_ptr, (next_calls, visited));
+        if next_calls >= GRAPH_TABLE_PROMOTION_THRESHOLD || visited >= all_packages.len().max(64) {
+            let table = build_ancestor_table(ancestor, graph, all_packages, c);
+            let answer = table.get(graph_key).copied().unwrap_or(Truth::False);
+            c.ancestor_tables.insert(selector_ptr, table);
+            return answer;
+        }
+    }
+
+    let (truth, visited_this_call) = evaluate_ancestor_single(
+        ancestor,
+        graph_key,
+        graph,
+        all_packages,
+        cache.as_deref_mut(),
+    );
+    if let Some(c) = cache {
+        let entry = c.ancestor_stats.entry(selector_ptr).or_insert((0, 0));
+        entry.1 = entry.1.saturating_add(visited_this_call);
+    }
+    truth
+}
+
+fn evaluate_ancestor_single<'sel, 'a>(
+    ancestor: &'sel Selector,
+    graph_key: &str,
+    graph: &DepGraph<'a>,
+    all_packages: &HashMap<&'a str, PackageContext<'_>>,
+    mut cache: Option<&mut EvalCache<'sel, 'a>>,
+) -> (Truth, usize) {
+    let mut best = match eval_virtual_root(ancestor, graph_key, graph) {
+        VirtualRootOutcome::AnchoredMatch => return (Truth::True, 0),
+        VirtualRootOutcome::UncertainAnchor => Truth::Unknown,
+        VirtualRootOutcome::NoMatch | VirtualRootOutcome::WildcardOnly => Truth::False,
+    };
+
+    let pure_virtual = is_pure_virtual_root(ancestor);
+    let mut best_seen: HashMap<&'a str, Truth> = HashMap::new();
+    let mut queue: VecDeque<(&'a str, Truth)> = VecDeque::new();
+    let mut visited_count = 0usize;
+
+    if let Some(parent_keys) = graph.parents.get(graph_key) {
+        for &parent_key in parent_keys {
+            let cert = install_certainty(graph, parent_key);
+            if best_seen
+                .get(parent_key)
+                .copied()
+                .is_none_or(|prev| prev < cert)
+            {
+                best_seen.insert(parent_key, cert);
+                queue.push_back((parent_key, cert));
+            }
+        }
+    }
+
+    while let Some((node_key, path_cert)) = queue.pop_front() {
+        if best_seen.get(node_key).copied() > Some(path_cert) {
+            continue;
+        }
+        visited_count += 1;
+        match eval_virtual_root(ancestor, node_key, graph) {
+            VirtualRootOutcome::AnchoredMatch => best = best.or(path_cert),
+            VirtualRootOutcome::UncertainAnchor => best = best.or(path_cert.and(Truth::Unknown)),
+            VirtualRootOutcome::NoMatch | VirtualRootOutcome::WildcardOnly => {}
+        }
+        if !pure_virtual
+            && let Some(node_truth) = evaluate_node_cached(
+                ancestor,
+                node_key,
+                graph,
+                all_packages,
+                cache.as_deref_mut(),
+            )
+        {
+            best = best.or(path_cert.and(node_truth));
+        }
+        if best == Truth::True {
+            return (Truth::True, visited_count);
+        }
+        if let Some(grandparents) = graph.parents.get(node_key) {
+            for &gp_key in grandparents {
+                let next_cert = path_cert.and(install_certainty(graph, gp_key));
+                if best_seen
+                    .get(gp_key)
+                    .copied()
+                    .is_none_or(|prev| prev < next_cert)
+                {
+                    best_seen.insert(gp_key, next_cert);
+                    queue.push_back((gp_key, next_cert));
+                }
+            }
+        }
+    }
+
+    (best, visited_count)
+}
+
+fn build_ancestor_table<'sel, 'a>(
+    ancestor: &'sel Selector,
+    graph: &DepGraph<'a>,
+    all_packages: &HashMap<&'a str, PackageContext<'_>>,
+    cache: &mut EvalCache<'sel, 'a>,
+) -> HashMap<&'a str, Truth> {
+    let cap = all_packages.len();
+    let mut result: HashMap<&'a str, Truth> = HashMap::with_capacity(cap);
+    let mut queued_carry: HashMap<&'a str, Truth> = HashMap::with_capacity(cap);
+    let mut queue: VecDeque<(&'a str, Truth)> = VecDeque::new();
+
+    let mut enqueue_carry = |key: &'a str, carry: Truth| {
+        if carry == Truth::False {
+            return;
+        }
+        if queued_carry
+            .get(key)
+            .copied()
+            .is_none_or(|prev| prev < carry)
+        {
+            queued_carry.insert(key, carry);
+            queue.push_back((key, carry));
+        }
+    };
+
+    for &root_child in graph
+        .root_deps
+        .iter()
+        .chain(graph.uncertain_root_deps.iter())
+        .chain(graph.workspace_root_deps.iter())
+        .chain(graph.uncertain_workspace_root_deps.iter())
+    {
+        let vr = match eval_virtual_root(ancestor, root_child, graph) {
+            VirtualRootOutcome::AnchoredMatch => Truth::True,
+            VirtualRootOutcome::UncertainAnchor => Truth::Unknown,
+            VirtualRootOutcome::NoMatch | VirtualRootOutcome::WildcardOnly => Truth::False,
+        };
+        if vr > Truth::False {
+            result
+                .entry(root_child)
+                .and_modify(|prev| *prev = (*prev).or(vr))
+                .or_insert(vr);
+            enqueue_carry(root_child, vr.and(install_certainty(graph, root_child)));
+        }
+    }
+
+    if !is_pure_virtual_root(ancestor) {
+        for &node_key in all_packages.keys() {
+            if let Some(truth) =
+                evaluate_node_cached(ancestor, node_key, graph, all_packages, Some(cache))
+                && truth > Truth::False
+            {
+                enqueue_carry(node_key, truth.and(install_certainty(graph, node_key)));
+            }
+        }
+    }
+
+    while let Some((node_key, carry)) = queue.pop_front() {
+        if queued_carry.get(node_key).copied() > Some(carry) {
+            continue;
+        }
+        if let Some(children) = graph.children.get(node_key) {
+            for &child_key in children {
+                result
+                    .entry(child_key)
+                    .and_modify(|prev| *prev = (*prev).or(carry))
+                    .or_insert(carry);
+                let next_carry = carry.and(install_certainty(graph, child_key));
+                if queued_carry
+                    .get(child_key)
+                    .copied()
+                    .is_none_or(|prev| prev < next_carry)
+                {
+                    queued_carry.insert(child_key, next_carry);
+                    queue.push_back((child_key, next_carry));
+                }
+            }
+        }
+    }
+
+    result
+}
+
+fn evaluate_has<'sel, 'a>(
+    inner: &'sel Selector,
+    pkg: &PackageContext<'_>,
+    graph_key: &str,
+    graph: &DepGraph<'a>,
+    all_packages: &HashMap<&'a str, PackageContext<'_>>,
+    mut cache: Option<&mut EvalCache<'sel, 'a>>,
+) -> Truth {
+    let mut best = Truth::False;
+    if pkg.is_root {
+        for &child_key in &graph.root_deps {
+            if let Some(truth) =
+                evaluate_node_cached(inner, child_key, graph, all_packages, cache.as_deref_mut())
+            {
+                best = best.or(truth.and(install_certainty(graph, child_key)));
+                if best == Truth::True {
+                    return Truth::True;
+                }
+            }
+        }
+        for &child_key in &graph.uncertain_root_deps {
+            if let Some(truth) =
+                evaluate_node_cached(inner, child_key, graph, all_packages, cache.as_deref_mut())
+            {
+                best = best.or(truth.and(Truth::Unknown));
+            }
+        }
+        return best;
+    }
+
+    if let Some(child_keys) = graph.children.get(graph_key) {
+        for &child_key in child_keys {
+            if let Some(truth) =
+                evaluate_node_cached(inner, child_key, graph, all_packages, cache.as_deref_mut())
+            {
+                best = best.or(truth.and(install_certainty(graph, child_key)));
+                if best == Truth::True {
+                    break;
+                }
+            }
+        }
+    }
+    best
+}
+
+fn evaluate_depends_on<'sel, 'a>(
+    inner: &'sel Selector,
+    pkg: &PackageContext<'_>,
+    graph_key: &str,
+    graph: &DepGraph<'a>,
+    all_packages: &HashMap<&'a str, PackageContext<'_>>,
+    mut cache: Option<&mut EvalCache<'sel, 'a>>,
+) -> Truth {
+    let selector_ptr = inner as *const Selector;
+    if !pkg.is_root
+        && let Some(c) = cache.as_deref_mut()
+    {
+        if let Some(table) = c.depends_on_tables.get(&selector_ptr) {
+            return table.get(graph_key).copied().unwrap_or(Truth::False);
+        }
+        let (calls, visited) = *c.depends_on_stats.entry(selector_ptr).or_insert((0, 0));
+        let next_calls = calls + 1;
+        c.depends_on_stats
+            .insert(selector_ptr, (next_calls, visited));
+        if next_calls >= GRAPH_TABLE_PROMOTION_THRESHOLD || visited >= all_packages.len().max(64) {
+            let table = build_depends_on_table(inner, graph, all_packages, c);
+            let answer = table.get(graph_key).copied().unwrap_or(Truth::False);
+            c.depends_on_tables.insert(selector_ptr, table);
+            return answer;
+        }
+    }
+
+    let (truth, visited_this_call) = evaluate_depends_on_single(
+        inner,
+        pkg,
+        graph_key,
+        graph,
+        all_packages,
+        cache.as_deref_mut(),
+    );
+    if !pkg.is_root
+        && let Some(c) = cache
+    {
+        let entry = c.depends_on_stats.entry(selector_ptr).or_insert((0, 0));
+        entry.1 = entry.1.saturating_add(visited_this_call);
+    }
+    truth
+}
+
+fn evaluate_depends_on_single<'sel, 'a>(
+    inner: &'sel Selector,
+    pkg: &PackageContext<'_>,
+    graph_key: &str,
+    graph: &DepGraph<'a>,
+    all_packages: &HashMap<&'a str, PackageContext<'_>>,
+    mut cache: Option<&mut EvalCache<'sel, 'a>>,
+) -> (Truth, usize) {
+    let mut best = Truth::False;
+    let mut best_seen: HashMap<&'a str, Truth> = HashMap::new();
+    let mut queue: VecDeque<(&'a str, Truth)> = VecDeque::new();
+    let mut visited_count = 0usize;
+
+    if pkg.is_root {
+        for &child_key in &graph.root_deps {
+            let cert = install_certainty(graph, child_key);
+            if best_seen
+                .get(child_key)
+                .copied()
+                .is_none_or(|prev| prev < cert)
+            {
+                best_seen.insert(child_key, cert);
+                queue.push_back((child_key, cert));
+            }
+        }
+        for &child_key in &graph.uncertain_root_deps {
+            if best_seen
+                .get(child_key)
+                .copied()
+                .is_none_or(|prev| prev < Truth::Unknown)
+            {
+                best_seen.insert(child_key, Truth::Unknown);
+                queue.push_back((child_key, Truth::Unknown));
+            }
+        }
+    } else if let Some(child_keys) = graph.children.get(graph_key) {
+        for &child_key in child_keys {
+            let cert = install_certainty(graph, child_key);
+            if best_seen
+                .get(child_key)
+                .copied()
+                .is_none_or(|prev| prev < cert)
+            {
+                best_seen.insert(child_key, cert);
+                queue.push_back((child_key, cert));
+            }
+        }
+    }
+
+    while let Some((node_key, path_cert)) = queue.pop_front() {
+        if best_seen.get(node_key).copied() > Some(path_cert) {
+            continue;
+        }
+        visited_count += 1;
+        if let Some(node_truth) =
+            evaluate_node_cached(inner, node_key, graph, all_packages, cache.as_deref_mut())
+        {
+            best = best.or(path_cert.and(node_truth));
+            if best == Truth::True {
+                return (Truth::True, visited_count);
+            }
+        }
+        if let Some(next_children) = graph.children.get(node_key) {
+            for &next_key in next_children {
+                let next_cert = path_cert.and(install_certainty(graph, next_key));
+                if best_seen
+                    .get(next_key)
+                    .copied()
+                    .is_none_or(|prev| prev < next_cert)
+                {
+                    best_seen.insert(next_key, next_cert);
+                    queue.push_back((next_key, next_cert));
+                }
+            }
+        }
+    }
+
+    (best, visited_count)
+}
+
+fn build_depends_on_table<'sel, 'a>(
+    inner: &'sel Selector,
+    graph: &DepGraph<'a>,
+    all_packages: &HashMap<&'a str, PackageContext<'_>>,
+    cache: &mut EvalCache<'sel, 'a>,
+) -> HashMap<&'a str, Truth> {
+    let cap = all_packages.len();
+    let mut result: HashMap<&'a str, Truth> = HashMap::with_capacity(cap);
+    let mut queued_carry: HashMap<&'a str, Truth> = HashMap::with_capacity(cap);
+    let mut queue: VecDeque<(&'a str, Truth)> = VecDeque::new();
+
+    for &node_key in all_packages.keys() {
+        if let Some(truth) = evaluate_node_cached(inner, node_key, graph, all_packages, Some(cache))
+            && truth > Truth::False
+        {
+            let carry = truth.and(install_certainty(graph, node_key));
+            if queued_carry
+                .get(node_key)
+                .copied()
+                .is_none_or(|prev| prev < carry)
+            {
+                queued_carry.insert(node_key, carry);
+                queue.push_back((node_key, carry));
+            }
+        }
+    }
+
+    while let Some((node_key, carry)) = queue.pop_front() {
+        if queued_carry.get(node_key).copied() > Some(carry) {
+            continue;
+        }
+        if let Some(parents) = graph.parents.get(node_key) {
+            for &parent_key in parents {
+                result
+                    .entry(parent_key)
+                    .and_modify(|prev| *prev = (*prev).or(carry))
+                    .or_insert(carry);
+                let next_carry = carry.and(install_certainty(graph, parent_key));
+                if queued_carry
+                    .get(parent_key)
+                    .copied()
+                    .is_none_or(|prev| prev < next_carry)
+                {
+                    queued_carry.insert(parent_key, next_carry);
+                    queue.push_back((parent_key, next_carry));
+                }
+            }
+        }
+    }
+
+    result
 }
 
 /// Match `#id` selector against a package.
@@ -4343,6 +5103,25 @@ fn evaluate_pseudo_class(pc: PseudoClass, pkg: &PackageContext<'_>) -> Truth {
             .lockfile
             .and_then(|lf| lf.is_multi_source)
             .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Overridden => pkg
+            .lockfile
+            .and_then(|lf| lf.is_overridden)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Added => pkg
+            .diff
+            .and_then(|d| d.is_added)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Changed => pkg
+            .diff
+            .map_or(Truth::Unknown, PackageDiffFacts::changed_truth),
+        PseudoClass::Missing => pkg
+            .inventory
+            .and_then(|inv| inv.is_missing)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::PlatformSkipped => pkg
+            .inventory
+            .and_then(|inv| inv.is_platform_skipped)
+            .map_or(Truth::Unknown, Truth::from_bool),
         PseudoClass::Trusted => pkg.is_trusted.map_or(Truth::Unknown, Truth::from_bool),
         PseudoClass::Root => Truth::from_bool(pkg.is_root),
         PseudoClass::WorkspaceRoot => Truth::from_bool(pkg.is_workspace_root_dep),
@@ -4389,6 +5168,473 @@ fn analysis_is_complete(analysis: &PackageAnalysis) -> bool {
     !analysis.meta.limit_reached
         && !analysis.meta.input_incomplete
         && analysis.meta.unparsed_files == 0
+}
+
+// ─── Explainability & Root Paths ──────────────────────────────────────────────
+
+/// Which virtual root anchors a shortest dependency path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootOrigin {
+    Root,
+    WorkspaceRoot,
+}
+
+impl RootOrigin {
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Root => "root",
+            Self::WorkspaceRoot => "workspace-root",
+        }
+    }
+}
+
+/// Precomputed shortest-path tree from confirmed virtual roots (`root` /
+/// `workspace-root`) to every package reachable via confirmed edges in a
+/// [`DepGraph`], built in `O(V + E)`. Uncertain roots and uncertain installs
+/// are never traversed as intermediate hops, so an unverified edge never
+/// displaces or masquerades as a confirmed path.
+#[derive(Debug, Clone)]
+pub struct RootPathTree<'a> {
+    nodes: HashMap<&'a str, (Option<&'a str>, RootOrigin)>,
+}
+
+impl<'a> RootPathTree<'a> {
+    pub fn build(graph: &DepGraph<'a>) -> Self {
+        let cap = graph
+            .children
+            .len()
+            .saturating_add(graph.root_deps.len())
+            .saturating_add(graph.workspace_root_deps.len());
+        let mut nodes: HashMap<&'a str, (Option<&'a str>, RootOrigin)> =
+            HashMap::with_capacity(cap);
+        let mut queue: VecDeque<(&'a str, RootOrigin)> = VecDeque::new();
+        let mut scratch: Vec<&'a str> = Vec::new();
+
+        let seed_confirmed = |keys: &HashSet<&'a str>,
+                              origin: RootOrigin,
+                              nodes: &mut HashMap<&'a str, (Option<&'a str>, RootOrigin)>,
+                              queue: &mut VecDeque<(&'a str, RootOrigin)>,
+                              scratch: &mut Vec<&'a str>| {
+            scratch.clear();
+            scratch.extend(keys.iter().copied());
+            scratch.sort_unstable();
+            for &key in scratch.iter() {
+                if let std::collections::hash_map::Entry::Vacant(slot) = nodes.entry(key) {
+                    slot.insert((None, origin));
+                    if !graph.uncertain_installs.contains(key) {
+                        queue.push_back((key, origin));
+                    }
+                }
+            }
+        };
+
+        seed_confirmed(
+            &graph.root_deps,
+            RootOrigin::Root,
+            &mut nodes,
+            &mut queue,
+            &mut scratch,
+        );
+        seed_confirmed(
+            &graph.workspace_root_deps,
+            RootOrigin::WorkspaceRoot,
+            &mut nodes,
+            &mut queue,
+            &mut scratch,
+        );
+
+        while let Some((node, origin)) = queue.pop_front() {
+            if let Some(children) = graph.children.get(node) {
+                scratch.clear();
+                for &child in children {
+                    if !nodes.contains_key(child) {
+                        scratch.push(child);
+                    }
+                }
+                if scratch.len() > 1 {
+                    scratch.sort_unstable();
+                    scratch.dedup();
+                }
+                for &child in &scratch {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = nodes.entry(child) {
+                        slot.insert((Some(node), origin));
+                        if !graph.uncertain_installs.contains(child) {
+                            queue.push_back((child, origin));
+                        }
+                    }
+                }
+            }
+        }
+
+        Self { nodes }
+    }
+
+    /// Return the shortest confirmed path from a virtual root to `target` as
+    /// `(origin, [direct_dep, ..., target])`, or `None` if `target` has no
+    /// confirmed path from any root.
+    pub fn shortest_path(&self, target: &'a str) -> Option<(RootOrigin, Vec<&'a str>)> {
+        let &(_, origin) = self.nodes.get(target)?;
+        let max_len = self.nodes.len();
+        let mut path = Vec::new();
+        let mut current = Some(target);
+        while let Some(node) = current {
+            if path.len() >= max_len {
+                break;
+            }
+            path.push(node);
+            current = self.nodes.get(node).and_then(|&(parent, _)| parent);
+        }
+        path.reverse();
+        Some((origin, path))
+    }
+}
+
+/// Explanation of why a selector evaluated to `True`, `Unknown`, or `False`
+/// for a specific package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectorExplanation {
+    pub truth: Truth,
+    pub matched_predicates: Vec<String>,
+    pub matched_behavioral_tags: Vec<PseudoClass>,
+    pub unknown_reasons: Vec<String>,
+}
+
+impl SelectorExplanation {
+    fn push_predicate(&mut self, predicate: String) {
+        if !self.matched_predicates.contains(&predicate) {
+            self.matched_predicates.push(predicate);
+        }
+    }
+
+    fn push_tag(&mut self, tag: PseudoClass) {
+        if !self.matched_behavioral_tags.contains(&tag) {
+            self.matched_behavioral_tags.push(tag);
+        }
+    }
+
+    fn push_unknown(&mut self, reason: String) {
+        if !self.unknown_reasons.contains(&reason) {
+            self.unknown_reasons.push(reason);
+        }
+    }
+
+    fn merge_matches(&mut self, other: SelectorExplanation) {
+        for predicate in other.matched_predicates {
+            self.push_predicate(predicate);
+        }
+        for tag in other.matched_behavioral_tags {
+            self.push_tag(tag);
+        }
+    }
+
+    fn merge_unknowns(&mut self, other: SelectorExplanation) {
+        for reason in other.unknown_reasons {
+            self.push_unknown(reason);
+        }
+    }
+}
+
+/// Evaluate a selector and produce a structured explanation of which
+/// predicates matched or why evaluation remained `Truth::Unknown`.
+pub fn explain_with_cache<'sel, 'a>(
+    selector: &'sel Selector,
+    pkg: &PackageContext<'_>,
+    graph_key: &str,
+    graph: &DepGraph<'a>,
+    all_packages: &HashMap<&'a str, PackageContext<'_>>,
+    cache: &mut EvalCache<'sel, 'a>,
+) -> SelectorExplanation {
+    let mut explanation = SelectorExplanation {
+        truth: Truth::False,
+        matched_predicates: Vec::new(),
+        matched_behavioral_tags: Vec::new(),
+        unknown_reasons: Vec::new(),
+    };
+
+    match selector {
+        Selector::And(parts) => {
+            if parts.is_empty() {
+                explanation.truth = Truth::True;
+                explanation.push_predicate("*".to_owned());
+                return explanation;
+            }
+            let mut result = Truth::True;
+            let mut sub = Vec::with_capacity(parts.len());
+            for part in parts {
+                let part_exp = explain_with_cache(part, pkg, graph_key, graph, all_packages, cache);
+                result = result.and(part_exp.truth);
+                sub.push(part_exp);
+                if result == Truth::False {
+                    break;
+                }
+            }
+            explanation.truth = result;
+            match result {
+                Truth::True => {
+                    for part_exp in sub {
+                        explanation.merge_matches(part_exp);
+                    }
+                }
+                Truth::Unknown => {
+                    for part_exp in sub {
+                        if part_exp.truth == Truth::Unknown {
+                            explanation.merge_unknowns(part_exp);
+                        }
+                    }
+                }
+                Truth::False => {}
+            }
+        }
+        Selector::Or(parts) | Selector::Is(parts) => {
+            let mut result = Truth::False;
+            let mut sub = Vec::with_capacity(parts.len());
+            for part in parts {
+                let part_exp = explain_with_cache(part, pkg, graph_key, graph, all_packages, cache);
+                result = result.or(part_exp.truth);
+                sub.push(part_exp);
+            }
+            explanation.truth = result;
+            match result {
+                Truth::True => {
+                    for part_exp in sub {
+                        if part_exp.truth == Truth::True {
+                            explanation.merge_matches(part_exp);
+                        }
+                    }
+                }
+                Truth::Unknown => {
+                    for part_exp in sub {
+                        if part_exp.truth == Truth::Unknown {
+                            explanation.merge_unknowns(part_exp);
+                        }
+                    }
+                }
+                Truth::False => {}
+            }
+        }
+        Selector::Not(inner) => {
+            let inner_truth =
+                evaluate_with_cache(inner, pkg, graph_key, graph, all_packages, cache);
+            explanation.truth = inner_truth.negate();
+            match explanation.truth {
+                Truth::True => explanation.push_predicate(selector.to_string()),
+                Truth::Unknown => {
+                    let inner_exp =
+                        explain_with_cache(inner, pkg, graph_key, graph, all_packages, cache);
+                    explanation.merge_unknowns(inner_exp);
+                }
+                Truth::False => {}
+            }
+        }
+        Selector::DirectChild { parent, child } => {
+            let child_exp = explain_with_cache(child, pkg, graph_key, graph, all_packages, cache);
+            if child_exp.truth == Truth::False {
+                explanation.truth = Truth::False;
+                return explanation;
+            }
+            let parent_truth = evaluate_parent(parent, graph_key, graph, all_packages, Some(cache));
+            explanation.truth = child_exp.truth.and(parent_truth);
+            match explanation.truth {
+                Truth::True => {
+                    explanation.push_predicate(selector.to_string());
+                    explanation.merge_matches(child_exp);
+                }
+                Truth::Unknown => {
+                    if child_exp.truth == Truth::Unknown {
+                        explanation.merge_unknowns(child_exp);
+                    }
+                    if parent_truth == Truth::Unknown {
+                        explanation.push_unknown(format!(
+                            "uncertain parent relationship for '{selector}'"
+                        ));
+                    }
+                }
+                Truth::False => {}
+            }
+        }
+        Selector::Descendant {
+            ancestor,
+            descendant,
+        } => {
+            let desc_exp =
+                explain_with_cache(descendant, pkg, graph_key, graph, all_packages, cache);
+            if desc_exp.truth == Truth::False {
+                explanation.truth = Truth::False;
+                return explanation;
+            }
+            let ancestor_truth =
+                evaluate_ancestor(ancestor, graph_key, graph, all_packages, Some(cache));
+            explanation.truth = desc_exp.truth.and(ancestor_truth);
+            match explanation.truth {
+                Truth::True => {
+                    explanation.push_predicate(selector.to_string());
+                    explanation.merge_matches(desc_exp);
+                }
+                Truth::Unknown => {
+                    if desc_exp.truth == Truth::Unknown {
+                        explanation.merge_unknowns(desc_exp);
+                    }
+                    if ancestor_truth == Truth::Unknown {
+                        explanation.push_unknown(format!(
+                            "uncertain ancestor relationship for '{selector}'"
+                        ));
+                    }
+                }
+                Truth::False => {}
+            }
+        }
+        Selector::Has(_) | Selector::DependsOn(_) => {
+            let truth = evaluate_with_cache(selector, pkg, graph_key, graph, all_packages, cache);
+            explanation.truth = truth;
+            match truth {
+                Truth::True => explanation.push_predicate(selector.to_string()),
+                Truth::Unknown => {
+                    explanation.push_unknown(format!("undecided dependency predicate '{selector}'"))
+                }
+                Truth::False => {}
+            }
+        }
+        Selector::PseudoClass(pc)
+            if matches!(
+                pc,
+                PseudoClass::Critical | PseudoClass::High | PseudoClass::Medium | PseudoClass::Info
+            ) =>
+        {
+            let truth = evaluate_pseudo_class(*pc, pkg);
+            explanation.truth = truth;
+            let severity = pc.severity();
+            match truth {
+                Truth::True => {
+                    explanation.push_predicate(selector.to_string());
+                    for policy in behavioral_tag_policies()
+                        .iter()
+                        .filter(|policy| policy.severity == severity)
+                    {
+                        if evaluate_pseudo_class(policy.tag, pkg) == Truth::True {
+                            explanation.push_predicate(policy.tag.display_name().to_owned());
+                            explanation.push_tag(policy.tag);
+                        }
+                    }
+                    if *pc == PseudoClass::High {
+                        if evaluate_pseudo_class(PseudoClass::Scripts, pkg) == Truth::True {
+                            explanation.push_predicate(":scripts".to_owned());
+                        }
+                        if evaluate_pseudo_class(PseudoClass::Vulnerable, pkg) == Truth::True {
+                            explanation.push_predicate(":vulnerable".to_owned());
+                        }
+                    }
+                }
+                Truth::Unknown => {
+                    explanation.push_unknown(unknown_reason_for_leaf(selector, pkg));
+                }
+                Truth::False => {}
+            }
+        }
+        _ => {
+            let truth = evaluate_with_cache(selector, pkg, graph_key, graph, all_packages, cache);
+            explanation.truth = truth;
+            match truth {
+                Truth::True => {
+                    explanation.push_predicate(selector.to_string());
+                    if let Selector::PseudoClass(pc) = selector
+                        && pc.is_behavioral_tag()
+                    {
+                        explanation.push_tag(*pc);
+                    }
+                    if let Selector::TestOnly(tags) = selector
+                        && let Some(analysis) = pkg.analysis
+                    {
+                        for &tag in tags {
+                            if tag.tests_only_in_analysis(analysis) {
+                                explanation.push_tag(tag);
+                            }
+                        }
+                    }
+                }
+                Truth::Unknown => {
+                    explanation.push_unknown(unknown_reason_for_leaf(selector, pkg));
+                }
+                Truth::False => {}
+            }
+        }
+    }
+
+    explanation
+}
+
+fn unknown_reason_for_leaf(selector: &Selector, pkg: &PackageContext<'_>) -> String {
+    match selector {
+        Selector::PseudoClass(pc) if pc.is_behavioral_tag() => match pkg.analysis {
+            None => format!("missing behavioral analysis for '{selector}'"),
+            Some(_) => format!("incomplete behavioral analysis for '{selector}'"),
+        },
+        Selector::PseudoClass(
+            PseudoClass::Critical | PseudoClass::High | PseudoClass::Medium | PseudoClass::Info,
+        ) => match pkg.analysis {
+            None => format!("missing behavioral analysis for '{selector}'"),
+            Some(a) if !analysis_is_complete(a) => {
+                format!("incomplete behavioral analysis for '{selector}'")
+            }
+            Some(_) => format!("missing state or security data for '{selector}'"),
+        },
+        Selector::Domain(_) | Selector::TestOnly(_) => match pkg.analysis {
+            None => format!("missing behavioral analysis for '{selector}'"),
+            Some(_) => format!("incomplete behavioral analysis for '{selector}'"),
+        },
+        Selector::PseudoClass(PseudoClass::Scripts | PseudoClass::Built) => {
+            format!("package disk state unavailable for '{selector}'")
+        }
+        Selector::PseudoClass(PseudoClass::Vulnerable | PseudoClass::Deprecated) => {
+            format!("registry/advisory data unavailable for '{selector}'")
+        }
+        Selector::PseudoClass(PseudoClass::Malware) => {
+            "malware verdict unavailable for ':malware'".to_owned()
+        }
+        Selector::PseudoClass(PseudoClass::Skills) | Selector::Skill(_) => {
+            format!("package skills directory unavailable for '{selector}'")
+        }
+        Selector::PseudoClass(
+            PseudoClass::Prod
+            | PseudoClass::Dev
+            | PseudoClass::Optional
+            | PseudoClass::Peer
+            | PseudoClass::Direct
+            | PseudoClass::Transitive,
+        ) => format!("dependency scope unknown in lockfile for '{selector}'"),
+        Selector::PseudoClass(
+            PseudoClass::Patched
+            | PseudoClass::Provenance
+            | PseudoClass::Signed
+            | PseudoClass::Integrity
+            | PseudoClass::Platform
+            | PseudoClass::MultiVersion
+            | PseudoClass::MultiInstance
+            | PseudoClass::MultiSource
+            | PseudoClass::Overridden,
+        )
+        | Selector::SourceType(_)
+        | Selector::Provenance(_)
+        | Selector::Age(_)
+        | Selector::Size(_)
+        | Selector::Platform(_)
+        | Selector::Engine { .. } => {
+            format!("lockfile metadata unavailable for '{selector}'")
+        }
+        Selector::PseudoClass(PseudoClass::Trusted) => {
+            "package trust state unavailable for ':trusted'".to_owned()
+        }
+        Selector::PseudoClass(PseudoClass::Added | PseudoClass::Changed) | Selector::Changed(_) => {
+            format!("lockfile diff metadata unavailable for '{selector}'")
+        }
+        Selector::PseudoClass(PseudoClass::Missing | PseudoClass::PlatformSkipped) => {
+            format!("installation inventory state unavailable for '{selector}'")
+        }
+        Selector::Attr(_) | Selector::Script(_) => {
+            format!("package manifest unavailable for '{selector}'")
+        }
+        Selector::Semver(_) => format!("non-semver version '{}' for '{selector}'", pkg.version),
+        _ => format!("undecided predicate '{selector}'"),
+    }
 }
 
 // ─── Count Mode ──────────────────────────────────────────────────────────────
@@ -6943,6 +8189,7 @@ mod tests {
             is_multi_version: Some(true),
             is_multi_instance: Some(false),
             is_multi_source: Some(true),
+            is_overridden: Some(false),
         };
         let licenses = vec!["MIT".to_string(), "Apache-2.0".to_string()];
         let phases = vec!["postinstall".to_string(), "build".to_string()];
@@ -7416,5 +8663,648 @@ mod tests {
                 "`{selector}` must be False for unrestricted os: [\"any\"]"
             );
         }
+    }
+
+    #[test]
+    fn descendant_has_and_depends_on_handle_cycles_diamonds_and_uncertain_edges() {
+        // Graph: root -> a -> b -> c, b -> d -> c, and cycle c -> b (b <-> c).
+        // Also root -> u (uncertain_installs) -> z.
+        let deps_a = vec![("b".into(), "1.0.0".into())];
+        let deps_b = vec![("c".into(), "1.0.0".into()), ("d".into(), "1.0.0".into())];
+        let deps_c = vec![("b".into(), "1.0.0".into())];
+        let deps_d = vec![("c".into(), "1.0.0".into())];
+        let deps_u = vec![("z".into(), "1.0.0".into())];
+        let entries = vec![
+            DepGraphEntry {
+                name: "a",
+                version: "1.0.0",
+                path: "node_modules/a",
+                dependencies: &deps_a,
+            },
+            DepGraphEntry {
+                name: "b",
+                version: "1.0.0",
+                path: "node_modules/b",
+                dependencies: &deps_b,
+            },
+            DepGraphEntry {
+                name: "c",
+                version: "1.0.0",
+                path: "node_modules/c",
+                dependencies: &deps_c,
+            },
+            DepGraphEntry {
+                name: "d",
+                version: "1.0.0",
+                path: "node_modules/d",
+                dependencies: &deps_d,
+            },
+            DepGraphEntry {
+                name: "u",
+                version: "1.0.0",
+                path: "node_modules/u",
+                dependencies: &deps_u,
+            },
+            DepGraphEntry {
+                name: "z",
+                version: "1.0.0",
+                path: "node_modules/z",
+                dependencies: &[],
+            },
+        ];
+        let roots: HashSet<String> = ["a".into(), "u".into()].into_iter().collect();
+        let mut graph = DepGraph::from_instances(&entries, &roots);
+        graph.set_uncertain_installs(["node_modules/u"].into_iter().collect());
+
+        let eval_analysis = PackageAnalysis {
+            version: 1,
+            analyzed_at: "2026-01-01T00:00:00Z".into(),
+            source: SourceTags {
+                eval: true,
+                ..Default::default()
+            },
+            supply_chain: SupplyChainTags::default(),
+            manifest: ManifestTags::default(),
+            meta: AnalysisMeta::default(),
+        };
+        let clean_analysis = PackageAnalysis {
+            version: 1,
+            analyzed_at: "2026-01-01T00:00:00Z".into(),
+            source: SourceTags::default(),
+            supply_chain: SupplyChainTags::default(),
+            manifest: ManifestTags::default(),
+            meta: AnalysisMeta::default(),
+        };
+        let all: HashMap<&str, PackageContext<'_>> = [
+            (
+                "node_modules/a",
+                PackageContext {
+                    name: "a",
+                    version: "1.0.0",
+                    path: "node_modules/a",
+                    analysis: Some(&clean_analysis),
+                    ..Default::default()
+                },
+            ),
+            (
+                "node_modules/b",
+                PackageContext {
+                    name: "b",
+                    version: "1.0.0",
+                    path: "node_modules/b",
+                    analysis: Some(&clean_analysis),
+                    ..Default::default()
+                },
+            ),
+            (
+                "node_modules/c",
+                PackageContext {
+                    name: "c",
+                    version: "1.0.0",
+                    path: "node_modules/c",
+                    analysis: Some(&eval_analysis),
+                    ..Default::default()
+                },
+            ),
+            (
+                "node_modules/d",
+                PackageContext {
+                    name: "d",
+                    version: "1.0.0",
+                    path: "node_modules/d",
+                    analysis: Some(&clean_analysis),
+                    ..Default::default()
+                },
+            ),
+            (
+                "node_modules/u",
+                PackageContext {
+                    name: "u",
+                    version: "1.0.0",
+                    path: "node_modules/u",
+                    analysis: Some(&clean_analysis),
+                    ..Default::default()
+                },
+            ),
+            (
+                "node_modules/z",
+                PackageContext {
+                    name: "z",
+                    version: "1.0.0",
+                    path: "node_modules/z",
+                    analysis: Some(&eval_analysis),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        // `>>` reaches `c` transitively from `a`, and does not infinite-loop on `b <-> c`.
+        let desc = parse_selector("#a >> :eval").unwrap();
+        assert_eq!(desc.to_string(), "#a >> :eval");
+        assert_eq!(
+            evaluate_with_key(
+                &desc,
+                &all["node_modules/c"],
+                "node_modules/c",
+                &graph,
+                &all
+            ),
+            Truth::True
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &desc,
+                &all["node_modules/a"],
+                "node_modules/a",
+                &graph,
+                &all
+            ),
+            Truth::False
+        );
+
+        // `:root >> :eval` is True for `c` (certain path root->a->b->c) and Unknown for `z` (uncertain parent `u`).
+        let root_desc = parse_selector(":root >> :eval").unwrap();
+        assert_eq!(
+            evaluate_with_key(
+                &root_desc,
+                &all["node_modules/c"],
+                "node_modules/c",
+                &graph,
+                &all
+            ),
+            Truth::True
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &root_desc,
+                &all["node_modules/z"],
+                "node_modules/z",
+                &graph,
+                &all
+            ),
+            Truth::Unknown
+        );
+
+        // `:has(:eval)` matches direct parents `b`, `d`, `u`, but NOT `a` (2 hops away).
+        let has_eval = parse_selector(":has(:eval)").unwrap();
+        assert_eq!(has_eval.to_string(), ":has(:eval)");
+        assert_eq!(
+            evaluate_with_key(
+                &has_eval,
+                &all["node_modules/b"],
+                "node_modules/b",
+                &graph,
+                &all
+            ),
+            Truth::True
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &has_eval,
+                &all["node_modules/d"],
+                "node_modules/d",
+                &graph,
+                &all
+            ),
+            Truth::True
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &has_eval,
+                &all["node_modules/a"],
+                "node_modules/a",
+                &graph,
+                &all
+            ),
+            Truth::False
+        );
+
+        // `:depends-on(:eval)` matches `a`, `b`, `d`, `u`, AND `c` (because of cycle `c -> b -> c`), NOT `z`.
+        let dep_eval = parse_selector(":depends-on(:eval)").unwrap();
+        assert_eq!(dep_eval.to_string(), ":depends-on(:eval)");
+        for key in [
+            "node_modules/a",
+            "node_modules/b",
+            "node_modules/c",
+            "node_modules/d",
+            "node_modules/u",
+        ] {
+            assert_eq!(
+                evaluate_with_key(&dep_eval, &all[key], key, &graph, &all),
+                Truth::True,
+                "expected :depends-on(:eval) to be True for {key}"
+            );
+        }
+        assert_eq!(
+            evaluate_with_key(
+                &dep_eval,
+                &all["node_modules/z"],
+                "node_modules/z",
+                &graph,
+                &all
+            ),
+            Truth::False
+        );
+
+        // RootPathTree computes deterministic shortest path `root -> a -> b -> c` (3 hops, not `a -> b -> d -> c`).
+        let tree = RootPathTree::build(&graph);
+        assert_eq!(
+            tree.shortest_path("node_modules/c"),
+            Some((
+                RootOrigin::Root,
+                vec!["node_modules/a", "node_modules/b", "node_modules/c"]
+            ))
+        );
+    }
+
+    #[test]
+    fn graph_table_promotion_matches_single_source_bfs_across_chain() {
+        // Chain of 24 packages (> GRAPH_TABLE_PROMOTION_THRESHOLD = 16) with an uncertain link
+        // in the middle so both single-source BFS and promoted O(V+E) table are exercised.
+        let count = 24usize;
+        let names: Vec<String> = (0..count).map(|i| format!("pkg{i}")).collect();
+        let paths: Vec<String> = (0..count).map(|i| format!("node_modules/pkg{i}")).collect();
+        let deps: Vec<Vec<(String, String)>> = (0..count)
+            .map(|i| {
+                if i + 1 < count {
+                    vec![(names[i + 1].clone(), "1.0.0".into())]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let entries: Vec<DepGraphEntry<'_>> = (0..count)
+            .map(|i| DepGraphEntry {
+                name: &names[i],
+                version: "1.0.0",
+                path: &paths[i],
+                dependencies: &deps[i],
+            })
+            .collect();
+        let roots: HashSet<String> = ["pkg0".into()].into_iter().collect();
+        let mut graph = DepGraph::from_instances(&entries, &roots);
+        graph.set_uncertain_installs([paths[12].as_str()].into_iter().collect());
+
+        let all: HashMap<&str, PackageContext<'_>> = (0..count)
+            .map(|i| {
+                (
+                    paths[i].as_str(),
+                    PackageContext {
+                        name: &names[i],
+                        version: "1.0.0",
+                        path: &paths[i],
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+
+        let ancestor_sel = parse_selector("#pkg0 >> *").unwrap();
+        let dep_sel = parse_selector(":depends-on(#pkg23)").unwrap();
+        let mut cache = EvalCache::new();
+
+        for (i, path) in paths.iter().enumerate() {
+            let key = path.as_str();
+            let cached_anc =
+                evaluate_with_cache(&ancestor_sel, &all[key], key, &graph, &all, &mut cache);
+            let fresh_anc = evaluate_with_key(&ancestor_sel, &all[key], key, &graph, &all);
+            assert_eq!(cached_anc, fresh_anc, "ancestor mismatch at index {i}");
+
+            let cached_dep =
+                evaluate_with_cache(&dep_sel, &all[key], key, &graph, &all, &mut cache);
+            let fresh_dep = evaluate_with_key(&dep_sel, &all[key], key, &graph, &all);
+            assert_eq!(cached_dep, fresh_dep, "depends-on mismatch at index {i}");
+        }
+        // Verify exact uncertainty boundary:
+        // For `#pkg0 >> *`: pkg1..=pkg12 are True (pkg12 itself isn't an ancestor of pkg12), pkg13..=pkg23 are Unknown.
+        assert_eq!(
+            evaluate_with_cache(
+                &ancestor_sel,
+                &all[paths[12].as_str()],
+                &paths[12],
+                &graph,
+                &all,
+                &mut cache
+            ),
+            Truth::True
+        );
+        assert_eq!(
+            evaluate_with_cache(
+                &ancestor_sel,
+                &all[paths[13].as_str()],
+                &paths[13],
+                &graph,
+                &all,
+                &mut cache
+            ),
+            Truth::Unknown
+        );
+        // For `:depends-on(#pkg23)`: pkg12..=pkg22 are True, pkg0..=pkg11 are Unknown (go through pkg12).
+        assert_eq!(
+            evaluate_with_cache(
+                &dep_sel,
+                &all[paths[12].as_str()],
+                &paths[12],
+                &graph,
+                &all,
+                &mut cache
+            ),
+            Truth::True
+        );
+        assert_eq!(
+            evaluate_with_cache(
+                &dep_sel,
+                &all[paths[11].as_str()],
+                &paths[11],
+                &graph,
+                &all,
+                &mut cache
+            ),
+            Truth::Unknown
+        );
+    }
+
+    #[test]
+    fn diff_inventory_and_overridden_selectors_parse_round_trip_and_respect_three_valued_logic() {
+        for expr in [
+            ":added",
+            ":changed",
+            ":changed(version, integrity, provenance)",
+            ":changed(source, patch, dependencies)",
+            ":overridden",
+            ":missing",
+            ":platform-skipped",
+        ] {
+            let parsed = parse_selector(expr).unwrap();
+            let canonical = parsed.to_string();
+            let reparsed = parse_selector(&canonical).unwrap();
+            assert_eq!(parsed, reparsed, "canonical round-trip failed for {expr}");
+        }
+
+        assert!(
+            parse_selector(":added")
+                .unwrap()
+                .capabilities()
+                .contains(QueryCapabilities::DIFF)
+        );
+        assert!(
+            parse_selector(":missing")
+                .unwrap()
+                .capabilities()
+                .contains(QueryCapabilities::INVENTORY)
+        );
+        assert!(
+            parse_selector(":platform-skipped")
+                .unwrap()
+                .capabilities()
+                .contains(QueryCapabilities::INVENTORY)
+        );
+        assert!(
+            parse_selector(":overridden")
+                .unwrap()
+                .capabilities()
+                .contains(QueryCapabilities::LOCKFILE_METADATA)
+        );
+
+        let diff_added = PackageDiffFacts {
+            is_added: Some(true),
+            any_changed: Some(false),
+            version_changed: Some(false),
+            integrity_changed: Some(false),
+            provenance_changed: None,
+            source_changed: Some(false),
+            patch_changed: None,
+            dependencies_changed: Some(false),
+        };
+        let diff_changed = PackageDiffFacts {
+            is_added: Some(false),
+            any_changed: Some(true),
+            version_changed: Some(false),
+            integrity_changed: Some(true),
+            provenance_changed: None,
+            source_changed: Some(false),
+            patch_changed: Some(false),
+            dependencies_changed: Some(false),
+        };
+        let inv_missing = PackageInventoryFacts {
+            is_missing: Some(true),
+            is_platform_skipped: Some(false),
+        };
+        let lockfile_overridden = PackageLockfileFacts {
+            is_overridden: Some(true),
+            ..Default::default()
+        };
+        let pkg_added = PackageContext {
+            name: "new-pkg",
+            version: "1.0.0",
+            diff: Some(&diff_added),
+            inventory: Some(&inv_missing),
+            lockfile: Some(&lockfile_overridden),
+            ..Default::default()
+        };
+        let pkg_changed = PackageContext {
+            name: "old-pkg",
+            version: "1.0.0",
+            diff: Some(&diff_changed),
+            ..Default::default()
+        };
+        let empty_graph = DepGraph::empty();
+        let empty_all = HashMap::new();
+
+        assert_eq!(
+            evaluate_with_key(
+                &parse_selector(":added").unwrap(),
+                &pkg_added,
+                "",
+                &empty_graph,
+                &empty_all
+            ),
+            Truth::True
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &parse_selector(":changed").unwrap(),
+                &pkg_added,
+                "",
+                &empty_graph,
+                &empty_all
+            ),
+            Truth::False
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &parse_selector(":changed(provenance)").unwrap(),
+                &pkg_added,
+                "",
+                &empty_graph,
+                &empty_all
+            ),
+            Truth::False
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &parse_selector(":changed").unwrap(),
+                &pkg_changed,
+                "",
+                &empty_graph,
+                &empty_all
+            ),
+            Truth::True
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &parse_selector(":changed(integrity)").unwrap(),
+                &pkg_changed,
+                "",
+                &empty_graph,
+                &empty_all
+            ),
+            Truth::True
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &parse_selector(":changed(provenance)").unwrap(),
+                &pkg_changed,
+                "",
+                &empty_graph,
+                &empty_all
+            ),
+            Truth::Unknown
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &parse_selector(":overridden").unwrap(),
+                &pkg_added,
+                "",
+                &empty_graph,
+                &empty_all
+            ),
+            Truth::True
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &parse_selector(":missing").unwrap(),
+                &pkg_added,
+                "",
+                &empty_graph,
+                &empty_all
+            ),
+            Truth::True
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &parse_selector(":platform-skipped").unwrap(),
+                &pkg_added,
+                "",
+                &empty_graph,
+                &empty_all
+            ),
+            Truth::False
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &parse_selector(":missing").unwrap(),
+                &pkg_changed,
+                "",
+                &empty_graph,
+                &empty_all
+            ),
+            Truth::Unknown
+        );
+    }
+
+    #[test]
+    fn explain_with_cache_reports_matched_predicates_behavioral_tags_and_unknown_reasons() {
+        let eval_analysis = PackageAnalysis {
+            version: 1,
+            analyzed_at: "2026-01-01T00:00:00Z".into(),
+            source: SourceTags {
+                eval: true,
+                ..Default::default()
+            },
+            supply_chain: SupplyChainTags::default(),
+            manifest: ManifestTags::default(),
+            meta: AnalysisMeta::default(),
+        };
+        let scope = PackageScopeFacts {
+            is_prod: Some(true),
+            ..Default::default()
+        };
+        let pkg = PackageContext {
+            name: "risky",
+            version: "1.0.0",
+            analysis: Some(&eval_analysis),
+            scope: Some(&scope),
+            ..Default::default()
+        };
+        let graph = DepGraph::empty();
+        let all = HashMap::new();
+        let mut cache = EvalCache::new();
+
+        let sel = parse_selector(":prod:high").unwrap();
+        let exp = explain_with_cache(&sel, &pkg, "", &graph, &all, &mut cache);
+        assert_eq!(exp.truth, Truth::True);
+        assert!(exp.matched_predicates.contains(&":prod".to_owned()));
+        assert!(exp.matched_predicates.contains(&":high".to_owned()));
+        assert!(exp.matched_predicates.contains(&":eval".to_owned()));
+        assert_eq!(exp.matched_behavioral_tags, vec![PseudoClass::Eval]);
+        assert!(exp.unknown_reasons.is_empty());
+
+        let unknown_sel = parse_selector(":provenance").unwrap();
+        let unknown_exp = explain_with_cache(&unknown_sel, &pkg, "", &graph, &all, &mut cache);
+        assert_eq!(unknown_exp.truth, Truth::Unknown);
+        assert!(!unknown_exp.unknown_reasons.is_empty());
+        assert!(unknown_exp.unknown_reasons[0].contains(":provenance"));
+    }
+
+    #[test]
+    fn root_path_tree_prefers_confirmed_paths_over_uncertain_roots_and_installs() {
+        // Confirmed path: root -> a -> b -> target (3 hops)
+        // Uncertain direct root: uncertain_root_deps contains `target` (1 hop)
+        // Uncertain intermediate: root -> u (uncertain_installs) -> target (2 hops)
+        let deps_a = vec![("b".into(), "1.0.0".into())];
+        let deps_b = vec![("target".into(), "1.0.0".into())];
+        let deps_u = vec![("target".into(), "1.0.0".into())];
+        let entries = vec![
+            DepGraphEntry {
+                name: "a",
+                version: "1.0.0",
+                path: "node_modules/a",
+                dependencies: &deps_a,
+            },
+            DepGraphEntry {
+                name: "b",
+                version: "1.0.0",
+                path: "node_modules/b",
+                dependencies: &deps_b,
+            },
+            DepGraphEntry {
+                name: "u",
+                version: "1.0.0",
+                path: "node_modules/u",
+                dependencies: &deps_u,
+            },
+            DepGraphEntry {
+                name: "target",
+                version: "1.0.0",
+                path: "node_modules/target",
+                dependencies: &[],
+            },
+        ];
+        let roots: HashSet<String> = ["a".into(), "u".into()].into_iter().collect();
+        let mut graph = DepGraph::from_instances(&entries, &roots);
+        graph.set_uncertain_root_deps(["node_modules/target"].into_iter().collect());
+        graph.set_uncertain_installs(["node_modules/u"].into_iter().collect());
+
+        let tree = RootPathTree::build(&graph);
+        assert_eq!(
+            tree.shortest_path("node_modules/target"),
+            Some((
+                RootOrigin::Root,
+                vec!["node_modules/a", "node_modules/b", "node_modules/target"]
+            ))
+        );
     }
 }
