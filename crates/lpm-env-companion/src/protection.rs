@@ -972,6 +972,7 @@ pub fn is_protected_marker(marker: Option<&Marker>) -> bool {
 pub enum ProtectionPlanError {
     InvalidVaultId,
     NeedsResume,
+    BrokeredFeatureStillActive,
     UnsupportedFeatureVersion(u16),
     GenerationNotMonotonic { current: u64, next: u64 },
     InvalidRecord(InvalidProtectionRecord),
@@ -985,6 +986,8 @@ impl fmt::Display for ProtectionPlanError {
             Self::NeedsResume => {
                 formatter.write_str("finish the env project's interrupted change first")
             }
+            Self::BrokeredFeatureStillActive => formatter
+                .write_str("disable brokered credentials before turning secret protection off"),
             Self::UnsupportedFeatureVersion(version) => write!(
                 formatter,
                 "refusing to downgrade newer protected feature v{version}"
@@ -1104,6 +1107,12 @@ pub fn plan_disable_protection(
     }
     if needs_resume(current_marker) {
         return Err(ProtectionPlanError::NeedsResume);
+    }
+    if current_marker
+        .feature(crate::brokered::BROKERED_FEATURE)
+        .is_some()
+    {
+        return Err(ProtectionPlanError::BrokeredFeatureStillActive);
     }
     let existing = current_marker.feature(PROTECTION_FEATURE).ok_or_else(|| {
         ProtectionPlanError::InvalidMarker(format!(
@@ -2531,5 +2540,11 @@ mod tests {
             );
         }
         assert!(gate.authorize(crate::gate::Operation::Maintenance).is_ok());
+
+        // Disabling `protected` while `brokered` is still present must be refused.
+        assert_eq!(
+            plan_disable_protection("proj-b", &marker, Vec::new()),
+            Err(ProtectionPlanError::BrokeredFeatureStillActive)
+        );
     }
 }

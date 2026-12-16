@@ -716,12 +716,19 @@ fn remove_feature(
         .filter(|(other, _)| other.as_str() != name)
         .flat_map(|(_, other)| other.kinds.iter().map(String::as_str))
         .collect();
-    let owned: HashSet<&str> = entry
+    let mut owned: HashSet<&str> = entry
         .kinds
         .iter()
         .map(String::as_str)
         .filter(|kind| !still_listed.contains(kind))
         .collect();
+    // `brokered` uses a recordless sentinel kind while `protected` lists the
+    // `brokered` mirror kind for older CLIs' repair compatibility. Removing
+    // `brokered` (including crash-recovery of `brokered: removing`) must always
+    // delete the `brokered` mirror before dropping the feature entry.
+    if name == crate::graph::BROKERED.name {
+        owned.insert(crate::protection::BROKERED_KIND);
+    }
     let (doomed, kept): (Vec<CompanionAccount>, Vec<CompanionAccount>) =
         std::mem::take(inventory).into_iter().partition(|account| {
             matches!(account, CompanionAccount::Record { kind, .. } if owned.contains(kind.as_str()))

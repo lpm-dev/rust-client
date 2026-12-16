@@ -3294,7 +3294,10 @@ fn read_all_environments_excluding_overrides_scoped_unlocked(
                 keychain::try_read_all_environments_excluding_overrides_unlocked(vault_id)?;
             let (values_projected, cross_class_tainted_keys) =
                 broker::take_current_scope_values_projection();
-            if envs.is_some() {
+            if envs.is_some()
+                || keychain_protection.is_protected()
+                || keychain_brokered.is_present()
+            {
                 broker::notify_project_in_use(vault_id, scope, keychain_protection.is_protected());
                 return Ok(StoredEnvironmentsRead {
                     values: envs,
@@ -3852,8 +3855,9 @@ fn read_secrets_env(vault_id: &str, env: &str) -> Result<Option<HashMap<String, 
 
         #[cfg(target_os = "macos")]
         {
-            if let Some(secrets) = keychain::try_read_vault_env(vault_id, env)? {
-                return Ok(Some(secrets));
+            let read = keychain::try_read_vault_env_for_dispatch(vault_id, env, false)?;
+            if read.present_in_keychain {
+                return Ok(read.secrets);
             }
         }
 
@@ -3876,10 +3880,9 @@ fn read_secrets_env_with_default_fallback(
 
         #[cfg(target_os = "macos")]
         {
-            if let Some(secrets) =
-                keychain::try_read_vault_env_with_default_fallback(vault_id, env)?
-            {
-                return Ok(Some(secrets));
+            let read = keychain::try_read_vault_env_for_dispatch(vault_id, env, true)?;
+            if read.present_in_keychain {
+                return Ok(read.secrets);
             }
         }
 

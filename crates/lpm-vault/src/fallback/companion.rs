@@ -1357,16 +1357,18 @@ pub(crate) fn read_brokered_unlocked(
     vault_id: &str,
 ) -> crate::EffectiveBrokered {
     let account = crate::companion::protection::brokered_account(vault_id);
-    let marker_declares_brokered = marker.is_some_and(|marker| {
-        marker
-            .feature(crate::companion::protection::PROTECTION_FEATURE)
-            .is_some_and(|entry| {
-                entry
-                    .kinds
-                    .iter()
-                    .any(|kind| kind == crate::companion::protection::BROKERED_KIND)
-            })
-    });
+    let brokered_feature_present = crate::companion::brokered::is_brokered_marker(marker);
+    let marker_declares_brokered = brokered_feature_present
+        || marker.is_some_and(|marker| {
+            marker
+                .feature(crate::companion::protection::PROTECTION_FEATURE)
+                .is_some_and(|entry| {
+                    entry
+                        .kinds
+                        .iter()
+                        .any(|kind| kind == crate::companion::protection::BROKERED_KIND)
+                })
+        });
     if !marker_declares_brokered {
         return match companion.entry_exists(&account) {
             Ok(false) => crate::EffectiveBrokered::None,
@@ -1377,7 +1379,15 @@ pub(crate) fn read_brokered_unlocked(
         };
     }
     match companion.read_checked(&account) {
-        Ok(Checked::Absent) => crate::EffectiveBrokered::None,
+        Ok(Checked::Absent) => {
+            if brokered_feature_present {
+                crate::EffectiveBrokered::FailClosed {
+                    reason: "missing brokered key mirror for brokered project".to_owned(),
+                }
+            } else {
+                crate::EffectiveBrokered::None
+            }
+        }
         Ok(Checked::Present(bytes)) => {
             crate::companion::protection::evaluate_brokered(Some(bytes.as_slice()))
         }
@@ -1386,29 +1396,37 @@ pub(crate) fn read_brokered_unlocked(
     }
 }
 
-/// Refuses any write to a key listed in the project's `brokered` companion
-/// mirror (or fails closed if the mirror is unreadable).
-pub(crate) fn check_brokered_write_unlocked(
+/// Evaluates `EffectiveBrokered` for a project under a write authorization.
+/// Callers performing delete + commit reuse the returned value so the mirror is
+/// read and decrypted at most once per lock scope.
+pub(crate) fn read_brokered_for_write_unlocked(
     directory: &VaultStorageDirectory,
     vault_id: &str,
-    environments: &crate::EnvironmentMap,
-) -> Result<(), String> {
+) -> Result<crate::EffectiveBrokered, String> {
     let mut companion = FileCompanion::open(directory)?;
     let gate = authorize_with(&mut companion, vault_id, Operation::Write)?;
-    let brokered = read_brokered_unlocked(&mut companion, gate.marker(), vault_id);
-    crate::check_environments_against_brokered(&brokered, environments)
+    Ok(read_brokered_unlocked(
+        &mut companion,
+        gate.marker(),
+        vault_id,
+    ))
 }
 
-pub(crate) fn check_brokered_keys_unlocked(
+/// Evaluates `EffectiveBrokered` only when `gate` marks the project as
+/// protected or brokered (zero extra disk reads for unprotected projects).
+pub(crate) fn read_brokered_for_fallback_unlocked(
     directory: &VaultStorageDirectory,
     vault_id: &str,
-    environment: &str,
-    keys: &[&str],
-) -> Result<(), String> {
+    gate: &ProjectGate,
+) -> Result<crate::EffectiveBrokered, String> {
+    let marker = gate.marker();
+    if !crate::companion::protection::is_protected_marker(marker)
+        && !crate::companion::brokered::is_brokered_marker(marker)
+    {
+        return Ok(crate::EffectiveBrokered::None);
+    }
     let mut companion = FileCompanion::open(directory)?;
-    let gate = authorize_with(&mut companion, vault_id, Operation::Write)?;
-    let brokered = read_brokered_unlocked(&mut companion, gate.marker(), vault_id);
-    crate::check_keys_against_brokered(&brokered, environment, keys)
+    Ok(read_brokered_unlocked(&mut companion, marker, vault_id))
 }
 
 fn check_brokered_override_edits(

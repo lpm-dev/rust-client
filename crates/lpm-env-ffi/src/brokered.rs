@@ -2,24 +2,27 @@
 //! - broker-group Keychain account spelling and parsing;
 //! - PostgreSQL and HTTP bindings validation, canonical mirror derivation, and
 //!   values-item invariant enforcement;
+//! - broker credentials record validation against bindings;
 //! - crash-safe marker/mirror enable and disable transaction planning.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lpm_common::stored_env::is_safe_vault_id;
-use lpm_env_companion::account::CompanionAccount;
+use lpm_env_companion::account::{CompanionAccount, is_in_companion_namespace};
 use lpm_env_companion::brokered::{
-    BrokerAccount, ProjectBindingsRecord, check_values_item_invariants, plan_disable_brokered,
-    plan_enable_brokered,
+    BrokerAccount, ProjectBindingsRecord, ProjectCredentialsRecord, ValuesItemInvariantError,
+    check_values_item_invariants, plan_disable_brokered, plan_enable_brokered,
 };
 use lpm_env_companion::lifecycle::{MarkerChange, Mutation, PlannedChange};
 use lpm_env_companion::marker::Marker;
 use lpm_env_companion::protection::{BrokeredMirror, ProtectionRecord};
-use serde::de::{DeserializeOwned, Error as _};
+use serde::de::{DeserializeOwned, Error as _, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::Zeroizing;
 
 use crate::{ABI_VERSION, LPMEnvResult, OUTPUT_LIMIT, failure, result};
 
@@ -45,6 +48,39 @@ impl Serialize for Bytes {
     }
 }
 
+/// Base64-encoded secret bytes decoded zero-copy from the input slice directly
+/// into a `Zeroizing<Vec<u8>>` without creating an unzeroized intermediate `String`.
+struct SecretBytes(Zeroizing<Vec<u8>>);
+
+impl<'de> Deserialize<'de> for SecretBytes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SecretBytesVisitor;
+
+        impl<'de> Visitor<'de> for SecretBytesVisitor {
+            type Value = SecretBytes;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an unescaped standard base64 string")
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                encoded: &'de str,
+            ) -> Result<Self::Value, E> {
+                let mut decoded = Zeroizing::new(Vec::with_capacity(base64::decoded_len_estimate(
+                    encoded.len(),
+                )));
+                STANDARD
+                    .decode_vec(encoded.as_bytes(), &mut decoded)
+                    .map_err(|_| E::custom("invalid base64"))?;
+                Ok(SecretBytes(decoded))
+            }
+        }
+
+        deserializer.deserialize_str(SecretBytesVisitor)
+    }
+}
+
 /// # Safety
 /// A non-null pointer must reference readable bytes for its length during the call.
 unsafe fn respond<T: DeserializeOwned>(
@@ -57,6 +93,25 @@ unsafe fn respond<T: DeserializeOwned>(
     }
     // SAFETY: The caller supplies a live readable range bounded by INPUT_LIMIT.
     let bytes = unsafe { std::slice::from_raw_parts(input, length) };
+    catch_unwind(AssertUnwindSafe(|| match serde_json::from_slice(bytes) {
+        Ok(request) => handle(request),
+        Err(_) => failure(2, "brokered.invalid_input"),
+    }))
+    .unwrap_or_else(|_| failure(3, "env.engine_panic"))
+}
+
+/// # Safety
+/// A non-null pointer must reference readable bytes for its length during the call.
+unsafe fn respond_borrowed<'a, T: Deserialize<'a>>(
+    input: *const u8,
+    length: usize,
+    handle: impl FnOnce(T) -> LPMEnvResult,
+) -> LPMEnvResult {
+    if input.is_null() || length == 0 || length > INPUT_LIMIT {
+        return failure(2, "brokered.invalid_input");
+    }
+    // SAFETY: The caller supplies a live readable range bounded by INPUT_LIMIT.
+    let bytes: &'a [u8] = unsafe { std::slice::from_raw_parts(input, length) };
     catch_unwind(AssertUnwindSafe(|| match serde_json::from_slice(bytes) {
         Ok(request) => handle(request),
         Err(_) => failure(2, "brokered.invalid_input"),
@@ -89,6 +144,27 @@ fn refusal(code: &'static str, message: String) -> LPMEnvResult {
     ) {
         Ok(bytes) => result(REFUSED, bytes, None),
         Err(_) => failure(4, "env.output_budget"),
+    }
+}
+
+const fn invariant_refusal_code(err: &ValuesItemInvariantError) -> &'static str {
+    match err {
+        ValuesItemInvariantError::ValuesItemMissing => "brokered.values_item_missing",
+        ValuesItemInvariantError::RawValueShadowsBrokeredKey { .. } => {
+            "brokered.raw_value_shadows_brokered_key"
+        }
+        ValuesItemInvariantError::OverrideShadowsBrokeredKey { .. } => {
+            "brokered.override_shadows_brokered_key"
+        }
+        ValuesItemInvariantError::BrokeredKeyInPublicList { .. } => {
+            "brokered.brokered_key_in_public_list"
+        }
+        ValuesItemInvariantError::InvalidBrokeredKeyName { .. } => {
+            "brokered.invalid_brokered_key_name"
+        }
+        ValuesItemInvariantError::CloudSyncIncompatibleWithBrokered => {
+            "brokered.cloud_sync_incompatible_with_brokered"
+        }
     }
 }
 
@@ -231,6 +307,7 @@ pub unsafe extern "C" fn lpm_env_brokered_validate_bindings(
     struct Output {
         abi_version: u32,
         has_exposed_bindings: bool,
+        invariants_checked: bool,
         mirror: Bytes,
     }
     // SAFETY: Forwarded from this function's contract.
@@ -244,7 +321,7 @@ pub unsafe extern "C" fn lpm_env_brokered_validate_bindings(
                 Ok(record) => record,
                 Err(err) => return refusal("brokered.invalid_bindings", err.to_string()),
             };
-            let mirror = match record.derive_mirror() {
+            let mirror = match record.derive_mirror_validated() {
                 Ok(mirror) => mirror,
                 Err(err) => return refusal("brokered.invalid_bindings", err.to_string()),
             };
@@ -253,10 +330,15 @@ pub unsafe extern "C" fn lpm_env_brokered_validate_bindings(
                     Ok(parsed) => parsed,
                     Err(err) => return refusal("brokered.mirror_mismatch", err.to_string()),
                 };
-                if let Err(err) = record.verify_mirror_matches(&existing) {
-                    return refusal("brokered.mirror_mismatch", err.to_string());
+                if existing != mirror {
+                    return refusal(
+                        "brokered.mirror_mismatch",
+                        "shared brokered mirror does not match the project's broker bindings"
+                            .to_owned(),
+                    );
                 }
             }
+            let invariants_checked = request.check_invariants.is_some();
             if let Some(check) = request.check_invariants {
                 let protection = match check.protection {
                     Some(bytes) => match ProtectionRecord::parse(&request.vault_id, &bytes.0) {
@@ -273,7 +355,7 @@ pub unsafe extern "C" fn lpm_env_brokered_validate_bindings(
                     &mirror,
                     check.has_cloud_sync,
                 ) {
-                    return refusal(err.code(), err.to_string());
+                    return refusal(invariant_refusal_code(&err), err.to_string());
                 }
             }
             let mirror_bytes = match mirror.encode() {
@@ -283,7 +365,60 @@ pub unsafe extern "C" fn lpm_env_brokered_validate_bindings(
             json(&Output {
                 abi_version: ABI_VERSION,
                 has_exposed_bindings: record.has_exposed_bindings(),
+                invariants_checked,
                 mirror: mirror_bytes,
+            })
+        })
+    }
+}
+
+/// Validates a project's broker credentials record against its bindings record.
+///
+/// The decoded secret bytes live in `Zeroizing<Vec<u8>>` and are never echoed
+/// in the output or in any refusal message.
+///
+/// # Safety
+/// The pointer must reference readable bytes for its length during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpm_env_brokered_validate_credentials(
+    input: *const u8,
+    length: usize,
+) -> LPMEnvResult {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Request {
+        vault_id: String,
+        bindings: Bytes,
+        credentials: SecretBytes,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Output {
+        abi_version: u32,
+        credential_count: usize,
+    }
+    // SAFETY: Forwarded from this function's contract.
+    unsafe {
+        respond_borrowed(input, length, |request: Request| {
+            if !is_safe_vault_id(&request.vault_id) {
+                return failure(2, "brokered.invalid_input");
+            }
+            let bindings =
+                match ProjectBindingsRecord::parse(&request.vault_id, &request.bindings.0) {
+                    Ok(record) => record,
+                    Err(err) => return refusal("brokered.invalid_bindings", err.to_string()),
+                };
+            let credentials =
+                match ProjectCredentialsRecord::parse(&request.vault_id, &request.credentials.0) {
+                    Ok(record) => record,
+                    Err(err) => return refusal("brokered.invalid_credentials", err.to_string()),
+                };
+            if let Err(err) = credentials.validate_against_bindings(&bindings) {
+                return refusal("brokered.invalid_credentials", err.to_string());
+            }
+            json(&Output {
+                abi_version: ABI_VERSION,
+                credential_count: credentials.credentials.len(),
             })
         })
     }
@@ -346,6 +481,9 @@ pub unsafe extern "C" fn lpm_env_brokered_plan(input: *const u8, length: usize) 
                     let Some(mirror_bytes) = request.mirror else {
                         return failure(2, "brokered.invalid_input");
                     };
+                    if !request.inventory.is_empty() {
+                        return failure(2, "brokered.invalid_input");
+                    }
                     let mirror = match BrokeredMirror::parse(&mirror_bytes.0) {
                         Ok(mirror) => mirror,
                         Err(err) => return refusal("brokered.invalid_mirror", err.to_string()),
@@ -361,10 +499,12 @@ pub unsafe extern "C" fn lpm_env_brokered_plan(input: *const u8, length: usize) 
                             let mut deletes = Vec::new();
                             for op in ops {
                                 match op {
-                                    Mutation::Write { account, value } => writes.push(WriteOp {
-                                        account: account.name(),
-                                        bytes: Bytes(value.to_vec()),
-                                    }),
+                                    Mutation::Write { account, mut value } => {
+                                        writes.push(WriteOp {
+                                            account: account.name(),
+                                            bytes: Bytes(std::mem::take(&mut *value)),
+                                        })
+                                    }
                                     Mutation::Delete { account } => deletes.push(account.name()),
                                 }
                             }
@@ -377,15 +517,25 @@ pub unsafe extern "C" fn lpm_env_brokered_plan(input: *const u8, length: usize) 
                     })
                 }
                 Action::Disable => {
-                    let inventory: Vec<CompanionAccount> = request
-                        .inventory
-                        .iter()
-                        .filter_map(|name| CompanionAccount::parse(name))
-                        .filter(|account| {
-                            account.vault_id() == request.vault_id
-                                && !matches!(account, CompanionAccount::Marker { .. })
-                        })
-                        .collect();
+                    if request.mirror.is_some() {
+                        return failure(2, "brokered.invalid_input");
+                    }
+                    let mut inventory = Vec::new();
+                    for name in &request.inventory {
+                        match CompanionAccount::parse(name) {
+                            Some(account) => {
+                                if account.vault_id() == request.vault_id
+                                    && !matches!(account, CompanionAccount::Marker { .. })
+                                {
+                                    inventory.push(account);
+                                }
+                            }
+                            None if is_in_companion_namespace(name) => {
+                                return failure(2, "brokered.invalid_input");
+                            }
+                            None => {}
+                        }
+                    }
                     let plan = match plan_disable_brokered(&request.vault_id, &marker, inventory) {
                         Ok(plan) => plan,
                         Err(err) => return refusal("brokered.plan_refused", err.to_string()),
@@ -464,6 +614,37 @@ mod tests {
         (status, parsed)
     }
 
+    fn stripe_bindings_record() -> ProjectBindingsRecord {
+        let mut record = ProjectBindingsRecord::empty("proj-1", "Acme");
+        record.bindings.push(BindingRecord {
+            id: "b-stripe".to_owned(),
+            generation: 1,
+            environment: "prod".to_owned(),
+            key: "STRIPE_SECRET_KEY".to_owned(),
+            label: "Stripe API".to_owned(),
+            hidden_form: "stripe-hidden".to_owned(),
+            placeholder_shape: "stripe-prefixed".to_owned(),
+            credential_group: None,
+            state: BindingState::Active {},
+            policy: BindingPolicy::default_for_production(),
+            spec: BindingKind::Http(Box::new(HttpBinding {
+                hosts: vec!["api.stripe.com".to_owned()],
+                placements: vec![HttpPlacement::AuthorizationBearer {}],
+                path_policy: HttpPathPolicy::DenyList { denied: Vec::new() },
+                preset_id: Some("stripe".to_owned()),
+                placeholder: HttpPlaceholderKind::Prefixed {
+                    prefix: "rk_test_".to_owned(),
+                    charset: PlaceholderCharset::Alphanumeric,
+                    length: 48,
+                },
+                upstream_trust: HttpUpstreamTrust::BundledRoots {},
+                redact_response_fields: Vec::new(),
+                is_admin_class: false,
+            })),
+        });
+        record
+    }
+
     #[test]
     fn brokered_accounts_ffi_spells_and_parses_broker_group_accounts() {
         let (status, out) = call(
@@ -493,33 +674,7 @@ mod tests {
 
     #[test]
     fn brokered_validate_bindings_and_plan_ffi_enforce_invariants() {
-        let mut record = ProjectBindingsRecord::empty("proj-1", "Acme");
-        record.bindings.push(BindingRecord {
-            id: "b-stripe".to_owned(),
-            generation: 1,
-            environment: "prod".to_owned(),
-            key: "STRIPE_SECRET_KEY".to_owned(),
-            label: "Stripe API".to_owned(),
-            hidden_form: "stripe-hidden".to_owned(),
-            placeholder_shape: "stripe-prefixed".to_owned(),
-            credential_group: None,
-            state: BindingState::Active,
-            policy: BindingPolicy::default_for_production(),
-            spec: BindingKind::Http(Box::new(HttpBinding {
-                hosts: vec!["api.stripe.com".to_owned()],
-                placements: vec![HttpPlacement::AuthorizationBearer],
-                path_policy: HttpPathPolicy::DenyList { denied: Vec::new() },
-                preset_id: Some("stripe".to_owned()),
-                placeholder: HttpPlaceholderKind::Prefixed {
-                    prefix: "rk_test_".to_owned(),
-                    charset: PlaceholderCharset::Alphanumeric,
-                    length: 48,
-                },
-                upstream_trust: HttpUpstreamTrust::BundledRoots,
-                redact_response_fields: Vec::new(),
-                is_admin_class: false,
-            })),
-        });
+        let record = stripe_bindings_record();
         let bindings_b64 = STANDARD.encode(record.encode().expect("encode"));
 
         // Valid bindings + satisfied values-item invariants succeed and derive mirror.
@@ -538,9 +693,22 @@ mod tests {
         );
         assert_eq!(status, 0);
         assert_eq!(out["hasExposedBindings"], true);
+        assert_eq!(out["invariantsChecked"], true);
         let mirror_b64 = out["mirror"].as_str().expect("mirror base64");
 
-        // Cloud sync enabled with bindings is refused.
+        // Omitting checkInvariants reports invariantsChecked=false.
+        let (status, out_no_inv) = call(
+            lpm_env_brokered_validate_bindings,
+            &serde_json::json!({
+                "vaultId": "proj-1",
+                "bindings": bindings_b64,
+                "existingMirror": mirror_b64
+            }),
+        );
+        assert_eq!(status, 0);
+        assert_eq!(out_no_inv["invariantsChecked"], false);
+
+        // Cloud sync enabled with bindings is refused with brokered.* code prefix.
         let (status, err) = call(
             lpm_env_brokered_validate_bindings,
             &serde_json::json!({
@@ -555,7 +723,10 @@ mod tests {
             }),
         );
         assert_eq!(status, REFUSED);
-        assert_eq!(err["code"], "cloud_sync_incompatible_with_brokered");
+        assert_eq!(
+            err["code"],
+            "brokered.cloud_sync_incompatible_with_brokered"
+        );
 
         // Enable plan emits marker first, then brokered mirror.
         let mut marker = Marker::empty("proj-1", ProjectState::Active);
@@ -574,5 +745,61 @@ mod tests {
         );
         assert_eq!(status, 0);
         assert_eq!(plan["transactions"].as_array().unwrap().len(), 2);
+
+        // Disable plan rejects malformed companion-namespace account names in inventory.
+        let (status, err) = call(
+            lpm_env_brokered_plan,
+            &serde_json::json!({
+                "action": "disable",
+                "vaultId": "proj-1",
+                "marker": marker_b64,
+                "inventory": ["__vault_companion_v1__:BAD_KIND:not-base64!!!"]
+            }),
+        );
+        assert_eq!(status, 2);
+        assert_eq!(err["code"], "brokered.invalid_input");
+    }
+
+    #[test]
+    fn brokered_validate_credentials_ffi_checks_parity_and_admin_class_policy() {
+        let bindings = stripe_bindings_record();
+        let bindings_b64 = STANDARD.encode(bindings.encode().expect("encode bindings"));
+
+        let mut creds = ProjectCredentialsRecord::empty("proj-1");
+        creds.credentials.insert(
+            "b-stripe".to_owned(),
+            Zeroizing::new(b"rk_live_example_valid_credential".to_vec()),
+        );
+        let creds_b64 = STANDARD.encode(creds.encode().expect("encode creds").as_slice());
+
+        let (status, out) = call(
+            lpm_env_brokered_validate_credentials,
+            &serde_json::json!({
+                "vaultId": "proj-1",
+                "bindings": bindings_b64,
+                "credentials": creds_b64
+            }),
+        );
+        assert_eq!(status, 0);
+        assert_eq!(out["credentialCount"], 1);
+
+        // Admin-class key on non-admin binding is refused and never echoes secret material.
+        let mut admin_creds = ProjectCredentialsRecord::empty("proj-1");
+        admin_creds.credentials.insert(
+            "b-stripe".to_owned(),
+            Zeroizing::new(b"sk-admin-secret-value-never-echo".to_vec()),
+        );
+        let admin_b64 = STANDARD.encode(admin_creds.encode().expect("encode").as_slice());
+        let (status, err) = call(
+            lpm_env_brokered_validate_credentials,
+            &serde_json::json!({
+                "vaultId": "proj-1",
+                "bindings": bindings_b64,
+                "credentials": admin_b64
+            }),
+        );
+        assert_eq!(status, REFUSED);
+        assert_eq!(err["code"], "brokered.invalid_credentials");
+        assert!(!err["message"].as_str().unwrap().contains("secret-value"));
     }
 }

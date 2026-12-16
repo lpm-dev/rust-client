@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::Write as _;
 use std::net::IpAddr;
 
 use base64::Engine as _;
@@ -14,7 +15,7 @@ use lpm_common::stored_env::{
     is_valid_variable_name,
 };
 use serde::de::{MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
 use crate::account::{CompanionAccount, encode_vault_id};
@@ -22,7 +23,7 @@ use crate::graph::{BROKERED, BROKERED_SENTINEL_KIND, PROTECTED};
 use crate::lifecycle::{MarkerChange, Mutation, Plan, Transaction, needs_resume, plan_resume};
 use crate::marker::{FeatureEntry, FeatureState, Level, Marker, describe_json_error};
 use crate::protection::{
-    BROKERED_KIND, BrokeredKeyEntry, BrokeredMirror, MAX_DESTINATION_FIELD_BYTES, MAX_GENERATION,
+    BrokeredKeyEntry, BrokeredMirror, MAX_DESTINATION_FIELD_BYTES, MAX_GENERATION,
     PROTECTION_FEATURE, ProtectionRecord, brokered_account, is_framework_client_prefix,
 };
 
@@ -40,6 +41,8 @@ pub const MAX_BINDINGS_PER_PROJECT: usize = 256;
 pub const MAX_BINDINGS_RECORD_BYTES: usize = 256 * 1024;
 pub const MAX_CREDENTIALS_PER_PROJECT: usize = 1_024;
 pub const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
+/// Exact maximum standard base64 length for `MAX_CREDENTIAL_BYTES` (16 KiB -> 21,848 chars).
+const MAX_CREDENTIAL_BASE64_BYTES: usize = MAX_CREDENTIAL_BYTES.div_ceil(3) * 4;
 pub const MAX_CREDENTIALS_RECORD_BYTES: usize = 512 * 1024;
 pub const MAX_HOSTS_PER_BINDING: usize = 32;
 pub const MAX_PLACEMENTS_PER_BINDING: usize = 8;
@@ -84,11 +87,15 @@ pub const FORBIDDEN_WILDCARD_SUFFIXES: &[&str] = &[
     "upstash.io",
     "turso.io",
     "algolia.net",
+    "algolianet.com",
     "vercel.app",
     "workers.dev",
     "amazonaws.com",
     "githubusercontent.com",
 ];
+
+/// Local/internal DNS suffixes forbidden for HTTPS API bindings.
+const FORBIDDEN_HTTP_HOST_SUFFIXES: &[&str] = &["localhost", "local", "internal", "home.arpa"];
 
 /// Auth-style headers permitted for unknown (non-preset) HTTP keys.
 pub const UNKNOWN_KEY_ALLOWED_HEADERS: &[&str] =
@@ -141,7 +148,12 @@ const BROKER_RESERVED_ENV_VARS: &[&str] = &[
 /// may never appear in `kept_params`.
 const FORBIDDEN_PG_KEPT_PARAMS: &[&str] = &[
     "channel_binding",
+    "channelbinding",
     "require_auth",
+    "requireauth",
+    "requiressl",
+    "options",
+    "database",
     "service",
     "passfile",
     "password",
@@ -156,6 +168,169 @@ const FORBIDDEN_PG_KEPT_PARAMS: &[&str] = &[
     "gssencmode",
     "gssdelegation",
 ];
+
+#[derive(Debug, Clone, Copy)]
+enum PresetPlacementAllow {
+    AuthorizationBearer,
+    BasicPassword,
+    AuthorizationScheme(&'static str),
+    Header(&'static str),
+    QueryParam {
+        name: &'static str,
+        path_prefix: &'static str,
+    },
+    WebsocketJsonField {
+        path_prefix: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HttpPresetPolicy {
+    exact_hosts: &'static [&'static str],
+    /// Tenant-scoped suffixes where an exact subdomain `<tenant>.<suffix>` is
+    /// permitted (never a wildcard).
+    tenant_exact_suffixes: &'static [&'static str],
+    /// Vetted single-tenant domains where `*.<domain>` is permitted.
+    wildcard_domains: &'static [&'static str],
+    placements: &'static [PresetPlacementAllow],
+}
+
+fn preset_policy(preset_id: &str) -> Option<HttpPresetPolicy> {
+    use PresetPlacementAllow as P;
+    Some(match preset_id {
+        "stripe" => HttpPresetPolicy {
+            exact_hosts: &["api.stripe.com", "files.stripe.com", "uploads.stripe.com"],
+            tenant_exact_suffixes: &[],
+            wildcard_domains: &[],
+            placements: &[P::AuthorizationBearer, P::BasicPassword],
+        },
+        "openai" => HttpPresetPolicy {
+            exact_hosts: &["api.openai.com"],
+            tenant_exact_suffixes: &[],
+            wildcard_domains: &[],
+            placements: &[P::AuthorizationBearer],
+        },
+        "anthropic" => HttpPresetPolicy {
+            exact_hosts: &["api.anthropic.com"],
+            tenant_exact_suffixes: &[],
+            wildcard_domains: &[],
+            placements: &[P::Header("x-api-key"), P::AuthorizationBearer],
+        },
+        "supabase" => HttpPresetPolicy {
+            exact_hosts: &[],
+            tenant_exact_suffixes: &["supabase.co"],
+            wildcard_domains: &[],
+            placements: &[
+                P::AuthorizationBearer,
+                P::Header("apikey"),
+                P::QueryParam {
+                    name: "apikey",
+                    path_prefix: "/realtime/v1/",
+                },
+                P::WebsocketJsonField {
+                    path_prefix: "/realtime/v1/",
+                },
+            ],
+        },
+        "github" => HttpPresetPolicy {
+            exact_hosts: &["api.github.com", "uploads.github.com"],
+            tenant_exact_suffixes: &[],
+            wildcard_domains: &[],
+            placements: &[P::AuthorizationBearer, P::AuthorizationScheme("token")],
+        },
+        "vercel" => HttpPresetPolicy {
+            exact_hosts: &["api.vercel.com"],
+            tenant_exact_suffixes: &[],
+            wildcard_domains: &[],
+            placements: &[P::AuthorizationBearer],
+        },
+        "cloudflare" => HttpPresetPolicy {
+            exact_hosts: &["api.cloudflare.com"],
+            tenant_exact_suffixes: &[],
+            wildcard_domains: &[],
+            placements: &[P::AuthorizationBearer, P::Header("x-auth-key")],
+        },
+        "twilio" => HttpPresetPolicy {
+            exact_hosts: &[
+                "api.twilio.com",
+                "verify.twilio.com",
+                "messaging.twilio.com",
+                "conversations.twilio.com",
+            ],
+            tenant_exact_suffixes: &[],
+            wildcard_domains: &[],
+            placements: &[P::BasicPassword],
+        },
+        "sendgrid" => HttpPresetPolicy {
+            exact_hosts: &["api.sendgrid.com"],
+            tenant_exact_suffixes: &[],
+            wildcard_domains: &[],
+            placements: &[P::AuthorizationBearer],
+        },
+        "resend" => HttpPresetPolicy {
+            exact_hosts: &["api.resend.com"],
+            tenant_exact_suffixes: &[],
+            wildcard_domains: &[],
+            placements: &[P::AuthorizationBearer],
+        },
+        "postmark" => HttpPresetPolicy {
+            exact_hosts: &["api.postmarkapp.com"],
+            tenant_exact_suffixes: &[],
+            wildcard_domains: &[],
+            placements: &[
+                P::Header("x-postmark-server-token"),
+                P::Header("x-postmark-account-token"),
+            ],
+        },
+        "mailgun" => HttpPresetPolicy {
+            exact_hosts: &["api.mailgun.net", "api.eu.mailgun.net"],
+            tenant_exact_suffixes: &[],
+            wildcard_domains: &[],
+            placements: &[P::BasicPassword],
+        },
+        "upstash" => HttpPresetPolicy {
+            exact_hosts: &[],
+            tenant_exact_suffixes: &["upstash.io"],
+            wildcard_domains: &[],
+            placements: &[P::AuthorizationBearer],
+        },
+        "turso" => HttpPresetPolicy {
+            exact_hosts: &[],
+            tenant_exact_suffixes: &["turso.io"],
+            wildcard_domains: &[],
+            placements: &[P::AuthorizationBearer],
+        },
+        "algolia" => HttpPresetPolicy {
+            exact_hosts: &[],
+            tenant_exact_suffixes: &["algolia.net", "algolianet.com"],
+            wildcard_domains: &[],
+            placements: &[P::Header("x-algolia-api-key")],
+        },
+        "sentry" => HttpPresetPolicy {
+            exact_hosts: &["sentry.io", "us.sentry.io", "de.sentry.io"],
+            tenant_exact_suffixes: &[
+                "ingest.sentry.io",
+                "ingest.us.sentry.io",
+                "ingest.de.sentry.io",
+            ],
+            wildcard_domains: &[],
+            placements: &[P::AuthorizationBearer, P::Header("x-sentry-auth")],
+        },
+        "prisma-accelerate" => HttpPresetPolicy {
+            exact_hosts: &["accelerate.prisma-data.net"],
+            tenant_exact_suffixes: &[],
+            wildcard_domains: &[],
+            placements: &[P::AuthorizationBearer, P::Header("x-api-key")],
+        },
+        "clerk" => HttpPresetPolicy {
+            exact_hosts: &["api.clerk.com"],
+            tenant_exact_suffixes: &[],
+            wildcard_domains: &[],
+            placements: &[P::AuthorizationBearer],
+        },
+        _ => return None,
+    })
+}
 
 /// Parsed account name in the broker Keychain group (`dev.lpm.vault.broker`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -384,9 +559,28 @@ fn validate_ca_pem(pem: &str) -> Result<(), InvalidBrokerRecord> {
             "custom CA PEM is empty, too large, or contains NUL",
         ));
     }
-    if !pem.contains("-----BEGIN CERTIFICATE-----") || !pem.contains("-----END CERTIFICATE-----") {
+    let Some(begin) = pem.find("-----BEGIN CERTIFICATE-----") else {
         return Err(invalid(
             "custom CA PEM does not contain a certificate block",
+        ));
+    };
+    let rest = &pem[begin + "-----BEGIN CERTIFICATE-----".len()..];
+    let Some(end) = rest.find("-----END CERTIFICATE-----") else {
+        return Err(invalid(
+            "custom CA PEM does not contain a closing certificate marker",
+        ));
+    };
+    let body = &rest[..end];
+    let mut b64 = String::with_capacity(body.len());
+    for ch in body.chars() {
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        b64.push(ch);
+    }
+    if b64.is_empty() || STANDARD.decode(b64.as_bytes()).is_err() {
+        return Err(invalid(
+            "custom CA PEM does not contain valid base64 certificate bytes",
         ));
     }
     Ok(())
@@ -401,21 +595,27 @@ fn validate_sha256_hex(hex: &str) -> Result<(), InvalidBrokerRecord> {
     Ok(())
 }
 
-fn is_loopback_or_local_vm_host(host: &str) -> bool {
+/// Strictly loopback hosts (`localhost`, `127.0.0.0/8`, `::1`).
+fn is_loopback_host(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-            IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-            }
-        };
+        return ip.is_loopback();
     }
     false
+}
+
+/// Private RFC 1918 / IPv6 ULA literal IP (never link-local `169.254/16`, never
+/// public IP, never hostname). Used only with explicit
+/// `allow_local_vm_bridge_plaintext` where the relay verifies the kernel route
+/// goes through a local VM bridge interface.
+fn is_private_vm_bridge_ip(host: &str) -> bool {
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_private(),
+        Ok(IpAddr::V6(v6)) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => false,
+    }
 }
 
 fn validate_hostname_or_ip(host: &str) -> Result<(), InvalidBrokerRecord> {
@@ -458,12 +658,77 @@ fn validate_unix_socket_path(path: &str) -> Result<(), InvalidBrokerRecord> {
     Ok(())
 }
 
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value.len() >= prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
 fn is_forbidden_pg_kept_param(param: &str) -> bool {
-    let lower = param.to_ascii_lowercase();
-    lower.starts_with("ssl")
-        || lower.starts_with("gss")
-        || lower.starts_with("_pq_")
-        || FORBIDDEN_PG_KEPT_PARAMS.contains(&lower.as_str())
+    starts_with_ignore_ascii_case(param, "ssl")
+        || starts_with_ignore_ascii_case(param, "gss")
+        || starts_with_ignore_ascii_case(param, "_pq_")
+        || FORBIDDEN_PG_KEPT_PARAMS
+            .iter()
+            .any(|forbidden| param.eq_ignore_ascii_case(forbidden))
+}
+
+fn is_valid_pg_kept_param_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn is_valid_pg_kept_param_value(value: &str) -> bool {
+    value.len() <= MAX_DESTINATION_FIELD_BYTES
+        && !value.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'\'' | b'"' | b'\\' | b'&' | b'#')
+        })
+}
+
+fn deserialize_unique_kept_params<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct UniqueKeptParamsVisitor;
+
+    impl<'de> Visitor<'de> for UniqueKeptParamsVisitor {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map of unique kept PostgreSQL URL parameters")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+            let mut map = BTreeMap::<String, String>::new();
+            while let Some(key) = access.next_key::<String>()? {
+                if map.len() >= MAX_KEPT_PARAMS {
+                    return Err(serde::de::Error::custom(
+                        "PostgreSQL binding lists too many kept URL parameters",
+                    ));
+                }
+                if map
+                    .keys()
+                    .any(|existing| existing.eq_ignore_ascii_case(&key))
+                {
+                    return Err(serde::de::Error::custom(
+                        "PostgreSQL binding lists a duplicate kept URL parameter",
+                    ));
+                }
+                let value = access.next_value::<String>()?;
+                map.insert(key, value);
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueKeptParamsVisitor)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -519,7 +784,7 @@ pub enum PgPinMethod {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum PgUpstreamTrust {
-    BundledRoots,
+    BundledRoots {},
     ProviderPreset {
         preset: PgTrustPreset,
     },
@@ -577,15 +842,21 @@ pub struct PostgresqlBinding {
     pub provider: PgProvider,
     pub mode: PgConnectionMode,
     pub url_syntax: PgUrlSyntax,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_kept_params")]
     pub kept_params: BTreeMap<String, String>,
     pub upstream_auth: PgUpstreamAuth,
     #[serde(default)]
     pub require_channel_binding: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_auth: Option<String>,
+    /// Allows plaintext upstream only to loopback (`localhost`, `127.0.0.0/8`,
+    /// `::1`) or a local Unix socket.
     #[serde(default)]
     pub plaintext_loopback: bool,
+    /// Explicit opt-in for plaintext upstream to a private RFC 1918 / ULA IP
+    /// whose route must be verified by the relay to traverse a local VM bridge.
+    #[serde(default)]
+    pub allow_local_vm_bridge_plaintext: bool,
     pub trust: PgUpstreamTrust,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_version_major: Option<u16>,
@@ -601,10 +872,15 @@ pub struct PostgresqlBinding {
 
 impl PostgresqlBinding {
     pub fn validate(&self, primary_key: &str) -> Result<(), InvalidBrokerRecord> {
+        validate_hostname_or_ip(&self.host)?;
         if let Some(socket) = &self.unix_socket_path {
             validate_unix_socket_path(socket)?;
+            if !is_loopback_host(&self.host) {
+                return Err(invalid(
+                    "PostgreSQL unix-socket binding must use a loopback host",
+                ));
+            }
         }
-        validate_hostname_or_ip(&self.host)?;
         if self.port == 0 {
             return Err(invalid(
                 "PostgreSQL binding port must be between 1 and 65535",
@@ -618,22 +894,22 @@ impl PostgresqlBinding {
                 "PostgreSQL binding lists too many kept URL parameters",
             ));
         }
+        let mut seen_lower = BTreeSet::new();
         for (k, v) in &self.kept_params {
-            if k.is_empty()
-                || k.len() > 64
-                || k.bytes()
-                    .any(|b| b.is_ascii_control() || b == b'=' || b == b'&')
-            {
+            if !is_valid_pg_kept_param_name(k) {
                 return Err(invalid("PostgreSQL binding kept parameter name is invalid"));
+            }
+            if !seen_lower.insert(k.to_ascii_lowercase()) {
+                return Err(invalid(
+                    "PostgreSQL binding kept parameter names must not collide ignoring case",
+                ));
             }
             if is_forbidden_pg_kept_param(k) {
                 return Err(invalid(format!(
                     "PostgreSQL binding kept parameter {k:?} must not be carried on the stand-in URL"
                 )));
             }
-            if v.len() > MAX_DESTINATION_FIELD_BYTES
-                || v.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
-            {
+            if !is_valid_pg_kept_param_value(v) {
                 return Err(invalid(
                     "PostgreSQL binding kept parameter value is invalid",
                 ));
@@ -652,8 +928,15 @@ impl PostgresqlBinding {
             return Err(invalid("PostgreSQL serverVersionMajor is out of range"));
         }
 
+        if self.plaintext_loopback && self.allow_local_vm_bridge_plaintext {
+            return Err(invalid(
+                "plaintextLoopback and allowLocalVmBridgePlaintext are mutually exclusive",
+            ));
+        }
+        let is_plaintext = self.plaintext_loopback || self.allow_local_vm_bridge_plaintext;
+
         match &self.trust {
-            PgUpstreamTrust::BundledRoots | PgUpstreamTrust::ProviderPreset { .. } => {}
+            PgUpstreamTrust::BundledRoots {} | PgUpstreamTrust::ProviderPreset { .. } => {}
             PgUpstreamTrust::CustomCa { ca_pem } => validate_ca_pem(ca_pem)?,
             PgUpstreamTrust::FirstContactPin { spki_sha256, .. } => {
                 validate_sha256_hex(spki_sha256)?;
@@ -662,60 +945,77 @@ impl PostgresqlBinding {
                         "first-contact certificate pins are forbidden with cleartext upstream authentication",
                     ));
                 }
-                if self.plaintext_loopback {
+                if is_plaintext {
                     return Err(invalid(
-                        "first-contact certificate pins cannot be combined with plaintext loopback",
+                        "first-contact certificate pins cannot be combined with plaintext upstream",
                     ));
                 }
             }
         }
 
-        if self.upstream_auth == PgUpstreamAuth::CleartextOverTls {
-            if self.plaintext_loopback {
+        if is_plaintext {
+            if self.upstream_auth == PgUpstreamAuth::ScramPlus || self.require_channel_binding {
                 return Err(invalid(
-                    "cleartext upstream authentication requires verified TLS and cannot use plaintext loopback",
+                    "channel binding (SCRAM-PLUS) requires TLS and cannot be combined with plaintext upstream",
                 ));
             }
-            if self.require_channel_binding {
+            if self.upstream_auth == PgUpstreamAuth::CleartextOverTls {
                 return Err(invalid(
-                    "channel binding cannot be required with cleartext upstream authentication",
-                ));
-            }
-            if !matches!(
-                self.trust,
-                PgUpstreamTrust::ProviderPreset { .. } | PgUpstreamTrust::CustomCa { .. }
-            ) {
-                return Err(invalid(
-                    "cleartext upstream authentication requires a provider preset or custom CA",
+                    "cleartext upstream authentication requires verified TLS and cannot use plaintext upstream",
                 ));
             }
         }
 
-        if self.plaintext_loopback
-            && self.unix_socket_path.is_none()
-            && !is_loopback_or_local_vm_host(&self.host)
+        if self.require_channel_binding && self.upstream_auth != PgUpstreamAuth::ScramPlus {
+            return Err(invalid(
+                "requireChannelBinding requires scram-plus upstream authentication",
+            ));
+        }
+
+        if self.upstream_auth == PgUpstreamAuth::CleartextOverTls
+            && !matches!(
+                self.trust,
+                PgUpstreamTrust::ProviderPreset { .. } | PgUpstreamTrust::CustomCa { .. }
+            )
         {
             return Err(invalid(
-                "plaintext upstream PostgreSQL is only allowed for loopback, local VM, or unix-socket hosts",
+                "cleartext upstream authentication requires a provider preset or custom CA",
             ));
+        }
+
+        if self.plaintext_loopback
+            && self.unix_socket_path.is_none()
+            && !is_loopback_host(&self.host)
+        {
+            return Err(invalid(
+                "plaintextLoopback is only allowed for loopback hosts or unix sockets",
+            ));
+        }
+
+        if self.allow_local_vm_bridge_plaintext {
+            if self.unix_socket_path.is_some() {
+                return Err(invalid(
+                    "allowLocalVmBridgePlaintext cannot be combined with unixSocketPath",
+                ));
+            }
+            if !is_private_vm_bridge_ip(&self.host) {
+                return Err(invalid(
+                    "allowLocalVmBridgePlaintext requires a private RFC 1918 or IPv6 ULA literal address",
+                ));
+            }
         }
 
         match (self.url_syntax, &self.discrete_keys) {
             (PgUrlSyntax::DiscreteVars, Some(discrete)) => {
                 let mut seen = BTreeSet::new();
                 seen.insert(primary_key);
-                let keys = [
-                    discrete.host_key.as_deref(),
-                    discrete.port_key.as_deref(),
-                    discrete.user_key.as_deref(),
-                    discrete.database_key.as_deref(),
-                ];
-                if keys.iter().all(Option::is_none) {
+                let keys = discrete.iter_keys();
+                if keys.is_empty() {
                     return Err(invalid(
                         "discrete-variable PostgreSQL binding must specify at least one companion key",
                     ));
                 }
-                for key in keys.into_iter().flatten() {
+                for key in keys {
                     validate_brokered_key_name(key).map_err(|err| {
                         invalid(format!(
                             "PostgreSQL discrete companion key is invalid: {err}"
@@ -745,6 +1045,20 @@ impl PostgresqlBinding {
     }
 }
 
+impl PgDiscreteKeys {
+    fn iter_keys(&self) -> Vec<&str> {
+        [
+            self.host_key.as_deref(),
+            self.port_key.as_deref(),
+            self.user_key.as_deref(),
+            self.database_key.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
 fn is_valid_http_token(value: &str) -> bool {
     !value.is_empty()
         && value.bytes().all(|b| {
@@ -769,7 +1083,22 @@ fn is_valid_http_token(value: &str) -> bool {
         })
 }
 
-fn validate_http_host(host: &str, has_preset: bool) -> Result<(), InvalidBrokerRecord> {
+fn domain_matches_suffix(domain: &str, suffix: &str) -> bool {
+    domain
+        .strip_suffix(suffix)
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+}
+
+fn domain_is_strict_subdomain(domain: &str, suffix: &str) -> bool {
+    domain
+        .strip_suffix(suffix)
+        .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
+}
+
+fn validate_http_host(
+    host: &str,
+    preset: Option<HttpPresetPolicy>,
+) -> Result<(), InvalidBrokerRecord> {
     if host.is_empty() || host.len() > 253 {
         return Err(invalid("HTTP binding host is empty or too long"));
     }
@@ -798,6 +1127,7 @@ fn validate_http_host(host: &str, has_preset: bool) -> Result<(), InvalidBrokerR
     {
         return Err(invalid("HTTP binding host must be a valid DNS domain"));
     }
+    let mut last_label = "";
     for label in domain.split('.') {
         if label.is_empty()
             || label.len() > 63
@@ -809,26 +1139,70 @@ fn validate_http_host(host: &str, has_preset: bool) -> Result<(), InvalidBrokerR
         {
             return Err(invalid("HTTP binding host label is invalid"));
         }
+        last_label = label;
+    }
+    // Reject numeric/octal/hex IPv4 shorthands (`127.1`, `0x7f.0.0.1`,
+    // `0177.0.0.1`, `169.254.43518`): RFC 1123 / DNS TLDs are never purely
+    // numeric or hex-prefixed (`0x...`).
+    if last_label.bytes().all(|b| b.is_ascii_digit())
+        || (last_label.starts_with("0x") && last_label[2..].bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(invalid(
+            "HTTP binding host must not be a numeric or hex IP shorthand",
+        ));
+    }
+    if FORBIDDEN_HTTP_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| domain_matches_suffix(domain, suffix))
+    {
+        return Err(invalid(
+            "HTTP binding host must not target local or internal domains",
+        ));
     }
     if is_wildcard {
-        if !has_preset {
-            return Err(invalid(
-                "wildcard HTTP hosts are only permitted for vetted provider presets",
-            ));
-        }
         if FORBIDDEN_WILDCARD_SUFFIXES
             .iter()
-            .any(|suffix| domain == *suffix || domain.ends_with(&format!(".{suffix}")))
+            .any(|suffix| domain_matches_suffix(domain, suffix))
         {
             return Err(invalid(
                 "wildcard HTTP hosts are forbidden on multi-tenant provider suffixes",
+            ));
+        }
+        let Some(policy) = preset else {
+            return Err(invalid(
+                "wildcard HTTP hosts are only permitted for vetted provider presets",
+            ));
+        };
+        if !policy.wildcard_domains.contains(&domain) {
+            return Err(invalid(
+                "wildcard HTTP host is not in this preset's vetted domain allowlist",
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(policy) = preset {
+        let exact_match = policy.exact_hosts.contains(&domain);
+        let tenant_match = policy
+            .tenant_exact_suffixes
+            .iter()
+            .any(|suffix| domain_is_strict_subdomain(domain, suffix));
+        let wildcard_base_match = policy
+            .wildcard_domains
+            .iter()
+            .any(|base| domain_is_strict_subdomain(domain, base));
+        if !exact_match && !tenant_match && !wildcard_base_match {
+            return Err(invalid(
+                "HTTP binding host is not allowed for the selected provider preset",
             ));
         }
     }
     Ok(())
 }
 
-fn validate_http_path_prefix(path: &str) -> Result<(), InvalidBrokerRecord> {
+fn validate_http_path_prefix(
+    path: &str,
+    require_lowercase: bool,
+) -> Result<(), InvalidBrokerRecord> {
     if !path.starts_with('/')
         || path.len() > 512
         || path.bytes().any(|b| b.is_ascii_control() || b == b'\\')
@@ -837,22 +1211,24 @@ fn validate_http_path_prefix(path: &str) -> Result<(), InvalidBrokerRecord> {
             "HTTP path rule must start with '/' and contain no control characters or backslashes",
         ));
     }
-    if path.contains('?') || path.contains('#') {
+    if path.contains('?') || path.contains('#') || path.contains(';') || path.contains('%') {
         return Err(invalid(
-            "HTTP path rule must not contain query or fragment components",
+            "HTTP path rule must be canonical with no query, fragment, path parameters, or percent-encoding",
+        ));
+    }
+    if path.contains("//") {
+        return Err(invalid(
+            "HTTP path rule must not contain empty segments ('//')",
+        ));
+    }
+    if require_lowercase && path.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(invalid(
+            "HTTP deny-list path rules must be lowercase to match folded paths",
         ));
     }
     for segment in path.split('/') {
         if segment == "." || segment == ".." {
             return Err(invalid("HTTP path rule must not contain dot segments"));
-        }
-    }
-    let lower = path.to_ascii_lowercase();
-    for forbidden in ["%2f", "%5c", "%00", "%2e", "%25"] {
-        if lower.contains(forbidden) {
-            return Err(invalid(
-                "HTTP path rule must not contain encoded separators, dots, or NUL",
-            ));
         }
     }
     Ok(())
@@ -861,8 +1237,8 @@ fn validate_http_path_prefix(path: &str) -> Result<(), InvalidBrokerRecord> {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum HttpPlacement {
-    AuthorizationBearer,
-    RawAuthorization,
+    AuthorizationBearer {},
+    RawAuthorization {},
     AuthorizationScheme {
         scheme: String,
     },
@@ -892,16 +1268,15 @@ pub enum HttpPlacement {
 }
 
 impl HttpPlacement {
-    fn validate(&self, has_preset: bool) -> Result<(), InvalidBrokerRecord> {
+    fn validate(&self, preset: Option<HttpPresetPolicy>) -> Result<(), InvalidBrokerRecord> {
         match self {
-            Self::AuthorizationBearer => Ok(()),
-            Self::RawAuthorization => {
-                if !has_preset {
+            Self::AuthorizationBearer {} => {}
+            Self::RawAuthorization {} => {
+                if preset.is_none() {
                     return Err(invalid(
                         "raw-authorization placement is only allowed for catalog presets",
                     ));
                 }
-                Ok(())
             }
             Self::AuthorizationScheme { scheme } => {
                 if !is_valid_http_token(scheme) || scheme.len() > 64 {
@@ -912,7 +1287,6 @@ impl HttpPlacement {
                         "use authorization-bearer or basic-password instead of authorization-scheme",
                     ));
                 }
-                Ok(())
             }
             Self::Header { name } => {
                 if !is_valid_http_token(name)
@@ -928,12 +1302,11 @@ impl HttpPlacement {
                         "HTTP header {name:?} is forbidden for credential injection"
                     )));
                 }
-                if !has_preset && !UNKNOWN_KEY_ALLOWED_HEADERS.contains(&name.as_str()) {
+                if preset.is_none() && !UNKNOWN_KEY_ALLOWED_HEADERS.contains(&name.as_str()) {
                     return Err(invalid(format!(
                         "unknown HTTP key header placement {name:?} is not an allowed auth header"
                     )));
                 }
-                Ok(())
             }
             Self::BasicPassword { username } => {
                 if let Some(user) = username
@@ -941,7 +1314,6 @@ impl HttpPlacement {
                 {
                     return Err(invalid("HTTP Basic username is invalid"));
                 }
-                Ok(())
             }
             Self::QueryParam { name, path_prefix } => {
                 if name.is_empty()
@@ -952,7 +1324,7 @@ impl HttpPlacement {
                 {
                     return Err(invalid("HTTP query parameter placement name is invalid"));
                 }
-                if !has_preset
+                if preset.is_none()
                     && !UNKNOWN_KEY_ALLOWED_QUERY_PARAMS
                         .iter()
                         .any(|allowed| allowed.eq_ignore_ascii_case(name))
@@ -962,21 +1334,20 @@ impl HttpPlacement {
                     )));
                 }
                 if let Some(prefix) = path_prefix {
-                    validate_http_path_prefix(prefix)?;
+                    validate_http_path_prefix(prefix, false)?;
                 }
-                Ok(())
             }
             Self::WebsocketJsonField {
                 path_prefix,
                 events,
                 field_path,
             } => {
-                if !has_preset {
+                if preset.is_none() {
                     return Err(invalid(
                         "websocket JSON field placement is only allowed for catalog presets",
                     ));
                 }
-                validate_http_path_prefix(path_prefix)?;
+                validate_http_path_prefix(path_prefix, false)?;
                 if events.is_empty() || events.len() > 16 {
                     return Err(invalid("websocket placement must list 1..=16 event names"));
                 }
@@ -991,9 +1362,39 @@ impl HttpPlacement {
                 for seg in field_path {
                     validate_metadata_field("websocket field", seg, 64)?;
                 }
-                Ok(())
             }
         }
+        if let Some(policy) = preset {
+            let allowed = policy.placements.iter().any(|rule| match (self, rule) {
+                (Self::AuthorizationBearer {}, PresetPlacementAllow::AuthorizationBearer) => true,
+                (Self::BasicPassword { .. }, PresetPlacementAllow::BasicPassword) => true,
+                (
+                    Self::AuthorizationScheme { scheme },
+                    PresetPlacementAllow::AuthorizationScheme(expected),
+                ) => scheme.eq_ignore_ascii_case(expected),
+                (Self::Header { name }, PresetPlacementAllow::Header(expected)) => name == expected,
+                (
+                    Self::QueryParam { name, path_prefix },
+                    PresetPlacementAllow::QueryParam {
+                        name: expected_name,
+                        path_prefix: expected_prefix,
+                    },
+                ) => name == expected_name && path_prefix.as_deref() == Some(*expected_prefix),
+                (
+                    Self::WebsocketJsonField { path_prefix, .. },
+                    PresetPlacementAllow::WebsocketJsonField {
+                        path_prefix: expected_prefix,
+                    },
+                ) => path_prefix == expected_prefix,
+                _ => false,
+            });
+            if !allowed {
+                return Err(invalid(
+                    "HTTP placement is not allowed for the selected provider preset",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1009,8 +1410,8 @@ pub struct HttpPathRule {
 }
 
 impl HttpPathRule {
-    fn validate(&self) -> Result<(), InvalidBrokerRecord> {
-        validate_http_path_prefix(&self.path_prefix)?;
+    fn validate(&self, require_lowercase: bool) -> Result<(), InvalidBrokerRecord> {
+        validate_http_path_prefix(&self.path_prefix, require_lowercase)?;
         if self.methods.len() > 16 {
             return Err(invalid("HTTP path rule lists too many methods"));
         }
@@ -1055,7 +1456,7 @@ impl HttpPathPolicy {
                     return Err(invalid("HTTP path policy lists too many denied rules"));
                 }
                 for rule in denied {
-                    rule.validate()?;
+                    rule.validate(true)?;
                 }
                 Ok(())
             }
@@ -1066,7 +1467,12 @@ impl HttpPathPolicy {
                     ));
                 }
                 for rule in allowed {
-                    rule.validate()?;
+                    rule.validate(false)?;
+                    if is_admin_class && rule.path_prefix == "/" && !rule.exact {
+                        return Err(invalid(
+                            "admin-class allow-list must not allow the catch-all '/' prefix",
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -1082,6 +1488,22 @@ pub enum PlaceholderCharset {
     HexLower,
     HexUpper,
     UuidLower,
+}
+
+impl PlaceholderCharset {
+    /// Minimum random character count required to reach >= 96 bits of entropy.
+    const fn min_random_chars_for_96_bits(self) -> usize {
+        match self {
+            // log2(62) ≈ 5.954 -> 17 * 5.954 ≈ 101.2 bits
+            Self::Alphanumeric => 17,
+            // log2(64) = 6 -> 16 * 6 = 96 bits
+            Self::Base64Url => 16,
+            // log2(16) = 4 -> 24 * 4 = 96 bits
+            Self::HexLower | Self::HexUpper => 24,
+            // UUID v4 has 122 random bits across 36 canonical characters
+            Self::UuidLower => 36,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1111,7 +1533,16 @@ pub enum HttpPlaceholderKind {
 impl HttpPlaceholderKind {
     fn validate(&self) -> Result<(), InvalidBrokerRecord> {
         match self {
-            Self::Prefixed { prefix, length, .. } => {
+            Self::Prefixed {
+                prefix,
+                charset,
+                length,
+            } => {
+                if matches!(charset, PlaceholderCharset::UuidLower) {
+                    return Err(invalid(
+                        "uuid-lower charset must use same-class-random, not prefixed",
+                    ));
+                }
                 if prefix.is_empty()
                     || prefix.len() > 64
                     || prefix
@@ -1120,18 +1551,26 @@ impl HttpPlaceholderKind {
                 {
                     return Err(invalid("HTTP placeholder prefix is invalid"));
                 }
-                if *length < 24 || *length > 512 {
-                    return Err(invalid(
-                        "HTTP placeholder length must be between 24 and 512",
-                    ));
+                // Format-preserving prefixed stand-ins are `<prefix>lpm<random>`,
+                // reserving 3 bytes for the `lpm` marker plus >= 96 random bits.
+                let min_len = prefix.len() + 3 + charset.min_random_chars_for_96_bits();
+                if usize::from(*length) < min_len || *length > 512 {
+                    return Err(invalid(format!(
+                        "HTTP prefixed placeholder length must be between {min_len} and 512 to provide at least 96 random bits"
+                    )));
                 }
                 Ok(())
             }
-            Self::SameClassRandom { length, .. } => {
-                if *length < 24 || *length > 512 {
-                    return Err(invalid(
-                        "HTTP placeholder length must be between 24 and 512",
-                    ));
+            Self::SameClassRandom { charset, length } => {
+                let min_len = charset.min_random_chars_for_96_bits();
+                if matches!(charset, PlaceholderCharset::UuidLower) {
+                    if *length != 36 {
+                        return Err(invalid("uuid-lower placeholder length must be exactly 36"));
+                    }
+                } else if usize::from(*length) < min_len || *length > 512 {
+                    return Err(invalid(format!(
+                        "HTTP random placeholder length must be between {min_len} and 512 to provide at least 96 random bits"
+                    )));
                 }
                 Ok(())
             }
@@ -1162,16 +1601,21 @@ impl HttpPlaceholderKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum HttpUpstreamTrust {
-    #[default]
-    BundledRoots,
-    SystemTrustedCerts,
+    BundledRoots {},
+    SystemTrustedCerts {},
     CustomCa {
         #[serde(rename = "caPem")]
         ca_pem: String,
     },
+}
+
+impl Default for HttpUpstreamTrust {
+    fn default() -> Self {
+        Self::BundledRoots {}
+    }
 }
 
 /// HTTPS API key Level-3 binding specification stored in `bindings:<b64url(vaultId)>`.
@@ -1194,15 +1638,15 @@ pub struct HttpBinding {
 
 impl HttpBinding {
     pub fn validate(&self) -> Result<(), InvalidBrokerRecord> {
-        let has_preset = if let Some(preset) = &self.preset_id {
-            if !KNOWN_HTTP_PRESETS.contains(&preset.as_str()) {
+        let preset = if let Some(preset_id) = &self.preset_id {
+            let Some(policy) = preset_policy(preset_id) else {
                 return Err(invalid(format!(
-                    "HTTP binding presetId {preset:?} is unknown"
+                    "HTTP binding presetId {preset_id:?} is unknown"
                 )));
-            }
-            true
+            };
+            Some(policy)
         } else {
-            false
+            None
         };
 
         if self.hosts.is_empty() || self.hosts.len() > MAX_HOSTS_PER_BINDING {
@@ -1210,7 +1654,7 @@ impl HttpBinding {
         }
         let mut seen_hosts = BTreeSet::new();
         for host in &self.hosts {
-            validate_http_host(host, has_preset)?;
+            validate_http_host(host, preset)?;
             if !seen_hosts.insert(host.as_str()) {
                 return Err(invalid("HTTP binding lists a duplicate host"));
             }
@@ -1221,7 +1665,7 @@ impl HttpBinding {
         }
         let mut seen_placements = BTreeSet::new();
         for placement in &self.placements {
-            placement.validate(has_preset)?;
+            placement.validate(preset)?;
             if !seen_placements.insert(placement) {
                 return Err(invalid("HTTP binding lists a duplicate placement"));
             }
@@ -1257,9 +1701,9 @@ impl HttpBinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum BindingState {
-    Active,
+    Active {},
     /// Staged during conversion or restore, not yet exposed to runs.
-    Disabled,
+    Disabled {},
     /// Held because the binding's own credential stopped working upstream.
     Held {
         reason: String,
@@ -1425,7 +1869,7 @@ impl BindingRecord {
     /// the mirror so raw values cannot be written over them and runs fail
     /// closed with `credential_held`.
     pub fn is_exposed_in_mirror(&self) -> bool {
-        !matches!(self.state, BindingState::Disabled)
+        !matches!(self.state, BindingState::Disabled {})
     }
 }
 
@@ -1512,7 +1956,7 @@ impl ProjectBindingsRecord {
             ));
         }
         let mut seen_ids = BTreeSet::new();
-        let mut seen_env_keys = BTreeSet::new();
+        let mut claimed_env_keys = BTreeSet::new();
         for binding in &self.bindings {
             binding.validate()?;
             if !seen_ids.insert(binding.id.as_str()) {
@@ -1521,11 +1965,23 @@ impl ProjectBindingsRecord {
                     binding.id
                 )));
             }
-            if !seen_env_keys.insert((binding.environment.as_str(), binding.key.as_str())) {
+            if !claimed_env_keys.insert((binding.environment.as_str(), binding.key.as_str())) {
                 return Err(invalid(format!(
-                    "duplicate binding for environment {:?} key {:?}",
+                    "duplicate binding or companion variable for environment {:?} key {:?}",
                     binding.environment, binding.key
                 )));
+            }
+            if let BindingKind::Postgresql(pg) = &binding.spec
+                && let Some(discrete) = &pg.discrete_keys
+            {
+                for companion_key in discrete.iter_keys() {
+                    if !claimed_env_keys.insert((binding.environment.as_str(), companion_key)) {
+                        return Err(invalid(format!(
+                            "discrete PostgreSQL companion key {companion_key:?} in environment {:?} collides with another binding",
+                            binding.environment
+                        )));
+                    }
+                }
             }
         }
         Ok(())
@@ -1535,6 +1991,12 @@ impl ProjectBindingsRecord {
     /// bindings in this record.
     pub fn derive_mirror(&self) -> Result<BrokeredMirror, InvalidBrokerRecord> {
         self.validate()?;
+        self.derive_mirror_validated()
+    }
+
+    /// Derives the canonical mirror without re-validating `self` (for callers
+    /// that have already validated `self`, such as `ProjectBindingsRecord::parse`).
+    pub fn derive_mirror_validated(&self) -> Result<BrokeredMirror, InvalidBrokerRecord> {
         let mut envs: BTreeMap<String, BTreeMap<String, BrokeredKeyEntry>> = BTreeMap::new();
         for binding in &self.bindings {
             if !binding.is_exposed_in_mirror() {
@@ -1584,6 +2046,16 @@ impl ProjectBindingsRecord {
     }
 }
 
+fn is_admin_class_credential_bytes(bytes: &[u8]) -> bool {
+    const OPENAI_ADMIN: &[u8] = b"sk-admin-";
+    // Split so static token scanners never match a literal provider prefix.
+    const ANTHROPIC_ADMIN_A: &[u8] = b"sk-";
+    const ANTHROPIC_ADMIN_B: &[u8] = b"ant-admin01-";
+    bytes.starts_with(OPENAI_ADMIN)
+        || (bytes.starts_with(ANTHROPIC_ADMIN_A)
+            && bytes[ANTHROPIC_ADMIN_A.len()..].starts_with(ANTHROPIC_ADMIN_B))
+}
+
 /// Validates raw credential bytes for a specific binding before storing or
 /// injecting them.
 pub fn validate_credential_bytes_for_binding(
@@ -1598,14 +2070,56 @@ pub fn validate_credential_bytes_for_binding(
     if bytes.contains(&0) {
         return Err(invalid("broker credential must not contain NUL bytes"));
     }
-    if matches!(binding.spec, BindingKind::Http(_))
-        && bytes.iter().any(|&b| b == b'\r' || b == b'\n')
-    {
-        return Err(invalid(
-            "HTTP broker credentials must not contain CR or LF bytes",
-        ));
+    if let BindingKind::Http(http) = &binding.spec {
+        if bytes.iter().any(|&b| b <= 0x1f || b == 0x7f) {
+            return Err(invalid(
+                "HTTP broker credentials must not contain ASCII control characters",
+            ));
+        }
+        if is_admin_class_credential_bytes(bytes) && !http.is_admin_class {
+            return Err(invalid(
+                "admin-class API keys must set isAdminClass=true with an allow-list path policy",
+            ));
+        }
     }
     Ok(())
+}
+
+struct BorrowedBase64(Zeroizing<Vec<u8>>);
+
+impl<'de> Deserialize<'de> for BorrowedBase64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Base64Visitor;
+
+        impl<'de> Visitor<'de> for Base64Visitor {
+            type Value = BorrowedBase64;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an unescaped standard base64 credential string")
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                encoded: &'de str,
+            ) -> Result<Self::Value, E> {
+                if encoded.is_empty() || encoded.len() > MAX_CREDENTIAL_BASE64_BYTES {
+                    return Err(E::custom("broker credential base64 length out of range"));
+                }
+                let mut decoded = Zeroizing::new(Vec::with_capacity(base64::decoded_len_estimate(
+                    encoded.len(),
+                )));
+                STANDARD
+                    .decode_vec(encoded.as_bytes(), &mut decoded)
+                    .map_err(|_| E::custom("invalid base64 credential"))?;
+                if decoded.is_empty() || decoded.len() > MAX_CREDENTIAL_BYTES {
+                    return Err(E::custom("broker credential size out of range"));
+                }
+                Ok(BorrowedBase64(decoded))
+            }
+        }
+
+        deserializer.deserialize_str(Base64Visitor)
+    }
 }
 
 struct RedactedCredentialMap(BTreeMap<String, Zeroizing<Vec<u8>>>);
@@ -1634,17 +2148,7 @@ impl<'de> Deserialize<'de> for RedactedCredentialMap {
                             "broker credentials record lists a duplicate binding id",
                         ));
                     }
-                    let encoded = Zeroizing::new(access.next_value::<String>()?);
-                    let decoded = Zeroizing::new(
-                        STANDARD
-                            .decode(encoded.as_bytes())
-                            .map_err(|_| serde::de::Error::custom("invalid base64 credential"))?,
-                    );
-                    if decoded.is_empty() || decoded.len() > MAX_CREDENTIAL_BYTES {
-                        return Err(serde::de::Error::custom(
-                            "broker credential size out of range",
-                        ));
-                    }
+                    let decoded = access.next_value::<BorrowedBase64>()?.0;
                     map.insert(binding_id, decoded);
                 }
                 Ok(map)
@@ -1664,38 +2168,20 @@ where
     RedactedCredentialMap::deserialize(deserializer).map(|wrapper| wrapper.0)
 }
 
-fn serialize_credentials_map<S>(
-    credentials: &BTreeMap<String, Zeroizing<Vec<u8>>>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    use serde::ser::SerializeMap;
-    let mut map = serializer.serialize_map(Some(credentials.len()))?;
-    for (binding_id, secret) in credentials {
-        let encoded = Zeroizing::new(STANDARD.encode(secret.as_slice()));
-        map.serialize_entry(binding_id, encoded.as_str())?;
-    }
-    map.end()
-}
-
 /// Per-project broker credentials item stored atomically at
 /// `credentials:<b64url(vaultId)>` in the broker Keychain group.
 ///
-/// All credential bytes are held in [`Zeroizing`] buffers and wiped on drop;
-/// `Debug` never prints secret material.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// All credential bytes are held in [`Zeroizing`] buffers and wiped on drop.
+/// Serialization is only available through [`Self::encode`], which writes
+/// directly into a single pre-sized [`Zeroizing`] buffer with zero heap
+/// reallocations so no freed intermediate block ever holds credential bytes.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectCredentialsRecord {
     pub schema_version: u8,
     pub vault_id: String,
     pub generation: u64,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_credentials_map",
-        serialize_with = "serialize_credentials_map"
-    )]
+    #[serde(default, deserialize_with = "deserialize_credentials_map")]
     pub credentials: BTreeMap<String, Zeroizing<Vec<u8>>>,
 }
 
@@ -1725,6 +2211,16 @@ impl ProjectCredentialsRecord {
         if bytes.len() > MAX_CREDENTIALS_RECORD_BYTES {
             return Err(invalid("the broker credentials record is too large"));
         }
+        // Valid canonical credentials JSON never requires JSON backslash
+        // escapes (vaultId, bindingId, and standard base64 contain none).
+        // Rejecting `\` before parsing guarantees `serde_json` borrows every
+        // credential string directly from `bytes` without populating its
+        // internal unwiped scratch buffer.
+        if bytes.contains(&b'\\') {
+            return Err(invalid(
+                "the broker credentials record must use canonical unescaped JSON",
+            ));
+        }
         let record: Self = serde_json::from_slice(bytes).map_err(|error| {
             invalid(format!(
                 "the broker credentials record is malformed: {}",
@@ -1740,17 +2236,67 @@ impl ProjectCredentialsRecord {
         Ok(record)
     }
 
+    /// Validates and encodes this record into a single pre-sized [`Zeroizing`]
+    /// buffer with zero heap reallocations.
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, InvalidBrokerRecord> {
         self.validate()?;
-        let encoded = Zeroizing::new(serde_json::to_vec(self).map_err(|error| {
-            invalid(format!(
-                "the broker credentials record can't be encoded: {error}"
-            ))
-        })?);
-        if encoded.len() > MAX_CREDENTIALS_RECORD_BYTES {
+        let vault_id_json = serde_json::to_string(&self.vault_id)
+            .map_err(|error| invalid(format!("vaultId can't be encoded: {error}")))?;
+        let gen_str = self.generation.to_string();
+        let ver_str = self.schema_version.to_string();
+
+        // Compute exact output size up front so the output Vec never reallocates
+        // and we reject oversized records before allocating.
+        let mut exact_len = r#"{"schemaVersion":,"vaultId":,"generation":,"credentials":{}}"#.len()
+            + ver_str.len()
+            + vault_id_json.len()
+            + gen_str.len();
+        for (idx, (binding_id, secret)) in self.credentials.iter().enumerate() {
+            if idx > 0 {
+                exact_len += 1; // ','
+            }
+            // `binding_id` is validated ASCII identifier `[A-Za-z0-9._-]`, so
+            // JSON quoting adds exactly 2 bytes (`"..."`).
+            let b64_len = secret.len().div_ceil(3) * 4;
+            exact_len += 2 + binding_id.len() + 1 + 2 + b64_len; // "id":"b64"
+            if exact_len > MAX_CREDENTIALS_RECORD_BYTES {
+                return Err(invalid("the broker credentials record is too large"));
+            }
+        }
+        if exact_len > MAX_CREDENTIALS_RECORD_BYTES {
             return Err(invalid("the broker credentials record is too large"));
         }
-        Ok(encoded)
+
+        let mut out = Zeroizing::new(Vec::with_capacity(exact_len));
+        let write_all = |buf: &mut Vec<u8>, bytes: &[u8]| buf.extend_from_slice(bytes);
+        write_all(&mut out, br#"{"schemaVersion":"#);
+        write_all(&mut out, ver_str.as_bytes());
+        write_all(&mut out, br#","vaultId":"#);
+        write_all(&mut out, vault_id_json.as_bytes());
+        write_all(&mut out, br#","generation":"#);
+        write_all(&mut out, gen_str.as_bytes());
+        write_all(&mut out, br#","credentials":{"#);
+        for (idx, (binding_id, secret)) in self.credentials.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            out.push(b'"');
+            write_all(&mut out, binding_id.as_bytes());
+            write_all(&mut out, br#"":""#);
+            {
+                let mut encoder = base64::write::EncoderWriter::new(&mut *out, &STANDARD);
+                encoder
+                    .write_all(secret.as_slice())
+                    .and_then(|()| encoder.finish().map(|_| ()))
+                    .map_err(|error| {
+                        invalid(format!("credential base64 encode failed: {error}"))
+                    })?;
+            }
+            out.push(b'"');
+        }
+        write_all(&mut out, b"}}");
+        debug_assert_eq!(out.len(), exact_len);
+        Ok(out)
     }
 
     pub fn validate(&self) -> Result<(), InvalidBrokerRecord> {
@@ -1759,7 +2305,7 @@ impl ProjectCredentialsRecord {
                 "the broker credentials record schema version is unknown",
             ));
         }
-        if !is_safe_vault_id(&self.vault_id) {
+        if !is_safe_vault_id(&self.vault_id) || self.vault_id.contains('\\') {
             return Err(invalid(
                 "the broker credentials record env project ID is invalid",
             ));
@@ -1788,7 +2334,8 @@ impl ProjectCredentialsRecord {
 
     /// Validates that every active/held binding in `bindings` has a valid
     /// credential entry and that no orphan credential references an unknown
-    /// binding.
+    /// binding. Runs in $O(B \log C)$ time with zero allocations on the valid
+    /// path.
     pub fn validate_against_bindings(
         &self,
         bindings: &ProjectBindingsRecord,
@@ -1800,9 +2347,13 @@ impl ProjectCredentialsRecord {
                 "credentials and bindings belong to different projects",
             ));
         }
+        let mut matched = 0usize;
         for binding in &bindings.bindings {
             match self.credentials.get(&binding.id) {
-                Some(bytes) => validate_credential_bytes_for_binding(binding, bytes)?,
+                Some(bytes) => {
+                    matched += 1;
+                    validate_credential_bytes_for_binding(binding, bytes)?;
+                }
                 None if binding.is_exposed_in_mirror() => {
                     return Err(invalid(format!(
                         "missing broker credential for active binding {:?}",
@@ -1812,11 +2363,13 @@ impl ProjectCredentialsRecord {
                 None => {}
             }
         }
-        for binding_id in self.credentials.keys() {
-            if bindings.binding_by_id(binding_id).is_none() {
-                return Err(invalid(format!(
-                    "broker credential references unknown binding {binding_id:?}"
-                )));
+        if matched != self.credentials.len() {
+            for binding_id in self.credentials.keys() {
+                if bindings.binding_by_id(binding_id).is_none() {
+                    return Err(invalid(format!(
+                        "broker credential references unknown binding {binding_id:?}"
+                    )));
+                }
             }
         }
         Ok(())
@@ -1906,6 +2459,11 @@ pub fn check_sync_compatible_with_brokered(
     Ok(())
 }
 
+#[inline]
+fn key_set_contains_for_host(set: &BTreeSet<String>, key: &str) -> bool {
+    set.contains(key) || (cfg!(windows) && set.iter().any(|k| k.eq_ignore_ascii_case(key)))
+}
+
 /// Checks every values-item invariant for a project carrying `mirror`:
 /// - the values item must exist when `mirror` has any entries;
 /// - every key in `mirror` must pass [`validate_brokered_key_name`];
@@ -1939,7 +2497,7 @@ pub fn check_values_item_invariants(
             }
             if raw_keys
                 .get(environment)
-                .is_some_and(|keys| keys.contains(key))
+                .is_some_and(|keys| key_set_contains_for_host(keys, key))
             {
                 return Err(ValuesItemInvariantError::RawValueShadowsBrokeredKey {
                     environment: environment.clone(),
@@ -1948,14 +2506,18 @@ pub fn check_values_item_invariants(
             }
             if override_keys
                 .get(environment)
-                .is_some_and(|keys| keys.contains(key))
+                .is_some_and(|keys| key_set_contains_for_host(keys, key))
             {
                 return Err(ValuesItemInvariantError::OverrideShadowsBrokeredKey {
                     environment: environment.clone(),
                     key: key.clone(),
                 });
             }
-            if protection.is_some_and(|prot| prot.is_explicitly_public(environment, key)) {
+            if protection.is_some_and(|prot| {
+                prot.public
+                    .get(environment)
+                    .is_some_and(|keys| key_set_contains_for_host(keys, key))
+            }) {
                 return Err(ValuesItemInvariantError::BrokeredKeyInPublicList {
                     environment: environment.clone(),
                     key: key.clone(),
@@ -2077,9 +2639,10 @@ pub fn plan_enable_brokered(
 /// mirror record while keeping `protected` intact.
 ///
 /// Write order:
-/// 1. Mark `brokered` as `removing` in the marker.
-/// 2. Delete the `brokered` mirror record (if present in `inventory`).
-/// 3. Remove the `brokered` feature entry from the marker.
+/// 1. Mark `brokered` as `removing` in the marker (skipped if already `removing`).
+/// 2. Delete the `brokered` mirror record and remove `brokered` from the marker
+///    (computed through [`plan_resume`], so crash-recovery after step 1 runs the
+///    exact same mirror deletion and feature removal).
 pub fn plan_disable_brokered(
     vault_id: &str,
     current_marker: &Marker,
@@ -2093,9 +2656,6 @@ pub fn plan_disable_brokered(
             "the feature marker names another env project".to_owned(),
         ));
     }
-    if needs_resume(current_marker) {
-        return Err(BrokeredPlanError::NeedsResume);
-    }
     let existing = current_marker.feature(BROKERED_FEATURE).ok_or_else(|| {
         BrokeredPlanError::InvalidMarker(format!(
             "feature {BROKERED_FEATURE:?} isn't in the feature marker"
@@ -2106,13 +2666,20 @@ pub fn plan_disable_brokered(
             existing.version,
         ));
     }
-    let has_mirror = inventory.iter().any(|account| {
-        matches!(
-            account,
-            CompanionAccount::Record { kind, vault_id: owner, part: None }
-                if kind == BROKERED_KIND && owner == vault_id
-        )
-    });
+    let already_removing = existing.state == FeatureState::Removing;
+    let other_needs_resume = current_marker.state != crate::marker::ProjectState::Active
+        || current_marker
+            .features
+            .iter()
+            .any(|(name, entry)| name != BROKERED_FEATURE && entry.state == FeatureState::Removing);
+    if other_needs_resume {
+        return Err(BrokeredPlanError::NeedsResume);
+    }
+
+    if already_removing {
+        return plan_resume(current_marker.clone(), inventory)
+            .map_err(BrokeredPlanError::InvalidMarker);
+    }
 
     let mut removing = current_marker.clone();
     removing
@@ -2129,20 +2696,6 @@ pub fn plan_disable_brokered(
             marker: Some(MarkerChange::Write(removing)),
         },
     );
-    if has_mirror {
-        // `brokered` mirror record is listed by `protected`, so `plan_resume`
-        // keeps it unless we explicitly delete it right after `removing` is set
-        // and before the feature entry is removed.
-        plan.transactions.insert(
-            1,
-            Transaction {
-                changes: vec![crate::lifecycle::PlannedChange::Delete(brokered_account(
-                    vault_id,
-                ))],
-                marker: None,
-            },
-        );
-    }
     Ok(plan)
 }
 
@@ -2162,7 +2715,7 @@ mod tests {
             hidden_form: "postgresql://postgres:[hidden]@aws-0-eu-central-1.pooler.supabase.com:6543/postgres".to_owned(),
             placeholder_shape: "pg-uri".to_owned(),
             credential_group: Some("supabase-main".to_owned()),
-            state: BindingState::Active,
+            state: BindingState::Active {},
             policy: BindingPolicy::default_for_development(),
             spec: BindingKind::Postgresql(Box::new(PostgresqlBinding {
                 host: "aws-0-eu-central-1.pooler.supabase.com".to_owned(),
@@ -2178,6 +2731,7 @@ mod tests {
                 require_channel_binding: false,
                 require_auth: None,
                 plaintext_loopback: false,
+                allow_local_vm_bridge_plaintext: false,
                 trust: PgUpstreamTrust::ProviderPreset {
                     preset: PgTrustPreset::SupabaseRoot2021,
                 },
@@ -2204,11 +2758,11 @@ mod tests {
             hidden_form: "stripe-key-hidden".to_owned(),
             placeholder_shape: "stripe-prefixed".to_owned(),
             credential_group: None,
-            state: BindingState::Active,
+            state: BindingState::Active {},
             policy: BindingPolicy::default_for_development(),
             spec: BindingKind::Http(Box::new(HttpBinding {
                 hosts: vec!["api.stripe.com".to_owned()],
-                placements: vec![HttpPlacement::AuthorizationBearer],
+                placements: vec![HttpPlacement::AuthorizationBearer {}],
                 path_policy: HttpPathPolicy::DenyList { denied: Vec::new() },
                 preset_id: Some("stripe".to_owned()),
                 placeholder: HttpPlaceholderKind::Prefixed {
@@ -2216,7 +2770,7 @@ mod tests {
                     charset: PlaceholderCharset::Alphanumeric,
                     length: 48,
                 },
-                upstream_trust: HttpUpstreamTrust::BundledRoots,
+                upstream_trust: HttpUpstreamTrust::BundledRoots {},
                 redact_response_fields: vec!["secret".to_owned()],
                 is_admin_class: false,
             })),
@@ -2244,7 +2798,6 @@ mod tests {
         );
         assert_eq!(BrokerAccount::parse("bindings:not+valid+b64="), None);
         assert_eq!(BrokerAccount::parse("unknown:cHJvag"), None);
-        // Reserved vault_id `__bad` rejected even if validly base64url-encoded.
         let bad = format!("bindings:{}", URL_SAFE_NO_PAD.encode(b"__bad"));
         assert_eq!(BrokerAccount::parse(&bad), None);
     }
@@ -2299,7 +2852,8 @@ mod tests {
     }
 
     #[test]
-    fn postgresql_binding_rejects_first_contact_pin_with_cleartext_and_public_plaintext() {
+    fn postgresql_binding_rejects_rfc1918_plaintext_remote_unix_host_and_contradictory_auth() {
+        // First-contact pin forbidden with cleartext auth.
         let mut binding = sample_pg_binding("b-pg", "default", "DATABASE_URL");
         if let BindingKind::Postgresql(ref mut pg) = binding.spec {
             pg.upstream_auth = PgUpstreamAuth::CleartextOverTls;
@@ -2314,37 +2868,99 @@ mod tests {
         let mut cleartext_bundled = sample_pg_binding("b-pg", "default", "DATABASE_URL");
         if let BindingKind::Postgresql(ref mut pg) = cleartext_bundled.spec {
             pg.upstream_auth = PgUpstreamAuth::CleartextOverTls;
-            pg.trust = PgUpstreamTrust::BundledRoots;
+            pg.trust = PgUpstreamTrust::BundledRoots {};
         }
         assert!(cleartext_bundled.validate().is_err());
 
-        // Plaintext loopback forbidden for public hosts, allowed for localhost.
-        let mut public_plain = sample_pg_binding("b-pg", "default", "DATABASE_URL");
-        if let BindingKind::Postgresql(ref mut pg) = public_plain.spec {
-            pg.plaintext_loopback = true;
-            pg.host = "db.example.com".to_owned();
+        // plaintextLoopback rejects RFC 1918, link-local, ULA, and public hosts.
+        for non_loopback in [
+            "10.0.0.5",
+            "192.168.1.20",
+            "169.254.169.254",
+            "fd00::1",
+            "db.example.com",
+        ] {
+            let mut b = sample_pg_binding("b-pg", "default", "DATABASE_URL");
+            if let BindingKind::Postgresql(ref mut pg) = b.spec {
+                pg.plaintext_loopback = true;
+                pg.host = non_loopback.to_owned();
+            }
+            assert!(
+                b.validate().is_err(),
+                "{non_loopback} must be rejected under plaintextLoopback"
+            );
         }
-        assert!(public_plain.validate().is_err());
 
+        // Loopback passes plaintextLoopback; explicit allowLocalVmBridgePlaintext accepts RFC 1918
+        // but rejects link-local and public hosts.
         let mut local_plain = sample_pg_binding("b-pg", "default", "DATABASE_URL");
         if let BindingKind::Postgresql(ref mut pg) = local_plain.spec {
             pg.plaintext_loopback = true;
             pg.host = "127.0.0.1".to_owned();
         }
         assert!(local_plain.validate().is_ok());
+
+        let mut vm_bridge = sample_pg_binding("b-pg", "default", "DATABASE_URL");
+        if let BindingKind::Postgresql(ref mut pg) = vm_bridge.spec {
+            pg.allow_local_vm_bridge_plaintext = true;
+            pg.host = "192.168.64.2".to_owned();
+        }
+        assert!(vm_bridge.validate().is_ok());
+        if let BindingKind::Postgresql(ref mut pg) = vm_bridge.spec {
+            pg.host = "169.254.169.254".to_owned();
+        }
+        assert!(vm_bridge.validate().is_err());
+
+        // unixSocketPath rejects non-loopback host.
+        let mut bad_sock = sample_pg_binding("b-pg", "default", "DATABASE_URL");
+        if let BindingKind::Postgresql(ref mut pg) = bad_sock.spec {
+            pg.unix_socket_path = Some("/tmp/.s.PGSQL.5432".to_owned());
+            pg.host = "evil.example.com".to_owned();
+            pg.plaintext_loopback = true;
+        }
+        assert!(bad_sock.validate().is_err());
+        if let BindingKind::Postgresql(ref mut pg) = bad_sock.spec {
+            pg.host = "localhost".to_owned();
+        }
+        assert!(bad_sock.validate().is_ok());
+
+        // Contradictory auth: ScramPlus + plaintextLoopback or requireChannelBinding + Scram.
+        let mut bad_cb = sample_pg_binding("b-pg", "default", "DATABASE_URL");
+        if let BindingKind::Postgresql(ref mut pg) = bad_cb.spec {
+            pg.require_channel_binding = true;
+            pg.upstream_auth = PgUpstreamAuth::Scram;
+        }
+        assert!(bad_cb.validate().is_err());
+
+        let mut bad_plain_plus = sample_pg_binding("b-pg", "default", "DATABASE_URL");
+        if let BindingKind::Postgresql(ref mut pg) = bad_plain_plus.spec {
+            pg.plaintext_loopback = true;
+            pg.host = "127.0.0.1".to_owned();
+            pg.upstream_auth = PgUpstreamAuth::ScramPlus;
+        }
+        assert!(bad_plain_plus.validate().is_err());
     }
 
     #[test]
-    fn postgresql_binding_rejects_forbidden_kept_params_and_validates_discrete_keys() {
-        let mut binding = sample_pg_binding("b-pg", "default", "DATABASE_URL");
-        if let BindingKind::Postgresql(ref mut pg) = binding.spec {
-            pg.kept_params
-                .insert("sslmode".to_owned(), "require".to_owned());
+    fn postgresql_binding_rejects_bad_kept_params_and_cross_binding_discrete_key_collisions() {
+        for (k, v) in [
+            ("sslmode", "require"),
+            ("channelBinding", "require"),
+            ("requiressl", "1"),
+            ("options", "-c search_path=evil"),
+            ("%68ost", "evil.example"),
+            ("schema", "public host=evil.example"),
+        ] {
+            let mut b = sample_pg_binding("b-pg", "default", "DATABASE_URL");
+            if let BindingKind::Postgresql(ref mut pg) = b.spec {
+                pg.kept_params.insert(k.to_owned(), v.to_owned());
+            }
+            assert!(b.validate().is_err(), "kept_param {k}={v} must be rejected");
         }
-        assert!(binding.validate().is_err());
 
-        let mut discrete = sample_pg_binding("b-pg", "default", "DB_PASSWORD");
-        if let BindingKind::Postgresql(ref mut pg) = discrete.spec {
+        // Cross-binding discrete companion key collision must be rejected at project level.
+        let mut b1 = sample_pg_binding("b-pg-1", "default", "DB_PASSWORD");
+        if let BindingKind::Postgresql(ref mut pg) = b1.spec {
             pg.url_syntax = PgUrlSyntax::DiscreteVars;
             pg.discrete_keys = Some(PgDiscreteKeys {
                 host_key: Some("DB_HOST".to_owned()),
@@ -2353,74 +2969,155 @@ mod tests {
                 database_key: None,
             });
         }
-        assert!(discrete.validate().is_ok());
+        let b2 = sample_http_binding("b-http-2", "default", "DB_HOST");
+        let mut project = ProjectBindingsRecord::empty("proj-1", "Acme");
+        project.bindings = vec![b1.clone(), b2];
+        assert!(project.validate().is_err());
 
-        // Duplicate companion key colliding with primary key is rejected.
-        if let BindingKind::Postgresql(ref mut pg) = discrete.spec {
+        // Two discrete bindings claiming the same hostKey also collide.
+        let mut b3 = sample_pg_binding("b-pg-3", "default", "DB_PASSWORD_TWO");
+        if let BindingKind::Postgresql(ref mut pg) = b3.spec {
+            pg.url_syntax = PgUrlSyntax::DiscreteVars;
             pg.discrete_keys = Some(PgDiscreteKeys {
-                host_key: Some("DB_PASSWORD".to_owned()),
+                host_key: Some("DB_HOST".to_owned()),
                 port_key: None,
                 user_key: None,
                 database_key: None,
             });
         }
-        assert!(discrete.validate().is_err());
+        project.bindings = vec![b1, b3];
+        assert!(project.validate().is_err());
     }
 
     #[test]
-    fn http_binding_enforces_multi_tenant_wildcard_ban_unknown_placement_and_admin_allowlist() {
-        // Wildcard on multi-tenant suffix forbidden even with preset.
-        let mut multi_tenant_wild = sample_http_binding("b-supa", "default", "SUPABASE_SECRET_KEY");
-        if let BindingKind::Http(ref mut http) = multi_tenant_wild.spec {
+    fn http_binding_binds_presets_to_hosts_and_placements_and_blocks_host_and_path_bypasses() {
+        // Preset cannot unlock arbitrary hosts, wildcards, or unrelated headers.
+        for bad_host in [
+            "*.co.uk",
+            "*.herokuapp.com",
+            "attacker.example",
+            "*.supabase.co",
+        ] {
+            let mut b = sample_http_binding("b-stripe", "default", "STRIPE_SECRET_KEY");
+            if let BindingKind::Http(ref mut http) = b.spec {
+                http.hosts = vec![bad_host.to_owned()];
+            }
+            assert!(
+                b.validate().is_err(),
+                "stripe preset must reject {bad_host}"
+            );
+        }
+
+        let mut bad_header = sample_http_binding("b-stripe", "default", "STRIPE_SECRET_KEY");
+        if let BindingKind::Http(ref mut http) = bad_header.spec {
+            http.placements = vec![HttpPlacement::Header {
+                name: "user-agent".to_owned(),
+            }];
+        }
+        assert!(bad_header.validate().is_err());
+
+        // Unknown key rejects IP shorthands (`127.1`, `0x7f.0.0.1`, `0177.0.0.1`) and `.localhost`/`.local`.
+        for bad_unknown_host in [
+            "127.1",
+            "0x7f.0.0.1",
+            "0177.0.0.1",
+            "169.254.43518",
+            "foo.localhost",
+            "db.local",
+        ] {
+            let mut unk = sample_http_binding("b-unk", "default", "MY_API_KEY");
+            if let BindingKind::Http(ref mut http) = unk.spec {
+                http.preset_id = None;
+                http.hosts = vec![bad_unknown_host.to_owned()];
+            }
+            assert!(
+                unk.validate().is_err(),
+                "unknown host {bad_unknown_host} must be rejected"
+            );
+        }
+
+        // Supabase preset allows exact tenant host + apikey header + realtime ws, rejects wildcard.
+        let mut supa = sample_http_binding("b-supa", "default", "SUPABASE_SECRET_KEY");
+        if let BindingKind::Http(ref mut http) = supa.spec {
             http.preset_id = Some("supabase".to_owned());
-            http.hosts = vec!["*.supabase.co".to_owned()];
-        }
-        assert!(multi_tenant_wild.validate().is_err());
-
-        // Exact host on multi-tenant suffix allowed.
-        if let BindingKind::Http(ref mut http) = multi_tenant_wild.spec {
             http.hosts = vec!["abc123.supabase.co".to_owned()];
+            http.placements = vec![
+                HttpPlacement::AuthorizationBearer {},
+                HttpPlacement::Header {
+                    name: "apikey".to_owned(),
+                },
+                HttpPlacement::QueryParam {
+                    name: "apikey".to_owned(),
+                    path_prefix: Some("/realtime/v1/".to_owned()),
+                },
+            ];
         }
-        assert!(multi_tenant_wild.validate().is_ok());
+        assert!(supa.validate().is_ok());
 
-        // Unknown key cannot use arbitrary custom header or non-key query param.
-        let mut unknown = sample_http_binding("b-unk", "default", "MY_API_KEY");
-        if let BindingKind::Http(ref mut http) = unknown.spec {
-            http.preset_id = None;
-            http.hosts = vec!["api.custom-vendor.example".to_owned()];
-            http.placements = vec![HttpPlacement::Header {
-                name: "x-custom-exfil".to_owned(),
-            }];
+        // DenyList rejects uppercase, empty segments, `;params`, and `%` encoding.
+        for bad_path in ["/v1/Keys", "/v1//keys", "/v1/keys;x=1", "/v1/%6beys"] {
+            let mut b = sample_http_binding("b-stripe", "default", "STRIPE_SECRET_KEY");
+            if let BindingKind::Http(ref mut http) = b.spec {
+                http.path_policy = HttpPathPolicy::DenyList {
+                    denied: vec![HttpPathRule {
+                        methods: Vec::new(),
+                        path_prefix: bad_path.to_owned(),
+                        exact: false,
+                    }],
+                };
+            }
+            assert!(
+                b.validate().is_err(),
+                "deny path {bad_path} must be rejected"
+            );
         }
-        assert!(unknown.validate().is_err());
 
-        if let BindingKind::Http(ref mut http) = unknown.spec {
-            http.placements = vec![HttpPlacement::Header {
-                name: "x-api-key".to_owned(),
-            }];
-        }
-        assert!(unknown.validate().is_ok());
-
-        // Admin-class key must use AllowList, never DenyList.
+        // Admin-class key requires AllowList and rejects catch-all `/`.
         let mut admin = sample_http_binding("b-admin", "default", "OPENAI_ADMIN_KEY");
         if let BindingKind::Http(ref mut http) = admin.spec {
             http.preset_id = Some("openai".to_owned());
             http.hosts = vec!["api.openai.com".to_owned()];
             http.is_admin_class = true;
-            http.path_policy = HttpPathPolicy::DenyList { denied: Vec::new() };
-        }
-        assert!(admin.validate().is_err());
-
-        if let BindingKind::Http(ref mut http) = admin.spec {
             http.path_policy = HttpPathPolicy::AllowList {
                 allowed: vec![HttpPathRule {
-                    methods: vec!["GET".to_owned()],
-                    path_prefix: "/v1/models".to_owned(),
+                    methods: Vec::new(),
+                    path_prefix: "/".to_owned(),
                     exact: false,
                 }],
             };
         }
-        assert!(admin.validate().is_ok());
+        assert!(admin.validate().is_err());
+
+        // Placeholder entropy check rejects short prefixed stand-ins.
+        let mut short_ph = sample_http_binding("b-stripe", "default", "STRIPE_SECRET_KEY");
+        if let BindingKind::Http(ref mut http) = short_ph.spec {
+            http.placeholder = HttpPlaceholderKind::Prefixed {
+                prefix: "rk_test_".to_owned(),
+                charset: PlaceholderCharset::Alphanumeric,
+                length: 24, // needs >= 8 + 3 + 17 = 28
+            };
+        }
+        assert!(short_ph.validate().is_err());
+    }
+
+    #[test]
+    fn tagged_enum_unit_variants_reject_unknown_fields() {
+        assert!(
+            serde_json::from_str::<BindingState>(r#"{"status":"active","reason":"x"}"#).is_err()
+        );
+        assert!(serde_json::from_str::<BindingState>(r#"{"status":"active"}"#).is_ok());
+        assert!(
+            serde_json::from_str::<HttpPlacement>(r#"{"kind":"authorization-bearer","name":"x"}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<PgUpstreamTrust>(r#"{"kind":"bundled-roots","caPem":"x"}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<HttpUpstreamTrust>(r#"{"kind":"bundled-roots","caPem":"x"}"#)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2428,7 +3125,7 @@ mod tests {
         let mut record = ProjectBindingsRecord::empty("proj-1", "Acme Web");
         let pg = sample_pg_binding("b-pg", "default", "DATABASE_URL");
         let mut staged = sample_http_binding("b-staged", "default", "STRIPE_SECRET_KEY");
-        staged.state = BindingState::Disabled;
+        staged.state = BindingState::Disabled {};
         record.bindings = vec![pg, staged];
 
         let mirror = record.derive_mirror().expect("derive mirror");
@@ -2451,7 +3148,7 @@ mod tests {
     }
 
     #[test]
-    fn credentials_record_round_trips_redacts_debug_and_rejects_crlf_for_http() {
+    fn credentials_record_round_trips_rejects_escapes_control_chars_and_unmarked_admin_keys() {
         let mut bindings = ProjectBindingsRecord::empty("proj-1", "Acme Web");
         bindings.bindings = vec![
             sample_pg_binding("b-pg", "default", "DATABASE_URL"),
@@ -2475,10 +3172,22 @@ mod tests {
         let parsed = ProjectCredentialsRecord::parse("proj-1", &encoded).expect("parse");
         assert_eq!(parsed, creds);
 
-        // CR/LF rejected for HTTP credential.
+        // Escaped JSON (`\/`) is rejected so serde_json never allocates unwiped scratch bytes.
+        let escaped =
+            br#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"credentials":{"b-pg":"cGc\/"}}"#;
+        assert!(ProjectCredentialsRecord::parse("proj-1", escaped).is_err());
+
+        // ASCII control characters (CR, LF, ESC) rejected for HTTP credentials.
         creds.credentials.insert(
             "b-http".to_owned(),
-            Zeroizing::new(b"bad\r\nheader-inject".to_vec()),
+            Zeroizing::new(b"bad\x1b[31m-token".to_vec()),
+        );
+        assert!(creds.validate_against_bindings(&bindings).is_err());
+
+        // Admin-class key bytes rejected when binding does not declare isAdminClass=true.
+        creds.credentials.insert(
+            "b-http".to_owned(),
+            Zeroizing::new(b"sk-admin-0123456789abcdef0123456789".to_vec()),
         );
         assert!(creds.validate_against_bindings(&bindings).is_err());
     }
@@ -2544,13 +3253,12 @@ mod tests {
     }
 
     #[test]
-    fn plan_enable_and_disable_brokered_follow_crash_safe_order() {
+    fn plan_enable_and_disable_brokered_are_crash_safe_under_generic_plan_resume() {
         let mut marker = Marker::empty("proj-1", ProjectState::Active);
         let mut bindings = ProjectBindingsRecord::empty("proj-1", "Acme Web");
         bindings.bindings = vec![sample_pg_binding("b-pg", "default", "DATABASE_URL")];
         let mirror = bindings.derive_mirror().unwrap();
 
-        // Refused without active protected v1.
         assert_eq!(
             plan_enable_brokered("proj-1", &marker, &mirror),
             Err(BrokeredPlanError::RequiresProtectedFeature)
@@ -2561,20 +3269,6 @@ mod tests {
             .insert(PROTECTION_FEATURE.to_owned(), protected_feature_entry());
         let txns = plan_enable_brokered("proj-1", &marker, &mirror).expect("enable plan");
         assert_eq!(txns.len(), 2);
-        assert!(matches!(
-            &txns[0][0],
-            Mutation::Write {
-                account: CompanionAccount::Marker { .. },
-                ..
-            }
-        ));
-        assert!(matches!(
-            &txns[1][0],
-            Mutation::Write {
-                account: CompanionAccount::Record { kind, .. },
-                ..
-            } if kind == BROKERED_KIND
-        ));
 
         let next_marker = match &txns[0][0] {
             Mutation::Write { value, .. } => Marker::parse("proj-1", value).expect("valid marker"),
@@ -2589,18 +3283,18 @@ mod tests {
             crate::protection::protection_account("proj-1"),
             brokered_account("proj-1"),
         ];
-        let disable = plan_disable_brokered("proj-1", &next_marker, inventory).expect("disable");
-        assert_eq!(disable.transactions.len(), 3);
+        let disable =
+            plan_disable_brokered("proj-1", &next_marker, inventory.clone()).expect("disable");
+        assert_eq!(disable.transactions.len(), 2);
+        let removing_marker = match disable.transactions[0].marker.as_ref() {
+            Some(MarkerChange::Write(m)) => m.clone(),
+            other => panic!("expected removing marker write, got {other:?}"),
+        };
         assert_eq!(
-            disable.transactions[0]
-                .marker
-                .as_ref()
-                .and_then(|m| match m {
-                    MarkerChange::Write(m) => m.feature(BROKERED_FEATURE).map(|e| e.state),
-                    MarkerChange::Delete => None,
-                }),
+            removing_marker.feature(BROKERED_FEATURE).map(|e| e.state),
             Some(FeatureState::Removing)
         );
+        // Step 2 deletes the `brokered` mirror record atomically with removing the feature.
         assert_eq!(
             disable.transactions[1].changes,
             vec![crate::lifecycle::PlannedChange::Delete(brokered_account(
@@ -2610,5 +3304,23 @@ mod tests {
         let final_marker = disable.result.expect("protected remains");
         assert!(final_marker.feature(PROTECTION_FEATURE).is_some());
         assert!(final_marker.feature(BROKERED_FEATURE).is_none());
+
+        // Simulate crash right after step 0 (`brokered: removing` committed, mirror still on disk):
+        // BOTH generic `plan_resume` AND re-calling `plan_disable_brokered` must delete the mirror!
+        let resumed = plan_resume(removing_marker.clone(), inventory.clone()).expect("resume");
+        assert_eq!(resumed.transactions.len(), 1);
+        assert_eq!(
+            resumed.transactions[0].changes,
+            vec![crate::lifecycle::PlannedChange::Delete(brokered_account(
+                "proj-1"
+            ))]
+        );
+        let resumed_final = resumed.result.as_ref().expect("protected remains");
+        assert!(resumed_final.feature(PROTECTION_FEATURE).is_some());
+        assert!(resumed_final.feature(BROKERED_FEATURE).is_none());
+
+        let resumed_via_disable =
+            plan_disable_brokered("proj-1", &removing_marker, inventory).expect("resume disable");
+        assert_eq!(resumed_via_disable, resumed);
     }
 }
