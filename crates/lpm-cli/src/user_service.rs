@@ -466,6 +466,7 @@ pub(crate) fn run_macos_bootout(command: &mut Command) -> Result<(), UserService
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::ffi::OsString;
 
     #[test]
