@@ -193,7 +193,8 @@ test("every Linux release build links with the swap the arm64 link needs", () =>
   assert.notEqual(swap, -1, "the build job must add swap before linking");
   assert.match(steps[swap], /\n        if: runner\.os == 'Linux'\n/);
   assert.match(steps[swap], /sudo swapon "\$swap"/);
-  assert.match(steps[swap], /if \[ "\$RUNNER_ARCH" = ARM64 \]; then\n\s+echo "::error::\$1"\n\s+exit 1/);
+  assert.ok(steps[swap].includes("PORTABLE_GLIBC: ${{ matrix.portable_glibc }}"));
+  assert.match(steps[swap], /if \[ "\$PORTABLE_GLIBC" = true \]; then\n\s+echo "::error::\$1"\n\s+exit 1/);
   for (const name of [
     "Build portable GNU Linux binary",
     "Build static musl binary",
@@ -205,7 +206,7 @@ test("every Linux release build links with the swap the arm64 link needs", () =>
   }
 });
 
-test("the swap step stops an arm64 build that can't have its swap and lets x64 build without it", {
+test("GNU Linux requires extra swap for linking and BOLT while musl can continue without it", {
   skip: process.platform === "win32" && "runs the swap step with bash",
 }, () => {
   const build = jobSource(read(".github/workflows/release.yml"), "build", "notarize-macos");
@@ -232,7 +233,7 @@ test("the swap step stops an arm64 build that can't have its swap and lets x64 b
     ].join("\n"),
   );
   stub("sudo", 'echo "sudo $*" >> "$LOG"\n[ "$1" = swapon ] && { shift; exec swapon "$@"; }\nexit 0');
-  const run = (arch, freeKb, { active = "no", swaponFails = "no" } = {}) => {
+  const run = (arch, freeKb, { active = "no", swaponFails = "no", portable = "true" } = {}) => {
     const log = path.join(directory, "log");
     fs.writeFileSync(log, "");
     const result = spawnSync("bash", [script], {
@@ -240,6 +241,7 @@ test("the swap step stops an arm64 build that can't have its swap and lets x64 b
       env: {
         PATH: `${bin}:/usr/bin:/bin`,
         RUNNER_ARCH: arch,
+        PORTABLE_GLIBC: portable,
         FREE_KB: freeKb,
         ACTIVE: active,
         SWAPON_FAILS: swaponFails,
@@ -260,24 +262,26 @@ test("the swap step stops an arm64 build that can't have its swap and lets x64 b
       assert.equal(added.status, 0, added.output);
       assert.match(added.log, /^sudo fallocate -l 12G \/lpm-release-swap$/m);
       assert.match(added.log, /^swapon \/lpm-release-swap$/m);
+
+      const lowSpace = run(arch, short);
+      assert.equal(lowSpace.status, 1, lowSpace.output);
+      assert.match(lowSpace.output, /::error::only 20 GB free on \//);
+      assert.doesNotMatch(lowSpace.log, /fallocate/);
+
+      const failed = run(arch, plenty, { swaponFails: "yes" });
+      assert.equal(failed.status, 1, failed.output);
+      assert.match(failed.output, /::error::couldn't add 12 GB of swap/);
+      assert.match(failed.log, /^sudo rm -f \/lpm-release-swap$/m);
     }
 
-    const armShort = run("ARM64", short);
-    assert.equal(armShort.status, 1, armShort.output);
-    assert.match(armShort.output, /::error::only 20 GB free on \//);
-    assert.doesNotMatch(armShort.log, /fallocate/);
-    const x64Short = run("X64", short);
-    assert.equal(x64Short.status, 0, x64Short.output);
-    assert.match(x64Short.output, /::warning::only 20 GB free on \/.*; building without extra swap/);
-    assert.doesNotMatch(x64Short.log, /fallocate/);
+    const muslShort = run("X64", short, { portable: "false" });
+    assert.equal(muslShort.status, 0, muslShort.output);
+    assert.match(muslShort.output, /::warning::only 20 GB free on \/.*; building without extra swap/);
+    assert.doesNotMatch(muslShort.log, /fallocate/);
 
-    const armFailed = run("ARM64", plenty, { swaponFails: "yes" });
-    assert.equal(armFailed.status, 1, armFailed.output);
-    assert.match(armFailed.output, /::error::couldn't add 12 GB of swap/);
-    assert.match(armFailed.log, /^sudo rm -f \/lpm-release-swap$/m);
-    const x64Failed = run("X64", plenty, { swaponFails: "yes" });
-    assert.equal(x64Failed.status, 0, x64Failed.output);
-    assert.match(x64Failed.output, /::warning::couldn't add 12 GB of swap.*; building without extra swap/);
+    const muslFailed = run("X64", plenty, { portable: "false", swaponFails: "yes" });
+    assert.equal(muslFailed.status, 0, muslFailed.output);
+    assert.match(muslFailed.output, /::warning::couldn't add 12 GB of swap.*; building without extra swap/);
 
     const unreadable = run("ARM64", "unknown");
     assert.equal(unreadable.status, 1, unreadable.output);
@@ -288,6 +292,99 @@ test("the swap step stops an arm64 build that can't have its swap and lets x64 b
     assert.equal(active.log, "", "an active swap file is left as it is");
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("CI and release check all dependency policies without building a Docker action", () => {
+  for (const [file, job] of [["ci", "lint"], ["release", "verify"]]) {
+    const source = new Map(jobsOf(read(`.github/workflows/${file}.yml`))).get(job);
+    assert.doesNotMatch(source, /EmbarkStudios\/cargo-deny-action/);
+    const steps = stepsOf(source);
+    const install = steps.findIndex((step) => step.includes("tool: cargo-deny@0.22.2\n"));
+    assert.ok(install >= 0, `${job} must pin cargo-deny`);
+    assert.match(steps[install], /uses: taiki-e\/install-action@[0-9a-f]{40}\b/);
+    assert.match(steps[install], /fallback: none/);
+    assert.match(
+      steps.slice(install + 1).join("\n"),
+      /^\s+run: cargo-deny --all-features check --hide-inclusion-graph advisories bans licenses$/m,
+    );
+  }
+});
+
+test("public container pulls in CI and release use a clean Docker client configuration", () => {
+  for (const file of ["ci", "release"]) {
+    const jobs = jobsOf(read(`.github/workflows/${file}.yml`));
+    const pulls = jobs.flatMap(([, job]) => stepsOf(job))
+      .filter((step) => /(?:^|[\s(])docker\s+[\w-]+|--train-docker-image\b/m.test(step));
+    assert.ok(pulls.length > 0);
+    for (const step of pulls) {
+      assert.ok(step.includes("DOCKER_CONFIG: ${{ runner.temp }}/docker-public\n"), step.split("\n")[0]);
+    }
+  }
+});
+
+test("Linux x64 runs BOLT separately as the runner user with memory left for GitHub Actions", () => {
+  const steps = stepsOf(new Map(jobsOf(read(".github/workflows/release.yml"))).get("build"));
+  const link = steps.findIndex((step) => step.startsWith("name: Build portable GNU Linux binary\n"));
+  const bolt = steps.findIndex((step) => step.includes("bash scripts/release/bolt-optimize.sh"));
+  const stage = steps.findIndex((step) => step.startsWith("name: Stage non-macOS binary\n"));
+  assert.ok(link >= 0 && link < bolt && bolt < stage);
+  assert.match(steps[bolt], /if: matrix\.portable_glibc == true/);
+  assert.match(steps[bolt], /if \[ "\$RUNNER_ARCH" = X64 \]; then/);
+  assert.match(steps[bolt], /sudo systemd-run --wait --pipe --collect/);
+  assert.ok(steps[bolt].includes('--uid="$(id -un)"'));
+  assert.ok(steps[bolt].includes("--property=MemoryMax=13G --property=MemorySwapMax=12G"));
+  assert.ok(steps[bolt].includes('mv -f "$BOLT_DIR/lpm-rs-bolt" "target/${MATRIX_TARGET}/release/lpm-rs"'));
+});
+
+test("the GNU Linux build limits only x64 and stages the optimized binary only on success", {
+  skip: process.platform === "win32" && "exercises the Linux workflow step with bash",
+}, () => {
+  const build = new Map(jobsOf(read(".github/workflows/release.yml"))).get("build");
+  const { script } = runScripts(build).find(({ script }) => script.includes("bash scripts/release/bolt-optimize.sh"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lpm-bolt-"));
+  const write = (name, body) => fs.writeFileSync(path.join(root, name), "#!/bin/bash\nset -eu\n" + body, { mode: 0o755 });
+  try {
+    fs.mkdirSync(path.join(root, "scripts/release"), { recursive: true });
+    write("rustc", 'if [ "$1" = --print ]; then echo /sysroot; else echo "host: triple"; fi');
+    write("sudo", [
+      'test "$1" = systemd-run',
+      'echo "$*" >> wrapped',
+      'while [ "$1" != env ]; do shift; done',
+      'exec env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$PWD" "$@"',
+    ].join("\n"));
+    write("scripts/release/bolt-optimize.sh", [
+      'if [ -f wrapped ]; then test -z "${RUNNER_TEMP:-}"; fi',
+      'test "$DOCKER_CONFIG" = /runner/temp/docker-public',
+      'test "$LLVM_BOLT" = llvm-bolt-20',
+      'test "$MERGE_FDATA" = merge-fdata-20',
+      'test "$LLVM_STRIP" = /sysroot/lib/rustlib/triple/bin/llvm-strip',
+      'test "$3" = --output',
+      'echo optimized > "$4"',
+      'exit "$(cat result)"',
+    ].join("\n"));
+    for (const arch of ["ARM64", "X64"]) {
+      const target = path.join(root, "target", arch, "release");
+      fs.mkdirSync(target, { recursive: true });
+      const binary = path.join(target, "lpm-rs");
+      fs.writeFileSync(binary, "input");
+      for (const code of [7, 0]) {
+        fs.writeFileSync(path.join(root, "result"), String(code));
+        const run = spawnSync("bash", ["-c", script], {
+          cwd: root,
+          encoding: "utf8",
+          env: { PATH: root + ":/usr/bin:/bin", RUNNER_TEMP: root, RUNNER_ARCH: arch,
+            DOCKER_CONFIG: "/runner/temp/docker-public", MATRIX_TARGET: arch, MATRIX_TRAIN_IMAGE: "node" },
+        });
+        assert.equal(run.status, code, run.stderr);
+        assert.equal(fs.readFileSync(binary, "utf8").trim(), code ? "input" : "optimized");
+      }
+      const wrapped = path.join(root, "wrapped");
+      if (arch === "ARM64") assert.ok(!fs.existsSync(wrapped));
+      else assert.equal(fs.readFileSync(wrapped, "utf8").match(/MemoryMax=13G/g)?.length, 2);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

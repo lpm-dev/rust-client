@@ -322,13 +322,14 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
-      - name: Cargo dependency policy
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
-          rust-version: ${{ env.RUST_TOOLCHAIN }}
-          command: check
-          arguments: --all-features
-          command-arguments: --hide-inclusion-graph advisories bans licenses
+          tool: cargo-deny@0.22.2
+          fallback: none
+
+      - name: Cargo dependency policy
+        run: cargo-deny --all-features check --hide-inclusion-graph advisories bans licenses
 
       # Security: fancy-regex backtracks, so a pattern it runs on untrusted input can
       # take exponential time; the `regex` crate guarantees linear-time matching.
@@ -540,20 +541,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The fat-LTO link of lpm-rs peaks at about 20 GB on arm64 Linux, whose
-      # runner has 16 GB of memory and 3 GB of swap, and at about 9 GB on x64.
-      # arm64 needs the extra swap, so it stops here when it can't have it,
-      # not in an out-of-memory kill 25 minutes into the build; x64 takes it as
-      # headroom when / has room to spare.
+      # Both the arm64 link and x64 BOLT instrumentation can exceed the
+      # runner's 16 GiB of RAM and 3 GiB of default swap.
       - name: Add swap for the release link
         if: runner.os == 'Linux'
+        env:
+          PORTABLE_GLIBC: ${{ matrix.portable_glibc }}
         run: |
           set -euo pipefail
           swap=/lpm-release-swap
           size_gb=12
           keep_free_gb=30
           refuse() {
-            if [ "$RUNNER_ARCH" = ARM64 ]; then
+            if [ "$PORTABLE_GLIBC" = true ]; then
               echo "::error::$1"
               exit 1
             fi
@@ -704,6 +704,7 @@ jobs:
       - name: Build portable GNU Linux binary
         if: matrix.portable_glibc == true
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
           MATRIX_TARGET: ${{ matrix.target }}
           MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
@@ -802,19 +803,42 @@ jobs:
                 --features portable-linux
             '
 
-          LLVM_BOLT=llvm-bolt-20 \
+      - name: Optimize GNU Linux binary with BOLT
+        if: matrix.portable_glibc == true
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
+        run: |
+          set -euo pipefail
+          BOLT_DIR=$(mktemp -d "$RUNNER_TEMP/bolt.XXXXXX")
+          trap 'rm -rf "$BOLT_DIR"' EXIT
+          SYSROOT="$(rustc --print sysroot)"
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          # BOLT runs on the host, outside the build container. Reserve RAM
+          # for the runner so it can keep reporting while BOLT uses swap.
+          launcher=(env)
+          if [ "$RUNNER_ARCH" = X64 ]; then
+            launcher=(sudo systemd-run --wait --pipe --collect
+              --uid="$(id -un)" --working-directory="$PWD"
+              --property=MemoryMax=13G --property=MemorySwapMax=12G env)
+          fi
+          "${launcher[@]}" DOCKER_CONFIG="$DOCKER_CONFIG" \
+            LLVM_BOLT=llvm-bolt-20 \
             MERGE_FDATA=merge-fdata-20 \
+            LLVM_STRIP="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-strip" \
             bash scripts/release/bolt-optimize.sh \
               --input "target/${MATRIX_TARGET}/release/lpm-rs" \
-              --output "$PGO_DIR/lpm-rs-bolt" \
-              --work-dir "$PGO_DIR/bolt-work" \
+              --output "$BOLT_DIR/lpm-rs-bolt" \
+              --work-dir "$BOLT_DIR/bolt-work" \
               --train-docker-image "${MATRIX_TRAIN_IMAGE}" \
               --skip-smoke
-          mv -f "$PGO_DIR/lpm-rs-bolt" "target/${MATRIX_TARGET}/release/lpm-rs"
+          mv -f "$BOLT_DIR/lpm-rs-bolt" "target/${MATRIX_TARGET}/release/lpm-rs"
 
       - name: Build static musl binary
         if: matrix.target == 'x86_64-unknown-linux-musl'
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_TARGET: ${{ matrix.target }}
           MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
         run: |
@@ -874,6 +898,7 @@ jobs:
       - name: Verify GNU Linux binary on glibc 2.28
         if: matrix.portable_glibc == true
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_BINARY: ${{ matrix.binary }}
           MATRIX_RUNTIME_IMAGE: ${{ matrix.runtime_image }}
           RELEASE_VERSION: ${{ needs.release-metadata.outputs.version }}
@@ -889,6 +914,7 @@ jobs:
       - name: Verify musl binary on Alpine
         if: matrix.target == 'x86_64-unknown-linux-musl'
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_BINARY: ${{ matrix.binary }}
           RELEASE_VERSION: ${{ needs.release-metadata.outputs.version }}
         run: |
@@ -924,6 +950,7 @@ jobs:
       - name: Build scheduled acceptance binary
         if: needs.release-metadata.outputs.channel == 'nightly' && matrix.target == 'x86_64-unknown-linux-gnu'
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
           MATRIX_TARGET: ${{ matrix.target }}
         run: |
@@ -1019,6 +1046,7 @@ jobs:
       - name: Execute release binary (Linux glibc)
         if: runner.os == 'Linux' && matrix.target != 'x86_64-unknown-linux-musl'
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_BINARY: ${{ matrix.binary }}
           MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
           RELEASE_VERSION: ${{ needs.release-metadata.outputs.version }}
@@ -1042,6 +1070,7 @@ jobs:
       - name: Smoke-test static musl binary (Linux)
         if: matrix.target == 'x86_64-unknown-linux-musl'
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_BINARY: ${{ matrix.binary }}
           MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
         run: |
@@ -1941,6 +1970,7 @@ jobs:
       - name: Install and execute exact npm tarballs on Alpine
         if: matrix.alpine == true
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_PLATFORM: ${{ matrix.platform }}
           PACKED_VERSION: ${{ needs.pack-npm-packages.outputs.version }}
         run: |
@@ -2240,6 +2270,7 @@ jobs:
       - name: Install exact release through install.sh
         if: matrix.platform == 'linux'
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           EXPECTED_BINARY: ${{ matrix.binary }}
           LPM_INSTALL_VERSION: ${{ needs.release-metadata.outputs.tag }}
           MATRIX_IMAGE: ${{ matrix.image }}
