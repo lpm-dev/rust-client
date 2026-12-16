@@ -419,17 +419,18 @@ fn cron_logs_handles_non_utf8_bytes_bulk_remove_requires_yes_and_next_preserves_
     std::fs::write(proj_c.path().join("package.json"), r#"{"name":"c"}"#).unwrap();
 
     // Add two jobs with the same name in different projects.
-    let (ok, added_a) = run_json(
-        lpm_home.path(),
-        proj_a.path(),
-        &["cron", "add", "dup", "@daily", "--", "echo", "a"],
-    );
+    #[cfg(unix)]
+    let add_a_args = ["cron", "add", "dup", "@daily", "--", "/bin/echo", "a"];
+    #[cfg(windows)]
+    let add_a_args = ["cron", "add", "dup", "@daily", "--", "cmd", "/C", "echo a"];
+    #[cfg(unix)]
+    let add_b_args = ["cron", "add", "dup", "@hourly", "--", "/bin/echo", "b"];
+    #[cfg(windows)]
+    let add_b_args = ["cron", "add", "dup", "@hourly", "--", "cmd", "/C", "echo b"];
+
+    let (ok, added_a) = run_json(lpm_home.path(), proj_a.path(), &add_a_args);
     assert!(ok, "add a failed: {added_a}");
-    let (ok, added_b) = run_json(
-        lpm_home.path(),
-        proj_b.path(),
-        &["cron", "add", "dup", "@hourly", "--", "echo", "b"],
-    );
+    let (ok, added_b) = run_json(lpm_home.path(), proj_b.path(), &add_b_args);
     assert!(ok, "add b failed: {added_b}");
 
     // From unrelated proj_c, `cron next dup` must preserve `cron.name_ambiguous`.
