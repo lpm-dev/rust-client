@@ -244,13 +244,14 @@ jobs:
       - name: Fuzz lockfile is current
         run: cargo metadata --locked --manifest-path fuzz/Cargo.toml --format-version=1 > /dev/null
 
-      - name: Cargo dependency policy
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
-          rust-version: ${{ env.RUST_TOOLCHAIN }}
-          command: check
-          arguments: --all-features
-          command-arguments: --hide-inclusion-graph advisories bans licenses
+          tool: cargo-deny@0.22.2
+          fallback: none
+
+      - name: Cargo dependency policy
+        run: cargo-deny --all-features check --hide-inclusion-graph advisories bans licenses
 
       # Security: fancy-regex backtracks, so a pattern it runs on untrusted input can
       # take exponential time; the `regex` crate guarantees linear-time matching.
@@ -380,6 +381,8 @@ jobs:
         run: cargo rustc --locked --target x86_64-unknown-linux-musl -p lpm-cli --bin lpm-rs -- -C link-arg=-static
 
       - name: Verify musl binary on Alpine
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
         run: |
           set -euo pipefail
           binary=target/x86_64-unknown-linux-musl/debug/lpm-rs
@@ -400,6 +403,8 @@ jobs:
             /work/$binary --version
 
       - name: Verify packed npm distribution on Alpine
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
         run: |
           binary=target/x86_64-unknown-linux-musl/debug/lpm-rs
           docker run --rm \

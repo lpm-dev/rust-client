@@ -295,6 +295,34 @@ test("GNU Linux requires extra swap for linking and BOLT while musl can continue
   }
 });
 
+test("CI and release check all dependency policies without building a Docker action", () => {
+  for (const [file, job] of [["ci", "lint"], ["release", "verify"]]) {
+    const source = new Map(jobsOf(read(`.github/workflows/${file}.yml`))).get(job);
+    assert.doesNotMatch(source, /EmbarkStudios\/cargo-deny-action/);
+    const steps = stepsOf(source);
+    const install = steps.findIndex((step) => step.includes("tool: cargo-deny@0.22.2\n"));
+    assert.ok(install >= 0, `${job} must pin cargo-deny`);
+    assert.match(steps[install], /uses: taiki-e\/install-action@[0-9a-f]{40}\b/);
+    assert.match(steps[install], /fallback: none/);
+    assert.match(
+      steps[install + 1],
+      /^        run: cargo-deny --all-features check --hide-inclusion-graph advisories bans licenses$/m,
+    );
+  }
+});
+
+test("public container pulls in CI and release use a clean Docker client configuration", () => {
+  for (const file of ["ci", "release"]) {
+    const jobs = jobsOf(read(`.github/workflows/${file}.yml`));
+    const pulls = jobs.flatMap(([, job]) => stepsOf(job))
+      .filter((step) => /docker run |--train-docker-image /.test(step));
+    assert.ok(pulls.length > 0);
+    for (const step of pulls) {
+      assert.ok(step.includes("DOCKER_CONFIG: ${{ runner.temp }}/docker-public\n"), step.split("\n")[0]);
+    }
+  }
+});
+
 test("Linux x64 runs BOLT separately as the runner user with memory left for GitHub Actions", () => {
   const steps = stepsOf(new Map(jobsOf(read(".github/workflows/release.yml"))).get("build"));
   const link = steps.findIndex((step) => step.startsWith("name: Build portable GNU Linux binary\n"));
@@ -327,6 +355,7 @@ test("the GNU Linux build limits only x64 and stages the optimized binary only o
     ].join("\n"));
     write("scripts/release/bolt-optimize.sh", [
       'if [ -f wrapped ]; then test -z "${RUNNER_TEMP:-}"; fi',
+      'test "$DOCKER_CONFIG" = /runner/temp/docker-public',
       'test "$LLVM_BOLT" = llvm-bolt-20',
       'test "$MERGE_FDATA" = merge-fdata-20',
       'test "$LLVM_STRIP" = /sysroot/lib/rustlib/triple/bin/llvm-strip',
@@ -345,7 +374,7 @@ test("the GNU Linux build limits only x64 and stages the optimized binary only o
           cwd: root,
           encoding: "utf8",
           env: { PATH: root + ":/usr/bin:/bin", RUNNER_TEMP: root, RUNNER_ARCH: arch,
-            MATRIX_TARGET: arch, MATRIX_TRAIN_IMAGE: "node" },
+            DOCKER_CONFIG: "/runner/temp/docker-public", MATRIX_TARGET: arch, MATRIX_TRAIN_IMAGE: "node" },
         });
         assert.equal(run.status, code, run.stderr);
         assert.equal(fs.readFileSync(binary, "utf8").trim(), code ? "input" : "optimized");

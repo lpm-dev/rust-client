@@ -322,13 +322,14 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
-      - name: Cargo dependency policy
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
-          rust-version: ${{ env.RUST_TOOLCHAIN }}
-          command: check
-          arguments: --all-features
-          command-arguments: --hide-inclusion-graph advisories bans licenses
+          tool: cargo-deny@0.22.2
+          fallback: none
+
+      - name: Cargo dependency policy
+        run: cargo-deny --all-features check --hide-inclusion-graph advisories bans licenses
 
       # Security: fancy-regex backtracks, so a pattern it runs on untrusted input can
       # take exponential time; the `regex` crate guarantees linear-time matching.
@@ -703,6 +704,7 @@ jobs:
       - name: Build portable GNU Linux binary
         if: matrix.portable_glibc == true
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
           MATRIX_TARGET: ${{ matrix.target }}
           MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
@@ -804,6 +806,7 @@ jobs:
       - name: Optimize GNU Linux binary with BOLT
         if: matrix.portable_glibc == true
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_TARGET: ${{ matrix.target }}
           MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
         run: |
@@ -820,7 +823,8 @@ jobs:
               --uid="$(id -un)" --working-directory="$PWD"
               --property=MemoryMax=13G --property=MemorySwapMax=12G env)
           fi
-          "${launcher[@]}" LLVM_BOLT=llvm-bolt-20 \
+          "${launcher[@]}" DOCKER_CONFIG="$DOCKER_CONFIG" \
+            LLVM_BOLT=llvm-bolt-20 \
             MERGE_FDATA=merge-fdata-20 \
             LLVM_STRIP="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-strip" \
             bash scripts/release/bolt-optimize.sh \
@@ -834,6 +838,7 @@ jobs:
       - name: Build static musl binary
         if: matrix.target == 'x86_64-unknown-linux-musl'
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_TARGET: ${{ matrix.target }}
           MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
         run: |
@@ -893,6 +898,7 @@ jobs:
       - name: Verify GNU Linux binary on glibc 2.28
         if: matrix.portable_glibc == true
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_BINARY: ${{ matrix.binary }}
           MATRIX_RUNTIME_IMAGE: ${{ matrix.runtime_image }}
           RELEASE_VERSION: ${{ needs.release-metadata.outputs.version }}
@@ -908,6 +914,7 @@ jobs:
       - name: Verify musl binary on Alpine
         if: matrix.target == 'x86_64-unknown-linux-musl'
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_BINARY: ${{ matrix.binary }}
           RELEASE_VERSION: ${{ needs.release-metadata.outputs.version }}
         run: |
@@ -943,6 +950,7 @@ jobs:
       - name: Build scheduled acceptance binary
         if: needs.release-metadata.outputs.channel == 'nightly' && matrix.target == 'x86_64-unknown-linux-gnu'
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_BUILD_IMAGE: ${{ matrix.build_image }}
           MATRIX_TARGET: ${{ matrix.target }}
         run: |
@@ -1038,6 +1046,7 @@ jobs:
       - name: Execute release binary (Linux glibc)
         if: runner.os == 'Linux' && matrix.target != 'x86_64-unknown-linux-musl'
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_BINARY: ${{ matrix.binary }}
           MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
           RELEASE_VERSION: ${{ needs.release-metadata.outputs.version }}
@@ -1061,6 +1070,7 @@ jobs:
       - name: Smoke-test static musl binary (Linux)
         if: matrix.target == 'x86_64-unknown-linux-musl'
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_BINARY: ${{ matrix.binary }}
           MATRIX_TRAIN_IMAGE: ${{ matrix.train_image }}
         run: |
@@ -1960,6 +1970,7 @@ jobs:
       - name: Install and execute exact npm tarballs on Alpine
         if: matrix.alpine == true
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           MATRIX_PLATFORM: ${{ matrix.platform }}
           PACKED_VERSION: ${{ needs.pack-npm-packages.outputs.version }}
         run: |
@@ -2259,6 +2270,7 @@ jobs:
       - name: Install exact release through install.sh
         if: matrix.platform == 'linux'
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           EXPECTED_BINARY: ${{ matrix.binary }}
           LPM_INSTALL_VERSION: ${{ needs.release-metadata.outputs.tag }}
           MATRIX_IMAGE: ${{ matrix.image }}
