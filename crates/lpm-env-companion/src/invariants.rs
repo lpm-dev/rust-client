@@ -13,7 +13,7 @@ use std::fmt;
 
 use crate::account::{CompanionAccount, is_in_companion_namespace};
 use crate::graph::{BROKERED, BROKERED_SENTINEL_KIND, PROTECTED};
-use crate::marker::{Marker, ProjectState};
+use crate::marker::{FeatureState, Marker, ProjectState};
 
 /// Whether `account` may exist next to `marker`: the marker itself always,
 /// a record whose kind a feature or the restore in progress lists, unless
@@ -207,6 +207,25 @@ pub fn check_transaction(
         {
             let reason =
                 "protected and brokered features must be updated directly, never staged or replaced via marker.restore"
+                    .to_owned();
+            return Err(if marker_change.is_some() {
+                Refusal::InvalidMarker(reason)
+            } else {
+                Refusal::InvalidLiveMarker {
+                    vault_id: vault_id.clone(),
+                    reason,
+                }
+            });
+        }
+        if let Some(marker) = &post_marker
+            && marker.features.contains_key(BROKERED.name)
+            && !matches!(
+                marker.features.get(PROTECTED.name),
+                Some(entry) if entry.state == FeatureState::Active
+            )
+        {
+            let reason =
+                "brokered feature requires protected to remain active in the feature marker"
                     .to_owned();
             return Err(if marker_change.is_some() {
                 Refusal::InvalidMarker(reason)

@@ -375,13 +375,29 @@ LPMEnvResult lpm_env_brokered_accounts(const uint8_t *input, size_t input_length
  * "brokered.cloud_sync_incompatible_with_brokered". */
 LPMEnvResult lpm_env_brokered_validate_bindings(const uint8_t *input, size_t input_length);
 /* Validate ProjectCredentialsRecord bytes against ProjectBindingsRecord bytes
- * (schema, project parity, missing/orphan bindings, HTTP control-char and
- * admin-class key policy). Decoded secret bytes are wiped before return and
- * never echoed in output or error messages.
- * Input {vaultId, bindings: bytes, credentials: bytes}.
- * Output {abiVersion, credentialCount}.
+ * (schema, project parity, missing/orphan bindings, HTTP control-char,
+ * whitespace, and admin-class key policy).
+ * Framed ("LPMF", version 1, same wire format as local history) so secret
+ * credential bytes never enter JSON or base64 in the caller:
+ *   Field 0 JSON: {vaultId, bindings: blobIndex, credentials: blobIndex}.
+ *   Blobs: raw ProjectBindingsRecord UTF-8 JSON bytes and canonical unescaped
+ *   ProjectCredentialsRecord UTF-8 JSON bytes (no `\` escapes).
+ * Output on status 0 is an "LPMF" frame with field 0 {abiVersion,
+ * credentialCount}; errors return UTF-8 JSON {abiVersion, code, message?}.
  * Refusal codes: "brokered.invalid_bindings", "brokered.invalid_credentials". */
 LPMEnvResult lpm_env_brokered_validate_credentials(const uint8_t *input, size_t input_length);
+/* Validate and canonically encode a ProjectCredentialsRecord from raw secret
+ * blobs so Rust remains the single authoritative serializer (no `\` escapes).
+ * Framed ("LPMF", version 1):
+ *   Field 0 JSON: {vaultId, generation, bindings: blobIndex,
+ *     entries: [{bindingId, secret: blobIndex}]}.
+ *   Blobs: raw ProjectBindingsRecord bytes and each entry's raw secret bytes.
+ * Output on status 0 is an "LPMF" frame with field 0 {abiVersion,
+ * credentials: 1, credentialCount} and blob 1 holding canonical unescaped
+ * ProjectCredentialsRecord UTF-8 JSON bytes (wiped when lpm_env_release frees
+ * the result). Refusal codes: "brokered.invalid_bindings",
+ * "brokered.invalid_credentials". */
+LPMEnvResult lpm_env_brokered_encode_credentials(const uint8_t *input, size_t input_length);
 /* Plan crash-safe marker and brokered mirror transactions for enabling/updating
  * or disabling Level-3 brokered credentials on one project.
  * Input {action: "enable" | "disable", vaultId, marker: bytes, mirror?: bytes

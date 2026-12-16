@@ -2,11 +2,11 @@
 //! - broker-group Keychain account spelling and parsing;
 //! - PostgreSQL and HTTP bindings validation, canonical mirror derivation, and
 //!   values-item invariant enforcement;
-//! - broker credentials record validation against bindings;
+//! - framed broker credentials encoding and validation against bindings (secrets
+//!   travel strictly as binary frame blobs, never inside JSON);
 //! - crash-safe marker/mirror enable and disable transaction planning.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use base64::Engine as _;
@@ -14,20 +14,30 @@ use base64::engine::general_purpose::STANDARD;
 use lpm_common::stored_env::is_safe_vault_id;
 use lpm_env_companion::account::{CompanionAccount, is_in_companion_namespace};
 use lpm_env_companion::brokered::{
-    BrokerAccount, ProjectBindingsRecord, ProjectCredentialsRecord, ValuesItemInvariantError,
+    BROKER_CREDENTIALS_SCHEMA_VERSION, BrokerAccount, MAX_CREDENTIALS_PER_PROJECT,
+    ProjectBindingsRecord, ProjectCredentialsRecord, ValuesItemInvariantError,
     check_values_item_invariants, plan_disable_brokered, plan_enable_brokered,
 };
 use lpm_env_companion::lifecycle::{MarkerChange, Mutation, PlannedChange};
 use lpm_env_companion::marker::Marker;
 use lpm_env_companion::protection::{BrokeredMirror, ProtectionRecord};
-use serde::de::{DeserializeOwned, Error as _, Visitor};
+use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
+use crate::frame::{self, Domain, Object};
 use crate::{ABI_VERSION, LPMEnvResult, OUTPUT_LIMIT, failure, result};
 
 const INPUT_LIMIT: usize = 2 * 1024 * 1024;
 const REFUSED: u32 = 5;
+
+const BROKERED_FRAME_DOMAIN: Domain = Domain {
+    invalid_input: "brokered.invalid_input",
+    serialization: "brokered.serialization",
+    panic: "env.engine_panic",
+    input_limit: INPUT_LIMIT,
+    input_blobs: 1 + MAX_CREDENTIALS_PER_PROJECT,
+};
 
 #[derive(Clone)]
 struct Bytes(Vec<u8>);
@@ -48,39 +58,6 @@ impl Serialize for Bytes {
     }
 }
 
-/// Base64-encoded secret bytes decoded zero-copy from the input slice directly
-/// into a `Zeroizing<Vec<u8>>` without creating an unzeroized intermediate `String`.
-struct SecretBytes(Zeroizing<Vec<u8>>);
-
-impl<'de> Deserialize<'de> for SecretBytes {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SecretBytesVisitor;
-
-        impl<'de> Visitor<'de> for SecretBytesVisitor {
-            type Value = SecretBytes;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an unescaped standard base64 string")
-            }
-
-            fn visit_borrowed_str<E: serde::de::Error>(
-                self,
-                encoded: &'de str,
-            ) -> Result<Self::Value, E> {
-                let mut decoded = Zeroizing::new(Vec::with_capacity(base64::decoded_len_estimate(
-                    encoded.len(),
-                )));
-                STANDARD
-                    .decode_vec(encoded.as_bytes(), &mut decoded)
-                    .map_err(|_| E::custom("invalid base64"))?;
-                Ok(SecretBytes(decoded))
-            }
-        }
-
-        deserializer.deserialize_str(SecretBytesVisitor)
-    }
-}
-
 /// # Safety
 /// A non-null pointer must reference readable bytes for its length during the call.
 unsafe fn respond<T: DeserializeOwned>(
@@ -93,25 +70,6 @@ unsafe fn respond<T: DeserializeOwned>(
     }
     // SAFETY: The caller supplies a live readable range bounded by INPUT_LIMIT.
     let bytes = unsafe { std::slice::from_raw_parts(input, length) };
-    catch_unwind(AssertUnwindSafe(|| match serde_json::from_slice(bytes) {
-        Ok(request) => handle(request),
-        Err(_) => failure(2, "brokered.invalid_input"),
-    }))
-    .unwrap_or_else(|_| failure(3, "env.engine_panic"))
-}
-
-/// # Safety
-/// A non-null pointer must reference readable bytes for its length during the call.
-unsafe fn respond_borrowed<'a, T: Deserialize<'a>>(
-    input: *const u8,
-    length: usize,
-    handle: impl FnOnce(T) -> LPMEnvResult,
-) -> LPMEnvResult {
-    if input.is_null() || length == 0 || length > INPUT_LIMIT {
-        return failure(2, "brokered.invalid_input");
-    }
-    // SAFETY: The caller supplies a live readable range bounded by INPUT_LIMIT.
-    let bytes: &'a [u8] = unsafe { std::slice::from_raw_parts(input, length) };
     catch_unwind(AssertUnwindSafe(|| match serde_json::from_slice(bytes) {
         Ok(request) => handle(request),
         Err(_) => failure(2, "brokered.invalid_input"),
@@ -145,6 +103,13 @@ fn refusal(code: &'static str, message: String) -> LPMEnvResult {
         Ok(bytes) => result(REFUSED, bytes, None),
         Err(_) => failure(4, "env.output_budget"),
     }
+}
+
+fn frame_blob<'a>(blobs: &[&'a [u8]], index: usize) -> Option<&'a [u8]> {
+    index
+        .checked_sub(1)
+        .and_then(|slot| blobs.get(slot))
+        .copied()
 }
 
 const fn invariant_refusal_code(err: &ValuesItemInvariantError) -> &'static str {
@@ -374,8 +339,11 @@ pub unsafe extern "C" fn lpm_env_brokered_validate_bindings(
 
 /// Validates a project's broker credentials record against its bindings record.
 ///
-/// The decoded secret bytes live in `Zeroizing<Vec<u8>>` and are never echoed
-/// in the output or in any refusal message.
+/// Takes an `LPMF` binary frame so credential bytes never pass through JSON or
+/// base64 in the caller: field 0 is JSON `{vaultId, bindings, credentials}`
+/// naming the 1-based blob indexes for the raw bindings and credentials records.
+/// Returns an `LPMF` frame carrying `{abiVersion, credentialCount}` on status 0,
+/// or JSON `{abiVersion, code, message}` on status 2/5.
 ///
 /// # Safety
 /// The pointer must reference readable bytes for its length during the call.
@@ -388,39 +356,162 @@ pub unsafe extern "C" fn lpm_env_brokered_validate_credentials(
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Request {
         vault_id: String,
-        bindings: Bytes,
-        credentials: SecretBytes,
+        bindings: usize,
+        credentials: usize,
     }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Output {
-        abi_version: u32,
         credential_count: usize,
     }
     // SAFETY: Forwarded from this function's contract.
     unsafe {
-        respond_borrowed(input, length, |request: Request| {
-            if !is_safe_vault_id(&request.vault_id) {
-                return failure(2, "brokered.invalid_input");
-            }
-            let bindings =
-                match ProjectBindingsRecord::parse(&request.vault_id, &request.bindings.0) {
-                    Ok(record) => record,
-                    Err(err) => return refusal("brokered.invalid_bindings", err.to_string()),
+        frame::respond(
+            &BROKERED_FRAME_DOMAIN,
+            input,
+            length,
+            |Object(request): Object<Request>, blobs| {
+                if !is_safe_vault_id(&request.vault_id) {
+                    return failure(2, "brokered.invalid_input");
+                }
+                let Some(bindings_bytes) = frame_blob(blobs, request.bindings) else {
+                    return failure(2, "brokered.invalid_input");
                 };
-            let credentials =
-                match ProjectCredentialsRecord::parse(&request.vault_id, &request.credentials.0) {
-                    Ok(record) => record,
-                    Err(err) => return refusal("brokered.invalid_credentials", err.to_string()),
+                let Some(credentials_bytes) = frame_blob(blobs, request.credentials) else {
+                    return failure(2, "brokered.invalid_input");
                 };
-            if let Err(err) = credentials.validate_against_bindings(&bindings) {
-                return refusal("brokered.invalid_credentials", err.to_string());
-            }
-            json(&Output {
-                abi_version: ABI_VERSION,
-                credential_count: credentials.credentials.len(),
-            })
-        })
+                let bindings = match ProjectBindingsRecord::parse(&request.vault_id, bindings_bytes)
+                {
+                    Ok(record) => record,
+                    Err(err) => {
+                        return frame::refused("brokered.invalid_bindings", Some(err.to_string()));
+                    }
+                };
+                let credentials =
+                    match ProjectCredentialsRecord::parse(&request.vault_id, credentials_bytes) {
+                        Ok(record) => record,
+                        Err(err) => {
+                            return frame::refused(
+                                "brokered.invalid_credentials",
+                                Some(err.to_string()),
+                            );
+                        }
+                    };
+                if let Err(err) = credentials.validate_against_bindings_validated(&bindings) {
+                    return frame::refused("brokered.invalid_credentials", Some(err.to_string()));
+                }
+                let out = frame::Output::new(BROKERED_FRAME_DOMAIN.serialization);
+                out.finish(&Output {
+                    credential_count: credentials.credentials.len(),
+                })
+            },
+        )
+    }
+}
+
+/// Validates and canonically encodes a `ProjectCredentialsRecord` from raw
+/// secret blobs so callers never hand-serialize credentials JSON.
+///
+/// Takes an `LPMF` binary frame: field 0 is JSON `{vaultId, generation,
+/// bindings, entries: [{bindingId, secret}]}`, where `bindings` and each
+/// `secret` are 1-based blob indexes. Returns an `LPMF` frame with field 0
+/// `{abiVersion, credentials: 1, credentialCount}` and blob 1 holding the
+/// canonical unescaped JSON bytes (wiped when `lpm_env_release` frees it).
+///
+/// # Safety
+/// The pointer must reference readable bytes for its length during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpm_env_brokered_encode_credentials(
+    input: *const u8,
+    length: usize,
+) -> LPMEnvResult {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Entry {
+        binding_id: String,
+        secret: usize,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Request {
+        vault_id: String,
+        generation: u64,
+        bindings: usize,
+        #[serde(default)]
+        entries: Vec<Entry>,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Output {
+        credentials: usize,
+        credential_count: usize,
+    }
+    // SAFETY: Forwarded from this function's contract.
+    unsafe {
+        frame::respond(
+            &BROKERED_FRAME_DOMAIN,
+            input,
+            length,
+            |Object(request): Object<Request>, blobs| {
+                if !is_safe_vault_id(&request.vault_id)
+                    || request.entries.len() > MAX_CREDENTIALS_PER_PROJECT
+                {
+                    return failure(2, "brokered.invalid_input");
+                }
+                let Some(bindings_bytes) = frame_blob(blobs, request.bindings) else {
+                    return failure(2, "brokered.invalid_input");
+                };
+                let bindings = match ProjectBindingsRecord::parse(&request.vault_id, bindings_bytes)
+                {
+                    Ok(record) => record,
+                    Err(err) => {
+                        return frame::refused("brokered.invalid_bindings", Some(err.to_string()));
+                    }
+                };
+                let mut credentials_map = BTreeMap::new();
+                for entry in request.entries {
+                    let Some(secret_bytes) = frame_blob(blobs, entry.secret) else {
+                        return failure(2, "brokered.invalid_input");
+                    };
+                    if credentials_map.contains_key(&entry.binding_id) {
+                        return frame::refused(
+                            "brokered.invalid_credentials",
+                            Some(
+                                "broker credentials record lists a duplicate binding id".to_owned(),
+                            ),
+                        );
+                    }
+                    credentials_map.insert(entry.binding_id, Zeroizing::new(secret_bytes.to_vec()));
+                }
+                let record = ProjectCredentialsRecord {
+                    schema_version: BROKER_CREDENTIALS_SCHEMA_VERSION,
+                    vault_id: request.vault_id,
+                    generation: request.generation,
+                    credentials: credentials_map,
+                };
+                if let Err(err) = record.validate() {
+                    return frame::refused("brokered.invalid_credentials", Some(err.to_string()));
+                }
+                if let Err(err) = record.validate_against_bindings_validated(&bindings) {
+                    return frame::refused("brokered.invalid_credentials", Some(err.to_string()));
+                }
+                let mut encoded = match record.encode() {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        return frame::refused(
+                            "brokered.invalid_credentials",
+                            Some(err.to_string()),
+                        );
+                    }
+                };
+                let mut out = frame::Output::new(BROKERED_FRAME_DOMAIN.serialization);
+                let blob_index = out.blob(std::mem::take(&mut *encoded));
+                out.finish(&Output {
+                    credentials: blob_index,
+                    credential_count: record.credentials.len(),
+                })
+            },
+        )
     }
 }
 
@@ -614,6 +705,48 @@ mod tests {
         (status, parsed)
     }
 
+    fn encode_frame(request: &serde_json::Value, blobs: &[&[u8]]) -> Vec<u8> {
+        let req_bytes = serde_json::to_vec(request).expect("encode json");
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&frame::FRAME_MAGIC);
+        frame.push(frame::FRAME_VERSION);
+        frame.extend_from_slice(&((1 + blobs.len()) as u32).to_be_bytes());
+        frame.extend_from_slice(&(req_bytes.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&req_bytes);
+        for blob in blobs {
+            frame.extend_from_slice(&(blob.len() as u32).to_be_bytes());
+            frame.extend_from_slice(blob);
+        }
+        frame
+    }
+
+    fn call_framed(
+        func: unsafe extern "C" fn(*const u8, usize) -> LPMEnvResult,
+        request: &serde_json::Value,
+        blobs: &[&[u8]],
+    ) -> (u32, serde_json::Value, Vec<Vec<u8>>) {
+        let input = encode_frame(request, blobs);
+        // SAFETY: `input` is a valid live slice for the duration of the FFI call.
+        let res = unsafe { func(input.as_ptr(), input.len()) };
+        let status = res.status;
+        // SAFETY: `res.data` is valid for `res.length` bytes until `lpm_env_release`.
+        let out_slice = unsafe { std::slice::from_raw_parts(res.data, res.length) };
+        let (parsed, out_blobs) = if status == 0 {
+            let decoded = frame::decode_frame(out_slice, 16).expect("valid output frame");
+            let json_val: serde_json::Value =
+                serde_json::from_slice(decoded.request).expect("valid frame json");
+            let copied: Vec<Vec<u8>> = decoded.blobs.iter().map(|b| b.to_vec()).collect();
+            (json_val, copied)
+        } else {
+            let json_val: serde_json::Value =
+                serde_json::from_slice(out_slice).expect("valid error json");
+            (json_val, Vec::new())
+        };
+        // SAFETY: `res` was returned by `func` and is released exactly once.
+        unsafe { lpm_env_release(res) };
+        (status, parsed, out_blobs)
+    }
+
     fn stripe_bindings_record() -> ProjectBindingsRecord {
         let mut record = ProjectBindingsRecord::empty("proj-1", "Acme");
         record.bindings.push(BindingRecord {
@@ -629,7 +762,10 @@ mod tests {
             policy: BindingPolicy::default_for_production(),
             spec: BindingKind::Http(Box::new(HttpBinding {
                 hosts: vec!["api.stripe.com".to_owned()],
-                placements: vec![HttpPlacement::AuthorizationBearer {}],
+                placements: vec![
+                    HttpPlacement::AuthorizationBearer {},
+                    HttpPlacement::BasicUsername {},
+                ],
                 path_policy: HttpPathPolicy::DenyList { denied: Vec::new() },
                 preset_id: Some("stripe".to_owned()),
                 placeholder: HttpPlaceholderKind::Prefixed {
@@ -761,42 +897,57 @@ mod tests {
     }
 
     #[test]
-    fn brokered_validate_credentials_ffi_checks_parity_and_admin_class_policy() {
+    fn brokered_framed_encode_and_validate_credentials_handle_slash_heavy_secrets_and_admin_keys() {
         let bindings = stripe_bindings_record();
-        let bindings_b64 = STANDARD.encode(bindings.encode().expect("encode bindings"));
+        let bindings_bytes = bindings.encode().expect("encode bindings");
 
-        let mut creds = ProjectCredentialsRecord::empty("proj-1");
-        creds.credentials.insert(
-            "b-stripe".to_owned(),
-            Zeroizing::new(b"rk_live_example_valid_credential".to_vec()),
-        );
-        let creds_b64 = STANDARD.encode(creds.encode().expect("encode creds").as_slice());
-
-        let (status, out) = call(
-            lpm_env_brokered_validate_credentials,
+        // Secret whose standard base64 contains many `/` characters (`?` -> 0x3f -> `/`).
+        let slash_heavy_secret = b"???/???/rk_live_example_valid_credential_???";
+        let (status, enc_out, enc_blobs) = call_framed(
+            lpm_env_brokered_encode_credentials,
             &serde_json::json!({
                 "vaultId": "proj-1",
-                "bindings": bindings_b64,
-                "credentials": creds_b64
+                "generation": 1,
+                "bindings": 1,
+                "entries": [{"bindingId": "b-stripe", "secret": 2}]
             }),
+            &[&bindings_bytes, slash_heavy_secret],
         );
         assert_eq!(status, 0);
-        assert_eq!(out["credentialCount"], 1);
-
-        // Admin-class key on non-admin binding is refused and never echoes secret material.
-        let mut admin_creds = ProjectCredentialsRecord::empty("proj-1");
-        admin_creds.credentials.insert(
-            "b-stripe".to_owned(),
-            Zeroizing::new(b"sk-admin-secret-value-never-echo".to_vec()),
+        assert_eq!(enc_out["credentialCount"], 1);
+        assert_eq!(enc_out["credentials"], 1);
+        assert_eq!(enc_blobs.len(), 1);
+        let encoded_creds = &enc_blobs[0];
+        assert!(
+            encoded_creds.contains(&b'/') && !encoded_creds.contains(&b'\\'),
+            "encoded credentials must carry unescaped base64 slashes"
         );
-        let admin_b64 = STANDARD.encode(admin_creds.encode().expect("encode").as_slice());
-        let (status, err) = call(
+
+        // Validate the encoded credentials blob through the framed validator.
+        let (status, val_out, _) = call_framed(
             lpm_env_brokered_validate_credentials,
             &serde_json::json!({
                 "vaultId": "proj-1",
-                "bindings": bindings_b64,
-                "credentials": admin_b64
+                "bindings": 1,
+                "credentials": 2
             }),
+            &[&bindings_bytes, encoded_creds],
+        );
+        assert_eq!(status, 0);
+        assert_eq!(val_out["credentialCount"], 1);
+
+        // Admin-class key on non-admin binding is refused in both encode and validate
+        // and never echoes secret material.
+        let admin_secret = b"sk-admin-secret-value-never-echo";
+        let (status, err, _) = call_framed(
+            lpm_env_brokered_encode_credentials,
+            &serde_json::json!({
+                "vaultId": "proj-1",
+                "generation": 1,
+                "bindings": 1,
+                "entries": [{"bindingId": "b-stripe", "secret": 2}]
+            }),
+            &[&bindings_bytes, admin_secret],
         );
         assert_eq!(status, REFUSED);
         assert_eq!(err["code"], "brokered.invalid_credentials");

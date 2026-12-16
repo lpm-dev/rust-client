@@ -1571,6 +1571,26 @@ fn keychain_brokered_mirror_read_respects_protected_feature_and_fails_closed_on_
         "active brokered feature with missing mirror must fail closed: {missing:?}"
     );
 
+    // Brokered feature without `protected` in the marker must fail closed.
+    let mut brokered_only_marker = crate::companion::marker::Marker::empty(
+        VAULT,
+        crate::companion::marker::ProjectState::Active,
+    );
+    brokered_only_marker.features.insert(
+        crate::companion::brokered::BROKERED_FEATURE.to_owned(),
+        crate::companion::brokered::brokered_feature_entry(),
+    );
+    let brokered_only = companion_gate::read_keychain_brokered(
+        &mut missing_mirror_storage,
+        Some(&brokered_only_marker),
+        VAULT,
+        None,
+    );
+    assert!(
+        matches!(brokered_only, crate::EffectiveBrokered::FailClosed { .. }),
+        "brokered marker without protected must fail closed: {brokered_only:?}"
+    );
+
     let corrupt =
         companion_gate::read_keychain_brokered(&mut storage, Some(&protected_marker), VAULT, None);
     assert!(matches!(

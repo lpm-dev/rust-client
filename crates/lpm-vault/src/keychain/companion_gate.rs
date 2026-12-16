@@ -547,6 +547,16 @@ fn read_keychain_protection_and_brokered(
     values_access: Option<ClaimedAccess>,
 ) -> Result<(crate::EffectiveProtection, crate::EffectiveBrokered), String> {
     if !crate::companion::protection::is_protected_marker(gate.marker()) {
+        if crate::companion::brokered::is_brokered_marker(gate.marker()) {
+            let reason =
+                "brokered feature is present in the marker without active protection".to_owned();
+            return Ok((
+                crate::EffectiveProtection::FailClosed {
+                    reason: reason.clone(),
+                },
+                crate::EffectiveBrokered::FailClosed { reason },
+            ));
+        }
         let prot_account = record_account(
             crate::companion::protection::PROTECTION_KIND,
             vault_id,
@@ -586,6 +596,12 @@ fn read_keychain_effective_protection(
     values_access: Option<ClaimedAccess>,
 ) -> Result<crate::EffectiveProtection, String> {
     if !crate::companion::protection::is_protected_marker(gate.marker()) {
+        if crate::companion::brokered::is_brokered_marker(gate.marker()) {
+            return Ok(crate::EffectiveProtection::FailClosed {
+                reason: "brokered feature is present in the marker without active protection"
+                    .to_owned(),
+            });
+        }
         return match has_unlisted_protection_or_brokered(storage, vault_id) {
             Ok(false) => Ok(crate::EffectiveProtection::Unprotected),
             Ok(true) => Ok(crate::companion::protection::evaluate(
@@ -633,6 +649,12 @@ pub(super) fn read_keychain_brokered(
     values_access: Option<ClaimedAccess>,
 ) -> crate::EffectiveBrokered {
     let brokered_feature_present = crate::companion::brokered::is_brokered_marker(marker);
+    if brokered_feature_present && !crate::companion::protection::is_protected_marker(marker) {
+        return crate::EffectiveBrokered::FailClosed {
+            reason: "brokered feature is present in the marker without active protection"
+                .to_owned(),
+        };
+    }
     let brokered_account =
         record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
     if !marker_declares_brokered(marker) {

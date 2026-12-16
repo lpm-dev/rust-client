@@ -712,18 +712,22 @@ pub(crate) fn read_vault_file_env_unlocked(
         return Ok(None);
     };
     let json = decrypt_vault_content(directory, vault_id, &vaults, &name, &content)?;
+    if !default_fallback || env == lpm_env::DEFAULT_ENVIRONMENT {
+        return select_environment(&json, env, false);
+    }
+    let Some(gate) = file_gate.as_ref().filter(|gate| {
+        crate::companion::protection::is_protected_marker(gate.marker())
+            || crate::companion::brokered::is_brokered_marker(gate.marker())
+    }) else {
+        return select_environment(&json, env, true);
+    };
     let own = select_environment(&json, env, false)?;
-    if !default_fallback
-        || env == lpm_env::DEFAULT_ENVIRONMENT
-        || own.as_ref().is_some_and(|map| !map.is_empty())
-    {
+    if own.as_ref().is_some_and(|map| !map.is_empty()) {
         return Ok(own);
     }
-    if let Some(gate) = file_gate.as_ref() {
-        let brokered = companion::read_brokered_for_fallback_unlocked(directory, vault_id, gate)?;
-        if crate::env_has_own_brokered(&brokered, env) {
-            return Ok(own);
-        }
+    let brokered = companion::read_brokered_for_fallback_unlocked(directory, vault_id, gate)?;
+    if crate::env_has_own_brokered(&brokered, env) {
+        return Ok(own);
     }
     select_environment(&json, env, true)
 }

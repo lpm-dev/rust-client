@@ -706,6 +706,14 @@ fn remove_feature(
     name: &str,
     inventory: &mut Vec<CompanionAccount>,
 ) -> Result<Step, String> {
+    if name == crate::graph::PROTECTED.name
+        && marker.features.contains_key(crate::graph::BROKERED.name)
+    {
+        return Err(
+            "cannot remove protected while brokered feature is still present; disable brokered first"
+                .to_owned(),
+        );
+    }
     let entry = marker
         .features
         .get(name)

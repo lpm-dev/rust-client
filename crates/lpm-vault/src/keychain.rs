@@ -1917,36 +1917,50 @@ fn try_read_vault_env_unlocked_with_fallback(
         });
     };
 
-    // Fast path: parse `env` directly with zero extra Keychain reads. Only when
-    // `default_fallback` is requested AND `env != "default"` AND `env` has no
-    // non-empty raw values do we consult `brokered` (and only if the marker
-    // declares protection/brokering — zero added syscalls on unprotected projects).
+    // Fast path: unprotected projects and non-fallback / `default` reads parse
+    // the payload once with zero extra Keychain reads. Only when `default_fallback`
+    // is requested on a protected/brokered project for `env != "default"` and
+    // `env` has no non-empty raw values do we read `brokered`.
+    if !default_fallback || env == lpm_env::DEFAULT_ENVIRONMENT {
+        let own = crate::selected_environment::parse(&json, env)
+            .map(crate::selected_environment::SelectedVaultPayload::into_selected)
+            .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
+        return Ok(KeychainEnvRead {
+            present_in_keychain: true,
+            secrets: own,
+        });
+    }
+    if !is_protected_or_brokered {
+        let fallback = crate::selected_environment::parse_with_default_fallback(&json, env)
+            .map(crate::selected_environment::SelectedVaultPayload::into_selected)
+            .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
+        return Ok(KeychainEnvRead {
+            present_in_keychain: true,
+            secrets: fallback,
+        });
+    }
+
     let own = crate::selected_environment::parse(&json, env)
         .map(crate::selected_environment::SelectedVaultPayload::into_selected)
         .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
-    if !default_fallback
-        || env == lpm_env::DEFAULT_ENVIRONMENT
-        || own.as_ref().is_some_and(|map| !map.is_empty())
-    {
+    if own.as_ref().is_some_and(|map| !map.is_empty()) {
         return Ok(KeychainEnvRead {
             present_in_keychain: true,
             secrets: own,
         });
     }
 
-    if is_protected_or_brokered {
-        let brokered = companion_gate::read_keychain_brokered(
-            &mut KeychainProjectStorage,
-            gate.marker(),
-            vault_id,
-            Some(values_access),
-        );
-        if crate::env_has_own_brokered(&brokered, env) {
-            return Ok(KeychainEnvRead {
-                present_in_keychain: true,
-                secrets: own,
-            });
-        }
+    let brokered = companion_gate::read_keychain_brokered(
+        &mut KeychainProjectStorage,
+        gate.marker(),
+        vault_id,
+        Some(values_access),
+    );
+    if crate::env_has_own_brokered(&brokered, env) {
+        return Ok(KeychainEnvRead {
+            present_in_keychain: true,
+            secrets: own,
+        });
     }
 
     let fallback = crate::selected_environment::parse_with_default_fallback(&json, env)

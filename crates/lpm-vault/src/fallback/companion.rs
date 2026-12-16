@@ -1293,6 +1293,16 @@ fn evaluate_file_protection_and_brokered(
     gate: &ProjectGate,
 ) -> (crate::EffectiveProtection, crate::EffectiveBrokered) {
     if !crate::companion::protection::is_protected_marker(gate.marker()) {
+        if crate::companion::brokered::is_brokered_marker(gate.marker()) {
+            let reason =
+                "brokered feature is present in the marker without active protection".to_owned();
+            return (
+                crate::EffectiveProtection::FailClosed {
+                    reason: reason.clone(),
+                },
+                crate::EffectiveBrokered::FailClosed { reason },
+            );
+        }
         return match unlisted_protection_and_brokered(companion, vault_id) {
             Ok((false, false)) => (
                 crate::EffectiveProtection::Unprotected,
@@ -1333,6 +1343,12 @@ fn evaluate_file_protection(
     gate: &ProjectGate,
 ) -> crate::EffectiveProtection {
     if !crate::companion::protection::is_protected_marker(gate.marker()) {
+        if crate::companion::brokered::is_brokered_marker(gate.marker()) {
+            return crate::EffectiveProtection::FailClosed {
+                reason: "brokered feature is present in the marker without active protection"
+                    .to_owned(),
+            };
+        }
         // Check for an unlisted `protection` or `brokered` record in a single
         // folder open without listing or decrypting entries.
         return match unlisted_protection_and_brokered(companion, vault_id) {
@@ -1358,6 +1374,12 @@ pub(crate) fn read_brokered_unlocked(
 ) -> crate::EffectiveBrokered {
     let account = crate::companion::protection::brokered_account(vault_id);
     let brokered_feature_present = crate::companion::brokered::is_brokered_marker(marker);
+    if brokered_feature_present && !crate::companion::protection::is_protected_marker(marker) {
+        return crate::EffectiveBrokered::FailClosed {
+            reason: "brokered feature is present in the marker without active protection"
+                .to_owned(),
+        };
+    }
     let marker_declares_brokered = brokered_feature_present
         || marker.is_some_and(|marker| {
             marker

@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::Write as _;
 use std::net::IpAddr;
 
 use base64::Engine as _;
@@ -54,6 +53,8 @@ pub const MAX_BINDING_LIFETIME_SECS: u64 = 12 * 60 * 60;
 pub const MIN_BINDING_LIFETIME_SECS: u64 = 60;
 pub const MAX_BINDING_CONNECTIONS: u32 = 256;
 pub const MAX_SCRIPTS_PER_POLICY: usize = 64;
+const BROKER_PORT_BLOCK_START: u16 = 23_552;
+const BROKER_PORT_BLOCK_END: u16 = 23_615;
 
 const BINDINGS_ACCOUNT_PREFIX: &str = "bindings:";
 const CREDENTIALS_ACCOUNT_PREFIX: &str = "credentials:";
@@ -172,6 +173,7 @@ const FORBIDDEN_PG_KEPT_PARAMS: &[&str] = &[
 #[derive(Debug, Clone, Copy)]
 enum PresetPlacementAllow {
     AuthorizationBearer,
+    BasicUsername,
     BasicPassword,
     AuthorizationScheme(&'static str),
     Header(&'static str),
@@ -187,12 +189,14 @@ enum PresetPlacementAllow {
 #[derive(Debug, Clone, Copy)]
 struct HttpPresetPolicy {
     exact_hosts: &'static [&'static str],
-    /// Tenant-scoped suffixes where an exact subdomain `<tenant>.<suffix>` is
-    /// permitted (never a wildcard).
+    /// Tenant-scoped suffixes where a single-label subdomain `<tenant>.<suffix>`
+    /// is permitted (never multi-label, never a wildcard).
     tenant_exact_suffixes: &'static [&'static str],
     /// Vetted single-tenant domains where `*.<domain>` is permitted.
     wildcard_domains: &'static [&'static str],
     placements: &'static [PresetPlacementAllow],
+    /// Path prefixes that the preset must never allow credential injection on.
+    denied_paths: &'static [&'static str],
 }
 
 fn preset_policy(preset_id: &str) -> Option<HttpPresetPolicy> {
@@ -202,19 +206,22 @@ fn preset_policy(preset_id: &str) -> Option<HttpPresetPolicy> {
             exact_hosts: &["api.stripe.com", "files.stripe.com", "uploads.stripe.com"],
             tenant_exact_suffixes: &[],
             wildcard_domains: &[],
-            placements: &[P::AuthorizationBearer, P::BasicPassword],
+            placements: &[P::AuthorizationBearer, P::BasicUsername],
+            denied_paths: &[],
         },
         "openai" => HttpPresetPolicy {
             exact_hosts: &["api.openai.com"],
             tenant_exact_suffixes: &[],
             wildcard_domains: &[],
             placements: &[P::AuthorizationBearer],
+            denied_paths: &[],
         },
         "anthropic" => HttpPresetPolicy {
             exact_hosts: &["api.anthropic.com"],
             tenant_exact_suffixes: &[],
             wildcard_domains: &[],
             placements: &[P::Header("x-api-key"), P::AuthorizationBearer],
+            denied_paths: &[],
         },
         "supabase" => HttpPresetPolicy {
             exact_hosts: &[],
@@ -231,24 +238,28 @@ fn preset_policy(preset_id: &str) -> Option<HttpPresetPolicy> {
                     path_prefix: "/realtime/v1/",
                 },
             ],
+            denied_paths: &["/functions/v1"],
         },
         "github" => HttpPresetPolicy {
             exact_hosts: &["api.github.com", "uploads.github.com"],
             tenant_exact_suffixes: &[],
             wildcard_domains: &[],
             placements: &[P::AuthorizationBearer, P::AuthorizationScheme("token")],
+            denied_paths: &[],
         },
         "vercel" => HttpPresetPolicy {
             exact_hosts: &["api.vercel.com"],
             tenant_exact_suffixes: &[],
             wildcard_domains: &[],
             placements: &[P::AuthorizationBearer],
+            denied_paths: &[],
         },
         "cloudflare" => HttpPresetPolicy {
             exact_hosts: &["api.cloudflare.com"],
             tenant_exact_suffixes: &[],
             wildcard_domains: &[],
             placements: &[P::AuthorizationBearer, P::Header("x-auth-key")],
+            denied_paths: &[],
         },
         "twilio" => HttpPresetPolicy {
             exact_hosts: &[
@@ -260,18 +271,21 @@ fn preset_policy(preset_id: &str) -> Option<HttpPresetPolicy> {
             tenant_exact_suffixes: &[],
             wildcard_domains: &[],
             placements: &[P::BasicPassword],
+            denied_paths: &[],
         },
         "sendgrid" => HttpPresetPolicy {
             exact_hosts: &["api.sendgrid.com"],
             tenant_exact_suffixes: &[],
             wildcard_domains: &[],
             placements: &[P::AuthorizationBearer],
+            denied_paths: &[],
         },
         "resend" => HttpPresetPolicy {
             exact_hosts: &["api.resend.com"],
             tenant_exact_suffixes: &[],
             wildcard_domains: &[],
             placements: &[P::AuthorizationBearer],
+            denied_paths: &[],
         },
         "postmark" => HttpPresetPolicy {
             exact_hosts: &["api.postmarkapp.com"],
@@ -281,30 +295,35 @@ fn preset_policy(preset_id: &str) -> Option<HttpPresetPolicy> {
                 P::Header("x-postmark-server-token"),
                 P::Header("x-postmark-account-token"),
             ],
+            denied_paths: &[],
         },
         "mailgun" => HttpPresetPolicy {
             exact_hosts: &["api.mailgun.net", "api.eu.mailgun.net"],
             tenant_exact_suffixes: &[],
             wildcard_domains: &[],
             placements: &[P::BasicPassword],
+            denied_paths: &[],
         },
         "upstash" => HttpPresetPolicy {
             exact_hosts: &[],
             tenant_exact_suffixes: &["upstash.io"],
             wildcard_domains: &[],
             placements: &[P::AuthorizationBearer],
+            denied_paths: &[],
         },
         "turso" => HttpPresetPolicy {
             exact_hosts: &[],
             tenant_exact_suffixes: &["turso.io"],
             wildcard_domains: &[],
             placements: &[P::AuthorizationBearer],
+            denied_paths: &[],
         },
         "algolia" => HttpPresetPolicy {
             exact_hosts: &[],
             tenant_exact_suffixes: &["algolia.net", "algolianet.com"],
             wildcard_domains: &[],
             placements: &[P::Header("x-algolia-api-key")],
+            denied_paths: &[],
         },
         "sentry" => HttpPresetPolicy {
             exact_hosts: &["sentry.io", "us.sentry.io", "de.sentry.io"],
@@ -315,18 +334,21 @@ fn preset_policy(preset_id: &str) -> Option<HttpPresetPolicy> {
             ],
             wildcard_domains: &[],
             placements: &[P::AuthorizationBearer, P::Header("x-sentry-auth")],
+            denied_paths: &[],
         },
         "prisma-accelerate" => HttpPresetPolicy {
             exact_hosts: &["accelerate.prisma-data.net"],
             tenant_exact_suffixes: &[],
             wildcard_domains: &[],
             placements: &[P::AuthorizationBearer, P::Header("x-api-key")],
+            denied_paths: &[],
         },
         "clerk" => HttpPresetPolicy {
             exact_hosts: &["api.clerk.com"],
             tenant_exact_suffixes: &[],
             wildcard_domains: &[],
             placements: &[P::AuthorizationBearer],
+            denied_paths: &[],
         },
         _ => return None,
     })
@@ -554,33 +576,77 @@ fn validate_metadata_field(
 }
 
 fn validate_ca_pem(pem: &str) -> Result<(), InvalidBrokerRecord> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
     if pem.is_empty() || pem.len() > MAX_CA_PEM_BYTES || pem.contains('\0') {
         return Err(invalid(
             "custom CA PEM is empty, too large, or contains NUL",
         ));
     }
-    let Some(begin) = pem.find("-----BEGIN CERTIFICATE-----") else {
+    let mut rest = pem;
+    let mut blocks = 0usize;
+    let mut chunk = [0u8; 1024];
+    let mut decoded = [0u8; 768];
+    loop {
+        rest = rest.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+        if rest.is_empty() {
+            break;
+        }
+        let Some(after_begin) = rest.strip_prefix(BEGIN) else {
+            return Err(invalid("custom CA PEM may only contain CERTIFICATE blocks"));
+        };
+        let Some(end_idx) = after_begin.find(END) else {
+            return Err(invalid(
+                "custom CA PEM does not contain a closing certificate marker",
+            ));
+        };
+        let body = &after_begin[..end_idx];
+        let mut chunk_len = 0usize;
+        let mut total_b64 = 0usize;
+        let mut saw_padding = false;
+        for &byte in body.as_bytes() {
+            if byte.is_ascii_whitespace() {
+                continue;
+            }
+            if saw_padding && byte != b'=' {
+                return Err(invalid(
+                    "custom CA PEM does not contain valid base64 certificate bytes",
+                ));
+            }
+            if byte == b'=' {
+                saw_padding = true;
+            }
+            chunk[chunk_len] = byte;
+            chunk_len += 1;
+            total_b64 += 1;
+            if chunk_len == chunk.len() {
+                if STANDARD
+                    .decode_slice(&chunk[..chunk_len], &mut decoded)
+                    .is_err()
+                {
+                    return Err(invalid(
+                        "custom CA PEM does not contain valid base64 certificate bytes",
+                    ));
+                }
+                chunk_len = 0;
+            }
+        }
+        if total_b64 == 0
+            || (chunk_len > 0
+                && STANDARD
+                    .decode_slice(&chunk[..chunk_len], &mut decoded)
+                    .is_err())
+        {
+            return Err(invalid(
+                "custom CA PEM does not contain valid base64 certificate bytes",
+            ));
+        }
+        blocks += 1;
+        rest = &after_begin[end_idx + END.len()..];
+    }
+    if blocks == 0 {
         return Err(invalid(
             "custom CA PEM does not contain a certificate block",
-        ));
-    };
-    let rest = &pem[begin + "-----BEGIN CERTIFICATE-----".len()..];
-    let Some(end) = rest.find("-----END CERTIFICATE-----") else {
-        return Err(invalid(
-            "custom CA PEM does not contain a closing certificate marker",
-        ));
-    };
-    let body = &rest[..end];
-    let mut b64 = String::with_capacity(body.len());
-    for ch in body.chars() {
-        if ch.is_ascii_whitespace() {
-            continue;
-        }
-        b64.push(ch);
-    }
-    if b64.is_empty() || STANDARD.decode(b64.as_bytes()).is_err() {
-        return Err(invalid(
-            "custom CA PEM does not contain valid base64 certificate bytes",
         ));
     }
     Ok(())
@@ -886,6 +952,14 @@ impl PostgresqlBinding {
                 "PostgreSQL binding port must be between 1 and 65535",
             ));
         }
+        if self.unix_socket_path.is_none()
+            && is_loopback_host(&self.host)
+            && (BROKER_PORT_BLOCK_START..=BROKER_PORT_BLOCK_END).contains(&self.port)
+        {
+            return Err(invalid(
+                "PostgreSQL loopback binding port must not target the broker listener port block",
+            ));
+        }
         validate_metadata_field("database", &self.database, 128)?;
         validate_metadata_field("user", &self.user, 128)?;
 
@@ -894,12 +968,16 @@ impl PostgresqlBinding {
                 "PostgreSQL binding lists too many kept URL parameters",
             ));
         }
-        let mut seen_lower = BTreeSet::new();
-        for (k, v) in &self.kept_params {
+        for (idx, (k, v)) in self.kept_params.iter().enumerate() {
             if !is_valid_pg_kept_param_name(k) {
                 return Err(invalid("PostgreSQL binding kept parameter name is invalid"));
             }
-            if !seen_lower.insert(k.to_ascii_lowercase()) {
+            if self
+                .kept_params
+                .keys()
+                .take(idx)
+                .any(|prev| prev.eq_ignore_ascii_case(k))
+            {
                 return Err(invalid(
                     "PostgreSQL binding kept parameter names must not collide ignoring case",
                 ));
@@ -917,10 +995,10 @@ impl PostgresqlBinding {
         }
 
         if let Some(req_auth) = &self.require_auth {
-            validate_metadata_field("requireAuth", req_auth, 128)?;
+            validate_pg_require_auth(req_auth, self.upstream_auth)?;
         }
         if let Some(routing) = &self.routing_options {
-            validate_metadata_field("routingOptions", routing, 256)?;
+            validate_pg_routing_options(routing)?;
         }
         if let Some(major) = self.server_version_major
             && !(9..=99).contains(&major)
@@ -1009,13 +1087,9 @@ impl PostgresqlBinding {
             (PgUrlSyntax::DiscreteVars, Some(discrete)) => {
                 let mut seen = BTreeSet::new();
                 seen.insert(primary_key);
-                let keys = discrete.iter_keys();
-                if keys.is_empty() {
-                    return Err(invalid(
-                        "discrete-variable PostgreSQL binding must specify at least one companion key",
-                    ));
-                }
-                for key in keys {
+                let mut count = 0usize;
+                for key in discrete.iter_keys() {
+                    count += 1;
                     validate_brokered_key_name(key).map_err(|err| {
                         invalid(format!(
                             "PostgreSQL discrete companion key is invalid: {err}"
@@ -1026,6 +1100,11 @@ impl PostgresqlBinding {
                             "PostgreSQL discrete companion keys must be distinct from each other and the password key",
                         ));
                     }
+                }
+                if count == 0 {
+                    return Err(invalid(
+                        "discrete-variable PostgreSQL binding must specify at least one companion key",
+                    ));
                 }
             }
             (PgUrlSyntax::DiscreteVars, None) => {
@@ -1045,8 +1124,83 @@ impl PostgresqlBinding {
     }
 }
 
+fn validate_pg_require_auth(
+    require_auth: &str,
+    upstream_auth: PgUpstreamAuth,
+) -> Result<(), InvalidBrokerRecord> {
+    validate_metadata_field("requireAuth", require_auth, 128)?;
+    let chosen = match upstream_auth {
+        PgUpstreamAuth::ScramPlus | PgUpstreamAuth::Scram => "scram-sha-256",
+        PgUpstreamAuth::CleartextOverTls => "password",
+    };
+    let mut has_positive = false;
+    let mut chosen_allowed = false;
+    for raw_item in require_auth.split(',') {
+        if raw_item.is_empty() || raw_item.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(invalid(
+                "PostgreSQL requireAuth contains an empty or whitespace-padded method",
+            ));
+        }
+        let (negated, method) = match raw_item.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, raw_item),
+        };
+        let supported = matches!(method, "scram-sha-256" | "password");
+        if !supported {
+            return Err(invalid(format!(
+                "PostgreSQL requireAuth method {method:?} is unsupported by the broker"
+            )));
+        }
+        if negated {
+            if method == chosen {
+                return Err(invalid(
+                    "PostgreSQL requireAuth forbids the binding's configured upstreamAuth method",
+                ));
+            }
+        } else {
+            has_positive = true;
+            if method == chosen {
+                chosen_allowed = true;
+            }
+        }
+    }
+    if has_positive && !chosen_allowed {
+        return Err(invalid(
+            "PostgreSQL requireAuth does not permit the binding's configured upstreamAuth method",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_pg_routing_options(routing: &str) -> Result<(), InvalidBrokerRecord> {
+    validate_metadata_field("routingOptions", routing, 256)?;
+    let mut count = 0usize;
+    for token in routing.split_ascii_whitespace() {
+        count += 1;
+        let value = token
+            .strip_prefix("endpoint=")
+            .or_else(|| token.strip_prefix("reference="))
+            .ok_or_else(|| {
+                invalid(
+                    "PostgreSQL routingOptions may only contain endpoint=<id> or reference=<id> tokens",
+                )
+            })?;
+        if value.is_empty()
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(invalid("PostgreSQL routingOptions value is invalid"));
+        }
+    }
+    if count == 0 {
+        return Err(invalid("PostgreSQL routingOptions must not be blank"));
+    }
+    Ok(())
+}
+
 impl PgDiscreteKeys {
-    fn iter_keys(&self) -> Vec<&str> {
+    fn iter_keys(&self) -> impl Iterator<Item = &str> + '_ {
         [
             self.host_key.as_deref(),
             self.port_key.as_deref(),
@@ -1055,7 +1209,6 @@ impl PgDiscreteKeys {
         ]
         .into_iter()
         .flatten()
-        .collect()
     }
 }
 
@@ -1090,9 +1243,9 @@ fn domain_matches_suffix(domain: &str, suffix: &str) -> bool {
 }
 
 fn domain_is_strict_subdomain(domain: &str, suffix: &str) -> bool {
-    domain
-        .strip_suffix(suffix)
-        .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
+    domain.strip_suffix(suffix).is_some_and(|prefix| {
+        prefix.len() > 1 && prefix.ends_with('.') && !prefix[..prefix.len() - 1].contains('.')
+    })
 }
 
 fn validate_http_host(
@@ -1245,6 +1398,9 @@ pub enum HttpPlacement {
     Header {
         name: String,
     },
+    /// HTTP Basic authentication with the credential as the username and an
+    /// empty password (e.g., Stripe Basic auth).
+    BasicUsername {},
     BasicPassword {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
@@ -1308,6 +1464,7 @@ impl HttpPlacement {
                     )));
                 }
             }
+            Self::BasicUsername {} => {}
             Self::BasicPassword { username } => {
                 if let Some(user) = username
                     && (user.len() > 128 || user.bytes().any(|b| b.is_ascii_control() || b == b':'))
@@ -1367,6 +1524,7 @@ impl HttpPlacement {
         if let Some(policy) = preset {
             let allowed = policy.placements.iter().any(|rule| match (self, rule) {
                 (Self::AuthorizationBearer {}, PresetPlacementAllow::AuthorizationBearer) => true,
+                (Self::BasicUsername {}, PresetPlacementAllow::BasicUsername) => true,
                 (Self::BasicPassword { .. }, PresetPlacementAllow::BasicPassword) => true,
                 (
                     Self::AuthorizationScheme { scheme },
@@ -1443,8 +1601,26 @@ pub enum HttpPathPolicy {
     },
 }
 
+fn path_prefix_covers(prefix: &str, target: &str) -> bool {
+    let p = prefix.trim_end_matches('/');
+    let t = target.trim_end_matches('/');
+    if p.is_empty() {
+        return true;
+    }
+    if t.len() < p.len() {
+        return false;
+    }
+    let (head, tail) = t.split_at(p.len());
+    head.eq_ignore_ascii_case(p) && (tail.is_empty() || tail.starts_with('/'))
+}
+
 impl HttpPathPolicy {
-    fn validate(&self, is_admin_class: bool) -> Result<(), InvalidBrokerRecord> {
+    fn validate(
+        &self,
+        is_admin_class: bool,
+        preset: Option<HttpPresetPolicy>,
+    ) -> Result<(), InvalidBrokerRecord> {
+        let forbidden_paths = preset.map_or(&[][..], |policy| policy.denied_paths);
         match self {
             Self::DenyList { denied } => {
                 if is_admin_class {
@@ -1457,6 +1633,18 @@ impl HttpPathPolicy {
                 }
                 for rule in denied {
                     rule.validate(true)?;
+                }
+                for forbidden in forbidden_paths {
+                    let covered = denied.iter().any(|rule| {
+                        rule.methods.is_empty()
+                            && !rule.exact
+                            && path_prefix_covers(&rule.path_prefix, forbidden)
+                    });
+                    if !covered {
+                        return Err(invalid(format!(
+                            "selected preset requires denying path prefix {forbidden:?}"
+                        )));
+                    }
                 }
                 Ok(())
             }
@@ -1472,6 +1660,19 @@ impl HttpPathPolicy {
                         return Err(invalid(
                             "admin-class allow-list must not allow the catch-all '/' prefix",
                         ));
+                    }
+                    for forbidden in forbidden_paths {
+                        let touches_forbidden = if rule.exact {
+                            path_prefix_covers(forbidden, &rule.path_prefix)
+                        } else {
+                            path_prefix_covers(&rule.path_prefix, forbidden)
+                                || path_prefix_covers(forbidden, &rule.path_prefix)
+                        };
+                        if touches_forbidden {
+                            return Err(invalid(format!(
+                                "selected preset forbids allowing path prefix {forbidden:?}"
+                            )));
+                        }
                     }
                 }
                 Ok(())
@@ -1671,7 +1872,22 @@ impl HttpBinding {
             }
         }
 
-        self.path_policy.validate(self.is_admin_class)?;
+        if self.preset_id.as_deref() == Some("twilio") {
+            let scoped_api_key = self.placements.iter().all(|placement| {
+                matches!(
+                    placement,
+                    HttpPlacement::BasicPassword { username: Some(user) }
+                        if user.starts_with("SK") && user.len() > 2
+                )
+            });
+            if !scoped_api_key && !self.is_admin_class {
+                return Err(invalid(
+                    "Twilio Account Auth Tokens must set isAdminClass=true with an allow-list path policy (or pin Basic username to an SK... API Key SID)",
+                ));
+            }
+        }
+
+        self.path_policy.validate(self.is_admin_class, preset)?;
         self.placeholder.validate()?;
 
         if let HttpUpstreamTrust::CustomCa { ca_pem } = &self.upstream_trust {
@@ -2076,6 +2292,11 @@ pub fn validate_credential_bytes_for_binding(
                 "HTTP broker credentials must not contain ASCII control characters",
             ));
         }
+        if bytes[0].is_ascii_whitespace() || bytes[bytes.len() - 1].is_ascii_whitespace() {
+            return Err(invalid(
+                "HTTP broker credentials must not have leading or trailing whitespace",
+            ));
+        }
         if is_admin_class_credential_bytes(bytes) && !http.is_admin_class {
             return Err(invalid(
                 "admin-class API keys must set isAdminClass=true with an allow-list path policy",
@@ -2283,15 +2504,13 @@ impl ProjectCredentialsRecord {
             out.push(b'"');
             write_all(&mut out, binding_id.as_bytes());
             write_all(&mut out, br#"":""#);
-            {
-                let mut encoder = base64::write::EncoderWriter::new(&mut *out, &STANDARD);
-                encoder
-                    .write_all(secret.as_slice())
-                    .and_then(|()| encoder.finish().map(|_| ()))
-                    .map_err(|error| {
-                        invalid(format!("credential base64 encode failed: {error}"))
-                    })?;
-            }
+            let b64_len = secret.len().div_ceil(3) * 4;
+            let start = out.len();
+            out.resize(start + b64_len, 0);
+            let written = STANDARD
+                .encode_slice(secret.as_slice(), &mut out[start..])
+                .map_err(|error| invalid(format!("credential base64 encode failed: {error}")))?;
+            debug_assert_eq!(written, b64_len);
             out.push(b'"');
         }
         write_all(&mut out, b"}}");
@@ -2305,7 +2524,11 @@ impl ProjectCredentialsRecord {
                 "the broker credentials record schema version is unknown",
             ));
         }
-        if !is_safe_vault_id(&self.vault_id) || self.vault_id.contains('\\') {
+        if !is_safe_vault_id(&self.vault_id)
+            || self.vault_id.contains('\\')
+            || self.vault_id.contains('"')
+            || self.vault_id.bytes().any(|b| b.is_ascii_control())
+        {
             return Err(invalid(
                 "the broker credentials record env project ID is invalid",
             ));
@@ -2342,6 +2565,16 @@ impl ProjectCredentialsRecord {
     ) -> Result<(), InvalidBrokerRecord> {
         self.validate()?;
         bindings.validate()?;
+        self.validate_against_bindings_validated(bindings)
+    }
+
+    /// Cross-validates already-validated `self` and `bindings` without
+    /// re-running per-record validation (for callers that constructed both via
+    /// `parse()`). Assumes `bindings.bindings` has unique binding IDs.
+    pub fn validate_against_bindings_validated(
+        &self,
+        bindings: &ProjectBindingsRecord,
+    ) -> Result<(), InvalidBrokerRecord> {
         if self.vault_id != bindings.vault_id {
             return Err(invalid(
                 "credentials and bindings belong to different projects",
@@ -3036,7 +3269,8 @@ mod tests {
             );
         }
 
-        // Supabase preset allows exact tenant host + apikey header + realtime ws, rejects wildcard.
+        // Supabase preset requires denying /functions/v1, allows exact single-label tenant host +
+        // apikey header + realtime query param, and rejects multi-label subdomains or unguarded paths.
         let mut supa = sample_http_binding("b-supa", "default", "SUPABASE_SECRET_KEY");
         if let BindingKind::Http(ref mut http) = supa.spec {
             http.preset_id = Some("supabase".to_owned());
@@ -3051,8 +3285,25 @@ mod tests {
                     path_prefix: Some("/realtime/v1/".to_owned()),
                 },
             ];
+            http.path_policy = HttpPathPolicy::DenyList { denied: Vec::new() };
+        }
+        assert!(supa.validate().is_err());
+
+        if let BindingKind::Http(ref mut http) = supa.spec {
+            http.path_policy = HttpPathPolicy::DenyList {
+                denied: vec![HttpPathRule {
+                    methods: Vec::new(),
+                    path_prefix: "/functions/v1".to_owned(),
+                    exact: false,
+                }],
+            };
         }
         assert!(supa.validate().is_ok());
+
+        if let BindingKind::Http(ref mut http) = supa.spec {
+            http.hosts = vec!["db.abc123.supabase.co".to_owned()];
+        }
+        assert!(supa.validate().is_err());
 
         // DenyList rejects uppercase, empty segments, `;params`, and `%` encoding.
         for bad_path in ["/v1/Keys", "/v1//keys", "/v1/keys;x=1", "/v1/%6beys"] {
@@ -3320,7 +3571,125 @@ mod tests {
         assert!(resumed_final.feature(BROKERED_FEATURE).is_none());
 
         let resumed_via_disable =
-            plan_disable_brokered("proj-1", &removing_marker, inventory).expect("resume disable");
+            plan_disable_brokered("proj-1", &removing_marker, inventory.clone())
+                .expect("resume disable");
         assert_eq!(resumed_via_disable, resumed);
+
+        // Generic feature removal and check_transaction refuse removing `protected` while
+        // `brokered` is still present.
+        assert!(
+            crate::lifecycle::plan_feature_removal(
+                &next_marker,
+                PROTECTION_FEATURE,
+                inventory.clone()
+            )
+            .is_err()
+        );
+        let mut brokered_only = Marker::empty("proj-1", ProjectState::Active);
+        brokered_only
+            .features
+            .insert(BROKERED_FEATURE.to_owned(), brokered_feature_entry());
+        let marker_name = crate::account::marker_account("proj-1");
+        let encoded_brokered_only = brokered_only.encode().expect("encode");
+        assert!(
+            crate::invariants::check_transaction(
+                &[(&marker_name, Some(&encoded_brokered_only))],
+                |_| Ok(Some(next_marker.encode().expect("encode"))),
+                |_| Ok(inventory.clone()),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pg_require_auth_routing_options_port_block_and_ca_pem_are_strictly_validated() {
+        // requireAuth must agree with upstreamAuth and reject none/md5.
+        let mut b = sample_pg_binding("b-pg", "prod", "DATABASE_URL");
+        if let BindingKind::Postgresql(ref mut pg) = b.spec {
+            pg.upstream_auth = PgUpstreamAuth::CleartextOverTls;
+            pg.require_auth = Some("scram-sha-256".to_owned());
+        }
+        assert!(b.validate().is_err());
+        if let BindingKind::Postgresql(ref mut pg) = b.spec {
+            pg.require_auth = Some("none".to_owned());
+        }
+        assert!(b.validate().is_err());
+        if let BindingKind::Postgresql(ref mut pg) = b.spec {
+            pg.require_auth = Some("password".to_owned());
+        }
+        assert!(b.validate().is_ok());
+
+        // routingOptions accepts only endpoint=/reference= tokens, never `-c`.
+        if let BindingKind::Postgresql(ref mut pg) = b.spec {
+            pg.routing_options = Some("-c session_preload_libraries=evil".to_owned());
+        }
+        assert!(b.validate().is_err());
+        if let BindingKind::Postgresql(ref mut pg) = b.spec {
+            pg.routing_options = Some("endpoint=ep-cool-rain-123".to_owned());
+        }
+        assert!(b.validate().is_ok());
+
+        // Loopback PG upstream rejects broker listener port block 23552..=23615.
+        let mut lb = sample_pg_binding("b-lb", "default", "DATABASE_URL");
+        if let BindingKind::Postgresql(ref mut pg) = lb.spec {
+            pg.host = "127.0.0.1".to_owned();
+            pg.port = 23_552;
+            pg.plaintext_loopback = true;
+            pg.upstream_auth = PgUpstreamAuth::Scram;
+            pg.require_channel_binding = false;
+            pg.trust = PgUpstreamTrust::BundledRoots {};
+        }
+        assert!(lb.validate().is_err());
+
+        // Custom CA PEM rejects trailing PRIVATE KEY block.
+        let mut ca = sample_pg_binding("b-ca", "prod", "DATABASE_URL");
+        if let BindingKind::Postgresql(ref mut pg) = ca.spec {
+            pg.trust = PgUpstreamTrust::CustomCa {
+                ca_pem: "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nAQID\n-----END PRIVATE KEY-----\n".to_owned(),
+            };
+        }
+        assert!(ca.validate().is_err());
+    }
+
+    #[test]
+    fn twilio_admin_policy_stripe_basic_username_whitespace_and_quote_vault_id_are_enforced() {
+        // Twilio AC... Account SID requires isAdminClass=true; SK... API Key SID does not.
+        let mut twilio = sample_http_binding("b-tw", "prod", "TWILIO_AUTH_TOKEN");
+        if let BindingKind::Http(ref mut http) = twilio.spec {
+            http.preset_id = Some("twilio".to_owned());
+            http.hosts = vec!["api.twilio.com".to_owned()];
+            http.placements = vec![HttpPlacement::BasicPassword {
+                username: Some(format!("AC{}", "0".repeat(32))),
+            }];
+            http.is_admin_class = false;
+        }
+        assert!(twilio.validate().is_err());
+
+        if let BindingKind::Http(ref mut http) = twilio.spec {
+            http.placements = vec![HttpPlacement::BasicPassword {
+                username: Some(format!("SK{}", "0".repeat(32))),
+            }];
+        }
+        assert!(twilio.validate().is_ok());
+
+        // Stripe accepts BasicUsername and rejects BasicPassword.
+        let mut stripe = sample_http_binding("b-st", "prod", "STRIPE_SECRET_KEY");
+        if let BindingKind::Http(ref mut http) = stripe.spec {
+            http.placements = vec![HttpPlacement::BasicPassword { username: None }];
+        }
+        assert!(stripe.validate().is_err());
+        if let BindingKind::Http(ref mut http) = stripe.spec {
+            http.placements = vec![HttpPlacement::BasicUsername {}];
+        }
+        assert!(stripe.validate().is_ok());
+
+        // Leading whitespace on HTTP credential is rejected before admin-prefix check.
+        assert!(
+            validate_credential_bytes_for_binding(&stripe, b" sk-admin-0123456789abcdef").is_err()
+        );
+
+        // Vault ID containing `"` is rejected so ProjectCredentialsRecord::encode never emits `\"`.
+        let bad_creds = ProjectCredentialsRecord::empty(r#"my"vault"#);
+        assert!(bad_creds.validate().is_err());
     }
 }
