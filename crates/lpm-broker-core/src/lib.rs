@@ -339,9 +339,13 @@ impl BrokerCore {
             SystemLifecycleEvent::ScreenUnlocked => {
                 self.locked_cache.on_screen_unlock();
             }
-            SystemLifecycleEvent::SystemWillSleep
-            | SystemLifecycleEvent::FastUserSwitchedOut
-            | SystemLifecycleEvent::SessionLoggingOut => {
+            SystemLifecycleEvent::SystemWillSleep => {
+                let removal = self.windows.end_all();
+                effects.dismissed_prompt_ids = removal.dismissed_prompt_ids;
+                self.locked_cache.clear_all();
+                self.sessions.on_system_sleep(now_ms);
+            }
+            SystemLifecycleEvent::FastUserSwitchedOut | SystemLifecycleEvent::SessionLoggingOut => {
                 let removal = self.windows.end_all();
                 effects.dismissed_prompt_ids = removal.dismissed_prompt_ids;
                 self.locked_cache.clear_all();
@@ -802,6 +806,7 @@ mod tests {
             binding_ids: None,
             requested_lifetime_secs: Some(7200),
             resume_ports: BTreeMap::new(),
+            resume_pg_tokens: BTreeMap::new(),
             resume_session_id: None,
             resume_had_https: false,
             mode: RequestMode::Normal,
@@ -891,6 +896,7 @@ mod tests {
             binding_ids: None,
             requested_lifetime_secs: Some(3600),
             resume_ports: BTreeMap::new(),
+            resume_pg_tokens: BTreeMap::new(),
             resume_session_id: None,
             resume_had_https: false,
             mode: RequestMode::Normal,
@@ -1033,6 +1039,7 @@ mod tests {
             binding_ids: None,
             requested_lifetime_secs: Some(3600),
             resume_ports: BTreeMap::new(),
+            resume_pg_tokens: BTreeMap::new(),
             resume_session_id: None,
             resume_had_https: false,
             mode: RequestMode::Normal,
@@ -1042,6 +1049,7 @@ mod tests {
             .expect("initial open");
         let prev_id = initial.opened.session_id.clone();
         let prev_port = initial.relay_grant.pg_bindings[0].local_port;
+        let prev_token = initial.relay_grant.pg_bindings[0].session_token.clone();
         let exported = core.sessions.export_persistent_state();
 
         // Simulate Agent restart: new core with imported persistent state (including deadline).
@@ -1050,8 +1058,11 @@ mod tests {
 
         let mut resume_ports = BTreeMap::new();
         resume_ports.insert("pg-1".to_owned(), prev_port);
+        let mut resume_pg_tokens = BTreeMap::new();
+        resume_pg_tokens.insert("pg-1".to_owned(), prev_token.clone());
         let resume_req = OpenSessionRequest {
             resume_ports,
+            resume_pg_tokens,
             resume_session_id: Some(prev_id),
             ..initial_req
         };
@@ -1073,7 +1084,8 @@ mod tests {
                 .abort_failed_open(&failed_resume.opened.session_id)
         );
 
-        // Retrying resume with the same predecessor succeeds and keeps the original 12 h cap.
+        // Retrying resume with the same predecessor succeeds, preserves the
+        // PG session token, and keeps the original hard cap.
         let committed_resume = restarted
             .open_session(
                 &resume_req,
@@ -1088,7 +1100,13 @@ mod tests {
             committed_resume.relay_grant.pg_bindings[0].local_port,
             prev_port
         );
-        assert!(committed_resume.opened.expires_at_ms <= initial.opened.expires_at_ms);
+        assert_eq!(
+            committed_resume.relay_grant.pg_bindings[0]
+                .session_token
+                .as_str(),
+            prev_token.as_str()
+        );
+        assert!(committed_resume.relay_grant.lifetime_secs <= initial.relay_grant.lifetime_secs);
 
         // Replaying the committed predecessor ID a second time MUST fail with SessionEnded.
         let replay_err = restarted

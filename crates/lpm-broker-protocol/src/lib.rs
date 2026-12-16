@@ -26,12 +26,13 @@ pub use session::{
     CloseSessionRequest, CloseSessionResponse, HttpProxyGrant, MAX_BINDINGS_PER_SESSION,
     MAX_IDENTIFIER_LEN, MAX_LOG_FIELD_BYTES, MAX_SESSION_ID_LEN, MAX_SESSION_LOG_QUERY_LIMIT,
     ManageRequest, ManageResponse, OpenSessionRequest, OpenSessionResponse, OpenedSession,
-    PgStandinGrant, RelayChainedProxy, RelayEvent, RelayGrantRequest, RelayGrantResponse,
-    RelayHealthResponse, RelayHttpBindingGrant, RelayHttpSessionGrant, RelayLeaseRequest,
-    RelayLeaseResponse, RelayPgBindingGrant, RelayRevokeRequest, RelayRevokeResponse,
-    RelaySessionCaMaterial, RelayWireRequest, RelayWireResponse, RenewSessionRequest,
-    RenewSessionResponse, SessionEndReason, SessionId, SessionLogEntryKind, SessionLogQuery,
-    SessionLogResponse, SessionStatusRequest, SessionStatusResponse, SystemLifecycleEvent,
+    PG_SESSION_TOKEN_PREFIX, PG_SESSION_TOKEN_RANDOM_CHARS, PgStandinGrant, RelayChainedProxy,
+    RelayEvent, RelayGrantRequest, RelayGrantResponse, RelayHealthResponse, RelayHttpBindingGrant,
+    RelayHttpSessionGrant, RelayLeaseRequest, RelayLeaseResponse, RelayPgBindingGrant,
+    RelayRevokeRequest, RelayRevokeResponse, RelaySessionCaMaterial, RelayWireRequest,
+    RelayWireResponse, RenewSessionRequest, RenewSessionResponse, SessionEndReason, SessionId,
+    SessionLogEntryKind, SessionLogQuery, SessionLogResponse, SessionStatusRequest,
+    SessionStatusResponse, SystemLifecycleEvent, is_valid_pg_session_token,
 };
 
 /// Current CLI-to-Agent wire protocol version.

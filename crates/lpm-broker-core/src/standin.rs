@@ -21,8 +21,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-pub const PG_SESSION_TOKEN_PREFIX: &str = "lpms_";
-pub const PG_SESSION_TOKEN_RANDOM_CHARS: usize = 43;
+pub use lpm_broker_protocol::{PG_SESSION_TOKEN_PREFIX, PG_SESSION_TOKEN_RANDOM_CHARS};
 
 const ALPHANUMERIC_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 const BASE64URL_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

@@ -2206,6 +2206,7 @@ mod tests {
             binding_ids: None,
             requested_lifetime_secs: Some(3600),
             resume_ports: BTreeMap::new(),
+            resume_pg_tokens: BTreeMap::new(),
             resume_session_id: None,
             resume_had_https: false,
             mode: RequestMode::Normal,

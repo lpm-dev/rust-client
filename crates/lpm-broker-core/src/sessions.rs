@@ -12,7 +12,7 @@ use lpm_broker_protocol::{
     RelayChainedProxy, RelayEvent, RelayGrantRequest, RelayHttpBindingGrant, RelayHttpSessionGrant,
     RelayPgBindingGrant, RelayRevokeRequest, RenewSessionResponse, SessionEndReason, SessionId,
     SessionLogEntryKind, SessionLogQuery, SessionStatusResponse, TypedKeychainResult,
-    classify_environment,
+    classify_environment, is_valid_pg_session_token,
 };
 use lpm_env_companion::brokered::{
     HttpBinding, MAX_BINDING_LIFETIME_SECS, MIN_BINDING_LIFETIME_SECS, PostgresqlBinding,
@@ -31,6 +31,13 @@ use crate::standin::{
 
 /// Maximum wall-clock lifetime of any Level-3 session (12 hours).
 pub const MAX_SESSION_LIFETIME_MS: u64 = MAX_BINDING_LIFETIME_SECS * 1_000;
+/// Default renewable liveness lease for a Level-3 session (5 minutes).
+///
+/// The CLI renews periodically while running; if the CLI crashes or is killed,
+/// the session expires after one missed lease window instead of holding ports
+/// for the full 12-hour hard cap.
+pub const DEFAULT_SESSION_LEASE_SECS: u64 = 5 * 60;
+pub const DEFAULT_SESSION_LEASE_MS: u64 = DEFAULT_SESSION_LEASE_SECS * 1_000;
 /// Default per-binding concurrent PostgreSQL connection cap.
 pub const DEFAULT_PG_MAX_CONNECTIONS: u32 = 32;
 /// Maximum structured log entries retained in the Agent ring buffer.
@@ -398,6 +405,7 @@ struct LiveSession {
     command_label: Option<String>,
     opened_at_ms: u64,
     last_used_at_ms: u64,
+    lease_ttl_ms: u64,
     expires_at_ms: u64,
     hard_expires_at_ms: u64,
     /// Single `mlock`-pinned source of truth for all session secrets and grant
@@ -488,6 +496,7 @@ pub struct SessionManager {
     held_bindings: BTreeMap<String, BTreeSet<String>>,
     update_draining: bool,
     relay_throttled: bool,
+    sleeping_since_ms: Option<u64>,
     last_now_ms: u64,
 }
 
@@ -524,6 +533,13 @@ impl SessionManager {
     #[inline]
     pub(crate) fn observe_now_ms(&mut self, now_ms: u64) {
         self.last_now_ms = self.last_now_ms.max(now_ms);
+    }
+
+    /// Pauses renewable liveness leases across system sleep while keeping the
+    /// 12-hour wall-clock hard cap advancing through sleep.
+    pub fn on_system_sleep(&mut self, now_ms: u64) {
+        self.reap_expired(now_ms);
+        self.sleeping_since_ms = Some(now_ms);
     }
 
     #[cfg(test)]
@@ -684,6 +700,18 @@ impl SessionManager {
     /// that do not drain revokes directly never drop a Relay revoke.
     pub fn reap_expired(&mut self, now_ms: u64) -> Vec<RelayRevokeRequest> {
         self.observe_now_ms(now_ms);
+        if let Some(sleep_start) = self.sleeping_since_ms
+            && now_ms > sleep_start
+        {
+            self.sleeping_since_ms = None;
+            let sleep_delta = now_ms - sleep_start;
+            for session in self.sessions.values_mut() {
+                session.expires_at_ms = session
+                    .expires_at_ms
+                    .saturating_add(sleep_delta)
+                    .min(session.hard_expires_at_ms);
+            }
+        }
         self.ports.reap_expired_holds(now_ms);
         for info in self.ended_sessions.values_mut() {
             if !info.scrub_secrets.is_empty()
@@ -829,6 +857,13 @@ impl SessionManager {
             false
         };
 
+        if !is_pg_resume && !request.resume_pg_tokens.is_empty() {
+            return Err(BrokerError::new(
+                BrokerErrorCode::ScopeDenied,
+                "resume_pg_tokens is only permitted when resuming a vanished PostgreSQL session",
+            ));
+        }
+
         // Validate uniqueness of binding IDs and env_keys across inputs.
         let mut seen_ids = BTreeSet::new();
         let mut seen_env_keys = BTreeSet::new();
@@ -946,12 +981,49 @@ impl SessionManager {
             Some(cap) => now_ms.saturating_add(lifetime_ms).min(cap),
             None => now_ms.saturating_add(lifetime_ms),
         };
-        let effective_remaining_secs = hard_expires_at_ms.saturating_sub(now_ms) / 1_000;
+        let effective_remaining_ms = hard_expires_at_ms.saturating_sub(now_ms);
+        let effective_remaining_secs = effective_remaining_ms / 1_000;
         if effective_remaining_secs < 1 {
             return Err(BrokerError::default_for(BrokerErrorCode::SessionEnded));
         }
         lifetime_secs = effective_remaining_secs.min(MAX_BINDING_LIFETIME_SECS);
-        let expires_at_ms = hard_expires_at_ms;
+        let lease_ttl_ms = DEFAULT_SESSION_LEASE_MS.min(effective_remaining_ms);
+        let expires_at_ms = now_ms.saturating_add(lease_ttl_ms).min(hard_expires_at_ms);
+
+        // Validate resumed PostgreSQL tokens before allocating ports so we
+        // never leak allocations on duplicate or colliding tokens.
+        if is_pg_resume && !request.resume_pg_tokens.is_empty() {
+            if !active_http.is_empty() {
+                return Err(BrokerError::default_for(BrokerErrorCode::RestartRequired));
+            }
+            let mut batch_tokens = BTreeSet::new();
+            for token in request.resume_pg_tokens.values() {
+                if !is_valid_pg_session_token(token) {
+                    return Err(BrokerError::new(
+                        BrokerErrorCode::ScopeDenied,
+                        "invalid PostgreSQL resume token format",
+                    ));
+                }
+                if !batch_tokens.insert(token.as_bytes()) {
+                    return Err(BrokerError::new(
+                        BrokerErrorCode::ScopeDenied,
+                        "duplicate PostgreSQL resume token across bindings",
+                    ));
+                }
+                let collides_live = self.sessions.values().any(|live| {
+                    live.grant
+                        .pg_bindings
+                        .iter()
+                        .any(|b| b.session_token.as_slice() == token.as_bytes())
+                });
+                if collides_live {
+                    return Err(BrokerError::new(
+                        BrokerErrorCode::ScopeDenied,
+                        "PostgreSQL resume token collides with an active session",
+                    ));
+                }
+            }
+        }
 
         let session_id = SessionId::new(generate_opaque_id("ses"))
             .map_err(|detail| BrokerError::new(BrokerErrorCode::OperationForbidden, detail))?;
@@ -999,7 +1071,13 @@ impl SessionManager {
                 ));
             };
             pg_binding_ids.insert(pg.binding_id.clone());
-            let session_token = generate_pg_session_token();
+            let session_token = if is_pg_resume
+                && let Some(prev_token) = request.resume_pg_tokens.get(&pg.binding_id)
+            {
+                prev_token.clone()
+            } else {
+                generate_pg_session_token()
+            };
             let standin_env =
                 build_pg_standin_env(&pg.env_key, &pg.binding, local_port, &session_token);
             let target_label = format!("{}:{}", pg.binding.host, pg.binding.port);
@@ -1180,6 +1258,7 @@ impl SessionManager {
             command_label: request.command_label.clone(),
             opened_at_ms: now_ms,
             last_used_at_ms: now_ms,
+            lease_ttl_ms,
             expires_at_ms,
             hard_expires_at_ms,
             grant: locked_grant,
@@ -1216,17 +1295,30 @@ impl SessionManager {
         existed
     }
 
-    /// Renews a live session's last-used timestamp within its 12-hour wall-clock cap.
+    /// Renews a live session's lease within its 12-hour wall-clock hard cap.
+    ///
+    /// Returns `SessionEnded` for tombstoned (revoked, closed, or expired)
+    /// sessions and `SessionNotFound` for unknown session IDs (such as after
+    /// an Agent restart), allowing the CLI to distinguish restart-resumable
+    /// PostgreSQL sessions from explicitly ended sessions.
     pub fn renew_session(&mut self, session_id: &SessionId, now_ms: u64) -> RenewSessionResponse {
         self.reap_expired(now_ms);
         let Some(session) = self.sessions.get_mut(session_id) else {
+            let code = if self.ended_sessions.contains_key(session_id) {
+                BrokerErrorCode::SessionEnded
+            } else {
+                BrokerErrorCode::SessionNotFound
+            };
             return RenewSessionResponse {
                 ok: false,
                 expires_at_ms: None,
-                error: Some(BrokerError::default_for(BrokerErrorCode::SessionEnded)),
+                error: Some(BrokerError::default_for(code)),
             };
         };
         session.last_used_at_ms = now_ms;
+        session.expires_at_ms = now_ms
+            .saturating_add(session.lease_ttl_ms)
+            .min(session.hard_expires_at_ms);
         RenewSessionResponse {
             ok: true,
             expires_at_ms: Some(session.effective_expires_at_ms()),
@@ -2073,6 +2165,7 @@ mod tests {
             binding_ids: None,
             requested_lifetime_secs: Some(3600),
             resume_ports: BTreeMap::new(),
+            resume_pg_tokens: BTreeMap::new(),
             resume_session_id: None,
             resume_had_https: false,
             mode: RequestMode::Normal,
@@ -2494,5 +2587,192 @@ mod tests {
                 .get("0123456789abcdef0123456789abcdef")
                 .is_some_and(|b| b.contains(&"pg-main".to_owned()))
         );
+    }
+
+    #[test]
+    fn renew_session_distinguishes_unknown_session_not_found_from_tombstoned_session_ended() {
+        let mut mgr = SessionManager::new();
+        let now_ms = 1_800_000_000_000u64;
+
+        let unknown = SessionId::new("ses_unknown_after_restart").unwrap();
+        let unknown_resp = mgr.renew_session(&unknown, now_ms);
+        assert!(!unknown_resp.ok);
+        assert_eq!(
+            unknown_resp.error.as_ref().map(|e| e.code),
+            Some(BrokerErrorCode::SessionNotFound)
+        );
+
+        let prep = mgr
+            .open_session(
+                &sample_open_req(),
+                &sample_meta(),
+                &[sample_pg()],
+                &[],
+                None,
+                now_ms,
+            )
+            .unwrap();
+        let sid = prep.opened.session_id;
+        mgr.revoke_sessions_for_vault(None, now_ms + 1_000);
+
+        let ended_resp = mgr.renew_session(&sid, now_ms + 2_000);
+        assert!(!ended_resp.ok);
+        assert_eq!(
+            ended_resp.error.as_ref().map(|e| e.code),
+            Some(BrokerErrorCode::SessionEnded)
+        );
+    }
+
+    #[test]
+    fn session_lease_expires_when_unrenewed_extends_on_renew_and_survives_sleep_within_hard_cap() {
+        let mut mgr = SessionManager::new();
+        let now_ms = 1_800_000_000_000u64;
+        let mut req = sample_open_req();
+        req.requested_lifetime_secs = Some(3_600);
+
+        // Crashed CLI: stops renewing -> expires after DEFAULT_SESSION_LEASE_MS (5 min), not 1 hour.
+        let unrenewed = mgr
+            .open_session(&req, &sample_meta(), &[sample_pg()], &[], None, now_ms)
+            .unwrap();
+        assert_eq!(
+            unrenewed.opened.expires_at_ms,
+            now_ms + DEFAULT_SESSION_LEASE_MS
+        );
+        let status_after_lease = mgr.session_status(
+            &unrenewed.opened.session_id,
+            now_ms + DEFAULT_SESSION_LEASE_MS + 1,
+        );
+        assert!(!status_after_lease.active);
+        assert_eq!(
+            status_after_lease.ended_reason,
+            Some(SessionEndReason::Expired)
+        );
+
+        // Active CLI: renewing extends expires_at_ms up to hard cap; sleep pauses lease without extending hard cap.
+        let live = mgr
+            .open_session(&req, &sample_meta(), &[sample_pg()], &[], None, now_ms)
+            .unwrap();
+        let sid = live.opened.session_id;
+        let renewed = mgr.renew_session(&sid, now_ms + 120_000);
+        assert!(renewed.ok);
+        assert_eq!(
+            renewed.expires_at_ms,
+            Some(now_ms + 120_000 + DEFAULT_SESSION_LEASE_MS)
+        );
+
+        // Sleep 20 minutes starting at +130s; session remains live on wake with remaining lease.
+        mgr.on_system_sleep(now_ms + 130_000);
+        let wake_ms = now_ms + 130_000 + 20 * 60 * 1_000;
+        let after_wake = mgr.renew_session(&sid, wake_ms);
+        assert!(after_wake.ok);
+        assert_eq!(
+            after_wake.expires_at_ms,
+            Some(wake_ms + DEFAULT_SESSION_LEASE_MS)
+        );
+
+        // Keep renewing periodically until near the 1-hour hard cap; renewal clamps to hard cap.
+        let mut cursor = wake_ms;
+        while cursor + 240_000 < now_ms + 3_550_000 {
+            cursor += 240_000;
+            assert!(mgr.renew_session(&sid, cursor).ok);
+        }
+        let near_cap = mgr.renew_session(&sid, now_ms + 3_550_000);
+        assert!(near_cap.ok);
+        assert_eq!(near_cap.expires_at_ms, Some(now_ms + 3_600_000));
+
+        // Past the 1-hour hard cap, session expires even after renewals.
+        let past_cap = mgr.renew_session(&sid, now_ms + 3_600_001);
+        assert!(!past_cap.ok);
+        assert_eq!(
+            past_cap.error.as_ref().map(|e| e.code),
+            Some(BrokerErrorCode::SessionEnded)
+        );
+    }
+
+    #[test]
+    fn pg_resume_preserves_tokens_and_rejects_fresh_open_or_colliding_tokens() {
+        let mut mgr = SessionManager::new();
+        let now_ms = 1_800_000_000_000u64;
+        let initial = mgr
+            .open_session(
+                &sample_open_req(),
+                &sample_meta(),
+                &[sample_pg()],
+                &[],
+                None,
+                now_ms,
+            )
+            .unwrap();
+        let orig_sid = initial.opened.session_id.clone();
+        let orig_port = initial.opened.pg_grants[0].local_port;
+        let orig_token = initial.opened.pg_grants[0].session_token.clone();
+
+        // Supplying resume_pg_tokens while the prior session is still live is rejected.
+        let mut live_req = sample_open_req();
+        live_req.resume_session_id = Some(orig_sid.clone());
+        live_req
+            .resume_pg_tokens
+            .insert("pg-main".to_owned(), orig_token.clone());
+        let err = mgr
+            .open_session(
+                &live_req,
+                &sample_meta(),
+                &[sample_pg()],
+                &[],
+                None,
+                now_ms + 1_000,
+            )
+            .expect_err("resume_pg_tokens must be refused while predecessor is still live");
+        assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
+
+        // After an Agent restart, resuming preserves both port and exact lpms_ session token.
+        let exported = mgr.export_persistent_state();
+        let mut restarted = SessionManager::new();
+        restarted.import_persistent_state(exported);
+        let mut resume_req = sample_open_req();
+        resume_req.resume_session_id = Some(orig_sid);
+        resume_req
+            .resume_ports
+            .insert("pg-main".to_owned(), orig_port);
+        resume_req
+            .resume_pg_tokens
+            .insert("pg-main".to_owned(), orig_token.clone());
+        let resumed = restarted
+            .open_session(
+                &resume_req,
+                &sample_meta(),
+                &[sample_pg()],
+                &[],
+                None,
+                now_ms + 5_000,
+            )
+            .expect("PG resume after restart should preserve token");
+        assert_eq!(resumed.opened.pg_grants[0].local_port, orig_port);
+        assert_eq!(
+            resumed.opened.pg_grants[0].session_token.as_str(),
+            orig_token.as_str()
+        );
+        assert_eq!(
+            resumed.relay_grant.pg_bindings[0].session_token.as_str(),
+            orig_token.as_str()
+        );
+
+        // Another resumed session trying to collide with the now-live token is rejected.
+        let mut collide_req = sample_open_req();
+        collide_req.resume_session_id = Some(SessionId::new("ses_other_vanished").unwrap());
+        collide_req
+            .resume_pg_tokens
+            .insert("pg-main".to_owned(), orig_token);
+        let collide_err = restarted
+            .open_session(
+                &collide_req,
+                &sample_meta(),
+                &[sample_pg()],
+                &[],
+                None,
+                now_ms + 6_000,
+            )
+            .expect_err("colliding resume token must be refused");
+        assert_eq!(collide_err.code, BrokerErrorCode::ScopeDenied);
     }
 }

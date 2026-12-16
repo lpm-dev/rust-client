@@ -32,6 +32,20 @@ pub const MAX_BINDINGS_PER_SESSION: usize = 64;
 pub const MAX_SESSION_LOG_QUERY_LIMIT: u32 = 1_000;
 /// Maximum byte length of a non-secret log field (`host`, `path_prefix`, `summary`).
 pub const MAX_LOG_FIELD_BYTES: usize = 256;
+/// Prefix and random suffix length of a 256-bit PostgreSQL session token (`lpms_<43 base64url>`).
+pub const PG_SESSION_TOKEN_PREFIX: &str = "lpms_";
+pub const PG_SESSION_TOKEN_RANDOM_CHARS: usize = 43;
+
+/// Returns true iff `token` matches the exact 256-bit PostgreSQL session token format.
+pub fn is_valid_pg_session_token(token: &str) -> bool {
+    let Some(suffix) = token.strip_prefix(PG_SESSION_TOKEN_PREFIX) else {
+        return false;
+    };
+    suffix.len() == PG_SESSION_TOKEN_RANDOM_CHARS
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 /// Validated opaque session identifier (`1..=64` ASCII `[A-Za-z0-9_-]`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -73,7 +87,7 @@ impl fmt::Display for SessionId {
 
 /// CLI request to open (or resume PostgreSQL bindings of) a Level-3 credential
 /// broker session for one project environment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenSessionRequest {
     pub home: HomeScope,
@@ -96,6 +110,15 @@ pub struct OpenSessionRequest {
     /// bindings after an Agent restart. Every port must be inside `23552..=23615`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resume_ports: BTreeMap<String, u16>,
+    /// Existing PostgreSQL session tokens (`binding_id -> lpms_<43 base64url>`)
+    /// preserved across an Agent restart so running children keep authenticating
+    /// with their already-injected `DATABASE_URL` password.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "zeroizing_string_map"
+    )]
+    pub resume_pg_tokens: BTreeMap<String, Zeroizing<String>>,
     /// Optional existing session ID that a CLI is trying to resume after an
     /// Agent restart. If the session held HTTPS bindings and the Agent restarted,
     /// the Agent returns `BrokerErrorCode::RestartRequired`.
@@ -106,6 +129,28 @@ pub struct OpenSessionRequest {
     pub resume_had_https: bool,
     #[serde(default)]
     pub mode: RequestMode,
+}
+
+impl fmt::Debug for OpenSessionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenSessionRequest")
+            .field("home", &self.home)
+            .field("vault_id", &self.vault_id)
+            .field("environment", &self.environment)
+            .field("project_root", &self.project_root)
+            .field("command_label", &self.command_label)
+            .field("binding_ids", &self.binding_ids)
+            .field("requested_lifetime_secs", &self.requested_lifetime_secs)
+            .field("resume_ports", &self.resume_ports)
+            .field(
+                "resume_pg_token_binding_ids",
+                &self.resume_pg_tokens.keys().collect::<Vec<_>>(),
+            )
+            .field("resume_session_id", &self.resume_session_id)
+            .field("resume_had_https", &self.resume_had_https)
+            .field("mode", &self.mode)
+            .finish()
+    }
 }
 
 impl OpenSessionRequest {
@@ -156,6 +201,27 @@ impl OpenSessionRequest {
                 return Err(format!(
                     "resume port {port} for {binding_id} is outside {PORT_BLOCK_START}..={PORT_BLOCK_END}"
                 ));
+            }
+        }
+        if !self.resume_pg_tokens.is_empty() {
+            if self.resume_session_id.is_none() {
+                return Err("resume_pg_tokens requires resume_session_id".to_owned());
+            }
+            if self.resume_pg_tokens.len() > MAX_BINDINGS_PER_SESSION {
+                return Err(format!(
+                    "resume_pg_tokens exceeds session limit ({MAX_BINDINGS_PER_SESSION})"
+                ));
+            }
+            for (binding_id, token) in &self.resume_pg_tokens {
+                if binding_id.is_empty()
+                    || binding_id.len() > MAX_IDENTIFIER_LEN
+                    || binding_id.chars().any(char::is_control)
+                {
+                    return Err("invalid binding_id in resume_pg_tokens".to_owned());
+                }
+                if !is_valid_pg_session_token(token) {
+                    return Err(format!("invalid PostgreSQL resume token for {binding_id}"));
+                }
             }
         }
         if let Some(secs) = self.requested_lifetime_secs
@@ -1050,6 +1116,7 @@ mod tests {
             binding_ids: None,
             requested_lifetime_secs: Some(3600),
             resume_ports: BTreeMap::from([("pg-1".to_owned(), 23552)]),
+            resume_pg_tokens: BTreeMap::new(),
             resume_session_id: None,
             resume_had_https: false,
             mode: RequestMode::Normal,
@@ -1061,6 +1128,21 @@ mod tests {
 
         req.resume_ports.insert("pg-1".to_owned(), 23552);
         req.requested_lifetime_secs = Some(MAX_BINDING_LIFETIME_SECS + 1);
+        assert!(req.validate().is_err());
+
+        // resume_pg_tokens requires resume_session_id, enforces token syntax, and redacts Debug.
+        req.requested_lifetime_secs = Some(3600);
+        let valid_tok = format!("lpms_{}", "A".repeat(43));
+        req.resume_pg_tokens
+            .insert("pg-1".to_owned(), Zeroizing::new(valid_tok.clone()));
+        assert!(req.validate().is_err());
+
+        req.resume_session_id = Some(SessionId::new("ses_prev").unwrap());
+        assert!(req.validate().is_ok());
+        assert!(!format!("{req:?}").contains(&valid_tok));
+
+        req.resume_pg_tokens
+            .insert("pg-1".to_owned(), Zeroizing::new("short-token".to_owned()));
         assert!(req.validate().is_err());
     }
 
