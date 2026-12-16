@@ -34,6 +34,7 @@ pub enum RunStatus {
     Succeeded,
     Failed,
     TimedOut,
+    Replaced,
     SkippedOverlap,
     SkippedProjectMissing,
     SkippedNeedsApproval,
@@ -48,6 +49,7 @@ impl RunStatus {
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::TimedOut => "timed_out",
+            Self::Replaced => "replaced",
             Self::SkippedOverlap => "skipped_overlap",
             Self::SkippedProjectMissing => "skipped_project_missing",
             Self::SkippedNeedsApproval => "skipped_needs_approval",
@@ -297,5 +299,15 @@ mod tests {
         assert_eq!(rows.len(), MAX_RUN_HISTORY);
         let new_slots: usize = rows.iter().filter(|r| r.slot_utc >= 10_000).count();
         assert_eq!(new_slots, 40);
+    }
+
+    #[test]
+    fn replaced_run_status_serializes_cleanly_and_is_not_a_failure() {
+        assert_eq!(RunStatus::Replaced.as_str(), "replaced");
+        assert!(!RunStatus::Replaced.is_failure());
+        let encoded = serde_json::to_string(&RunStatus::Replaced).unwrap();
+        assert_eq!(encoded, "\"replaced\"");
+        let decoded: RunStatus = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, RunStatus::Replaced);
     }
 }
