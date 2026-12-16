@@ -7,7 +7,8 @@
 //! lifecycle step, and applies the operation matrix before touching values.
 
 pub(crate) use lpm_env_companion::{
-    account, assessment, gate, graph, invariants, lifecycle, marker, overrides, protection,
+    account, assessment, brokered, gate, graph, invariants, lifecycle, marker, overrides,
+    protection,
 };
 
 #[cfg(debug_assertions)]
@@ -56,6 +57,12 @@ pub(crate) trait CompanionBackend: LifecycleStore {
     /// `vault_id`'s `protection` record (which follows values), read beside
     /// values for a damage check; `None` when the project has no values.
     fn read_protection_beside_values(&mut self, vault_id: &str) -> Result<Option<Checked>, String>;
+
+    /// `vault_id`'s `brokered` mirror record (which follows values), read
+    /// beside values for a damage check; `None` when the project has no values.
+    fn read_brokered_beside_values(&mut self, _vault_id: &str) -> Result<Option<Checked>, String> {
+        Ok(None)
+    }
 }
 
 /// A record as a damage check found it. A present record may be a key, so

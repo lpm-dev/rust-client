@@ -1017,6 +1017,14 @@ impl CompanionBackend for FileCompanion<'_> {
             .map(Some)
     }
 
+    fn read_brokered_beside_values(&mut self, vault_id: &str) -> Result<Option<Checked>, String> {
+        if !self.has_values(vault_id)? {
+            return Ok(None);
+        }
+        self.read_checked(&crate::companion::protection::brokered_account(vault_id))
+            .map(Some)
+    }
+
     fn read_checked(&mut self, account: &CompanionAccount) -> Result<Checked, String> {
         let Some(folder) = self.folder(account.vault_id())? else {
             return Ok(Checked::Absent);
@@ -1389,6 +1397,18 @@ pub(crate) fn check_brokered_write_unlocked(
     let gate = authorize_with(&mut companion, vault_id, Operation::Write)?;
     let brokered = read_brokered_unlocked(&mut companion, gate.marker(), vault_id);
     crate::check_environments_against_brokered(&brokered, environments)
+}
+
+pub(crate) fn check_brokered_keys_unlocked(
+    directory: &VaultStorageDirectory,
+    vault_id: &str,
+    environment: &str,
+    keys: &[&str],
+) -> Result<(), String> {
+    let mut companion = FileCompanion::open(directory)?;
+    let gate = authorize_with(&mut companion, vault_id, Operation::Write)?;
+    let brokered = read_brokered_unlocked(&mut companion, gate.marker(), vault_id);
+    crate::check_keys_against_brokered(&brokered, environment, keys)
 }
 
 fn check_brokered_override_edits(

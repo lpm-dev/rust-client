@@ -765,9 +765,9 @@ impl BrokeredMirror {
                 ));
             }
             for (key, entry) in keys {
-                if !is_valid_variable_name(key) {
-                    return Err(invalid("the brokered mirror names an invalid key"));
-                }
+                crate::brokered::validate_brokered_key_name(key).map_err(|err| {
+                    invalid(format!("the brokered mirror names an invalid key: {err}"))
+                })?;
                 entry.validate()?;
             }
         }
@@ -2470,5 +2470,66 @@ mod tests {
                 expected_json
             );
         }
+    }
+
+    #[test]
+    fn frozen_v084_engine_refuses_protected_plus_brokered_marker_and_keeps_both_records() {
+        let mut marker = Marker::empty("proj-b", ProjectState::Active);
+        marker
+            .features
+            .insert(PROTECTION_FEATURE.to_owned(), protected_feature_entry());
+        marker.features.insert(
+            crate::brokered::BROKERED_FEATURE.to_owned(),
+            crate::brokered::brokered_feature_entry(),
+        );
+        let bytes = marker.encode().expect("encode marker");
+
+        let parsed = frozen_v084::parse_v084("proj-b", &bytes)
+            .expect("v0.84 must accept protected v1 + brokered v1 marker");
+        for op in [
+            frozen_v084::V084Operation::ReadExcludingOverrides,
+            frozen_v084::V084Operation::ReadApplyingOverrides,
+            frozen_v084::V084Operation::Write,
+        ] {
+            let err = frozen_v084::authorize_v084(&parsed, op)
+                .expect_err("v0.84 must refuse operations on brokered project");
+            assert_eq!(err.level, frozen_v084::V084Level::Refuse);
+        }
+        assert!(
+            frozen_v084::authorize_v084(&parsed, frozen_v084::V084Operation::Maintenance).is_ok()
+        );
+        assert!(
+            parsed
+                .features
+                .values()
+                .any(|entry| entry.kinds.iter().any(|k| k == PROTECTION_KIND))
+        );
+        assert!(
+            parsed
+                .features
+                .values()
+                .any(|entry| entry.kinds.iter().any(|k| k == BROKERED_KIND))
+        );
+
+        // Current B1 engine also refuses brokered v1 while it remains dormant.
+        let gate = crate::assessment::gate_of("proj-b", Some(&bytes));
+        for op in [
+            crate::gate::Operation::ReadExcludingOverrides,
+            crate::gate::Operation::ReadApplyingOverrides,
+            crate::gate::Operation::Write,
+        ] {
+            let err = gate
+                .authorize(op)
+                .expect_err("dormant brokered v1 must refuse operations");
+            assert_eq!(
+                err,
+                crate::gate::GateError::Unsupported {
+                    feature: "brokered".to_owned(),
+                    version: 1,
+                    level: Level::Refuse,
+                }
+            );
+        }
+        assert!(gate.authorize(crate::gate::Operation::Maintenance).is_ok());
     }
 }

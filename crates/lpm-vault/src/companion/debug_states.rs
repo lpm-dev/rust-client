@@ -522,6 +522,7 @@ mod tests {
                 inventory: Some(&inventory),
                 overrides: Some(overrides.as_deref()),
                 protection: None,
+                brokered: None,
                 access: planting
                     .claims
                     .iter()

@@ -139,6 +139,7 @@ impl fmt::Display for GateError {
                         | Damage::InvalidRecord { kind, .. }
                         | Damage::UnlistedRecord { kind }
                         if crate::graph::PROTECTED.kinds.contains(&kind.as_str())
+                            || kind == crate::graph::BROKERED_SENTINEL_KIND
                 ) =>
             {
                 write!(
@@ -171,6 +172,7 @@ pub fn feature_description(feature: &str) -> String {
         "releases" => "a release log".to_owned(),
         "details" => "project details".to_owned(),
         "protected" => "secret protection".to_owned(),
+        "brokered" => "brokered credentials".to_owned(),
         other => format!("the feature \"{other}\""),
     }
 }

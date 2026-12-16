@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::account::{CompanionAccount, is_in_companion_namespace};
-use crate::graph::PROTECTED;
+use crate::graph::{BROKERED, BROKERED_SENTINEL_KIND, PROTECTED};
 use crate::marker::{Marker, ProjectState};
 
 /// Whether `account` may exist next to `marker`: the marker itself always,
@@ -20,10 +20,13 @@ use crate::marker::{Marker, ProjectState};
 /// it's a numbered part of a kind that is one record, a staged record whose
 /// kind the restore lists, and under a `deleting` or `discarding` marker
 /// every record, since none is read for its content again. Without a marker
-/// no record may exist. `history-off` never has records, so one of its kind
-/// is never listed.
+/// no record may exist. `history-off` and `brokered-active` never have
+/// records, so one of their kinds is never listed.
 pub fn is_listed(marker: Option<&Marker>, account: &CompanionAccount) -> bool {
-    let recordless = matches!(account.kind(), Some(kind) if kind == crate::graph::HISTORY_OFF.name);
+    let recordless = matches!(
+        account.kind(),
+        Some(kind) if kind == crate::graph::HISTORY_OFF.name || kind == BROKERED_SENTINEL_KIND
+    );
     match (account, marker) {
         (CompanionAccount::Marker { .. }, _) => true,
         (_, Some(marker))
@@ -198,10 +201,12 @@ pub fn check_transaction(
         if let Some(marker) = &post_marker
             && let Some(restore) = &marker.restore
             && (restore.features.contains_key(PROTECTED.name)
-                || restore.replaces.iter().any(|name| name == PROTECTED.name))
+                || restore.replaces.iter().any(|name| name == PROTECTED.name)
+                || restore.features.contains_key(BROKERED.name)
+                || restore.replaces.iter().any(|name| name == BROKERED.name))
         {
             let reason =
-                "protected feature must be updated directly, never staged or replaced via marker.restore"
+                "protected and brokered features must be updated directly, never staged or replaced via marker.restore"
                     .to_owned();
             return Err(if marker_change.is_some() {
                 Refusal::InvalidMarker(reason)

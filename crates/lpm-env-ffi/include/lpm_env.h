@@ -342,6 +342,17 @@ LPMEnvResult lpm_env_companion_check_move(const uint8_t *input, size_t input_len
  * status: 0=passes, 2=companion.missing_marker or companion.missing_names,
  * 5=refused. */
 LPMEnvResult lpm_env_companion_check_transaction(const uint8_t *input, size_t input_length);
+/* Level-3 brokered credential engine helpers.
+ * lpm_env_brokered_accounts: spell and parse broker-group Keychain accounts
+ * (bindings:<b64url>, credentials:<b64url>, protection:<b64url>, session-log).
+ * lpm_env_brokered_validate_bindings: validate ProjectBindingsRecord bytes
+ * (PostgreSQL and HTTP binding kinds), derive canonical brokered mirror bytes,
+ * and optionally verify mirror parity and values-item invariants.
+ * lpm_env_brokered_plan: plan crash-safe marker/mirror enable or disable
+ * transactions. status: 0=ok, 2=invalid input, 5=refused. */
+LPMEnvResult lpm_env_brokered_accounts(const uint8_t *input, size_t input_length);
+LPMEnvResult lpm_env_brokered_validate_bindings(const uint8_t *input, size_t input_length);
+LPMEnvResult lpm_env_brokered_plan(const uint8_t *input, size_t input_length);
 /* Local history: an encrypted record, on this Mac, of how a project's values
  * changed, decided exactly as the CLI decides it. Nothing here reads or writes
  * a store. Every function takes one frame of at most LPM_ENV_HISTORY_INPUT_LIMIT
