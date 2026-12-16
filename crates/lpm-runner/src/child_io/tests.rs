@@ -881,11 +881,18 @@ mod unix_tests {
             }
             "pipe_tty_stdin_escape_check" => {
                 let extra_fd = std::env::var("LPM_TEST_EXTRA_FD").unwrap_or_default();
+                let extra_cmd = if extra_fd.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "(printf 'VIA_EXTRA=%s\\n' '{secret}' >&{extra_fd}) 2>/dev/null || true; "
+                    )
+                };
                 format!(
-                    "printf 'VIA_STDIN=%s\\n' '{secret}' >&0 2>/dev/null || true; \
-                     printf 'VIA_DEVTTY=%s\\n' '{secret}' >/dev/tty 2>/dev/null || true; \
-                     if t=$(tty 2>/dev/null); then printf 'VIA_TTYNAME=%s\\n' '{secret}' >\"$t\" 2>/dev/null || true; fi; \
-                     if [ -n '{extra_fd}' ]; then printf 'VIA_EXTRA=%s\\n' '{secret}' >&{extra_fd} 2>/dev/null || true; fi; \
+                    "(printf 'VIA_STDIN=%s\\n' '{secret}' >&0) 2>/dev/null || true; \
+                     (printf 'VIA_DEVTTY=%s\\n' '{secret}' >/dev/tty) 2>/dev/null || true; \
+                     if t=$(tty 2>/dev/null); then (printf 'VIA_TTYNAME=%s\\n' '{secret}' >\"$t\") 2>/dev/null || true; fi; \
+                     {extra_cmd}\
                      printf 'VIA_STDOUT=%s\\n' '{secret}'"
                 )
             }
@@ -894,10 +901,20 @@ mod unix_tests {
                  i=0; while [ $i -lt 3000 ]; do printf 'FLOOD:%s:0123456789abcdef\\n' '{secret}'; i=$((i+1)); done; \
                  printf 'DONE_STALL_Z\\n' >&2"
             ),
-            "post_exit_ctrl_z_stalled_stdout" => format!(
-                "i=0; while [ $i -lt 1000 ]; do printf 'POSTZ:%s:0123456789abcdef\\n' '{secret}'; i=$((i+1)); done; \
-                 printf 'POSTZ_CHILD_DONE\\n' >&2"
-            ),
+            "post_exit_ctrl_z_stalled_stdout" => {
+                // Exceed one outer pipe buffer (16 KiB on macOS, 64 KiB on Linux)
+                // while staying under outer + relay chunk + inner pipe capacity
+                // so the child exits before SIGTSTP.
+                let lines = if cfg!(target_os = "macos") {
+                    1000
+                } else {
+                    2500
+                };
+                format!(
+                    "i=0; while [ $i -lt {lines} ]; do printf 'POSTZ:%s:0123456789abcdef\\n' '{secret}'; i=$((i+1)); done; \
+                     printf 'POSTZ_CHILD_DONE\\n' >&2"
+                )
+            }
             "tstp_exit_race" => String::from(
                 "trap 'exit 7' TSTP; \
                  printf 'READY_TSTP_EXIT\\n'; \
@@ -907,9 +924,9 @@ mod unix_tests {
                 "printf 'READY_FILE_OUT\\n' >&2; \
                  IFS= read -r line; \
                  printf 'GOT_FILE_OUT:%s\\nOUT_SECRET=%s\\n' \"$line\" '{secret}'; \
-                 printf 'VIA_STDIN=%s\\n' '{secret}' >&0 2>/dev/null || true; \
-                 printf 'VIA_DEVTTY=%s\\n' '{secret}' >/dev/tty 2>/dev/null || true; \
-                 if t=$(tty 2>/dev/null); then printf 'VIA_TTYNAME=%s\\n' '{secret}' >\"$t\" 2>/dev/null || true; fi"
+                 (printf 'VIA_STDIN=%s\\n' '{secret}' >&0) 2>/dev/null || true; \
+                 (printf 'VIA_DEVTTY=%s\\n' '{secret}' >/dev/tty) 2>/dev/null || true; \
+                 if t=$(tty 2>/dev/null); then (printf 'VIA_TTYNAME=%s\\n' '{secret}' >\"$t\") 2>/dev/null || true; fi"
             ),
             "tty_stdin_piped_out_fail_fast" => format!(
                 "if IFS= read -r line; then printf 'READ_STDIN=%s\\n' \"$line\"; else printf 'STDIN_EOF=1\\n'; fi; \
@@ -1024,9 +1041,16 @@ mod unix_tests {
                 let dir = tempfile::tempdir().expect("tempdir");
                 let path = std::env::var("PATH").unwrap_or_default();
                 let envs = std::collections::HashMap::new();
+                let extra_cmd = if extra_fd.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "(printf 'VIA_EXTRA=%s\\n' '{secret}' >&{extra_fd}) 2>/dev/null || true; "
+                    )
+                };
                 let capture_script = format!(
-                    "printf 'VIA_DEVTTY=%s\\n' '{secret}' >/dev/tty 2>/dev/null || true; \
-                     if [ -n '{extra_fd}' ]; then printf 'VIA_EXTRA=%s\\n' '{secret}' >&{extra_fd} 2>/dev/null || true; fi; \
+                    "(printf 'VIA_DEVTTY=%s\\n' '{secret}' >/dev/tty) 2>/dev/null || true; \
+                     {extra_cmd}\
                      printf 'VIA_STDOUT=%s\\n' '{secret}'"
                 );
                 let result = crate::shell::spawn_shell_capture(&crate::shell::ShellCommand {
@@ -3055,9 +3079,14 @@ mod unix_tests {
         let stdout = String::from_utf8(drain_handle.join().expect("join stdout")).expect("utf8");
         assert_eq!(code, 0);
         assert!(!stdout.contains(&secret), "secret leaked into stdout pipe");
+        let expected_lines = if cfg!(target_os = "macos") {
+            1000
+        } else {
+            2500
+        };
         assert_eq!(
             stdout.matches("[hidden:API_TOKEN]").count(),
-            1000,
+            expected_lines,
             "post-exit SIGTSTP + FG lost masked output lines"
         );
     }
