@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { pathToFileURL } from "node:url";
+import { validateNightlyVersion } from "./nightly-release-state.mjs";
 
 // GitHub runs short of macOS arm64 runners in the US working day, and a job
 // that finds none fails the nightly; in the UK night that rarely happens.
@@ -21,9 +22,23 @@ function isNightly(run) {
   return run?.event === "schedule" || NIGHTLY_TITLE.test(run?.display_title ?? "");
 }
 
-/** When tonight's quiet hours began, for a time inside them. */
-export function nightStart(now) {
-  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), QUIET_HOURS.start);
+const HOUR = 60 * 60 * 1000;
+
+// A catch-up just before 02:00 must not double up with the next quiet window.
+function attemptCutoff(now) {
+  const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), QUIET_HOURS.start);
+  const start = now < today ? today - 24 * HOUR : today;
+  return Math.min(start, now - 6 * HOUR);
+}
+
+export async function publishedNightly(repository, version, read = call) {
+  validateNightlyVersion(version);
+  const latest = await read("GET", `repos/${repository}/releases/tags/v${version}`);
+  if (latest.tag_name !== `v${version}` || latest.prerelease !== true || latest.draft !== false ||
+      !Number.isFinite(Date.parse(latest.published_at))) {
+    throw new Error("Missing published nightly");
+  }
+  return latest;
 }
 
 function hours() {
@@ -43,17 +58,14 @@ export function nightlyCounts(run, jobs) {
   return jobs.some((job) => job !== metadata && job.conclusion !== "skipped");
 }
 
-/**
- * Whether to start a nightly now: inside the quiet hours, with no nightly
- * still going, and none run tonight. `runs` are recent Release runs on
- * main; `jobsByRun` holds the jobs of tonight's finished nightly runs.
- */
-export function decide({ now, runs, jobsByRun }) {
+export function decide({ now, runs, jobsByRun, changed, publishedAt }) {
+  if (!changed) return { start: false, reason: "The published nightly already covers main." };
   const hour = now.getUTCHours();
-  if (hour < QUIET_HOURS.start || hour >= QUIET_HOURS.end) {
+  const overdue = now - publishedAt >= 24 * HOUR;
+  if (!overdue && (hour < QUIET_HOURS.start || hour >= QUIET_HOURS.end)) {
     return { start: false, reason: `It is outside ${hours()}.` };
   }
-  const tonight = nightStart(now);
+  const tonight = attemptCutoff(now);
   for (const run of runs.filter(isNightly)) {
     if (run.status !== "completed") {
       return { start: false, reason: `Nightly run ${run.id} is still going.` };
@@ -62,7 +74,7 @@ export function decide({ now, runs, jobsByRun }) {
       return { start: false, reason: `Tonight's nightly already ran: run ${run.id}.` };
     }
   }
-  return { start: true, reason: "No nightly has run tonight." };
+  return { start: true, reason: overdue ? "Catching up the overdue nightly." : "No nightly has run tonight." };
 }
 
 /** The nightly run a dispatch made by this workflow's token at `since` started. */
@@ -129,13 +141,26 @@ async function main() {
     "GET",
     `repos/${repository}/actions/workflows/${RELEASE_WORKFLOW}/runs?branch=main&per_page=30`,
   );
-  const tonight = nightStart(now);
+  // GitHub publishes before npm. Only the wrapper tag confirms both shipped.
+  const tags = await fetch("https://registry.npmjs.org/-/package/@lpm-registry%2fcli/dist-tags", {
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!tags.ok) throw new Error(`Could not read the npm nightly tag: ${tags.status}`);
+  const latest = await publishedNightly(repository, (await tags.json()).nightly);
+  const publishedAt = new Date(latest.published_at);
+  const comparison = await call("GET", `repos/${repository}/compare/${latest.tag_name}...main?per_page=1`);
+  if (!["ahead", "identical"].includes(comparison.status)) throw new Error("The previous nightly is not on main");
+  const changed = comparison.status === "ahead";
+  const tonight = attemptCutoff(now);
   const jobsByRun = new Map();
   for (const run of runs.filter((each) => isNightly(each) && each.status === "completed" && Date.parse(each.created_at) >= tonight)) {
     jobsByRun.set(run.id, await jobsOf(repository, run.id));
   }
 
-  const decision = decide({ now, runs, jobsByRun });
+  if (changed && now - publishedAt >= 36 * HOUR) {
+    console.log("::warning::The nightly is over 36 hours old and main has advanced.");
+  }
+  const decision = decide({ now, runs, jobsByRun, changed, publishedAt });
   console.log(decision.reason);
   if (!decision.start) return;
 

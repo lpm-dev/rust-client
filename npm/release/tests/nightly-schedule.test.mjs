@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { decide, dispatchedRun, nightlyCounts, QUIET_HOURS } from "../nightly-schedule.mjs";
+import { decide as evaluate, publishedNightly, dispatchedRun, nightlyCounts, QUIET_HOURS } from "../nightly-schedule.mjs";
 
 const at = (iso) => new Date(iso);
+
+const decide = (options) => evaluate({ changed: true, publishedAt: new Date(options.now - 20 * 3600000), ...options });
 
 function run(id, { created = "2026-12-13T02:17:40Z", status = "completed", conclusion = "success", title = "Release nightly full", event = "workflow_dispatch", actor = "github-actions[bot]" } = {}) {
   return {
@@ -82,4 +84,38 @@ test("the run a dispatch started is the newest nightly our token started since t
   assert.equal(dispatchedRun(runs, since)?.id, 310);
   assert.equal(dispatchedRun([...runs, run(313, { created: "2026-12-13T02:17:31Z" })], since)?.id, 310, "the newest one");
   assert.equal(dispatchedRun([runs[2]], since), undefined);
+});
+
+test("a delayed scheduler catches up after 24 hours with new commits, even outside quiet hours", () => {
+  const now = at("2026-12-15T13:58:56Z");
+  const base = { now, runs: [], jobsByRun: new Map(), publishedAt: at("2026-12-14T13:58:56Z"), changed: true };
+  assert.equal(decide(base).start, true);
+  assert.equal(decide({ ...base, publishedAt: at("2026-12-14T13:58:57Z") }).start, false);
+  assert.equal(decide({ ...base, changed: false }).start, false);
+  assert.equal(decide({ ...base, runs: [run(1, { status: "queued" })] }).start, false);
+  const failed = run(2, { created: "2026-12-15T08:10:00Z", conclusion: "failure" });
+  assert.equal(decide({ ...base, runs: [failed] }).start, false);
+});
+
+test("the early check can catch up without starting a second build just after 02:00", () => {
+  const base = { runs: [], jobsByRun: new Map(), publishedAt: at("2026-12-08T02:15:54Z"), changed: true };
+  assert.equal(decide({ ...base, now: at("2026-12-14T01:56:31Z") }).start, true);
+  const now = at("2026-12-14T02:17:00Z");
+  assert.equal(decide({ ...base, now, changed: false }).start, false);
+  assert.equal(decide({ ...base, now, runs: [run(1, { created: "2026-12-14T01:56:31Z" })] }).start, false);
+});
+
+test("an npm publication failure leaves the scheduler comparing the previous npm nightly", async () => {
+  const version = "0.91.0-nightly.20261207.301.7208282";
+  const release = { prerelease: true, draft: false, tag_name: `v${version}`, published_at: "2026-12-08T02:15:54Z" };
+  const read = async (method, path) => {
+    assert.equal(method, "GET");
+    assert.equal(path, `repos/owner/repo/releases/tags/v${version}`);
+    return release;
+  };
+  assert.equal(await publishedNightly("owner/repo", version, read), release);
+  await assert.rejects(publishedNightly("owner/repo", "invalid", read), /invalid version/);
+  for (const patch of [{ draft: true }, { prerelease: false }, { tag_name: "v0.90.0" }, { published_at: null }]) {
+    await assert.rejects(publishedNightly("owner/repo", version, async () => ({ ...release, ...patch })), /Missing published nightly/);
+  }
 });

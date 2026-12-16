@@ -84,10 +84,11 @@ function workflowFiles() {
 test("nightly and candidate construction survives the unused verification branch being skipped", () => {
   const workflow = read(".github/workflows/release.yml");
   const constructionJobs = [
-    ["build", "notarize-macos", ["release-metadata", "release-preflight", "verify-windows-filesystem"]],
-    ["notarize-macos", "build-windows", ["build", "release-metadata"]],
-    ["build-windows", "sign-windows", ["release-metadata", "release-preflight", "verify-windows-filesystem"]],
-    ["sign-windows", "pack-npm-packages", ["build-windows", "release-metadata"]],
+    ["build", "sign-macos", ["release-metadata"]],
+    ["sign-macos", "notarize-macos", ["build", "release-metadata", "release-preflight", "verify-windows-filesystem"]],
+    ["notarize-macos", "build-windows", ["sign-macos", "release-metadata"]],
+    ["build-windows", "sign-windows", ["release-metadata"]],
+    ["sign-windows", "pack-npm-packages", ["build-windows", "release-metadata", "release-preflight", "verify-windows-filesystem"]],
     ["pack-npm-packages", "smoke-npm-packages", ["build", "notarize-macos", "sign-windows", "release-metadata"]],
     ["smoke-npm-packages", "smoke-windows-recovery", ["pack-npm-packages", "release-metadata"]],
     ["release", "smoke-standalone-installer", ["build", "smoke-npm-packages", "release-metadata"]],
@@ -110,11 +111,11 @@ test("nightly and candidate construction survives the unused verification branch
     }
   }
 
-  for (const job of ["build", "build-windows"]) {
+  for (const job of ["sign-macos", "sign-windows"]) {
     const source = jobSource(
       workflow,
       job,
-      job === "build" ? "notarize-macos" : "sign-windows",
+      job === "sign-macos" ? "notarize-macos" : "pack-npm-packages",
     );
     assert.match(source, /mode == 'full' && needs\.verify\.result == 'success'/);
     assert.match(
@@ -326,6 +327,13 @@ test("macOS notarization retries submissions and resumes polling by submission I
   const packEnd = workflow.indexOf("\n  smoke-npm-packages:\n", packStart + 1);
   const pack = workflow.slice(packStart, packEnd);
   assert.match(pack, /needs:[\s\S]*?- notarize-macos/);
+});
+
+test("macOS signing checks the release executable for UI frameworks before assembling the app", () => {
+  const signing = new Map(jobsOf(read(".github/workflows/release.yml"))).get("sign-macos");
+  const check = signing.indexOf('"$GITHUB_WORKSPACE/scripts/ci/check-macos-ui-frameworks.sh" "$RUNNER_TEMP/lpm-rs-app-bundle"');
+  const assemble = signing.indexOf('"$GITHUB_WORKSPACE/scripts/assemble-macos-app.sh"');
+  assert.ok(check >= 0 && check < assemble);
 });
 
 test("macOS signing and ticket checks outlast transient Apple service failures", () => {
@@ -1052,7 +1060,7 @@ test("every release job that holds a signing secret or an OIDC token runs in a p
     environments[name] = job.match(/^    environment: (\S+)$/m)?.[1];
   }
   assert.deepEqual(environments, {
-    build: "release",
+    "sign-macos": "release",
     "notarize-macos": "release",
     "sign-windows": "windows-signing",
     release: "release",
@@ -1077,4 +1085,17 @@ test("every release job that holds a signing secret or an OIDC token runs in a p
   }
   assert.deepEqual(preflightEnvironments, { "macos-signing": "release" });
   assert.doesNotMatch(preflight, /required: true/);
+});
+
+test("signing and notarization require immutable IDs from the jobs that uploaded their inputs", () => {
+  const jobs = new Map(jobsOf(read(".github/workflows/release.yml")));
+  for (const [source, consumer] of [["build", "sign-macos"], ["sign-macos", "notarize-macos"]]) {
+    for (const arch of ["x64", "arm64"]) {
+      assert.ok(jobs.get(source).includes(`lpm-darwin-${arch}: `));
+    }
+    assert.ok(jobs.get(consumer).includes(`needs.${source}.outputs[matrix.binary]`));
+    assert.match(jobs.get(consumer), /download-run-artifact\.sh .* "\$ARTIFACT_ID"/);
+  }
+  assert.match(jobs.get("sign-windows"), /artifact-ids: \$\{\{ needs.build-windows.outputs.x64 \}\},\$\{\{ needs.build-windows.outputs.arm64 \}\}/);
+  assert.doesNotMatch(jobs.get("sign-windows"), /pattern: unsigned/);
 });

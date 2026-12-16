@@ -154,10 +154,9 @@ test("macOS releases do not publish entitlement-free raw executables", () => {
   assert.doesNotMatch(cliManifest, /legacy-macos-keychain/);
   assert.doesNotMatch(vaultManifest, /legacy-macos-keychain/);
   assert.doesNotMatch(releaseWorkflow, /--target-dir target\/legacy-macos-keychain/);
-  assert.match(
-    releaseWorkflow,
-    /cp "target\/\$\{MATRIX_TARGET\}\/release\/lpm-rs" "\$RUNNER_TEMP\/lpm-rs-app-bundle"/,
-  );
+  assert.match(releaseWorkflow, /name: unsigned-\$\{\{ matrix.binary \}\}\s+path: target\/\$\{\{ matrix.target \}\}\/release\/lpm-rs/);
+  assert.match(releaseWorkflow, /download-run-artifact\.sh "unsigned-\$\{MATRIX_BINARY\}" "\$RUNNER_TEMP\/unsigned"/);
+  assert.match(releaseWorkflow, /install -m 755 "\$RUNNER_TEMP\/unsigned\/lpm-rs" "\$RUNNER_TEMP\/lpm-rs-app-bundle"/);
   assert.doesNotMatch(releaseWorkflow, /--features legacy-macos-keychain/);
   assert.doesNotMatch(releaseWorkflow, /raw-notary|Sign raw binary|raw artifact|raw binary/i);
   assert.doesNotMatch(releaseWorkflow, /assets\+=\(lpm-darwin-arm64 lpm-darwin-x64\)/);
@@ -233,7 +232,7 @@ test("macOS notarization preserves the provisioned app bundle during extraction"
   );
   const archiveStart = releaseWorkflow.indexOf("- name: Archive signed macOS notarization inputs");
   const archiveEnd = releaseWorkflow.indexOf(
-    "- name: Restore Keychain search list before executing release code (macOS)",
+    "- name: Restore Keychain search list after signing (macOS)",
     archiveStart,
   );
   const extractStart = releaseWorkflow.indexOf("- name: Extract and verify signed macOS inputs");
@@ -408,7 +407,8 @@ test("release workflow grants write permissions only to jobs that use them", () 
     ["verify-candidate-source", "release-preflight", []],
     ["release-preflight", "verify-windows-filesystem", []],
     ["verify-windows-filesystem", "build", []],
-    ["build", "notarize-macos", []],
+    ["build", "sign-macos", []],
+    ["sign-macos", "notarize-macos", []],
     ["notarize-macos", "build-windows", []],
     ["build-windows", "sign-windows", []],
     ["sign-windows", "pack-npm-packages", ["id-token"]],

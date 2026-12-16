@@ -2,7 +2,7 @@ name: Release
 # The runner retry tells nightly runs apart by this title.
 run-name: Release ${{ format('{0} {1}{2}', inputs.channel, inputs.mode, inputs.version && format(' {0}', inputs.version) || '') }}
 
-# nightly-schedule.yml starts the nightly by dispatch during the UK night.
+# nightly-schedule.yml starts the nightly by dispatch when due.
 on:
   workflow_dispatch:
     inputs:
@@ -446,9 +446,7 @@ jobs:
       APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
       APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
 
-  # Pull requests run the x64 gate without its stress tests and only the
-  # macOS-specific workspace tests, so every nightly and stable release runs
-  # the rest before anything is built.
+  # Only unsigned builds overlap verification. Both signing jobs require every check.
   verify-windows-filesystem:
     needs: release-metadata
     if: >-
@@ -488,28 +486,16 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
-    needs:
-      - release-metadata
-      - verify
-      - verify-candidate-source
-      - release-preflight
-      - verify-windows-filesystem
-      - verify-windows-filesystem-arm64
-      - verify-macos-workspace
-      - verify-audit-windows
+    needs: release-metadata
     if: >-
       !cancelled() &&
       needs.release-metadata.result == 'success' &&
       needs.release-metadata.outputs.should_release == 'true' &&
-      needs.release-preflight.result == 'success' &&
-      needs.verify-windows-filesystem.result == 'success' &&
-      needs.verify-windows-filesystem-arm64.result == 'success' &&
-      needs.verify-macos-workspace.result == 'success' &&
-      needs.verify-audit-windows.result == 'success' &&
-      ((needs.release-metadata.outputs.mode == 'full' && needs.verify.result == 'success') ||
-      (needs.release-metadata.outputs.mode == 'candidate' && needs.verify-candidate-source.result == 'success'))
+      (needs.release-metadata.outputs.mode == 'candidate' || needs.release-metadata.outputs.mode == 'full')
+    outputs:
+      lpm-darwin-x64: ${{ matrix.binary == 'lpm-darwin-x64' && steps.upload.outputs.artifact-id || '' }}
+      lpm-darwin-arm64: ${{ matrix.binary == 'lpm-darwin-arm64' && steps.upload.outputs.artifact-id || '' }}
     runs-on: ${{ matrix.os }}
-    environment: release
     timeout-minutes: ${{ matrix.timeout_minutes }}
     env:
       LPM_BUILD_VERSION: ${{ needs.release-metadata.outputs.version }}
@@ -680,10 +666,14 @@ jobs:
             cargo build --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs
 
       - name: Preserve app-bundle macOS binary
+        id: upload
         if: runner.os == 'macOS'
-        env:
-          MATRIX_TARGET: ${{ matrix.target }}
-        run: cp "target/${MATRIX_TARGET}/release/lpm-rs" "$RUNNER_TEMP/lpm-rs-app-bundle"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-${{ matrix.binary }}
+          path: target/${{ matrix.target }}/release/lpm-rs
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Build portable GNU Linux binary
         if: matrix.portable_glibc == true
@@ -894,112 +884,6 @@ jobs:
             "/work/${MATRIX_BINARY}" --version)
           test "$actual" = "lpm $VERSION"
 
-      - name: Import Developer ID certificate (macOS)
-        if: runner.os == 'macOS'
-        env:
-          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
-          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
-        run: |
-          set -euo pipefail
-
-          if [ -z "${APPLE_DEVELOPER_ID_P12_BASE64:-}" ] || [ -z "${APPLE_DEVELOPER_ID_P12_PASSWORD:-}" ]; then
-            echo "::error::Set APPLE_DEVELOPER_ID_P12_BASE64 and APPLE_DEVELOPER_ID_P12_PASSWORD before publishing macOS release artifacts."
-            exit 1
-          fi
-
-          CERT_PATH="$RUNNER_TEMP/developer-id-application.p12"
-          KEYCHAIN_PATH="$RUNNER_TEMP/lpm-release-signing.keychain-db"
-          KEYCHAIN_SEARCH_LIST_STATE="$RUNNER_TEMP/lpm-release-keychain-search-list"
-          KEYCHAIN_PASSWORD="$(uuidgen)"
-          trap 'rm -f "$CERT_PATH"' EXIT
-
-          umask 077
-          echo "APPLE_SIGNING_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
-          echo "APPLE_KEYCHAIN_SEARCH_LIST_STATE=$KEYCHAIN_SEARCH_LIST_STATE" >> "$GITHUB_ENV"
-
-          printf '%s' "$APPLE_DEVELOPER_ID_P12_BASE64" | base64 --decode > "$CERT_PATH"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-
-          security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$APPLE_DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          "$GITHUB_WORKSPACE/scripts/ci/macos-keychain-search-list.sh" add "$KEYCHAIN_PATH" "$KEYCHAIN_SEARCH_LIST_STATE"
-
-      - name: Sign app bundle (macOS)
-        if: runner.os == 'macOS'
-        env:
-          APPLE_CLI_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_CLI_PROVISIONING_PROFILE_BASE64 }}
-          MATRIX_BINARY: ${{ matrix.binary }}
-        run: |
-          set -euo pipefail
-
-          if [ -z "${APPLE_CLI_PROVISIONING_PROFILE_BASE64:-}" ]; then
-            echo "::error::Set APPLE_CLI_PROVISIONING_PROFILE_BASE64 to the Developer ID profile for dev.lpm.cli."
-            exit 1
-          fi
-
-          PROFILE_PATH="$RUNNER_TEMP/lpm-cli.provisionprofile"
-          PROFILE_PLIST="$RUNNER_TEMP/lpm-cli-profile.plist"
-          APP_BUNDLE="$RUNNER_TEMP/${MATRIX_BINARY}-bundle/LPM CLI.app"
-          printf '%s' "$APPLE_CLI_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$PROFILE_PATH"
-          security cms -D -i "$PROFILE_PATH" > "$PROFILE_PLIST"
-
-          PROFILE_TEAM_ID=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$PROFILE_PLIST")
-          PROFILE_APPLICATION_ID=$(
-            /usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$PROFILE_PLIST" 2>/dev/null ||
-              /usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$PROFILE_PLIST"
-          )
-          PROFILE_ACCESS_GROUPS=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:keychain-access-groups' "$PROFILE_PLIST")
-          test "$PROFILE_TEAM_ID" = "$APPLE_TEAM_ID"
-          test "$PROFILE_APPLICATION_ID" = "$APPLE_TEAM_ID.$APPLE_CODESIGN_IDENTIFIER"
-          printf '%s\n' "$PROFILE_ACCESS_GROUPS" | awk \
-            -v exact="$APPLE_KEYCHAIN_ACCESS_GROUP" \
-            -v wildcard="$APPLE_TEAM_ID.*" \
-            '{ value = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); if (value == exact || value == wildcard) found = 1 } END { exit(found ? 0 : 1) }'
-          "$GITHUB_WORKSPACE/scripts/ci/check-macos-ui-frameworks.sh" "$RUNNER_TEMP/lpm-rs-app-bundle"
-          "$GITHUB_WORKSPACE/scripts/assemble-macos-app.sh" \
-            "$RUNNER_TEMP/lpm-rs-app-bundle" \
-            "$APP_BUNDLE" \
-            "$PROFILE_PATH"
-
-          "$GITHUB_WORKSPACE/scripts/ci/with-apple-service-retry.sh" codesign \
-            --force --timestamp --options runtime \
-            --keychain "$APPLE_SIGNING_KEYCHAIN" \
-            --entitlements "$APPLE_CODESIGN_ENTITLEMENTS" \
-            --sign "$APPLE_CODESIGN_IDENTITY" \
-            "$APP_BUNDLE"
-
-          codesign --verify --strict --verbose=4 "$APP_BUNDLE"
-          codesign -dv --verbose=4 "$APP_BUNDLE" 2>&1 | grep -E "Authority|Identifier|TeamIdentifier|Runtime|Timestamp"
-
-          SIGNED_ENTITLEMENTS="$RUNNER_TEMP/${MATRIX_BINARY}-bundle-entitlements.plist"
-          codesign -d --entitlements :- "$APP_BUNDLE" > "$SIGNED_ENTITLEMENTS" 2>/dev/null
-          SIGNED_ACCESS_GROUP=$(/usr/libexec/PlistBuddy -c 'Print :keychain-access-groups:0' "$SIGNED_ENTITLEMENTS")
-          test "$SIGNED_ACCESS_GROUP" = "$APPLE_KEYCHAIN_ACCESS_GROUP"
-          SIGNED_TEAM_ID=$(codesign -dvv "$APP_BUNDLE" 2>&1 | awk -F= '/^TeamIdentifier=/{print $2}')
-          SIGNED_IDENTIFIER=$(codesign -dvv "$APP_BUNDLE" 2>&1 | awk -F= '/^Identifier=/{print $2}')
-          test "$SIGNED_TEAM_ID" = "$APPLE_TEAM_ID"
-          test "$SIGNED_IDENTIFIER" = "$APPLE_CODESIGN_IDENTIFIER"
-
-      - name: Archive signed macOS notarization inputs
-        if: runner.os == 'macOS'
-        env:
-          MATRIX_BINARY: ${{ matrix.binary }}
-        run: |
-          set -euo pipefail
-          APP_BUNDLE="$RUNNER_TEMP/${MATRIX_BINARY}-bundle/LPM CLI.app"
-          mkdir notarization-input
-          BUNDLE_NOTARY_ZIP="notarization-input/${MATRIX_BINARY}-bundle-notary.zip"
-          ditto -c -k --keepParent --norsrc "$APP_BUNDLE" "$BUNDLE_NOTARY_ZIP"
-
-      - name: Restore Keychain search list before executing release code (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          "$GITHUB_WORKSPACE/scripts/ci/macos-keychain-search-list.sh" restore "$APPLE_KEYCHAIN_SEARCH_LIST_STATE"
-          security delete-keychain "$APPLE_SIGNING_KEYCHAIN"
-
       # Upload immutable release inputs before executing built code. A release
       # binary can no longer replace the bytes later attested and published.
       - name: Upload non-macOS artifact
@@ -1105,15 +989,6 @@ jobs:
           retention-days: 30
           compression-level: 0
 
-      - name: Upload immutable signed macOS notarization inputs
-        if: runner.os == 'macOS'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: notarization-input-${{ matrix.binary }}
-          path: notarization-input/
-          if-no-files-found: error
-          retention-days: 1
-
       - name: Execute release binary (Linux glibc)
         if: runner.os == 'Linux' && matrix.target != 'x86_64-unknown-linux-musl'
         env:
@@ -1158,14 +1033,182 @@ jobs:
 
       - name: Smoke-test release binary (macOS)
         if: runner.os == 'macOS'
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           node scripts/release/pgo-train.mjs \
-            --lpm-bin "$RUNNER_TEMP/lpm-rs-app-bundle" \
+            --lpm-bin "target/${MATRIX_TARGET}/release/lpm-rs" \
             --quiet
 
+  sign-macos:
+    name: Sign ${{ matrix.target }}
+    needs:
+      - build
+      - release-metadata
+      - verify
+      - verify-candidate-source
+      - release-preflight
+      - verify-windows-filesystem
+      - verify-windows-filesystem-arm64
+      - verify-macos-workspace
+      - verify-audit-windows
+    if: >-
+      !cancelled() &&
+      needs.build.result == 'success' &&
+      needs.release-metadata.result == 'success' &&
+      needs.release-metadata.outputs.should_release == 'true' &&
+      needs.release-preflight.result == 'success' &&
+      needs.verify-windows-filesystem.result == 'success' &&
+      needs.verify-windows-filesystem-arm64.result == 'success' &&
+      needs.verify-macos-workspace.result == 'success' &&
+      needs.verify-audit-windows.result == 'success' &&
+      ((needs.release-metadata.outputs.mode == 'full' && needs.verify.result == 'success') ||
+      (needs.release-metadata.outputs.mode == 'candidate' && needs.verify-candidate-source.result == 'success'))
+    outputs:
+      lpm-darwin-x64: ${{ matrix.binary == 'lpm-darwin-x64' && steps.upload.outputs.artifact-id || '' }}
+      lpm-darwin-arm64: ${{ matrix.binary == 'lpm-darwin-arm64' && steps.upload.outputs.artifact-id || '' }}
+    # codesign handles both architectures without executing the target.
+    runs-on: macos-15-intel
+    environment: release
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            binary: lpm-darwin-x64
+          - target: aarch64-apple-darwin
+            binary: lpm-darwin-arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download exact unsigned macOS binary
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs[matrix.binary] }}
+          MATRIX_BINARY: ${{ matrix.binary }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scripts/ci/download-run-artifact.sh "unsigned-${MATRIX_BINARY}" "$RUNNER_TEMP/unsigned" "$ARTIFACT_ID"
+          install -m 755 "$RUNNER_TEMP/unsigned/lpm-rs" "$RUNNER_TEMP/lpm-rs-app-bundle"
+
+      - name: Import Developer ID certificate (macOS)
+        env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${APPLE_DEVELOPER_ID_P12_BASE64:-}" ] || [ -z "${APPLE_DEVELOPER_ID_P12_PASSWORD:-}" ]; then
+            echo "::error::Set APPLE_DEVELOPER_ID_P12_BASE64 and APPLE_DEVELOPER_ID_P12_PASSWORD before publishing macOS release artifacts."
+            exit 1
+          fi
+
+          CERT_PATH="$RUNNER_TEMP/developer-id-application.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/lpm-release-signing.keychain-db"
+          KEYCHAIN_SEARCH_LIST_STATE="$RUNNER_TEMP/lpm-release-keychain-search-list"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          trap 'rm -f "$CERT_PATH"' EXIT
+
+          umask 077
+          echo "APPLE_SIGNING_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          echo "APPLE_KEYCHAIN_SEARCH_LIST_STATE=$KEYCHAIN_SEARCH_LIST_STATE" >> "$GITHUB_ENV"
+
+          printf '%s' "$APPLE_DEVELOPER_ID_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$APPLE_DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          "$GITHUB_WORKSPACE/scripts/ci/macos-keychain-search-list.sh" add "$KEYCHAIN_PATH" "$KEYCHAIN_SEARCH_LIST_STATE"
+
+      - name: Sign app bundle (macOS)
+        env:
+          APPLE_CLI_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_CLI_PROVISIONING_PROFILE_BASE64 }}
+          MATRIX_BINARY: ${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${APPLE_CLI_PROVISIONING_PROFILE_BASE64:-}" ]; then
+            echo "::error::Set APPLE_CLI_PROVISIONING_PROFILE_BASE64 to the Developer ID profile for dev.lpm.cli."
+            exit 1
+          fi
+
+          PROFILE_PATH="$RUNNER_TEMP/lpm-cli.provisionprofile"
+          PROFILE_PLIST="$RUNNER_TEMP/lpm-cli-profile.plist"
+          APP_BUNDLE="$RUNNER_TEMP/${MATRIX_BINARY}-bundle/LPM CLI.app"
+          printf '%s' "$APPLE_CLI_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$PROFILE_PATH"
+          security cms -D -i "$PROFILE_PATH" > "$PROFILE_PLIST"
+
+          PROFILE_TEAM_ID=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$PROFILE_PLIST")
+          PROFILE_APPLICATION_ID=$(
+            /usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$PROFILE_PLIST" 2>/dev/null ||
+              /usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$PROFILE_PLIST"
+          )
+          PROFILE_ACCESS_GROUPS=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:keychain-access-groups' "$PROFILE_PLIST")
+          test "$PROFILE_TEAM_ID" = "$APPLE_TEAM_ID"
+          test "$PROFILE_APPLICATION_ID" = "$APPLE_TEAM_ID.$APPLE_CODESIGN_IDENTIFIER"
+          printf '%s\n' "$PROFILE_ACCESS_GROUPS" | awk \
+            -v exact="$APPLE_KEYCHAIN_ACCESS_GROUP" \
+            -v wildcard="$APPLE_TEAM_ID.*" \
+            '{ value = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); if (value == exact || value == wildcard) found = 1 } END { exit(found ? 0 : 1) }'
+          "$GITHUB_WORKSPACE/scripts/ci/check-macos-ui-frameworks.sh" "$RUNNER_TEMP/lpm-rs-app-bundle"
+          "$GITHUB_WORKSPACE/scripts/assemble-macos-app.sh" \
+            "$RUNNER_TEMP/lpm-rs-app-bundle" \
+            "$APP_BUNDLE" \
+            "$PROFILE_PATH"
+
+          "$GITHUB_WORKSPACE/scripts/ci/with-apple-service-retry.sh" codesign \
+            --force --timestamp --options runtime \
+            --keychain "$APPLE_SIGNING_KEYCHAIN" \
+            --entitlements "$APPLE_CODESIGN_ENTITLEMENTS" \
+            --sign "$APPLE_CODESIGN_IDENTITY" \
+            "$APP_BUNDLE"
+
+          codesign --verify --strict --verbose=4 "$APP_BUNDLE"
+          codesign -dv --verbose=4 "$APP_BUNDLE" 2>&1 | grep -E "Authority|Identifier|TeamIdentifier|Runtime|Timestamp"
+
+          SIGNED_ENTITLEMENTS="$RUNNER_TEMP/${MATRIX_BINARY}-bundle-entitlements.plist"
+          codesign -d --entitlements :- "$APP_BUNDLE" > "$SIGNED_ENTITLEMENTS" 2>/dev/null
+          SIGNED_ACCESS_GROUP=$(/usr/libexec/PlistBuddy -c 'Print :keychain-access-groups:0' "$SIGNED_ENTITLEMENTS")
+          test "$SIGNED_ACCESS_GROUP" = "$APPLE_KEYCHAIN_ACCESS_GROUP"
+          SIGNED_TEAM_ID=$(codesign -dvv "$APP_BUNDLE" 2>&1 | awk -F= '/^TeamIdentifier=/{print $2}')
+          SIGNED_IDENTIFIER=$(codesign -dvv "$APP_BUNDLE" 2>&1 | awk -F= '/^Identifier=/{print $2}')
+          test "$SIGNED_TEAM_ID" = "$APPLE_TEAM_ID"
+          test "$SIGNED_IDENTIFIER" = "$APPLE_CODESIGN_IDENTIFIER"
+
+      - name: Archive signed macOS notarization inputs
+        env:
+          MATRIX_BINARY: ${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          APP_BUNDLE="$RUNNER_TEMP/${MATRIX_BINARY}-bundle/LPM CLI.app"
+          mkdir notarization-input
+          BUNDLE_NOTARY_ZIP="notarization-input/${MATRIX_BINARY}-bundle-notary.zip"
+          ditto -c -k --keepParent --norsrc "$APP_BUNDLE" "$BUNDLE_NOTARY_ZIP"
+
+      - name: Restore Keychain search list after signing (macOS)
+        run: |
+          set -euo pipefail
+          "$GITHUB_WORKSPACE/scripts/ci/macos-keychain-search-list.sh" restore "$APPLE_KEYCHAIN_SEARCH_LIST_STATE"
+          security delete-keychain "$APPLE_SIGNING_KEYCHAIN"
+
+      - name: Upload immutable signed macOS notarization inputs
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notarization-input-${{ matrix.binary }}
+          path: notarization-input/
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Delete temporary signing keychain (macOS)
-        if: always() && runner.os == 'macOS'
+        if: always()
         run: |
           cleanup_status=0
           if [ -n "${APPLE_KEYCHAIN_SEARCH_LIST_STATE:-}" ] && [ -f "$APPLE_KEYCHAIN_SEARCH_LIST_STATE" ]; then
@@ -1186,11 +1229,11 @@ jobs:
   notarize-macos:
     name: Notarize ${{ matrix.target }}
     needs:
-      - build
+      - sign-macos
       - release-metadata
     if: >-
       !cancelled() &&
-      needs.build.result == 'success' &&
+      needs.sign-macos.result == 'success' &&
       needs.release-metadata.result == 'success' &&
       needs.release-metadata.outputs.should_release == 'true' &&
       (needs.release-metadata.outputs.mode == 'candidate' || needs.release-metadata.outputs.mode == 'full')
@@ -1213,47 +1256,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Resolve exact signed notarization input
-        id: input
-        env:
-          GH_TOKEN: ${{ github.token }}
-          MATRIX_BINARY: ${{ matrix.binary }}
-        run: |
-          set -euo pipefail
-          name="notarization-input-${MATRIX_BINARY}"
-          exact=$(gh api --paginate --slurp \
-            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" | \
-            jq -c --arg name "$name" --arg sha "$GITHUB_SHA" --argjson run "$GITHUB_RUN_ID" \
-              '[.[].artifacts[] | select(
-                .name == $name and
-                .expired == false and
-                .workflow_run.id == $run and
-                .workflow_run.head_sha == $sha
-              )]')
-          if [ "$(printf '%s' "$exact" | jq length)" -ne 1 ]; then
-            echo "::error::Expected exactly one immutable $name artifact."
-            exit 1
-          fi
-          artifact_id=$(printf '%s' "$exact" | jq -er '.[0].id')
-          artifact_digest=$(printf '%s' "$exact" | jq -er '.[0].digest')
-          if ! [[ "$artifact_id" =~ ^[1-9][0-9]*$ ]] || \
-             ! [[ "$artifact_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::Signed notarization input has an invalid immutable identity."
-            exit 1
-          fi
-          {
-            echo "artifact_id=$artifact_id"
-            echo "artifact_digest=$artifact_digest"
-          } >> "$GITHUB_OUTPUT"
-
       - name: Download exact signed notarization input
         env:
-          ARTIFACT_DIGEST: ${{ steps.input.outputs.artifact_digest }}
-          ARTIFACT_ID: ${{ steps.input.outputs.artifact_id }}
+          ARTIFACT_ID: ${{ needs.sign-macos.outputs[matrix.binary] }}
+          MATRIX_BINARY: ${{ matrix.binary }}
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          scripts/ci/download-verified-artifact.sh
-          "$GITHUB_REPOSITORY" "$ARTIFACT_ID" "$ARTIFACT_DIGEST" notarization-input
+        run: scripts/ci/download-run-artifact.sh "notarization-input-${MATRIX_BINARY}" notarization-input "$ARTIFACT_ID"
 
       - name: Restore latest notarization submission state
         id: state
@@ -1403,28 +1411,17 @@ jobs:
 
   build-windows:
     name: Build ${{ matrix.target }}
-    needs:
-      - release-metadata
-      - verify
-      - verify-candidate-source
-      - release-preflight
-      - verify-windows-filesystem
-      - verify-windows-filesystem-arm64
-      - verify-macos-workspace
-      - verify-audit-windows
+    needs: release-metadata
     if: >-
       !cancelled() &&
       needs.release-metadata.result == 'success' &&
       needs.release-metadata.outputs.should_release == 'true' &&
-      needs.release-preflight.result == 'success' &&
-      needs.verify-windows-filesystem.result == 'success' &&
-      needs.verify-windows-filesystem-arm64.result == 'success' &&
-      needs.verify-macos-workspace.result == 'success' &&
-      needs.verify-audit-windows.result == 'success' &&
-      ((needs.release-metadata.outputs.mode == 'full' && needs.verify.result == 'success') ||
-      (needs.release-metadata.outputs.mode == 'candidate' && needs.verify-candidate-source.result == 'success'))
+      (needs.release-metadata.outputs.mode == 'candidate' || needs.release-metadata.outputs.mode == 'full')
     # Each target builds on its own architecture, so the binary it stages
     # also runs below.
+    outputs:
+      x64: ${{ matrix.platform == 'win32-x64' && steps.upload.outputs.artifact-id || '' }}
+      arm64: ${{ matrix.platform == 'win32-arm64' && steps.upload.outputs.artifact-id || '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     strategy:
@@ -1543,6 +1540,7 @@ jobs:
           cp "target/$env:MATRIX_TARGET/release/lpm-sandbox-helper.exe" "lpm-sandbox-helper-$env:MATRIX_PLATFORM.exe"
 
       - name: Upload immutable unsigned binaries
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-windows-binaries-${{ matrix.platform }}
@@ -1579,22 +1577,46 @@ jobs:
     needs:
       - build-windows
       - release-metadata
+      - verify
+      - verify-candidate-source
+      - release-preflight
+      - verify-windows-filesystem
+      - verify-windows-filesystem-arm64
+      - verify-macos-workspace
+      - verify-audit-windows
     if: >-
       !cancelled() &&
       needs.build-windows.result == 'success' &&
       needs.release-metadata.result == 'success' &&
       needs.release-metadata.outputs.should_release == 'true' &&
-      (needs.release-metadata.outputs.mode == 'candidate' || needs.release-metadata.outputs.mode == 'full')
+      needs.release-preflight.result == 'success' &&
+      needs.verify-windows-filesystem.result == 'success' &&
+      needs.verify-windows-filesystem-arm64.result == 'success' &&
+      needs.verify-macos-workspace.result == 'success' &&
+      needs.verify-audit-windows.result == 'success' &&
+      ((needs.release-metadata.outputs.mode == 'full' && needs.verify.result == 'success') ||
+      (needs.release-metadata.outputs.mode == 'candidate' && needs.verify-candidate-source.result == 'success'))
     runs-on: windows-latest
     environment: windows-signing
     timeout-minutes: 20
     permissions:
       id-token: write
     steps:
+      - name: Require both Windows build outputs
+        shell: pwsh
+        env:
+          X64_ID: ${{ needs.build-windows.outputs.x64 }}
+          ARM64_ID: ${{ needs.build-windows.outputs.arm64 }}
+        run: |
+          if ($env:X64_ID -notmatch '^[1-9][0-9]*$' -or $env:ARM64_ID -notmatch '^[1-9][0-9]*$' -or $env:X64_ID -eq $env:ARM64_ID) {
+            throw "Missing distinct Windows build artifact IDs."
+          }
+
       - name: Download unsigned binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: unsigned-windows-binaries-*
+          artifact-ids: ${{ needs.build-windows.outputs.x64 }},${{ needs.build-windows.outputs.arm64 }}
+          digest-mismatch: error
           merge-multiple: true
 
       - name: Validate Windows signing configuration
@@ -3698,7 +3720,7 @@ jobs:
           RELEASE_TAG: ${{ needs.release-metadata.outputs.tag }}
         run: |
           set -euo pipefail
-          for attempt in 1 2 3 4 5 6; do
+          for _ in 1 2 3 4 5 6; do
             if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" |
               jq -e '.draft == false and .immutable == true' >/dev/null; then
               echo "$RELEASE_TAG is published as an immutable release."
