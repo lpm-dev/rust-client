@@ -3,14 +3,14 @@
 //!   append, Node preload script, trusted proxy/CA env injection, and cleanup on exit
 //! - Live end-to-end substitution & response scrubbing through real
 //!   `lpm-broker-core` + real `lpm-http-broker` + real `node` process running
-//!   `lpm-proxy-preload.cjs` against a local TLS upstream
+//!   `lpm-proxy-preload.cjs` (including `new https.Agent()`, `{ agent: false }`,
+//!   WebSocket `Upgrade: websocket` CONNECT tunneling, `UNDICI-EHPA` warning
+//!   suppression, and old Node graceful disable)
 //! - HTTPS non-resumable policy across Agent restart
 //! - Nested `lpm` `LPM_SESSION_PROXY` bypass for LPM's own registry traffic
-//! - SDK base-URL host-mismatch warnings without leaking credentials
+//! - Per-key SDK base-URL host-mismatch warnings without leaking credentials
 
-#[cfg(unix)]
-use std::collections::BTreeMap;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
@@ -38,7 +38,9 @@ use lpm_runner::broker_session::{
     BROKER_PRELOAD_SCRIPT, BrokerPolicy, BrokerRuntimeGuard, create_per_run_broker_dir,
     merge_trusted_node_options, write_session_https_files,
 };
-use lpm_runner::broker_session::{build_effective_no_proxy, collect_base_url_warnings};
+use lpm_runner::broker_session::{
+    build_effective_no_proxy_with_locals, collect_base_url_warnings_by_key,
+};
 #[cfg(unix)]
 use zeroize::Zeroizing;
 
@@ -130,6 +132,7 @@ fn make_broker_core_http_open(
         binding_ids: None,
         requested_lifetime_secs: Some(lifetime_secs),
         resume_ports: BTreeMap::new(),
+        resume_pg_tokens: BTreeMap::new(),
         resume_session_id: None,
         resume_had_https: false,
         mode: RequestMode::Normal,
@@ -214,17 +217,22 @@ fn https_broker_session_materializes_0700_run_dir_ca_bundle_preload_proxy_env_an
         ),
         ("NO_PROXY", Some("*,*.stripe.test,internal.corp")),
         ("HTTPS_PROXY", Some("http://corp.proxy.local:8080")),
+        ("LPM_SESSION_PROXY", None),
         ("NODE_OPTIONS", Some("--require=/tmp/untrusted-parent.cjs")),
     ]);
 
     let brokered = sample_http_mirror();
+    let local_domains = vec!["api.app.test".to_owned()];
     let guard = BrokerRuntimeGuard::open_for_layers(
         tmp.path(),
         "development",
         "development",
         Some("0123456789abcdef0123456789abcdef"),
         &brokered,
+        None,
         Some("lpm dev"),
+        None,
+        &local_domains,
         &[],
         &HashMap::new(),
         BrokerPolicy::Open,
@@ -251,10 +259,15 @@ fn https_broker_session_materializes_0700_run_dir_ca_bundle_preload_proxy_env_an
     assert!(!no_proxy.split(',').any(|p| p == "*"));
     assert!(no_proxy.contains("internal.corp"));
     assert!(no_proxy.contains("127.0.0.1"));
-    assert!(no_proxy.contains(".lpm.local"));
+    assert!(no_proxy.contains(".localhost"));
+    assert!(no_proxy.contains("api.app.test"));
+    assert!(!no_proxy.contains(".lpm.local"));
 
     let node_options = env_map.get("NODE_OPTIONS").unwrap();
-    assert!(node_options.contains("--disable-warning=UNDICI-EHPA"));
+    assert!(
+        !node_options.contains("--disable-warning"),
+        "NODE_OPTIONS must not include --disable-warning (breaks Node < 20.11): {node_options}"
+    );
     assert!(node_options.contains("lpm-proxy-preload.cjs"));
     assert!(
         !node_options.contains("untrusted-parent.cjs"),
@@ -341,7 +354,10 @@ fn https_broker_session_never_silently_resumes_across_agent_restart() {
         "development",
         Some("0123456789abcdef0123456789abcdef"),
         &brokered,
+        None,
         Some("lpm dev"),
+        None,
+        &[],
         &[],
         &HashMap::new(),
         BrokerPolicy::Open,
@@ -389,45 +405,59 @@ fn https_broker_session_never_silently_resumes_across_agent_restart() {
 }
 
 #[test]
-fn base_url_mismatch_warning_flags_unbound_sdk_host_without_leaking_credentials() {
+fn base_url_mismatch_warning_flags_unbound_sdk_host_per_key_without_leaking_credentials() {
     let child_vars = HashMap::from([
         (
             "OPENAI_BASE_URL".to_owned(),
-            "https://alice:topsecretpw@custom.gateway.example/v1/chat?token=leak".to_owned(),
+            "https://alice:topsecretpw@api.stripe.com/v1/chat?token=leak".to_owned(),
         ),
         (
             "STRIPE_API_BASE".to_owned(),
             "https://api.stripe.com/v1".to_owned(),
         ),
     ]);
-    let bound_hosts = vec!["api.openai.com".to_owned(), "api.stripe.com".to_owned()];
-    let bound_keys = BTreeSet::from(["OPENAI_API_KEY".to_owned(), "STRIPE_SECRET_KEY".to_owned()]);
+    let hosts_by_key = BTreeMap::from([
+        (
+            "OPENAI_API_KEY".to_owned(),
+            BTreeSet::from(["api.openai.com".to_owned()]),
+        ),
+        (
+            "STRIPE_SECRET_KEY".to_owned(),
+            BTreeSet::from(["api.stripe.com".to_owned()]),
+        ),
+    ]);
 
-    let warnings = collect_base_url_warnings(&child_vars, &bound_hosts, &bound_keys);
+    let warnings = collect_base_url_warnings_by_key(&child_vars, &hosts_by_key);
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("OPENAI_BASE_URL"));
-    assert!(warnings[0].contains("custom.gateway.example"));
+    assert!(warnings[0].contains("api.stripe.com"));
     assert!(!warnings[0].contains("alice"));
     assert!(!warnings[0].contains("topsecretpw"));
     assert!(!warnings[0].contains("leak"));
 }
 
 #[test]
-fn no_proxy_wildcard_and_suffix_stripping_covers_all_bound_host_shapes() {
+fn no_proxy_wildcard_whitespace_and_suffix_stripping_covers_all_bound_host_shapes() {
     let bound = vec![
         "api.openai.com".to_owned(),
         "sub.internal.example".to_owned(),
     ];
-    let out = build_effective_no_proxy(
-        Some("*,*.openai.com,.internal.example,api.openai.com:443,keep.example.org"),
+    let locals = vec!["api.app.test".to_owned()];
+    let out = build_effective_no_proxy_with_locals(
+        Some(
+            "*,*.openai.com,.internal.example,api.openai.com:443,api.openai.com:*,*openai.com https://sub.internal.example/v1 keep.example.org",
+        ),
         &bound,
+        &locals,
     );
-    assert!(!out.contains("openai.com"));
-    assert!(!out.contains("internal.example"));
+    assert!(!out.contains("openai.com"), "NO_PROXY={out}");
+    assert!(!out.contains("internal.example"), "NO_PROXY={out}");
     assert!(!out.split(',').any(|p| p == "*"));
     assert!(out.contains("keep.example.org"));
     assert!(out.contains("127.0.0.1"));
-    assert!(out.contains(".lpm.local"));
+    assert!(out.contains(".localhost"));
+    assert!(out.contains("api.app.test"));
+    assert!(!out.contains(".lpm.local"));
 }
 
 #[cfg(unix)]
@@ -488,10 +518,18 @@ async fn nested_lpm_http_client_honors_lpm_session_proxy_and_bypasses_child_sess
 }
 
 /// Live end-to-end test: real `BrokerCore` CA + real `HttpBrokerServer` +
-/// real local TLS upstream + real `node` process running `lpm-proxy-preload.cjs`.
+/// real local TLS upstream + real `node` process running `lpm-proxy-preload.cjs`
+/// exercising:
+/// 1. `new https.Agent()` secret substitution & response scrubbing
+/// 2. `{ agent: false }` non-WS `https.request` routed through `LpmProxyAgent`
+/// 3. `Upgrade: websocket` `https.request` tunneled cleanly through `CONNECT`
+///    (zero plaintext leak before `CONNECT`, real secret injected upstream)
+/// 4. `UNDICI-EHPA` warning suppressed inside preload (no `--disable-warning` in `NODE_OPTIONS`)
+/// 5. Simulated Node 18.20.8 preload graceful-disable (exits 0 with stderr notice)
 #[cfg(unix)]
 #[tokio::test]
-async fn https_broker_end_to_end_node_preload_substitutes_real_secret_and_scrubs_response() {
+async fn https_broker_end_to_end_node_preload_substitutes_real_secret_ws_connect_and_scrubs_response()
+ {
     use http_body_util::Full;
     use hyper::body::Bytes;
     use hyper::service::service_fn;
@@ -560,12 +598,13 @@ async fn https_broker_end_to_end_node_preload_substitutes_real_secret_and_scrubs
     let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr: SocketAddr = upstream_listener.local_addr().unwrap();
 
-    let observed_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let observed_auth_bg = Arc::clone(&observed_auth);
+    type ObservedRequest = (String, String, Option<String>);
+    let observed_requests: Arc<Mutex<Vec<ObservedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_bg = Arc::clone(&observed_requests);
     let upstream_task = tokio::spawn(async move {
         while let Ok((stream, _)) = upstream_listener.accept().await {
             let acceptor = acceptor.clone();
-            let observed = Arc::clone(&observed_auth_bg);
+            let observed = Arc::clone(&observed_bg);
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(stream).await else {
                     return;
@@ -577,14 +616,47 @@ async fn https_broker_end_to_end_node_preload_substitutes_real_secret_and_scrubs
                         service_fn(move |req| {
                             let observed = Arc::clone(&observed);
                             async move {
+                                let path = req.uri().path().to_owned();
                                 let auth = req
                                     .headers()
                                     .get("authorization")
                                     .and_then(|v| v.to_str().ok())
                                     .unwrap_or("")
                                     .to_owned();
-                                observed.lock().unwrap().push(auth.clone());
+                                let upgrade = req
+                                    .headers()
+                                    .get("upgrade")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                let ws_key = req
+                                    .headers()
+                                    .get("sec-websocket-key")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                observed
+                                    .lock()
+                                    .unwrap()
+                                    .push((path, auth.clone(), upgrade.clone()));
                                 if auth == format!("Bearer {real_secret}") {
+                                    if upgrade
+                                        .as_deref()
+                                        .is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
+                                        && let Some(key) = ws_key
+                                    {
+                                        let accept =
+                                            tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                                                key.as_bytes(),
+                                            );
+                                        return Ok::<_, std::convert::Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::SWITCHING_PROTOCOLS)
+                                                .header("upgrade", "websocket")
+                                                .header("connection", "Upgrade")
+                                                .header("sec-websocket-accept", accept)
+                                                .body(Full::new(Bytes::new()))
+                                                .unwrap(),
+                                        );
+                                    }
                                     Ok::<_, std::convert::Infallible>(
                                         Response::builder()
                                             .status(StatusCode::OK)
@@ -692,72 +764,172 @@ async fn https_broker_end_to_end_node_preload_substitutes_real_secret_and_scrubs
         opened_http.proxy_token.as_str()
     );
     let node_options = merge_trusted_node_options(None, &preload_path);
+    assert!(!node_options.contains("--disable-warning"));
 
-    // 5. Run a REAL Node.js script with `new https.Agent()` sending the stand-in key!
+    // 5. Run a REAL Node.js script exercising:
+    //    (a) `new https.Agent()`, (b) `{ agent: false }`, and (c) `Upgrade: websocket` CONNECT!
     let js_script = r#"
 const https = require("node:https");
-const agent = new https.Agent({ keepAlive: false });
-const req = https.request(
-  "https://api.stripe.test/v1/charges",
-  {
-    agent,
-    headers: { Authorization: "Bearer " + process.env.STRIPE_SECRET_KEY },
-  },
-  (res) => {
-    let body = "";
-    res.setEncoding("utf8");
-    res.on("data", (chunk) => (body += chunk));
-    res.on("end", () => {
-      console.log(JSON.stringify({ status: res.statusCode, body }));
+
+function doReq(urlOrOpts, opts) {
+  return new Promise((resolve, reject) => {
+    const cb = (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => (body += chunk));
+      res.on("end", () => {
+        if (res.socket) res.socket.destroy();
+        resolve({ status: res.statusCode, body });
+      });
+    };
+    const req =
+      opts !== undefined
+        ? https.request(urlOrOpts, opts, cb)
+        : https.request(urlOrOpts, cb);
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+function doWsUpgrade(opts) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(opts, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => (body += chunk));
+      res.on("end", () => {
+        if (res.socket) res.socket.destroy();
+        resolve({ status: res.statusCode, body });
+      });
     });
-  }
-);
-req.on("error", (err) => {
+    req.on("upgrade", (res, sock) => {
+      sock.destroy();
+      resolve({ status: res.statusCode, body: "upgraded" });
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+(async () => {
+  const auth = "Bearer " + process.env.STRIPE_SECRET_KEY;
+  const r1 = await doReq("https://api.stripe.test/v1/charges", {
+    agent: new https.Agent({ keepAlive: false }),
+    headers: { Authorization: auth },
+  });
+  const r2 = await doReq("https://api.stripe.test/v1/agent-false", {
+    agent: false,
+    headers: { Authorization: auth },
+  });
+  const r3 = await doWsUpgrade({
+    host: "api.stripe.test:443",
+    path: "/v1/ws-upgrade",
+    headers: {
+      Authorization: auth,
+      Upgrade: "websocket",
+      Connection: "Upgrade",
+      "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+      "Sec-WebSocket-Version": "13",
+    },
+  });
+  console.log(JSON.stringify({ r1, r2, r3 }));
+  process.exit(0);
+})().catch((err) => {
   console.error(err);
   process.exit(2);
 });
-req.end();
 "#;
+    let proxy_url_clone = proxy_url.clone();
+    let extra_ca_clone = extra_ca.clone();
+    let node_options_clone = node_options.clone();
+    let standin_clone = standin.clone();
     let output = tokio::task::spawn_blocking(move || {
         std::process::Command::new("node")
             .arg("-e")
             .arg(js_script)
-            .env("HTTPS_PROXY", &proxy_url)
-            .env("https_proxy", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url_clone)
+            .env("https_proxy", &proxy_url_clone)
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("NODE_USE_ENV_PROXY", "1")
-            .env("NODE_EXTRA_CA_CERTS", &extra_ca)
-            .env("NODE_OPTIONS", &node_options)
-            .env("STRIPE_SECRET_KEY", &standin)
+            .env("NODE_EXTRA_CA_CERTS", &extra_ca_clone)
+            .env("NODE_OPTIONS", &node_options_clone)
+            .env("STRIPE_SECRET_KEY", &standin_clone)
             .output()
             .expect("spawn node")
     })
     .await
     .unwrap();
 
+    let stderr_str = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "node script failed: stdout={} stderr={}",
+        "node script failed: stdout={} stderr={stderr_str}",
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
     );
+    assert!(
+        !stderr_str.contains("UNDICI-EHPA"),
+        "UNDICI-EHPA experimental warning must be suppressed by preload: {stderr_str}"
+    );
+
     let parsed: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("parse node JSON output");
-    assert_eq!(parsed["status"], 200);
-    let body = parsed["body"].as_str().unwrap();
-    assert!(
-        !body.contains(real_secret),
-        "real secret MUST be scrubbed from response body: {body}"
+    for key in ["r1", "r2"] {
+        assert_eq!(parsed[key]["status"], 200, "case {key} failed: {parsed}");
+        let body = parsed[key]["body"].as_str().unwrap();
+        assert!(
+            !body.contains(real_secret),
+            "real secret MUST be scrubbed from {key} response body: {body}"
+        );
+    }
+    assert_eq!(
+        parsed["r3"]["status"], 101,
+        "WebSocket upgrade through CONNECT must return 101 Switching Protocols: {parsed}"
     );
 
     {
-        let seen = observed_auth.lock().unwrap();
+        let seen = observed_requests.lock().unwrap();
         assert_eq!(
-            seen.as_slice(),
-            &[format!("Bearer {real_secret}")],
-            "upstream must receive real substituted secret"
+            seen.len(),
+            3,
+            "all 3 requests must reach upstream: {seen:?}"
+        );
+        for (path, auth, _) in seen.iter() {
+            assert_eq!(
+                auth,
+                &format!("Bearer {real_secret}"),
+                "upstream must receive substituted secret for {path}"
+            );
+        }
+        assert!(
+            seen.iter()
+                .any(|(path, _, upg)| path == "/v1/ws-upgrade"
+                    && upg.as_deref() == Some("websocket")),
+            "WebSocket upgrade request must arrive cleanly through CONNECT tunnel: {seen:?}"
         );
     }
+
+    // 6. Verify simulated Node 18.20.8 gracefully disables preload without crashing.
+    let preload_str = preload_path.to_string_lossy().into_owned();
+    let old_node_out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("node")
+            .arg("-e")
+            .arg(format!(
+                "Object.defineProperty(process.versions, 'node', {{ value: '18.20.8' }}); \
+                 require({:?}); console.log('old-node-ok');",
+                preload_str
+            ))
+            .env_remove("NODE_OPTIONS")
+            .output()
+            .expect("spawn simulated old node")
+    })
+    .await
+    .unwrap();
+    assert!(old_node_out.status.success());
+    assert!(String::from_utf8_lossy(&old_node_out.stdout).contains("old-node-ok"));
+    assert!(
+        String::from_utf8_lossy(&old_node_out.stderr)
+            .contains("LPM HTTPS credential proxy preload is disabled")
+    );
 
     // Preload script must only use `node:` builtins.
     assert!(!BROKER_PRELOAD_SCRIPT.contains("require('http')"));

@@ -21,6 +21,22 @@
     return;
   }
 
+  // Suppress Node's ExperimentalWarning for NODE_USE_ENV_PROXY here rather than
+  // via NODE_OPTIONS=--disable-warning=... so Node < 20.11 keeps starting cleanly.
+  const origEmitWarning = process.emitWarning;
+  if (typeof origEmitWarning === 'function') {
+    process.emitWarning = function lpmEmitWarning(warning, type, code) {
+      if (
+        code === 'UNDICI-EHPA' ||
+        (type && typeof type === 'object' && type.code === 'UNDICI-EHPA') ||
+        (warning && typeof warning === 'object' && warning.code === 'UNDICI-EHPA')
+      ) {
+        return;
+      }
+      return origEmitWarning.apply(this, arguments);
+    };
+  }
+
   const proxyUrlRaw = process.env.HTTPS_PROXY || process.env.https_proxy;
   if (!proxyUrlRaw) return;
 
@@ -78,6 +94,13 @@
     }
 
     LpmProxyAgent.prototype = baseProto;
+    // Update prototype.constructor so Node's `{ agent: false }` path
+    // (`new defaultAgent.constructor()`) also inherits `proxyEnv`.
+    Object.defineProperty(baseProto, 'constructor', {
+      value: LpmProxyAgent,
+      configurable: true,
+      writable: true,
+    });
     Object.setPrototypeOf(LpmProxyAgent, OrigAgent);
     mod.Agent = LpmProxyAgent;
   }
@@ -88,8 +111,13 @@
   function isWebsocketUpgrade(options) {
     const headers = options && options.headers;
     if (!headers || typeof headers !== 'object') return false;
-    for (const key of Object.keys(headers)) {
-      if (key.toLowerCase() === 'upgrade') {
+    const direct =
+      headers.upgrade !== undefined ? headers.upgrade : headers.Upgrade;
+    if (typeof direct === 'string') {
+      return direct.toLowerCase() === 'websocket';
+    }
+    for (const key in headers) {
+      if (key.length === 7 && key.toLowerCase() === 'upgrade') {
         const val = headers[key];
         if (typeof val === 'string' && val.toLowerCase() === 'websocket') {
           return true;
@@ -102,19 +130,32 @@
   function isNoProxyHost(hostname) {
     const raw = process.env.NO_PROXY || process.env.no_proxy || '';
     if (!raw) return false;
-    const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    const host = String(hostname || '')
+      .toLowerCase()
+      .replace(/^\[|\]$/g, '')
+      .replace(/\.+$/, '');
     if (!host) return false;
-    const entries = raw.split(',');
+    const entries = raw.split(/[,\s]+/);
     for (let i = 0; i < entries.length; i += 1) {
       let entry = entries[i].trim().toLowerCase();
       if (!entry) continue;
       if (entry === '*') return true;
+      const schemeIdx = entry.indexOf('://');
+      if (schemeIdx !== -1) entry = entry.slice(schemeIdx + 3);
+      const slashIdx = entry.indexOf('/');
+      if (slashIdx !== -1) entry = entry.slice(0, slashIdx);
       const colonIdx = entry.lastIndexOf(':');
       if (colonIdx > 0 && !entry.includes(']')) {
         entry = entry.slice(0, colonIdx);
       }
+      entry = entry.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+      if (!entry) continue;
       if (entry.startsWith('*.')) {
         entry = entry.slice(1);
+      } else if (entry.startsWith('*') && entry.length > 1) {
+        const suffix = entry.slice(1);
+        if (host === suffix || host.endsWith(suffix)) return true;
+        continue;
       }
       if (entry.startsWith('.')) {
         if (host === entry.slice(1) || host.endsWith(entry)) return true;
@@ -125,6 +166,27 @@
     return false;
   }
 
+  function splitHostPort(rawHost) {
+    if (!rawHost || typeof rawHost !== 'string') return { host: '', port: 0 };
+    if (rawHost.startsWith('[')) {
+      const end = rawHost.indexOf(']');
+      if (end !== -1) {
+        const host = rawHost.slice(1, end);
+        const rest = rawHost.slice(end + 1);
+        const port = rest.startsWith(':') ? Number(rest.slice(1)) || 0 : 0;
+        return { host, port };
+      }
+    }
+    const colon = rawHost.lastIndexOf(':');
+    if (colon > 0 && rawHost.indexOf(':') === colon) {
+      const port = Number(rawHost.slice(colon + 1)) || 0;
+      if (port > 0) {
+        return { host: rawHost.slice(0, colon), port };
+      }
+    }
+    return { host: rawHost, port: 0 };
+  }
+
   function createProxyTunnelSocket(targetHost, targetPort, tlsOpts, onSocket) {
     const net = require('node:net');
     const tls = require('node:tls');
@@ -133,7 +195,7 @@
       parsedProxy = new URL(process.env.HTTPS_PROXY || process.env.https_proxy);
     } catch (err) {
       onSocket(err);
-      return null;
+      return;
     }
 
     const proxyHost = parsedProxy.hostname;
@@ -157,14 +219,36 @@
     let settled = false;
     let buf = Buffer.alloc(0);
 
+    function cleanup() {
+      rawSock.setTimeout(0);
+      rawSock.removeListener('data', onData);
+      rawSock.removeListener('error', fail);
+      rawSock.removeListener('end', onEarlyClose);
+      rawSock.removeListener('close', onEarlyClose);
+      rawSock.removeListener('timeout', onTimeout);
+    }
+
     function fail(err) {
       if (settled) return;
       settled = true;
+      cleanup();
+      buf = Buffer.alloc(0);
       rawSock.destroy();
       onSocket(err);
     }
 
+    function onEarlyClose() {
+      fail(new Error('HTTPS proxy closed connection before CONNECT completed'));
+    }
+
+    function onTimeout() {
+      fail(new Error('HTTPS proxy CONNECT timed out'));
+    }
+
+    rawSock.setTimeout(30_000, onTimeout);
     rawSock.once('error', fail);
+    rawSock.once('end', onEarlyClose);
+    rawSock.once('close', onEarlyClose);
     rawSock.once('connect', () => {
       rawSock.write(connectHead);
     });
@@ -178,8 +262,6 @@
         }
         return;
       }
-      rawSock.removeListener('data', onData);
-      rawSock.removeListener('error', fail);
       const statusLine = buf.subarray(0, buf.indexOf('\r\n')).toString('latin1');
       const match = /^HTTP\/1\.[01]\s+(\d{3})/.exec(statusLine);
       const statusCode = match ? Number(match[1]) : 0;
@@ -188,10 +270,12 @@
         return;
       }
       const leftover = buf.subarray(headerEnd + 4);
+      settled = true;
+      cleanup();
+      buf = Buffer.alloc(0);
       if (leftover.length > 0) {
         rawSock.unshift(leftover);
       }
-      settled = true;
       const tlsSocket = tls.connect(
         Object.assign({}, tlsOpts, {
           socket: rawSock,
@@ -202,27 +286,20 @@
     }
 
     rawSock.on('data', onData);
-    return rawSock;
+    // Return undefined so ClientRequest waits asynchronously for onSocket(null, tlsSocket)
+    // and never writes plaintext HTTP onto rawSock before CONNECT finishes.
+    return undefined;
   }
 
   const origHttpsRequest = https.request;
   if (typeof origHttpsRequest === 'function') {
     https.request = function lpmWrappedHttpsRequest(input, options, cb) {
-      let opts;
-      let targetUrl = null;
-      let callback = cb;
-      if (typeof input === 'string' || input instanceof URL) {
-        targetUrl = typeof input === 'string' ? new URL(input) : input;
-        if (typeof options === 'function') {
-          callback = options;
-          opts = {};
-        } else {
-          opts = options || {};
-        }
-      } else {
-        opts = input || {};
-        callback = typeof options === 'function' ? options : cb;
-      }
+      const hasInputUrl = typeof input === 'string' || input instanceof URL;
+      const opts = hasInputUrl
+        ? typeof options === 'function' || !options
+          ? {}
+          : options
+        : input || {};
 
       if (
         !isWebsocketUpgrade(opts) ||
@@ -234,16 +311,40 @@
         return origHttpsRequest.apply(this, arguments);
       }
 
+      let targetUrl = null;
+      let callback = cb;
+      if (hasInputUrl) {
+        targetUrl = typeof input === 'string' ? new URL(input) : input;
+        if (typeof options === 'function') {
+          callback = options;
+        }
+      } else {
+        callback = typeof options === 'function' ? options : cb;
+      }
+
+      const hostParts = !opts.hostname ? splitHostPort(opts.host) : { host: '', port: 0 };
       const targetHost =
-        (targetUrl && targetUrl.hostname) || opts.hostname || opts.host || '';
+        (targetUrl && targetUrl.hostname) ||
+        opts.hostname ||
+        hostParts.host ||
+        '';
       const targetPort =
-        Number((targetUrl && targetUrl.port) || opts.port) || 443;
+        Number((targetUrl && targetUrl.port) || opts.port || hostParts.port) ||
+        443;
       if (!targetHost || isNoProxyHost(targetHost)) {
         return origHttpsRequest.apply(this, arguments);
       }
 
       const patchedOpts = Object.assign({}, opts, {
-        agent: false,
+        // Must be undefined (not false) so http.ClientRequest invokes createConnection,
+        // and defaultPort/protocol/hostname/port must be pinned so Node does not
+        // fall back to HTTP port 80 for the Host header when agent is undefined.
+        agent: undefined,
+        protocol: opts.protocol || (targetUrl && targetUrl.protocol) || 'https:',
+        hostname: targetHost,
+        host: targetHost,
+        port: targetPort,
+        defaultPort: 443,
         createConnection(connOpts, onCreate) {
           return createProxyTunnelSocket(
             targetHost,

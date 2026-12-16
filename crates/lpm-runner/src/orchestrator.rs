@@ -1505,16 +1505,12 @@ pub fn run_services_with_config(
         crate::dotenv::OverridePolicy::Apply,
     )?;
     let _mask_guard = loaded.activate_masking();
-    let broker_warning_vars = loaded.layers.vault_values_map();
-    let broker_guard =
-        loaded.open_broker_session(project_dir, config, Some("dev"), &broker_warning_vars)?;
     let validate_schema = !crate::script::should_skip_env_validation();
     let validator = config
         .filter(|_| validate_schema)
         .and_then(|config| config.env_schema.as_ref())
         .map(lpm_env::EnvValidator::new);
     let mut service_paths = HashMap::with_capacity(active_services.len());
-
     let mut service_envs = HashMap::with_capacity(active_services.len());
     for (name, service) in active_services.iter() {
         let mut env = loaded.layers.compose_service(&service.env)?;
@@ -1532,8 +1528,45 @@ pub fn run_services_with_config(
             .get(name)
             .unwrap_or(&crate::bin_path::ManagedRuntimeHint::Unknown);
         let service_path = service_path_for_cwd(&service_cwds[name], runtime_hint)?;
+        crate::dotenv::prevalidate_non_brokered_env(
+            &env,
+            validator.as_ref(),
+            lpm_env::EvalContext {
+                environment: loaded.env_name.as_deref().unwrap_or("default"),
+                stage: lpm_env::EnvStage::Development,
+                service: Some(name),
+            },
+            &service_path.value,
+            validate_schema,
+        )
+        .map_err(|error| LpmError::EnvValidation(format!("service '{name}': {error}")))?;
+        service_paths.insert(name.clone(), service_path);
+        service_envs.insert(name.clone(), env);
+    }
+
+    let (broker_warning_vars, service_cmd_hint) =
+        if loaded.layers.has_brokered_credentials() || loaded.layers.brokered().is_present() {
+            let hint = active_services
+                .values()
+                .map(|s| s.command.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (loaded.layers.vault_values_map(), Some(hint))
+        } else {
+            (HashMap::new(), None)
+        };
+    let broker_guard = loaded.open_broker_session(
+        project_dir,
+        config,
+        Some("lpm dev"),
+        service_cmd_hint.as_deref(),
+        &broker_warning_vars,
+    )?;
+
+    for (name, env) in service_envs.iter_mut() {
+        let service_path = &service_paths[name];
         crate::dotenv::validate_child_env_with_trusted(
-            &mut env,
+            env,
             validator.as_ref(),
             lpm_env::EvalContext {
                 environment: loaded.env_name.as_deref().unwrap_or("default"),
@@ -1545,8 +1578,6 @@ pub fn run_services_with_config(
             broker_guard.trusted_env(),
         )
         .map_err(|error| LpmError::EnvValidation(format!("service '{name}': {error}")))?;
-        service_paths.insert(name.clone(), service_path);
-        service_envs.insert(name.clone(), env);
     }
     if let Some(on_environment_loaded) = options.on_environment_loaded.take() {
         on_environment_loaded(crate::script::DevEnvironmentSummary {

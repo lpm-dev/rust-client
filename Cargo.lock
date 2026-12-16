@@ -4310,6 +4310,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "rand 0.10.5",
  "schemars",
+ "security-framework 3.7.0",
  "serde",
  "serde_json",
  "serde_path_to_error",

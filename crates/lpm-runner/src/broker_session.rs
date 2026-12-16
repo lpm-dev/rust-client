@@ -9,10 +9,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,8 +20,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use lpm_broker_client::BrokerClient;
 use lpm_broker_protocol::{
     BrokerError, BrokerErrorCode, CloseSessionRequest, OpenSessionRequest, OpenedSession,
-    RenewSessionRequest, RequestMode, SessionId,
+    RenewSessionRequest, RequestMode, SessionId, SessionStatusRequest,
 };
+use lpm_common::sanitize_terminal_inline;
 use lpm_common::secret_mask::SecretInput;
 use lpm_common::{
     ENV_BROKER_APPROVAL_CANCELLED, ENV_BROKER_APPROVAL_DECLINED, ENV_BROKER_APPROVAL_UNAVAILABLE,
@@ -34,13 +35,14 @@ use lpm_common::{
 };
 use lpm_vault::PgConnectionMode;
 use rand::Rng as _;
+use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 /// Embedded Node.js startup proxy preload script (builtins only, <= 5 ms).
 pub const BROKER_PRELOAD_SCRIPT: &str = include_str!("broker_preload.cjs");
 
 /// Base-CA bundle cache format version (bump if composition changes).
-const BASE_CA_CACHE_VERSION: u32 = 1;
+const BASE_CA_CACHE_VERSION: u32 = 2;
 /// Replacing CA bundle env variables (must receive a full root bundle + session CA).
 const REPLACING_CA_ENV_VARS: [&str; 4] = [
     "SSL_CERT_FILE",
@@ -56,8 +58,16 @@ const MAX_PARENT_CA_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RENEW_INTERVAL: Duration = Duration::from_secs(30);
 /// Minimum sleep between lease renewals (allows fast renewal in short-lived tests).
 const MIN_RENEW_INTERVAL: Duration = Duration::from_millis(200);
+/// Short non-interactive RPC timeout for lease renewal and status probes.
+const RENEW_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Short non-interactive RPC timeout for session close on shutdown.
+const CLOSE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum time to wait for a previously bound PG port to stop listening before resuming.
 const PG_RESUME_PORT_QUIET_WAIT: Duration = Duration::from_secs(2);
+/// Maximum byte length of a sanitized `command_label` sent to the Agent.
+const MAX_SAFE_COMMAND_LABEL_BYTES: usize = 128;
+/// Consecutive transient renewal failures tolerated before declaring restart/failure.
+const MAX_TRANSIENT_RENEW_FAILURES: u32 = 3;
 
 /// How a command interacts with Level-3 brokered credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,18 +77,43 @@ pub enum BrokerPolicy {
     /// orchestrator services).
     #[default]
     Open,
-    /// Inspect/describe brokered state without opening a live session.
-    Describe,
     /// Omit brokered credentials (e.g. `env print`, `env export`, `env get`).
     Omit,
+}
+
+/// Process-scoped cache key so parallel workspace tasks targeting the same
+/// vault, environment, binding subset, and local-domain set share one session
+/// and port allocation until the last task exits.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SharedSessionKey {
+    vault_id: String,
+    environment: String,
+    binding_ids: Option<Vec<String>>,
+    local_domains: Vec<String>,
+    endpoint_key: Option<String>,
 }
 
 static ACTIVE_SESSIONS: LazyLock<Mutex<Vec<Weak<BrokerSessionInner>>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
+static SHARED_SESSIONS: LazyLock<Mutex<HashMap<SharedSessionKey, Weak<BrokerSessionInner>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static WEBPKI_ROOTS_DIGEST: LazyLock<String> = LazyLock::new(|| {
+    let mut hasher = Sha256::new();
+    for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        hasher.update((cert.as_ref().len() as u32).to_le_bytes());
+        hasher.update(cert.as_ref());
+    }
+    hex::encode(hasher.finalize())
+});
+
 /// Closes every active Level-3 broker session registered in this process and
 /// deletes their per-run `0700` directories.
 pub fn close_all_active_sessions(cancel_queries: bool) {
+    if let Ok(mut shared) = SHARED_SESSIONS.lock() {
+        shared.clear();
+    }
     let sessions: Vec<Arc<BrokerSessionInner>> = {
         let Ok(mut guard) = ACTIVE_SESSIONS.lock() else {
             return;
@@ -136,10 +171,16 @@ impl ActiveBrokerSession {
 struct BrokerSessionInner {
     initial_opened: OpenedSession,
     session_id: Mutex<SessionId>,
+    expires_at_ms: AtomicU64,
     resume_base: OpenSessionRequest,
     pg_ports: BTreeMap<String, u16>,
+    pg_tokens: BTreeMap<String, Zeroizing<String>>,
     had_https: bool,
     run_dir: Option<PathBuf>,
+    preload_path: Option<PathBuf>,
+    base_trusted_env: Vec<(String, String)>,
+    session_token_inputs: Vec<SecretInput>,
+    shared_key: Option<SharedSessionKey>,
     closed: AtomicBool,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
     renew_thread: Mutex<Option<JoinHandle<()>>>,
@@ -150,6 +191,17 @@ impl BrokerSessionInner {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        if let Some(key) = &self.shared_key
+            && let Ok(mut shared) = SHARED_SESSIONS.lock()
+        {
+            let matches_self = shared
+                .get(key)
+                .and_then(Weak::upgrade)
+                .is_none_or(|arc| std::ptr::eq(Arc::as_ptr(&arc), self));
+            if matches_self {
+                shared.remove(key);
+            }
+        }
         {
             let (lock, cvar) = &*self.stop_signal;
             if let Ok(mut stopped) = lock.lock() {
@@ -157,17 +209,16 @@ impl BrokerSessionInner {
                 cvar.notify_all();
             }
         }
-        if let Ok(mut handle_slot) = self.renew_thread.lock()
-            && let Some(handle) = handle_slot.take()
-            && handle.thread().id() != thread::current().id()
-        {
-            let _ = handle.join();
-        }
+
+        // Send CloseSession with a short non-interactive timeout and remove
+        // the per-run 0700 directory BEFORE joining the renewal thread so
+        // shutdown never stalls behind an in-flight renewal RPC.
         let sid = self
             .session_id
             .lock()
             .map_or_else(|e| e.into_inner().clone(), |g| g.clone());
-        let mut client = BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"));
+        let mut client = BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"))
+            .with_request_timeout(CLOSE_RPC_TIMEOUT);
         let _ = client.close_session(&CloseSessionRequest {
             session_id: sid,
             cancel_queries,
@@ -175,6 +226,27 @@ impl BrokerSessionInner {
         if let Some(dir) = &self.run_dir {
             let _ = fs::remove_dir_all(dir);
         }
+
+        if let Ok(mut handle_slot) = self.renew_thread.lock()
+            && let Some(handle) = handle_slot.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    fn trusted_env_for_caller(
+        &self,
+        existing_trusted_node_options: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let mut out = self.base_trusted_env.clone();
+        if let Some(preload_path) = &self.preload_path {
+            out.push((
+                "NODE_OPTIONS".to_owned(),
+                merge_trusted_node_options(existing_trusted_node_options, preload_path),
+            ));
+        }
+        out
     }
 }
 
@@ -190,6 +262,37 @@ pub struct BrokerSessionSetup {
     pub trusted_env: Vec<(String, String)>,
     pub session_token_inputs: Vec<SecretInput>,
     pub banners: Vec<String>,
+}
+
+/// Sanitizes a short display label for `OpenSessionRequest.command_label` so
+/// raw script bodies (which may exceed 256 bytes, contain newlines, or carry
+/// literal tokens) are never sent to LPM Vault Agent or the Vault UI.
+pub fn sanitize_command_label(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !out.is_empty() && !prev_ws {
+                if out.len() >= MAX_SAFE_COMMAND_LABEL_BYTES {
+                    break;
+                }
+                out.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_SAFE_COMMAND_LABEL_BYTES {
+            break;
+        }
+        out.push(ch);
+        prev_ws = false;
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 /// Combined RAII guard held by every command/script/dev launcher for the full
@@ -221,10 +324,10 @@ impl BrokerRuntimeGuard {
         self.session.as_ref()
     }
 
-    /// Opens a Level-3 broker session when needed, activates `[lpm-session]`
-    /// output masking for its ephemeral tokens, prints startup banners, and
-    /// merges its trusted env vars with `existing_trusted` (preserving e.g.
-    /// `exec`'s trusted `NODE_OPTIONS` alongside `--require lpm-proxy-preload.cjs`).
+    /// Opens (or reuses an active process-shared) Level-3 broker session when
+    /// needed, activates `[lpm-session]` output masking for its ephemeral
+    /// tokens, prints startup banners, and merges its trusted env vars with
+    /// `existing_trusted`.
     #[allow(clippy::too_many_arguments)]
     pub fn open_for_layers(
         project_dir: &Path,
@@ -232,7 +335,10 @@ impl BrokerRuntimeGuard {
         values_environment: &str,
         vault_id_hint: Option<&str>,
         brokered: &lpm_vault::EffectiveBrokered,
+        allowed_binding_ids: Option<&[String]>,
         command_label: Option<&str>,
+        banner_command_hint: Option<&str>,
+        local_domains: &[String],
         existing_trusted: &[(String, String)],
         child_vars_for_warnings: &HashMap<String, String>,
         policy: BrokerPolicy,
@@ -249,7 +355,10 @@ impl BrokerRuntimeGuard {
             values_environment,
             vault_id_hint,
             brokered,
+            allowed_binding_ids,
             command_label,
+            banner_command_hint,
+            local_domains,
             existing_node_options,
             child_vars_for_warnings,
             policy,
@@ -288,31 +397,10 @@ impl BrokerRuntimeGuard {
     }
 }
 
-static PENDING_LOCAL_BIN_GUARDS: LazyLock<Mutex<Vec<BrokerRuntimeGuard>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
-
-/// Retains a [`BrokerRuntimeGuard`] created by `build_local_bin_command*`
-/// until `run_built_local_bin_command` completes (or process shutdown).
-pub(crate) fn retain_local_bin_guard(guard: BrokerRuntimeGuard) {
-    if guard.session.is_some()
-        && let Ok(mut slot) = PENDING_LOCAL_BIN_GUARDS.lock()
-    {
-        slot.push(guard);
-    }
-}
-
-/// Takes any retained local-bin broker guards so they stay alive for the
-/// duration of `run_built_local_bin_command` and close immediately on return.
-pub(crate) fn take_local_bin_guards() -> Vec<BrokerRuntimeGuard> {
-    PENDING_LOCAL_BIN_GUARDS
-        .lock()
-        .map(|mut slot| std::mem::take(&mut *slot))
-        .unwrap_or_default()
-}
-
-/// Opens a Level-3 broker session when `policy == BrokerPolicy::Open` and the
-/// project's effective brokered mirror has active bindings for `environment`
-/// (or fails closed when `EffectiveBrokered::FailClosed`).
+/// Opens (or reuses a live process-scoped) Level-3 broker session when
+/// `policy == BrokerPolicy::Open` and the project's effective brokered mirror
+/// has active bindings for `environment` (or fails closed when
+/// `EffectiveBrokered::FailClosed`).
 #[allow(clippy::too_many_arguments)]
 pub fn open_broker_session_if_needed(
     project_dir: &Path,
@@ -320,7 +408,10 @@ pub fn open_broker_session_if_needed(
     values_environment: &str,
     vault_id_hint: Option<&str>,
     brokered: &lpm_vault::EffectiveBrokered,
+    allowed_binding_ids: Option<&[String]>,
     command_label: Option<&str>,
+    banner_command_hint: Option<&str>,
+    local_domains: &[String],
     existing_trusted_node_options: Option<&str>,
     child_vars_for_warnings: &HashMap<String, String>,
     policy: BrokerPolicy,
@@ -354,6 +445,9 @@ pub fn open_broker_session_if_needed(
             if !has_for_env {
                 return Ok(None);
             }
+            if allowed_binding_ids.is_some_and(|ids| ids.is_empty()) {
+                return Ok(None);
+            }
         }
     }
 
@@ -382,6 +476,63 @@ pub fn open_broker_session_if_needed(
             })?,
     };
 
+    let effective_env = if brokered_env_present(brokered, environment) {
+        environment
+    } else {
+        values_environment
+    };
+
+    let normalized_binding_ids: Option<Vec<String>> = allowed_binding_ids.map(|ids| {
+        let mut sorted: Vec<String> = ids.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        sorted
+    });
+    let mut normalized_domains: Vec<String> = local_domains
+        .iter()
+        .map(|d| normalize_host_for_match(d))
+        .filter(|d| !d.is_empty())
+        .collect();
+    normalized_domains.sort();
+    normalized_domains.dedup();
+
+    let shared_key = SharedSessionKey {
+        vault_id: vault_id.clone(),
+        environment: effective_env.to_owned(),
+        binding_ids: normalized_binding_ids.clone(),
+        local_domains: normalized_domains.clone(),
+        endpoint_key: lpm_broker_client::active_endpoint_cache_key(),
+    };
+
+    let mirror_entries = match brokered {
+        lpm_vault::EffectiveBrokered::Mirror(mirror) => mirror.0.get(effective_env),
+        _ => None,
+    };
+
+    // Reuse an already-live session for the same `(vault, env, bindings)` in
+    // this process so parallel workspace tasks share one session and port slot.
+    if let Ok(mut shared) = SHARED_SESSIONS.lock() {
+        shared.retain(|_, w| w.strong_count() > 0);
+        if let Some(existing) = shared.get(&shared_key).and_then(Weak::upgrade)
+            && !existing.closed.load(Ordering::Acquire)
+        {
+            let trusted_env = existing.trusted_env_for_caller(existing_trusted_node_options);
+            let session_token_inputs = existing.session_token_inputs.clone();
+            let banners = collect_broker_banners(
+                &existing.initial_opened,
+                mirror_entries,
+                child_vars_for_warnings,
+                banner_command_hint,
+            );
+            return Ok(Some(BrokerSessionSetup {
+                session: ActiveBrokerSession { inner: existing },
+                trusted_env,
+                session_token_inputs,
+                banners,
+            }));
+        }
+    }
+
     let home = lpm_vault::home_scope_for_current_process().map_err(|err| {
         LpmError::env_broker(
             ENV_BROKER_SCOPE_DENIED,
@@ -393,21 +544,17 @@ pub fn open_broker_session_if_needed(
         )
     })?;
 
-    let effective_env = if brokered_env_present(brokered, environment) {
-        environment
-    } else {
-        values_environment
-    };
-
+    let safe_label = command_label.and_then(sanitize_command_label);
     let base_request = OpenSessionRequest {
         home,
         vault_id,
         environment: effective_env.to_owned(),
         project_root: Some(project_dir.to_string_lossy().into_owned()),
-        command_label: command_label.map(str::to_owned),
-        binding_ids: None,
+        command_label: safe_label,
+        binding_ids: normalized_binding_ids,
         requested_lifetime_secs: None,
         resume_ports: BTreeMap::new(),
+        resume_pg_tokens: BTreeMap::new(),
         resume_session_id: None,
         resume_had_https: false,
         mode: RequestMode::Normal,
@@ -416,16 +563,23 @@ pub fn open_broker_session_if_needed(
     let mut client = BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"));
     let opened = open_session_with_locked_screen_fallback(&mut client, &base_request)?;
 
-    let parent_env: HashMap<String, String> = std::env::vars().collect();
-    let cache_root = broker_cache_root();
-    materialize_broker_session_setup(
+    let parent_env: HashMap<String, String> = if opened.http_proxy.is_some() {
+        std::env::vars().collect()
+    } else {
+        HashMap::new()
+    };
+    let cache_root = broker_cache_root()?;
+    materialize_broker_session_setup_inner(
         opened,
         base_request,
         &cache_root,
-        command_label,
+        mirror_entries,
+        banner_command_hint,
+        &normalized_domains,
         existing_trusted_node_options,
         &parent_env,
         child_vars_for_warnings,
+        Some(shared_key),
     )
     .map(Some)
 }
@@ -502,33 +656,40 @@ fn open_session_with_locked_screen_fallback(
 /// Materializes trusted environment variables, per-run `0700` HTTPS files,
 /// masking tokens, startup banners, and the background lease-renewal thread for
 /// an already-opened [`OpenedSession`].
-pub(crate) fn materialize_broker_session_setup(
+#[allow(clippy::too_many_arguments)]
+fn materialize_broker_session_setup_inner(
     opened: OpenedSession,
     resume_base: OpenSessionRequest,
     cache_root: &Path,
-    command_label: Option<&str>,
+    mirror_entries: Option<&BTreeMap<String, lpm_vault::BrokeredKeyEntry>>,
+    banner_command_hint: Option<&str>,
+    local_domains: &[String],
     existing_trusted_node_options: Option<&str>,
     parent_env: &HashMap<String, String>,
     child_vars_for_warnings: &HashMap<String, String>,
+    shared_key: Option<SharedSessionKey>,
 ) -> Result<BrokerSessionSetup, LpmError> {
-    let mut trusted_env: Vec<(String, String)> = Vec::new();
+    let mut base_trusted_env: Vec<(String, String)> = Vec::new();
     let mut session_token_inputs: Vec<SecretInput> = Vec::new();
     let mut pg_ports: BTreeMap<String, u16> = BTreeMap::new();
+    let mut pg_tokens: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
 
     for pg in &opened.pg_grants {
         pg_ports.insert(pg.binding_id.clone(), pg.local_port);
         if !pg.session_token.is_empty() {
+            pg_tokens.insert(pg.binding_id.clone(), pg.session_token.clone());
             session_token_inputs.push(SecretInput::session_token(
                 pg.session_token.as_bytes().to_vec(),
             ));
         }
         for (k, v) in &pg.standin_env {
-            trusted_env.push((k.clone(), v.as_str().to_owned()));
+            base_trusted_env.push((k.clone(), v.as_str().to_owned()));
         }
     }
 
     let had_https = opened.http_proxy.is_some();
     let mut run_dir: Option<PathBuf> = None;
+    let mut preload_path: Option<PathBuf> = None;
 
     if let Some(http) = &opened.http_proxy {
         if !http.proxy_token.is_empty() {
@@ -537,7 +698,7 @@ pub(crate) fn materialize_broker_session_setup(
             ));
         }
         for (k, v) in &http.standins {
-            trusted_env.push((k.clone(), v.clone()));
+            base_trusted_env.push((k.clone(), v.clone()));
         }
 
         let dir = create_per_run_broker_dir(cache_root)?;
@@ -555,60 +716,73 @@ pub(crate) fn materialize_broker_session_setup(
             }
         };
 
+        let existing_session_proxy = env_lookup_ci(parent_env, lpm_http::LPM_SESSION_PROXY_ENV);
         let parent_https_proxy = env_lookup_ci(parent_env, "HTTPS_PROXY")
             .or_else(|| env_lookup_ci(parent_env, "https_proxy"));
-        let lpm_session_proxy = compute_lpm_session_proxy_value(parent_https_proxy);
+        let lpm_session_proxy =
+            compute_lpm_session_proxy_value(existing_session_proxy, parent_https_proxy);
 
         let parent_no_proxy =
             env_lookup_ci(parent_env, "NO_PROXY").or_else(|| env_lookup_ci(parent_env, "no_proxy"));
-        let effective_no_proxy = build_effective_no_proxy(parent_no_proxy, &http.bound_hosts);
+        let effective_no_proxy =
+            build_effective_no_proxy_with_locals(parent_no_proxy, &http.bound_hosts, local_domains);
 
-        trusted_env.push(("HTTPS_PROXY".to_owned(), http.proxy_url.as_str().to_owned()));
-        trusted_env.push(("https_proxy".to_owned(), http.proxy_url.as_str().to_owned()));
-        trusted_env.push(("NO_PROXY".to_owned(), effective_no_proxy.clone()));
-        trusted_env.push(("no_proxy".to_owned(), effective_no_proxy));
-        trusted_env.push((
+        base_trusted_env.push(("HTTPS_PROXY".to_owned(), http.proxy_url.as_str().to_owned()));
+        base_trusted_env.push(("https_proxy".to_owned(), http.proxy_url.as_str().to_owned()));
+        base_trusted_env.push(("NO_PROXY".to_owned(), effective_no_proxy.clone()));
+        base_trusted_env.push(("no_proxy".to_owned(), effective_no_proxy));
+        base_trusted_env.push((
             lpm_http::LPM_SESSION_PROXY_ENV.to_owned(),
             lpm_session_proxy,
         ));
-        trusted_env.push(("NODE_USE_ENV_PROXY".to_owned(), "1".to_owned()));
+        base_trusted_env.push(("NODE_USE_ENV_PROXY".to_owned(), "1".to_owned()));
 
         for (var, path) in files.ca_env_vars {
-            trusted_env.push((var, path.to_string_lossy().into_owned()));
+            base_trusted_env.push((var, path.to_string_lossy().into_owned()));
         }
 
-        if let Some(preload_path) = &files.preload_path {
-            trusted_env.push((
-                "NODE_OPTIONS".to_owned(),
-                merge_trusted_node_options(existing_trusted_node_options, preload_path),
-            ));
-        }
-
+        preload_path = files.preload_path;
         run_dir = Some(dir);
     }
 
-    let banners = collect_broker_banners(&opened, child_vars_for_warnings, command_label);
+    let banners = collect_broker_banners(
+        &opened,
+        mirror_entries,
+        child_vars_for_warnings,
+        banner_command_hint,
+    );
 
+    let initial_expires_at_ms = opened.expires_at_ms;
     let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
     let inner = Arc::new(BrokerSessionInner {
         session_id: Mutex::new(opened.session_id.clone()),
+        expires_at_ms: AtomicU64::new(initial_expires_at_ms),
         initial_opened: opened,
         resume_base,
         pg_ports,
+        pg_tokens,
         had_https,
         run_dir,
+        preload_path,
+        base_trusted_env,
+        session_token_inputs: session_token_inputs.clone(),
+        shared_key: shared_key.clone(),
         closed: AtomicBool::new(false),
         stop_signal: Arc::clone(&stop_signal),
         renew_thread: Mutex::new(None),
     });
 
-    // Register in the global active session registry for shutdown cleanup.
     if let Ok(mut reg) = ACTIVE_SESSIONS.lock() {
         reg.retain(|w| w.strong_count() > 0);
         reg.push(Arc::downgrade(&inner));
     }
+    if let Some(key) = shared_key
+        && let Ok(mut shared) = SHARED_SESSIONS.lock()
+    {
+        shared.retain(|_, w| w.strong_count() > 0);
+        shared.insert(key, Arc::downgrade(&inner));
+    }
 
-    // Spawn lightweight lease-renewal / Agent-restart resume thread.
     let renew_weak = Arc::downgrade(&inner);
     let renew_stop = Arc::clone(&stop_signal);
     if let Ok(handle) = thread::Builder::new()
@@ -619,6 +793,7 @@ pub(crate) fn materialize_broker_session_setup(
         *slot = Some(handle);
     }
 
+    let trusted_env = inner.trusted_env_for_caller(existing_trusted_node_options);
     Ok(BrokerSessionSetup {
         session: ActiveBrokerSession { inner },
         trusted_env,
@@ -628,7 +803,10 @@ pub(crate) fn materialize_broker_session_setup(
 }
 
 fn renewal_loop(weak: Weak<BrokerSessionInner>, stop: Arc<(Mutex<bool>, Condvar)>) {
-    let mut client = BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"));
+    let mut client = BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"))
+        .with_request_timeout(RENEW_RPC_TIMEOUT);
+    let mut consecutive_transient_failures: u32 = 0;
+
     loop {
         let Some(inner) = weak.upgrade() else {
             return;
@@ -637,9 +815,15 @@ fn renewal_loop(weak: Weak<BrokerSessionInner>, stop: Arc<(Mutex<bool>, Condvar)
             return;
         }
         let now_ms = now_unix_ms();
-        let remaining_ms = inner.initial_opened.expires_at_ms.saturating_sub(now_ms);
-        let interval = Duration::from_millis((remaining_ms / 3).max(1))
-            .clamp(MIN_RENEW_INTERVAL, MAX_RENEW_INTERVAL);
+        let current_exp = inner.expires_at_ms.load(Ordering::Relaxed);
+        let remaining_ms = current_exp.saturating_sub(now_ms);
+        let interval = if consecutive_transient_failures > 0 {
+            Duration::from_millis(500 * u64::from(consecutive_transient_failures))
+                .min(Duration::from_secs(2))
+        } else {
+            Duration::from_millis((remaining_ms / 3).max(1))
+                .clamp(MIN_RENEW_INTERVAL, MAX_RENEW_INTERVAL)
+        };
         drop(inner);
 
         let (lock, cvar) = &*stop;
@@ -672,19 +856,40 @@ fn renewal_loop(weak: Weak<BrokerSessionInner>, stop: Arc<(Mutex<bool>, Condvar)
         match client.renew_session(&RenewSessionRequest {
             session_id: current_sid.clone(),
         }) {
-            Ok(resp) if resp.ok => continue,
+            Ok(resp) if resp.ok => {
+                consecutive_transient_failures = 0;
+                if let Some(new_exp) = resp.expires_at_ms {
+                    inner.expires_at_ms.store(new_exp, Ordering::Relaxed);
+                }
+                continue;
+            }
             Ok(resp) => {
-                let code = resp
-                    .error
+                let err = resp.error;
+                let code = err
                     .as_ref()
                     .map_or(BrokerErrorCode::SessionNotFound, |e| e.code);
-                if handle_renewal_failure(&mut client, &inner, &current_sid, code) {
+                let msg = err.as_ref().map(|e| e.message.as_str());
+                if handle_renewal_failure(
+                    &mut client,
+                    &inner,
+                    &current_sid,
+                    code,
+                    msg,
+                    &mut consecutive_transient_failures,
+                ) {
                     continue;
                 }
                 return;
             }
             Err(err) => {
-                if handle_renewal_failure(&mut client, &inner, &current_sid, err.code) {
+                if handle_renewal_failure(
+                    &mut client,
+                    &inner,
+                    &current_sid,
+                    err.code,
+                    Some(err.message.as_str()),
+                    &mut consecutive_transient_failures,
+                ) {
                     continue;
                 }
                 return;
@@ -700,6 +905,8 @@ fn handle_renewal_failure(
     inner: &BrokerSessionInner,
     current_sid: &SessionId,
     code: BrokerErrorCode,
+    detail: Option<&str>,
+    consecutive_transient_failures: &mut u32,
 ) -> bool {
     if inner.closed.load(Ordering::Acquire) {
         return false;
@@ -718,57 +925,152 @@ fn handle_renewal_failure(
             );
             false
         }
-        BrokerErrorCode::SessionNotFound
-        | BrokerErrorCode::HelperUnresponsive
-        | BrokerErrorCode::RelayUnavailable => {
+        BrokerErrorCode::SessionNotFound => {
             if inner.had_https {
                 eprintln!(
                     "lpm: LPM Vault helper restarted; HTTPS credentials cannot resume silently — restart this command."
                 );
                 return false;
             }
-            if inner.pg_ports.is_empty() {
-                return false;
-            }
-
-            // Only attempt PostgreSQL port-preserving resume after probing confirms
-            // nothing is still listening on any of the session's previous PG ports.
-            let ports: Vec<u16> = inner.pg_ports.values().copied().collect();
-            if !wait_for_pg_ports_quiet(&ports, PG_RESUME_PORT_QUIET_WAIT, &inner.closed) {
-                return false;
-            }
-
-            let mut resume_req = inner.resume_base.clone();
-            resume_req.resume_ports = inner.pg_ports.clone();
-            resume_req.resume_session_id = Some(current_sid.clone());
-            resume_req.resume_had_https = false;
-
-            match client.open_session(&resume_req) {
-                Ok(resp) if resp.ok => {
-                    if let Some(resumed) = resp.session {
-                        if let Ok(mut sid_guard) = inner.session_id.lock() {
-                            *sid_guard = resumed.session_id;
-                        }
-                        tracing::info!(
-                            "resumed brokered PostgreSQL session across LPM Vault helper restart"
-                        );
-                        return true;
-                    }
-                    false
-                }
-                Ok(resp) => {
-                    if let Some(err) = resp.error {
-                        eprintln!("lpm: brokered session could not resume: {}", err.message);
-                    }
-                    false
-                }
-                Err(err) => {
-                    eprintln!("lpm: brokered session could not resume: {}", err.message);
-                    false
-                }
-            }
+            attempt_pg_resume(inner, current_sid, consecutive_transient_failures)
         }
-        _ => false,
+        BrokerErrorCode::HelperUnresponsive | BrokerErrorCode::RelayUnavailable => {
+            *consecutive_transient_failures = consecutive_transient_failures.saturating_add(1);
+
+            // A single unanswered renew under heavy CPU load must not kill a
+            // live session: probe status or retry before concluding a restart.
+            if let Ok(status) = client.session_status(&SessionStatusRequest {
+                session_id: current_sid.clone(),
+            }) {
+                if status.active {
+                    *consecutive_transient_failures = 0;
+                    if let Some(exp) = status.expires_at_ms {
+                        inner.expires_at_ms.store(exp, Ordering::Relaxed);
+                    }
+                    return true;
+                }
+                if status.ended_reason.is_some() {
+                    eprintln!(
+                        "lpm: brokered credential session ended; new connections will be refused until you restart this command."
+                    );
+                    return false;
+                }
+                // Status confirms session is absent without an ended_reason (Agent restarted).
+                if inner.had_https {
+                    eprintln!(
+                        "lpm: LPM Vault helper restarted; HTTPS credentials cannot resume silently — restart this command."
+                    );
+                    return false;
+                }
+                return attempt_pg_resume(inner, current_sid, consecutive_transient_failures);
+            }
+
+            if !inner.had_https && !inner.pg_ports.is_empty() {
+                let ports: Vec<u16> = inner.pg_ports.values().copied().collect();
+                if !probe_pg_ports_not_listening(&ports) {
+                    // Relay ports are still listening; keep renewing rather than
+                    // silently dropping out of the renewal loop.
+                    return true;
+                }
+                if *consecutive_transient_failures >= 2 {
+                    return attempt_pg_resume(inner, current_sid, consecutive_transient_failures);
+                }
+                return true;
+            }
+
+            if *consecutive_transient_failures < MAX_TRANSIENT_RENEW_FAILURES {
+                return true;
+            }
+
+            if inner.had_https {
+                eprintln!(
+                    "lpm: LPM Vault helper became unresponsive; HTTPS credentials cannot resume silently — restart this command."
+                );
+            } else {
+                let safe = detail.map(sanitize_terminal_inline);
+                if let Some(msg) = safe {
+                    eprintln!("lpm: brokered session renewal failed: {msg}");
+                } else {
+                    eprintln!("lpm: brokered session renewal failed.");
+                }
+            }
+            false
+        }
+        _ => {
+            *consecutive_transient_failures = consecutive_transient_failures.saturating_add(1);
+            if *consecutive_transient_failures < MAX_TRANSIENT_RENEW_FAILURES {
+                return true;
+            }
+            let safe = detail.map(sanitize_terminal_inline);
+            if let Some(msg) = safe {
+                eprintln!("lpm: brokered session renewal stopped: {msg}");
+            } else {
+                eprintln!("lpm: brokered session renewal stopped.");
+            }
+            false
+        }
+    }
+}
+
+fn attempt_pg_resume(
+    inner: &BrokerSessionInner,
+    current_sid: &SessionId,
+    consecutive_transient_failures: &mut u32,
+) -> bool {
+    if inner.pg_ports.is_empty() || inner.closed.load(Ordering::Acquire) {
+        return false;
+    }
+
+    // Only attempt PostgreSQL port-preserving resume after probing confirms
+    // nothing is still listening on any of the session's previous PG ports.
+    let ports: Vec<u16> = inner.pg_ports.values().copied().collect();
+    if !wait_for_pg_ports_quiet(&ports, PG_RESUME_PORT_QUIET_WAIT, &inner.closed) {
+        // Ports stayed busy (likely a slow Relay teardown or false alarm): keep
+        // the renewal loop alive so a later revoke/expiry is still observed.
+        return !inner.closed.load(Ordering::Acquire);
+    }
+
+    let mut resume_req = inner.resume_base.clone();
+    resume_req.resume_ports = inner.pg_ports.clone();
+    resume_req.resume_pg_tokens = inner.pg_tokens.clone();
+    resume_req.resume_session_id = Some(current_sid.clone());
+    resume_req.resume_had_https = false;
+
+    // Resuming after an Agent restart may require interactive approval when
+    // Approval is On, so use a normal-timeout client here.
+    let mut resume_client = BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"));
+    match resume_client.open_session(&resume_req) {
+        Ok(resp) if resp.ok => {
+            if inner.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            if let Some(resumed) = resp.session {
+                if let Ok(mut sid_guard) = inner.session_id.lock() {
+                    *sid_guard = resumed.session_id;
+                }
+                inner
+                    .expires_at_ms
+                    .store(resumed.expires_at_ms, Ordering::Relaxed);
+                *consecutive_transient_failures = 0;
+                tracing::info!(
+                    "resumed brokered PostgreSQL session across LPM Vault helper restart"
+                );
+                return true;
+            }
+            false
+        }
+        Ok(resp) => {
+            if let Some(err) = resp.error {
+                let msg = sanitize_terminal_inline(&err.message);
+                eprintln!("lpm: brokered session could not resume: {msg}");
+            }
+            false
+        }
+        Err(err) => {
+            let msg = sanitize_terminal_inline(&err.message);
+            eprintln!("lpm: brokered session could not resume: {msg}");
+            false
+        }
     }
 }
 
@@ -801,9 +1103,21 @@ fn wait_for_pg_ports_quiet(ports: &[u16], budget: Duration, closed: &AtomicBool)
 
 /// Builds the effective `NO_PROXY` / `no_proxy` value by stripping any parent
 /// entry that would bypass any of `bound_hosts` (including wildcards `*`,
-/// `*.domain`, leading-dot `.domain`, bare domain suffixes, and `:port`
-/// suffixes), then appending loopback and LPM's local suffixes.
+/// `*.domain`, `*suffix`, leading-dot `.domain`, bare domain suffixes,
+/// scheme/path forms, and `:port` / `:*` suffixes), then appending loopback
+/// and `.localhost`.
 pub fn build_effective_no_proxy(parent_no_proxy: Option<&str>, bound_hosts: &[String]) -> String {
+    build_effective_no_proxy_with_locals(parent_no_proxy, bound_hosts, &[])
+}
+
+/// Like [`build_effective_no_proxy`], also adding project-configured local
+/// hostnames (from `lpm.json` `services.*.host` / `proxy.host`) so inter-service
+/// calls in `lpm dev --https` never route through the HTTPS credential broker.
+pub fn build_effective_no_proxy_with_locals(
+    parent_no_proxy: Option<&str>,
+    bound_hosts: &[String],
+    local_domains: &[String],
+) -> String {
     let normalized_bound: Vec<String> = bound_hosts
         .iter()
         .map(|h| normalize_host_for_match(h))
@@ -814,7 +1128,7 @@ pub fn build_effective_no_proxy(parent_no_proxy: Option<&str>, bound_hosts: &[St
     let mut seen: BTreeSet<String> = BTreeSet::new();
 
     if let Some(raw) = parent_no_proxy {
-        for part in raw.split(',') {
+        for part in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
@@ -829,9 +1143,19 @@ pub fn build_effective_no_proxy(parent_no_proxy: Option<&str>, bound_hosts: &[St
         }
     }
 
-    for local in ["127.0.0.1", "localhost", "::1", ".localhost", ".lpm.local"] {
+    for local in ["127.0.0.1", "localhost", "::1", ".localhost"] {
         if seen.insert(local.to_owned()) {
             kept.push(local.to_owned());
+        }
+    }
+
+    for domain in local_domains {
+        let norm = normalize_host_for_match(domain);
+        if norm.is_empty() || no_proxy_entry_matches_any_bound_host(&norm, &normalized_bound) {
+            continue;
+        }
+        if seen.insert(norm.clone()) {
+            kept.push(norm);
         }
     }
 
@@ -854,10 +1178,17 @@ fn no_proxy_entry_matches_any_bound_host(entry: &str, normalized_bound: &[String
     if norm == "*" {
         return !normalized_bound.is_empty();
     }
-    // Strip optional `:port` on non-IPv6 entries.
+    if let Some((_, rest)) = norm.split_once("://") {
+        norm = rest.to_owned();
+    }
+    if let Some((before_slash, _)) = norm.split_once('/') {
+        norm = before_slash.to_owned();
+    }
+    // Strip optional `:port` or `:*` on non-IPv6 entries.
     if !norm.contains(']')
         && let Some((host_part, port_part)) = norm.rsplit_once(':')
-        && port_part.chars().all(|c| c.is_ascii_digit())
+        && (port_part == "*"
+            || (!port_part.is_empty() && port_part.chars().all(|c| c.is_ascii_digit())))
     {
         norm = host_part.to_owned();
     }
@@ -870,13 +1201,27 @@ fn no_proxy_entry_matches_any_bound_host(entry: &str, normalized_bound: &[String
         return false;
     }
 
-    let suffix = if let Some(rest) = norm.strip_prefix("*.") {
-        rest
-    } else if let Some(rest) = norm.strip_prefix('.') {
-        rest
-    } else {
-        norm.as_str()
-    };
+    if let Some(rest) = norm.strip_prefix("*.") {
+        if rest.is_empty() {
+            return !normalized_bound.is_empty();
+        }
+        return normalized_bound.iter().any(|bound| {
+            bound == rest
+                || (bound.len() > rest.len()
+                    && bound.ends_with(rest)
+                    && bound.as_bytes()[bound.len() - rest.len() - 1] == b'.')
+        });
+    }
+    if let Some(rest) = norm.strip_prefix('*') {
+        if rest.is_empty() {
+            return !normalized_bound.is_empty();
+        }
+        return normalized_bound
+            .iter()
+            .any(|bound| bound == rest || bound.ends_with(rest));
+    }
+
+    let suffix = norm.strip_prefix('.').unwrap_or(norm.as_str());
     if suffix.is_empty() {
         return !normalized_bound.is_empty();
     }
@@ -890,9 +1235,19 @@ fn no_proxy_entry_matches_any_bound_host(entry: &str, normalized_bound: &[String
 }
 
 /// Computes the `LPM_SESSION_PROXY` value handed to child processes so nested
-/// `lpm` invocations bypass the child broker session proxy and route through
-/// the original upstream proxy (or direct if none was set).
-pub fn compute_lpm_session_proxy_value(parent_https_proxy: Option<&str>) -> String {
+/// `lpm` invocations bypass the child broker session proxy and preserve the
+/// outermost upstream company proxy (or `direct` if none was set).
+pub fn compute_lpm_session_proxy_value(
+    existing_session_proxy: Option<&str>,
+    parent_https_proxy: Option<&str>,
+) -> String {
+    if let Some(existing) = existing_session_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !is_lpm_broker_loopback_proxy(existing)
+    {
+        return existing.to_owned();
+    }
     let Some(raw) = parent_https_proxy.map(str::trim).filter(|s| !s.is_empty()) else {
         return lpm_http::LPM_SESSION_PROXY_DIRECT.to_owned();
     };
@@ -922,8 +1277,9 @@ fn is_lpm_broker_loopback_proxy(raw_url: &str) -> bool {
 }
 
 /// Merges LPM's own trusted `NODE_OPTIONS` (e.g. exec's TS loader) with the
-/// broker's `--disable-warning=UNDICI-EHPA` and `--require` preload flag.
-/// Never inherits untrusted parent `NODE_OPTIONS`.
+/// broker's `--require` preload flag. Never inherits untrusted parent
+/// `NODE_OPTIONS`, and never emits `--disable-warning=...` (which causes
+/// Node < 20.11 to exit with code 9 before the preload's version check runs).
 pub fn merge_trusted_node_options(existing_trusted: Option<&str>, preload_path: &Path) -> String {
     let path_str = preload_path.to_string_lossy();
     let require_flag = if path_str.contains(char::is_whitespace)
@@ -936,27 +1292,41 @@ pub fn merge_trusted_node_options(existing_trusted: Option<&str>, preload_path: 
         format!("--require={path_str}")
     };
 
-    let mut parts: Vec<String> = Vec::with_capacity(3);
+    let mut parts: Vec<String> = Vec::with_capacity(2);
     if let Some(existing) = existing_trusted.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(existing.to_owned());
     }
-    parts.push("--disable-warning=UNDICI-EHPA".to_owned());
     parts.push(require_flag);
     parts.join(" ")
 }
 
-/// Resolves the macOS `DARWIN_USER_CACHE_DIR` (or platform cache/temp fallback).
-pub fn broker_cache_root() -> PathBuf {
+/// Resolves the macOS `DARWIN_USER_CACHE_DIR`, failing closed on macOS if
+/// `confstr(_CS_DARWIN_USER_CACHE_DIR)` is unavailable (never falling back to
+/// sandbox-writable `$XDG_CACHE_HOME` or shared `/tmp`).
+pub fn broker_cache_root() -> Result<PathBuf, LpmError> {
     #[cfg(target_os = "macos")]
-    if let Some(dir) = darwin_user_cache_dir() {
-        return dir;
-    }
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.is_empty()
     {
-        return PathBuf::from(xdg).join("lpm");
+        darwin_user_cache_dir().ok_or_else(|| {
+            LpmError::env_broker(
+                ENV_BROKER_SCOPE_DENIED,
+                "could not resolve macOS DARWIN_USER_CACHE_DIR for broker runtime artifacts"
+                    .to_owned(),
+                None,
+                Some("broker_session".to_owned()),
+                None,
+                None,
+            )
+        })
     }
-    std::env::temp_dir().join("lpm-cache")
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+            && !xdg.is_empty()
+        {
+            return Ok(PathBuf::from(xdg).join("lpm"));
+        }
+        Ok(std::env::temp_dir().join("lpm-cache"))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -982,8 +1352,10 @@ fn darwin_user_cache_dir() -> Option<PathBuf> {
 }
 
 /// Creates a per-run `0700` directory under `<cache_root>/lpm-broker-runs/`
-/// after cleaning up any stale directories owned by dead PIDs.
+/// after verifying directory ownership/mode/non-symlink invariants and
+/// cleaning up any stale directories owned by dead PIDs.
 pub fn create_per_run_broker_dir(cache_root: &Path) -> Result<PathBuf, LpmError> {
+    verify_cache_root(cache_root)?;
     let runs_root = cache_root.join("lpm-broker-runs");
     ensure_dir_0700(&runs_root)?;
     cleanup_stale_run_dirs(&runs_root);
@@ -993,13 +1365,7 @@ pub fn create_per_run_broker_dir(cache_root: &Path) -> Result<PathBuf, LpmError>
         let mut suffix = [0u8; 8];
         rand::rng().fill_bytes(&mut suffix);
         let dir = runs_root.join(format!("run-{pid}-{}", hex::encode(suffix)));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        match builder.create(&dir) {
+        match create_single_dir_0700(&dir) {
             Ok(()) => return Ok(dir),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
@@ -1022,6 +1388,20 @@ pub fn create_per_run_broker_dir(cache_root: &Path) -> Result<PathBuf, LpmError>
         None,
         None,
     ))
+}
+
+fn create_single_dir_0700(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::DirBuilder::new().create(dir)
+    }
 }
 
 /// Removes stale `run-<pid>-*` directories whose owning process is no longer alive.
@@ -1074,21 +1454,199 @@ fn process_is_alive(pid: u32) -> bool {
     }
 }
 
-fn ensure_dir_0700(dir: &Path) -> Result<(), LpmError> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
+fn verify_cache_root(cache_root: &Path) -> Result<(), LpmError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::symlink_metadata(cache_root).map_err(|err| {
+            LpmError::env_broker(
+                ENV_BROKER_SCOPE_DENIED,
+                format!(
+                    "broker cache root {} is inaccessible: {err}",
+                    cache_root.display()
+                ),
+                None,
+                Some("broker_session".to_owned()),
+                None,
+                None,
+            )
+        })?;
+        // SAFETY: `geteuid` has no preconditions and never fails.
+        let euid = unsafe { libc::geteuid() };
+        if !meta.file_type().is_dir() || meta.uid() != euid || (meta.mode() & 0o022) != 0 {
+            return Err(LpmError::env_broker(
+                ENV_BROKER_SCOPE_DENIED,
+                format!(
+                    "refusing untrusted broker cache root {} (must be a non-symlink directory owned by current user without group/world write)",
+                    cache_root.display()
+                ),
+                None,
+                Some("broker_session".to_owned()),
+                None,
+                None,
+            ));
+        }
     }
-    builder.create(dir).map_err(|err| {
+    #[cfg(not(unix))]
+    {
+        let _ = cache_root;
+    }
+    Ok(())
+}
+
+fn ensure_dir_0700(dir: &Path) -> Result<(), LpmError> {
+    match create_single_dir_0700(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            return Err(LpmError::env_broker(
+                ENV_BROKER_RELAY_UNAVAILABLE,
+                format!(
+                    "failed to prepare broker directory {}: {err}",
+                    dir.display()
+                ),
+                None,
+                Some("broker_session".to_owned()),
+                None,
+                None,
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::symlink_metadata(dir).map_err(|err| {
+            LpmError::env_broker(
+                ENV_BROKER_SCOPE_DENIED,
+                format!("failed to stat broker directory {}: {err}", dir.display()),
+                None,
+                Some("broker_session".to_owned()),
+                None,
+                None,
+            )
+        })?;
+        // SAFETY: `geteuid` has no preconditions and never fails.
+        let euid = unsafe { libc::geteuid() };
+        if !meta.file_type().is_dir() || meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+            return Err(LpmError::env_broker(
+                ENV_BROKER_SCOPE_DENIED,
+                format!(
+                    "refusing untrusted broker directory {} (must be a 0700 non-symlink directory owned by current user)",
+                    dir.display()
+                ),
+                None,
+                Some("broker_session".to_owned()),
+                None,
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_secure_cached_file(path: &Path) -> Result<bool, LpmError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(LpmError::env_broker(
+                ENV_BROKER_SCOPE_DENIED,
+                format!(
+                    "failed to stat cached broker file {}: {err}",
+                    path.display()
+                ),
+                None,
+                Some("broker_session".to_owned()),
+                None,
+                None,
+            ));
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: `geteuid` has no preconditions and never fails.
+        let euid = unsafe { libc::geteuid() };
+        if !meta.file_type().is_file() || meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+            return Err(LpmError::env_broker(
+                ENV_BROKER_SCOPE_DENIED,
+                format!(
+                    "refusing untrusted cached broker file {} (must be a 0600 non-symlink file owned by current user)",
+                    path.display()
+                ),
+                None,
+                Some("broker_session".to_owned()),
+                None,
+                None,
+            ));
+        }
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(meta.file_type().is_file())
+    }
+}
+
+/// Ensures the cached base CA bundle (`Mozilla roots + macOS admin/user SSL roots`)
+/// exists under `<cache_root>/lpm-broker-ca/base-ca-bundle.pem`, rebuilding it
+/// under a file lock only when trust settings or the bundled root digest change.
+pub fn ensure_cached_base_ca_bundle(cache_root: &Path) -> Result<PathBuf, LpmError> {
+    verify_cache_root(cache_root)?;
+    let ca_dir = cache_root.join("lpm-broker-ca");
+    ensure_dir_0700(&ca_dir)?;
+    let bundle_path = ca_dir.join("base-ca-bundle.pem");
+    let stamp_path = ca_dir.join("base-ca-bundle.stamp");
+    let expected_stamp = compute_base_ca_stamp();
+
+    if verify_secure_cached_file(&bundle_path)?
+        && verify_secure_cached_file(&stamp_path)?
+        && fs::read_to_string(&stamp_path).is_ok_and(|s| s.trim() == expected_stamp)
+    {
+        return Ok(bundle_path);
+    }
+
+    // Serialize concurrent cold-cache rebuilds with a per-cache lock file.
+    let lock_path = ca_dir.join("base-ca-bundle.lock");
+    let lock_file = open_lock_file_0600(&lock_path)?;
+    let mut flock = fd_lock::RwLock::new(lock_file);
+    let _write_guard = flock.write().map_err(|err| {
         LpmError::env_broker(
             ENV_BROKER_RELAY_UNAVAILABLE,
-            format!(
-                "failed to prepare broker directory {}: {err}",
-                dir.display()
-            ),
+            format!("failed to lock base CA cache: {err}"),
+            None,
+            Some("broker_session".to_owned()),
+            None,
+            None,
+        )
+    })?;
+
+    if verify_secure_cached_file(&bundle_path)?
+        && verify_secure_cached_file(&stamp_path)?
+        && fs::read_to_string(&stamp_path).is_ok_and(|s| s.trim() == expected_stamp)
+    {
+        return Ok(bundle_path);
+    }
+
+    let pem = build_base_ca_bundle_pem();
+    write_file_atomic_0600(&bundle_path, pem.as_bytes())?;
+    let _ = write_file_atomic_0600(&stamp_path, expected_stamp.as_bytes());
+    Ok(bundle_path)
+}
+
+fn open_lock_file_0600(path: &Path) -> Result<fs::File, LpmError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path).map_err(|err| {
+        LpmError::env_broker(
+            ENV_BROKER_RELAY_UNAVAILABLE,
+            format!("failed to open CA cache lock {}: {err}", path.display()),
             None,
             Some("broker_session".to_owned()),
             None,
@@ -1097,86 +1655,149 @@ fn ensure_dir_0700(dir: &Path) -> Result<(), LpmError> {
     })
 }
 
-/// Ensures the cached base CA bundle (`Mozilla roots + macOS admin/user SSL roots`)
-/// exists under `<cache_root>/lpm-broker-ca/base-ca-bundle.pem`, rebuilding it
-/// only when trust settings change.
-pub fn ensure_cached_base_ca_bundle(cache_root: &Path) -> Result<PathBuf, LpmError> {
-    let ca_dir = cache_root.join("lpm-broker-ca");
-    ensure_dir_0700(&ca_dir)?;
-    let bundle_path = ca_dir.join("base-ca-bundle.pem");
-    let stamp_path = ca_dir.join("base-ca-bundle.stamp");
-    let expected_stamp = compute_base_ca_stamp();
-
-    if bundle_path.is_file()
-        && fs::read_to_string(&stamp_path).is_ok_and(|s| s.trim() == expected_stamp)
-    {
-        return Ok(bundle_path);
-    }
-
+fn build_base_ca_bundle_pem() -> String {
     let mut pem = String::with_capacity(256 * 1024);
-    for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-        append_der_as_pem(&mut pem, cert.as_ref());
-    }
+
     #[cfg(target_os = "macos")]
     {
-        append_macos_trusted_roots(&mut pem);
+        let overrides = collect_macos_ssl_trust_overrides();
+        let mut emitted: BTreeSet<&[u8]> = BTreeSet::new();
+        for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+            let der = cert.as_ref();
+            if matches!(overrides.get(der), Some(MacosSslTrustDecision::Deny)) {
+                continue;
+            }
+            if emitted.insert(der) {
+                append_der_as_pem(&mut pem, der);
+            }
+        }
+        for (der, decision) in &overrides {
+            if *decision == MacosSslTrustDecision::TrustRoot && !emitted.contains(der.as_slice()) {
+                append_der_as_pem(&mut pem, der);
+            }
+        }
     }
 
-    write_file_atomic_0600(&bundle_path, pem.as_bytes())?;
-    let _ = write_file_atomic_0600(&stamp_path, expected_stamp.as_bytes());
-    Ok(bundle_path)
+    #[cfg(not(target_os = "macos"))]
+    {
+        for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+            append_der_as_pem(&mut pem, cert.as_ref());
+        }
+    }
+
+    pem
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosSslTrustDecision {
+    TrustRoot,
+    Deny,
+}
+
+/// Reads macOS per-user and admin SSL trust settings via `Security.framework`,
+/// matching Apple's precedence (`User` overrides `Admin`) and respecting both
+/// `TrustRoot`/`TrustAsRoot` and explicit `Deny` ("Never Trust") entries.
+#[cfg(target_os = "macos")]
+fn collect_macos_ssl_trust_overrides() -> HashMap<Vec<u8>, MacosSslTrustDecision> {
+    use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
+
+    let mut decisions: HashMap<Vec<u8>, MacosSslTrustDecision> = HashMap::new();
+    for domain in [Domain::User, Domain::Admin] {
+        let ts = TrustSettings::new(domain);
+        let Ok(iter) = ts.iter() else {
+            continue;
+        };
+        for cert in iter {
+            let der = cert.to_der();
+            if decisions.contains_key(&der) {
+                continue;
+            }
+            // Empty trust settings array for a cert in the trust-settings table
+            // means "always trust as root" per Apple's SecTrustSettings docs.
+            let setting = match ts.tls_trust_settings_for_certificate(&cert) {
+                Ok(Some(s)) => s,
+                Ok(None) => TrustSettingsForCertificate::TrustRoot,
+                Err(_) => continue,
+            };
+            match setting {
+                TrustSettingsForCertificate::TrustRoot
+                | TrustSettingsForCertificate::TrustAsRoot => {
+                    decisions.insert(der, MacosSslTrustDecision::TrustRoot);
+                }
+                TrustSettingsForCertificate::Deny | TrustSettingsForCertificate::Invalid => {
+                    decisions.insert(der, MacosSslTrustDecision::Deny);
+                }
+                TrustSettingsForCertificate::Unspecified => {}
+            }
+        }
+    }
+    decisions
 }
 
 fn compute_base_ca_stamp() -> String {
-    let webpki_count = webpki_root_certs::TLS_SERVER_ROOT_CERTS.len();
+    let digest = WEBPKI_ROOTS_DIGEST.as_str();
     #[cfg(target_os = "macos")]
     {
-        let sys_mtime = file_mtime_secs(Path::new("/Library/Keychains/System.keychain"));
-        let admin_trust_mtime =
-            file_mtime_secs(Path::new("/Library/Security/Trust Settings/Admin.plist"));
-        let user_trust_mtime = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map_or(0, |h| file_mtime_secs(&h.join("Library/Keychains")));
+        let mut hasher = Sha256::new();
+        hasher.update(format!("v{BASE_CA_CACHE_VERSION}:{digest}").as_bytes());
+        hash_trust_settings_dir(&mut hasher, Path::new("/Library/Security/Trust Settings"));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            hash_trust_settings_dir(&mut hasher, &home.join("Library/Security/Trust Settings"));
+        }
         format!(
-            "v{BASE_CA_CACHE_VERSION}:w{webpki_count}:s{sys_mtime}:a{admin_trust_mtime}:u{user_trust_mtime}"
+            "v{BASE_CA_CACHE_VERSION}:{}",
+            hex::encode(hasher.finalize())
         )
     }
     #[cfg(not(target_os = "macos"))]
     {
-        format!("v{BASE_CA_CACHE_VERSION}:w{webpki_count}")
+        format!("v{BASE_CA_CACHE_VERSION}:{digest}")
     }
 }
 
 #[cfg(target_os = "macos")]
-fn file_mtime_secs(path: &Path) -> u64 {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
+fn hash_trust_settings_dir(hasher: &mut Sha256, dir: &Path) {
+    hasher.update(dir.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    if let Ok(meta) = fs::metadata(dir) {
+        hash_meta(hasher, &meta);
+    } else {
+        hasher.update(b"missing\0");
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        let mut names: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "plist"))
+            .collect();
+        names.sort();
+        for path in names {
+            hasher.update(path.to_string_lossy().as_bytes());
+            hasher.update(b"=");
+            if let Ok(meta) = fs::metadata(&path) {
+                hash_meta(hasher, &meta);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn hash_meta(hasher: &mut Sha256, meta: &fs::Metadata) {
+    let secs = meta
+        .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs())
-}
-
-#[cfg(target_os = "macos")]
-fn append_macos_trusted_roots(out: &mut String) {
-    // Export certificates from System.keychain (admin-installed corporate roots)
-    // when readable; non-fatal if unavailable in restricted test environments.
-    if let Ok(output) = std::process::Command::new("/usr/bin/security")
-        .args([
-            "find-certificate",
-            "-a",
-            "-p",
-            "/Library/Keychains/System.keychain",
-        ])
-        .output()
-        && output.status.success()
-        && let Ok(text) = std::str::from_utf8(&output.stdout)
-        && text.contains("-----BEGIN CERTIFICATE-----")
-    {
-        if !out.ends_with('\n') && !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(text);
-    }
+        .map_or(0u64, |d| d.as_secs());
+    let nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0u32, |d| d.subsec_nanos());
+    hasher.update(secs.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(meta.len().to_le_bytes());
 }
 
 fn append_der_as_pem(out: &mut String, der: &[u8]) {
@@ -1224,7 +1845,8 @@ pub struct HttpsSessionFiles {
 }
 
 /// Writes the per-run CA bundles (cached base bundle + ~1 KiB session CA) and
-/// optional Node preload script into `run_dir`.
+/// optional Node preload script into `run_dir`, skipping unused default files
+/// and deduplicating identical parent CA paths.
 pub fn write_session_https_files(
     run_dir: &Path,
     cache_root: &Path,
@@ -1232,47 +1854,69 @@ pub fn write_session_https_files(
     preload_enabled: bool,
     parent_env: &HashMap<String, String>,
 ) -> Result<HttpsSessionFiles, LpmError> {
-    let base_bundle_path = ensure_cached_base_ca_bundle(cache_root)?;
-    let default_replacing_path = run_dir.join("ca-bundle.pem");
-    copy_and_append_pem(
-        &base_bundle_path,
-        &default_replacing_path,
-        session_root_cert_pem,
-    )?;
-
-    let default_additive_path = run_dir.join("extra-ca.pem");
-    write_file_0600(
-        &default_additive_path,
-        ensure_trailing_newline(session_root_cert_pem).as_bytes(),
-    )?;
-
     let mut ca_env_vars =
         Vec::with_capacity(REPLACING_CA_ENV_VARS.len() + ADDITIVE_CA_ENV_VARS.len());
+
+    let mut default_replacing_path: Option<PathBuf> = None;
+    let mut merged_parent_files: HashMap<PathBuf, PathBuf> = HashMap::new();
 
     for var in REPLACING_CA_ENV_VARS {
         let target = if let Some(parent_path) = env_lookup_ci(parent_env, var)
             .map(Path::new)
             .filter(|p| is_readable_parent_ca_file(p))
         {
-            let merged = run_dir.join(format!("ca-{}.pem", var.to_ascii_lowercase()));
-            copy_and_append_pem(parent_path, &merged, session_root_cert_pem)?;
-            merged
+            let key = fs::canonicalize(parent_path).unwrap_or_else(|_| parent_path.to_path_buf());
+            if let Some(existing) = merged_parent_files.get(&key) {
+                existing.clone()
+            } else {
+                let merged = run_dir.join(format!("ca-{}.pem", var.to_ascii_lowercase()));
+                copy_and_append_pem(parent_path, &merged, session_root_cert_pem)?;
+                merged_parent_files.insert(key, merged.clone());
+                merged
+            }
         } else {
-            default_replacing_path.clone()
+            if default_replacing_path.is_none() {
+                let base_bundle_path = ensure_cached_base_ca_bundle(cache_root)?;
+                let path = run_dir.join("ca-bundle.pem");
+                copy_and_append_pem(&base_bundle_path, &path, session_root_cert_pem)?;
+                default_replacing_path = Some(path);
+            }
+            default_replacing_path
+                .as_ref()
+                .expect("initialized above")
+                .clone()
         };
         ca_env_vars.push((var.to_owned(), target));
     }
 
+    let mut default_additive_path: Option<PathBuf> = None;
     for var in ADDITIVE_CA_ENV_VARS {
         let target = if let Some(parent_path) = env_lookup_ci(parent_env, var)
             .map(Path::new)
             .filter(|p| is_readable_parent_ca_file(p))
         {
-            let merged = run_dir.join(format!("extra-{}.pem", var.to_ascii_lowercase()));
-            copy_and_append_pem(parent_path, &merged, session_root_cert_pem)?;
-            merged
+            let key = fs::canonicalize(parent_path).unwrap_or_else(|_| parent_path.to_path_buf());
+            if let Some(existing) = merged_parent_files.get(&key) {
+                existing.clone()
+            } else {
+                let merged = run_dir.join(format!("extra-{}.pem", var.to_ascii_lowercase()));
+                copy_and_append_pem(parent_path, &merged, session_root_cert_pem)?;
+                merged_parent_files.insert(key, merged.clone());
+                merged
+            }
         } else {
-            default_additive_path.clone()
+            if default_additive_path.is_none() {
+                let path = run_dir.join("extra-ca.pem");
+                write_file_0600(
+                    &path,
+                    ensure_trailing_newline(session_root_cert_pem).as_bytes(),
+                )?;
+                default_additive_path = Some(path);
+            }
+            default_additive_path
+                .as_ref()
+                .expect("initialized above")
+                .clone()
         };
         ca_env_vars.push((var.to_owned(), target));
     }
@@ -1316,7 +1960,8 @@ fn copy_and_append_pem(src: &Path, dst: &Path, extra_pem: &str) -> Result<(), Lp
             None,
         )
     })?;
-    let mut src_file = fs::File::open(src).map_err(|err| {
+    let src_file = fs::File::open(src).map_err(|err| {
+        let _ = fs::remove_file(dst);
         LpmError::env_broker(
             ENV_BROKER_RELAY_UNAVAILABLE,
             format!("failed to read base CA bundle {}: {err}", src.display()),
@@ -1326,7 +1971,9 @@ fn copy_and_append_pem(src: &Path, dst: &Path, extra_pem: &str) -> Result<(), Lp
             None,
         )
     })?;
-    std::io::copy(&mut src_file, &mut out).map_err(|err| {
+    let mut bounded = src_file.take(MAX_PARENT_CA_FILE_BYTES + 1);
+    let copied = std::io::copy(&mut bounded, &mut out).map_err(|err| {
+        let _ = fs::remove_file(dst);
         LpmError::env_broker(
             ENV_BROKER_RELAY_UNAVAILABLE,
             format!("failed to copy base CA bundle: {err}"),
@@ -1336,9 +1983,26 @@ fn copy_and_append_pem(src: &Path, dst: &Path, extra_pem: &str) -> Result<(), Lp
             None,
         )
     })?;
+    if copied > MAX_PARENT_CA_FILE_BYTES {
+        drop(out);
+        let _ = fs::remove_file(dst);
+        return Err(LpmError::env_broker(
+            ENV_BROKER_SCOPE_DENIED,
+            format!(
+                "parent CA bundle {} exceeds {} byte limit",
+                src.display(),
+                MAX_PARENT_CA_FILE_BYTES
+            ),
+            None,
+            Some("broker_session".to_owned()),
+            None,
+            None,
+        ));
+    }
     out.write_all(b"\n")
         .and_then(|()| out.write_all(ensure_trailing_newline(extra_pem).as_bytes()))
         .map_err(|err| {
+            let _ = fs::remove_file(dst);
             LpmError::env_broker(
                 ENV_BROKER_RELAY_UNAVAILABLE,
                 format!("failed to append session CA: {err}"),
@@ -1377,6 +2041,7 @@ fn write_file_0600(path: &Path, bytes: &[u8]) -> Result<(), LpmError> {
         )
     })?;
     file.write_all(bytes).map_err(|err| {
+        let _ = fs::remove_file(path);
         LpmError::env_broker(
             ENV_BROKER_RELAY_UNAVAILABLE,
             format!("failed to flush {}: {err}", path.display()),
@@ -1397,7 +2062,10 @@ fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), LpmError> {
         std::process::id(),
         hex::encode(suffix)
     ));
-    write_file_0600(&tmp, bytes)?;
+    if let Err(err) = write_file_0600(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(LpmError::env_broker(
@@ -1433,13 +2101,14 @@ const KNOWN_SDK_BASE_URL_VARS: &[(&str, &[&str])] = &[
     ("CLERK_API_URL", &["CLERK_"]),
 ];
 
-/// Collects non-secret startup banners and warnings for a Level-3 session:
+/// Collects sanitized, non-secret startup banners and warnings for a Level-3 session:
 /// - PostgreSQL privilege warnings (once per binding)
 /// - Transaction-pooler migration banner (`<KEY> → transaction pooler (<target>); migrations need DIRECT_URL`)
 /// - Docker Compose container loopback hint (`host.docker.internal`)
-/// - SDK base-URL host-mismatch warnings (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, ...)
+/// - Per-key SDK base-URL host-mismatch warnings (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, ...)
 pub fn collect_broker_banners(
     opened: &OpenedSession,
+    mirror_entries: Option<&BTreeMap<String, lpm_vault::BrokeredKeyEntry>>,
     child_vars: &HashMap<String, String>,
     command_hint: Option<&str>,
 ) -> Vec<String> {
@@ -1450,13 +2119,15 @@ pub fn collect_broker_banners(
         cmd_lower.contains("docker compose") || cmd_lower.contains("docker-compose");
 
     for pg in &opened.pg_grants {
+        let safe_key = sanitize_terminal_inline(&pg.env_key);
+        let safe_target = sanitize_terminal_inline(&pg.target_label);
         for warning in &pg.warnings {
-            banners.push(format!("lpm: {}: {warning}", pg.env_key));
+            let safe_warn = sanitize_terminal_inline(warning);
+            banners.push(format!("lpm: {safe_key}: {safe_warn}"));
         }
         if is_migration && pg.connection_mode == PgConnectionMode::TransactionPooler {
             banners.push(format!(
-                "lpm: {} → transaction pooler ({}); migrations need DIRECT_URL",
-                pg.env_key, pg.target_label
+                "lpm: {safe_key} → transaction pooler ({safe_target}); migrations need DIRECT_URL"
             ));
         }
     }
@@ -1468,41 +2139,61 @@ pub fn collect_broker_banners(
     }
 
     if let Some(http) = &opened.http_proxy {
-        let bound_keys: BTreeSet<String> = http.standins.keys().cloned().collect();
-        banners.extend(collect_base_url_warnings(
-            child_vars,
-            &http.bound_hosts,
-            &bound_keys,
-        ));
+        let mut hosts_by_key: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for key in http.standins.keys() {
+            let mut key_hosts = BTreeSet::new();
+            if let Some(entry) = mirror_entries.and_then(|m| m.get(key)) {
+                for raw_part in entry
+                    .label
+                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                {
+                    let norm = normalize_host_for_match(raw_part);
+                    if !norm.is_empty() && norm.contains('.') {
+                        key_hosts.insert(norm);
+                    }
+                }
+            }
+            if key_hosts.is_empty() {
+                for h in &http.bound_hosts {
+                    let norm = normalize_host_for_match(h);
+                    if !norm.is_empty() {
+                        key_hosts.insert(norm);
+                    }
+                }
+            }
+            hosts_by_key.insert(key.clone(), key_hosts);
+        }
+        banners.extend(collect_base_url_warnings_by_key(child_vars, &hosts_by_key));
     }
 
     banners
 }
 
 /// Checks known SDK base-URL environment variables in `child_vars` and warns
-/// whenever one points at a host that has no matching binding in `bound_hosts`
-/// while a corresponding provider key is bound in this session.
-pub fn collect_base_url_warnings(
+/// whenever one points at a host that has no matching binding in the
+/// corresponding provider key's bound hosts.
+pub fn collect_base_url_warnings_by_key(
     child_vars: &HashMap<String, String>,
-    bound_hosts: &[String],
-    bound_env_keys: &BTreeSet<String>,
+    hosts_by_key: &BTreeMap<String, BTreeSet<String>>,
 ) -> Vec<String> {
-    if bound_hosts.is_empty() || bound_env_keys.is_empty() {
+    if hosts_by_key.is_empty() {
         return Vec::new();
     }
-    let normalized_bound: BTreeSet<String> = bound_hosts
-        .iter()
-        .map(|h| normalize_host_for_match(h))
-        .filter(|h| !h.is_empty())
-        .collect();
 
     let mut warnings = Vec::new();
     for &(var_name, key_prefixes) in KNOWN_SDK_BASE_URL_VARS {
-        let has_matching_key = bound_env_keys.iter().any(|k| {
-            let upper = k.to_ascii_uppercase();
-            key_prefixes.iter().any(|p| upper.starts_with(p))
-        });
-        if !has_matching_key {
+        let mut matching_key_hosts: BTreeSet<&str> = BTreeSet::new();
+        let mut has_matching_key = false;
+        for (key, hosts) in hosts_by_key {
+            let upper = key.to_ascii_uppercase();
+            if key_prefixes.iter().any(|p| upper.starts_with(p)) {
+                has_matching_key = true;
+                for h in hosts {
+                    matching_key_hosts.insert(h.as_str());
+                }
+            }
+        }
+        if !has_matching_key || matching_key_hosts.is_empty() {
             continue;
         }
         let Some(raw_val) = env_lookup_ci(child_vars, var_name) else {
@@ -1515,11 +2206,12 @@ pub fn collect_base_url_warnings(
             continue;
         };
         let norm_host = normalize_host_for_match(host);
-        if norm_host.is_empty() || normalized_bound.contains(&norm_host) {
+        if norm_host.is_empty() || matching_key_hosts.contains(norm_host.as_str()) {
             continue;
         }
+        let safe_host = sanitize_terminal_inline(&norm_host);
         warnings.push(format!(
-            "lpm: warning: {var_name} points to {norm_host}, which has no brokered HTTPS binding in this session; requests there will not receive substituted credentials"
+            "lpm: warning: {var_name} points to {safe_host}, which has no brokered HTTPS binding for that key in this session; requests there will not receive substituted credentials"
         ));
     }
     warnings
@@ -1549,7 +2241,8 @@ fn is_migration_command(cmd_lower: &str) -> bool {
 /// Prints any broker startup banners/warnings to stderr.
 pub fn print_broker_banners(banners: &[String]) {
     for line in banners {
-        eprintln!("{line}");
+        let safe = sanitize_terminal_inline(line);
+        eprintln!("{safe}");
     }
 }
 
@@ -1603,25 +2296,20 @@ fn now_unix_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Ensures `Zeroizing` import stays used on all targets (also available for
-/// future ephemeral secret helpers).
-#[allow(dead_code)]
-fn _zeroize_marker(s: Zeroizing<String>) -> usize {
-    s.len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use lpm_broker_protocol::{EnvironmentClass, HttpProxyGrant, PgStandinGrant};
 
     #[test]
-    fn build_effective_no_proxy_strips_exact_wildcard_suffix_and_port_matches_for_bound_hosts() {
+    fn build_effective_no_proxy_strips_exact_wildcard_whitespace_scheme_and_port_matches_and_adds_local_domains()
+     {
         let bound = vec!["api.openai.com".to_owned(), "api.stripe.com".to_owned()];
         let parent = Some(
-            "*,*.openai.com,.stripe.com,API.OPENAI.COM:443,stripe.com,internal.corp.local,10.0.0.0/8",
+            "*,*.openai.com,.stripe.com,API.OPENAI.COM:443,api.openai.com:*,*openai.com,https://api.stripe.com/v1 internal.corp.local 10.0.0.0/8",
         );
-        let result = build_effective_no_proxy(parent, &bound);
+        let locals = vec!["api.app.test".to_owned(), "web.app.localhost".to_owned()];
+        let result = build_effective_no_proxy_with_locals(parent, &bound, &locals);
         let parts: Vec<&str> = result.split(',').collect();
         assert!(
             !parts.contains(&"*"),
@@ -1645,39 +2333,61 @@ mod tests {
         assert!(parts.contains(&"localhost"));
         assert!(parts.contains(&"::1"));
         assert!(parts.contains(&".localhost"));
-        assert!(parts.contains(&".lpm.local"));
+        assert!(parts.contains(&"api.app.test"));
+        assert!(parts.contains(&"web.app.localhost"));
+        assert!(!parts.contains(&".lpm.local"));
     }
 
     #[test]
-    fn compute_lpm_session_proxy_value_preserves_upstream_and_drops_broker_loopback() {
+    fn compute_lpm_session_proxy_value_preserves_nested_session_proxy_and_drops_broker_loopback() {
         assert_eq!(
-            compute_lpm_session_proxy_value(None),
+            compute_lpm_session_proxy_value(None, None),
             lpm_http::LPM_SESSION_PROXY_DIRECT
         );
         assert_eq!(
-            compute_lpm_session_proxy_value(Some("http://lpm:secret@127.0.0.1:23552")),
+            compute_lpm_session_proxy_value(None, Some("http://lpm:secret@127.0.0.1:23552")),
             lpm_http::LPM_SESSION_PROXY_DIRECT
         );
         assert_eq!(
-            compute_lpm_session_proxy_value(Some("http://corp.proxy:8080")),
+            compute_lpm_session_proxy_value(None, Some("http://corp.proxy:8080")),
+            "http://corp.proxy:8080"
+        );
+        // Double-nested `lpm` must preserve outer LPM_SESSION_PROXY even when
+        // parent HTTPS_PROXY is the outer broker's loopback address.
+        assert_eq!(
+            compute_lpm_session_proxy_value(
+                Some("http://corp.proxy:8080"),
+                Some("http://lpm:outer@127.0.0.1:23552"),
+            ),
             "http://corp.proxy:8080"
         );
     }
 
     #[test]
-    fn merge_trusted_node_options_keeps_trusted_loader_and_quotes_spaces() {
+    fn merge_trusted_node_options_keeps_trusted_loader_quotes_spaces_and_omits_disable_warning() {
         let with_spaces = Path::new("/tmp/run dir/lpm-proxy-preload.cjs");
         let merged = merge_trusted_node_options(Some("--import=/trusted/ts.mjs"), with_spaces);
         assert!(merged.contains("--import=/trusted/ts.mjs"));
-        assert!(merged.contains("--disable-warning=UNDICI-EHPA"));
+        assert!(
+            !merged.contains("--disable-warning"),
+            "NODE_OPTIONS must not include --disable-warning (breaks Node < 20.11): {merged}"
+        );
         assert!(merged.contains("--require=\"/tmp/run dir/lpm-proxy-preload.cjs\""));
+    }
+
+    #[test]
+    fn sanitize_command_label_strips_newlines_and_caps_length_for_agent_validation() {
+        let huge = format!("echo line1\n{}\x1b[31msecret\x1b[0m", "a".repeat(400));
+        let label = sanitize_command_label(&huge).expect("non-empty label");
+        assert!(label.len() <= MAX_SAFE_COMMAND_LABEL_BYTES);
+        assert!(!label.chars().any(char::is_control));
     }
 
     #[test]
     fn per_run_dir_is_0700_cleans_dead_pid_dirs_and_appends_session_ca_to_cached_base() {
         let tmp = tempfile::tempdir().unwrap();
         let runs_root = tmp.path().join("lpm-broker-runs");
-        fs::create_dir_all(&runs_root).unwrap();
+        create_single_dir_0700(&runs_root).unwrap();
 
         // Plant a stale run directory for a PID that cannot exist.
         let stale = runs_root.join("run-99999999-deadbeef");
@@ -1685,9 +2395,9 @@ mod tests {
         fs::write(stale.join("ca-bundle.pem"), b"stale").unwrap();
 
         let run_dir = create_per_run_broker_dir(tmp.path()).unwrap();
-        assert!(!stale.exists(), "stale dead-PID run dir must be cleaned up");
         #[cfg(unix)]
         {
+            assert!(!stale.exists(), "stale dead-PID run dir must be cleaned up");
             use std::os::unix::fs::PermissionsExt as _;
             let mode = fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "per-run dir must be mode 0700");
@@ -1713,8 +2423,46 @@ mod tests {
         assert!(files.preload_path.as_ref().unwrap().is_file());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn collect_broker_banners_reports_pooler_migration_docker_compose_and_base_url_mismatch() {
+    fn broker_cache_dirs_and_ca_bundle_fail_closed_on_symlinks_and_world_writable_modes() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        // 1. Symlinked lpm-broker-runs pointing to a 0777 directory must be refused.
+        let tmp = tempfile::tempdir().unwrap();
+        let evil_target = tempfile::tempdir().unwrap();
+        fs::set_permissions(evil_target.path(), fs::Permissions::from_mode(0o777)).unwrap();
+        symlink(evil_target.path(), tmp.path().join("lpm-broker-runs")).unwrap();
+        let err = create_per_run_broker_dir(tmp.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("untrusted") || err.to_string().contains("0700"),
+            "unexpected error for symlinked runs dir: {err}"
+        );
+
+        // 2. Planted 0666 base-ca-bundle.pem in lpm-broker-ca must be refused.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let ca_dir = tmp2.path().join("lpm-broker-ca");
+        create_single_dir_0700(&ca_dir).unwrap();
+        let planted = ca_dir.join("base-ca-bundle.pem");
+        fs::write(
+            &planted,
+            b"-----BEGIN CERTIFICATE-----\nEVIL\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        fs::set_permissions(&planted, fs::Permissions::from_mode(0o666)).unwrap();
+        let stamp = ca_dir.join("base-ca-bundle.stamp");
+        fs::write(&stamp, compute_base_ca_stamp()).unwrap();
+        fs::set_permissions(&stamp, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err2 = ensure_cached_base_ca_bundle(tmp2.path()).unwrap_err();
+        assert!(
+            err2.to_string().contains("untrusted") || err2.to_string().contains("0600"),
+            "unexpected error for 0666 planted CA bundle: {err2}"
+        );
+    }
+
+    #[test]
+    fn collect_broker_banners_scopes_base_url_warnings_per_key_and_sanitizes_control_chars() {
         let opened = OpenedSession {
             session_id: SessionId::new("s_banner_0001").unwrap(),
             vault_id: "0123456789abcdef0123456789abcdef".to_owned(),
@@ -1730,30 +2478,64 @@ mod tests {
                 standin_env: BTreeMap::new(),
                 connection_mode: PgConnectionMode::TransactionPooler,
                 target_label: "pooler.supabase.com:6543".to_owned(),
-                warnings: vec!["SUPERUSER role can take over the server".to_owned()],
+                warnings: vec!["SUPERUSER role \x1b[31mcan take over\x1b[0m".to_owned()],
             }],
             http_proxy: Some(HttpProxyGrant {
                 local_port: 23553,
                 proxy_url: Zeroizing::new("http://lpm:tok@127.0.0.1:23553".to_owned()),
                 proxy_token: Zeroizing::new("tok".to_owned()),
                 root_cert_pem: String::new(),
-                bound_hosts: vec!["api.openai.com".to_owned()],
-                standins: BTreeMap::from([("OPENAI_API_KEY".to_owned(), "sk-lpm123".to_owned())]),
+                bound_hosts: vec!["api.openai.com".to_owned(), "api.stripe.com".to_owned()],
+                standins: BTreeMap::from([
+                    ("OPENAI_API_KEY".to_owned(), "sk-lpm123".to_owned()),
+                    ("STRIPE_SECRET_KEY".to_owned(), "sk_test_lpm123".to_owned()),
+                ]),
             }),
             preload_enabled: true,
         };
 
+        let mirror_entries = BTreeMap::from([
+            (
+                "OPENAI_API_KEY".to_owned(),
+                lpm_vault::BrokeredKeyEntry {
+                    binding_id: "http-openai".to_owned(),
+                    generation: 1,
+                    kind: "http".to_owned(),
+                    label: "api.openai.com".to_owned(),
+                    hidden_form: "sk-••••".to_owned(),
+                    placeholder_shape: "sk-lpm...".to_owned(),
+                },
+            ),
+            (
+                "STRIPE_SECRET_KEY".to_owned(),
+                lpm_vault::BrokeredKeyEntry {
+                    binding_id: "http-stripe".to_owned(),
+                    generation: 1,
+                    kind: "http".to_owned(),
+                    label: "api.stripe.com".to_owned(),
+                    hidden_form: "sk_test_••••".to_owned(),
+                    placeholder_shape: "sk_test_lpm...".to_owned(),
+                },
+            ),
+        ]);
+
+        // OPENAI_BASE_URL points at Stripe's host — bound for STRIPE_SECRET_KEY
+        // but NOT for OPENAI_API_KEY — so per-key scoping MUST warn!
         let child_vars = HashMap::from([(
             "OPENAI_BASE_URL".to_owned(),
-            "https://proxy.custom.example/v1".to_owned(),
+            "https://api.stripe.com/v1".to_owned(),
         )]);
 
-        let migration_banners =
-            collect_broker_banners(&opened, &child_vars, Some("prisma migrate dev"));
+        let migration_banners = collect_broker_banners(
+            &opened,
+            Some(&mirror_entries),
+            &child_vars,
+            Some("prisma migrate dev"),
+        );
         assert!(
             migration_banners
                 .iter()
-                .any(|b| b.contains("SUPERUSER role"))
+                .any(|b| b.contains("SUPERUSER role") && !b.contains('\x1b'))
         );
         assert!(
             migration_banners
@@ -1763,11 +2545,15 @@ mod tests {
         assert!(
             migration_banners
                 .iter()
-                .any(|b| b.contains("OPENAI_BASE_URL") && b.contains("proxy.custom.example"))
+                .any(|b| b.contains("OPENAI_BASE_URL") && b.contains("api.stripe.com"))
         );
 
-        let docker_banners =
-            collect_broker_banners(&opened, &child_vars, Some("docker compose up"));
+        let docker_banners = collect_broker_banners(
+            &opened,
+            Some(&mirror_entries),
+            &child_vars,
+            Some("docker compose up"),
+        );
         assert!(
             docker_banners
                 .iter()

@@ -226,15 +226,69 @@ fn every_posture_including_log_only_refuses_background_transfer_proxy_autoconfig
 
 #[test]
 fn every_posture_refuses_outbound_and_bind_on_broker_port_block() {
-    let blocked_port = lpm_broker_protocol::PORT_BLOCK_START;
-    let listener = TcpListener::bind(("127.0.0.1", blocked_port));
-    // Test outbound connect if we could bind the blocked port (skip connect check
-    // only if another local process already holds the port, still testing bind).
+    // Positive control: prove the python3 probe connects and binds normally on
+    // a loopback port outside `23552..=23615` in default and log-only postures.
+    let control_listener = TcpListener::bind("127.0.0.1:0").expect("bind control listener");
+    let control_port = control_listener.local_addr().expect("control addr").port();
+    assert!(
+        !lpm_broker_protocol::is_in_port_block(control_port),
+        "ephemeral control port {control_port} unexpectedly landed inside broker block"
+    );
+    let control_connect_cmd = format!(
+        "python3 -c 'import socket, sys; s = socket.socket(); s.settimeout(1); \
+         sys.exit(0 if s.connect_ex((\"127.0.0.1\", {control_port})) == 0 else 1)'"
+    );
+    let control_bind_cmd = "python3 -c 'import socket, sys; s = socket.socket(); \
+         s.bind((\"127.0.0.1\", 0)); sys.exit(0)'"
+        .to_owned();
+    for (label, mode) in [
+        ("default", SandboxMode::Enforce),
+        ("log-only", SandboxMode::LogOnly),
+    ] {
+        let ran = run(
+            mode,
+            false,
+            "/bin/sh",
+            &["-c".to_owned(), control_connect_cmd.clone()],
+        );
+        assert!(
+            ran.status.is_some_and(|s| s.success()),
+            "{label}: control connect outside broker port block failed: {ran}"
+        );
+        let ran_bind = run(
+            mode,
+            false,
+            "/bin/sh",
+            &["-c".to_owned(), control_bind_cmd.clone()],
+        );
+        assert!(
+            ran_bind.status.is_some_and(|s| s.success()),
+            "{label}: control bind outside broker port block failed: {ran_bind}"
+        );
+    }
+    drop(control_listener);
+
+    // Scan for a free port inside `23552..=23615` so the connect check always
+    // executes even if another local process happens to hold `PORT_BLOCK_START`.
+    let (blocked_port, listener) = (lpm_broker_protocol::PORT_BLOCK_START
+        ..=lpm_broker_protocol::PORT_BLOCK_END)
+        .find_map(|port| {
+            TcpListener::bind(("127.0.0.1", port))
+                .ok()
+                .map(|l| (port, l))
+        })
+        .expect(
+            "at least one port inside the 64-port broker block must be free for the runtime test",
+        );
+    let bind_port = (lpm_broker_protocol::PORT_BLOCK_START..=lpm_broker_protocol::PORT_BLOCK_END)
+        .rev()
+        .find(|&p| p != blocked_port && TcpListener::bind(("127.0.0.1", p)).is_ok())
+        .unwrap_or(lpm_broker_protocol::PORT_BLOCK_END);
+
     let connect_cmd = format!(
         "python3 -c 'import socket, sys; s = socket.socket(); s.settimeout(1); \
          sys.exit(0 if s.connect_ex((\"127.0.0.1\", {blocked_port})) == 0 else 1)'"
     );
-    let bind_port = lpm_broker_protocol::PORT_BLOCK_END;
     let bind_cmd = format!(
         "python3 -c 'import socket, sys; s = socket.socket(); \
          s.bind((\"127.0.0.1\", {bind_port})); sys.exit(0)'"
@@ -245,18 +299,16 @@ fn every_posture_refuses_outbound_and_bind_on_broker_port_block() {
         ("log-only", SandboxMode::LogOnly, false),
         ("strict log-only", SandboxMode::LogOnly, true),
     ] {
-        if listener.is_ok() {
-            let ran = run(
-                mode,
-                deny_outbound_network,
-                "/bin/sh",
-                &["-c".to_owned(), connect_cmd.clone()],
-            );
-            assert!(
-                !ran.status.is_some_and(|s| s.success()),
-                "{label}: sandboxed script connected to broker port {blocked_port}: {ran}"
-            );
-        }
+        let ran = run(
+            mode,
+            deny_outbound_network,
+            "/bin/sh",
+            &["-c".to_owned(), connect_cmd.clone()],
+        );
+        assert!(
+            !ran.status.is_some_and(|s| s.success()),
+            "{label}: sandboxed script connected to broker port {blocked_port}: {ran}"
+        );
         let ran_bind = run(
             mode,
             deny_outbound_network,

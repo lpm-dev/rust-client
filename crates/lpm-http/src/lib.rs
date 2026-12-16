@@ -800,6 +800,27 @@ pub const LPM_SESSION_PROXY_ENV: &str = "LPM_SESSION_PROXY";
 /// had no upstream HTTPS proxy before LPM injected its session proxy.
 pub const LPM_SESSION_PROXY_DIRECT: &str = "direct";
 
+enum SessionProxyOverride {
+    InheritEnv,
+    Direct,
+    Upstream(Box<reqwest::Proxy>),
+}
+
+fn resolve_nested_session_proxy_override(override_value: Option<&str>) -> SessionProxyOverride {
+    let Some(raw) = override_value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SessionProxyOverride::InheritEnv;
+    };
+    if raw == LPM_SESSION_PROXY_DIRECT {
+        return SessionProxyOverride::Direct;
+    }
+    match reqwest::Proxy::https(raw) {
+        Ok(proxy) => {
+            SessionProxyOverride::Upstream(Box::new(proxy.no_proxy(reqwest::NoProxy::from_env())))
+        }
+        Err(_) => SessionProxyOverride::Direct,
+    }
+}
+
 fn apply_nested_session_proxy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     apply_nested_session_proxy_value(
         builder,
@@ -811,16 +832,10 @@ fn apply_nested_session_proxy_value(
     builder: reqwest::ClientBuilder,
     override_value: Option<&str>,
 ) -> reqwest::ClientBuilder {
-    let Some(raw) = override_value.map(str::trim).filter(|s| !s.is_empty()) else {
-        return builder;
-    };
-    let builder = builder.no_proxy();
-    if raw == LPM_SESSION_PROXY_DIRECT || raw == "1" {
-        return builder;
-    }
-    match reqwest::Proxy::https(raw) {
-        Ok(proxy) => builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_env())),
-        Err(_) => builder,
+    match resolve_nested_session_proxy_override(override_value) {
+        SessionProxyOverride::InheritEnv => builder,
+        SessionProxyOverride::Direct => builder.no_proxy(),
+        SessionProxyOverride::Upstream(proxy) => builder.no_proxy().proxy(*proxy),
     }
 }
 
@@ -870,20 +885,11 @@ pub fn blocking_client_builder() -> reqwest::blocking::ClientBuilder {
     let builder = reqwest::blocking::Client::builder()
         .redirect(redirect_policy(DEFAULT_REDIRECT_LIMIT))
         .tls_certs_only(bundled_root_certificates());
-    let Some(raw) = std::env::var(LPM_SESSION_PROXY_ENV)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    else {
-        return builder;
-    };
-    let builder = builder.no_proxy();
-    if raw == LPM_SESSION_PROXY_DIRECT || raw == "1" {
-        return builder;
-    }
-    match reqwest::Proxy::https(&raw) {
-        Ok(proxy) => builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_env())),
-        Err(_) => builder,
+    let override_val = std::env::var(LPM_SESSION_PROXY_ENV).ok();
+    match resolve_nested_session_proxy_override(override_val.as_deref()) {
+        SessionProxyOverride::InheritEnv => builder,
+        SessionProxyOverride::Direct => builder.no_proxy(),
+        SessionProxyOverride::Upstream(proxy) => builder.no_proxy().proxy(*proxy),
     }
 }
 

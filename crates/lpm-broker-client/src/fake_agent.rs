@@ -363,7 +363,13 @@ fn handle_connection(
                         }
                     } else {
                         st.level3_open_requests.push(req.clone());
-                        if let Some(err) = st.level3_open_fault.clone() {
+                        if let Err(detail) = req.validate() {
+                            lpm_broker_protocol::OpenSessionResponse {
+                                ok: false,
+                                session: None,
+                                error: Some(BrokerError::new(BrokerErrorCode::ScopeDenied, detail)),
+                            }
+                        } else if let Some(err) = st.level3_open_fault.clone() {
                             lpm_broker_protocol::OpenSessionResponse {
                                 ok: false,
                                 session: None,
