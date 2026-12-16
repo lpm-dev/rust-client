@@ -26,6 +26,7 @@ pub enum PersistentSecuritySetting {
     FirewallMode(crate::npm_firewall_config::NpmFirewallMode),
     InstallTimeSourceAnalysis(bool),
     SocketFirewall(bool),
+    TrustPolicy(lpm_resolver::TrustPolicyMode),
 }
 
 impl PersistentSecuritySetting {
@@ -71,6 +72,10 @@ impl PersistentSecuritySetting {
                 !requested && posture.socket_firewall(),
                 sources.socket_firewall,
             ),
+            Self::TrustPolicy(requested) => (
+                requested.loosens(posture.trust_policy()),
+                sources.trust_policy,
+            ),
         }
     }
 
@@ -85,6 +90,7 @@ impl PersistentSecuritySetting {
             Self::FirewallMode(_) => ApprovalScope::FirewallDisable,
             Self::InstallTimeSourceAnalysis(_) => ApprovalScope::SourceAnalysisDisable,
             Self::SocketFirewall(_) => ApprovalScope::SocketFirewallDisable,
+            Self::TrustPolicy(_) => ApprovalScope::TrustPolicyDisable,
         }
     }
 
@@ -136,6 +142,11 @@ impl PersistentSecuritySetting {
                 crate::socket_config::FIREWALL_SETTING,
                 requested.to_string(),
                 posture.socket_firewall().to_string(),
+            ),
+            Self::TrustPolicy(requested) => (
+                crate::trust_policy_config::TRUST_POLICY_KEY,
+                requested.as_str().to_owned(),
+                posture.trust_policy().as_str().to_owned(),
             ),
         }
     }
@@ -268,6 +279,14 @@ pub(super) fn managed_policy_blocks_scope(
         {
             Some(crate::socket_config::FIREWALL_SETTING)
         }
+        ApprovalScope::TrustPolicyDisable
+            if matches!(
+                effective.sources.trust_policy,
+                PostureSourceKind::ManagedPolicy
+            ) =>
+        {
+            Some(crate::trust_policy_config::TRUST_POLICY_KEY)
+        }
         _ => None,
     }?;
     Some(managed_policy_scope_error(
@@ -316,6 +335,9 @@ pub(super) fn managed_policy_blocks_scope_direct(
         }
         ApprovalScope::SocketFirewallDisable if policy.socket_firewall.is_some() => {
             Some(crate::socket_config::FIREWALL_SETTING)
+        }
+        ApprovalScope::TrustPolicyDisable if policy.trust_policy.is_some() => {
+            Some(crate::trust_policy_config::TRUST_POLICY_KEY)
         }
         _ => None,
     }?;
@@ -1206,6 +1228,104 @@ pub fn resolve_runtime_socket_firewall(
         &[],
     )?;
     Ok(false)
+}
+
+pub fn authorize_persistent_trust_policy(
+    requested: lpm_resolver::TrustPolicyMode,
+    current_config_mode: Option<lpm_resolver::TrustPolicyMode>,
+    json_output: bool,
+    command_hint: &str,
+) -> Result<(), LpmError> {
+    let effective = load_effective_authorized_posture()?;
+    let current = effective.posture.trust_policy();
+    PersistentSecuritySetting::TrustPolicy(requested).refuse_where_managed(&effective)?;
+
+    let mut posture = if effective.managed_policy.is_some() {
+        load_authorized_posture()?
+    } else {
+        effective.posture.clone()
+    };
+    let local_mode = posture.trust_policy();
+    let config_mode =
+        current_config_mode.unwrap_or(crate::trust_policy_config::DEFAULT_TRUST_POLICY);
+    let weakens = requested.loosens(current)
+        || requested.loosens(local_mode)
+        || requested.loosens(config_mode);
+    if weakens {
+        confirm_persistent_weakening(
+            ApprovalScope::TrustPolicyDisable,
+            json_output,
+            command_hint,
+            "Disabling trust-policy downgrade protection weakens the approved machine posture.",
+        )?;
+    } else if local_mode == requested
+        && (requested == crate::trust_policy_config::DEFAULT_TRUST_POLICY
+            || matches!(
+                effective.approved_posture_source,
+                PostureSourceKind::ApprovedStore
+            ))
+    {
+        return Ok(());
+    }
+    posture.trust_policy = requested.as_str().to_string();
+    persist_authorized_posture(&posture)
+}
+
+pub fn resolve_runtime_trust_policy(
+    project_dir: &Path,
+    json_output: bool,
+    request: crate::trust_policy_config::TrustPolicyRequest,
+) -> Result<lpm_resolver::TrustPolicyMode, LpmError> {
+    if matches!(
+        request.source,
+        crate::trust_policy_config::TrustPolicyRequestSource::Config
+    ) && request.mode.is_no_downgrade()
+    {
+        return Ok(request.mode);
+    }
+    let effective = load_effective_authorized_posture()?;
+    resolve_runtime_trust_policy_with_effective(&effective, project_dir, json_output, request)
+}
+
+pub fn resolve_runtime_trust_policy_with_effective(
+    effective: &EffectiveAuthorizedPosture,
+    project_dir: &Path,
+    json_output: bool,
+    request: crate::trust_policy_config::TrustPolicyRequest,
+) -> Result<lpm_resolver::TrustPolicyMode, LpmError> {
+    let approved = effective.posture.trust_policy();
+    match request.source {
+        crate::trust_policy_config::TrustPolicyRequestSource::Default => return Ok(approved),
+        crate::trust_policy_config::TrustPolicyRequestSource::Config
+            if !request.mode.loosens(approved) =>
+        {
+            return Ok(request.mode);
+        }
+        crate::trust_policy_config::TrustPolicyRequestSource::Config => {}
+    }
+    if let Some(err) = managed_policy_blocks_scope(effective, ApprovalScope::TrustPolicyDisable) {
+        record_audit_event(
+            AuditRecord::new(
+                "guarded-attempt",
+                false,
+                vec![ApprovalScope::TrustPolicyDisable.as_str().to_string()],
+            )
+            .project_root(canonical_project_root(project_dir))
+            .source(ApprovalSource::GlobalConfig)
+            .detail("runtime trust-policy is weaker than managed policy".to_string()),
+        );
+        return Err(err);
+    }
+    ensure_project_unlock(
+        ApprovalScope::TrustPolicyDisable,
+        project_dir,
+        json_output,
+        ApprovalSource::GlobalConfig,
+        "The persisted global setting disables trust-policy downgrade protection for this project.",
+        None,
+        &[],
+    )?;
+    Ok(request.mode)
 }
 
 pub fn ensure_runtime_install_time_source_analysis_authorized(

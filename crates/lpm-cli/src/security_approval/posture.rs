@@ -142,6 +142,10 @@ pub fn load_effective_authorized_posture() -> Result<EffectiveAuthorizedPosture,
             posture.socket_firewall = socket_firewall;
             sources.socket_firewall = PostureSourceKind::ManagedPolicy;
         }
+        if let Some(trust_policy) = policy.trust_policy {
+            posture.trust_policy = trust_policy.as_str().to_string();
+            sources.trust_policy = PostureSourceKind::ManagedPolicy;
+        }
     }
 
     Ok(EffectiveAuthorizedPosture {
@@ -283,6 +287,18 @@ fn active_runtime_overrides(
             control: crate::socket_config::FIREWALL_SETTING.to_string(),
             value: requested_socket_firewall.enabled.to_string(),
             source: source.to_string(),
+        });
+    }
+    let requested_trust_policy = crate::trust_policy_config::trust_policy_request(&global)?;
+    if matches!(
+        requested_trust_policy.source,
+        crate::trust_policy_config::TrustPolicyRequestSource::Config
+    ) && requested_trust_policy.mode != effective.posture.trust_policy()
+    {
+        overrides.push(RuntimeOverride {
+            control: crate::trust_policy_config::TRUST_POLICY_KEY.to_string(),
+            value: requested_trust_policy.mode.as_str().to_string(),
+            source: "~/.lpm/config.toml trust-policy".to_string(),
         });
     }
     Ok(overrides)

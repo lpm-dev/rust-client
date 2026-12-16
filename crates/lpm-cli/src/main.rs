@@ -89,6 +89,7 @@ mod test_env;
 mod test_tracing;
 mod tool_pin_validation;
 pub mod triage_advisor_session;
+mod trust_policy_config;
 mod trust_snapshot;
 mod tsc_status;
 mod tunnel_session_auth;

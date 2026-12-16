@@ -153,6 +153,13 @@ pub(super) fn authorize(
         project_dir,
         options.reserve_stdout,
     )?;
+    let effective_posture = security_approval::load_effective_authorized_posture()?;
+    crate::trust_policy_config::resolve_runtime_trust_policy_with_effective(
+        &effective_posture,
+        &global,
+        project_dir,
+        options.reserve_stdout,
+    )?;
     let socket_firewall = crate::commands::install::socket_firewall::SocketFirewall::resolve(
         &global,
         project_dir,
@@ -177,8 +184,7 @@ pub(super) fn authorize(
     let capabilities =
         crate::capability::CapabilitySet::from_project(&project_dir.join("package.json"))
             .map_err(|error| LpmError::PackageJson(error.to_string()))?;
-    let mut posture =
-        serde_json::to_value(security_approval::load_effective_authorized_posture()?)?;
+    let mut posture = serde_json::to_value(&effective_posture)?;
     if let Some(object) = posture
         .get_mut("posture")
         .and_then(serde_json::Value::as_object_mut)

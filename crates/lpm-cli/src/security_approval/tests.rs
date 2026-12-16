@@ -263,6 +263,284 @@ fn a_managed_policy_whose_socket_dev_firewall_is_not_a_boolean_is_refused() {
 }
 
 #[test]
+fn authorized_posture_leaves_trust_policy_off_by_default() {
+    assert_eq!(
+        AuthorizedPosture::default().trust_policy(),
+        lpm_resolver::TrustPolicyMode::Off
+    );
+}
+
+#[test]
+fn enabling_trust_policy_needs_no_approval_and_disabling_is_signed() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        without_test_native_auth(|| {
+            authorize_persistent_trust_policy(
+                lpm_resolver::TrustPolicyMode::NoDowngrade,
+                None,
+                true,
+                "lpm config trust-policy --set no-downgrade",
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            load_authorized_posture().unwrap().trust_policy(),
+            lpm_resolver::TrustPolicyMode::NoDowngrade
+        );
+
+        authorize_persistent_trust_policy(
+            lpm_resolver::TrustPolicyMode::Off,
+            Some(lpm_resolver::TrustPolicyMode::NoDowngrade),
+            false,
+            "lpm config trust-policy --set off",
+        )
+        .unwrap();
+        assert_eq!(
+            load_authorized_posture().unwrap().trust_policy(),
+            lpm_resolver::TrustPolicyMode::Off
+        );
+        assert_eq!(guarded_attempts(), 1);
+    });
+}
+
+#[test]
+fn disabling_trust_policy_unattended_requires_approval() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        authorize_persistent_trust_policy(
+            lpm_resolver::TrustPolicyMode::NoDowngrade,
+            None,
+            true,
+            "lpm config trust-policy --set no-downgrade",
+        )
+        .unwrap();
+
+        let error = without_test_native_auth(|| {
+            authorize_persistent_trust_policy(
+                lpm_resolver::TrustPolicyMode::Off,
+                Some(lpm_resolver::TrustPolicyMode::NoDowngrade),
+                true,
+                "lpm config trust-policy --set off",
+            )
+        })
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            LpmError::SecurityApprovalRequired(ref approval)
+                if approval.requested_scopes == ["trust-policy-disable"]
+        ));
+        assert_eq!(
+            load_authorized_posture().unwrap().trust_policy(),
+            lpm_resolver::TrustPolicyMode::NoDowngrade
+        );
+    });
+}
+
+#[test]
+fn managed_trust_policy_holds_no_downgrade_and_refuses_weakening() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        write_managed_policy(temp.path(), "trust-policy = \"no-downgrade\"\n");
+
+        let effective = load_effective_authorized_posture().unwrap();
+        assert_eq!(
+            effective.posture.trust_policy(),
+            lpm_resolver::TrustPolicyMode::NoDowngrade
+        );
+        assert_eq!(
+            effective.sources.trust_policy,
+            PostureSourceKind::ManagedPolicy
+        );
+        assert!(
+            effective
+                .managed_policy
+                .unwrap()
+                .enforced_controls
+                .contains(&"trust-policy".to_string())
+        );
+
+        let error = authorize_persistent_trust_policy(
+            lpm_resolver::TrustPolicyMode::Off,
+            None,
+            false,
+            "lpm config set trust-policy off",
+        )
+        .unwrap_err();
+        assert_eq!(error.error_code(), "security_floor");
+        assert!(error.to_string().contains("trust-policy"), "{error}");
+    });
+}
+
+#[test]
+fn managed_policy_with_invalid_trust_policy_is_refused() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        for body in ["trust-policy = true\n", "trust-policy = \"strict\"\n"] {
+            write_managed_policy(temp.path(), body);
+            assert!(load_effective_authorized_posture().is_err(), "{body}");
+        }
+    });
+}
+
+#[test]
+fn runtime_trust_policy_inherits_approved_posture_when_config_omits_key_and_blocks_weaker_config() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    with_test_env(temp.path(), || {
+        authorize_persistent_trust_policy(
+            lpm_resolver::TrustPolicyMode::NoDowngrade,
+            None,
+            true,
+            "lpm config trust-policy --set no-downgrade",
+        )
+        .unwrap();
+
+        let inherited = resolve_runtime_trust_policy(
+            &project,
+            true,
+            crate::trust_policy_config::TrustPolicyRequest {
+                mode: lpm_resolver::TrustPolicyMode::Off,
+                source: crate::trust_policy_config::TrustPolicyRequestSource::Default,
+            },
+        )
+        .unwrap();
+        assert_eq!(inherited, lpm_resolver::TrustPolicyMode::NoDowngrade);
+
+        let error = without_test_native_auth(|| {
+            resolve_runtime_trust_policy(
+                &project,
+                true,
+                crate::trust_policy_config::TrustPolicyRequest {
+                    mode: lpm_resolver::TrustPolicyMode::Off,
+                    source: crate::trust_policy_config::TrustPolicyRequestSource::Config,
+                },
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            LpmError::SecurityApprovalRequired(ref approval)
+                if approval.requested_scopes == ["trust-policy-disable"]
+        ));
+    });
+}
+
+#[test]
+fn looser_managed_trust_policy_does_not_allow_unapproved_weakening_of_local_signed_posture() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        authorize_persistent_trust_policy(
+            lpm_resolver::TrustPolicyMode::NoDowngrade,
+            None,
+            true,
+            "lpm config trust-policy --set no-downgrade",
+        )
+        .unwrap();
+        write_managed_policy(temp.path(), "trust-policy = \"off\"\n");
+
+        let error = without_test_native_auth(|| {
+            authorize_persistent_trust_policy(
+                lpm_resolver::TrustPolicyMode::Off,
+                None,
+                true,
+                "lpm config set trust-policy off",
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            LpmError::SecurityApprovalRequired(ref approval)
+                if approval.requested_scopes == ["trust-policy-disable"]
+        ));
+        assert_eq!(
+            load_authorized_posture().unwrap().trust_policy(),
+            lpm_resolver::TrustPolicyMode::NoDowngrade
+        );
+    });
+}
+
+#[test]
+fn explicit_enable_under_matching_managed_trust_policy_persists_local_signed_posture() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        write_managed_policy(temp.path(), "trust-policy = \"no-downgrade\"\n");
+        without_test_native_auth(|| {
+            authorize_persistent_trust_policy(
+                lpm_resolver::TrustPolicyMode::NoDowngrade,
+                None,
+                true,
+                "lpm config trust-policy --set no-downgrade",
+            )
+        })
+        .unwrap();
+        std::fs::remove_file(temp.path().join("managed-security-policy.toml")).unwrap();
+        assert_eq!(
+            load_authorized_posture().unwrap().trust_policy(),
+            lpm_resolver::TrustPolicyMode::NoDowngrade
+        );
+    });
+}
+
+#[test]
+fn pre_existing_config_no_downgrade_without_signed_store_requires_approval_to_disable() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        let error = without_test_native_auth(|| {
+            authorize_persistent_trust_policy(
+                lpm_resolver::TrustPolicyMode::Off,
+                Some(lpm_resolver::TrustPolicyMode::NoDowngrade),
+                true,
+                "lpm config set trust-policy off",
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            LpmError::SecurityApprovalRequired(ref approval)
+                if approval.requested_scopes == ["trust-policy-disable"]
+        ));
+    });
+}
+
+#[test]
+fn unknown_stored_trust_policy_mode_fails_closed_to_no_downgrade() {
+    let posture = AuthorizedPosture {
+        trust_policy: "future-strict".to_string(),
+        ..AuthorizedPosture::default()
+    };
+    assert_eq!(
+        posture.trust_policy(),
+        lpm_resolver::TrustPolicyMode::NoDowngrade
+    );
+}
+
+#[test]
+fn force_security_floor_enforces_local_signed_trust_policy_under_looser_managed_policy() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        authorize_persistent_trust_policy(
+            lpm_resolver::TrustPolicyMode::NoDowngrade,
+            None,
+            true,
+            "lpm config trust-policy --set no-downgrade",
+        )
+        .unwrap();
+        write_managed_policy(temp.path(), "trust-policy = \"off\"\n");
+
+        let table: toml::Table = toml::from_str("force-security-floor = true\n").unwrap();
+        let global = crate::commands::config::GlobalConfig::from_table(table);
+        let error = crate::security_floor::reject_looser_trust_policy_write(
+            &global,
+            lpm_resolver::TrustPolicyMode::Off,
+        )
+        .unwrap_err();
+        assert_eq!(error.error_code(), "security_floor");
+    });
+}
+
+#[test]
 fn runtime_source_analysis_disable_requires_project_unlock_when_posture_is_enabled() {
     let temp = tempdir().unwrap();
     let project = temp.path().join("project");
@@ -431,6 +709,7 @@ fn default_unlock_bundle_excludes_trust_capability_and_floor_scopes() {
     assert!(scopes.contains(&ApprovalScope::SandboxNone));
     assert!(scopes.contains(&ApprovalScope::SourceAnalysisDisable));
     assert!(scopes.contains(&ApprovalScope::SocketFirewallDisable));
+    assert!(scopes.contains(&ApprovalScope::TrustPolicyDisable));
     assert!(!scopes.contains(&ApprovalScope::TrustBulkApprove));
     assert!(!scopes.contains(&ApprovalScope::TrustScopeWiden));
     assert!(!scopes.contains(&ApprovalScope::CapabilityWiden));

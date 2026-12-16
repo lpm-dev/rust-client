@@ -761,16 +761,33 @@ fn add_security_entries(
         "trust-policy",
         global_path,
         &["off", "no-downgrade"],
-    )?;
-    let trust_policy_source = if configured_trust_policy.is_some() {
-        user_source
+    )?
+    .and_then(lpm_resolver::TrustPolicyMode::parse);
+    let (trust_policy, trust_policy_source) = if let Some(candidate) = configured_trust_policy {
+        select_security_value(
+            candidate,
+            user_source,
+            posture.posture.trust_policy(),
+            posture.sources.trust_policy,
+            |candidate, floor| candidate.loosens(floor),
+        )
+    } else if !matches!(
+        posture.sources.trust_policy,
+        PostureSourceKind::BuiltinDefault
+    ) {
+        (
+            posture.posture.trust_policy(),
+            posture_source(posture.sources.trust_policy).to_string(),
+        )
     } else {
-        DEFAULT_SOURCE
+        (
+            crate::trust_policy_config::DEFAULT_TRUST_POLICY,
+            DEFAULT_SOURCE.to_string(),
+        )
     };
-    let trust_policy = configured_trust_policy.unwrap_or("off");
     entries.push(EffectiveConfigEntry::new(
         "trust-policy",
-        trust_policy,
+        trust_policy.as_str(),
         trust_policy_source,
         GROUP_SECURITY,
     ));

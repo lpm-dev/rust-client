@@ -1,6 +1,6 @@
 use super::prelude::*;
 
-pub(crate) const TRUST_POLICY_KEY: &str = "trust-policy";
+pub(crate) const TRUST_POLICY_KEY: &str = crate::trust_policy_config::TRUST_POLICY_KEY;
 pub(in crate::commands::config) const TRUST_POLICY_VALUES: &[&str] = &["off", "no-downgrade"];
 
 pub(in crate::commands::config) async fn run_trust_policy_wizard(
@@ -8,9 +8,8 @@ pub(in crate::commands::config) async fn run_trust_policy_wizard(
     set: Option<&str>,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let value = if let Some(value) = set {
-        validate_trust_policy_value(value)?;
-        value.to_string()
+    let mode = if let Some(value) = set {
+        parse_trust_policy_value(value)?
     } else {
         if !std::io::stdin().is_terminal() {
             return Err(LpmError::Config(
@@ -19,12 +18,18 @@ pub(in crate::commands::config) async fn run_trust_policy_wizard(
             ));
         }
 
-        let current = read_string_value(config_path, TRUST_POLICY_KEY)?
-            .filter(|v| TRUST_POLICY_VALUES.contains(&v.as_str()))
-            .unwrap_or_else(|| "off".to_string());
+        let configured = read_string_value(config_path, TRUST_POLICY_KEY)?
+            .and_then(|v| lpm_resolver::TrustPolicyMode::parse(&v));
+        let posture = crate::security_approval::load_effective_authorized_posture()?
+            .posture
+            .trust_policy();
+        let current = match configured {
+            Some(mode) if !mode.loosens(posture) => mode,
+            _ => posture,
+        };
         println!();
-        println!("  current: {}", current.cyan());
-        cliclack::select("How should LPM handle npm trust downgrades?")
+        println!("  current: {}", current.as_str().cyan());
+        let selected = cliclack::select("How should LPM handle npm trust downgrades?")
             .item("off", "off", "default")
             .item(
                 "no-downgrade",
@@ -33,26 +38,41 @@ pub(in crate::commands::config) async fn run_trust_policy_wizard(
             )
             .initial_value(current.as_str())
             .interact()
-            .map_err(prompt_err)?
-            .to_string()
+            .map_err(prompt_err)?;
+        parse_trust_policy_value(selected)?
     };
 
-    persist_string(config_path, TRUST_POLICY_KEY, &value).await?;
-    announce_trust_policy_set(&value, json_output);
+    let value = mode.as_str();
+    update_config(config_path, |config| {
+        let current_config_mode = config.get_trust_policy()?;
+        crate::security_floor::reject_looser_trust_policy_write(config, mode)?;
+        crate::security_approval::authorize_persistent_trust_policy(
+            mode,
+            current_config_mode,
+            json_output,
+            &format!("lpm config trust-policy --set {value}"),
+        )?;
+        let table = config.table_mut();
+        table.insert(
+            TRUST_POLICY_KEY.to_string(),
+            toml::Value::String(value.to_string()),
+        );
+        Ok(((), true))
+    })
+    .await?;
+    announce_trust_policy_set(value, json_output);
     Ok(())
 }
 
-pub(in crate::commands::config) fn validate_trust_policy_value(
+pub(in crate::commands::config) fn parse_trust_policy_value(
     value: &str,
-) -> Result<(), LpmError> {
-    if TRUST_POLICY_VALUES.contains(&value) {
-        Ok(())
-    } else {
-        Err(LpmError::Config(format!(
+) -> Result<lpm_resolver::TrustPolicyMode, LpmError> {
+    lpm_resolver::TrustPolicyMode::parse(value).ok_or_else(|| {
+        LpmError::Config(format!(
             "invalid trust-policy '{value}'; must be one of: {}",
             TRUST_POLICY_VALUES.join(" | ")
-        )))
-    }
+        ))
+    })
 }
 
 pub(in crate::commands::config) fn announce_trust_policy_set(value: &str, json_output: bool) {

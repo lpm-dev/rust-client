@@ -389,6 +389,30 @@ fn reject_below_floor(
                 "true".to_owned(),
             )
         }
+        Setting::TrustPolicy(requested) => {
+            if requested.is_no_downgrade() {
+                return Ok(());
+            }
+            let config_floor = crate::trust_policy_config::read_trust_policy(global)?;
+            let enforced = config_floor.is_no_downgrade()
+                || crate::security_approval::load_effective_authorized_posture()?
+                    .posture
+                    .trust_policy()
+                    .is_no_downgrade()
+                || crate::security_approval::load_authorized_posture()?
+                    .trust_policy()
+                    .is_no_downgrade();
+            if !enforced {
+                return Ok(());
+            }
+            (
+                crate::trust_policy_config::TRUST_POLICY_KEY,
+                requested.as_str(),
+                lpm_resolver::TrustPolicyMode::NoDowngrade
+                    .as_str()
+                    .to_owned(),
+            )
+        }
     };
     Err(security_floor_write_error(knob, requested, floor))
 }
@@ -465,6 +489,13 @@ pub fn reject_looser_socket_firewall_write(
         global,
         &[PersistentSecuritySetting::SocketFirewall(requested)],
     )
+}
+
+pub fn reject_looser_trust_policy_write(
+    global: &GlobalConfig,
+    requested: lpm_resolver::TrustPolicyMode,
+) -> Result<(), LpmError> {
+    reject_looser_writes(global, &[PersistentSecuritySetting::TrustPolicy(requested)])
 }
 
 pub fn current_firewall_floor(

@@ -154,6 +154,14 @@ fn security_status_json_defaults_to_project_target() {
         envelope["status"]["floor_sources"]["socket_firewall"],
         serde_json::json!("builtin-default")
     );
+    assert_eq!(
+        envelope["status"]["effective_floor"]["trust_policy"],
+        serde_json::json!("off")
+    );
+    assert_eq!(
+        envelope["status"]["floor_sources"]["trust_policy"],
+        serde_json::json!("builtin-default")
+    );
 }
 
 #[test]
@@ -706,6 +714,97 @@ fn security_status_lists_no_override_when_the_config_leaves_the_socket_dev_firew
 }
 
 #[test]
+fn security_unlock_trust_policy_disable_scope_reaches_approval_guard() {
+    let project = TempProject::empty(r#"{"name":"security-test","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args([
+            "--json",
+            "security",
+            "unlock",
+            "trust-policy-disable",
+            "--project",
+            ".",
+        ])
+        .output()
+        .expect("failed to run lpm --json security unlock trust-policy-disable");
+
+    assert!(
+        !output.status.success(),
+        "non-interactive trust-policy-disable unlock must require approval"
+    );
+    let envelope = json_output(&output, "lpm --json security unlock trust-policy-disable");
+    assert_eq!(
+        envelope["error_code"],
+        serde_json::json!("security_approval_required")
+    );
+    assert_eq!(
+        envelope["error"]["requested_scopes"][0],
+        "trust-policy-disable"
+    );
+}
+
+#[test]
+fn security_status_reports_trust_policy_from_approved_and_managed_posture() {
+    let project = TempProject::empty(r#"{"name":"security-test","version":"1.0.0"}"#);
+    lpm(&project)
+        .args(["config", "trust-policy", "--set", "no-downgrade"])
+        .assert()
+        .success();
+
+    let output = lpm(&project)
+        .args(["--json", "security", "status"])
+        .output()
+        .expect("failed to run lpm --json security status");
+    let envelope = json_output(&output, "lpm --json security status");
+    assert_eq!(
+        envelope["status"]["effective_floor"]["trust_policy"],
+        serde_json::json!("no-downgrade")
+    );
+    assert_eq!(
+        envelope["status"]["floor_sources"]["trust_policy"],
+        serde_json::json!("approved-store")
+    );
+
+    let human = lpm(&project)
+        .args(["security", "status"])
+        .output()
+        .expect("failed to run lpm security status");
+    assert!(
+        String::from_utf8_lossy(&human.stdout).contains("trust policy"),
+        "{}",
+        String::from_utf8_lossy(&human.stdout)
+    );
+
+    let managed_project = TempProject::empty(r#"{"name":"security-managed","version":"1.0.0"}"#);
+    let policy_path = managed_project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::fs::write(&policy_path, "trust-policy = \"no-downgrade\"\n").unwrap();
+
+    let managed = lpm(&managed_project)
+        .args(["--json", "security", "status"])
+        .output()
+        .expect("failed to run lpm --json security status");
+    let managed_envelope = json_output(&managed, "lpm --json security status");
+    assert_eq!(
+        managed_envelope["status"]["effective_floor"]["trust_policy"],
+        serde_json::json!("no-downgrade")
+    );
+    assert_eq!(
+        managed_envelope["status"]["floor_sources"]["trust_policy"],
+        serde_json::json!("managed-policy")
+    );
+    let overrides = managed_envelope["status"]["active_runtime_overrides"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        overrides.iter().all(|row| row["control"] != "trust-policy"),
+        "an unset key leaves the managed trust-policy in force: {overrides:?}"
+    );
+}
+
+#[test]
 fn security_lock_rejects_empty_package_filter() {
     let project = TempProject::empty(r#"{"name":"security-test","version":"1.0.0"}"#);
 
@@ -767,6 +866,34 @@ fn disabling_firewall_preserves_managed_source_analysis() {
     );
     let saved: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(saved["install-time-source-analysis"].as_bool(), Some(true));
+    assert!(saved.get("firewall").is_none());
+}
+
+#[test]
+fn disabling_firewall_preserves_managed_trust_policy() {
+    let project = TempProject::empty(r#"{"name":"managed-trust-policy","version":"1.0.0"}"#);
+    let path = project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        "trust-policy = \"no-downgrade\"\n[firewall]\nmode = \"enforce\"\n",
+    )
+    .unwrap();
+    let output = lpm(&project)
+        .args(["security", "protect", "disable", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        path.exists(),
+        "firewall removal deleted trust-policy protection"
+    );
+    let saved: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(saved["trust-policy"].as_str(), Some("no-downgrade"));
     assert!(saved.get("firewall").is_none());
 }
 

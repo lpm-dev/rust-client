@@ -173,14 +173,11 @@ impl GlobalConfig {
         let Some(value) = self.get_value(TRUST_POLICY_KEY) else {
             return Ok(None);
         };
-        match value.as_str() {
-            Some("off") => Ok(Some(lpm_resolver::TrustPolicyMode::Off)),
-            Some("no-downgrade") => Ok(Some(lpm_resolver::TrustPolicyMode::NoDowngrade)),
-            _ => Err(invalid_security_control(
-                TRUST_POLICY_KEY,
-                "off or no-downgrade",
-            )),
-        }
+        value
+            .as_str()
+            .and_then(lpm_resolver::TrustPolicyMode::parse)
+            .map(Some)
+            .ok_or_else(|| invalid_security_control(TRUST_POLICY_KEY, "off or no-downgrade"))
     }
 
     pub(crate) fn get_typosquat_guard_mode(&self) -> Option<TyposquatGuardSelection> {
