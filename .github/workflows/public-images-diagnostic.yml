@@ -6,35 +6,36 @@ permissions:
   contents: read
 jobs:
   probe:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            training: node:22-bookworm-slim@sha256:7d44e1134e45410e9d513b5b0ca605e0d5b2140eee40fcf77e85f3dded87e4ce
+            runtime: rockylinux/rockylinux:8.10-minimal@sha256:af5fbd460188a87059557422b2c00978f488ac6bc6b78d63a02e2fad040d7733
+            installer: debian:12.11-slim@sha256:cea2634840f5a87503d8210e4df97b9f23a2acd67ff860a76c133d963032f866
+          - os: ubuntu-24.04-arm
+            training: node:22-bookworm-slim@sha256:f4e1c2b3f87c1fb0b5f1799f6b59dab1a847c6ad300d9476b2ccf2b7ae3b4313
+            runtime: rockylinux/rockylinux:8.10-minimal@sha256:55ddcbe11a7bf1696f67ce3b2ffcc6d58b3d33007be03bc372d61fc147a92015
+            installer: debian:12.11-slim@sha256:f6af819c6ac3902cbd1df3c4a00208abf8bfbbdf65fd25bbb330d2f8ad961d29
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Exercise the public Alpine image as in CI
-        id: baseline
-        continue-on-error: true
-        run: docker run --rm alpine@sha256:7c8cb692ae09657cbc4a3f3cbd0e8d5a2690ba38386aaaf252dbb060bf5eb2e6 true
-      - name: Exercise public images in a clean client configuration
+      - name: Exercise public images through release launchers
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/docker-public
+          TRAINING: ${{ matrix.training }}
+          RUNTIME: ${{ matrix.runtime }}
+          INSTALLER: ${{ matrix.installer }}
         run: |
-          docker run --rm alpine@sha256:7c8cb692ae09657cbc4a3f3cbd0e8d5a2690ba38386aaaf252dbb060bf5eb2e6 true
-          docker run --rm node:22-alpine@sha256:b74031e546d7f4faf561d797ac1b76beccac856a042815ca77db4fd047581605 node --version
-          docker run --rm node:22-bookworm-slim@sha256:7d44e1134e45410e9d513b5b0ca605e0d5b2140eee40fcf77e85f3dded87e4ce node --version
-          docker run --rm rockylinux/rockylinux:8.10-minimal@sha256:af5fbd460188a87059557422b2c00978f488ac6bc6b78d63a02e2fad040d7733 true
-          docker run --rm debian:12.11-slim@sha256:cea2634840f5a87503d8210e4df97b9f23a2acd67ff860a76c133d963032f866 true
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        if: always()
-        with:
-          toolchain: "1.99.1"
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457
-        if: always()
-        with:
-          tool: cargo-deny@0.22.2
-      - name: Cargo dependency policy
-        if: always()
-        run: |
-          cargo-deny --version
-          cargo-deny --all-features check --hide-inclusion-graph advisories bans licenses
+          set -euo pipefail
+          launcher=(env)
+          if [ "$RUNNER_ARCH" = X64 ]; then
+            launcher=(sudo systemd-run --wait --pipe --collect
+              --uid="$(id -un)" --working-directory="$PWD"
+              --property=MemoryMax=13G --property=MemorySwapMax=12G env)
+          fi
+          "${launcher[@]}" DOCKER_CONFIG="$DOCKER_CONFIG" \
+            docker run --rm --network none "$TRAINING" node --version
+          docker run --rm --network none "$RUNTIME" true
+          docker run --rm --network none "$INSTALLER" true
