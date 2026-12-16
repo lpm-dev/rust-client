@@ -900,7 +900,7 @@ enum MpState {
     MatchName(u8),
     AfterName {
         is_ext: bool,
-        seen_ws: bool,
+        ws_after_star: bool,
     },
     AfterEq,
     Quoted {
@@ -982,7 +982,7 @@ impl MultipartOverrideScanner {
                     if m == 3 {
                         self.state = MpState::AfterName {
                             is_ext: false,
-                            seen_ws: false,
+                            ws_after_star: false,
                         };
                     } else {
                         self.state = MpState::MatchName(m + 1);
@@ -992,21 +992,25 @@ impl MultipartOverrideScanner {
                 }
                 false
             }
-            MpState::AfterName { is_ext, seen_ws } => {
-                if !is_ext && !seen_ws && b == b'*' {
+            MpState::AfterName {
+                is_ext,
+                ws_after_star,
+            } => {
+                if !is_ext && b == b'*' {
                     self.state = MpState::AfterName {
                         is_ext: true,
-                        seen_ws: false,
+                        ws_after_star: false,
                     };
                     false
-                } else if is_ext && b.is_ascii_digit() {
-                    // Fail closed on RFC 2231 continuations (`name*0=`, `name*0*=`, `name*1=`).
+                } else if is_ext && !ws_after_star && b.is_ascii_digit() {
+                    // Fail closed on RFC 2231 continuations (`name*0=`, `name *0=`, `name*0*=`, `name*1=`)
+                    // while allowing `name * 2` (whitespace between `*` and digit).
                     self.state = MpState::Idle;
                     true
                 } else if is_c_space(b) {
                     self.state = MpState::AfterName {
                         is_ext,
-                        seen_ws: true,
+                        ws_after_star: ws_after_star || is_ext,
                     };
                     false
                 } else if b == b'=' {
@@ -2585,6 +2589,31 @@ mod tests {
             (
                 "quoted nul inside charset prefix",
                 b"name*=\"x\0''_method\"".to_vec(),
+                true,
+            ),
+            (
+                "space before star in name *=",
+                b"name *=utf-8''_method".to_vec(),
+                true,
+            ),
+            (
+                "tab before star in name *=",
+                b"name\t*=\"_method\"".to_vec(),
+                true,
+            ),
+            (
+                "spaces around star in name * =",
+                b"name * = utf-8''_method".to_vec(),
+                true,
+            ),
+            (
+                "space before star continuation name *0=",
+                b"name *0=\"_method\"".to_vec(),
+                true,
+            ),
+            (
+                "space before extended star continuation name *0*=",
+                b"name *0*=utf-8''_method".to_vec(),
                 true,
             ),
             (
