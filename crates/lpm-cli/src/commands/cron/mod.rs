@@ -60,8 +60,10 @@ pub(crate) fn run_internal_run(args: InternalCronRunArgs) -> Result<(), LpmError
 }
 
 /// Silently refresh the OS cron dispatcher executable path after a successful
-/// `lpm self-update` when enabled cron jobs exist.
-pub(crate) fn repair_dispatcher_after_self_update() {
+/// `lpm self-update` when enabled cron jobs exist. Uses `preferred_exe`
+/// captured prior to binary replacement so Linux `/proc/self/exe (deleted)`
+/// paths are never written into OS manifests.
+pub(crate) fn repair_dispatcher_after_self_update(preferred_exe: Option<&std::path::Path>) {
     let Ok(root) = LpmRoot::from_env() else {
         return;
     };
@@ -72,6 +74,6 @@ pub(crate) fn repair_dispatcher_after_self_update() {
     let local_tz = jiff::tz::TimeZone::system();
     let hints = compile_wake_hints(&registry.jobs, &local_tz);
     if !matches!(hints, lpm_cron::WakeHints::Empty) {
-        let _ = platform::sync_os_dispatcher(root.root(), &hints);
+        let _ = platform::sync_os_dispatcher_with_exe(root.root(), &hints, preferred_exe);
     }
 }

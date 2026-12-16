@@ -22,6 +22,55 @@ const CRONTAB_BEGIN_MARKER: &str = "# >>> lpm cron (do not edit) >>>";
 #[cfg(any(test, target_os = "linux"))]
 const CRONTAB_END_MARKER: &str = "# <<< lpm cron <<<";
 
+/// Returns a deterministic 8-hex-char suffix when `lpm_home` is not the user's
+/// default `~/.lpm` directory so isolated `LPM_HOME` environments never collide
+/// with or overwrite the user's real OS dispatcher entry.
+fn home_dispatcher_suffix(lpm_home: &Path) -> Option<String> {
+    let canonical = std::fs::canonicalize(lpm_home).unwrap_or_else(|_| lpm_home.to_path_buf());
+    if let Some(default_home) = dirs::home_dir().map(|h| h.join(".lpm")) {
+        let default_canonical =
+            std::fs::canonicalize(&default_home).unwrap_or(default_home);
+        if canonical == default_canonical {
+            return None;
+        }
+    }
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    Some(digest[..8].to_string())
+}
+
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn macos_cron_service_label(lpm_home: &Path) -> String {
+    match home_dispatcher_suffix(lpm_home) {
+        None => CRON_SERVICE_LABEL.to_string(),
+        Some(suffix) => format!("{CRON_SERVICE_LABEL}.{suffix}"),
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn linux_cron_unit_base(lpm_home: &Path) -> String {
+    match home_dispatcher_suffix(lpm_home) {
+        None => LINUX_CRON_UNIT_BASE.to_string(),
+        Some(suffix) => format!("{LINUX_CRON_UNIT_BASE}-{suffix}"),
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn linux_crontab_markers(lpm_home: &Path) -> (String, String) {
+    match home_dispatcher_suffix(lpm_home) {
+        None => (
+            CRONTAB_BEGIN_MARKER.to_string(),
+            CRONTAB_END_MARKER.to_string(),
+        ),
+        Some(suffix) => (
+            format!("# >>> lpm cron ({suffix}) (do not edit) >>>"),
+            format!("# <<< lpm cron ({suffix}) <<<"),
+        ),
+    }
+}
+
 /// Which OS scheduler backend is active for this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -71,7 +120,19 @@ pub(crate) struct DispatcherInspection {
 /// when it points to the same file as `current_exe()`, falling back to
 /// `current_exe()`.
 pub(crate) fn resolve_stable_exe(lpm_home: &Path) -> Result<PathBuf, LpmError> {
-    let current = std::env::current_exe().map_err(LpmError::Io)?;
+    resolve_stable_exe_with_hint(lpm_home, None)
+}
+
+pub(crate) fn resolve_stable_exe_with_hint(
+    lpm_home: &Path,
+    preferred: Option<&Path>,
+) -> Result<PathBuf, LpmError> {
+    if let Some(pref) = preferred
+        && pref.is_file()
+    {
+        return Ok(pref.to_path_buf());
+    }
+    let current = strip_linux_deleted_suffix(std::env::current_exe().map_err(LpmError::Io)?);
     let current_canonical = std::fs::canonicalize(&current).unwrap_or_else(|_| current.clone());
 
     let exe_names: &[&str] = if cfg!(windows) {
@@ -99,6 +160,20 @@ pub(crate) fn resolve_stable_exe(lpm_home: &Path) -> Result<PathBuf, LpmError> {
     }
 
     Ok(current)
+}
+
+/// On Linux, `/proc/self/exe` appends `" (deleted)"` after atomic rename during
+/// `lpm self-update`. If the stripped path exists on disk, prefer that live binary.
+fn strip_linux_deleted_suffix(path: PathBuf) -> PathBuf {
+    if let Some(text) = path.to_str()
+        && let Some(stripped) = text.strip_suffix(" (deleted)")
+    {
+        let candidate = PathBuf::from(stripped);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    path
 }
 
 fn same_executable(candidate: &Path, current_canonical: &Path) -> bool {
@@ -135,7 +210,15 @@ pub(crate) fn sync_os_dispatcher(
     lpm_home: &Path,
     hints: &WakeHints,
 ) -> Result<DispatcherSyncOutcome, LpmError> {
-    let exe = resolve_stable_exe(lpm_home)?;
+    sync_os_dispatcher_with_exe(lpm_home, hints, None)
+}
+
+pub(crate) fn sync_os_dispatcher_with_exe(
+    lpm_home: &Path,
+    hints: &WakeHints,
+    preferred_exe: Option<&Path>,
+) -> Result<DispatcherSyncOutcome, LpmError> {
+    let exe = resolve_stable_exe_with_hint(lpm_home, preferred_exe)?;
     if std::env::var_os("LPM_CRON_SKIP_OS_SYNC").is_some_and(|v| v == "1") {
         return Ok(DispatcherSyncOutcome {
             backend: detect_backend_kind(),
@@ -185,9 +268,10 @@ fn sync_os_dispatcher_platform(
     exe: &Path,
     hints: &WakeHints,
 ) -> Result<DispatcherSyncOutcome, LpmError> {
-    let plist_path = user_service::macos_launch_agent_path(CRON_SERVICE_LABEL)
+    let label = macos_cron_service_label(lpm_home);
+    let plist_path = user_service::macos_launch_agent_path(&label)
         .map_err(user_service::UserServiceError::into_cron_error)?;
-    let target = user_service::macos_launchctl_target(CRON_SERVICE_LABEL);
+    let target = user_service::macos_launchctl_target(&label);
 
     if matches!(hints, WakeHints::Empty) {
         user_service::uninstall_macos_user_agent(Path::new("launchctl"), &target)
@@ -212,7 +296,7 @@ fn sync_os_dispatcher_platform(
     let stderr_log = cron_dir.join("dispatcher.err.log");
 
     let plist = render_macos_cron_plist(
-        CRON_SERVICE_LABEL,
+        &label,
         exe,
         lpm_home,
         &stdout_log,
@@ -242,8 +326,9 @@ fn sync_os_dispatcher_platform(
 }
 
 #[cfg(target_os = "macos")]
-fn inspect_os_dispatcher_platform(_lpm_home: &Path) -> DispatcherInspection {
-    let Ok(plist_path) = user_service::macos_launch_agent_path(CRON_SERVICE_LABEL) else {
+fn inspect_os_dispatcher_platform(lpm_home: &Path) -> DispatcherInspection {
+    let label = macos_cron_service_label(lpm_home);
+    let Ok(plist_path) = user_service::macos_launch_agent_path(&label) else {
         return DispatcherInspection {
             backend: SchedulerBackendKind::Launchd,
             installed: false,
@@ -321,10 +406,6 @@ pub(crate) fn render_macos_cron_plist(
   <true/>
   <key>AbandonProcessGroup</key>
   <true/>
-  <key>ProcessType</key>
-  <string>Background</string>
-  <key>LowPriorityIO</key>
-  <true/>
   <key>StandardOutPath</key>
   <string>{stdout_log}</string>
   <key>StandardErrorPath</key>
@@ -401,6 +482,45 @@ fn sync_os_dispatcher_platform(
 }
 
 #[cfg(target_os = "linux")]
+fn cleanup_linux_crontab_artifacts(lpm_home: &Path) {
+    let (begin, end) = linux_crontab_markers(lpm_home);
+    if let Ok(existing) = read_user_crontab()
+        && existing.contains(&begin)
+        && let Ok(updated) = replace_crontab_block(&existing, &begin, &end, None)
+        && updated != existing
+    {
+        let _ = write_user_crontab(&updated);
+    }
+    let launcher_path = lpm_home.join("cron").join("tick-launcher.sh");
+    if launcher_path.exists() {
+        let _ = std::fs::remove_file(&launcher_path);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_linux_systemd_artifacts(lpm_home: &Path) {
+    let unit_base = linux_cron_unit_base(lpm_home);
+    let timer_name = format!("{unit_base}.timer");
+    let service_name = format!("{unit_base}.service");
+    if linux_systemd_user_available() {
+        let _ = user_service::uninstall_linux_user_unit(Path::new("systemctl"), &timer_name);
+    }
+    if let Ok(unit_dir) = user_service::linux_systemd_user_dir() {
+        let timer_path = unit_dir.join(&timer_name);
+        let service_path = unit_dir.join(&service_name);
+        if timer_path.exists() {
+            let _ = std::fs::remove_file(&timer_path);
+        }
+        if service_path.exists() {
+            let _ = std::fs::remove_file(&service_path);
+        }
+    }
+    if linux_systemd_user_available() {
+        let _ = user_service::run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]));
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn sync_linux_systemd(
     lpm_home: &Path,
     exe: &Path,
@@ -408,20 +528,17 @@ fn sync_linux_systemd(
 ) -> Result<DispatcherSyncOutcome, LpmError> {
     let unit_dir = user_service::linux_systemd_user_dir()
         .map_err(user_service::UserServiceError::into_cron_error)?;
-    let service_name = format!("{LINUX_CRON_UNIT_BASE}.service");
-    let timer_name = format!("{LINUX_CRON_UNIT_BASE}.timer");
+    let unit_base = linux_cron_unit_base(lpm_home);
+    let service_name = format!("{unit_base}.service");
+    let timer_name = format!("{unit_base}.timer");
     let service_path = unit_dir.join(&service_name);
     let timer_path = unit_dir.join(&timer_name);
 
+    // Ensure no stale crontab fallback remains when systemd --user is active.
+    cleanup_linux_crontab_artifacts(lpm_home);
+
     if matches!(hints, WakeHints::Empty) {
-        let _ = user_service::uninstall_linux_user_unit(Path::new("systemctl"), &timer_name);
-        if timer_path.exists() {
-            let _ = std::fs::remove_file(&timer_path);
-        }
-        if service_path.exists() {
-            let _ = std::fs::remove_file(&service_path);
-        }
-        let _ = user_service::run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]));
+        cleanup_linux_systemd_artifacts(lpm_home);
         return Ok(DispatcherSyncOutcome {
             backend: SchedulerBackendKind::SystemdUser,
             installed: false,
@@ -441,7 +558,8 @@ fn sync_linux_systemd(
         render_linux_cron_service(exe, lpm_home, &stdout_log, &stderr_log),
     )
     .map_err(LpmError::Io)?;
-    std::fs::write(&timer_path, render_linux_cron_timer(hints)).map_err(LpmError::Io)?;
+    std::fs::write(&timer_path, render_linux_cron_timer(&unit_base, hints))
+        .map_err(LpmError::Io)?;
 
     user_service::install_linux_user_unit(Path::new("systemctl"), &timer_name)
         .map_err(user_service::UserServiceError::into_cron_error)?;
@@ -471,9 +589,13 @@ fn sync_linux_crontab(
     let existing = read_user_crontab()?;
     let cron_dir = lpm_home.join("cron");
     let launcher_path = cron_dir.join("tick-launcher.sh");
+    let (begin_marker, end_marker) = linux_crontab_markers(lpm_home);
+
+    // Remove any stale systemd unit files from a prior desktop session.
+    cleanup_linux_systemd_artifacts(lpm_home);
 
     if matches!(hints, WakeHints::Empty) {
-        let updated = replace_crontab_block(&existing, None);
+        let updated = replace_crontab_block(&existing, &begin_marker, &end_marker, None)?;
         if updated != existing {
             write_user_crontab(&updated)?;
         }
@@ -495,8 +617,8 @@ fn sync_linux_crontab(
     user_service::write_unix_launcher_script(&launcher_path, &launcher_script)
         .map_err(user_service::UserServiceError::into_cron_error)?;
 
-    let block = render_crontab_block(&launcher_path, hints);
-    let updated = replace_crontab_block(&existing, Some(&block));
+    let block = render_crontab_block(&launcher_path, &begin_marker, &end_marker, hints);
+    let updated = replace_crontab_block(&existing, &begin_marker, &end_marker, Some(&block))?;
     write_user_crontab(&updated)?;
 
     Ok(DispatcherSyncOutcome {
@@ -520,7 +642,10 @@ fn read_user_crontab() -> Result<String, LpmError> {
             message: format!("neither systemd --user nor `crontab` is available: {error}"),
         })?;
     if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        return String::from_utf8(output.stdout).map_err(|_| LpmError::Cron {
+            code: "cron.backend_unavailable",
+            message: "existing user crontab is not valid UTF-8; refusing to rewrite it".into(),
+        });
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     if stderr.to_ascii_lowercase().contains("no crontab for") {
@@ -565,12 +690,13 @@ fn write_user_crontab(content: &str) -> Result<(), LpmError> {
 #[cfg(target_os = "linux")]
 fn inspect_os_dispatcher_platform(lpm_home: &Path) -> DispatcherInspection {
     if linux_systemd_user_available() {
+        let unit_base = linux_cron_unit_base(lpm_home);
         let timer_path = user_service::linux_systemd_user_dir()
             .ok()
-            .map(|dir| dir.join(format!("{LINUX_CRON_UNIT_BASE}.timer")));
+            .map(|dir| dir.join(format!("{unit_base}.timer")));
         let service_path = user_service::linux_systemd_user_dir()
             .ok()
-            .map(|dir| dir.join(format!("{LINUX_CRON_UNIT_BASE}.service")));
+            .map(|dir| dir.join(format!("{unit_base}.service")));
         let installed = timer_path.as_ref().is_some_and(|p| p.exists())
             && service_path.as_ref().is_some_and(|p| p.exists());
         let registered_exe = service_path
@@ -584,8 +710,9 @@ fn inspect_os_dispatcher_platform(lpm_home: &Path) -> DispatcherInspection {
             linger_disabled: detect_linux_linger_disabled(),
         }
     } else {
+        let (begin_marker, _) = linux_crontab_markers(lpm_home);
         let crontab = read_user_crontab().unwrap_or_default();
-        let installed = crontab.contains(CRONTAB_BEGIN_MARKER);
+        let installed = crontab.contains(&begin_marker);
         let launcher_path = lpm_home.join("cron").join("tick-launcher.sh");
         let registered_exe = std::fs::read_to_string(&launcher_path)
             .ok()
@@ -631,7 +758,7 @@ StandardError=append:{stderr_log}
 }
 
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn render_linux_cron_timer(hints: &WakeHints) -> String {
+pub(crate) fn render_linux_cron_timer(unit_base: &str, hints: &WakeHints) -> String {
     let mut calendars = String::new();
     match hints {
         WakeHints::Empty | WakeHints::EveryMinute => {
@@ -655,7 +782,7 @@ Description=LPM scheduled cron timer
 [Timer]
 {calendars}Persistent=true
 AccuracySec=5s
-Unit={LINUX_CRON_UNIT_BASE}.service
+Unit={unit_base}.service
 
 [Install]
 WantedBy=timers.target
@@ -687,11 +814,16 @@ pub(crate) fn render_crontab_launcher(
 }
 
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn render_crontab_block(launcher_path: &Path, hints: &WakeHints) -> String {
+pub(crate) fn render_crontab_block(
+    launcher_path: &Path,
+    begin_marker: &str,
+    end_marker: &str,
+    hints: &WakeHints,
+) -> String {
     let launcher_s = launcher_path.display().to_string();
     let launcher_q = shlex::try_quote(&launcher_s).unwrap_or_default();
     let mut lines = Vec::new();
-    lines.push(CRONTAB_BEGIN_MARKER.to_string());
+    lines.push(begin_marker.to_string());
     lines.push(format!("@reboot {launcher_q}"));
     match hints {
         WakeHints::Empty | WakeHints::EveryMinute => {
@@ -706,34 +838,54 @@ pub(crate) fn render_crontab_block(launcher_path: &Path, hints: &WakeHints) -> S
             lines.push(format!("{mins} * * * * {launcher_q}"));
         }
         WakeHints::DailyPairs(pairs) => {
-            // Group hours per minute set or emit one line per distinct minute/hour pair.
             for &(h, m) in pairs {
                 lines.push(format!("{m} {h} * * * {launcher_q}"));
             }
         }
     }
-    lines.push(CRONTAB_END_MARKER.to_string());
+    lines.push(end_marker.to_string());
     lines.join("\n")
 }
 
 /// Replace (or remove when `new_block` is `None`) the LPM managed block in a
-/// user's crontab while preserving every other line byte-for-byte.
+/// user's crontab while preserving every other line byte-for-byte. Refuses to
+/// strip an unmatched begin marker so user entries can never be deleted.
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn replace_crontab_block(existing: &str, new_block: Option<&str>) -> String {
+pub(crate) fn replace_crontab_block(
+    existing: &str,
+    begin_marker: &str,
+    end_marker: &str,
+    new_block: Option<&str>,
+) -> Result<String, LpmError> {
     let mut kept = Vec::new();
     let mut in_block = false;
     for line in existing.lines() {
-        if line.trim() == CRONTAB_BEGIN_MARKER {
+        if line.trim() == begin_marker {
+            if in_block {
+                return Err(LpmError::Cron {
+                    code: "cron.backend_unavailable",
+                    message: "crontab contains nested LPM cron markers; fix `crontab -e` before retrying".into(),
+                });
+            }
             in_block = true;
             continue;
         }
         if in_block {
-            if line.trim() == CRONTAB_END_MARKER {
+            if line.trim() == end_marker {
                 in_block = false;
             }
             continue;
         }
         kept.push(line);
+    }
+
+    if in_block {
+        return Err(LpmError::Cron {
+            code: "cron.backend_unavailable",
+            message: format!(
+                "crontab contains `{begin_marker}` without matching `{end_marker}`; refusing to rewrite user entries"
+            ),
+        });
     }
 
     let mut result = kept.join("\n");
@@ -746,7 +898,7 @@ pub(crate) fn replace_crontab_block(existing: &str, new_block: Option<&str>) -> 
     if !result.is_empty() && !result.ends_with('\n') {
         result.push('\n');
     }
-    result
+    Ok(result)
 }
 
 #[cfg(target_os = "linux")]
@@ -773,8 +925,11 @@ fn parse_launcher_exec_exe(script: &str) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 #[cfg(any(test, windows))]
-pub(crate) fn windows_cron_task_name(user_sid: &str) -> String {
-    format!(r"\LPM Cron ({user_sid})")
+pub(crate) fn windows_cron_task_name(user_sid: &str, lpm_home: &Path) -> String {
+    match home_dispatcher_suffix(lpm_home) {
+        None => format!(r"\LPM Cron ({user_sid})"),
+        Some(suffix) => format!(r"\LPM Cron ({user_sid}-{suffix})"),
+    }
 }
 
 #[cfg(windows)]
@@ -792,7 +947,7 @@ fn sync_os_dispatcher_platform(
     let user_sid = user_service::windows_user_sid()
         .map_err(user_service::UserServiceError::into_cron_error)?;
     let schtasks = Path::new("schtasks");
-    let task_name = windows_cron_task_name(&user_sid);
+    let task_name = windows_cron_task_name(&user_sid, lpm_home);
 
     if matches!(hints, WakeHints::Empty) {
         user_service::uninstall_windows_user_task(schtasks, &task_name)
@@ -845,7 +1000,7 @@ fn sync_os_dispatcher_platform(
 }
 
 #[cfg(windows)]
-fn inspect_os_dispatcher_platform(_lpm_home: &Path) -> DispatcherInspection {
+fn inspect_os_dispatcher_platform(lpm_home: &Path) -> DispatcherInspection {
     let Ok(user_sid) = user_service::windows_user_sid() else {
         return DispatcherInspection {
             backend: SchedulerBackendKind::WindowsTaskScheduler,
@@ -854,7 +1009,7 @@ fn inspect_os_dispatcher_platform(_lpm_home: &Path) -> DispatcherInspection {
             linger_disabled: false,
         };
     };
-    let task_name = windows_cron_task_name(&user_sid);
+    let task_name = windows_cron_task_name(&user_sid, lpm_home);
     let schtasks = Path::new("schtasks");
     let installed = user_service::windows_user_task_exists(schtasks, &task_name).unwrap_or(false);
     let registered_exe = if installed {
@@ -1084,7 +1239,7 @@ mod tests {
         assert!(service.contains("KillMode=process"));
         assert!(service.contains("internal-cron-tick"));
 
-        let timer = render_linux_cron_timer(&WakeHints::HourlyMinutes(vec![0, 30]));
+        let timer = render_linux_cron_timer(LINUX_CRON_UNIT_BASE, &WakeHints::HourlyMinutes(vec![0, 30]));
         assert!(timer.contains("OnCalendar=*-*-* *:00:00"));
         assert!(timer.contains("OnCalendar=*-*-* *:30:00"));
         assert!(timer.contains("Persistent=true"));
@@ -1095,10 +1250,14 @@ mod tests {
         let existing = "MAILTO=ops@example.com\n0 4 * * * /usr/local/bin/backup.sh\n";
         let block = render_crontab_block(
             Path::new("/home/alice/.lpm/cron/tick-launcher.sh"),
+            CRONTAB_BEGIN_MARKER,
+            CRONTAB_END_MARKER,
             &WakeHints::DailyPairs(vec![(2, 30)]),
         );
         assert!(!block.contains("MAILTO="));
-        let merged = replace_crontab_block(existing, Some(&block));
+        let merged =
+            replace_crontab_block(existing, CRONTAB_BEGIN_MARKER, CRONTAB_END_MARKER, Some(&block))
+                .unwrap();
         assert!(merged.contains("MAILTO=ops@example.com"));
         assert!(merged.contains("0 4 * * * /usr/local/bin/backup.sh"));
         assert!(merged.contains("30 2 * * * /home/alice/.lpm/cron/tick-launcher.sh"));
@@ -1113,13 +1272,54 @@ mod tests {
         assert!(launcher.contains("internal-cron-tick"));
         assert!(launcher.contains("export LPM_HOME=/home/alice/.lpm"));
 
-        let removed = replace_crontab_block(&merged, None);
+        let removed =
+            replace_crontab_block(&merged, CRONTAB_BEGIN_MARKER, CRONTAB_END_MARKER, None).unwrap();
         assert_eq!(removed, existing);
+
+        // Unmatched begin marker must fail closed instead of deleting trailing user lines.
+        let malformed = format!("{CRONTAB_BEGIN_MARKER}\n0 4 * * * /usr/local/bin/keep-me.sh\n");
+        assert!(
+            replace_crontab_block(&malformed, CRONTAB_BEGIN_MARKER, CRONTAB_END_MARKER, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn non_default_lpm_home_gets_distinct_os_dispatcher_identifiers() {
+        let custom_a = Path::new("/tmp/lpm-cron-home-a");
+        let custom_b = Path::new("/tmp/lpm-cron-home-b");
+        assert_ne!(macos_cron_service_label(custom_a), CRON_SERVICE_LABEL);
+        assert_ne!(
+            macos_cron_service_label(custom_a),
+            macos_cron_service_label(custom_b)
+        );
+        assert_ne!(linux_cron_unit_base(custom_a), LINUX_CRON_UNIT_BASE);
+        assert_ne!(
+            linux_crontab_markers(custom_a).0,
+            CRONTAB_BEGIN_MARKER
+        );
+        assert_ne!(
+            windows_cron_task_name("S-1-5-21-1001", custom_a),
+            windows_cron_task_name("S-1-5-21-1001", custom_b)
+        );
+    }
+
+    #[test]
+    fn strip_linux_deleted_suffix_recovers_replaced_binary_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("lpm");
+        std::fs::write(&live, b"binary").unwrap();
+        let deleted = PathBuf::from(format!("{} (deleted)", live.display()));
+        assert_eq!(strip_linux_deleted_suffix(deleted), live);
     }
 
     #[test]
     fn windows_cron_task_xml_escapes_unicode_paths_and_caps_triggers_at_48() {
-        assert_eq!(windows_cron_task_name("S-1-5-21-1001"), r"\LPM Cron (S-1-5-21-1001)");
+        let custom_home = Path::new(r"C:\Users\Çağrı\.lpm");
+        assert!(
+            windows_cron_task_name("S-1-5-21-1001", custom_home)
+                .starts_with(r"\LPM Cron (S-1-5-21-1001")
+        );
         let system_dir = Path::new(r"C:\Windows\System32");
         let xml = render_windows_cron_task_xml(
             Path::new(r"C:\Users\Çağrı\R&D <bin>\lpm.exe"),

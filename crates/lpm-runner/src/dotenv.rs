@@ -1703,6 +1703,12 @@ pub(crate) fn load_project_env_layers_with_vault_env(
     policy: OverridePolicy,
     vault_env: Option<&[String]>,
 ) -> Result<ProjectEnvLayers, LpmError> {
+    if std::env::var_os("LPM_CRON").is_some_and(|v| v == "1")
+        && std::env::var_os("LPM_CRON_ENV_PRELOADED").is_some_and(|v| v == "1")
+    {
+        return Ok(ProjectEnvLayers::default());
+    }
+
     if let Some(snapshot) = lpm_config.and_then(|config| config.env_schema_resolution.as_ref()) {
         snapshot
             .verify_dependencies()

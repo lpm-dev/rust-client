@@ -15,8 +15,17 @@ pub(super) fn check_cron_health() -> Vec<Check> {
     let store = CronStore::new(root.root());
     let now_utc = current_utc_secs();
     let local_tz = TimeZone::system();
-    let Ok(snapshot) = build_snapshot(&store, None, now_utc, &local_tz) else {
-        return Vec::new();
+    let snapshot = match build_snapshot(&store, None, now_utc, &local_tz) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return vec![Check::fail(
+                &doctor_catalog::CRON_REGISTRY_CORRUPT,
+                &format!(
+                    "failed to read cron registry ({}): {error}",
+                    store.jobs_path().display()
+                ),
+            )];
+        }
     };
 
     let enabled_count = snapshot.jobs.iter().filter(|v| v.job.enabled).count();

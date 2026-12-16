@@ -99,6 +99,9 @@ pub(crate) fn run() -> Result<()> {
 
     if let Some((home, now)) = commands::cron::tick::argv_fast_internal_cron_tick(std::env::args_os())
     {
+        if let Err(error) = privilege::ensure_user_invocation_allowed() {
+            exit_with_lpm_error(&error, false);
+        }
         std::process::exit(commands::cron::tick::run_tick_sync(&home, now));
     }
 
@@ -3702,9 +3705,12 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Commands::Vault(args) => commands::vault::run(&args.action, cli.json).await,
         Commands::SelfUpdate(args) => {
+            let exe_before_update = lpm_common::LpmRoot::from_env()
+                .ok()
+                .and_then(|root| commands::cron::platform::resolve_stable_exe(root.root()).ok());
             let outcome = commands::self_update::run(cli.json, args.refresh, args.channel).await;
             if outcome.is_ok() {
-                commands::cron::repair_dispatcher_after_self_update();
+                commands::cron::repair_dispatcher_after_self_update(exe_before_update.as_deref());
             }
             outcome
         }

@@ -391,11 +391,14 @@ fn internal_cron_tick_fast_noop_and_due_dispatch_with_injected_clock() {
     );
 
     // Wait up to 5s for the detached worker to write the marker file and record history.
+    let job_id = added["job"]["id"].as_str().unwrap();
+    let runs_file = lpm_home.path().join("cron").join("runs").join(format!("{job_id}.jsonl"));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !marker.exists() && std::time::Instant::now() < deadline {
+    while (!marker.exists() || !runs_file.exists()) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(marker.exists(), "detached internal-cron-run worker never ran");
+    assert!(runs_file.exists(), "detached internal-cron-run worker never recorded history");
 
     let (ok, shown) = run_json(lpm_home.path(), project.path(), &["cron", "show", "tick-job"]);
     assert!(ok);
@@ -403,4 +406,224 @@ fn internal_cron_tick_fast_noop_and_due_dispatch_with_injected_clock() {
         shown["recent_runs_count"].as_u64().unwrap() >= 1,
         "expected recorded run in history: {shown}"
     );
+}
+
+#[test]
+fn cron_logs_handles_non_utf8_bytes_bulk_remove_requires_yes_and_next_preserves_ambiguity() {
+    let lpm_home = TempDir::new().unwrap();
+    let proj_a = TempDir::new().unwrap();
+    let proj_b = TempDir::new().unwrap();
+    let proj_c = TempDir::new().unwrap();
+    std::fs::write(proj_a.path().join("package.json"), r#"{"name":"a"}"#).unwrap();
+    std::fs::write(proj_b.path().join("package.json"), r#"{"name":"b"}"#).unwrap();
+    std::fs::write(proj_c.path().join("package.json"), r#"{"name":"c"}"#).unwrap();
+
+    // Add two jobs with the same name in different projects.
+    let (ok, added_a) = run_json(
+        lpm_home.path(),
+        proj_a.path(),
+        &["cron", "add", "dup", "@daily", "--", "echo", "a"],
+    );
+    assert!(ok, "add a failed: {added_a}");
+    let (ok, added_b) = run_json(
+        lpm_home.path(),
+        proj_b.path(),
+        &["cron", "add", "dup", "@hourly", "--", "echo", "b"],
+    );
+    assert!(ok, "add b failed: {added_b}");
+
+    // From unrelated proj_c, `cron next dup` must preserve `cron.name_ambiguous`.
+    let (ok, next_amb) = run_json(lpm_home.path(), proj_c.path(), &["cron", "next", "dup"]);
+    assert!(!ok);
+    assert_eq!(next_amb["error_code"], "cron.name_ambiguous");
+
+    // Moving `dup` from proj_a to proj_b via `update --cwd` must fail with `cron.job_exists`.
+    let (ok, collide) = run_json(
+        lpm_home.path(),
+        proj_a.path(),
+        &[
+            "cron",
+            "update",
+            "dup",
+            "--cwd",
+            &proj_b.path().display().to_string(),
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(collide["error_code"], "cron.job_exists");
+
+    // Bulk remove without `--yes` in non-interactive JSON mode must fail with `cron.confirmation_required`.
+    let id_a = added_a["job"]["id"].as_str().unwrap().to_string();
+    let id_b = added_b["job"]["id"].as_str().unwrap().to_string();
+    let (ok, bulk_no_yes) = run_json(
+        lpm_home.path(),
+        proj_c.path(),
+        &["cron", "remove", &id_a, &id_b],
+    );
+    assert!(!ok);
+    assert_eq!(bulk_no_yes["error_code"], "cron.confirmation_required");
+
+    // Write invalid UTF-8 bytes to a job's log and ensure `cron logs` decodes lossily instead of failing.
+    let (ok, ran) = run_json(lpm_home.path(), proj_a.path(), &["cron", "run", &id_a]);
+    assert!(ok, "run failed: {ran}");
+    let log_name = ran["run"]["log_file"].as_str().unwrap();
+    let log_path = lpm_home
+        .path()
+        .join("cron")
+        .join("logs")
+        .join(&id_a)
+        .join(log_name);
+    std::fs::write(&log_path, b"prefix-\xff\xfe-suffix\n").unwrap();
+    let (ok, logs) = run_json(lpm_home.path(), proj_a.path(), &["cron", "logs", &id_a]);
+    assert!(ok, "logs failed on non-UTF-8: {logs}");
+    let content = logs["content"].as_str().unwrap();
+    assert!(content.contains("prefix-"));
+    assert!(content.contains("-suffix"));
+
+    // Bulk remove WITH `--yes` succeeds.
+    let (ok, bulk_yes) = run_json(
+        lpm_home.path(),
+        proj_c.path(),
+        &["cron", "remove", &id_a, &id_b, "--yes"],
+    );
+    assert!(ok, "bulk remove with --yes failed: {bulk_yes}");
+    assert_eq!(bulk_yes["count"], 2);
+}
+
+#[test]
+fn cron_doctor_reports_corrupt_registry_instead_of_silently_passing() {
+    let lpm_home = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    std::fs::write(project.path().join("package.json"), r#"{"name":"doc-app"}"#).unwrap();
+
+    let cron_dir = lpm_home.path().join("cron");
+    std::fs::create_dir_all(&cron_dir).unwrap();
+    std::fs::write(cron_dir.join("jobs.json"), "{ not valid json").unwrap();
+
+    let (_, doc) = run_json(lpm_home.path(), project.path(), &["doctor", "--all"]);
+    let checks = doc["checks"].as_array().expect("doctor checks array");
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["code"] == "cron_registry_corrupt" && c["severity"] == "fail"),
+        "expected cron_registry_corrupt fail check in doctor output: {checks:?}"
+    );
+}
+
+#[test]
+fn cron_json_contract_snapshots_cover_all_subcommands() {
+    let lpm_home = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    std::fs::write(project.path().join("package.json"), r#"{"name":"snap-app"}"#).unwrap();
+
+    fn redact_job(job: &mut Value) {
+        if let Some(obj) = job.as_object_mut() {
+            if obj.contains_key("id") {
+                obj.insert("id".into(), Value::String("[job_id]".into()));
+            }
+            if obj.get("project_root").is_some_and(|v| !v.is_null()) {
+                obj.insert("project_root".into(), Value::String("[project_root]".into()));
+            }
+            if obj.contains_key("created_at") {
+                obj.insert("created_at".into(), Value::String("[ts]".into()));
+            }
+            if obj.contains_key("updated_at") {
+                obj.insert("updated_at".into(), Value::String("[ts]".into()));
+            }
+        }
+    }
+
+    fn redact_run(run: &mut Value) {
+        if let Some(obj) = run.as_object_mut() {
+            for k in ["run_id", "job_id", "slot_utc", "started_at_utc", "ended_at_utc", "duration_ms", "log_file", "lpm_version"] {
+                if obj.get(k).is_some_and(|v| !v.is_null()) {
+                    obj.insert(k.into(), Value::String(format!("[{k}]")));
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    let add_args = ["cron", "add", "snap-job", "0 9 * * MON-FRI", "--tz", "UTC", "--", "/bin/echo", "hi"];
+    #[cfg(windows)]
+    let add_args = ["cron", "add", "snap-job", "0 9 * * MON-FRI", "--tz", "UTC", "--", "cmd", "/C", "echo hi"];
+
+    let (ok, mut added) = run_json(lpm_home.path(), project.path(), &add_args);
+    assert!(ok, "add failed: {added}");
+    redact_job(&mut added["job"]);
+    added["job"]["target_summary"] = Value::String("[cmd]".into());
+    added["backend"] = Value::String("[backend]".into());
+    added["next_runs"] = Value::Array(vec![Value::String("[next]".into())]);
+    added["warnings"] = Value::Array(vec![]);
+    insta::assert_json_snapshot!("cron_add_envelope", added);
+
+    let (ok, mut paused) = run_json(lpm_home.path(), project.path(), &["cron", "pause", "snap-job"]);
+    assert!(ok);
+    redact_job(&mut paused["job"]);
+    paused["job"]["target_summary"] = Value::String("[cmd]".into());
+    insta::assert_json_snapshot!("cron_pause_envelope", paused);
+
+    let (ok, mut resumed) = run_json(lpm_home.path(), project.path(), &["cron", "resume", "snap-job"]);
+    assert!(ok);
+    redact_job(&mut resumed["job"]);
+    resumed["job"]["target_summary"] = Value::String("[cmd]".into());
+    insta::assert_json_snapshot!("cron_resume_envelope", resumed);
+
+    let (ok, mut updated) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "update", "snap-job", "--timeout", "10m"],
+    );
+    assert!(ok);
+    redact_job(&mut updated["job"]);
+    updated["job"]["target_summary"] = Value::String("[cmd]".into());
+    insta::assert_json_snapshot!("cron_update_envelope", updated);
+
+    let (ok, mut ran) = run_json(lpm_home.path(), project.path(), &["cron", "run", "snap-job"]);
+    assert!(ok, "run failed: {ran}");
+    redact_job(&mut ran["job"]);
+    ran["job"]["target_summary"] = Value::String("[cmd]".into());
+    redact_run(&mut ran["run"]);
+    insta::assert_json_snapshot!("cron_run_envelope", ran);
+
+    let (ok, mut shown) = run_json(lpm_home.path(), project.path(), &["cron", "show", "snap-job"]);
+    assert!(ok);
+    redact_job(&mut shown["job"]);
+    shown["job"]["target_summary"] = Value::String("[cmd]".into());
+    shown["next_runs"] = Value::Array(vec![Value::String("[next]".into())]);
+    for r in shown["recent_runs"].as_array_mut().unwrap() {
+        redact_run(r);
+    }
+    insta::assert_json_snapshot!("cron_show_envelope", shown);
+
+    let (ok, mut logs) = run_json(lpm_home.path(), project.path(), &["cron", "logs", "snap-job"]);
+    assert!(ok);
+    logs["job_id"] = Value::String("[job_id]".into());
+    redact_run(&mut logs["run"]);
+    logs["content"] = Value::String(logs["content"].as_str().unwrap().trim().to_string());
+    insta::assert_json_snapshot!("cron_logs_envelope", logs);
+
+    let (ok, mut next) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "next", "snap-job", "-n", "2"],
+    );
+    assert!(ok);
+    next["next_runs"] = Value::Array(vec![Value::String("[next]".into())]);
+    next["next_runs_utc"] = Value::Array(vec![Value::String("[ts]".into())]);
+    insta::assert_json_snapshot!("cron_next_envelope", next);
+
+    let (ok, mut repaired) = run_json(lpm_home.path(), project.path(), &["cron", "repair"]);
+    assert!(ok);
+    repaired["backend"] = Value::String("[backend]".into());
+    repaired["executable"] = Value::String("[exe]".into());
+    insta::assert_json_snapshot!("cron_repair_envelope", repaired);
+
+    let (ok, mut removed) = run_json(lpm_home.path(), project.path(), &["cron", "remove", "snap-job"]);
+    assert!(ok);
+    for j in removed["removed"].as_array_mut().unwrap() {
+        redact_job(j);
+        j["target_summary"] = Value::String("[cmd]".into());
+    }
+    insta::assert_json_snapshot!("cron_remove_envelope", removed);
 }

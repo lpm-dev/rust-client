@@ -1,0 +1,43 @@
+---
+source: crates/lpm-cli/tests/cron_contract.rs
+expression: ran
+---
+{
+  "schema_version": 1,
+  "success": true,
+  "command": "cron run",
+  "job": {
+    "id": "[job_id]",
+    "name": "snap-job",
+    "scope": "project",
+    "project_root": "[project_root]",
+    "schedule": "0 9 * * MON-FRI",
+    "timezone": "UTC",
+    "target_kind": "exec",
+    "target_summary": "[cmd]",
+    "env_profile": null,
+    "timeout_secs": 600,
+    "overlap": "skip",
+    "catch_up": "once",
+    "jitter_secs": 0,
+    "log_policy": "redacted",
+    "enabled": true,
+    "created_at": "[ts]",
+    "updated_at": "[ts]"
+  },
+  "run": {
+    "run_id": "[run_id]",
+    "job_id": "[job_id]",
+    "slot_utc": "[slot_utc]",
+    "started_at_utc": "[started_at_utc]",
+    "ended_at_utc": "[ended_at_utc]",
+    "duration_ms": "[duration_ms]",
+    "exit_code": 0,
+    "signal": null,
+    "status": "succeeded",
+    "trigger": "manual",
+    "message": null,
+    "log_file": "[log_file]",
+    "lpm_version": "[lpm_version]"
+  }
+}

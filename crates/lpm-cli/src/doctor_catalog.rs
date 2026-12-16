@@ -2137,9 +2137,9 @@ pub static CRON_STALLED: CheckEntry = CheckEntry {
     name: "Cron dispatcher heartbeat",
     category: Category::Infrastructure,
     tier: Tier::Extended,
-    description: "The OS cron dispatcher has not recorded a tick heartbeat within two expected wake intervals.",
+    description: "The OS cron dispatcher has not recorded a tick heartbeat within two expected wake intervals (dispatcher may be stalled or the machine was asleep).",
     when_fires: "Emitted when enabled cron jobs exist and `schedule.idx` shows no tick for more than twice the maximum wake-hint gap.",
-    remediation: "Run `lpm cron repair` and verify the OS scheduler is enabled (e.g., macOS Login Items or systemd user session).",
+    remediation: "Wait for the next wake after sleep, or run `lpm cron repair` and verify the OS scheduler is enabled.",
     possible_severities: &[Severity::Warn],
     auto_fix: None,
 };
@@ -2177,6 +2177,18 @@ pub static CRON_JOB_FAILING: CheckEntry = CheckEntry {
     when_fires: "Emitted when an enabled cron job's latest run recorded a failure, timeout, or unresolved environment.",
     remediation: "Inspect output with `lpm cron logs <name>` and test via `lpm cron run <name>`.",
     possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
+pub static CRON_REGISTRY_CORRUPT: CheckEntry = CheckEntry {
+    code: "cron_registry_corrupt",
+    name: "Cron registry file",
+    category: Category::Infrastructure,
+    tier: Tier::Extended,
+    description: "The cron job registry file (`~/.lpm/cron/jobs.json`) could not be parsed or read.",
+    when_fires: "Emitted when `jobs.json` contains invalid JSON, an unsupported schema version, or is unreadable.",
+    remediation: "Inspect or repair `~/.lpm/cron/jobs.json`, then run `lpm cron repair`.",
+    possible_severities: &[Severity::Fail],
     auto_fix: None,
 };
 
@@ -2375,6 +2387,7 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &CRON_LINGER_DISABLED,
     &CRON_PROJECT_MISSING,
     &CRON_JOB_FAILING,
+    &CRON_REGISTRY_CORRUPT,
 ];
 
 /// One row in the unified inventory surface used by `lpm doctor list`.

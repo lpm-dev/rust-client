@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 
 const TAIL_CAP_RATIO_NUM: usize = 1;
 const TAIL_CAP_RATIO_DEN: usize = 4;
+const PIPE_DRAIN_GRACE_NORMAL: Duration = Duration::from_secs(2);
+const PIPE_DRAIN_GRACE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Result of resolving an `--env` profile for dry-resolve checks (`cron add`)
 /// or live execution (`internal-cron-run`).
@@ -69,14 +71,12 @@ pub(crate) fn resolve_unattended_env(
 
     let vault_keys = child.vault_keys().to_vec();
     let hidden_keys = child.hidden_keys().clone();
-    let vars = child.into_vars();
-
-    let mut secret_inputs = Vec::new();
     let schema = config.as_ref().and_then(|c| c.env_schema.as_ref());
 
-    for (key, value) in &vars {
+    let mut secret_inputs = Vec::new();
+    for (key, value) in child.vars() {
         let is_vault = vault_keys.iter().any(|k| k == key);
-        let is_hidden = hidden_keys.contains(key);
+        let is_hidden = child.is_value_hidden(key, value) || hidden_keys.contains(key);
         let is_schema_secret = schema
             .and_then(|s| s.vars.get(key))
             .is_some_and(|rule| rule.secret);
@@ -84,6 +84,7 @@ pub(crate) fn resolve_unattended_env(
             secret_inputs.push(SecretInput::value(key, value.as_str()));
         }
     }
+    let vars = child.into_vars();
 
     let pattern_set = if secret_inputs.is_empty() {
         None
@@ -137,7 +138,7 @@ pub(crate) fn execute_job(
     let lock_path = store.job_lock_path(&job.id);
     let pid_path = store.locks_dir().join(format!("{}.pid", job.id));
     if job.overlap == OverlapPolicy::Replace {
-        wait_for_replace_release(&lock_path, &pid_path)?;
+        wait_for_replace_release(lpm_home, &job.id, &lock_path, &pid_path)?;
     }
     let lock_file = open_lock_file(&lock_path).map_err(cron_err_to_lpm)?;
     let mut lock = RwLock::new(lock_file);
@@ -163,6 +164,24 @@ pub(crate) fn execute_job(
         }
         Err(error) => return Err(LpmError::Io(error)),
     };
+
+    // Clear any stale pid file immediately upon owning the lock so a concurrent
+    // `--overlap replace` cannot signal an unrelated recycled process group.
+    let _ = std::fs::remove_file(&pid_path);
+
+    // Re-check whether a scheduled job was paused or deleted while waiting on lock.
+    if trigger != RunTrigger::Manual && !is_job_still_enabled(store, &job.id) {
+        return Ok(quick_record(
+            &run_id,
+            &job.id,
+            slot_utc,
+            started_at_utc,
+            RunStatus::SkippedOverlap,
+            trigger,
+            Some("job was paused or removed before execution".to_string()),
+            &lpm_version,
+        ));
+    }
 
     // Idempotency guard for scheduled/catch-up fires under the per-job lock.
     if trigger != RunTrigger::Manual
@@ -225,6 +244,18 @@ pub(crate) fn execute_job(
     if trigger != RunTrigger::Manual && job.jitter_secs > 0 {
         let jitter_ms = rand::random::<u64>() % (job.jitter_secs.saturating_mul(1000).max(1));
         std::thread::sleep(Duration::from_millis(jitter_ms));
+        if !is_job_still_enabled(store, &job.id) {
+            return Ok(quick_record(
+                &run_id,
+                &job.id,
+                slot_utc,
+                started_at_utc,
+                RunStatus::SkippedOverlap,
+                trigger,
+                Some("job was paused or removed during jitter delay".to_string()),
+                &lpm_version,
+            ));
+        }
     }
 
     // Resolve env profile at fire time without interactive prompts.
@@ -263,6 +294,28 @@ pub(crate) fn execute_job(
         }
     };
 
+    // Enforce Vault confirmation at runtime: if new Vault keys appeared since
+    // registration or confirmation was never granted, fail closed.
+    if !job.vault_keys_approved(&resolved_env.vault_keys) {
+        let record = quick_record(
+            &run_id,
+            &job.id,
+            slot_utc,
+            started_at_utc,
+            RunStatus::SkippedNeedsApproval,
+            trigger,
+            Some(format!(
+                "profile `{}` now injects unapproved Vault secret(s); re-confirm with `lpm cron update {} --env {}`",
+                job.env_profile.as_deref().unwrap_or("default"),
+                job.name,
+                job.env_profile.as_deref().unwrap_or("default"),
+            )),
+            &lpm_version,
+        );
+        let _ = append_run_record(&store.runs_dir(), &record);
+        return Ok(record);
+    }
+
     let child_env = build_unattended_environment(
         lpm_home,
         &work_dir,
@@ -273,10 +326,27 @@ pub(crate) fn execute_job(
         &resolved_env.vars,
     );
 
-    let (program, args) = build_target_invocation(&work_dir, job)?;
+    let (program, args) = match build_target_invocation(&work_dir, job, &child_env) {
+        Ok(invocation) => invocation,
+        Err(error) => {
+            let record = quick_record(
+                &run_id,
+                &job.id,
+                slot_utc,
+                started_at_utc,
+                RunStatus::SpawnFailed,
+                trigger,
+                Some(error.to_string()),
+                &lpm_version,
+            );
+            let _ = append_run_record(&store.runs_dir(), &record);
+            return Ok(record);
+        }
+    };
 
     let pid_file_path = store.locks_dir().join(format!("{}.pid", job.id));
     let log_dir = store.job_logs_dir(&job.id);
+    let active_marker_path = log_dir.join(".active");
     let log_file_name = match job.log_policy {
         LogPolicy::MetadataOnly => None,
         LogPolicy::Redacted | LogPolicy::Full => {
@@ -285,9 +355,14 @@ pub(crate) fn execute_job(
         }
     };
     let log_full_path = log_file_name.as_ref().map(|name| log_dir.join(name));
+    if let Some(ref name) = log_file_name {
+        let _ = std::fs::write(&active_marker_path, name.as_bytes());
+    }
 
     let exec_start = Instant::now();
     let outcome = run_child_with_timeout_and_logs(
+        lpm_home,
+        &job.id,
         &program,
         &args,
         &work_dir,
@@ -300,6 +375,7 @@ pub(crate) fn execute_job(
         follow_stdout,
     );
     let _ = std::fs::remove_file(&pid_file_path);
+    let _ = std::fs::remove_file(&active_marker_path);
 
     let ended_at_utc = current_utc_secs();
     let duration_ms = exec_start.elapsed().as_millis() as u64;
@@ -405,11 +481,15 @@ fn build_unattended_environment(
             "TEMP",
             "TMP",
             "SYSTEMROOT",
+            "SYSTEMDRIVE",
             "WINDIR",
             "COMSPEC",
             "PATHEXT",
             "APPDATA",
             "LOCALAPPDATA",
+            "PROGRAMDATA",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
         ]
     } else {
         &["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "SHELL"]
@@ -423,13 +503,16 @@ fn build_unattended_environment(
     }
 
     // Build deterministic PATH:
-    // 1. project node_modules/.bin (bounded to project root)
+    // 1. project node_modules/.bin (only for Script/Task/File, never bare Exec)
     // 2. installed pinned Node / Bun runtimes (no implicit network download)
     // 3. $LPM_HOME/bin
-    // 4. system default PATH
+    // 4. system PATH + standard per-OS tool directories (covers minimal launchd PATH)
     let mut path_entries: Vec<PathBuf> = Vec::new();
+    let allow_node_modules_bin = !matches!(job.target, CronTarget::Exec { .. });
     if let JobScope::Project { root, .. } = &job.scope {
-        if let Ok(bin_dirs) = lpm_runner::bin_path::find_bin_dirs_bounded(work_dir, root) {
+        if allow_node_modules_bin
+            && let Ok(bin_dirs) = lpm_runner::bin_path::find_bin_dirs_bounded(work_dir, root)
+        {
             path_entries.extend(bin_dirs);
         }
         append_installed_pinned_runtimes(root, &mut path_entries);
@@ -442,13 +525,28 @@ fn build_unattended_environment(
 
     if let Some(sys_path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&sys_path) {
-            if !path_entries.contains(&dir) {
+            if !dir.as_os_str().is_empty() && !path_entries.contains(&dir) {
                 path_entries.push(dir);
             }
         }
-    } else if !cfg!(windows) {
-        for dir in ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"] {
-            path_entries.push(PathBuf::from(dir));
+    }
+    if !cfg!(windows) {
+        let mut standard_dirs: Vec<PathBuf> = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/opt/homebrew/sbin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/usr/sbin"),
+            PathBuf::from("/sbin"),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            standard_dirs.insert(0, home.join(".local").join("bin"));
+        }
+        for dir in standard_dirs {
+            if dir.is_dir() && !path_entries.contains(&dir) {
+                path_entries.push(dir);
+            }
         }
     }
 
@@ -459,6 +557,12 @@ fn build_unattended_environment(
     env.insert("LPM_HOME".to_string(), lpm_home.display().to_string());
     // Ensure child invocations never trigger interactive prompts or auto-downloads.
     env.insert("CI".to_string(), "1".to_string());
+    if !matches!(job.target, CronTarget::Exec { .. }) {
+        // Tell nested `lpm run` / `lpm __run-file` that cron has already resolved
+        // and Vault-approved the unattended environment so it does not reload
+        // personal overrides or unapproved Vault profiles.
+        env.insert("LPM_CRON_ENV_PRELOADED".to_string(), "1".to_string());
+    }
 
     for (k, v) in profile_vars {
         env.insert(k.clone(), v.clone());
@@ -512,7 +616,19 @@ fn append_installed_pinned_runtimes(project_root: &Path, path_entries: &mut Vec<
     }
 }
 
-fn wait_for_replace_release(lock_path: &Path, pid_file: &Path) -> Result<(), LpmError> {
+fn is_job_still_enabled(store: &CronStore, job_id: &str) -> bool {
+    store
+        .load_registry()
+        .ok()
+        .is_some_and(|reg| reg.jobs.iter().any(|j| j.id == job_id && j.enabled))
+}
+
+fn wait_for_replace_release(
+    lpm_home: &Path,
+    job_id: &str,
+    lock_path: &Path,
+    pid_file: &Path,
+) -> Result<(), LpmError> {
     let probe_file = open_lock_file(lock_path).map_err(cron_err_to_lpm)?;
     let mut probe = RwLock::new(probe_file);
     if probe.try_write().is_ok() {
@@ -520,7 +636,7 @@ fn wait_for_replace_release(lock_path: &Path, pid_file: &Path) -> Result<(), Lpm
     }
     drop(probe);
 
-    terminate_existing_pid(pid_file);
+    terminate_existing_run(lpm_home, job_id, pid_file);
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         let f = open_lock_file(lock_path).map_err(cron_err_to_lpm)?;
@@ -536,6 +652,7 @@ fn wait_for_replace_release(lock_path: &Path, pid_file: &Path) -> Result<(), Lpm
 fn build_target_invocation(
     work_dir: &Path,
     job: &CronJob,
+    child_env: &BTreeMap<String, String>,
 ) -> Result<(String, Vec<String>), LpmError> {
     let current_lpm = std::env::current_exe()
         .map_err(LpmError::Io)?
@@ -543,9 +660,25 @@ fn build_target_invocation(
         .to_string();
 
     match &job.target {
-        CronTarget::Exec { program, args } => Ok((program.clone(), args.clone())),
+        CronTarget::Exec { program, args } => {
+            let resolved_prog = resolve_exec_program(work_dir, program, child_env);
+            Ok((resolved_prog, args.clone()))
+        }
         CronTarget::Lpm { args } => Ok((current_lpm, args.clone())),
         CronTarget::Script { name, args } => {
+            let has_filter = matches!(
+                &job.scope,
+                JobScope::Project {
+                    filter: Some(_),
+                    ..
+                }
+            );
+            if !has_filter {
+                // Execute package.json scripts directly in our managed process
+                // group / Job Object so `--script` is never shadowed by an
+                // lpm.json task and timeout kills the script tree cleanly.
+                return build_direct_package_script_invocation(work_dir, name, args);
+            }
             let mut cmd_args = vec!["run".to_string()];
             if let JobScope::Project {
                 filter: Some(filter),
@@ -556,6 +689,7 @@ fn build_target_invocation(
                 cmd_args.push(filter.clone());
             }
             cmd_args.push("--no-cache".to_string());
+            cmd_args.push("--no-env-check".to_string());
             cmd_args.push(name.clone());
             if !args.is_empty() {
                 cmd_args.push("--".to_string());
@@ -576,6 +710,7 @@ fn build_target_invocation(
             if !*cached {
                 cmd_args.push("--no-cache".to_string());
             }
+            cmd_args.push("--no-env-check".to_string());
             cmd_args.push(name.clone());
             Ok((current_lpm, cmd_args))
         }
@@ -592,14 +727,126 @@ fn build_target_invocation(
     }
 }
 
+fn resolve_exec_program(
+    work_dir: &Path,
+    program: &str,
+    child_env: &BTreeMap<String, String>,
+) -> String {
+    let p = Path::new(program);
+    if !p.is_absolute() && (program.contains('/') || program.contains('\\')) {
+        return work_dir.join(p).display().to_string();
+    }
+    #[cfg(windows)]
+    {
+        if !p.is_absolute() && p.extension().is_none() {
+            if let Some(found) = resolve_windows_pathext(program, child_env) {
+                return found.display().to_string();
+            }
+        }
+    }
+    let _ = child_env;
+    program.to_string()
+}
+
+#[cfg(windows)]
+fn resolve_windows_pathext(
+    program: &str,
+    child_env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    let path_var = child_env.get("PATH")?;
+    let pathext_raw = child_env
+        .get("PATHEXT")
+        .map(String::as_str)
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let exts: Vec<&str> = pathext_raw
+        .split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .collect();
+    for dir in std::env::split_paths(path_var) {
+        let exact = dir.join(program);
+        if exact.is_file() {
+            return Some(exact);
+        }
+        for ext in &exts {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn build_direct_package_script_invocation(
+    work_dir: &Path,
+    name: &str,
+    args: &[String],
+) -> Result<(String, Vec<String>), LpmError> {
+    let pkg_path = work_dir.join("package.json");
+    let raw = std::fs::read_to_string(&pkg_path).map_err(|error| LpmError::Cron {
+        code: "cron.project_missing",
+        message: format!("failed to read {}: {error}", pkg_path.display()),
+    })?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|error| LpmError::Cron {
+            code: "cron.schedule_invalid",
+            message: format!("failed to parse {}: {error}", pkg_path.display()),
+        })?;
+    let script_body = manifest
+        .get("scripts")
+        .and_then(|s| s.get(name))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| LpmError::Cron {
+            code: "cron.schedule_invalid",
+            message: format!("script `{name}` not found in {}", pkg_path.display()),
+        })?;
+
+    #[cfg(unix)]
+    {
+        if args.is_empty() {
+            Ok(("/bin/sh".to_string(), vec!["-c".to_string(), script_body.to_string()]))
+        } else {
+            let quoted_args: Vec<String> = args
+                .iter()
+                .map(|a| shlex::try_quote(a).map_or_else(|_| a.clone(), |q| q.into_owned()))
+                .collect();
+            let full = format!("{script_body} {}", quoted_args.join(" "));
+            Ok(("/bin/sh".to_string(), vec!["-c".to_string(), full]))
+        }
+    }
+    #[cfg(windows)]
+    {
+        let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
+        let full = if args.is_empty() {
+            script_body.to_string()
+        } else {
+            format!("{script_body} {}", crate::user_service::quote_windows_command(args))
+        };
+        Ok((comspec, vec!["/d".to_string(), "/s".to_string(), "/c".to_string(), full]))
+    }
+}
+
 struct ChildOutcome {
     exit_code: Option<i32>,
     signal: Option<i32>,
     timed_out: bool,
 }
 
+#[cfg(any(test, windows))]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_job_object_name(lpm_home: &Path, job_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(lpm_home.to_string_lossy().as_bytes());
+    let home_hash = hex::encode(hasher.finalize());
+    format!(r"Local\lpm-cron-{}-{job_id}", &home_hash[..8])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_child_with_timeout_and_logs(
+    lpm_home: &Path,
+    job_id: &str,
     program: &str,
     args: &[String],
     work_dir: &Path,
@@ -611,6 +858,14 @@ fn run_child_with_timeout_and_logs(
     pattern_set: Option<Arc<PatternSet>>,
     follow_stdout: bool,
 ) -> Result<ChildOutcome, LpmError> {
+    // Open the log file BEFORE spawning the child so an I/O failure here can
+    // never leak an untracked running child process.
+    let log_writer = Arc::new(std::sync::Mutex::new(BoundedLogWriter::new(
+        log_path,
+        log_policy,
+        follow_stdout,
+    )?));
+
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(work_dir)
@@ -627,43 +882,70 @@ fn run_child_with_timeout_and_logs(
     }
 
     #[cfg(windows)]
-    {
+    let process_job = {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(super::tick::WINDOWS_CRON_CREATION_FLAGS);
-    }
-
-    #[cfg(windows)]
-    let process_job = lpm_common::process_job::ProcessJob::new().ok();
+        cmd.creation_flags(
+            super::tick::WINDOWS_CRON_CREATION_FLAGS | lpm_common::process_job::SUSPENDED,
+        );
+        let name = windows_job_object_name(lpm_home, job_id);
+        lpm_common::process_job::ProcessJob::new_named(&name).map_err(LpmError::Io)?
+    };
+    #[cfg(not(windows))]
+    let _ = (lpm_home, job_id);
 
     let mut child = cmd.spawn().map_err(LpmError::Io)?;
-    let child_pid = child.id();
-    let _ = std::fs::write(pid_file_path, child_pid.to_string());
 
     #[cfg(windows)]
-    if let Some(ref job_obj) = process_job {
-        let _ = job_obj.assign(&child);
+    {
+        if let Err(error) = process_job
+            .assign(&child)
+            .and_then(|()| lpm_common::process_job::resume(&child))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(LpmError::Io(error));
+        }
     }
+
+    let child_pid = child.id();
+    let _ = std::fs::write(pid_file_path, child_pid.to_string());
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let log_writer = Arc::new(std::sync::Mutex::new(BoundedLogWriter::new(
-        log_path,
-        log_policy,
-        pattern_set,
-        follow_stdout,
-    )?));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let mut active_pumps = 0usize;
 
-    let out_handle = stdout.map(|pipe| {
-        let writer = Arc::clone(&log_writer);
-        std::thread::spawn(move || pump_pipe(pipe, writer))
-    });
-    let err_handle = stderr.map(|pipe| {
-        let writer = Arc::clone(&log_writer);
-        std::thread::spawn(move || pump_pipe(pipe, writer))
-    });
+    let make_masker = || match (log_policy, pattern_set.as_ref()) {
+        (LogPolicy::Redacted, Some(ps)) => Some(ActiveStreamMasker::from_pattern_set(Arc::clone(ps))),
+        _ => None,
+    };
 
-    let deadline = Instant::now() + timeout;
+    if let Some(pipe) = stdout {
+        active_pumps += 1;
+        let writer = Arc::clone(&log_writer);
+        let masker = make_masker();
+        let tx = done_tx.clone();
+        std::thread::spawn(move || {
+            pump_pipe(pipe, masker, writer);
+            let _ = tx.send(());
+        });
+    }
+    if let Some(pipe) = stderr {
+        active_pumps += 1;
+        let writer = Arc::clone(&log_writer);
+        let masker = make_masker();
+        let tx = done_tx.clone();
+        std::thread::spawn(move || {
+            pump_pipe(pipe, masker, writer);
+            let _ = tx.send(());
+        });
+    }
+    drop(done_tx);
+
+    let deadline = Instant::now().checked_add(timeout).unwrap_or_else(|| {
+        Instant::now() + Duration::from_secs(7 * 86_400)
+    });
     let mut timed_out = false;
     let status = loop {
         match child.try_wait().map_err(LpmError::Io)? {
@@ -672,9 +954,7 @@ fn run_child_with_timeout_and_logs(
                 if Instant::now() >= deadline {
                     timed_out = true;
                     #[cfg(windows)]
-                    if let Some(ref job_obj) = process_job {
-                        let _ = job_obj.end(Duration::from_secs(10));
-                    }
+                    let _ = process_job.end(Duration::from_secs(10));
                     terminate_child_tree(&mut child);
                     break child.wait().map_err(LpmError::Io)?;
                 }
@@ -683,11 +963,32 @@ fn run_child_with_timeout_and_logs(
         }
     };
 
-    if let Some(h) = out_handle {
-        let _ = h.join();
+    // Wait up to a bounded grace window for stdout/stderr pumps to finish so a
+    // background grandchild keeping inherited pipes open can never wedge the
+    // runner and permanently hold the job lock.
+    let drain_grace = if timed_out {
+        PIPE_DRAIN_GRACE_TIMEOUT
+    } else {
+        PIPE_DRAIN_GRACE_NORMAL
+    };
+    let drain_deadline = Instant::now() + drain_grace;
+    let mut finished_pumps = 0usize;
+    while finished_pumps < active_pumps {
+        let Some(remaining) = drain_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match done_rx.recv_timeout(remaining) {
+            Ok(()) => finished_pumps += 1,
+            Err(_) => break,
+        }
     }
-    if let Some(h) = err_handle {
-        let _ = h.join();
+
+    if finished_pumps < active_pumps {
+        // Kill lingering process-group / job descendants holding pipes open.
+        #[cfg(windows)]
+        let _ = process_job.end(Duration::from_secs(2));
+        #[cfg(unix)]
+        kill_process_group_force(child_pid);
     }
 
     if let Ok(mut guard) = log_writer.lock() {
@@ -709,27 +1010,50 @@ fn run_child_with_timeout_and_logs(
     })
 }
 
-fn pump_pipe<R: Read>(mut reader: R, writer: Arc<std::sync::Mutex<BoundedLogWriter>>) {
+fn pump_pipe<R: Read>(
+    mut reader: R,
+    mut masker: Option<ActiveStreamMasker>,
+    writer: Arc<std::sync::Mutex<BoundedLogWriter>>,
+) {
     let mut buf = [0u8; 8192];
+    let mut masked = Vec::with_capacity(8192);
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if let Ok(mut guard) = writer.lock() {
-                    let _ = guard.write_chunk(&buf[..n]);
+                let slice = if let Some(ref mut m) = masker {
+                    masked.clear();
+                    m.feed(&buf[..n], &mut masked);
+                    &masked[..]
+                } else {
+                    &buf[..n]
+                };
+                if !slice.is_empty()
+                    && let Ok(mut guard) = writer.lock()
+                {
+                    let _ = guard.emit_bytes(slice);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
+    if let Some(ref mut m) = masker {
+        masked.clear();
+        m.finish(&mut masked);
+        if !masked.is_empty()
+            && let Ok(mut guard) = writer.lock()
+        {
+            let _ = guard.emit_bytes(&masked);
+        }
+    }
 }
 
-/// Bounded `0600` log writer keeping head + tail within `MAX_LOG_BYTES_PER_RUN`
-/// while streaming chunks through `ActiveStreamMasker` when `LogPolicy::Redacted`.
+/// Bounded `0600` log writer keeping head + tail within `MAX_LOG_BYTES_PER_RUN`.
+/// Secret redaction runs in a dedicated per-stream `ActiveStreamMasker` before
+/// chunks reach this writer so interleaved stdout/stderr chunks cannot split a secret.
 struct BoundedLogWriter {
     file: Option<std::fs::File>,
-    masker: Option<ActiveStreamMasker>,
     follow_stdout: bool,
     head_cap: usize,
     tail_cap: usize,
@@ -742,7 +1066,6 @@ impl BoundedLogWriter {
     fn new(
         path: Option<&Path>,
         policy: LogPolicy,
-        pattern_set: Option<Arc<PatternSet>>,
         follow_stdout: bool,
     ) -> Result<Self, LpmError> {
         let file = match (path, policy) {
@@ -764,17 +1087,11 @@ impl BoundedLogWriter {
             _ => None,
         };
 
-        let masker = match (policy, pattern_set) {
-            (LogPolicy::Redacted, Some(ps)) => Some(ActiveStreamMasker::from_pattern_set(ps)),
-            _ => None,
-        };
-
         let tail_cap = (MAX_LOG_BYTES_PER_RUN * TAIL_CAP_RATIO_NUM) / TAIL_CAP_RATIO_DEN;
         let head_cap = MAX_LOG_BYTES_PER_RUN.saturating_sub(tail_cap);
 
         Ok(Self {
             file,
-            masker,
             follow_stdout,
             head_cap,
             tail_cap,
@@ -784,22 +1101,7 @@ impl BoundedLogWriter {
         })
     }
 
-    fn write_chunk(&mut self, chunk: &[u8]) -> std::io::Result<()> {
-        if let Some(ref mut masker) = self.masker {
-            let mut masked = Vec::with_capacity(chunk.len());
-            masker.feed(chunk, &mut masked);
-            self.emit_bytes(&masked)
-        } else {
-            self.emit_bytes(chunk)
-        }
-    }
-
     fn finish(&mut self) -> std::io::Result<()> {
-        if let Some(ref mut masker) = self.masker {
-            let mut masked = Vec::new();
-            masker.finish(&mut masked);
-            self.emit_bytes(&masked)?;
-        }
         if let Some(ref mut file) = self.file {
             if self.truncated_bytes > 0 {
                 let notice = format!(
@@ -808,9 +1110,12 @@ impl BoundedLogWriter {
                     MAX_LOG_BYTES_PER_RUN / (1024 * 1024)
                 );
                 file.write_all(notice.as_bytes())?;
+            }
+            if !self.tail_ring.is_empty() {
                 let (a, b) = self.tail_ring.as_slices();
                 file.write_all(a)?;
                 file.write_all(b)?;
+                self.tail_ring.clear();
             }
             file.flush()?;
         }
@@ -854,6 +1159,18 @@ impl BoundedLogWriter {
 }
 
 #[cfg(unix)]
+fn kill_process_group_force(child_pid: u32) {
+    let pgid = -(child_pid as libc::pid_t);
+    if pgid >= 0 {
+        return;
+    }
+    // SAFETY: child was placed in its own process group (`process_group(0)`).
+    unsafe {
+        libc::kill(pgid, libc::SIGKILL);
+    }
+}
+
+#[cfg(unix)]
 fn terminate_child_tree(child: &mut Child) {
     let pgid = -(child.id() as libc::pid_t);
     // SAFETY: child was placed in its own process group (`process_group(0)`).
@@ -863,6 +1180,10 @@ fn terminate_child_tree(child: &mut Child) {
     let grace = Instant::now() + Duration::from_secs(10);
     while Instant::now() < grace {
         if child.try_wait().ok().flatten().is_some() {
+            // Leader exited; still SIGKILL any remaining descendants in the process group.
+            unsafe {
+                libc::kill(pgid, libc::SIGKILL);
+            }
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -878,7 +1199,7 @@ fn terminate_child_tree(child: &mut Child) {
 }
 
 #[cfg(unix)]
-fn terminate_existing_pid(pid_file: &Path) {
+fn terminate_existing_run(_lpm_home: &Path, _job_id: &str, pid_file: &Path) {
     let Ok(raw) = std::fs::read_to_string(pid_file) else {
         return;
     };
@@ -888,7 +1209,8 @@ fn terminate_existing_pid(pid_file: &Path) {
     if pid <= 1 {
         return;
     }
-    // SAFETY: target process was spawned in its own process group.
+    // SAFETY: target process was spawned in its own process group, and `pid_file`
+    // is removed as soon as a new runner acquires the job lock.
     unsafe {
         libc::kill(-pid, libc::SIGTERM);
     }
@@ -898,8 +1220,14 @@ fn terminate_existing_pid(pid_file: &Path) {
     }
 }
 
-#[cfg(not(unix))]
-fn terminate_existing_pid(_pid_file: &Path) {}
+#[cfg(windows)]
+fn terminate_existing_run(lpm_home: &Path, job_id: &str, _pid_file: &Path) {
+    let name = windows_job_object_name(lpm_home, job_id);
+    let _ = lpm_common::process_job::terminate_named(&name);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminate_existing_run(_lpm_home: &Path, _job_id: &str, _pid_file: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -912,17 +1240,16 @@ mod tests {
         let secret = "super-secret-cron-token-998877";
         let patterns = PatternSet::build(&[SecretInput::value("API_TOKEN", secret)]);
 
-        let mut writer = BoundedLogWriter::new(
-            Some(&log_path),
-            LogPolicy::Redacted,
-            Some(patterns),
-            false,
-        )
-        .unwrap();
-        writer
-            .write_chunk(format!("starting job with token={secret}\n").as_bytes())
-            .unwrap();
-        writer.finish().unwrap();
+        let writer = Arc::new(std::sync::Mutex::new(
+            BoundedLogWriter::new(Some(&log_path), LogPolicy::Redacted, false).unwrap(),
+        ));
+        let input = format!("starting job with token={secret}\n");
+        pump_pipe(
+            input.as_bytes(),
+            Some(ActiveStreamMasker::from_pattern_set(patterns)),
+            Arc::clone(&writer),
+        );
+        writer.lock().unwrap().finish().unwrap();
 
         let text = std::fs::read_to_string(&log_path).unwrap();
         assert!(!text.contains(secret), "secret leaked into cron log: {text}");
@@ -934,5 +1261,160 @@ mod tests {
             let mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn separate_stdout_and_stderr_maskers_redact_secret_interleaved_across_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("interleaved.log");
+        let secret = "interleaved-vault-secret-xyz987654";
+        let (first_half, second_half) = secret.split_at(secret.len() / 2);
+        let patterns = PatternSet::build(&[SecretInput::value("VAULT_SECRET", secret)]);
+
+        let writer = Arc::new(std::sync::Mutex::new(
+            BoundedLogWriter::new(Some(&log_path), LogPolicy::Redacted, false).unwrap(),
+        ));
+        let mut out_masker = ActiveStreamMasker::from_pattern_set(Arc::clone(&patterns));
+        let mut err_masker = ActiveStreamMasker::from_pattern_set(patterns);
+
+        let mut buf = Vec::new();
+        out_masker.feed(format!("out:{first_half}").as_bytes(), &mut buf);
+        writer.lock().unwrap().emit_bytes(&buf).unwrap();
+
+        buf.clear();
+        err_masker.feed(b"stderr-noise\n", &mut buf);
+        writer.lock().unwrap().emit_bytes(&buf).unwrap();
+
+        buf.clear();
+        out_masker.feed(format!("{second_half}\n").as_bytes(), &mut buf);
+        out_masker.finish(&mut buf);
+        writer.lock().unwrap().emit_bytes(&buf).unwrap();
+
+        buf.clear();
+        err_masker.finish(&mut buf);
+        writer.lock().unwrap().emit_bytes(&buf).unwrap();
+        writer.lock().unwrap().finish().unwrap();
+
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!text.contains(secret), "secret leaked across streams: {text}");
+        assert!(text.contains("[hidden:VAULT_SECRET]"));
+    }
+
+    #[test]
+    fn bounded_log_writer_preserves_tail_between_head_cap_and_total_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("mid.log");
+        let mut writer =
+            BoundedLogWriter::new(Some(&log_path), LogPolicy::Full, false).unwrap();
+
+        let head = vec![b'A'; writer.head_cap];
+        let tail = vec![b'B'; 1024];
+        writer.emit_bytes(&head).unwrap();
+        writer.emit_bytes(&tail).unwrap();
+        writer.finish().unwrap();
+
+        let written = std::fs::read(&log_path).unwrap();
+        assert_eq!(written.len(), head.len() + tail.len());
+        assert!(written.ends_with(&tail));
+    }
+
+    #[test]
+    fn exec_target_does_not_prepend_node_modules_bin_to_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let bin_dir = proj.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let job = CronJob::new(
+            "git-status".to_string(),
+            JobScope::Project {
+                root: proj.clone(),
+                identity: None,
+                filter: None,
+            },
+            "@hourly".to_string(),
+            None,
+            CronTarget::Exec {
+                program: "git".to_string(),
+                args: vec!["status".to_string()],
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+
+        let env = build_unattended_environment(
+            dir.path(),
+            &proj,
+            &job,
+            "r1",
+            1_700_000_000,
+            RunTrigger::Schedule,
+            &HashMap::new(),
+        );
+        let path_val = env.get("PATH").cloned().unwrap_or_default();
+        let entries: Vec<PathBuf> = std::env::split_paths(&path_val).collect();
+        assert!(
+            !entries.contains(&bin_dir),
+            "Exec target must not prepend node_modules/.bin: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn relative_exec_program_resolves_against_work_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = CronJob::new(
+            "rel".to_string(),
+            JobScope::Project {
+                root: dir.path().to_path_buf(),
+                identity: None,
+                filter: None,
+            },
+            "@hourly".to_string(),
+            None,
+            CronTarget::Exec {
+                program: "./scripts/run.sh".to_string(),
+                args: vec![],
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+
+        let (program, _) = build_target_invocation(dir.path(), &job, &BTreeMap::new()).unwrap();
+        assert_eq!(PathBuf::from(program), dir.path().join("./scripts/run.sh"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_grandchild_holding_stdout_does_not_hang_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("bg.log");
+        let pid_path = dir.path().join("bg.pid");
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+
+        let started = Instant::now();
+        let outcome = run_child_with_timeout_and_logs(
+            dir.path(),
+            "bg-test",
+            "/bin/sh",
+            &["-c".to_string(), "sleep 30 & echo done".to_string()],
+            dir.path(),
+            &env,
+            Duration::from_secs(10),
+            &pid_path,
+            Some(&log_path),
+            LogPolicy::Full,
+            None,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(!outcome.timed_out);
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "runner hung waiting on background grandchild pipe: {:?}",
+            started.elapsed()
+        );
     }
 }

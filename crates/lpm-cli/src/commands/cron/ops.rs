@@ -27,6 +27,9 @@ use std::path::{Path, PathBuf};
 pub const CRON_JSON_SCHEMA_VERSION: u32 = 1;
 
 const LPM_SCRIPT_CHILD_ENV: &str = "LPM_SCRIPT_CHILD";
+const MAX_TIMEOUT_SECS: u64 = 7 * 86_400;
+const MAX_JITTER_SECS: u64 = 86_400;
+const MAX_NEXT_COUNT: usize = 1000;
 
 /// Refuse registering or mutating persistent cron jobs from inside a dependency
 /// lifecycle script or child script (`LPM_SCRIPT_CHILD`), closing supply-chain
@@ -69,6 +72,30 @@ pub(crate) fn parse_duration_secs(raw: &str) -> Result<u64, LpmError> {
         code: "cron.schedule_invalid",
         message: format!("duration `{raw}` overflows"),
     })
+}
+
+fn parse_timeout_secs(raw: &str) -> Result<u64, LpmError> {
+    let secs = parse_duration_secs(raw)?;
+    if secs == 0 || secs > MAX_TIMEOUT_SECS {
+        return Err(LpmError::Cron {
+            code: "cron.schedule_invalid",
+            message: format!(
+                "timeout `{raw}` must be between 1s and 7d ({MAX_TIMEOUT_SECS}s)"
+            ),
+        });
+    }
+    Ok(secs)
+}
+
+fn parse_jitter_secs(raw: &str) -> Result<u64, LpmError> {
+    let secs = parse_duration_secs(raw)?;
+    if secs > MAX_JITTER_SECS {
+        return Err(LpmError::Cron {
+            code: "cron.schedule_invalid",
+            message: format!("jitter `{raw}` must be at most 24h ({MAX_JITTER_SECS}s)"),
+        });
+    }
+    Ok(secs)
 }
 
 fn normalize_project_path(path: PathBuf) -> PathBuf {
@@ -155,6 +182,7 @@ pub(crate) fn cmd_add(args: CronAddArgs, json_output: bool) -> Result<(), LpmErr
     // Dry-resolve --env at registration time; require TTY-only confirmation
     // (no `--yes` bypass) when LPM Vault secrets are attached.
     let mut vault_confirmed = false;
+    let mut approved_vault_keys = Vec::new();
     if let Some(ref env_profile) = args.env {
         let env_dir = scope
             .project_root()
@@ -165,6 +193,9 @@ pub(crate) fn cmd_add(args: CronAddArgs, json_output: bool) -> Result<(), LpmErr
         if !resolved.vault_keys.is_empty() {
             confirm_vault_secret_grant(&name, env_profile, &resolved.vault_keys, json_output)?;
             vault_confirmed = true;
+            approved_vault_keys = resolved.vault_keys;
+            approved_vault_keys.sort();
+            approved_vault_keys.dedup();
         }
     }
 
@@ -179,13 +210,14 @@ pub(crate) fn cmd_add(args: CronAddArgs, json_output: bool) -> Result<(), LpmErr
     .map_err(cron_err_to_lpm)?;
     job.env_profile = args.env.clone();
     job.vault_confirmed = vault_confirmed;
+    job.approved_vault_keys = approved_vault_keys;
     if let Some(ref timeout_str) = args.timeout {
-        job.timeout_secs = parse_duration_secs(timeout_str)?;
+        job.timeout_secs = parse_timeout_secs(timeout_str)?;
     }
     job.overlap = args.overlap.into();
     job.catch_up = args.catch_up.into();
     if let Some(ref jitter_str) = args.jitter {
-        job.jitter_secs = parse_duration_secs(jitter_str)?;
+        job.jitter_secs = parse_jitter_secs(jitter_str)?;
     }
     job.log_policy = args.log_policy.into();
     job.enabled = !args.paused;
@@ -235,33 +267,34 @@ pub(crate) fn cmd_add(args: CronAddArgs, json_output: bool) -> Result<(), LpmErr
         return Ok(());
     }
 
-    let job_to_insert = job.clone();
-    let (_, registry) = store
-        .update_registry(now_utc, |reg| {
-            if has_duplicate_in_scope(reg, &job_to_insert.scope, &job_to_insert.name) {
-                return Err(lpm_cron::CronError::JobExists {
-                    name: job_to_insert.name,
-                });
-            }
-            reg.jobs.push(job_to_insert);
-            Ok(())
-        })
-        .map_err(cron_err_to_lpm)?;
-
-    let local_tz = TimeZone::system();
-    let hints = compile_wake_hints(&registry.jobs, &local_tz);
-    let sync = match sync_os_dispatcher(root.root(), &hints) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            // Fail closed: roll back the newly inserted job if OS registration failed.
-            let rollback_id = job.id;
-            let _ = store.update_registry(now_utc, |reg| {
-                reg.jobs.retain(|j| j.id != rollback_id);
+    let sync = with_cron_ops_lock(&store, || {
+        let job_to_insert = job.clone();
+        let (_, registry) = store
+            .update_registry(now_utc, |reg| {
+                if has_duplicate_in_scope(reg, &job_to_insert.scope, &job_to_insert.name) {
+                    return Err(lpm_cron::CronError::JobExists {
+                        name: job_to_insert.name,
+                    });
+                }
+                reg.jobs.push(job_to_insert);
                 Ok(())
-            });
-            return Err(error);
+            })
+            .map_err(cron_err_to_lpm)?;
+
+        let local_tz = TimeZone::system();
+        let hints = compile_wake_hints(&registry.jobs, &local_tz);
+        match sync_os_dispatcher(root.root(), &hints) {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                let rollback_id = job.id.clone();
+                let _ = store.update_registry(now_utc, |reg| {
+                    reg.jobs.retain(|j| j.id != rollback_id);
+                    Ok(())
+                });
+                Err(error)
+            }
         }
-    };
+    })?;
     warnings.extend(sync.warnings);
 
     if json_output {
@@ -472,9 +505,33 @@ pub(crate) fn cmd_update(args: CronUpdateArgs, json_output: bool) -> Result<(), 
     let current_project = detect_current_project();
     let scope_filter = selector_scope_filter(args.project.as_deref(), args.global);
 
-    let existing_reg = store.load_registry().map_err(cron_err_to_lpm)?;
-    let existing = resolve_job(
-        &existing_reg,
+    // Pre-validate CLI arguments and perform interactive Vault confirmation
+    // before acquiring the ops lock.
+    if let Some(ref sched) = args.schedule {
+        CronExpr::parse(sched).map_err(cron_err_to_lpm)?;
+    }
+    if !args.clear_tz
+        && let Some(ref tz_name) = args.tz
+    {
+        resolve_timezone(Some(tz_name)).map_err(cron_err_to_lpm)?;
+    }
+    let parsed_timeout = args.timeout.as_deref().map(parse_timeout_secs).transpose()?;
+    let parsed_jitter = args.jitter.as_deref().map(parse_jitter_secs).transpose()?;
+    let resolved_new_cwd = match args.cwd.as_ref() {
+        Some(new_cwd) => {
+            let canonical = canonicalize_project_path(new_cwd).map_err(|error| LpmError::Cron {
+                code: "cron.project_missing",
+                message: format!("invalid --cwd {}: {error}", new_cwd.display()),
+            })?;
+            let identity = ProjectIdentity::capture(&canonical).map_err(cron_err_to_lpm)?;
+            Some((canonical, identity))
+        }
+        None => None,
+    };
+
+    let preview_reg = store.load_registry().map_err(cron_err_to_lpm)?;
+    let preview_existing = resolve_job(
+        &preview_reg,
         &args.name,
         scope_filter.as_ref().map(|opt| opt.as_deref()),
         current_project.as_deref(),
@@ -482,106 +539,199 @@ pub(crate) fn cmd_update(args: CronUpdateArgs, json_output: bool) -> Result<(), 
     .map_err(cron_err_to_lpm)?
     .clone();
 
-    let mut updated = existing.clone();
-    if let Some(ref sched) = args.schedule {
-        CronExpr::parse(sched).map_err(cron_err_to_lpm)?;
-        updated.schedule = sched.clone();
-    }
-    if args.clear_tz {
-        updated.tz = None;
-    } else if let Some(ref tz_name) = args.tz {
-        resolve_timezone(Some(tz_name)).map_err(cron_err_to_lpm)?;
-        updated.tz = Some(tz_name.clone());
-    }
-    if let Some(ref new_cwd) = args.cwd {
-        let canonical = canonicalize_project_path(new_cwd).map_err(|error| LpmError::Cron {
-            code: "cron.project_missing",
-            message: format!("invalid --cwd {}: {error}", new_cwd.display()),
-        })?;
-        let identity = ProjectIdentity::capture(&canonical).map_err(cron_err_to_lpm)?;
-        let filter = match &updated.scope {
-            JobScope::Project { filter, .. } => filter.clone(),
-            JobScope::Global => None,
-        };
-        updated.scope = JobScope::Project {
-            root: canonical,
-            identity: Some(identity),
-            filter,
-        };
-    }
-    if args.clear_env {
-        updated.env_profile = None;
-        updated.vault_confirmed = false;
-    } else if let Some(ref env_profile) = args.env {
-        let env_dir = updated
-            .scope
-            .project_root()
-            .map(Path::to_path_buf)
+    let effective_env_profile = if args.clear_env {
+        None
+    } else if args.env.is_some() {
+        args.env.clone()
+    } else {
+        preview_existing.env_profile.clone()
+    };
+
+    let needs_env_recheck = args.env.is_some() || (resolved_new_cwd.is_some() && !args.clear_env);
+    let confirmed_vault: Option<(bool, Vec<String>)> = if args.clear_env {
+        Some((false, Vec::new()))
+    } else if needs_env_recheck && let Some(ref env_profile) = effective_env_profile {
+        let env_dir = resolved_new_cwd
+            .as_ref()
+            .map(|(p, _)| p.clone())
+            .or_else(|| preview_existing.scope.project_root().map(Path::to_path_buf))
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| root.root().to_path_buf());
         let resolved = resolve_unattended_env(&env_dir, Some(env_profile))?;
         if !resolved.vault_keys.is_empty() {
-            confirm_vault_secret_grant(&updated.name, env_profile, &resolved.vault_keys, json_output)?;
-            updated.vault_confirmed = true;
+            confirm_vault_secret_grant(
+                &preview_existing.name,
+                env_profile,
+                &resolved.vault_keys,
+                json_output,
+            )?;
+            let mut keys = resolved.vault_keys;
+            keys.sort();
+            keys.dedup();
+            Some((true, keys))
         } else {
-            updated.vault_confirmed = false;
+            Some((false, Vec::new()))
         }
-        updated.env_profile = Some(env_profile.clone());
-    }
-    if let Some(ref t) = args.timeout {
-        updated.timeout_secs = parse_duration_secs(t)?;
-    }
-    if let Some(overlap) = args.overlap {
-        updated.overlap = overlap.into();
-    }
-    if let Some(catch_up) = args.catch_up {
-        updated.catch_up = catch_up.into();
-    }
-    if let Some(ref j) = args.jitter {
-        updated.jitter_secs = parse_duration_secs(j)?;
-    }
-    if let Some(lp) = args.log_policy {
-        updated.log_policy = lp.into();
-    }
-    updated.updated_at = now_utc;
+    } else if resolved_new_cwd.is_some() {
+        Some((false, Vec::new()))
+    } else {
+        None
+    };
+
+    let apply_patch = |existing: &CronJob| -> CronJob {
+        let mut updated = existing.clone();
+        let mut schedule_or_tz_changed = false;
+        if let Some(ref sched) = args.schedule {
+            if updated.schedule != *sched {
+                schedule_or_tz_changed = true;
+            }
+            updated.schedule = sched.clone();
+        }
+        if args.clear_tz {
+            if updated.tz.is_some() {
+                schedule_or_tz_changed = true;
+            }
+            updated.tz = None;
+        } else if let Some(ref tz_name) = args.tz {
+            if updated.tz.as_deref() != Some(tz_name.as_str()) {
+                schedule_or_tz_changed = true;
+            }
+            updated.tz = Some(tz_name.clone());
+        }
+        if let Some((ref canonical, ref identity)) = resolved_new_cwd {
+            let filter = match &updated.scope {
+                JobScope::Project { filter, .. } => filter.clone(),
+                JobScope::Global => None,
+            };
+            updated.scope = JobScope::Project {
+                root: canonical.clone(),
+                identity: Some(identity.clone()),
+                filter,
+            };
+            updated.id = lpm_cron::derive_job_id(&updated.scope, &updated.name);
+        }
+        if args.clear_env {
+            updated.env_profile = None;
+            updated.vault_confirmed = false;
+            updated.approved_vault_keys.clear();
+        } else {
+            if let Some(ref env_profile) = args.env {
+                updated.env_profile = Some(env_profile.clone());
+            }
+            if let Some((confirmed, ref keys)) = confirmed_vault {
+                updated.vault_confirmed = confirmed;
+                updated.approved_vault_keys = keys.clone();
+            }
+        }
+        if let Some(t) = parsed_timeout {
+            updated.timeout_secs = t;
+        }
+        if let Some(overlap) = args.overlap {
+            updated.overlap = overlap.into();
+        }
+        if let Some(catch_up) = args.catch_up {
+            updated.catch_up = catch_up.into();
+        }
+        if let Some(j) = parsed_jitter {
+            updated.jitter_secs = j;
+        }
+        if let Some(lp) = args.log_policy {
+            updated.log_policy = lp.into();
+        }
+        if schedule_or_tz_changed {
+            updated.effective_from = now_utc;
+        }
+        updated.updated_at = now_utc;
+        updated
+    };
 
     if args.dry_run {
+        let preview_updated = apply_patch(&preview_existing);
         if json_output {
             print_json(&json!({
                 "schema_version": CRON_JSON_SCHEMA_VERSION,
                 "success": true,
                 "command": "cron update",
                 "dry_run": true,
-                "job": job_to_json(&updated),
+                "job": job_to_json(&preview_updated),
             }))?;
         } else {
-            install_ui::done_untrusted(&format!("Dry run: would update `{}`", updated.name));
+            install_ui::done_untrusted(&format!("Dry run: would update `{}`", preview_updated.name));
         }
         return Ok(());
     }
 
-    let local_tz = TimeZone::system();
-    let old_hints = compile_wake_hints(&existing_reg.jobs, &local_tz);
-    let target_id = existing.id;
-    let updated_clone = updated.clone();
-    let (_, new_reg) = store
-        .update_registry(now_utc, |reg| {
-            let slot = reg
-                .jobs
-                .iter_mut()
-                .find(|j| j.id == target_id)
-                .ok_or_else(|| lpm_cron::CronError::JobNotFound {
-                    name: args.name.clone(),
-                })?;
-            *slot = updated_clone;
-            Ok(())
-        })
-        .map_err(cron_err_to_lpm)?;
+    let updated = with_cron_ops_lock(&store, || {
+        let existing_reg = store.load_registry().map_err(cron_err_to_lpm)?;
+        let existing = resolve_job(
+            &existing_reg,
+            &args.name,
+            scope_filter.as_ref().map(|opt| opt.as_deref()),
+            current_project.as_deref(),
+        )
+        .map_err(cron_err_to_lpm)?
+        .clone();
 
-    let new_hints = compile_wake_hints(&new_reg.jobs, &local_tz);
-    if new_hints != old_hints {
-        sync_os_dispatcher(root.root(), &new_hints)?;
-    }
+        let patched = apply_patch(&existing);
+        let old_id = existing.id.clone();
+        let new_id = patched.id.clone();
+        let local_tz = TimeZone::system();
+        let old_hints = compile_wake_hints(&existing_reg.jobs, &local_tz);
+
+        let patched_clone = patched.clone();
+        let (_, new_reg) = store
+            .update_registry(now_utc, |reg| {
+                if new_id != old_id
+                    && reg
+                        .jobs
+                        .iter()
+                        .any(|j| j.id != old_id && (j.id == new_id || (j.name == patched_clone.name && j.scope.project_root() == patched_clone.scope.project_root())))
+                {
+                    return Err(lpm_cron::CronError::JobExists {
+                        name: patched_clone.name,
+                    });
+                }
+                let slot = reg
+                    .jobs
+                    .iter_mut()
+                    .find(|j| j.id == old_id)
+                    .ok_or_else(|| lpm_cron::CronError::JobNotFound {
+                        name: args.name.clone(),
+                    })?;
+                *slot = patched_clone;
+                Ok(())
+            })
+            .map_err(cron_err_to_lpm)?;
+
+        let new_hints = compile_wake_hints(&new_reg.jobs, &local_tz);
+        if new_hints != old_hints
+            && let Err(error) = sync_os_dispatcher(root.root(), &new_hints)
+        {
+            let rollback = existing;
+            let _ = store.update_registry(now_utc, |reg| {
+                if let Some(slot) = reg.jobs.iter_mut().find(|j| j.id == new_id) {
+                    *slot = rollback;
+                }
+                Ok(())
+            });
+            return Err(error);
+        }
+
+        if new_id != old_id {
+            let old_runs = store.runs_dir().join(format!("{old_id}.jsonl"));
+            let new_runs = store.runs_dir().join(format!("{new_id}.jsonl"));
+            if old_runs.exists() && !new_runs.exists() {
+                let _ = std::fs::rename(&old_runs, &new_runs);
+            }
+            let old_logs = store.job_logs_dir(&old_id);
+            let new_logs = store.job_logs_dir(&new_id);
+            if old_logs.exists() && !new_logs.exists() {
+                let _ = std::fs::rename(&old_logs, &new_logs);
+            }
+        }
+
+        Ok(patched)
+    })?;
 
     if json_output {
         print_json(&json!({
@@ -611,39 +761,57 @@ pub(crate) fn cmd_set_enabled(
     let current_project = detect_current_project();
     let scope_filter = selector_scope_filter(args.project.as_deref(), args.global);
 
-    let existing_reg = store.load_registry().map_err(cron_err_to_lpm)?;
-    let local_tz = TimeZone::system();
-    let old_hints = compile_wake_hints(&existing_reg.jobs, &local_tz);
+    let updated_job = with_cron_ops_lock(&store, || {
+        let existing_reg = store.load_registry().map_err(cron_err_to_lpm)?;
+        let local_tz = TimeZone::system();
+        let old_hints = compile_wake_hints(&existing_reg.jobs, &local_tz);
 
-    let target_id = resolve_job(
-        &existing_reg,
-        &args.name,
-        scope_filter.as_ref().map(|opt| opt.as_deref()),
-        current_project.as_deref(),
-    )
-    .map_err(cron_err_to_lpm)?
-    .id
-    .clone();
+        let previous = resolve_job(
+            &existing_reg,
+            &args.name,
+            scope_filter.as_ref().map(|opt| opt.as_deref()),
+            current_project.as_deref(),
+        )
+        .map_err(cron_err_to_lpm)?
+        .clone();
+        let target_id = previous.id.clone();
 
-    let (updated_job, new_reg) = store
-        .update_registry(now_utc, |reg| {
-            let slot = reg
-                .jobs
-                .iter_mut()
-                .find(|j| j.id == target_id)
-                .ok_or_else(|| lpm_cron::CronError::JobNotFound {
-                    name: args.name.clone(),
-                })?;
-            slot.enabled = enabled;
-            slot.updated_at = now_utc;
-            Ok(slot.clone())
-        })
-        .map_err(cron_err_to_lpm)?;
+        let (updated_job, new_reg) = store
+            .update_registry(now_utc, |reg| {
+                let slot = reg
+                    .jobs
+                    .iter_mut()
+                    .find(|j| j.id == target_id)
+                    .ok_or_else(|| lpm_cron::CronError::JobNotFound {
+                        name: args.name.clone(),
+                    })?;
+                if enabled && !slot.enabled {
+                    slot.effective_from = now_utc;
+                }
+                slot.enabled = enabled;
+                slot.updated_at = now_utc;
+                Ok(slot.clone())
+            })
+            .map_err(cron_err_to_lpm)?;
 
-    let new_hints = compile_wake_hints(&new_reg.jobs, &local_tz);
-    if new_hints != old_hints {
-        sync_os_dispatcher(root.root(), &new_hints)?;
-    }
+        let new_hints = compile_wake_hints(&new_reg.jobs, &local_tz);
+        let needs_sync = new_hints != old_hints
+            || (enabled && !inspect_os_dispatcher(root.root()).installed);
+        if needs_sync
+            && let Err(error) = sync_os_dispatcher(root.root(), &new_hints)
+        {
+            let rollback = previous;
+            let _ = store.update_registry(now_utc, |reg| {
+                if let Some(slot) = reg.jobs.iter_mut().find(|j| j.id == target_id) {
+                    *slot = rollback;
+                }
+                Ok(())
+            });
+            return Err(error);
+        }
+
+        Ok(updated_job)
+    })?;
 
     let command = if enabled { "cron resume" } else { "cron pause" };
     if json_output {
@@ -671,42 +839,113 @@ pub(crate) fn cmd_remove(args: CronRemoveArgs, json_output: bool) -> Result<(), 
     let current_project = detect_current_project();
     let scope_filter = selector_scope_filter(args.project.as_deref(), args.global);
 
-    let existing_reg = store.load_registry().map_err(cron_err_to_lpm)?;
-    let local_tz = TimeZone::system();
-    let old_hints = compile_wake_hints(&existing_reg.jobs, &local_tz);
-
-    let mut targets = Vec::new();
+    // Resolve targets once up front to prompt for bulk confirmation before taking ops lock.
+    let preview_reg = store.load_registry().map_err(cron_err_to_lpm)?;
+    let mut preview_targets = Vec::new();
     for selector in &args.names {
         let job = resolve_job(
-            &existing_reg,
+            &preview_reg,
             selector,
             scope_filter.as_ref().map(|opt| opt.as_deref()),
             current_project.as_deref(),
         )
         .map_err(cron_err_to_lpm)?;
-        if !targets.iter().any(|t: &CronJob| t.id == job.id) {
-            targets.push(job.clone());
+        if !preview_targets.iter().any(|t: &CronJob| t.id == job.id) {
+            preview_targets.push(job.clone());
         }
     }
 
-    let remove_ids: Vec<String> = targets.iter().map(|j| j.id.clone()).collect();
-    let (_, new_reg) = store
-        .update_registry(now_utc, |reg| {
-            reg.jobs.retain(|j| !remove_ids.contains(&j.id));
-            Ok(())
-        })
-        .map_err(cron_err_to_lpm)?;
-
-    for id in &remove_ids {
-        let _ = std::fs::remove_file(store.runs_dir().join(format!("{id}.jsonl")));
-        let _ = std::fs::remove_file(store.job_lock_path(id));
-        let _ = std::fs::remove_dir_all(store.job_logs_dir(id));
+    if preview_targets.len() > 1 && !args.yes {
+        if json_output || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+            return Err(LpmError::Cron {
+                code: "cron.confirmation_required",
+                message: format!(
+                    "removing {} cron jobs requires `--yes` in non-interactive mode",
+                    preview_targets.len()
+                ),
+            });
+        }
+        let confirmed = cliclack::confirm(format!(
+            "Remove {} scheduled cron jobs?",
+            preview_targets.len()
+        ))
+        .initial_value(false)
+        .interact()
+        .map_err(|error| LpmError::Cron {
+            code: "cron.confirmation_required",
+            message: format!("confirmation aborted: {error}"),
+        })?;
+        if !confirmed {
+            return Err(LpmError::Cron {
+                code: "cron.confirmation_required",
+                message: "removal cancelled".to_string(),
+            });
+        }
     }
 
-    let new_hints = compile_wake_hints(&new_reg.jobs, &local_tz);
-    if new_hints != old_hints {
-        sync_os_dispatcher(root.root(), &new_hints)?;
-    }
+    let targets = with_cron_ops_lock(&store, || {
+        let existing_reg = store.load_registry().map_err(cron_err_to_lpm)?;
+        let local_tz = TimeZone::system();
+        let old_hints = compile_wake_hints(&existing_reg.jobs, &local_tz);
+
+        let mut targets = Vec::new();
+        for selector in &args.names {
+            let job = resolve_job(
+                &existing_reg,
+                selector,
+                scope_filter.as_ref().map(|opt| opt.as_deref()),
+                current_project.as_deref(),
+            )
+            .map_err(cron_err_to_lpm)?;
+            if !targets.iter().any(|t: &CronJob| t.id == job.id) {
+                targets.push(job.clone());
+            }
+        }
+
+        let remove_ids: Vec<String> = targets.iter().map(|j| j.id.clone()).collect();
+        let (_, new_reg) = store
+            .update_registry(now_utc, |reg| {
+                reg.jobs.retain(|j| !remove_ids.contains(&j.id));
+                Ok(())
+            })
+            .map_err(cron_err_to_lpm)?;
+
+        let new_hints = compile_wake_hints(&new_reg.jobs, &local_tz);
+        if new_hints != old_hints
+            && let Err(error) = sync_os_dispatcher(root.root(), &new_hints)
+        {
+            let restore = targets.clone();
+            let _ = store.update_registry(now_utc, |reg| {
+                for job in restore {
+                    if !reg.jobs.iter().any(|j| j.id == job.id) {
+                        reg.jobs.push(job);
+                    }
+                }
+                Ok(())
+            });
+            return Err(error);
+        }
+
+        for id in &remove_ids {
+            let _ = std::fs::remove_file(store.runs_dir().join(format!("{id}.jsonl")));
+            let _ = std::fs::remove_file(store.runs_dir().join(format!("{id}.lock")));
+            let _ = std::fs::remove_dir_all(store.job_logs_dir(id));
+            // Only remove the job lock file if no active run currently holds it so
+            // an in-progress run's lock inode is never unlinked underneath it.
+            let lock_path = store.job_lock_path(id);
+            if lock_path.exists()
+                && let Ok(lock_file) = lpm_cron::open_lock_file(&lock_path)
+            {
+                let mut rw = fd_lock::RwLock::new(lock_file);
+                if rw.try_write().is_ok() {
+                    drop(rw);
+                    let _ = std::fs::remove_file(&lock_path);
+                }
+            }
+        }
+
+        Ok(targets)
+    })?;
 
     if json_output {
         let removed_json: Vec<Value> = targets.iter().map(job_to_json).collect();
@@ -746,10 +985,16 @@ pub(crate) fn cmd_run(args: CronRunArgs, json_output: bool) -> Result<(), LpmErr
     let follow = args.follow && !json_output;
     let record = execute_job(&store, root.root(), &job, now_utc, RunTrigger::Manual, follow)?;
 
+    let run_failed = record.status.is_failure()
+        || matches!(
+            record.status,
+            lpm_cron::RunStatus::SkippedNeedsApproval | lpm_cron::RunStatus::SkippedProjectMissing
+        );
+
     if json_output {
         print_json(&json!({
             "schema_version": CRON_JSON_SCHEMA_VERSION,
-            "success": !record.status.is_failure(),
+            "success": !run_failed,
             "command": "cron run",
             "job": job_to_json(&job),
             "run": run_record_to_json(&record),
@@ -767,7 +1012,7 @@ pub(crate) fn cmd_run(args: CronRunArgs, json_output: bool) -> Result<(), LpmErr
         }
     }
 
-    if record.status.is_failure() {
+    if run_failed {
         return Err(LpmError::ExitCode(record.exit_code.unwrap_or(1)));
     }
     Ok(())
@@ -788,6 +1033,16 @@ pub(crate) fn cmd_logs(args: CronLogsArgs, json_output: bool) -> Result<(), LpmE
     )
     .map_err(cron_err_to_lpm)?;
 
+    // When following without an explicit `--run`, check if a live run is currently writing.
+    let active_log_file = if args.run.is_none() {
+        std::fs::read_to_string(store.job_logs_dir(&job.id).join(".active"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
     let runs = read_recent_runs(&store.runs_dir(), &job.id, lpm_cron::MAX_RUN_HISTORY)
         .map_err(cron_err_to_lpm)?;
     let selected = match args.run.as_deref() {
@@ -795,7 +1050,7 @@ pub(crate) fn cmd_logs(args: CronLogsArgs, json_output: bool) -> Result<(), LpmE
         None => runs.last(),
     };
 
-    let Some(record) = selected else {
+    if selected.is_none() && active_log_file.is_none() {
         if json_output {
             print_json(&json!({
                 "schema_version": CRON_JSON_SCHEMA_VERSION,
@@ -809,12 +1064,17 @@ pub(crate) fn cmd_logs(args: CronLogsArgs, json_output: bool) -> Result<(), LpmE
             install_ui::done_untrusted(&format!("No runs recorded yet for `{}`.", job.name));
         }
         return Ok(());
-    };
+    }
 
-    let log_content = if let Some(ref log_file) = record.log_file {
+    let chosen_log_file = active_log_file
+        .as_deref()
+        .or_else(|| selected.and_then(|r| r.log_file.as_deref()));
+
+    let log_content = if let Some(log_file) = chosen_log_file {
         let full_path = store.job_logs_dir(&job.id).join(log_file);
-        match std::fs::read_to_string(&full_path) {
-            Ok(text) => {
+        match std::fs::read(&full_path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
                 if args.lines == 0 {
                     text
                 } else {
@@ -840,32 +1100,44 @@ pub(crate) fn cmd_logs(args: CronLogsArgs, json_output: bool) -> Result<(), LpmE
             "success": true,
             "command": "cron logs",
             "job_id": job.id,
-            "run": run_record_to_json(record),
+            "run": selected.map_or(Value::Null, run_record_to_json),
             "content": log_content,
         }))?;
         return Ok(());
     }
 
-    if log_content.is_empty() {
-        install_ui::done_untrusted(&format!(
-            "Run {} ({}) produced no captured log output.",
-            record.run_id,
-            record.status.as_str()
-        ));
-    } else {
-        print!("{log_content}");
+    if log_content.is_empty() && !args.follow {
+        if let Some(record) = selected {
+            install_ui::done_untrusted(&format!(
+                "Run {} ({}) produced no captured log output.",
+                record.run_id,
+                record.status.as_str()
+            ));
+        }
+    } else if !log_content.is_empty() {
+        print!("{}", lpm_common::sanitize_terminal_multiline(&log_content));
     }
 
     if args.follow
-        && let Some(ref log_file) = record.log_file
+        && let Some(log_file) = chosen_log_file
     {
-        follow_log_file(&store.job_logs_dir(&job.id).join(log_file))?;
+        follow_log_file(
+            &store.job_logs_dir(&job.id).join(log_file),
+            &store.job_lock_path(&job.id),
+        )?;
     }
 
     Ok(())
 }
 
 pub(crate) fn cmd_next(args: CronNextArgs, json_output: bool) -> Result<(), LpmError> {
+    if args.count == 0 || args.count > MAX_NEXT_COUNT {
+        return Err(LpmError::Cron {
+            code: "cron.schedule_invalid",
+            message: format!("--count must be between 1 and {MAX_NEXT_COUNT}"),
+        });
+    }
+
     let root = LpmRoot::from_env()?;
     let store = CronStore::new(root.root());
 
@@ -879,6 +1151,9 @@ pub(crate) fn cmd_next(args: CronNextArgs, json_output: bool) -> Result<(), LpmE
                     let expr = CronExpr::parse(&job.schedule).map_err(cron_err_to_lpm)?;
                     let tz = args.tz.clone().or_else(|| job.tz.clone());
                     (expr, tz, Some(job.name.clone()))
+                }
+                Err(amb @ lpm_cron::CronError::NameAmbiguous { .. }) => {
+                    return Err(cron_err_to_lpm(amb));
                 }
                 Err(_) => return Err(cron_err_to_lpm(parse_err)),
             }
@@ -926,7 +1201,6 @@ pub(crate) fn cmd_repair(args: CronRepairArgs, json_output: bool) -> Result<(), 
     let store = CronStore::new(root.root());
     let registry = store.load_registry().map_err(cron_err_to_lpm)?;
     let local_tz = TimeZone::system();
-    let hints = compile_wake_hints(&registry.jobs, &local_tz);
     let before = inspect_os_dispatcher(root.root());
     let expected_exe = resolve_stable_exe(root.root())?;
 
@@ -953,9 +1227,14 @@ pub(crate) fn cmd_repair(args: CronRepairArgs, json_output: bool) -> Result<(), 
         return Ok(());
     }
 
-    let sync = sync_os_dispatcher(root.root(), &hints)?;
-    let now_utc = current_utc_secs();
-    let _ = store.update_registry(now_utc, |_| Ok(()));
+    let sync = with_cron_ops_lock(&store, || {
+        let fresh_reg = store.load_registry().map_err(cron_err_to_lpm)?;
+        let fresh_hints = compile_wake_hints(&fresh_reg.jobs, &local_tz);
+        let sync = sync_os_dispatcher(root.root(), &fresh_hints)?;
+        let now_utc = current_utc_secs();
+        let _ = store.update_registry(now_utc, |_| Ok(()));
+        Ok(sync)
+    })?;
 
     if json_output {
         print_json(&json!({
@@ -984,9 +1263,8 @@ pub(crate) fn cmd_repair(args: CronRepairArgs, json_output: bool) -> Result<(), 
     Ok(())
 }
 
-/// Option C Vault-secret guard: require explicit interactive TTY confirmation
-/// (refusing piped stdin and offering no `--yes` bypass) whenever an env
-/// profile pulls secrets from LPM Vault.
+/// Require explicit interactive TTY confirmation (refusing piped stdin and
+/// offering no `--yes` bypass) whenever an env profile pulls secrets from LPM Vault.
 fn confirm_vault_secret_grant(
     job_name: &str,
     env_profile: &str,
@@ -1198,7 +1476,18 @@ fn selector_scope_filter(project: Option<&Path>, global: bool) -> Option<Option<
     }
 }
 
-fn follow_log_file(path: &Path) -> Result<(), LpmError> {
+fn with_cron_ops_lock<T>(
+    store: &CronStore,
+    f: impl FnOnce() -> Result<T, LpmError>,
+) -> Result<T, LpmError> {
+    store.ensure_layout().map_err(cron_err_to_lpm)?;
+    let lock_file = lpm_cron::open_lock_file(&store.ops_lock_path()).map_err(cron_err_to_lpm)?;
+    let mut lock = fd_lock::RwLock::new(lock_file);
+    let _guard = lock.write().map_err(LpmError::Io)?;
+    f()
+}
+
+fn follow_log_file(path: &Path, lock_path: &Path) -> Result<(), LpmError> {
     use std::io::{Read, Seek, SeekFrom, Write};
 
     let mut file = match std::fs::File::open(path) {
@@ -1210,9 +1499,23 @@ fn follow_log_file(path: &Path) -> Result<(), LpmError> {
     let mut buf = [0u8; 4096];
     loop {
         match file.read(&mut buf) {
-            Ok(0) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Ok(0) => {
+                // Exit cleanly once the job's execution lock is released and EOF is reached.
+                let is_idle = !lock_path.exists()
+                    || lpm_cron::open_lock_file(lock_path)
+                        .ok()
+                        .is_some_and(|f| fd_lock::RwLock::new(f).try_write().is_ok());
+                if is_idle {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
             Ok(n) => {
-                std::io::stdout().write_all(&buf[..n]).map_err(LpmError::Io)?;
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let safe = lpm_common::sanitize_terminal_multiline(&text);
+                std::io::stdout()
+                    .write_all(safe.as_bytes())
+                    .map_err(LpmError::Io)?;
                 std::io::stdout().flush().map_err(LpmError::Io)?;
             }
             Err(error) => return Err(LpmError::Io(error)),
@@ -1307,6 +1610,11 @@ mod tests {
         assert_eq!(parse_duration_secs("45").unwrap(), 45);
         assert!(parse_duration_secs("").is_err());
         assert!(parse_duration_secs("10x").is_err());
+        assert!(parse_timeout_secs("0s").is_err());
+        assert!(parse_timeout_secs("8d").is_err());
+        assert!(parse_timeout_secs("7d").is_ok());
+        assert!(parse_jitter_secs("25h").is_err());
+        assert!(parse_jitter_secs("24h").is_ok());
     }
 
     #[test]

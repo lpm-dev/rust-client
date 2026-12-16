@@ -1,0 +1,14 @@
+---
+source: crates/lpm-cli/tests/cron_contract.rs
+expression: repaired
+---
+{
+  "schema_version": 1,
+  "success": true,
+  "command": "cron repair",
+  "dry_run": false,
+  "backend": "[backend]",
+  "dispatcher_installed": true,
+  "executable": "[exe]",
+  "warnings": []
+}

@@ -417,11 +417,20 @@ pub(super) fn argv_runs_json_only_helper(args: &[std::ffi::OsString]) -> bool {
 /// the home and what the home already holds can be cleaned up.
 pub(super) fn adds_no_secrets_to_the_lpm_home(cmd: &Commands) -> bool {
     match cmd {
-        Commands::Logout(_)
-        | Commands::Sessions(_)
-        | Commands::Cron(_)
-        | Commands::InternalCronTick(_)
-        | Commands::InternalCronRun(_) => true,
+        Commands::Logout(_) | Commands::Sessions(_) | Commands::InternalCronTick(_) => true,
+        Commands::Cron(args) => matches!(
+            args.action,
+            None
+                | Some(
+                    crate::cli::args::cron::CronAction::List(_)
+                        | crate::cli::args::cron::CronAction::Show(_)
+                        | crate::cli::args::cron::CronAction::Next(_)
+                        | crate::cli::args::cron::CronAction::Remove(_)
+                        | crate::cli::args::cron::CronAction::Pause(_)
+                        | crate::cli::args::cron::CronAction::Resume(_)
+                        | crate::cli::args::cron::CronAction::Repair(_)
+                )
+        ),
         Commands::Cert(args) => matches!(args.action.as_str(), "status" | "uninstall"),
         _ => false,
     }

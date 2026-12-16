@@ -1,0 +1,28 @@
+---
+source: crates/lpm-cli/tests/cron_contract.rs
+expression: paused
+---
+{
+  "schema_version": 1,
+  "success": true,
+  "command": "cron pause",
+  "job": {
+    "id": "[job_id]",
+    "name": "snap-job",
+    "scope": "project",
+    "project_root": "[project_root]",
+    "schedule": "0 9 * * MON-FRI",
+    "timezone": "UTC",
+    "target_kind": "exec",
+    "target_summary": "[cmd]",
+    "env_profile": null,
+    "timeout_secs": 3600,
+    "overlap": "skip",
+    "catch_up": "once",
+    "jitter_secs": 0,
+    "log_policy": "redacted",
+    "enabled": false,
+    "created_at": "[ts]",
+    "updated_at": "[ts]"
+  }
+}

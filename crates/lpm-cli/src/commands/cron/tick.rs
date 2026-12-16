@@ -51,10 +51,13 @@ where
     Some((home?, now))
 }
 
+const MAX_DISPATCHER_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Run one synchronous tick pass and return the process exit code.
 pub(crate) fn run_tick_sync(lpm_home: &Path, injected_now: Option<i64>) -> i32 {
     let now_utc = injected_now.unwrap_or_else(current_utc_secs);
     let store = lpm_cron::CronStore::new(lpm_home);
+    cap_dispatcher_logs(store.root());
 
     // Zero-JSON, zero-Tokio fast path when nothing is due yet.
     if store.try_fast_noop_tick(now_utc) {
@@ -68,6 +71,14 @@ pub(crate) fn run_tick_sync(lpm_home: &Path, injected_now: Option<i64>) -> i32 {
             return 1;
         }
     };
+
+    if decision.tz_changed
+        && let Ok(registry) = store.load_registry()
+    {
+        let local_tz = jiff::tz::TimeZone::system();
+        let hints = lpm_cron::compile_wake_hints(&registry.jobs, &local_tz);
+        let _ = super::platform::sync_os_dispatcher(lpm_home, &hints);
+    }
 
     if decision.due.is_empty() {
         return 0;
@@ -110,21 +121,14 @@ fn spawn_detached_runner(
 ) -> std::io::Result<()> {
     let build_cmd = || {
         let mut cmd = Command::new(exe);
-        cmd.args([
-            "internal-cron-run",
-            "--home",
-            &lpm_home.display().to_string(),
-            "--id",
-            job_id,
-            "--slot",
-            &slot_utc.to_string(),
-            "--trigger",
-            trigger,
-        ])
-        .env("LPM_HOME", lpm_home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        cmd.arg("internal-cron-run")
+            .arg("--home")
+            .arg(lpm_home)
+            .args(["--id", job_id, "--slot", &slot_utc.to_string(), "--trigger", trigger])
+            .env("LPM_HOME", lpm_home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         cmd
     };
 
@@ -164,6 +168,20 @@ fn spawn_detached_runner(
     {
         build_cmd().spawn()?;
         Ok(())
+    }
+}
+
+fn cap_dispatcher_logs(cron_dir: &Path) {
+    for name in ["dispatcher.out.log", "dispatcher.err.log"] {
+        let path = cron_dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() > MAX_DISPATCHER_LOG_BYTES
+        {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path);
+        }
     }
 }
 
