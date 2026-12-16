@@ -1,37 +1,41 @@
 //! Static C ABI for LPM Vault Relay (`LPMRelayCore`).
 //!
-//! Owns the bounded Tokio runtime and live `lpm-pg-broker` / `lpm-http-broker`
-//! session listeners. Contains zero Keychain access and zero `lpm-broker-core`
-//! dependency. Uses the system allocator + `Zeroizing` + explicit volatile
-//! wiping in [`lpm_relay_release`].
+//! Owns the bounded Tokio runtime, one shared `HttpBrokerServer` for concurrent
+//! HTTPS sessions, and live `lpm-pg-broker` session listeners (supporting
+//! Agent-bound socket FD passing and Unix-socket upstream FD delegation).
+//! Contains zero Keychain access and zero `lpm-broker-core` dependency. Uses
+//! the system allocator + `Zeroizing` + explicit volatile wiping in
+//! [`lpm_relay_release`].
 
 mod frame;
 
-use std::collections::{BTreeMap, VecDeque};
-use std::ffi::{CString, c_char};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::{CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::slice;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lpm_broker_protocol::{
-    BrokerError, BrokerErrorCode, MAX_BINDINGS_PER_SESSION, RelayEvent, RelayGrantResponse,
-    RelayHealthResponse, RelayLeaseRequest, RelayLeaseResponse, RelayRevokeRequest,
-    RelayRevokeResponse, SessionId, is_in_port_block,
+    BrokerError, BrokerErrorCode, MAX_BINDINGS_PER_SESSION, MAX_IDENTIFIER_LEN, RelayEvent,
+    RelayGrantResponse, RelayHealthResponse, RelayLeaseRequest, RelayLeaseResponse,
+    RelayRevokeRequest, RelayRevokeResponse, SessionId, is_in_port_block,
 };
-use lpm_env_companion::brokered::{
-    HttpBinding, MAX_BINDING_LIFETIME_SECS, MIN_BINDING_LIFETIME_SECS, PostgresqlBinding,
-};
+use lpm_env_companion::brokered::{HttpBinding, MAX_BINDING_LIFETIME_SECS, PostgresqlBinding};
 use lpm_http_broker::{
     ChainedUpstreamProxy, HttpBindingGrant, HttpBrokerConfig, HttpBrokerServer, HttpSessionSpec,
-    SessionCaMaterial,
+    SessionCaMaterial, SessionLogSnapshot,
 };
 use lpm_pg_broker::{EndCheckCircuitBreaker, EndCheckOutcome, PgBrokerSession, PgSessionConfig};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use tokio::task::{AbortHandle, JoinSet};
+use tokio::time::timeout;
 use x509_parser::prelude::FromDer as _;
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -41,7 +45,13 @@ pub const ABI_VERSION: u32 = 1;
 const MAX_JSON_INPUT_BYTES: usize = 512 * 1024;
 const MAX_FRAME_INPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FRAME_BLOBS: usize = 256;
+const MAX_PASSED_FDS: usize = 128;
 const MAX_QUEUED_EVENTS: usize = 2_048;
+const MAX_CIRCUIT_BREAKERS: usize = 512;
+const MAX_CONCURRENT_END_CHECKS: usize = 8;
+/// Shared wall-clock budget for concurrent HTTP + PG teardown so revocation
+/// completes within the 100 ms target even with many bindings or sessions.
+const CONCURRENT_REVOKE_BUDGET: Duration = Duration::from_millis(85);
 /// macOS normal Mach/POSIX thread scheduling priority; values below 31 indicate
 /// launchd / App Nap / QoS throttling (`relay_throttled = true`).
 const MACOS_NORMAL_SCHEDULING_PRIORITY: i32 = 31;
@@ -52,45 +62,122 @@ const STATUS_INVALID_INPUT: u32 = 2;
 const STATUS_SERIALIZATION: u32 = 3;
 const STATUS_REFUSED: u32 = 5;
 
-struct StartedRelaySession {
-    active: ActiveRelaySession,
-    pg_ports: BTreeMap<String, u16>,
-    http_port: Option<u16>,
+/// Optional host callback invoked when a sandboxed Relay needs a connected
+/// Unix-domain socket descriptor for a local PostgreSQL upstream.
+pub type LPMRelayUnixDialFn = Option<
+    unsafe extern "C" fn(
+        user_data: *mut c_void,
+        session_id: *const c_char,
+        binding_id: *const c_char,
+        socket_path: *const c_char,
+    ) -> i32,
+>;
+
+#[derive(Clone, Copy)]
+struct UnixDialCallback {
+    func: LPMRelayUnixDialFn,
+    user_data: usize,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct HttpServerKey {
+    local_port: u16,
+    chained_host: Option<String>,
+    chained_port: Option<u16>,
+}
+
+struct SharedHttpEntry {
+    server: Arc<HttpBrokerServer>,
+    sessions: BTreeSet<SessionId>,
+}
+
+struct ActivePgBinding {
+    binding_id: String,
+    session: Arc<PgBrokerSession>,
+    reported_dbs: BTreeSet<String>,
+    reported_privilege: bool,
 }
 
 struct ActiveRelaySession {
-    pg_sessions: Vec<(String, String, PgBrokerSession)>,
-    http_server: Option<HttpBrokerServer>,
+    pg_bindings: Vec<ActivePgBinding>,
+    http_server_key: Option<HttpServerKey>,
+    http_reported_entries: usize,
+    http_reported_hosts: BTreeSet<String>,
+    http_reported_passthroughs: usize,
+    expiry_abort: Option<AbortHandle>,
+}
+
+enum SessionSlot {
+    Starting { cancelled: Arc<AtomicBool> },
+    Active(ActiveRelaySession),
 }
 
 struct RelayState {
-    sessions: BTreeMap<SessionId, ActiveRelaySession>,
+    sessions: BTreeMap<SessionId, SessionSlot>,
+    http_servers: BTreeMap<HttpServerKey, SharedHttpEntry>,
     circuit_breakers: BTreeMap<String, Arc<Mutex<EndCheckCircuitBreaker>>>,
-    events: Arc<Mutex<VecDeque<RelayEvent>>>,
+    unix_dial: UnixDialCallback,
+    last_reported_throttled: Option<bool>,
 }
 
 impl RelayState {
     fn new() -> Self {
         Self {
             sessions: BTreeMap::new(),
+            http_servers: BTreeMap::new(),
             circuit_breakers: BTreeMap::new(),
-            events: Arc::new(Mutex::new(VecDeque::new())),
+            unix_dial: UnixDialCallback {
+                func: None,
+                user_data: 0,
+            },
+            last_reported_throttled: None,
         }
     }
 
     fn circuit_breaker_for(&mut self, group_key: &str) -> Arc<Mutex<EndCheckCircuitBreaker>> {
-        Arc::clone(
-            self.circuit_breakers
-                .entry(group_key.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(EndCheckCircuitBreaker::new()))),
-        )
+        if let Some(existing) = self.circuit_breakers.get(group_key) {
+            return Arc::clone(existing);
+        }
+        if self.circuit_breakers.len() >= MAX_CIRCUIT_BREAKERS {
+            // Prune an untripped breaker first so tripped 28P01 circuit breakers stay latched.
+            if let Some(evict_key) = self
+                .circuit_breakers
+                .iter()
+                .find(|(_, b)| !b.lock().is_tripped())
+                .map(|(k, _)| k.clone())
+            {
+                self.circuit_breakers.remove(&evict_key);
+            }
+        }
+        let breaker = Arc::new(Mutex::new(EndCheckCircuitBreaker::new()));
+        self.circuit_breakers
+            .insert(group_key.to_owned(), Arc::clone(&breaker));
+        breaker
+    }
+}
+
+struct RelayShared {
+    state: Mutex<RelayState>,
+    events: Mutex<VecDeque<RelayEvent>>,
+    in_flight_end_checks: AtomicUsize,
+    end_check_semaphore: Arc<Semaphore>,
+}
+
+impl RelayShared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(RelayState::new()),
+            events: Mutex::new(VecDeque::new()),
+            in_flight_end_checks: AtomicUsize::new(0),
+            end_check_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_END_CHECKS)),
+        }
     }
 }
 
 /// Opaque handle owning the bounded Tokio runtime and live Relay listeners.
 pub struct LPMRelayHandle {
     runtime: tokio::runtime::Runtime,
-    state: Mutex<RelayState>,
+    shared: Arc<RelayShared>,
 }
 
 /// C ABI return envelope. Caller MUST pass every returned value to
@@ -157,10 +244,45 @@ unsafe fn slice_input<'a>(ptr: *const u8, len: usize, max_len: usize) -> Option<
     Some(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
+unsafe fn slice_fds<'a>(ptr: *const i32, len: usize) -> Option<&'a [i32]> {
+    if len > MAX_PASSED_FDS {
+        return None;
+    }
+    if len == 0 {
+        return Some(&[]);
+    }
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees `ptr` is readable for `len` `i32` descriptors.
+    Some(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
 fn push_event(queue: &Mutex<VecDeque<RelayEvent>>, event: RelayEvent) {
     let mut guard = queue.lock();
     if guard.len() >= MAX_QUEUED_EVENTS {
-        guard.pop_front();
+        // Never allow telemetry chatter to evict a holding PgEndCheckAlert.
+        if let Some(pos) = guard.iter().position(|e| {
+            !matches!(
+                e,
+                RelayEvent::PgEndCheckAlert {
+                    hold_binding: true,
+                    ..
+                }
+            )
+        }) {
+            guard.remove(pos);
+        } else if matches!(
+            event,
+            RelayEvent::PgEndCheckAlert {
+                hold_binding: true,
+                ..
+            }
+        ) {
+            guard.pop_front();
+        } else {
+            return;
+        }
     }
     guard.push_back(event);
 }
@@ -190,9 +312,19 @@ fn current_scheduling_priority() -> (Option<i32>, bool) {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let _ = MACOS_NORMAL_SCHEDULING_PRIORITY;
+        // Clear thread errno before calling `getpriority` so a valid nice value
+        // of `-1` is distinguished from an error return.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
         // SAFETY: POSIX `getpriority` for the current process.
         let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
-        let _ = MACOS_NORMAL_SCHEDULING_PRIORITY;
+        #[cfg(target_os = "linux")]
+        if nice == -1 && unsafe { *libc::__errno_location() } != 0 {
+            return (None, false);
+        }
         (Some(nice), nice > 0)
     }
     #[cfg(not(unix))]
@@ -200,6 +332,84 @@ fn current_scheduling_priority() -> (Option<i32>, bool) {
         let _ = MACOS_NORMAL_SCHEDULING_PRIORITY;
         (None, false)
     }
+}
+
+/// Duplicates an Agent-passed listening socket descriptor with `FD_CLOEXEC` and
+/// wraps it as a `std::net::TcpListener` without closing the caller's fd.
+#[cfg(unix)]
+fn dup_listener_fd(raw_fd: i32) -> Result<(std::net::TcpListener, u16), String> {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    if raw_fd < 0 {
+        return Err(format!("invalid negative listener fd {raw_fd}"));
+    }
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` returns a new owned descriptor >= 0 or -1 on error.
+    let duped = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duped < 0 {
+        return Err(format!(
+            "failed to duplicate listener fd {raw_fd}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `duped` is a newly created owned descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(duped) };
+    let listener = std::net::TcpListener::from(owned);
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("passed fd {raw_fd} is not a bound TCP listener: {e}"))?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "passed fd {raw_fd} must be bound to loopback, got {}",
+            addr.ip()
+        ));
+    }
+    if !is_in_port_block(addr.port()) {
+        return Err(format!(
+            "passed fd {raw_fd} port {} is outside local broker port block",
+            addr.port()
+        ));
+    }
+    Ok((listener, addr.port()))
+}
+
+#[cfg(not(unix))]
+fn dup_listener_fd(_raw_fd: i32) -> Result<(std::net::TcpListener, u16), String> {
+    Err("socket descriptor passing is only supported on Unix platforms".to_owned())
+}
+
+#[cfg(unix)]
+fn make_unix_connector(
+    cb: UnixDialCallback,
+    session_id: String,
+    binding_id: String,
+) -> Option<lpm_pg_broker::connect::UnixUpstreamConnector> {
+    let func = cb.func?;
+    let user_data = cb.user_data;
+    Some(Arc::new(move |socket_path: &str| {
+        use std::os::fd::FromRawFd as _;
+        let c_sid = CString::new(session_id.as_str())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let c_bid = CString::new(binding_id.as_str())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let c_path = CString::new(socket_path)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        // SAFETY: Host registered `func` and `user_data` via `lpm_relay_set_unix_dial_callback`
+        // and guarantees thread safety and valid connected fd ownership on return >= 0.
+        let fd = unsafe {
+            func(
+                user_data as *mut c_void,
+                c_sid.as_ptr(),
+                c_bid.as_ptr(),
+                c_path.as_ptr(),
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::other(
+                "host unix dial callback refused or failed to open upstream socket",
+            ));
+        }
+        // SAFETY: Callback transfers ownership of a newly opened connected Unix stream fd.
+        Ok(unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) })
+    }))
 }
 
 #[unsafe(no_mangle)]
@@ -212,13 +422,14 @@ pub extern "C" fn lpm_relay_create() -> *mut LPMRelayHandle {
     let res = catch_unwind(AssertUnwindSafe(|| {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(16)
             .thread_name("lpm-relay-worker")
             .enable_all()
             .build()
             .ok()?;
         Some(Box::into_raw(Box::new(LPMRelayHandle {
             runtime,
-            state: Mutex::new(RelayState::new()),
+            shared: Arc::new(RelayShared::new()),
         })))
     }));
     match res {
@@ -238,19 +449,43 @@ pub unsafe extern "C" fn lpm_relay_destroy(handle: *mut LPMRelayHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Ownership transfers back to Rust for teardown and drop.
         let boxed = unsafe { Box::from_raw(handle) };
-        let drained = {
-            let mut st = boxed.state.lock();
-            std::mem::take(&mut st.sessions)
+        let (all_sessions, all_servers) = {
+            let mut st = boxed.shared.state.lock();
+            (
+                std::mem::take(&mut st.sessions),
+                std::mem::take(&mut st.http_servers),
+            )
         };
         boxed.runtime.block_on(async move {
-            for (_, mut sess) in drained {
-                for (_, _, mut pg) in sess.pg_sessions {
-                    let _ = pg.revoke().await;
-                }
-                if let Some(http) = sess.http_server.take() {
-                    http.shutdown().await;
+            let mut join_set = JoinSet::new();
+            for (_, slot) in all_sessions {
+                match slot {
+                    SessionSlot::Starting { cancelled } => {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                    SessionSlot::Active(mut sess) => {
+                        if let Some(abort) = sess.expiry_abort.take() {
+                            abort.abort();
+                        }
+                        for pg in sess.pg_bindings {
+                            let s = pg.session;
+                            join_set.spawn(async move {
+                                let _ = s.revoke().await;
+                            });
+                        }
+                    }
                 }
             }
+            for (_, entry) in all_servers {
+                let server = entry.server;
+                join_set.spawn(async move {
+                    server.shutdown().await;
+                });
+            }
+            let _ = timeout(CONCURRENT_REVOKE_BUDGET, async {
+                while join_set.join_next().await.is_some() {}
+            })
+            .await;
         });
         boxed.runtime.shutdown_timeout(Duration::from_millis(200));
     }));
@@ -276,8 +511,33 @@ pub unsafe extern "C" fn lpm_relay_release(result: LPMRelayResult) {
     }));
 }
 
+/// # Safety
+/// `handle` must be valid. When `callback` is non-null, `user_data` must remain
+/// valid until cleared or `lpm_relay_destroy` returns, and `callback` must be
+/// thread-safe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpm_relay_set_unix_dial_callback(
+    handle: *mut LPMRelayHandle,
+    callback: LPMRelayUnixDialFn,
+    user_data: *mut c_void,
+) -> LPMRelayResult {
+    if handle.is_null() {
+        return failure(STATUS_INVALID_INPUT, "null_handle");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Non-null handle created by `lpm_relay_create`.
+        let h = unsafe { &*handle };
+        h.shared.state.lock().unix_dial = UnixDialCallback {
+            func: callback,
+            user_data: user_data as usize,
+        };
+        ok_json(&serde_json::json!({ "abiVersion": ABI_VERSION, "ok": true }))
+    }))
+    .unwrap_or_else(|_| failure(STATUS_INTERNAL, "panic"))
+}
+
 // ---------------------------------------------------------------------------
-// Framed RelayGrant input matching `LPMAgentCore` output schema
+// Framed RelayGrant input matching `LPMAgentCore` standalone grant frame
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -293,6 +553,8 @@ struct FramedRelayPgGrantInput {
     #[serde(default)]
     initial_scram_plus_pin: bool,
     credential_group_key: String,
+    #[serde(default)]
+    listener_fd_index: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -325,6 +587,8 @@ struct FramedRelayHttpSessionInput {
     bindings: Vec<FramedRelayHttpBindingInput>,
     #[serde(default)]
     chained_proxy: Option<FramedRelayChainedProxyInput>,
+    #[serde(default)]
+    listener_fd_index: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -367,10 +631,14 @@ fn build_http_ca_material(
     bindings: &[FramedRelayHttpBindingInput],
 ) -> Result<SessionCaMaterial, String> {
     let intermediate_cert_der = decode_cert_pem_to_der(intermediate_cert_pem)?;
-    let (_, x509) = x509_parser::prelude::X509Certificate::from_der(&intermediate_cert_der)
-        .map_err(|e| format!("invalid intermediate certificate DER: {e}"))?;
-    let not_before_unix = x509.validity().not_before.timestamp();
-    let not_after_unix = x509.validity().not_after.timestamp();
+    let (not_before_unix, not_after_unix) = {
+        let (_, x509) = x509_parser::prelude::X509Certificate::from_der(&intermediate_cert_der)
+            .map_err(|e| format!("invalid intermediate certificate DER: {e}"))?;
+        (
+            x509.validity().not_before.timestamp(),
+            x509.validity().not_after.timestamp(),
+        )
+    };
 
     let mut permitted_hosts = Vec::new();
     for b in bindings {
@@ -388,22 +656,51 @@ fn build_http_ca_material(
     })
 }
 
+struct PreparedPgStart {
+    binding_id: String,
+    group_key: String,
+    config: PgSessionConfig,
+    prebound: Option<std::net::TcpListener>,
+}
+
+struct PreparedHttpStart {
+    key: HttpServerKey,
+    chained_proxy: Option<ChainedUpstreamProxy>,
+    spec: HttpSessionSpec,
+    prebound: Option<std::net::TcpListener>,
+}
+
+struct StartedGrant {
+    pg_bindings: Vec<ActivePgBinding>,
+    pg_ports: BTreeMap<String, u16>,
+    http_server_key: Option<HttpServerKey>,
+    newly_started_http_server: Option<Arc<HttpBrokerServer>>,
+    http_port: Option<u16>,
+}
+
 /// # Safety
-/// `handle` must be valid and `frame` must point to `frame_len` readable bytes
-/// formatted as an `"LPMF"` v1 frame carrying a framed Relay grant.
+/// `handle` must be valid, `frame` must point to `frame_len` readable bytes
+/// formatted as an `"LPMF"` v1 frame, and if `fds_len > 0`, `fds` must point to
+/// `fds_len` valid readable `int32_t` file descriptors.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpm_relay_apply_grant(
     handle: *mut LPMRelayHandle,
     frame: *const u8,
     frame_len: usize,
+    fds: *const i32,
+    fds_len: usize,
 ) -> LPMRelayResult {
     if handle.is_null() {
         return failure(STATUS_INVALID_INPUT, "null_handle");
     }
-    // SAFETY: Caller contract guarantees readable input slice.
+    // SAFETY: Caller contract guarantees readable slices.
     let Some(raw) = (unsafe { slice_input(frame, frame_len, MAX_FRAME_INPUT_BYTES) }) else {
         return failure(STATUS_INVALID_INPUT, "invalid_input");
     };
+    let Some(passed_fds) = (unsafe { slice_fds(fds, fds_len) }) else {
+        return failure(STATUS_INVALID_INPUT, "invalid_fds");
+    };
+
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Non-null handle created by `lpm_relay_create`.
         let h = unsafe { &*handle };
@@ -423,23 +720,55 @@ pub unsafe extern "C" fn lpm_relay_apply_grant(
         if input.pg_bindings.len() > MAX_BINDINGS_PER_SESSION {
             return failure(STATUS_INVALID_INPUT, "too_many_bindings");
         }
-        if !(MIN_BINDING_LIFETIME_SECS..=MAX_BINDING_LIFETIME_SECS).contains(&input.lifetime_secs) {
+        if input.lifetime_secs == 0 || input.lifetime_secs > MAX_BINDING_LIFETIME_SECS {
             return failure(STATUS_INVALID_INPUT, "invalid_lifetime");
         }
 
-        // Reject duplicate session IDs before binding any sockets.
-        if h.state.lock().sessions.contains_key(&input.session_id) {
-            return refused_json(&BrokerError::new(
-                BrokerErrorCode::OperationForbidden,
-                format!("session {} is already active in Relay", input.session_id),
-            ));
+        // Validate ALL inputs, blobs, uniqueness, tokens, ports, and FDs BEFORE
+        // mutating `RelayState` or reserving the session slot.
+        let mut seen_binding_ids = BTreeSet::new();
+        let mut seen_env_keys = BTreeSet::new();
+        let mut seen_pg_ports = BTreeSet::new();
+        let mut seen_fd_indices = BTreeSet::new();
+        let has_explicit_fd_indices = input
+            .pg_bindings
+            .iter()
+            .any(|pg| pg.listener_fd_index.is_some())
+            || input
+                .http_session
+                .as_ref()
+                .is_some_and(|h| h.listener_fd_index.is_some());
+        let mut fds_by_port: BTreeMap<u16, std::net::TcpListener> = BTreeMap::new();
+        if !has_explicit_fd_indices && !passed_fds.is_empty() {
+            for &raw_fd in passed_fds {
+                match dup_listener_fd(raw_fd) {
+                    Ok((listener, port)) => {
+                        if fds_by_port.insert(port, listener).is_some() {
+                            return failure(STATUS_INVALID_INPUT, "duplicate_listener_fd_port");
+                        }
+                    }
+                    Err(detail) => {
+                        return refused_json(&BrokerError::new(
+                            BrokerErrorCode::OperationForbidden,
+                            detail,
+                        ));
+                    }
+                }
+            }
         }
+        let unix_dial = h.shared.state.lock().unix_dial;
 
-        // Resolve all secret blobs up front before starting any listeners.
-        let mut pg_configs = Vec::with_capacity(input.pg_bindings.len());
+        let mut pg_starts = Vec::with_capacity(input.pg_bindings.len());
         for pg in input.pg_bindings {
-            if !is_in_port_block(pg.local_port) {
-                return failure(STATUS_INVALID_INPUT, "port_out_of_block");
+            if pg.binding_id.is_empty()
+                || pg.binding_id.len() > MAX_IDENTIFIER_LEN
+                || !seen_binding_ids.insert(pg.binding_id.clone())
+                || !seen_env_keys.insert(pg.env_key.clone())
+            {
+                return failure(STATUS_INVALID_INPUT, "duplicate_or_invalid_binding");
+            }
+            if !is_in_port_block(pg.local_port) || !seen_pg_ports.insert(pg.local_port) {
+                return failure(STATUS_INVALID_INPUT, "invalid_or_duplicate_pg_port");
             }
             let Some(pw) = get_blob(&decoded.blobs, pg.upstream_password_blob) else {
                 return failure(STATUS_INVALID_INPUT, "missing_blob");
@@ -450,21 +779,67 @@ pub unsafe extern "C" fn lpm_relay_apply_grant(
             let Ok(tok_str) = std::str::from_utf8(tok_bytes) else {
                 return failure(STATUS_INVALID_INPUT, "invalid_utf8_blob");
             };
-            let breaker = h.state.lock().circuit_breaker_for(&pg.credential_group_key);
+            if tok_str.len() < 16 {
+                return failure(STATUS_INVALID_INPUT, "invalid_pg_session_token");
+            }
+            let prebound = match pg.listener_fd_index {
+                None => fds_by_port.remove(&pg.local_port),
+                Some(idx) => {
+                    if !seen_fd_indices.insert(idx) {
+                        return failure(STATUS_INVALID_INPUT, "duplicate_listener_fd_index");
+                    }
+                    let Some(&raw_fd) = passed_fds.get(idx) else {
+                        return failure(STATUS_INVALID_INPUT, "missing_listener_fd");
+                    };
+                    match dup_listener_fd(raw_fd) {
+                        Ok((l, port)) if port == pg.local_port => Some(l),
+                        Ok((_, port)) => {
+                            return refused_json(&BrokerError::new(
+                                BrokerErrorCode::OperationForbidden,
+                                format!(
+                                    "passed fd {raw_fd} bound to port {port}, expected {}",
+                                    pg.local_port
+                                ),
+                            ));
+                        }
+                        Err(detail) => {
+                            return refused_json(&BrokerError::new(
+                                BrokerErrorCode::OperationForbidden,
+                                detail,
+                            ));
+                        }
+                    }
+                }
+            };
             let mut cfg =
                 PgSessionConfig::new(pg.env_key.clone(), pg.binding, Zeroizing::new(pw.to_vec()));
             cfg.listen_port = Some(pg.local_port);
             cfg.session_token = Some(Zeroizing::new(tok_str.to_owned()));
             cfg.max_connections = pg.max_connections.clamp(1, 256);
             cfg.initial_scram_plus_pin = pg.initial_scram_plus_pin;
-            cfg.circuit_breaker = Some(breaker);
-            pg_configs.push((pg.binding_id, pg.credential_group_key, cfg));
+            #[cfg(unix)]
+            {
+                cfg.unix_upstream_connector = make_unix_connector(
+                    unix_dial,
+                    input.session_id.as_str().to_owned(),
+                    pg.binding_id.clone(),
+                );
+            }
+            #[cfg(not(unix))]
+            let _ = unix_dial;
+            pg_starts.push(PreparedPgStart {
+                binding_id: pg.binding_id,
+                group_key: pg.credential_group_key,
+                config: cfg,
+                prebound,
+            });
         }
 
         let http_plan = match input.http_session {
             None => None,
             Some(http) => {
                 if !is_in_port_block(http.local_port)
+                    || seen_pg_ports.contains(&http.local_port)
                     || http.bindings.is_empty()
                     || http.bindings.len() > MAX_BINDINGS_PER_SESSION
                 {
@@ -476,6 +851,13 @@ pub unsafe extern "C" fn lpm_relay_apply_grant(
                 let Ok(tok_str) = std::str::from_utf8(tok_bytes) else {
                     return failure(STATUS_INVALID_INPUT, "invalid_utf8_blob");
                 };
+                if tok_str.len() != 64
+                    || !tok_str
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return failure(STATUS_INVALID_INPUT, "invalid_http_proxy_token");
+                }
                 let Some(key_bytes) = get_blob(&decoded.blobs, http.intermediate_key_der_blob)
                 else {
                     return failure(STATUS_INVALID_INPUT, "missing_blob");
@@ -496,8 +878,12 @@ pub unsafe extern "C" fn lpm_relay_apply_grant(
                 };
                 let mut grants = Vec::with_capacity(http.bindings.len());
                 for b in http.bindings {
-                    if b.binding_id.is_empty() {
-                        return failure(STATUS_INVALID_INPUT, "empty_binding_id");
+                    if b.binding_id.is_empty()
+                        || b.binding_id.len() > MAX_IDENTIFIER_LEN
+                        || !seen_binding_ids.insert(b.binding_id)
+                        || !seen_env_keys.insert(b.env_key.clone())
+                    {
+                        return failure(STATUS_INVALID_INPUT, "duplicate_or_invalid_binding");
                     }
                     let Some(sec) = get_blob(&decoded.blobs, b.real_secret_blob) else {
                         return failure(STATUS_INVALID_INPUT, "missing_blob");
@@ -509,8 +895,8 @@ pub unsafe extern "C" fn lpm_relay_apply_grant(
                         standin: Some(b.standin),
                     });
                 }
-                let chained_proxy = match http.chained_proxy {
-                    None => None,
+                let (chained_proxy, chained_host, chained_port) = match http.chained_proxy {
+                    None => (None, None, None),
                     Some(cp) => {
                         let auth = match cp.proxy_authorization_blob {
                             None => None,
@@ -524,97 +910,298 @@ pub unsafe extern "C" fn lpm_relay_apply_grant(
                                 Some(Zeroizing::new(s.to_owned()))
                             }
                         };
-                        Some(ChainedUpstreamProxy {
-                            host: cp.host,
-                            port: cp.port,
-                            proxy_authorization: auth,
-                        })
+                        let ch_host = cp.host.clone();
+                        let ch_port = cp.port;
+                        (
+                            Some(ChainedUpstreamProxy {
+                                host: cp.host,
+                                port: cp.port,
+                                proxy_authorization: auth,
+                            }),
+                            Some(ch_host),
+                            Some(ch_port),
+                        )
                     }
                 };
-                Some((
-                    http.local_port,
+                let prebound = match http.listener_fd_index {
+                    None => fds_by_port.remove(&http.local_port),
+                    Some(idx) => {
+                        if !seen_fd_indices.insert(idx) {
+                            return failure(STATUS_INVALID_INPUT, "duplicate_listener_fd_index");
+                        }
+                        let Some(&raw_fd) = passed_fds.get(idx) else {
+                            return failure(STATUS_INVALID_INPUT, "missing_listener_fd");
+                        };
+                        match dup_listener_fd(raw_fd) {
+                            Ok((l, port)) if port == http.local_port => Some(l),
+                            Ok((_, port)) => {
+                                return refused_json(&BrokerError::new(
+                                    BrokerErrorCode::OperationForbidden,
+                                    format!(
+                                        "passed fd {raw_fd} bound to port {port}, expected {}",
+                                        http.local_port
+                                    ),
+                                ));
+                            }
+                            Err(detail) => {
+                                return refused_json(&BrokerError::new(
+                                    BrokerErrorCode::OperationForbidden,
+                                    detail,
+                                ));
+                            }
+                        }
+                    }
+                };
+                Some(PreparedHttpStart {
+                    key: HttpServerKey {
+                        local_port: http.local_port,
+                        chained_host,
+                        chained_port,
+                    },
                     chained_proxy,
-                    HttpSessionSpec {
+                    spec: HttpSessionSpec {
                         session_id: input.session_id.as_str().to_owned(),
                         bindings: grants,
                         lifetime: Duration::from_secs(input.lifetime_secs),
                         proxy_token: Some(Zeroizing::new(tok_str.to_owned())),
                         ca_material: Some(ca_material),
                     },
-                ))
+                    prebound,
+                })
             }
         };
 
-        // Start PG sessions and HTTP broker server inside the Relay Tokio runtime,
-        // rolling back any already-bound listeners on error.
-        let start_result: Result<StartedRelaySession, String> = h.runtime.block_on(async move {
-            let mut pg_sessions: Vec<(String, String, PgBrokerSession)> = Vec::new();
-            let mut pg_ports = BTreeMap::new();
+        // Atomically reserve the session slot and fetch any existing shared HTTP
+        // server + circuit breakers under a single brief lock acquisition.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let existing_http_server: Option<Arc<HttpBrokerServer>>;
+        {
+            let mut st = h.shared.state.lock();
+            if st.sessions.contains_key(&input.session_id) {
+                return refused_json(&BrokerError::new(
+                    BrokerErrorCode::OperationForbidden,
+                    format!("session {} is already active in Relay", input.session_id),
+                ));
+            }
+            for pg in &mut pg_starts {
+                pg.config.circuit_breaker = Some(st.circuit_breaker_for(&pg.group_key));
+            }
+            existing_http_server = http_plan
+                .as_ref()
+                .and_then(|hp| st.http_servers.get(&hp.key).map(|e| Arc::clone(&e.server)));
+            st.sessions.insert(
+                input.session_id.clone(),
+                SessionSlot::Starting {
+                    cancelled: Arc::clone(&cancelled),
+                },
+            );
+        }
 
-            for (binding_id, group_key, cfg) in pg_configs {
-                match PgBrokerSession::start(cfg).await {
-                    Ok(sess) => {
-                        pg_ports.insert(binding_id.clone(), sess.port());
-                        pg_sessions.push((binding_id, group_key, sess));
+        // Start all PG listeners concurrently + attach to existing (or start new)
+        // shared HTTP server WITHOUT holding `h.shared.state`.
+        let sid_str = input.session_id.as_str().to_owned();
+        let start_result: Result<StartedGrant, String> = h.runtime.block_on(async move {
+            let mut pg_join = JoinSet::new();
+            for pg in pg_starts {
+                pg_join.spawn(async move {
+                    let bid = pg.binding_id;
+                    match PgBrokerSession::start_with_listener(pg.config, pg.prebound).await {
+                        Ok(sess) => Ok((bid, Arc::new(sess))),
+                        Err(err) => Err(format!("failed to start PG listener for {bid}: {err}")),
                     }
-                    Err(err) => {
-                        for (_, _, mut started) in pg_sessions {
-                            let _ = started.revoke().await;
+                });
+            }
+
+            let mut pg_bindings = Vec::new();
+            let mut pg_ports = BTreeMap::new();
+            let mut pg_err: Option<String> = None;
+            while let Some(joined) = pg_join.join_next().await {
+                match joined {
+                    Ok(Ok((bid, sess))) => {
+                        pg_ports.insert(bid.clone(), sess.port());
+                        pg_bindings.push(ActivePgBinding {
+                            binding_id: bid,
+                            session: sess,
+                            reported_dbs: BTreeSet::new(),
+                            reported_privilege: false,
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        if pg_err.is_none() {
+                            pg_err = Some(e);
                         }
-                        return Err(format!(
-                            "failed to start PG listener for {binding_id}: {err}"
-                        ));
+                    }
+                    Err(e) => {
+                        if pg_err.is_none() {
+                            pg_err = Some(format!("PG listener startup task failed: {e}"));
+                        }
                     }
                 }
             }
-
-            let (http_server, http_port) = if let Some((port, chained_proxy, spec)) = http_plan {
-                let cfg = HttpBrokerConfig {
-                    bind_port: Some(port),
-                    chained_proxy,
-                    ..HttpBrokerConfig::default()
-                };
-                match HttpBrokerServer::start(cfg).await {
-                    Ok(server) => match server.add_session_async(spec).await {
-                        Ok(_info) => {
-                            let bound = server.listen_addr().port();
-                            (Some(server), Some(bound))
-                        }
-                        Err(err) => {
-                            server.shutdown().await;
-                            for (_, _, mut started) in pg_sessions {
-                                let _ = started.revoke().await;
-                            }
-                            return Err(format!("failed to register HTTP session: {err}"));
-                        }
-                    },
-                    Err(err) => {
-                        for (_, _, mut started) in pg_sessions {
-                            let _ = started.revoke().await;
-                        }
-                        return Err(format!("failed to start HTTP proxy listener: {err}"));
-                    }
+            if let Some(err) = pg_err {
+                let mut roll = JoinSet::new();
+                for pg in pg_bindings {
+                    roll.spawn(async move {
+                        let _ = pg.session.revoke().await;
+                    });
                 }
-            } else {
-                (None, None)
-            };
+                while roll.join_next().await.is_some() {}
+                return Err(err);
+            }
 
-            Ok(StartedRelaySession {
-                active: ActiveRelaySession {
-                    pg_sessions,
-                    http_server,
-                },
+            let (http_server_key, newly_started_http_server, http_port) =
+                if let Some(hp) = http_plan {
+                    if let Some(shared_server) = existing_http_server {
+                        match shared_server.add_session_async(hp.spec).await {
+                            Ok(_info) => {
+                                let port = shared_server.listen_addr().port();
+                                (Some(hp.key), None, Some(port))
+                            }
+                            Err(err) => {
+                                for pg in pg_bindings {
+                                    let _ = pg.session.revoke().await;
+                                }
+                                return Err(format!("failed to register HTTP session: {err}"));
+                            }
+                        }
+                    } else {
+                        let cfg = HttpBrokerConfig {
+                            bind_port: Some(hp.key.local_port),
+                            chained_proxy: hp.chained_proxy,
+                            ..HttpBrokerConfig::default()
+                        };
+                        match HttpBrokerServer::start_with_listener(cfg, hp.prebound).await {
+                            Ok(server) => match server.add_session_async(hp.spec).await {
+                                Ok(_info) => {
+                                    let port = server.listen_addr().port();
+                                    (Some(hp.key), Some(Arc::new(server)), Some(port))
+                                }
+                                Err(err) => {
+                                    server.shutdown().await;
+                                    for pg in pg_bindings {
+                                        let _ = pg.session.revoke().await;
+                                    }
+                                    return Err(format!("failed to register HTTP session: {err}"));
+                                }
+                            },
+                            Err(err) => {
+                                for pg in pg_bindings {
+                                    let _ = pg.session.revoke().await;
+                                }
+                                return Err(format!("failed to start HTTP proxy listener: {err}"));
+                            }
+                        }
+                    }
+                } else {
+                    (None, None, None)
+                };
+
+            Ok(StartedGrant {
+                pg_bindings,
                 pg_ports,
+                http_server_key,
+                newly_started_http_server,
                 http_port,
             })
         });
 
         match start_result {
             Ok(started) => {
-                h.state
-                    .lock()
-                    .sessions
-                    .insert(input.session_id, started.active);
+                // Commit under lock, checking whether a concurrent revoke
+                // cancelled this grant while it was starting.
+                let was_cancelled = cancelled.load(Ordering::Acquire);
+                let mut server_to_rollback: Option<Arc<HttpBrokerServer>> = None;
+                let mut existing_server_to_detach: Option<Arc<HttpBrokerServer>> = None;
+                let pg_to_rollback: Option<Vec<ActivePgBinding>> = {
+                    let mut st = h.shared.state.lock();
+                    let http_key_collision = started.newly_started_http_server.is_some()
+                        && started
+                            .http_server_key
+                            .as_ref()
+                            .is_some_and(|k| st.http_servers.contains_key(k));
+                    if was_cancelled
+                        || http_key_collision
+                        || !matches!(
+                            st.sessions.get(&input.session_id),
+                            Some(SessionSlot::Starting { .. })
+                        )
+                    {
+                        st.sessions.remove(&input.session_id);
+                        if let Some(new_srv) = started.newly_started_http_server {
+                            server_to_rollback = Some(new_srv);
+                        } else if let Some(ref key) = started.http_server_key {
+                            existing_server_to_detach =
+                                st.http_servers.get(key).map(|e| Arc::clone(&e.server));
+                        }
+                        Some(started.pg_bindings)
+                    } else {
+                        if let Some(ref key) = started.http_server_key {
+                            if let Some(new_srv) = started.newly_started_http_server {
+                                let mut set = BTreeSet::new();
+                                set.insert(input.session_id.clone());
+                                st.http_servers.insert(
+                                    key.clone(),
+                                    SharedHttpEntry {
+                                        server: new_srv,
+                                        sessions: set,
+                                    },
+                                );
+                            } else if let Some(entry) = st.http_servers.get_mut(key) {
+                                entry.sessions.insert(input.session_id.clone());
+                            }
+                        }
+
+                        // Spawn hard-lifetime backstop timer so PG & HTTP
+                        // sessions expire in Relay even if Agent crashes.
+                        let timer_shared = Arc::clone(&h.shared);
+                        let timer_sid = input.session_id.clone();
+                        let lifetime = Duration::from_secs(input.lifetime_secs);
+                        let timer_handle = h.runtime.spawn(async move {
+                            tokio::time::sleep(lifetime).await;
+                            revoke_session_async(timer_shared, timer_sid, true).await;
+                        });
+
+                        st.sessions.insert(
+                            input.session_id.clone(),
+                            SessionSlot::Active(ActiveRelaySession {
+                                pg_bindings: started.pg_bindings,
+                                http_server_key: started.http_server_key,
+                                http_reported_entries: 0,
+                                http_reported_hosts: BTreeSet::new(),
+                                http_reported_passthroughs: 0,
+                                expiry_abort: Some(timer_handle.abort_handle()),
+                            }),
+                        );
+                        None
+                    }
+                };
+
+                if let Some(pg_to_revoke) = pg_to_rollback {
+                    h.runtime.block_on(async move {
+                        let mut join = JoinSet::new();
+                        for pg in pg_to_revoke {
+                            join.spawn(async move {
+                                let _ = pg.session.revoke().await;
+                            });
+                        }
+                        if let Some(srv) = server_to_rollback {
+                            join.spawn(async move {
+                                srv.shutdown().await;
+                            });
+                        } else if let Some(srv) = existing_server_to_detach {
+                            let sid = sid_str;
+                            join.spawn(async move {
+                                let _ = srv.revoke_session(&sid).await;
+                            });
+                        }
+                        let _ = timeout(CONCURRENT_REVOKE_BUDGET, async {
+                            while join.join_next().await.is_some() {}
+                        })
+                        .await;
+                    });
+                    return refused_json(&BrokerError::default_for(BrokerErrorCode::SessionEnded));
+                }
+
                 let (scheduling_priority, relay_throttled) = current_scheduling_priority();
                 ok_json(&RelayGrantResponse {
                     ok: true,
@@ -626,11 +1213,159 @@ pub unsafe extern "C" fn lpm_relay_apply_grant(
                 })
             }
             Err(detail) => {
+                h.shared.state.lock().sessions.remove(&input.session_id);
                 refused_json(&BrokerError::new(BrokerErrorCode::RelayUnavailable, detail))
             }
         }
     }))
     .unwrap_or_else(|_| failure(STATUS_INTERNAL, "panic"))
+}
+
+struct DetachedSession {
+    pg_bindings: Vec<ActivePgBinding>,
+    http_server: Option<Arc<HttpBrokerServer>>,
+    shutdown_http_server: bool,
+    http_reported_entries: usize,
+    http_reported_hosts: BTreeSet<String>,
+    http_reported_passthroughs: usize,
+}
+
+fn detach_session(shared: &RelayShared, session_id: &SessionId) -> Option<DetachedSession> {
+    let mut st = shared.state.lock();
+    let slot = st.sessions.remove(session_id)?;
+    match slot {
+        SessionSlot::Starting { cancelled } => {
+            cancelled.store(true, Ordering::Release);
+            None
+        }
+        SessionSlot::Active(mut sess) => {
+            if let Some(abort) = sess.expiry_abort.take() {
+                abort.abort();
+            }
+            let (http_server, shutdown_http_server) = match sess.http_server_key {
+                None => (None, false),
+                Some(ref key) => {
+                    if let Some(entry) = st.http_servers.get_mut(key) {
+                        entry.sessions.remove(session_id);
+                        let last = entry.sessions.is_empty();
+                        let srv = Arc::clone(&entry.server);
+                        if last {
+                            st.http_servers.remove(key);
+                        }
+                        (Some(srv), last)
+                    } else {
+                        (None, false)
+                    }
+                }
+            };
+            Some(DetachedSession {
+                pg_bindings: sess.pg_bindings,
+                http_server,
+                shutdown_http_server,
+                http_reported_entries: sess.http_reported_entries,
+                http_reported_hosts: sess.http_reported_hosts,
+                http_reported_passthroughs: sess.http_reported_passthroughs,
+            })
+        }
+    }
+}
+
+async fn revoke_session_async(
+    shared: Arc<RelayShared>,
+    session_id: SessionId,
+    run_end_checks: bool,
+) -> (bool, u64) {
+    let started = Instant::now();
+    let Some(detached) = detach_session(&shared, &session_id) else {
+        return (false, 0);
+    };
+
+    // Fan out HTTP session revocation and ALL PG binding revocations
+    // CONCURRENTLY under one shared <= 85 ms budget.
+    let mut join_set = JoinSet::new();
+    let mut http_snapshot: Option<SessionLogSnapshot> = None;
+
+    let http_fut_handle = detached.http_server.map(|srv| {
+        let sid = session_id.as_str().to_owned();
+        let shutdown = detached.shutdown_http_server;
+        tokio::spawn(async move {
+            let snap = srv.revoke_session(&sid).await;
+            if shutdown {
+                srv.shutdown().await;
+            }
+            snap
+        })
+    });
+
+    let pg_for_checks: Vec<(String, Arc<PgBrokerSession>)> = detached
+        .pg_bindings
+        .iter()
+        .map(|pg| (pg.binding_id.clone(), Arc::clone(&pg.session)))
+        .collect();
+
+    for pg in detached.pg_bindings {
+        // Flush any final PG touched databases / privilege warnings before teardown.
+        emit_pg_live_telemetry(
+            &shared.events,
+            &session_id,
+            &pg.binding_id,
+            &pg.session,
+            &mut pg.reported_dbs.clone(),
+            &mut { pg.reported_privilege },
+        );
+        let s = pg.session;
+        join_set.spawn(async move {
+            let _ = s.revoke().await;
+        });
+    }
+
+    let _ = timeout(CONCURRENT_REVOKE_BUDGET, async {
+        while join_set.join_next().await.is_some() {}
+        if let Some(handle) = http_fut_handle
+            && let Ok(snap) = handle.await
+        {
+            http_snapshot = snap;
+        }
+    })
+    .await;
+
+    if let Some(snap) = http_snapshot {
+        let mut reported_entries = detached.http_reported_entries;
+        let mut reported_hosts = detached.http_reported_hosts;
+        let mut reported_passthroughs = detached.http_reported_passthroughs;
+        emit_http_snapshot_events(
+            &shared.events,
+            &session_id,
+            &snap,
+            &mut reported_entries,
+            &mut reported_hosts,
+            &mut reported_passthroughs,
+        );
+    }
+
+    let drain_ms = started.elapsed().as_millis() as u64;
+
+    if run_end_checks && !pg_for_checks.is_empty() {
+        for (binding_id, pg) in pg_for_checks {
+            let shared_bg = Arc::clone(&shared);
+            let sid_bg = session_id.clone();
+            shared_bg
+                .in_flight_end_checks
+                .fetch_add(1, Ordering::AcqRel);
+            tokio::spawn(async move {
+                let _permit = shared_bg.end_check_semaphore.acquire().await;
+                let outcomes = pg.run_end_check().await;
+                for (db, outcome) in outcomes {
+                    emit_end_check_events(&shared_bg.events, &sid_bg, &binding_id, &db, outcome);
+                }
+                shared_bg
+                    .in_flight_end_checks
+                    .fetch_sub(1, Ordering::AcqRel);
+            });
+        }
+    }
+
+    (true, drain_ms)
 }
 
 /// # Safety
@@ -654,67 +1389,118 @@ pub unsafe extern "C" fn lpm_relay_revoke_session(
         let Ok(req) = serde_json::from_slice::<RelayRevokeRequest>(raw) else {
             return failure(STATUS_INVALID_INPUT, "invalid_json");
         };
-        let started = Instant::now();
-        let (removed, events_queue) = {
-            let mut st = h.state.lock();
-            (st.sessions.remove(&req.session_id), Arc::clone(&st.events))
-        };
-        let Some(mut sess) = removed else {
-            return ok_json(&RelayRevokeResponse {
-                ok: true,
-                existed: false,
-                drain_ms: 0,
-                error: None,
-            });
-        };
-
-        let sid = req.session_id.clone();
-        let run_end_checks = req.run_end_checks;
-        let pg_sessions = std::mem::take(&mut sess.pg_sessions);
-        let http_server = sess.http_server.take();
-
-        let revoked_pgs = h.runtime.block_on(async move {
-            if let Some(http) = http_server {
-                let _ = http.revoke_session(sid.as_str()).await;
-                http.shutdown().await;
-            }
-            let mut after = Vec::with_capacity(pg_sessions.len());
-            for (bid, group, mut pg) in pg_sessions {
-                let _ = pg.revoke().await;
-                after.push((bid, group, pg));
-            }
-            after
-        });
-        let drain_ms = started.elapsed().as_millis() as u64;
-
-        // Run PG end-checks asynchronously off the revoke/CLI exit path and
-        // push any security alerts into the Relay event queue.
-        if run_end_checks && !revoked_pgs.is_empty() {
-            let sid_for_checks = req.session_id;
-            h.runtime.spawn(async move {
-                for (binding_id, _group, pg) in revoked_pgs {
-                    let outcomes = pg.run_end_check().await;
-                    for (db, outcome) in outcomes {
-                        emit_end_check_events(
-                            &events_queue,
-                            &sid_for_checks,
-                            &binding_id,
-                            &db,
-                            outcome,
-                        );
-                    }
-                }
-            });
-        }
-
+        let shared = Arc::clone(&h.shared);
+        let (existed, drain_ms) = h.runtime.block_on(revoke_session_async(
+            shared,
+            req.session_id,
+            req.run_end_checks,
+        ));
         ok_json(&RelayRevokeResponse {
             ok: true,
-            existed: true,
+            existed,
             drain_ms,
             error: None,
         })
     }))
     .unwrap_or_else(|_| failure(STATUS_INTERNAL, "panic"))
+}
+
+fn emit_http_snapshot_events(
+    queue: &Mutex<VecDeque<RelayEvent>>,
+    session_id: &SessionId,
+    snap: &SessionLogSnapshot,
+    reported_entries: &mut usize,
+    reported_hosts: &mut BTreeSet<String>,
+    reported_passthroughs: &mut usize,
+) {
+    if snap.entries.len() > *reported_entries {
+        for entry in &snap.entries[*reported_entries..] {
+            let status_class = entry
+                .status_class
+                .as_deref()
+                .and_then(|s| s.trim_end_matches('x').parse::<u16>().ok())
+                .map(|d| d * 100);
+            push_event(
+                queue,
+                RelayEvent::HttpRequest {
+                    timestamp_ms: entry.timestamp_unix_ms,
+                    session_id: session_id.clone(),
+                    binding_key: entry.binding_key.clone(),
+                    host: entry.host.clone(),
+                    method: entry.method.clone(),
+                    path_prefix: entry.path_prefix.clone(),
+                    status_class,
+                    bytes: entry.bytes,
+                    duration_ms: entry.duration_ms,
+                    outcome: format!("{:?}", entry.outcome).to_ascii_lowercase(),
+                },
+            );
+        }
+        *reported_entries = snap.entries.len();
+    }
+    for host in snap.observed_hosts.keys() {
+        if reported_hosts.insert(host.clone()) {
+            push_event(
+                queue,
+                RelayEvent::ObservedConnectHost {
+                    session_id: session_id.clone(),
+                    host: host.clone(),
+                },
+            );
+        }
+    }
+    if snap.passthrough_failures.len() > *reported_passthroughs {
+        for ev in &snap.passthrough_failures[*reported_passthroughs..] {
+            push_event(
+                queue,
+                RelayEvent::PassthroughFallback {
+                    timestamp_ms: now_unix_ms(),
+                    session_id: session_id.clone(),
+                    host: ev.host.clone(),
+                    binding_key: ev.affected_keys.first().cloned(),
+                    client_hint: Some(ev.reason.clone()),
+                },
+            );
+        }
+        *reported_passthroughs = snap.passthrough_failures.len();
+    }
+}
+
+fn emit_pg_live_telemetry(
+    queue: &Mutex<VecDeque<RelayEvent>>,
+    session_id: &SessionId,
+    binding_id: &str,
+    pg: &PgBrokerSession,
+    reported_dbs: &mut BTreeSet<String>,
+    reported_privilege: &mut bool,
+) {
+    let ts = now_unix_ms();
+    for db in pg.touched_databases() {
+        if reported_dbs.insert(db.clone()) {
+            push_event(
+                queue,
+                RelayEvent::PgDatabaseTouched {
+                    timestamp_ms: ts,
+                    session_id: session_id.clone(),
+                    binding_id: binding_id.to_owned(),
+                    database: db,
+                },
+            );
+        }
+    }
+    if !*reported_privilege && let Some(report) = pg.privilege_report() {
+        *reported_privilege = true;
+        if !report.warnings.is_empty() {
+            push_event(
+                queue,
+                RelayEvent::PgPrivilegeReport {
+                    session_id: session_id.clone(),
+                    binding_id: binding_id.to_owned(),
+                    warnings: report.warnings,
+                },
+            );
+        }
+    }
 }
 
 fn emit_end_check_events(
@@ -800,21 +1586,44 @@ pub unsafe extern "C" fn lpm_relay_revoke_all(handle: *mut LPMRelayHandle) -> LP
         // SAFETY: Non-null handle created by `lpm_relay_create`.
         let h = unsafe { &*handle };
         let started = Instant::now();
-        let all = {
-            let mut st = h.state.lock();
-            std::mem::take(&mut st.sessions)
+        let (all_sessions, all_servers) = {
+            let mut st = h.shared.state.lock();
+            (
+                std::mem::take(&mut st.sessions),
+                std::mem::take(&mut st.http_servers),
+            )
         };
-        let revoked_count = all.len() as u32;
+        let revoked_count = all_sessions.len() as u32;
         h.runtime.block_on(async move {
-            for (sid, mut sess) in all {
-                if let Some(http) = sess.http_server.take() {
-                    let _ = http.revoke_session(sid.as_str()).await;
-                    http.shutdown().await;
-                }
-                for (_, _, mut pg) in sess.pg_sessions {
-                    let _ = pg.revoke().await;
+            let mut join_set = JoinSet::new();
+            for (_, slot) in all_sessions {
+                match slot {
+                    SessionSlot::Starting { cancelled } => {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                    SessionSlot::Active(mut sess) => {
+                        if let Some(abort) = sess.expiry_abort.take() {
+                            abort.abort();
+                        }
+                        for pg in sess.pg_bindings {
+                            let s = pg.session;
+                            join_set.spawn(async move {
+                                let _ = s.revoke().await;
+                            });
+                        }
+                    }
                 }
             }
+            for (_, entry) in all_servers {
+                let srv = entry.server;
+                join_set.spawn(async move {
+                    srv.shutdown().await;
+                });
+            }
+            let _ = timeout(CONCURRENT_REVOKE_BUDGET, async {
+                while join_set.join_next().await.is_some() {}
+            })
+            .await;
         });
         let drain_ms = started.elapsed().as_millis() as u64;
         ok_json(&serde_json::json!({
@@ -853,20 +1662,36 @@ pub unsafe extern "C" fn lpm_relay_cancel_queries(
         let Ok(input) = serde_json::from_slice::<CancelQueriesInput>(raw) else {
             return failure(STATUS_INVALID_INPUT, "invalid_json");
         };
-        let cancelled: u32 = {
-            let guard = h.state.lock();
-            let Some(sess) = guard.sessions.get(&input.session_id) else {
-                return ok_json(&serde_json::json!({
-                    "abiVersion": ABI_VERSION,
-                    "ok": true,
-                    "cancelledConnections": 0,
-                }));
-            };
-            h.runtime.block_on(async {
-                let mut total = 0u32;
-                for (_, _, pg) in &sess.pg_sessions {
-                    total = total.saturating_add(pg.cancel_active_queries().await as u32);
+        // Snapshot Arc<PgBrokerSession> handles under the lock and DROP the
+        // lock BEFORE awaiting any network cancel I/O.
+        let pg_handles: Vec<Arc<PgBrokerSession>> = {
+            let guard = h.shared.state.lock();
+            match guard.sessions.get(&input.session_id) {
+                Some(SessionSlot::Active(sess)) => sess
+                    .pg_bindings
+                    .iter()
+                    .map(|b| Arc::clone(&b.session))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        let cancelled: u32 = if pg_handles.is_empty() {
+            0
+        } else {
+            h.runtime.block_on(async move {
+                let mut join_set = JoinSet::new();
+                for pg in pg_handles {
+                    join_set.spawn(async move { pg.cancel_active_queries().await as u32 });
                 }
+                let mut total = 0u32;
+                let _ = timeout(CONCURRENT_REVOKE_BUDGET, async {
+                    while let Some(res) = join_set.join_next().await {
+                        if let Ok(n) = res {
+                            total = total.saturating_add(n);
+                        }
+                    }
+                })
+                .await;
                 total
             })
         };
@@ -889,18 +1714,22 @@ pub unsafe extern "C" fn lpm_relay_health(handle: *mut LPMRelayHandle) -> LPMRel
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Non-null handle created by `lpm_relay_create`.
         let h = unsafe { &*handle };
-        let guard = h.state.lock();
-        let active_sessions = guard.sessions.len() as u32;
-        let pg_sessions = guard
-            .sessions
-            .values()
-            .map(|s| s.pg_sessions.len() as u32)
-            .sum();
-        let http_sessions = guard
-            .sessions
-            .values()
-            .filter(|s| s.http_server.is_some())
-            .count() as u32;
+        let (active_sessions, pg_sessions, http_sessions) = {
+            let guard = h.shared.state.lock();
+            let mut active = 0u32;
+            let mut pg = 0u32;
+            let mut http = 0u32;
+            for slot in guard.sessions.values() {
+                if let SessionSlot::Active(s) = slot {
+                    active += 1;
+                    pg += s.pg_bindings.len() as u32;
+                    if s.http_server_key.is_some() {
+                        http += 1;
+                    }
+                }
+            }
+            (active, pg, http)
+        };
         let (scheduling_priority, relay_throttled) = current_scheduling_priority();
         ok_json(&RelayHealthResponse {
             active_sessions,
@@ -926,11 +1755,64 @@ pub unsafe extern "C" fn lpm_relay_poll_events(
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Non-null handle created by `lpm_relay_create`.
         let h = unsafe { &*handle };
+        let (scheduling_priority, relay_throttled) = current_scheduling_priority();
+
+        // Collect incremental PG & HTTP telemetry from active sessions.
+        {
+            let mut st = h.shared.state.lock();
+            if let Some(prio) = scheduling_priority
+                && st.last_reported_throttled != Some(relay_throttled)
+            {
+                st.last_reported_throttled = Some(relay_throttled);
+                push_event(
+                    &h.shared.events,
+                    RelayEvent::HealthSample {
+                        scheduling_priority: prio,
+                        relay_throttled,
+                    },
+                );
+            }
+            let http_servers_ref: BTreeMap<HttpServerKey, Arc<HttpBrokerServer>> = st
+                .http_servers
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(&v.server)))
+                .collect();
+            for (sid, slot) in &mut st.sessions {
+                let SessionSlot::Active(sess) = slot else {
+                    continue;
+                };
+                for pg in &mut sess.pg_bindings {
+                    emit_pg_live_telemetry(
+                        &h.shared.events,
+                        sid,
+                        &pg.binding_id,
+                        &pg.session,
+                        &mut pg.reported_dbs,
+                        &mut pg.reported_privilege,
+                    );
+                }
+                if let Some(ref key) = sess.http_server_key
+                    && let Some(srv) = http_servers_ref.get(key)
+                    && let Some(snap) = srv.session_log(sid.as_str())
+                {
+                    emit_http_snapshot_events(
+                        &h.shared.events,
+                        sid,
+                        &snap,
+                        &mut sess.http_reported_entries,
+                        &mut sess.http_reported_hosts,
+                        &mut sess.http_reported_passthroughs,
+                    );
+                }
+            }
+        }
+
         let cap = (max_events as usize).min(MAX_QUEUED_EVENTS);
-        let events_arc = Arc::clone(&h.state.lock().events);
-        let mut q = events_arc.lock();
-        let count = cap.min(q.len());
-        let events: Vec<RelayEvent> = q.drain(..count).collect();
+        let events: Vec<RelayEvent> = {
+            let mut q = h.shared.events.lock();
+            let count = cap.min(q.len());
+            q.drain(..count).collect()
+        };
         ok_json(&serde_json::json!({
             "abiVersion": ABI_VERSION,
             "events": events,
@@ -960,10 +1842,11 @@ pub unsafe extern "C" fn lpm_relay_check_drained(
         let Ok(req) = serde_json::from_slice::<RelayLeaseRequest>(raw) else {
             return failure(STATUS_INVALID_INPUT, "invalid_json");
         };
-        let active_sessions = h.state.lock().sessions.len() as u32;
+        let active_sessions = h.shared.state.lock().sessions.len() as u32;
+        let in_flight_checks = h.shared.in_flight_end_checks.load(Ordering::Acquire);
         ok_json(&RelayLeaseResponse {
             lease_id: req.lease_id,
-            drained: active_sessions == 0,
+            drained: active_sessions == 0 && in_flight_checks == 0,
             active_sessions,
         })
     }))
@@ -974,7 +1857,9 @@ pub unsafe extern "C" fn lpm_relay_check_drained(
 mod tests {
     use super::*;
     use lpm_broker_core::BrokerCore;
-    use lpm_broker_core::sessions::{ResolvedHttpBinding, SessionOpenMetadata};
+    use lpm_broker_core::sessions::{
+        ResolvedHttpBinding, SessionApprovalMode, SessionOpenMetadata,
+    };
     use lpm_broker_protocol::{HomeScope, OpenSessionRequest, RequestMode};
     use lpm_env_companion::brokered::{
         HttpPathPolicy, HttpPlaceholderKind, HttpPlacement, HttpUpstreamTrust, PlaceholderCharset,
@@ -995,13 +1880,46 @@ mod tests {
         out
     }
 
+    fn make_http_binding(id: &str, env_key: &str, host: &str) -> ResolvedHttpBinding {
+        ResolvedHttpBinding {
+            binding_id: id.to_owned(),
+            env_key: env_key.to_owned(),
+            binding: HttpBinding {
+                hosts: vec![host.to_owned()],
+                placements: vec![HttpPlacement::AuthorizationBearer {}],
+                path_policy: HttpPathPolicy::DenyList { denied: vec![] },
+                preset_id: None,
+                placeholder: HttpPlaceholderKind::Prefixed {
+                    prefix: "tok_".to_owned(),
+                    charset: PlaceholderCharset::Alphanumeric,
+                    length: 32,
+                },
+                upstream_trust: HttpUpstreamTrust::BundledRoots {},
+                redact_response_fields: vec![],
+                is_admin_class: false,
+            },
+            real_secret: Zeroizing::new(b"real-upstream-test-secret-0123456789".to_vec()),
+            lifetime_secs: None,
+        }
+    }
+
     #[test]
-    fn pure_rust_agent_session_ca_material_activates_real_http_broker_in_relay_and_revokes_within_100ms()
-     {
+    fn shared_http_listener_accepts_prebound_fd_serves_multiple_sessions_and_revokes_within_100ms()
+    {
         assert_eq!(lpm_relay_abi_version(), ABI_VERSION);
         let now_ms = now_unix_ms();
 
-        // 1. Generate a real session + two-level pure-Rust P-256 CA in lpm-broker-core.
+        // Bind a real loopback listener inside 23552..=23615 (simulating Agent xpc_fd_create).
+        let (prebound_listener, free_http_port) = (lpm_broker_protocol::PORT_BLOCK_START
+            ..=lpm_broker_protocol::PORT_BLOCK_END)
+            .rev()
+            .find_map(|p| {
+                std::net::TcpListener::bind(("127.0.0.1", p))
+                    .ok()
+                    .map(|l| (l, p))
+            })
+            .expect("free port in broker block");
+
         let mut core = BrokerCore::new();
         let req = OpenSessionRequest {
             home: HomeScope {
@@ -1023,123 +1941,174 @@ mod tests {
             app_label: "Terminal".to_owned(),
             agent_qualifier: None,
             window_id: None,
+            approval_mode: SessionApprovalMode::ApprovalOff,
             bindings_generation: 1,
             sensitive_environments: Default::default(),
             preload_enabled: true,
         };
-        let http_binding = ResolvedHttpBinding {
-            binding_id: "openai-1".to_owned(),
-            env_key: "OPENAI_API_KEY".to_owned(),
-            binding: HttpBinding {
-                hosts: vec!["api.openai.com".to_owned()],
-                placements: vec![HttpPlacement::AuthorizationBearer {}],
-                path_policy: HttpPathPolicy::DenyList { denied: vec![] },
-                preset_id: Some("openai".to_owned()),
-                placeholder: HttpPlaceholderKind::Prefixed {
-                    prefix: "tok_".to_owned(),
-                    charset: PlaceholderCharset::Alphanumeric,
-                    length: 32,
-                },
-                upstream_trust: HttpUpstreamTrust::BundledRoots {},
-                redact_response_fields: vec![],
-                is_admin_class: false,
-            },
-            real_secret: Zeroizing::new(b"real-openai-test-secret-0123456789".to_vec()),
-            lifetime_secs: None,
-        };
-        let prepared = core
-            .sessions
-            .open_session(&req, &meta, &[], &[http_binding], None, now_ms)
-            .expect("Agent core open_session");
-        let grant = prepared.relay_grant;
-        let http = grant.http_session.as_ref().unwrap();
-
-        // Pick a free port inside the frozen block from the top down so earlier
-        // test suites in the same workspace run cannot leave port 23552 in TIME_WAIT.
-        let free_http_port = (lpm_broker_protocol::PORT_BLOCK_START
-            ..=lpm_broker_protocol::PORT_BLOCK_END)
-            .rev()
-            .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
-            .expect("at least one free port in 23552..=23615");
-
-        // 2. Pack into LPMF v1 frame and hand across the C ABI into LPMRelayCore.
-        let frame_header = serde_json::json!({
-            "sessionId": grant.session_id,
-            "vaultId": grant.vault_id,
-            "environment": grant.environment,
-            "lifetimeSecs": grant.lifetime_secs,
-            "pgBindings": [],
-            "httpSession": {
-                "localPort": free_http_port,
-                "proxyTokenBlob": 1,
-                "rootCertPem": http.ca_material.root_cert_pem,
-                "intermediateCertPem": http.ca_material.intermediate_cert_pem,
-                "intermediateKeyDerBlob": 2,
-                "bindings": [{
-                    "bindingId": http.bindings[0].binding_id,
-                    "envKey": http.bindings[0].env_key,
-                    "binding": http.bindings[0].binding,
-                    "realSecretBlob": 3,
-                    "standin": http.bindings[0].standin
-                }]
-            }
-        });
-        let frame_bytes = encode_test_lpmf(
-            &frame_header,
-            &[
-                http.proxy_token.as_bytes(),
-                http.ca_material.intermediate_key_der.as_slice(),
-                http.bindings[0].real_secret.as_slice(),
-            ],
+        let p1 = core
+            .open_session(
+                &req,
+                &meta,
+                &[],
+                &[make_http_binding(
+                    "openai-1",
+                    "OPENAI_API_KEY",
+                    "api.openai.com",
+                )],
+                None,
+                now_ms,
+            )
+            .expect("session 1");
+        let p2 = core
+            .open_session(
+                &req,
+                &meta,
+                &[],
+                &[make_http_binding(
+                    "stripe-1",
+                    "STRIPE_API_KEY",
+                    "api.stripe.com",
+                )],
+                None,
+                now_ms + 100,
+            )
+            .expect("session 2");
+        // Both sessions share ONE HTTP port in BrokerCore.
+        assert_eq!(
+            p1.opened.http_proxy.as_ref().unwrap().local_port,
+            p2.opened.http_proxy.as_ref().unwrap().local_port
         );
 
         let relay = lpm_relay_create();
         assert!(!relay.is_null());
 
-        // SAFETY: `relay` and `frame_bytes` are valid.
-        let grant_res =
-            unsafe { lpm_relay_apply_grant(relay, frame_bytes.as_ptr(), frame_bytes.len()) };
-        let grant_slice = unsafe { slice::from_raw_parts(grant_res.data, grant_res.data_len) };
-        let grant_body = String::from_utf8_lossy(grant_slice).into_owned();
-        assert_eq!(
-            grant_res.status, STATUS_OK,
-            "Relay must accept pure-Rust Agent CA material and bind HTTP listener: {grant_body}"
-        );
-        let grant_reply: RelayGrantResponse = serde_json::from_slice(grant_slice).unwrap();
-        assert!(grant_reply.ok);
-        assert_eq!(grant_reply.http_port, Some(free_http_port));
-        unsafe { lpm_relay_release(grant_res) };
+        // Grant session 1 using the Agent's pre-bound listener fd.
+        #[cfg(unix)]
+        let passed_fds = {
+            use std::os::fd::AsRawFd as _;
+            vec![prebound_listener.as_raw_fd()]
+        };
+        #[cfg(not(unix))]
+        let passed_fds: Vec<i32> = Vec::new();
+        #[cfg(not(unix))]
+        drop(prebound_listener);
 
-        // 3. Check health reports 1 active HTTP session and non-null scheduling priority on Unix.
+        let h1 = p1.relay_grant.http_session.as_ref().unwrap();
+        let f1_header = serde_json::json!({
+            "sessionId": p1.relay_grant.session_id,
+            "vaultId": p1.relay_grant.vault_id,
+            "environment": p1.relay_grant.environment,
+            "lifetimeSecs": p1.relay_grant.lifetime_secs,
+            "pgBindings": [],
+            "httpSession": {
+                "localPort": free_http_port,
+                "proxyTokenBlob": 1,
+                "rootCertPem": h1.ca_material.root_cert_pem,
+                "intermediateCertPem": h1.ca_material.intermediate_cert_pem,
+                "intermediateKeyDerBlob": 2,
+                "listenerFdIndex": if cfg!(unix) { Some(0usize) } else { None },
+                "bindings": [{
+                    "bindingId": h1.bindings[0].binding_id,
+                    "envKey": h1.bindings[0].env_key,
+                    "binding": h1.bindings[0].binding,
+                    "realSecretBlob": 3,
+                    "standin": h1.bindings[0].standin
+                }]
+            }
+        });
+        let f1_bytes = encode_test_lpmf(
+            &f1_header,
+            &[
+                h1.proxy_token.as_bytes(),
+                h1.ca_material.intermediate_key_der.as_slice(),
+                h1.bindings[0].real_secret.as_slice(),
+            ],
+        );
+        let r1 = unsafe {
+            lpm_relay_apply_grant(
+                relay,
+                f1_bytes.as_ptr(),
+                f1_bytes.len(),
+                passed_fds.as_ptr(),
+                passed_fds.len(),
+            )
+        };
+        let r1_slice = unsafe { slice::from_raw_parts(r1.data, r1.data_len) };
+        let r1_body = String::from_utf8_lossy(r1_slice).into_owned();
+        assert_eq!(r1.status, STATUS_OK, "grant 1 failed: {r1_body}");
+        let r1_reply: RelayGrantResponse = serde_json::from_slice(r1_slice).unwrap();
+        assert_eq!(r1_reply.http_port, Some(free_http_port));
+        unsafe { lpm_relay_release(r1) };
+
+        // Grant session 2 onto the SAME shared HTTP port (no second bind!).
+        let h2 = p2.relay_grant.http_session.as_ref().unwrap();
+        let f2_header = serde_json::json!({
+            "sessionId": p2.relay_grant.session_id,
+            "vaultId": p2.relay_grant.vault_id,
+            "environment": p2.relay_grant.environment,
+            "lifetimeSecs": p2.relay_grant.lifetime_secs,
+            "pgBindings": [],
+            "httpSession": {
+                "localPort": free_http_port,
+                "proxyTokenBlob": 1,
+                "rootCertPem": h2.ca_material.root_cert_pem,
+                "intermediateCertPem": h2.ca_material.intermediate_cert_pem,
+                "intermediateKeyDerBlob": 2,
+                "bindings": [{
+                    "bindingId": h2.bindings[0].binding_id,
+                    "envKey": h2.bindings[0].env_key,
+                    "binding": h2.bindings[0].binding,
+                    "realSecretBlob": 3,
+                    "standin": h2.bindings[0].standin
+                }]
+            }
+        });
+        let f2_bytes = encode_test_lpmf(
+            &f2_header,
+            &[
+                h2.proxy_token.as_bytes(),
+                h2.ca_material.intermediate_key_der.as_slice(),
+                h2.bindings[0].real_secret.as_slice(),
+            ],
+        );
+        let r2 = unsafe {
+            lpm_relay_apply_grant(relay, f2_bytes.as_ptr(), f2_bytes.len(), ptr::null(), 0)
+        };
+        assert_eq!(r2.status, STATUS_OK);
+        unsafe { lpm_relay_release(r2) };
+
+        // Health reports 2 active HTTP sessions.
         let health_res = unsafe { lpm_relay_health(relay) };
         assert_eq!(health_res.status, STATUS_OK);
-        let health_slice = unsafe { slice::from_raw_parts(health_res.data, health_res.data_len) };
-        let health: RelayHealthResponse = serde_json::from_slice(health_slice).unwrap();
-        assert_eq!(health.active_sessions, 1);
-        assert_eq!(health.http_sessions, 1);
-        #[cfg(unix)]
-        assert!(health.scheduling_priority.is_some());
-        unsafe { lpm_relay_release(health_res) };
-
-        // 4. Revoke session within the <= 100 ms budget and verify drained lease.
-        let revoke_json = serde_json::to_vec(&RelayRevokeRequest {
-            session_id: grant.session_id.clone(),
-            run_end_checks: false,
+        let health: RelayHealthResponse = serde_json::from_slice(unsafe {
+            slice::from_raw_parts(health_res.data, health_res.data_len)
         })
         .unwrap();
-        let rev_res =
-            unsafe { lpm_relay_revoke_session(relay, revoke_json.as_ptr(), revoke_json.len()) };
-        assert_eq!(rev_res.status, STATUS_OK);
-        let rev_slice = unsafe { slice::from_raw_parts(rev_res.data, rev_res.data_len) };
-        let rev_reply: RelayRevokeResponse = serde_json::from_slice(rev_slice).unwrap();
-        assert!(rev_reply.ok);
-        assert!(rev_reply.existed);
-        assert!(
-            rev_reply.drain_ms <= 100,
-            "revoke drain took {} ms (budget 100 ms)",
-            rev_reply.drain_ms
-        );
-        unsafe { lpm_relay_release(rev_res) };
+        assert_eq!(health.active_sessions, 2);
+        assert_eq!(health.http_sessions, 2);
+        unsafe { lpm_relay_release(health_res) };
+
+        // Revoke session 1 within 100 ms; session 2 remains live.
+        let rev1_json = serde_json::to_vec(&RelayRevokeRequest {
+            session_id: p1.relay_grant.session_id,
+            run_end_checks: false,
+            cancel_queries: true,
+        })
+        .unwrap();
+        let rev1 = unsafe { lpm_relay_revoke_session(relay, rev1_json.as_ptr(), rev1_json.len()) };
+        assert_eq!(rev1.status, STATUS_OK);
+        let rev1_reply: RelayRevokeResponse =
+            serde_json::from_slice(unsafe { slice::from_raw_parts(rev1.data, rev1.data_len) })
+                .unwrap();
+        assert!(rev1_reply.existed);
+        assert!(rev1_reply.drain_ms <= 100);
+        unsafe { lpm_relay_release(rev1) };
+
+        // Revoke remaining session 2 and confirm drained.
+        let rev_all = unsafe { lpm_relay_revoke_all(relay) };
+        assert_eq!(rev_all.status, STATUS_OK);
+        unsafe { lpm_relay_release(rev_all) };
 
         let lease_json = serde_json::to_vec(&RelayLeaseRequest {
             lease_id: "lease-1".to_owned(),
@@ -1148,12 +2117,110 @@ mod tests {
         let lease_res =
             unsafe { lpm_relay_check_drained(relay, lease_json.as_ptr(), lease_json.len()) };
         assert_eq!(lease_res.status, STATUS_OK);
-        let lease_slice = unsafe { slice::from_raw_parts(lease_res.data, lease_res.data_len) };
-        let lease: RelayLeaseResponse = serde_json::from_slice(lease_slice).unwrap();
+        let lease: RelayLeaseResponse = serde_json::from_slice(unsafe {
+            slice::from_raw_parts(lease_res.data, lease_res.data_len)
+        })
+        .unwrap();
         assert!(lease.drained);
         assert_eq!(lease.active_sessions, 0);
         unsafe { lpm_relay_release(lease_res) };
 
+        #[cfg(unix)]
+        drop(prebound_listener);
+        unsafe { lpm_relay_destroy(relay) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relay_matches_verbatim_grant_frame_fds_by_bound_port_and_rejects_mismatched_port() {
+        use std::os::fd::AsRawFd as _;
+        let relay = lpm_relay_create();
+        assert!(!relay.is_null());
+
+        let (prebound, http_port) = (23552u16..=23615)
+            .rev()
+            .find_map(|p| {
+                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, p))
+                    .ok()
+                    .map(|l| (l, p))
+            })
+            .expect("free port in broker block");
+        let wrong_port = if http_port > 23552 {
+            http_port - 1
+        } else {
+            http_port + 1
+        };
+
+        let now_ms = now_unix_ms();
+        let hosts = vec!["api.example.com".to_owned()];
+        let ca = lpm_broker_core::ca::generate_session_ca(&hosts, 3600, now_ms).unwrap();
+
+        let sample_binding = make_http_binding("b-http-fd", "API_KEY", "api.example.com").binding;
+        let make_verbatim_frame = |sid: &str, port: u16, explicit_idx: Option<usize>| {
+            let mut header = serde_json::json!({
+                "sessionId": sid,
+                "vaultId": "v-fd-test",
+                "environment": "development",
+                "lifetimeSecs": 300,
+                "pgBindings": [],
+                "httpSession": {
+                    "localPort": port,
+                    "proxyTokenBlob": 1,
+                    "rootCertPem": ca.root_cert_pem,
+                    "intermediateCertPem": ca.intermediate_cert_pem,
+                    "intermediateKeyDerBlob": 2,
+                    "bindings": [{
+                        "bindingId": "b-http-fd",
+                        "envKey": "API_KEY",
+                        "binding": sample_binding,
+                        "realSecretBlob": 3,
+                        "standin": "lpm_proxy_fd_test_standin_0001"
+                    }]
+                }
+            });
+            if let Some(idx) = explicit_idx {
+                header["httpSession"]["listenerFdIndex"] = serde_json::json!(idx);
+            }
+            let token = "b".repeat(64);
+            encode_test_lpmf(
+                &header,
+                &[
+                    token.as_bytes(),
+                    ca.intermediate_key_der.as_slice(),
+                    b"secret_value",
+                ],
+            )
+        };
+
+        let fds = [prebound.as_raw_fd()];
+
+        // 1. Explicit listenerFdIndex pointing at an FD bound to a different port is refused.
+        let bad_frame = make_verbatim_frame("s_fd_bad_0001", wrong_port, Some(0));
+        let bad_res = unsafe {
+            lpm_relay_apply_grant(relay, bad_frame.as_ptr(), bad_frame.len(), fds.as_ptr(), 1)
+        };
+        assert_eq!(bad_res.status, STATUS_REFUSED);
+        unsafe { lpm_relay_release(bad_res) };
+
+        // 2. Verbatim LPMAgentCore frame (no listenerFdIndex) pairs automatically by bound port.
+        let ok_frame = make_verbatim_frame("s_fd_auto_0001", http_port, None);
+        let ok_res = unsafe {
+            lpm_relay_apply_grant(relay, ok_frame.as_ptr(), ok_frame.len(), fds.as_ptr(), 1)
+        };
+        assert_eq!(ok_res.status, STATUS_OK);
+        unsafe { lpm_relay_release(ok_res) };
+
+        // 3. Duplicate active session_id is refused without disturbing the active session.
+        let dup_res = unsafe {
+            lpm_relay_apply_grant(relay, ok_frame.as_ptr(), ok_frame.len(), ptr::null(), 0)
+        };
+        assert_eq!(dup_res.status, STATUS_REFUSED);
+        unsafe { lpm_relay_release(dup_res) };
+
+        let rev = unsafe { lpm_relay_revoke_all(relay) };
+        assert_eq!(rev.status, STATUS_OK);
+        unsafe { lpm_relay_release(rev) };
+        drop(prebound);
         unsafe { lpm_relay_destroy(relay) };
     }
 

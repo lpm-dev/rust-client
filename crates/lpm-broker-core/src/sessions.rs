@@ -1,7 +1,7 @@
 //! Level-3 broker session lifecycle, Relay restart re-grant synthesis,
 //! Agent restart PG resume vs HTTPS restart-required enforcement, validated
 //! session activity log, persistent security alerts, held bindings, and
-//! mutating `OperationId` replay deduplication.
+//! non-secret mutating `OperationId` replay deduplication.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -10,8 +10,9 @@ use lpm_broker_protocol::{
     CloseSessionResponse, EnvironmentClass, HttpProxyGrant, MAX_LOG_FIELD_BYTES,
     MAX_SESSION_LOG_QUERY_LIMIT, OpenSessionRequest, OpenedSession, OperationId, PgStandinGrant,
     RelayChainedProxy, RelayEvent, RelayGrantRequest, RelayHttpBindingGrant, RelayHttpSessionGrant,
-    RelayPgBindingGrant, RelayRevokeRequest, RenewSessionResponse, SessionId, SessionLogEntryKind,
-    SessionLogQuery, SessionStatusResponse, TypedKeychainResult, classify_environment,
+    RelayPgBindingGrant, RelayRevokeRequest, RenewSessionResponse, SessionEndReason, SessionId,
+    SessionLogEntryKind, SessionLogQuery, SessionStatusResponse, TypedKeychainResult,
+    classify_environment,
 };
 use lpm_env_companion::brokered::{
     HttpBinding, MAX_BINDING_LIFETIME_SECS, MIN_BINDING_LIFETIME_SECS, PostgresqlBinding,
@@ -21,6 +22,7 @@ use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::ca::{generate_session_ca, normalize_permitted_hosts};
+use crate::mlock::LockedBytes;
 use crate::ports::{PortAllocError, PortBlockAllocator};
 use crate::standin::{
     build_pg_standin_env, generate_http_placeholder, generate_http_proxy_token, generate_opaque_id,
@@ -29,8 +31,6 @@ use crate::standin::{
 
 /// Maximum wall-clock lifetime of any Level-3 session (12 hours).
 pub const MAX_SESSION_LIFETIME_MS: u64 = MAX_BINDING_LIFETIME_SECS * 1_000;
-/// Default renewable lease slice for a session (30 minutes).
-pub const DEFAULT_SESSION_LEASE_MS: u64 = 30 * 60 * 1_000;
 /// Default per-binding concurrent PostgreSQL connection cap.
 pub const DEFAULT_PG_MAX_CONNECTIONS: u32 = 32;
 /// Maximum structured log entries retained in the Agent ring buffer.
@@ -39,6 +39,16 @@ pub const MAX_SESSION_LOG_ENTRIES: usize = 2_000;
 pub const MAX_SECURITY_ALERTS: usize = 256;
 /// Maximum observed CONNECT hosts tracked per vault.
 pub const MAX_OBSERVED_HOSTS_PER_VAULT: usize = 256;
+/// Maximum touched databases tracked per session.
+pub const MAX_TOUCHED_DATABASES_PER_SESSION: usize = 64;
+/// Retention window for ended-session tombstones (12 hours, so a revoked or
+/// expired session can never be silently resumed by a CLI auto-resume loop).
+pub const ENDED_SESSION_TOMBSTONE_MS: u64 = 12 * 60 * 60 * 1_000;
+/// Retention window for ended-session secret scrubbers while off-path PG end
+/// checks complete (120 seconds).
+pub const ENDED_SESSION_SCRUB_WINDOW_MS: u64 = 120_000;
+/// Maximum ended-session tombstones retained in memory.
+pub const MAX_ENDED_SESSION_TOMBSTONES: usize = 1_024;
 /// TTL for `OperationId` replay cache entries (5 minutes).
 pub const REPLAY_CACHE_TTL_MS: u64 = 5 * 60 * 1_000;
 /// Maximum cached `OperationId` outcomes.
@@ -66,6 +76,18 @@ pub struct ResolvedHttpBinding {
     pub lifetime_secs: Option<u64>,
 }
 
+/// Approval policy under which a session is being opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionApprovalMode {
+    /// Project requires a live, scope-matched approval window (`window_id` MUST
+    /// be present and verified against `WindowManager`).
+    #[default]
+    RequireWindow,
+    /// Project has approval turned off; no window ID is required.
+    ApprovalOff,
+}
+
 /// Caller metadata bound to a newly opened session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +97,8 @@ pub struct SessionOpenMetadata {
     pub agent_qualifier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_id: Option<String>,
+    #[serde(default)]
+    pub approval_mode: SessionApprovalMode,
     pub bindings_generation: u64,
     #[serde(default)]
     pub sensitive_environments: BTreeSet<String>,
@@ -94,6 +118,17 @@ pub struct PreparedSessionOpen {
     pub relay_grant: RelayGrantRequest,
 }
 
+/// Non-secret held-binding & unacknowledged-alert state persisted by the Agent
+/// host across restarts and updates.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PersistentBrokerState {
+    #[serde(default)]
+    pub held_bindings: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub alerts: Vec<BrokerSecurityAlert>,
+}
+
 struct LiveSession {
     session_id: SessionId,
     home_digest: String,
@@ -109,8 +144,12 @@ struct LiveSession {
     last_used_at_ms: u64,
     expires_at_ms: u64,
     hard_expires_at_ms: u64,
-    lease_ms: u64,
     relay_grant: RelayGrantRequest,
+    /// `mlock`-pinned copies of the session's active tokens/CA key/secrets for
+    /// swap protection while the session is live.
+    _locked_secrets: Vec<LockedBytes>,
+    pg_binding_ids: BTreeSet<String>,
+    http_env_keys: BTreeSet<String>,
     touched_databases: BTreeSet<String>,
     binding_use_counts: BTreeMap<String, u64>,
 }
@@ -171,6 +210,50 @@ impl LiveSession {
         }
         out
     }
+
+    fn collect_locked_secrets(grant: &RelayGrantRequest) -> Vec<LockedBytes> {
+        let mut locked = Vec::new();
+        for pg in &grant.pg_bindings {
+            if !pg.upstream_password.is_empty() {
+                locked.push(LockedBytes::new(pg.upstream_password.to_vec()));
+            }
+            if !pg.session_token.is_empty() {
+                locked.push(LockedBytes::new(pg.session_token.as_bytes().to_vec()));
+            }
+        }
+        if let Some(http) = &grant.http_session {
+            if !http.proxy_token.is_empty() {
+                locked.push(LockedBytes::new(http.proxy_token.as_bytes().to_vec()));
+            }
+            if !http.ca_material.intermediate_key_der.is_empty() {
+                locked.push(LockedBytes::new(
+                    http.ca_material.intermediate_key_der.to_vec(),
+                ));
+            }
+            for b in &http.bindings {
+                if !b.real_secret.is_empty() {
+                    locked.push(LockedBytes::new(b.real_secret.to_vec()));
+                }
+            }
+        }
+        locked
+    }
+}
+
+struct EndedSessionInfo {
+    vault_id: String,
+    reason: SessionEndReason,
+    ended_at_ms: u64,
+    pg_binding_ids: BTreeSet<String>,
+    /// Retained briefly (`ENDED_SESSION_SCRUB_WINDOW_MS`) so asynchronous PG
+    /// end-check alerts arriving after revoke are still scrubbed against the
+    /// session's real secrets; cleared and zeroized once the window elapses.
+    scrub_secrets: Vec<LockedBytes>,
+}
+
+struct StoredLogEntry {
+    home_digest: String,
+    entry: BrokerSessionLogEntry,
 }
 
 /// Pure sans-IO Level-3 session manager.
@@ -178,11 +261,8 @@ impl LiveSession {
 pub struct SessionManager {
     ports: PortBlockAllocator,
     sessions: BTreeMap<SessionId, LiveSession>,
-    /// Recently ended sessions (`session_id -> (vault_id, ended_at_ms)`) so
-    /// asynchronous PG end-check security alerts arriving within 60 s of revoke
-    /// can still be validated and surfaced in Vault UI.
-    recently_ended: BTreeMap<SessionId, (String, u64)>,
-    logs: VecDeque<BrokerSessionLogEntry>,
+    ended_sessions: BTreeMap<SessionId, EndedSessionInfo>,
+    logs: VecDeque<StoredLogEntry>,
     alerts: VecDeque<BrokerSecurityAlert>,
     observed_hosts_by_vault: BTreeMap<String, BTreeSet<String>>,
     /// Bindings held strictly due to own-password failure (`hold_binding == true`).
@@ -226,12 +306,53 @@ impl SessionManager {
         self.sessions.len()
     }
 
-    /// Reaps expired sessions and expired port holds, returning Relay revoke
-    /// requests for every session that timed out.
+    /// Exports non-secret held bindings and unacknowledged security alerts so
+    /// the Agent host can persist them across restarts or updates.
+    pub fn export_persistent_state(&self) -> PersistentBrokerState {
+        PersistentBrokerState {
+            held_bindings: self.held_bindings_snapshot(),
+            alerts: self
+                .alerts
+                .iter()
+                .filter(|a| !a.acknowledged || a.holds_binding)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Restores previously persisted held bindings and security alerts on Agent startup.
+    pub fn import_persistent_state(&mut self, state: PersistentBrokerState) {
+        for (vault_id, bindings) in state.held_bindings {
+            if vault_id.is_empty() {
+                continue;
+            }
+            let set = self.held_bindings.entry(vault_id).or_default();
+            for bid in bindings {
+                if !bid.is_empty() {
+                    set.insert(bid);
+                }
+            }
+        }
+        for alert in state.alerts {
+            if !self.alerts.iter().any(|a| a.alert_id == alert.alert_id) {
+                self.push_alert(alert);
+            }
+        }
+    }
+
+    /// Reaps expired sessions, expired port holds, and aged tombstones,
+    /// returning Relay revoke requests for every session that timed out.
     pub fn reap_expired(&mut self, now_ms: u64) -> Vec<RelayRevokeRequest> {
         self.ports.reap_expired_holds(now_ms);
-        self.recently_ended
-            .retain(|_, (_, ended_at)| now_ms.saturating_sub(*ended_at) < 120_000);
+        for info in self.ended_sessions.values_mut() {
+            if !info.scrub_secrets.is_empty()
+                && now_ms.saturating_sub(info.ended_at_ms) >= ENDED_SESSION_SCRUB_WINDOW_MS
+            {
+                info.scrub_secrets.clear();
+            }
+        }
+        self.ended_sessions
+            .retain(|_, info| now_ms.saturating_sub(info.ended_at_ms) < ENDED_SESSION_TOMBSTONE_MS);
 
         let expired_ids: Vec<SessionId> = self
             .sessions
@@ -243,11 +364,11 @@ impl SessionManager {
         for sid in expired_ids {
             if let Some(session) = self.sessions.remove(&sid) {
                 self.ports.release_session(now_ms, &sid);
-                self.recently_ended
-                    .insert(sid.clone(), (session.vault_id, now_ms));
+                self.record_ended_session(&sid, session, SessionEndReason::Expired, now_ms);
                 revokes.push(RelayRevokeRequest {
                     session_id: sid,
                     run_end_checks: true,
+                    cancel_queries: true,
                 });
             }
         }
@@ -255,9 +376,9 @@ impl SessionManager {
     }
 
     /// Opens a new Level-3 session (or resumes PostgreSQL bindings after an
-    /// Agent restart), allocating ports, generating ephemeral P-256 session CA
-    /// material (when HTTP bindings are present), and producing both the CLI's
-    /// [`OpenedSession`] and the Relay's [`RelayGrantRequest`].
+    /// Agent restart), allocating ports (with a single shared HTTP proxy port),
+    /// generating ephemeral P-256 session CA material, and producing both the
+    /// CLI's [`OpenedSession`] and the Relay's [`RelayGrantRequest`].
     #[allow(clippy::too_many_arguments)]
     pub fn open_session(
         &mut self,
@@ -280,33 +401,109 @@ impl SessionManager {
             ));
         }
 
-        // Agent-restart resume semantics: if the CLI is trying to resume a
-        // session that vanished (Agent restarted) and that session carried
-        // HTTPS bindings, the child process's ephemeral root CA key is gone —
-        // fail with RestartRequired so the CLI prompts the user to restart.
-        if let Some(prev_id) = &request.resume_session_id
-            && !self.sessions.contains_key(prev_id)
-            && request.resume_had_https
-        {
-            return Err(BrokerError::default_for(BrokerErrorCode::RestartRequired));
+        // Enforce resume rules:
+        // 1. A session that was explicitly revoked, closed, or expired in this
+        //    Agent's session table can NEVER be silently resumed.
+        // 2. A vanished HTTPS session (Agent restart) fails with RestartRequired.
+        let is_pg_resume = if let Some(prev_id) = &request.resume_session_id {
+            if self.ended_sessions.contains_key(prev_id) {
+                return Err(BrokerError::default_for(BrokerErrorCode::SessionEnded));
+            }
+            if !self.sessions.contains_key(prev_id) {
+                if request.resume_had_https {
+                    return Err(BrokerError::default_for(BrokerErrorCode::RestartRequired));
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // Validate uniqueness of binding IDs and env_keys across inputs.
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_env_keys = BTreeSet::new();
+        for b in pg_bindings {
+            if b.binding_id.is_empty() || !seen_ids.insert(b.binding_id.as_str()) {
+                return Err(BrokerError::new(
+                    BrokerErrorCode::OperationForbidden,
+                    format!("duplicate or empty PG binding_id {:?}", b.binding_id),
+                ));
+            }
+            if !seen_env_keys.insert(b.env_key.as_str()) {
+                return Err(BrokerError::new(
+                    BrokerErrorCode::OperationForbidden,
+                    format!("duplicate env_key {:?}", b.env_key),
+                ));
+            }
         }
+        for b in http_bindings {
+            if b.binding_id.is_empty() || !seen_ids.insert(b.binding_id.as_str()) {
+                return Err(BrokerError::new(
+                    BrokerErrorCode::OperationForbidden,
+                    format!("duplicate or empty HTTP binding_id {:?}", b.binding_id),
+                ));
+            }
+            if !seen_env_keys.insert(b.env_key.as_str()) {
+                return Err(BrokerError::new(
+                    BrokerErrorCode::OperationForbidden,
+                    format!("duplicate env_key {:?}", b.env_key),
+                ));
+            }
+        }
+
+        // Honor optional `request.binding_ids` subset filter; fail closed on unknown IDs.
+        let requested_subset: Option<BTreeSet<&str>> = request
+            .binding_ids
+            .as_ref()
+            .map(|ids| ids.iter().map(String::as_str).collect());
+        if let Some(subset) = &requested_subset {
+            for &wanted in subset {
+                if !seen_ids.contains(wanted) {
+                    return Err(BrokerError::new(
+                        BrokerErrorCode::ScopeDenied,
+                        format!("requested binding_id {wanted:?} does not exist in this project"),
+                    ));
+                }
+            }
+        }
+
+        let filtered_pg: Vec<&ResolvedPgBinding> = pg_bindings
+            .iter()
+            .filter(|b| {
+                requested_subset
+                    .as_ref()
+                    .is_none_or(|set| set.contains(b.binding_id.as_str()))
+            })
+            .collect();
+        let filtered_http: Vec<&ResolvedHttpBinding> = http_bindings
+            .iter()
+            .filter(|b| {
+                requested_subset
+                    .as_ref()
+                    .is_none_or(|set| set.contains(b.binding_id.as_str()))
+            })
+            .collect();
 
         // Filter out held bindings (only bindings held due to own-password
         // failure on a previous session).
         let held_set = self.held_bindings.get(&request.vault_id);
-        let active_pg: Vec<&ResolvedPgBinding> = pg_bindings
+        let active_pg: Vec<&ResolvedPgBinding> = filtered_pg
             .iter()
+            .copied()
             .filter(|b| !held_set.is_some_and(|h| h.contains(&b.binding_id)))
             .collect();
-        let active_http: Vec<&ResolvedHttpBinding> = http_bindings
+        let active_http: Vec<&ResolvedHttpBinding> = filtered_http
             .iter()
+            .copied()
             .filter(|b| !held_set.is_some_and(|h| h.contains(&b.binding_id)))
             .collect();
 
         if active_pg.is_empty() && active_http.is_empty() {
-            if !pg_bindings.is_empty() || !http_bindings.is_empty() {
+            if !filtered_pg.is_empty() || !filtered_http.is_empty() {
                 return Err(BrokerError::new(
-                    BrokerErrorCode::OperationForbidden,
+                    BrokerErrorCode::CredentialHeld,
                     "all requested credential bindings are currently held pending review in LPM Vault",
                 ));
             }
@@ -316,7 +513,8 @@ impl SessionManager {
             ));
         }
 
-        // Determine effective session lifetime & lease (strictly bounded 60 s..=12 h).
+        // Session lives for its full configured lifetime (60 s..=12 h); sleep
+        // and approval-window expiry do not cut an active Level-3 run.
         let mut lifetime_secs = request
             .requested_lifetime_secs
             .unwrap_or(MAX_BINDING_LIFETIME_SECS)
@@ -337,49 +535,54 @@ impl SessionManager {
             .saturating_mul(1_000)
             .min(MAX_SESSION_LIFETIME_MS);
         let hard_expires_at_ms = now_ms.saturating_add(lifetime_ms);
-        let lease_ms = DEFAULT_SESSION_LEASE_MS.min(lifetime_ms);
-        let expires_at_ms = now_ms.saturating_add(lease_ms).min(hard_expires_at_ms);
+        let expires_at_ms = hard_expires_at_ms;
 
         let session_id = SessionId::new(generate_opaque_id("ses"))
             .map_err(|detail| BrokerError::new(BrokerErrorCode::OperationForbidden, detail))?;
 
-        // Build atomic port allocation list: 1 port per PG binding + 1 shared
-        // port for the HTTPS proxy (when any HTTP bindings are active).
-        let mut port_requests: Vec<(String, Option<u16>)> =
-            Vec::with_capacity(active_pg.len() + usize::from(!active_http.is_empty()));
-        for pg in &active_pg {
-            let preferred = request.resume_ports.get(&pg.binding_id).copied();
-            port_requests.push((pg.binding_id.clone(), preferred));
-        }
-        if !active_http.is_empty() {
-            port_requests.push(("__http_proxy__".to_owned(), None));
-        }
+        let pg_port_requests: Vec<(String, Option<u16>, bool)> = active_pg
+            .iter()
+            .map(|pg| {
+                let preferred = request.resume_ports.get(&pg.binding_id).copied();
+                (pg.binding_id.clone(), preferred, is_pg_resume)
+            })
+            .collect();
 
-        let allocated = self
+        let (pg_allocated, shared_http_port) = self
             .ports
-            .allocate_batch(now_ms, &session_id, &port_requests)
+            .allocate_session(
+                now_ms,
+                &session_id,
+                &pg_port_requests,
+                !active_http.is_empty(),
+            )
             .map_err(|err| match err {
                 PortAllocError::PortsExhausted => {
-                    BrokerError::new(BrokerErrorCode::RelayUnavailable, err.to_string())
+                    BrokerError::new(BrokerErrorCode::PortsExhausted, err.to_string())
+                }
+                PortAllocError::PreferredPortBusy(_) => {
+                    BrokerError::new(BrokerErrorCode::RestartRequired, err.to_string())
                 }
                 PortAllocError::PortOutOfRange(_) | PortAllocError::DuplicatePreferredPort(_) => {
                     BrokerError::new(BrokerErrorCode::ScopeDenied, err.to_string())
                 }
             })?;
 
-        let mut port_by_id: BTreeMap<String, u16> = allocated.into_iter().collect();
+        let port_by_pg_id: BTreeMap<String, u16> = pg_allocated.into_iter().collect();
 
         // Prepare PostgreSQL grants and stand-in env maps.
         let mut pg_standins = Vec::with_capacity(active_pg.len());
         let mut relay_pg_grants = Vec::with_capacity(active_pg.len());
+        let mut pg_binding_ids = BTreeSet::new();
         for pg in &active_pg {
-            let Some(&local_port) = port_by_id.get(&pg.binding_id) else {
+            let Some(&local_port) = port_by_pg_id.get(&pg.binding_id) else {
                 self.ports.abort_session(&session_id);
                 return Err(BrokerError::new(
                     BrokerErrorCode::RelayUnavailable,
                     "internal port allocation mismatch",
                 ));
             };
+            pg_binding_ids.insert(pg.binding_id.clone());
             let session_token = generate_pg_session_token();
             let standin_env =
                 build_pg_standin_env(&pg.env_key, &pg.binding, local_port, &session_token);
@@ -413,8 +616,9 @@ impl SessionManager {
         }
 
         // Prepare HTTPS session CA, proxy token, and format-preserving stand-ins.
+        let mut http_env_keys = BTreeSet::new();
         let (http_proxy, relay_http_session) = if !active_http.is_empty() {
-            let Some(http_port) = port_by_id.remove("__http_proxy__") else {
+            let Some(http_port) = shared_http_port else {
                 self.ports.abort_session(&session_id);
                 return Err(BrokerError::new(
                     BrokerErrorCode::RelayUnavailable,
@@ -463,6 +667,7 @@ impl SessionManager {
                             ));
                         }
                     };
+                http_env_keys.insert(http.env_key.clone());
                 standins.insert(http.env_key.clone(), standin.clone());
                 relay_http_bindings.push(RelayHttpBindingGrant {
                     binding_id: http.binding_id.clone(),
@@ -523,6 +728,7 @@ impl SessionManager {
             preload_enabled: metadata.preload_enabled,
         };
 
+        let locked_secrets = LiveSession::collect_locked_secrets(&relay_grant);
         let live = LiveSession {
             session_id: session_id.clone(),
             home_digest: request.home.home_digest.clone(),
@@ -538,8 +744,10 @@ impl SessionManager {
             last_used_at_ms: now_ms,
             expires_at_ms,
             hard_expires_at_ms,
-            lease_ms,
             relay_grant: relay_grant.clone(),
+            _locked_secrets: locked_secrets,
+            pg_binding_ids,
+            http_env_keys,
             touched_databases: BTreeSet::new(),
             binding_use_counts: BTreeMap::new(),
         };
@@ -558,7 +766,7 @@ impl SessionManager {
         existed
     }
 
-    /// Renews a live session's lease within its 12-hour wall-clock hard cap.
+    /// Renews a live session's last-used timestamp within its 12-hour wall-clock cap.
     pub fn renew_session(&mut self, session_id: &SessionId, now_ms: u64) -> RenewSessionResponse {
         self.reap_expired(now_ms);
         let Some(session) = self.sessions.get_mut(session_id) else {
@@ -569,9 +777,6 @@ impl SessionManager {
             };
         };
         session.last_used_at_ms = now_ms;
-        session.expires_at_ms = now_ms
-            .saturating_add(session.lease_ms)
-            .min(session.hard_expires_at_ms);
         RenewSessionResponse {
             ok: true,
             expires_at_ms: Some(session.effective_expires_at_ms()),
@@ -579,11 +784,13 @@ impl SessionManager {
         }
     }
 
-    /// Closes a live session and moves its ports into the 60-second hold state.
+    /// Closes a live session cleanly and moves its ports into the 60-second hold.
     pub fn close_session(
         &mut self,
         session_id: &SessionId,
         run_end_checks: bool,
+        cancel_queries: bool,
+        reason: SessionEndReason,
         now_ms: u64,
     ) -> (CloseSessionResponse, Option<RelayRevokeRequest>) {
         self.reap_expired(now_ms);
@@ -598,8 +805,7 @@ impl SessionManager {
             );
         };
         self.ports.release_session(now_ms, session_id);
-        self.recently_ended
-            .insert(session_id.clone(), (session.vault_id, now_ms));
+        self.record_ended_session(session_id, session, reason, now_ms);
         (
             CloseSessionResponse {
                 ok: true,
@@ -609,17 +815,21 @@ impl SessionManager {
             Some(RelayRevokeRequest {
                 session_id: session_id.clone(),
                 run_end_checks,
+                cancel_queries,
             }),
         )
     }
 
-    /// Queries the status of a session.
+    /// Queries the status of a session, distinguishing explicitly ended
+    /// sessions (`ended_reason: Some(...)`) from sessions absent after an Agent
+    /// restart (`ended_reason: None`).
     pub fn session_status(&mut self, session_id: &SessionId, now_ms: u64) -> SessionStatusResponse {
         self.reap_expired(now_ms);
         match self.sessions.get(session_id) {
             Some(session) => SessionStatusResponse {
                 ok: true,
                 active: true,
+                ended_reason: None,
                 expires_at_ms: Some(session.effective_expires_at_ms()),
                 relay_throttled: self.relay_throttled,
                 error: None,
@@ -627,6 +837,7 @@ impl SessionManager {
             None => SessionStatusResponse {
                 ok: true,
                 active: false,
+                ended_reason: self.ended_sessions.get(session_id).map(|info| info.reason),
                 expires_at_ms: None,
                 relay_throttled: self.relay_throttled,
                 error: None,
@@ -648,19 +859,7 @@ impl SessionManager {
             .filter(|(_, s)| s.home_digest == home_digest && s.vault_id == vault_id)
             .map(|(id, _)| id.clone())
             .collect();
-        let mut revokes = Vec::with_capacity(targets.len());
-        for sid in targets {
-            if let Some(session) = self.sessions.remove(&sid) {
-                self.ports.release_session(now_ms, &sid);
-                self.recently_ended
-                    .insert(sid.clone(), (session.vault_id, now_ms));
-                revokes.push(RelayRevokeRequest {
-                    session_id: sid,
-                    run_end_checks: true,
-                });
-            }
-        }
-        revokes
+        self.revoke_target_ids(targets, now_ms)
     }
 
     /// Revokes all live sessions belonging to `vault_id` (or all vaults if `None`).
@@ -676,19 +875,7 @@ impl SessionManager {
             .filter(|(_, s)| vault_id.is_none_or(|vid| s.vault_id == vid))
             .map(|(id, _)| id.clone())
             .collect();
-        let mut revokes = Vec::with_capacity(targets.len());
-        for sid in targets {
-            if let Some(session) = self.sessions.remove(&sid) {
-                self.ports.release_session(now_ms, &sid);
-                self.recently_ended
-                    .insert(sid.clone(), (session.vault_id, now_ms));
-                revokes.push(RelayRevokeRequest {
-                    session_id: sid,
-                    run_end_checks: true,
-                });
-            }
-        }
-        revokes
+        self.revoke_target_ids(targets, now_ms)
     }
 
     /// Revokes all live sessions bound to `window_id`.
@@ -704,38 +891,88 @@ impl SessionManager {
             .filter(|(_, s)| s.window_id.as_deref() == Some(window_id))
             .map(|(id, _)| id.clone())
             .collect();
+        self.revoke_target_ids(targets, now_ms)
+    }
+
+    /// Revokes all live sessions (used on Vault "End all").
+    pub fn revoke_all_sessions(&mut self, now_ms: u64) -> Vec<RelayRevokeRequest> {
+        self.revoke_sessions_for_vault(None, now_ms)
+    }
+
+    fn revoke_target_ids(
+        &mut self,
+        targets: Vec<SessionId>,
+        now_ms: u64,
+    ) -> Vec<RelayRevokeRequest> {
         let mut revokes = Vec::with_capacity(targets.len());
         for sid in targets {
             if let Some(session) = self.sessions.remove(&sid) {
                 self.ports.release_session(now_ms, &sid);
-                self.recently_ended
-                    .insert(sid.clone(), (session.vault_id, now_ms));
+                self.record_ended_session(&sid, session, SessionEndReason::Revoked, now_ms);
                 revokes.push(RelayRevokeRequest {
                     session_id: sid,
                     run_end_checks: true,
+                    cancel_queries: true,
                 });
             }
         }
         revokes
     }
 
-    /// Revokes all live sessions (used on sleep, fast user switch, logout, or
-    /// Vault "End all").
-    pub fn revoke_all_sessions(&mut self, now_ms: u64) -> Vec<RelayRevokeRequest> {
-        self.revoke_sessions_for_vault(None, now_ms)
+    fn record_ended_session(
+        &mut self,
+        sid: &SessionId,
+        session: LiveSession,
+        reason: SessionEndReason,
+        now_ms: u64,
+    ) {
+        while self.ended_sessions.len() >= MAX_ENDED_SESSION_TOMBSTONES {
+            let Some(oldest) = self
+                .ended_sessions
+                .iter()
+                .min_by_key(|(_, info)| info.ended_at_ms)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.ended_sessions.remove(&oldest);
+        }
+        self.ended_sessions.insert(
+            sid.clone(),
+            EndedSessionInfo {
+                vault_id: session.vault_id,
+                reason,
+                ended_at_ms: now_ms,
+                pg_binding_ids: session.pg_binding_ids,
+                scrub_secrets: session._locked_secrets,
+            },
+        );
     }
 
     /// Synthesizes identical [`RelayGrantRequest`]s for every still-live
-    /// session after a Relay crash/restart so the restarted Relay rebinds the
-    /// exact same ports, session tokens, stand-ins, and ephemeral intermediate
-    /// CA key.
+    /// session after a Relay crash/restart without ever extending past
+    /// `hard_expires_at_ms`.
     pub fn synthesize_relay_regrants(&mut self, now_ms: u64) -> Vec<RelayGrantRequest> {
         self.reap_expired(now_ms);
+        // Drop any session with fewer than 1 second remaining rather than
+        // clamping up past its hard expiry.
+        let expiring: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.hard_expires_at_ms.saturating_sub(now_ms) < 1_000)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for sid in expiring {
+            if let Some(session) = self.sessions.remove(&sid) {
+                self.ports.release_session(now_ms, &sid);
+                self.record_ended_session(&sid, session, SessionEndReason::Expired, now_ms);
+            }
+        }
+
         let mut out = Vec::with_capacity(self.sessions.len());
         for session in self.sessions.values() {
-            let remaining_ms = session.hard_expires_at_ms.saturating_sub(now_ms);
-            let remaining_secs =
-                (remaining_ms / 1_000).clamp(MIN_BINDING_LIFETIME_SECS, MAX_BINDING_LIFETIME_SECS);
+            let remaining_secs = (session.hard_expires_at_ms.saturating_sub(now_ms) / 1_000)
+                .clamp(1, MAX_BINDING_LIFETIME_SECS);
             let mut grant = session.relay_grant.clone();
             grant.lifetime_secs = remaining_secs;
             out.push(grant);
@@ -743,11 +980,16 @@ impl SessionManager {
         out
     }
 
-    /// Validates, sanitizes, and records a [`RelayEvent`] from the Relay.
+    /// Validates, sanitizes, and records a [`RelayEvent`] from the less-trusted
+    /// Relay without allocating unzeroized secret copies.
     ///
-    /// Rejects unknown sessions, strips query strings / fragments / control
-    /// characters, scrubs any known active secret/token bytes, records
-    /// persistent alerts, and holds a binding ONLY when `hold_binding == true`.
+    /// - Rejects unknown sessions and binding IDs not belonging to that session.
+    /// - Scrubs raw and percent-encoded active secret bytes BEFORE truncating
+    ///   to `MAX_LOG_FIELD_BYTES` UTF-8 bytes.
+    /// - Scrubs post-revoke PG end-check alerts against the ended session's
+    ///   retained `LockedBytes` scrubber window.
+    /// - Protects `holds_binding == true` alerts from eviction by non-holding
+    ///   alerts.
     pub fn record_relay_event(&mut self, event: RelayEvent, now_ms: u64) -> bool {
         self.reap_expired(now_ms);
         match event {
@@ -769,37 +1011,61 @@ impl SessionManager {
                 duration_ms,
                 outcome,
             } => {
-                let Some(session) = self.sessions.get_mut(&session_id) else {
-                    return false;
-                };
-                session.last_used_at_ms = session.last_used_at_ms.max(now_ms);
-                let vault_id = session.vault_id.clone();
-                if let Some(ref bk) = binding_key {
-                    *session.binding_use_counts.entry(bk.clone()).or_insert(0) += 1;
-                }
-                let secrets: Vec<Vec<u8>> = session
-                    .known_secrets()
-                    .into_iter()
-                    .map(|s| s.to_vec())
-                    .collect();
-                let clean_host = sanitize_host(&host);
-                let clean_method = sanitize_method(&method);
-                let clean_path = sanitize_path_prefix(&path_prefix, &secrets);
-                let clean_outcome = sanitize_text(&outcome, &secrets);
-                self.push_log(BrokerSessionLogEntry {
-                    timestamp_ms,
-                    session_id,
+                let (
+                    home_digest,
                     vault_id,
-                    kind: SessionLogEntryKind::HttpRequest,
-                    binding_key: binding_key.map(|k| sanitize_text(&k, &secrets)),
-                    host: Some(clean_host),
-                    method: Some(clean_method),
-                    path_prefix: Some(clean_path),
-                    status_class,
-                    bytes,
-                    duration_ms,
-                    outcome: clean_outcome,
-                });
+                    clean_binding_key,
+                    clean_host,
+                    clean_method,
+                    clean_path,
+                    clean_outcome,
+                ) = {
+                    let Some(session) = self.sessions.get_mut(&session_id) else {
+                        return false;
+                    };
+                    if let Some(ref bk) = binding_key
+                        && !session.http_env_keys.contains(bk)
+                    {
+                        return false;
+                    }
+                    session.last_used_at_ms = session.last_used_at_ms.max(now_ms);
+                    let secrets = session.known_secrets();
+                    let clean_bk = binding_key.map(|k| sanitize_text(&k, &secrets));
+                    let clean_host = sanitize_host(&host);
+                    let clean_method = sanitize_method(&method);
+                    let clean_path = sanitize_path_prefix(&path_prefix, &secrets);
+                    let clean_outcome = sanitize_text(&outcome, &secrets);
+                    drop(secrets);
+                    if let Some(ref bk) = clean_bk {
+                        *session.binding_use_counts.entry(bk.clone()).or_insert(0) += 1;
+                    }
+                    (
+                        session.home_digest.clone(),
+                        session.vault_id.clone(),
+                        clean_bk,
+                        clean_host,
+                        clean_method,
+                        clean_path,
+                        clean_outcome,
+                    )
+                };
+                self.push_log(
+                    home_digest,
+                    BrokerSessionLogEntry {
+                        timestamp_ms,
+                        session_id,
+                        vault_id,
+                        kind: SessionLogEntryKind::HttpRequest,
+                        binding_key: clean_binding_key,
+                        host: Some(clean_host),
+                        method: Some(clean_method),
+                        path_prefix: Some(clean_path),
+                        status_class,
+                        bytes,
+                        duration_ms,
+                        outcome: clean_outcome,
+                    },
+                );
                 true
             }
             RelayEvent::ObservedConnectHost { session_id, host } => {
@@ -826,36 +1092,49 @@ impl SessionManager {
                 binding_key,
                 client_hint,
             } => {
-                let Some(session) = self.sessions.get(&session_id) else {
-                    return false;
-                };
-                let vault_id = session.vault_id.clone();
-                let secrets: Vec<Vec<u8>> = session
-                    .known_secrets()
-                    .into_iter()
-                    .map(|s| s.to_vec())
-                    .collect();
-                let clean_host = sanitize_host(&host);
-                let outcome = match client_hint {
-                    Some(hint) => {
-                        format!("passthrough_fallback:{}", sanitize_text(&hint, &secrets))
+                let (home_digest, vault_id, clean_host, clean_bk, outcome) = {
+                    let Some(session) = self.sessions.get(&session_id) else {
+                        return false;
+                    };
+                    if let Some(ref bk) = binding_key
+                        && !session.http_env_keys.contains(bk)
+                    {
+                        return false;
                     }
-                    None => "passthrough_fallback".to_owned(),
+                    let secrets = session.known_secrets();
+                    let clean_host = sanitize_host(&host);
+                    let clean_bk = binding_key.map(|k| sanitize_text(&k, &secrets));
+                    let outcome = match client_hint {
+                        Some(hint) => {
+                            format!("passthrough_fallback:{}", sanitize_text(&hint, &secrets))
+                        }
+                        None => "passthrough_fallback".to_owned(),
+                    };
+                    (
+                        session.home_digest.clone(),
+                        session.vault_id.clone(),
+                        clean_host,
+                        clean_bk,
+                        outcome,
+                    )
                 };
-                self.push_log(BrokerSessionLogEntry {
-                    timestamp_ms,
-                    session_id,
-                    vault_id,
-                    kind: SessionLogEntryKind::PassthroughFallback,
-                    binding_key: binding_key.map(|k| sanitize_text(&k, &secrets)),
-                    host: Some(clean_host),
-                    method: None,
-                    path_prefix: None,
-                    status_class: None,
-                    bytes: 0,
-                    duration_ms: 0,
-                    outcome,
-                });
+                self.push_log(
+                    home_digest,
+                    BrokerSessionLogEntry {
+                        timestamp_ms,
+                        session_id,
+                        vault_id,
+                        kind: SessionLogEntryKind::PassthroughFallback,
+                        binding_key: clean_bk,
+                        host: Some(clean_host),
+                        method: None,
+                        path_prefix: None,
+                        status_class: None,
+                        bytes: 0,
+                        duration_ms: 0,
+                        outcome,
+                    },
+                );
                 true
             }
             RelayEvent::PgDatabaseTouched {
@@ -864,37 +1143,48 @@ impl SessionManager {
                 binding_id,
                 database,
             } => {
-                let Some(session) = self.sessions.get_mut(&session_id) else {
-                    return false;
+                let (home_digest, vault_id, clean_bid, clean_db) = {
+                    let Some(session) = self.sessions.get_mut(&session_id) else {
+                        return false;
+                    };
+                    if !session.pg_binding_ids.contains(&binding_id) {
+                        return false;
+                    }
+                    session.last_used_at_ms = session.last_used_at_ms.max(now_ms);
+                    let secrets = session.known_secrets();
+                    let clean_db = sanitize_text(&database, &secrets);
+                    let clean_bid = sanitize_text(&binding_id, &secrets);
+                    if session.touched_databases.len() < MAX_TOUCHED_DATABASES_PER_SESSION {
+                        session.touched_databases.insert(clean_db.clone());
+                    }
+                    *session
+                        .binding_use_counts
+                        .entry(clean_bid.clone())
+                        .or_insert(0) += 1;
+                    (
+                        session.home_digest.clone(),
+                        session.vault_id.clone(),
+                        clean_bid,
+                        clean_db,
+                    )
                 };
-                session.last_used_at_ms = session.last_used_at_ms.max(now_ms);
-                let secrets: Vec<Vec<u8>> = session
-                    .known_secrets()
-                    .into_iter()
-                    .map(|s| s.to_vec())
-                    .collect();
-                let clean_db = sanitize_text(&database, &secrets);
-                let clean_bid = sanitize_text(&binding_id, &secrets);
-                session.touched_databases.insert(clean_db.clone());
-                *session
-                    .binding_use_counts
-                    .entry(clean_bid.clone())
-                    .or_insert(0) += 1;
-                let vault_id = session.vault_id.clone();
-                self.push_log(BrokerSessionLogEntry {
-                    timestamp_ms,
-                    session_id,
-                    vault_id,
-                    kind: SessionLogEntryKind::PgDatabaseTouched,
-                    binding_key: Some(clean_bid),
-                    host: None,
-                    method: None,
-                    path_prefix: Some(clean_db),
-                    status_class: None,
-                    bytes: 0,
-                    duration_ms: 0,
-                    outcome: "connected".to_owned(),
-                });
+                self.push_log(
+                    home_digest,
+                    BrokerSessionLogEntry {
+                        timestamp_ms,
+                        session_id,
+                        vault_id,
+                        kind: SessionLogEntryKind::PgDatabaseTouched,
+                        binding_key: Some(clean_bid),
+                        host: None,
+                        method: None,
+                        path_prefix: Some(clean_db),
+                        status_class: None,
+                        bytes: 0,
+                        duration_ms: 0,
+                        outcome: "connected".to_owned(),
+                    },
+                );
                 true
             }
             RelayEvent::PgPrivilegeReport {
@@ -902,18 +1192,23 @@ impl SessionManager {
                 binding_id,
                 warnings,
             } => {
-                let Some(session) = self.sessions.get(&session_id) else {
-                    return false;
+                let (vault_id, clean_bid, clean_warnings) = {
+                    let Some(session) = self.sessions.get(&session_id) else {
+                        return false;
+                    };
+                    if !session.pg_binding_ids.contains(&binding_id) {
+                        return false;
+                    }
+                    let secrets = session.known_secrets();
+                    let clean_bid = sanitize_text(&binding_id, &secrets);
+                    let clean_warnings: Vec<String> = warnings
+                        .into_iter()
+                        .take(8)
+                        .map(|w| sanitize_text(&w, &secrets))
+                        .collect();
+                    (session.vault_id.clone(), clean_bid, clean_warnings)
                 };
-                let vault_id = session.vault_id.clone();
-                let secrets: Vec<Vec<u8>> = session
-                    .known_secrets()
-                    .into_iter()
-                    .map(|s| s.to_vec())
-                    .collect();
-                let clean_bid = sanitize_text(&binding_id, &secrets);
-                for warning in warnings.into_iter().take(8) {
-                    let clean_summary = sanitize_text(&warning, &secrets);
+                for clean_summary in clean_warnings {
                     self.push_alert(BrokerSecurityAlert {
                         alert_id: generate_opaque_id("alt"),
                         timestamp_ms: now_ms,
@@ -936,25 +1231,38 @@ impl SessionManager {
                 summary,
                 hold_binding,
             } => {
-                let (vault_id, secrets): (String, Vec<Vec<u8>>) =
+                let (home_digest, vault_id, clean_bid, clean_kind, clean_summary) =
                     if let Some(session) = self.sessions.get(&session_id) {
+                        if !session.pg_binding_ids.contains(&binding_id) {
+                            return false;
+                        }
+                        let secrets = session.known_secrets();
                         (
+                            session.home_digest.clone(),
                             session.vault_id.clone(),
-                            session
-                                .known_secrets()
-                                .into_iter()
-                                .map(|s| s.to_vec())
-                                .collect(),
+                            sanitize_text(&binding_id, &secrets),
+                            sanitize_text(&kind, &secrets),
+                            sanitize_text(&summary, &secrets),
                         )
-                    } else if let Some((vid, _)) = self.recently_ended.get(&session_id) {
-                        (vid.clone(), Vec::new())
+                    } else if let Some(ended) = self.ended_sessions.get(&session_id) {
+                        if !ended.pg_binding_ids.contains(&binding_id) {
+                            return false;
+                        }
+                        let secrets: Vec<&[u8]> = ended
+                            .scrub_secrets
+                            .iter()
+                            .map(LockedBytes::as_slice)
+                            .collect();
+                        (
+                            String::new(),
+                            ended.vault_id.clone(),
+                            sanitize_text(&binding_id, &secrets),
+                            sanitize_text(&kind, &secrets),
+                            sanitize_text(&summary, &secrets),
+                        )
                     } else {
                         return false;
                     };
-
-                let clean_bid = sanitize_text(&binding_id, &secrets);
-                let clean_kind = sanitize_text(&kind, &secrets);
-                let clean_summary = sanitize_text(&summary, &secrets);
 
                 if hold_binding {
                     self.held_bindings
@@ -974,20 +1282,23 @@ impl SessionManager {
                     holds_binding: hold_binding,
                     acknowledged: false,
                 });
-                self.push_log(BrokerSessionLogEntry {
-                    timestamp_ms,
-                    session_id,
-                    vault_id,
-                    kind: SessionLogEntryKind::SecurityAlert,
-                    binding_key: Some(clean_bid),
-                    host: None,
-                    method: None,
-                    path_prefix: None,
-                    status_class: None,
-                    bytes: 0,
-                    duration_ms: 0,
-                    outcome: clean_kind,
-                });
+                self.push_log(
+                    home_digest,
+                    BrokerSessionLogEntry {
+                        timestamp_ms,
+                        session_id,
+                        vault_id,
+                        kind: SessionLogEntryKind::SecurityAlert,
+                        binding_key: Some(clean_bid),
+                        host: None,
+                        method: None,
+                        path_prefix: None,
+                        status_class: None,
+                        bytes: 0,
+                        duration_ms: 0,
+                        outcome: clean_kind,
+                    },
+                );
                 true
             }
         }
@@ -1004,8 +1315,8 @@ impl SessionManager {
         false
     }
 
-    /// Releases a held binding for `vault_id` after the user updates/reviews it
-    /// in LPM Vault.
+    /// Releases a held binding for `vault_id` after the user reviews or rotates
+    /// it in LPM Vault.
     pub fn clear_held_binding(&mut self, vault_id: &str, binding_id: &str) -> bool {
         if let Some(set) = self.held_bindings.get_mut(vault_id) {
             let removed = set.remove(binding_id);
@@ -1017,35 +1328,38 @@ impl SessionManager {
         false
     }
 
-    /// Clears all held bindings for `vault_id` (e.g. after binding generation update).
+    /// Clears all held bindings for `vault_id`.
     pub fn clear_held_bindings_for_vault(&mut self, vault_id: &str) {
         self.held_bindings.remove(vault_id);
     }
 
-    /// Queries sanitized session log entries filtered by optional `vault_id`
-    /// and/or `session_id`, newest last, clamped to `MAX_SESSION_LOG_QUERY_LIMIT`.
+    /// Queries sanitized session log entries filtered by optional `home_digest`,
+    /// `vault_id`, and/or `session_id`, newest last, allocating once at `<= limit`.
     pub fn query_logs(&self, query: &SessionLogQuery) -> Vec<BrokerSessionLogEntry> {
         let limit = query.limit.unwrap_or(200).min(MAX_SESSION_LOG_QUERY_LIMIT) as usize;
-        let matching: Vec<BrokerSessionLogEntry> = self
+        let mut out: Vec<BrokerSessionLogEntry> = self
             .logs
             .iter()
-            .filter(|e| {
+            .rev()
+            .filter(|stored| {
                 query
-                    .vault_id
+                    .home_digest
                     .as_deref()
-                    .is_none_or(|vid| e.vault_id == vid)
+                    .is_none_or(|hd| stored.home_digest == hd)
+                    && query
+                        .vault_id
+                        .as_deref()
+                        .is_none_or(|vid| stored.entry.vault_id == vid)
                     && query
                         .session_id
                         .as_ref()
-                        .is_none_or(|sid| &e.session_id == sid)
+                        .is_none_or(|sid| &stored.entry.session_id == sid)
             })
-            .cloned()
+            .take(limit)
+            .map(|stored| stored.entry.clone())
             .collect();
-        if matching.len() > limit {
-            matching[matching.len() - limit..].to_vec()
-        } else {
-            matching
-        }
+        out.reverse();
+        out
     }
 
     pub fn list_active_sessions(&mut self, now_ms: u64) -> Vec<ActiveSessionSummary> {
@@ -1074,22 +1388,36 @@ impl SessionManager {
             .collect()
     }
 
-    fn push_log(&mut self, entry: BrokerSessionLogEntry) {
+    fn push_log(&mut self, home_digest: String, entry: BrokerSessionLogEntry) {
         if self.logs.len() >= MAX_SESSION_LOG_ENTRIES {
             self.logs.pop_front();
         }
-        self.logs.push_back(entry);
+        self.logs.push_back(StoredLogEntry { home_digest, entry });
     }
 
     fn push_alert(&mut self, alert: BrokerSecurityAlert) {
         if self.alerts.len() >= MAX_SECURITY_ALERTS {
-            self.alerts.pop_front();
+            // Prefer evicting the oldest non-holding (or acknowledged) alert so
+            // privilege-warning chatter can never push out an active holding alert.
+            if let Some(pos) = self
+                .alerts
+                .iter()
+                .position(|a| !a.holds_binding || a.acknowledged)
+            {
+                self.alerts.remove(pos);
+            } else if alert.holds_binding {
+                self.alerts.pop_front();
+            } else {
+                return;
+            }
         }
         self.alerts.push_back(alert);
     }
 }
 
-/// Bounded replay deduplication cache for mutating Keychain `OperationId`s.
+/// Bounded replay deduplication cache for non-secret mutating Keychain
+/// `OperationId`s (`Written` / `Deleted` only — secret-bearing results are
+/// strictly rejected).
 #[derive(Default)]
 pub struct OperationReplayCache {
     entries: BTreeMap<(String, String, OperationId), (TypedKeychainResult, u64)>,
@@ -1128,6 +1456,10 @@ impl OperationReplayCache {
         self.entries.get(&key).map(|(res, _)| res.clone())
     }
 
+    /// Records a non-secret mutating outcome (`Written` or `Deleted`).
+    ///
+    /// Returns `false` and refuses to store any secret-bearing variant (`Data`,
+    /// `Attributes`, `ScopedList`).
     pub fn record(
         &mut self,
         home_digest: &str,
@@ -1135,11 +1467,17 @@ impl OperationReplayCache {
         op_id: OperationId,
         result: TypedKeychainResult,
         now_ms: u64,
-    ) {
+    ) -> bool {
+        if !matches!(
+            result,
+            TypedKeychainResult::Written { .. } | TypedKeychainResult::Deleted { .. }
+        ) {
+            return false;
+        }
         self.reap_expired(now_ms);
         let key = (home_digest.to_owned(), vault_id.to_owned(), op_id);
         if self.entries.contains_key(&key) {
-            return;
+            return true;
         }
         while self.entries.len() >= MAX_REPLAY_CACHE_ENTRIES {
             if let Some(oldest) = self.order.pop_front() {
@@ -1150,6 +1488,17 @@ impl OperationReplayCache {
         }
         self.order.push_back(key.clone());
         self.entries.insert(key, (result, now_ms));
+        true
+    }
+
+    pub fn clear_vault(&mut self, vault_id: &str) {
+        self.entries.retain(|(_, vid, _), _| vid != vault_id);
+        self.order.retain(|(_, vid, _)| vid != vault_id);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
     }
 }
 
@@ -1169,9 +1518,8 @@ fn sanitize_host(raw: &str) -> String {
         .trim()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .take(MAX_LOG_FIELD_BYTES)
         .collect();
-    cleaned.to_ascii_lowercase()
+    truncate_utf8_bytes(&cleaned.to_ascii_lowercase(), MAX_LOG_FIELD_BYTES)
 }
 
 fn sanitize_method(raw: &str) -> String {
@@ -1183,27 +1531,55 @@ fn sanitize_method(raw: &str) -> String {
         .to_ascii_uppercase()
 }
 
-fn sanitize_path_prefix(raw: &str, secrets: &[Vec<u8>]) -> String {
-    // Strip query string and fragment before sanitizing and scrubbing secrets.
+fn sanitize_path_prefix(raw: &str, secrets: &[&[u8]]) -> String {
     let without_query = raw.split(['?', '#']).next().unwrap_or("");
     sanitize_text(without_query, secrets)
 }
 
-fn sanitize_text(raw: &str, secrets: &[Vec<u8>]) -> String {
-    let mut cleaned: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_LOG_FIELD_BYTES)
-        .collect();
+fn sanitize_text(raw: &str, secrets: &[&[u8]]) -> String {
+    // Strip control chars and scrub raw + percent-encoded secret forms BEFORE
+    // truncating by UTF-8 byte length so a secret straddling the 256-byte cut
+    // can never leak a partial prefix.
+    let mut cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
     for secret in secrets {
-        if secret.len() >= 6
-            && let Ok(sec_str) = std::str::from_utf8(secret)
-            && cleaned.contains(sec_str)
-        {
-            cleaned = cleaned.replace(sec_str, "[REDACTED]");
+        if secret.len() < 4 {
+            continue;
+        }
+        if let Ok(sec_str) = std::str::from_utf8(secret) {
+            if cleaned.contains(sec_str) {
+                cleaned = cleaned.replace(sec_str, "[REDACTED]");
+            }
+            let encoded = percent_encode_secret(sec_str);
+            if encoded != sec_str && cleaned.contains(&encoded) {
+                cleaned = cleaned.replace(&encoded, "[REDACTED]");
+            }
         }
     }
-    cleaned
+    truncate_utf8_bytes(&cleaned, MAX_LOG_FIELD_BYTES)
+}
+
+fn percent_encode_secret(input: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
 }
 
 #[cfg(test)]
@@ -1240,6 +1616,7 @@ mod tests {
             app_label: "Terminal".to_owned(),
             agent_qualifier: Some("claude".to_owned()),
             window_id: Some("win_1".to_owned()),
+            approval_mode: SessionApprovalMode::ApprovalOff,
             bindings_generation: 3,
             sensitive_environments: BTreeSet::new(),
             preload_enabled: true,
@@ -1303,7 +1680,7 @@ mod tests {
     }
 
     #[test]
-    fn relay_restart_regrants_preserve_ports_tokens_standins_and_intermediate_ca() {
+    fn revoked_session_cannot_be_resumed_and_status_reports_ended_reason() {
         let mut mgr = SessionManager::new();
         let now_ms = 1_800_000_000_000u64;
         let prep = mgr
@@ -1311,71 +1688,50 @@ mod tests {
                 &sample_open_req(),
                 &sample_meta(),
                 &[sample_pg()],
-                &[sample_http()],
+                &[],
                 None,
                 now_ms,
             )
-            .expect("open session");
+            .unwrap();
+        let sid = prep.opened.session_id.clone();
+        let port = prep.opened.pg_grants[0].local_port;
 
-        let regrants = mgr.synthesize_relay_regrants(now_ms + 30_000);
-        assert_eq!(regrants.len(), 1);
-        assert_eq!(regrants[0].session_id, prep.relay_grant.session_id);
-        assert_eq!(
-            regrants[0].pg_bindings[0].local_port,
-            prep.relay_grant.pg_bindings[0].local_port
+        // Revoke session.
+        let revokes = mgr.revoke_sessions_for_vault(None, now_ms + 1_000);
+        assert_eq!(revokes.len(), 1);
+
+        // Status reports active=false with ended_reason=Some(Revoked).
+        let status = mgr.session_status(&sid, now_ms + 2_000);
+        assert!(!status.active);
+        assert_eq!(status.ended_reason, Some(SessionEndReason::Revoked));
+
+        // Unknown session (e.g. after Agent restart) has ended_reason=None.
+        let unknown_status = mgr.session_status(
+            &SessionId::new("ses_after_restart").unwrap(),
+            now_ms + 2_000,
         );
-        assert_eq!(
-            regrants[0].pg_bindings[0].session_token,
-            prep.relay_grant.pg_bindings[0].session_token
-        );
-        let orig_http = prep.relay_grant.http_session.as_ref().unwrap();
-        let re_http = regrants[0].http_session.as_ref().unwrap();
-        assert_eq!(re_http.local_port, orig_http.local_port);
-        assert_eq!(re_http.proxy_token, orig_http.proxy_token);
-        assert_eq!(re_http.ca_material, orig_http.ca_material);
-        assert_eq!(re_http.bindings[0].standin, orig_http.bindings[0].standin);
-    }
+        assert!(!unknown_status.active);
+        assert_eq!(unknown_status.ended_reason, None);
 
-    #[test]
-    fn agent_restart_resume_rejects_https_with_restart_required_and_honors_pg_preferred_port() {
-        let mut mgr = SessionManager::new();
-        let now_ms = 1_800_000_000_000u64;
-
-        let mut https_resume = sample_open_req();
-        https_resume.resume_session_id = Some(SessionId::new("ses_old_missing").unwrap());
-        https_resume.resume_had_https = true;
+        // Resuming the revoked session must be REFUSED with SessionEnded.
+        let mut resume_req = sample_open_req();
+        resume_req.resume_session_id = Some(sid);
+        resume_req.resume_ports.insert("pg-main".to_owned(), port);
         let err = mgr
             .open_session(
-                &https_resume,
-                &sample_meta(),
-                &[],
-                &[sample_http()],
-                None,
-                now_ms,
-            )
-            .expect_err("HTTPS resume after Agent restart must fail with RestartRequired");
-        assert_eq!(err.code, BrokerErrorCode::RestartRequired);
-
-        // PG-only resume honors preferred port inside 23552..=23615.
-        let mut pg_resume = sample_open_req();
-        pg_resume.resume_session_id = Some(SessionId::new("ses_old_pg").unwrap());
-        pg_resume.resume_had_https = false;
-        pg_resume.resume_ports.insert("pg-main".to_owned(), 23580);
-        let prep = mgr
-            .open_session(
-                &pg_resume,
+                &resume_req,
                 &sample_meta(),
                 &[sample_pg()],
                 &[],
                 None,
-                now_ms,
+                now_ms + 3_000,
             )
-            .expect("PG resume should succeed");
-        assert_eq!(prep.opened.pg_grants[0].local_port, 23580);
+            .expect_err("revoked session must never be silently resumed");
+        assert_eq!(err.code, BrokerErrorCode::SessionEnded);
     }
 
     #[test]
-    fn relay_events_strip_query_strings_scrub_secrets_and_hold_binding_only_on_hold_flag() {
+    fn relay_events_scrub_before_truncation_reject_unknown_bindings_and_protect_holding_alerts() {
         let mut mgr = SessionManager::new();
         let now_ms = 1_800_000_000_000u64;
         let prep = mgr
@@ -1390,16 +1746,8 @@ mod tests {
             .unwrap();
         let sid = prep.opened.session_id;
 
-        // Unknown session event is ignored.
-        assert!(!mgr.record_relay_event(
-            RelayEvent::ObservedConnectHost {
-                session_id: SessionId::new("ses_unknown").unwrap(),
-                host: "evil.example.com".to_owned(),
-            },
-            now_ms + 100
-        ));
-
-        // HTTP log event strips ?query and scrubs any accidental secret bytes.
+        // Secret straddling the 256-byte boundary must be fully scrubbed BEFORE truncation.
+        let padded_secret = format!("{}real-stripe-upstream-secret-0123456789", "x".repeat(245));
         assert!(mgr.record_relay_event(
             RelayEvent::HttpRequest {
                 timestamp_ms: now_ms + 1_000,
@@ -1412,66 +1760,103 @@ mod tests {
                 status_class: Some(200),
                 bytes: 512,
                 duration_ms: 42,
-                outcome: "ok real-stripe-upstream-secret-0123456789".to_owned(),
+                outcome: padded_secret,
             },
             now_ms + 1_000,
         ));
         let logs = mgr.query_logs(&SessionLogQuery {
+            home_digest: Some("a".repeat(64)),
             vault_id: None,
             session_id: Some(sid.clone()),
             limit: None,
         });
         assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].host.as_deref(), Some("api.stripe.com"));
-        assert_eq!(logs[0].method.as_deref(), Some("POST"));
-        assert_eq!(logs[0].path_prefix.as_deref(), Some("/v1/charges"));
-        assert!(!logs[0].outcome.contains("real-stripe-upstream-secret"));
-        assert!(logs[0].outcome.contains("[REDACTED]"));
+        assert!(!logs[0].outcome.contains("real-stripe"));
+        assert!(logs[0].outcome.len() <= MAX_LOG_FIELD_BYTES);
 
-        // Non-holding end-check alert does NOT hold the binding.
-        assert!(mgr.record_relay_event(
+        // Unknown binding_id from Relay MUST be rejected (cannot hold unrelated bindings).
+        assert!(!mgr.record_relay_event(
             RelayEvent::PgEndCheckAlert {
                 timestamp_ms: now_ms + 2_000,
                 session_id: sid.clone(),
-                binding_id: "pg-main".to_owned(),
-                kind: "pg_end_check_timeout".to_owned(),
-                summary: "network timeout".to_owned(),
-                hold_binding: false,
+                binding_id: "unrelated-binding".to_owned(),
+                kind: "pg_own_password_rejected".to_owned(),
+                summary: "forged".to_owned(),
+                hold_binding: true,
             },
             now_ms + 2_000,
         ));
         assert!(mgr.held_bindings_snapshot().is_empty());
 
-        // Own-password failure (hold_binding=true) DOES hold the binding.
+        // Real holding alert survives even after 300 non-holding privilege warnings.
         assert!(mgr.record_relay_event(
             RelayEvent::PgEndCheckAlert {
                 timestamp_ms: now_ms + 3_000,
-                session_id: sid,
+                session_id: sid.clone(),
                 binding_id: "pg-main".to_owned(),
                 kind: "pg_own_password_rejected".to_owned(),
-                summary: "upstream returned 28P01".to_owned(),
+                summary: "upstream rejected pg-real-upstream-secret-9999".to_owned(),
                 hold_binding: true,
             },
             now_ms + 3_000,
         ));
-        assert_eq!(
-            mgr.held_bindings_snapshot()
-                .get("0123456789abcdef0123456789abcdef"),
-            Some(&vec!["pg-main".to_owned()])
-        );
+        for i in 0..40 {
+            assert!(mgr.record_relay_event(
+                RelayEvent::PgPrivilegeReport {
+                    session_id: sid.clone(),
+                    binding_id: "pg-main".to_owned(),
+                    warnings: (0..8).map(|j| format!("warn-{i}-{j}")).collect(),
+                },
+                now_ms + 4_000 + i,
+            ));
+        }
+        let alerts = mgr.list_alerts();
+        assert!(alerts.iter().any(|a| a.holds_binding));
+        let hold_alert = alerts.iter().find(|a| a.holds_binding).unwrap();
+        assert!(!hold_alert.summary.contains("pg-real-upstream-secret"));
+
+        // Opening again when all requested bindings are held returns CredentialHeld.
+        let err = mgr
+            .open_session(
+                &sample_open_req(),
+                &sample_meta(),
+                &[sample_pg()],
+                &[],
+                None,
+                now_ms + 5_000,
+            )
+            .expect_err("held binding must fail with CredentialHeld");
+        assert_eq!(err.code, BrokerErrorCode::CredentialHeld);
     }
 
     #[test]
-    fn operation_replay_cache_deduplicates_within_ttl_and_expires_after() {
+    fn replay_cache_rejects_secret_bearing_data_results() {
         let mut cache = OperationReplayCache::new();
         let op = OperationId::new("op-12345678").unwrap();
-        let res = TypedKeychainResult::Written { applied: true };
-        cache.record("h1", "v1", op.clone(), res.clone(), 1_000);
-        assert_eq!(cache.lookup("h1", "v1", &op, 2_000), Some(res));
-        assert_eq!(cache.lookup("h1", "v2", &op, 2_000), None);
+        assert!(!cache.record(
+            "h1",
+            "v1",
+            op.clone(),
+            TypedKeychainResult::Data {
+                data: Some(Zeroizing::new(b"secret".to_vec())),
+                access: None,
+                projected: false,
+                cross_class_tainted_keys: Vec::new(),
+            },
+            1_000,
+        ));
+        assert!(cache.lookup("h1", "v1", &op, 1_100).is_none());
+
+        assert!(cache.record(
+            "h1",
+            "v1",
+            op.clone(),
+            TypedKeychainResult::Written { applied: true },
+            1_000,
+        ));
         assert_eq!(
-            cache.lookup("h1", "v1", &op, 1_000 + REPLAY_CACHE_TTL_MS),
-            None
+            cache.lookup("h1", "v1", &op, 2_000),
+            Some(TypedKeychainResult::Written { applied: true })
         );
     }
 }

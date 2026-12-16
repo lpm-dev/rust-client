@@ -1,16 +1,20 @@
-//! Locked-screen in-memory secret cache with strict 8-project and 1 MiB global
-//! LRU eviction caps, per-project & per-environment-class isolation, and
-//! `Zeroizing` wiping on every eviction or invalidation.
+//! Locked-screen in-memory secret cache pinned with `mlock`, enforcing strict
+//! 8-project, 256-entry, and 1 MiB global LRU caps, strict project +
+//! environment-class isolation, and locked-screen-only reads.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use lpm_broker_protocol::EnvironmentClass;
 use zeroize::Zeroizing;
 
+use crate::mlock::LockedBytes;
+
 /// Maximum distinct `(home_digest, vault_id)` projects retained simultaneously.
 pub const MAX_CACHED_PROJECTS: usize = 8;
-/// Maximum total payload bytes retained across all cached entries (1 MiB).
+/// Maximum total accounted bytes (keys + metadata + payloads) across all entries (1 MiB).
 pub const MAX_CACHE_TOTAL_BYTES: usize = 1024 * 1024;
+/// Maximum distinct entries retained globally across all cached projects.
+pub const MAX_CACHE_ENTRIES: usize = 256;
 /// Maximum time approval-off entries stay usable after the screen locks (12 h).
 pub const APPROVAL_OFF_POST_LOCK_MAX_MS: u64 = 12 * 60 * 60 * 1_000;
 
@@ -24,15 +28,23 @@ pub struct LockedCacheKey {
 }
 
 impl LockedCacheKey {
-    fn project_id(&self) -> (String, String) {
-        (self.home_digest.clone(), self.vault_id.clone())
+    fn project_ref(&self) -> (&str, &str) {
+        (&self.home_digest, &self.vault_id)
+    }
+
+    fn metadata_bytes(&self) -> usize {
+        self.home_digest
+            .len()
+            .saturating_add(self.vault_id.len())
+            .saturating_add(self.account.len())
+            .saturating_add(64)
     }
 }
 
 /// Expiry semantics for a cached entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheApprovalMode {
-    /// Entry belongs to an approval window and expires with that window.
+    /// Entry belongs to a live approval window and expires/clears with it.
     WindowBound {
         window_id: String,
         expires_at_ms: u64,
@@ -44,7 +56,8 @@ pub enum CacheApprovalMode {
 
 #[derive(Clone)]
 struct CacheEntry {
-    payload: Zeroizing<Vec<u8>>,
+    payload: LockedBytes,
+    accounted_bytes: usize,
     mode: CacheApprovalMode,
     last_access_seq: u64,
 }
@@ -103,11 +116,8 @@ impl LockedScreenCache {
         }
     }
 
-    /// Inserts or replaces a cached payload, enforcing the 1 MiB global byte cap
-    /// and 8-project global cap via LRU eviction.
-    ///
-    /// Returns `false` if `payload.len() > MAX_CACHE_TOTAL_BYTES` or the entry
-    /// is already expired at `now_ms`.
+    /// Inserts or replaces a cached payload, enforcing the 8-project,
+    /// 256-entry, and 1 MiB accounted-byte caps via LRU eviction.
     pub fn put(
         &mut self,
         key: LockedCacheKey,
@@ -116,7 +126,8 @@ impl LockedScreenCache {
         now_ms: u64,
     ) -> bool {
         self.reap_expired(now_ms);
-        if payload.len() > MAX_CACHE_TOTAL_BYTES {
+        let accounted_bytes = key.metadata_bytes().saturating_add(payload.len());
+        if accounted_bytes > MAX_CACHE_TOTAL_BYTES {
             return false;
         }
         if let CacheApprovalMode::WindowBound { expires_at_ms, .. } = mode
@@ -125,25 +136,25 @@ impl LockedScreenCache {
             return false;
         }
 
-        // Remove any previous version of this exact key first.
         self.remove_entry(&key);
 
-        // Enforce 8-project cap before inserting a new project.
-        let target_project = key.project_id();
-        let existing_projects = self.distinct_projects();
-        if !existing_projects.contains(&target_project)
-            && existing_projects.len() >= MAX_CACHED_PROJECTS
-        {
-            let overflow = existing_projects.len() + 1 - MAX_CACHED_PROJECTS;
+        let project_already_present = self
+            .entries
+            .keys()
+            .any(|k| k.project_ref() == key.project_ref());
+        let project_count = self.project_count();
+        if !project_already_present && project_count >= MAX_CACHED_PROJECTS {
+            let overflow = project_count + 1 - MAX_CACHED_PROJECTS;
             for _ in 0..overflow {
-                if let Some(lru_project) = self.least_recently_used_project() {
-                    self.clear_project(&lru_project.0, &lru_project.1);
+                if let Some((lru_home, lru_vault)) = self.least_recently_used_project() {
+                    self.clear_project(&lru_home, &lru_vault);
                 }
             }
         }
 
-        // Enforce 1 MiB global byte cap via LRU entry eviction.
-        while self.total_bytes.saturating_add(payload.len()) > MAX_CACHE_TOTAL_BYTES {
+        while self.entries.len() >= MAX_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(accounted_bytes) > MAX_CACHE_TOTAL_BYTES
+        {
             let Some(oldest_key) = self
                 .entries
                 .iter()
@@ -156,26 +167,41 @@ impl LockedScreenCache {
         }
 
         self.access_seq = self.access_seq.wrapping_add(1);
-        let len = payload.len();
+        let locked = LockedBytes::new(payload.to_vec());
         self.entries.insert(
             key,
             CacheEntry {
-                payload,
+                payload: locked,
+                accounted_bytes,
                 mode,
                 last_access_seq: self.access_seq,
             },
         );
-        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.total_bytes = self.total_bytes.saturating_add(accounted_bytes);
         true
     }
 
-    /// Reads a cached payload if present and unexpired, updating LRU recency.
-    pub fn get(&mut self, key: &LockedCacheKey, now_ms: u64) -> Option<Zeroizing<Vec<u8>>> {
+    /// Reads a cached payload ONLY while the Mac screen is locked, returning
+    /// `None` whenever unlocked, expired, or mismatched on `required_window_id`.
+    pub fn get(
+        &mut self,
+        key: &LockedCacheKey,
+        required_window_id: Option<&str>,
+        now_ms: u64,
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        if !self.is_screen_locked() {
+            return None;
+        }
         self.reap_expired(now_ms);
         let entry = self.entries.get_mut(key)?;
+        match (&entry.mode, required_window_id) {
+            (CacheApprovalMode::WindowBound { window_id, .. }, Some(req)) if window_id == req => {}
+            (CacheApprovalMode::ApprovalOff, None) => {}
+            _ => return None,
+        }
         self.access_seq = self.access_seq.wrapping_add(1);
         entry.last_access_seq = self.access_seq;
-        Some(entry.payload.clone())
+        Some(Zeroizing::new(entry.payload.as_slice().to_vec()))
     }
 
     /// Clears all entries bound to `window_id`.
@@ -209,7 +235,20 @@ impl LockedScreenCache {
         }
     }
 
-    /// Wipes every cached entry immediately (sleep, logout, FUS, End all, policy change).
+    /// Clears all entries belonging to `vault_id` across all homes.
+    pub fn clear_vault(&mut self, vault_id: &str) {
+        let keys: Vec<LockedCacheKey> = self
+            .entries
+            .keys()
+            .filter(|k| k.vault_id == vault_id)
+            .cloned()
+            .collect();
+        for key in keys {
+            self.remove_entry(&key);
+        }
+    }
+
+    /// Wipes every cached entry immediately.
     pub fn clear_all(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
@@ -221,26 +260,24 @@ impl LockedScreenCache {
     }
 
     pub fn project_count(&self) -> usize {
-        self.distinct_projects().len()
+        let projects: BTreeSet<(&str, &str)> = self
+            .entries
+            .keys()
+            .map(LockedCacheKey::project_ref)
+            .collect();
+        projects.len()
     }
 
     fn remove_entry(&mut self, key: &LockedCacheKey) {
         if let Some(removed) = self.entries.remove(key) {
-            self.total_bytes = self.total_bytes.saturating_sub(removed.payload.len());
+            self.total_bytes = self.total_bytes.saturating_sub(removed.accounted_bytes);
         }
     }
 
-    fn distinct_projects(&self) -> BTreeSet<(String, String)> {
-        self.entries
-            .keys()
-            .map(LockedCacheKey::project_id)
-            .collect()
-    }
-
     fn least_recently_used_project(&self) -> Option<(String, String)> {
-        let mut project_max_seq: BTreeMap<(String, String), u64> = BTreeMap::new();
+        let mut project_max_seq: BTreeMap<(&str, &str), u64> = BTreeMap::new();
         for (k, entry) in &self.entries {
-            let pid = k.project_id();
+            let pid = k.project_ref();
             project_max_seq
                 .entry(pid)
                 .and_modify(|s| *s = (*s).max(entry.last_access_seq))
@@ -249,7 +286,7 @@ impl LockedScreenCache {
         project_max_seq
             .into_iter()
             .min_by_key(|(_, seq)| *seq)
-            .map(|(pid, _)| pid)
+            .map(|((h, v), _)| (h.to_owned(), v.to_owned()))
     }
 }
 
@@ -267,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_eight_project_lru_cap_and_one_mib_byte_cap() {
+    fn refuses_reads_while_unlocked_and_enforces_eight_project_and_one_mib_lru_caps() {
         let mut cache = LockedScreenCache::new();
         for i in 0..MAX_CACHED_PROJECTS {
             assert!(cache.put(
@@ -279,10 +316,26 @@ mod tests {
         }
         assert_eq!(cache.project_count(), 8);
 
-        // Touch project 0 so project 1 becomes LRU.
+        // Unlocked reads must ALWAYS return None.
         assert!(
             cache
-                .get(&key(0, EnvironmentClass::Development, "values"), 1_100)
+                .get(
+                    &key(0, EnvironmentClass::Development, "values"),
+                    None,
+                    1_050
+                )
+                .is_none()
+        );
+
+        cache.on_screen_lock(1_060);
+        // Touch project 0 while locked so project 1 becomes LRU.
+        assert!(
+            cache
+                .get(
+                    &key(0, EnvironmentClass::Development, "values"),
+                    None,
+                    1_100
+                )
                 .is_some()
         );
 
@@ -296,12 +349,20 @@ mod tests {
         assert_eq!(cache.project_count(), 8);
         assert!(
             cache
-                .get(&key(1, EnvironmentClass::Development, "values"), 1_300)
+                .get(
+                    &key(1, EnvironmentClass::Development, "values"),
+                    None,
+                    1_300
+                )
                 .is_none()
         );
         assert!(
             cache
-                .get(&key(0, EnvironmentClass::Development, "values"), 1_300)
+                .get(
+                    &key(0, EnvironmentClass::Development, "values"),
+                    None,
+                    1_300
+                )
                 .is_some()
         );
 
@@ -334,17 +395,17 @@ mod tests {
             CacheApprovalMode::ApprovalOff,
             1_000,
         ));
-        assert!(cache.get(&prod, 1_000).is_none());
 
         cache.on_screen_lock(2_000);
+        assert!(cache.get(&prod, None, 2_000).is_none());
         assert!(
             cache
-                .get(&dev, 2_000 + APPROVAL_OFF_POST_LOCK_MAX_MS - 1)
+                .get(&dev, None, 2_000 + APPROVAL_OFF_POST_LOCK_MAX_MS - 1)
                 .is_some()
         );
         assert!(
             cache
-                .get(&dev, 2_000 + APPROVAL_OFF_POST_LOCK_MAX_MS)
+                .get(&dev, None, 2_000 + APPROVAL_OFF_POST_LOCK_MAX_MS)
                 .is_none()
         );
     }

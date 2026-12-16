@@ -29,6 +29,8 @@ pub const SESSION_CA_BACKDATE_SECS: i64 = 300;
 pub const MAX_SESSION_CA_LIFETIME_SECS: u64 = 12 * 3600;
 /// Minimum session CA validity window (60 seconds).
 pub const MIN_SESSION_CA_LIFETIME_SECS: u64 = 60;
+/// Maximum permitted DNS hosts allowed in a single session CA's NameConstraints.
+pub const MAX_SESSION_CA_PERMITTED_HOSTS: usize = 2_048;
 
 const OID_ECDSA_WITH_SHA256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 const OID_EC_PUBLIC_KEY: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
@@ -65,6 +67,12 @@ pub fn normalize_permitted_hosts(hosts: &[String]) -> Result<Vec<String>, Sessio
     if set.is_empty() {
         return Err(SessionCaError::NoPermittedHosts);
     }
+    if set.len() > MAX_SESSION_CA_PERMITTED_HOSTS {
+        return Err(SessionCaError::InvalidHost(format!(
+            "session CA permitted hosts ({}) exceed limit ({MAX_SESSION_CA_PERMITTED_HOSTS})",
+            set.len()
+        )));
+    }
     Ok(set.into_iter().collect())
 }
 
@@ -82,7 +90,8 @@ fn canonicalize_dns_host(raw: &str) -> Result<String, SessionCaError> {
     {
         return Err(SessionCaError::InvalidHost(raw.to_owned()));
     }
-    for label in lowered.split('.') {
+    let labels: Vec<&str> = lowered.split('.').collect();
+    for label in &labels {
         if label.is_empty()
             || label.len() > 63
             || label.starts_with('-')
@@ -93,6 +102,13 @@ fn canonicalize_dns_host(raw: &str) -> Result<String, SessionCaError> {
         {
             return Err(SessionCaError::InvalidHost(raw.to_owned()));
         }
+    }
+    // Reject all-numeric / legacy IPv4 look-alike hostnames (e.g. `2130706433`,
+    // `127.1`, `0x7f.1`, `1.2.3`) by requiring the final label to include an
+    // ASCII letter (RFC 1123 / WHATWG host rules).
+    let last_label = labels.last().copied().unwrap_or("");
+    if !last_label.bytes().any(|b| b.is_ascii_lowercase()) {
+        return Err(SessionCaError::InvalidHost(raw.to_owned()));
     }
     Ok(lowered)
 }
@@ -461,6 +477,10 @@ fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     } else if len <= 0xffff {
         out.push(0x82);
         out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else if len <= 0xff_ffff {
+        out.push(0x83);
+        let be = (len as u32).to_be_bytes();
+        out.extend_from_slice(&be[1..4]);
     } else {
         out.push(0x84);
         out.extend_from_slice(&(len as u32).to_be_bytes());
@@ -526,6 +546,10 @@ mod tests {
         for bad in [
             "127.0.0.1",
             "::1",
+            "2130706433",
+            "127.1",
+            "0x7f.1",
+            "1.2.3",
             "*.stripe.com",
             "api.stripe.com:443",
             "bad host.com",

@@ -34,9 +34,16 @@ pub const MAX_SESSION_LOG_QUERY_LIMIT: u32 = 1_000;
 pub const MAX_LOG_FIELD_BYTES: usize = 256;
 
 /// Validated opaque session identifier (`1..=64` ASCII `[A-Za-z0-9_-]`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct SessionId(String);
+
+impl<'de> Deserialize<'de> for SessionId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl SessionId {
     pub fn new(raw: impl Into<String>) -> Result<Self, String> {
@@ -82,7 +89,7 @@ pub struct OpenSessionRequest {
     /// for `(vault_id, environment)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_ids: Option<Vec<String>>,
-    /// Requested session lifetime in seconds; clamped to `60..=43_200` (12 h).
+    /// Requested session lifetime in seconds; validated inside `60..=43_200` (12 h).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_lifetime_secs: Option<u64>,
     /// Preferred local ports (`binding_id -> port`) when resuming PostgreSQL
@@ -109,12 +116,32 @@ impl OpenSessionRequest {
         }
         lpm_env::resolver::validate_env_name(&self.environment)
             .map_err(|err| format!("invalid environment name: {err}"))?;
-        if let Some(ids) = &self.binding_ids
-            && ids.len() > MAX_BINDINGS_PER_SESSION
+        if let Some(root) = &self.project_root
+            && (root.len() > 512 || root.chars().any(char::is_control))
         {
-            return Err(format!(
-                "binding_ids exceeds session limit ({MAX_BINDINGS_PER_SESSION})"
-            ));
+            return Err("project_root exceeds 512 bytes or contains control characters".to_owned());
+        }
+        if let Some(label) = &self.command_label
+            && (label.len() > 256 || label.chars().any(char::is_control))
+        {
+            return Err(
+                "command_label exceeds 256 bytes or contains control characters".to_owned(),
+            );
+        }
+        if let Some(ids) = &self.binding_ids {
+            if ids.len() > MAX_BINDINGS_PER_SESSION {
+                return Err(format!(
+                    "binding_ids exceeds session limit ({MAX_BINDINGS_PER_SESSION})"
+                ));
+            }
+            for id in ids {
+                if id.is_empty()
+                    || id.len() > MAX_IDENTIFIER_LEN
+                    || id.chars().any(char::is_control)
+                {
+                    return Err("invalid binding_id in binding_ids".to_owned());
+                }
+            }
         }
         if self.resume_ports.len() > MAX_BINDINGS_PER_SESSION {
             return Err(format!(
@@ -288,12 +315,26 @@ pub struct SessionStatusRequest {
     pub session_id: SessionId,
 }
 
+/// Why a previously known session is no longer active.
+///
+/// Allows the CLI to distinguish an explicit revocation or expiry (never
+/// silently re-opened) from an Agent restart where the session table is empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEndReason {
+    Revoked,
+    Expired,
+    Closed,
+}
+
 /// Reply to [`SessionStatusRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionStatusResponse {
     pub ok: bool,
     pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_reason: Option<SessionEndReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
     #[serde(default)]
@@ -323,6 +364,8 @@ pub struct CancelSessionQueriesResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionLogQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -472,13 +515,18 @@ pub enum ManageRequest {
     PreApproveWindow {
         home: HomeScope,
         vault_id: String,
-        desktop_session_id: u64,
+        desktop_session_id: String,
         environment_class: EnvironmentClass,
         app_label: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_qualifier: Option<String>,
+        generation: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_secs: Option<u64>,
+    },
+    ReleaseHeldBinding {
+        vault_id: String,
+        binding_id: String,
     },
     InvalidateVault {
         vault_id: String,
@@ -704,12 +752,27 @@ impl RelayGrantRequest {
         if self.pg_bindings.len() > MAX_BINDINGS_PER_SESSION {
             return Err("pg_bindings exceeds session limit".to_owned());
         }
+        let mut seen_binding_ids = std::collections::BTreeSet::new();
+        let mut seen_env_keys = std::collections::BTreeSet::new();
+        let mut seen_pg_ports = std::collections::BTreeSet::new();
         for pg in &self.pg_bindings {
+            if pg.binding_id.is_empty() || pg.binding_id.len() > MAX_IDENTIFIER_LEN {
+                return Err("PG binding_id is invalid".to_owned());
+            }
+            if !seen_binding_ids.insert(pg.binding_id.as_str()) {
+                return Err(format!("duplicate binding_id {:?}", pg.binding_id));
+            }
+            if !seen_env_keys.insert(pg.env_key.as_str()) {
+                return Err(format!("duplicate env_key {:?}", pg.env_key));
+            }
             if !is_in_port_block(pg.local_port) {
                 return Err(format!(
                     "PG port {} outside {PORT_BLOCK_START}..={PORT_BLOCK_END}",
                     pg.local_port
                 ));
+            }
+            if !seen_pg_ports.insert(pg.local_port) {
+                return Err(format!("duplicate PG local_port {}", pg.local_port));
             }
             if pg.session_token.len() < 16 {
                 return Err("PG session_token too short".to_owned());
@@ -722,8 +785,25 @@ impl RelayGrantRequest {
                     http.local_port
                 ));
             }
+            if seen_pg_ports.contains(&http.local_port) {
+                return Err(format!(
+                    "HTTP local_port {} collides with a PG binding port",
+                    http.local_port
+                ));
+            }
             if http.bindings.is_empty() || http.bindings.len() > MAX_BINDINGS_PER_SESSION {
                 return Err("HTTP session binding count invalid".to_owned());
+            }
+            for b in &http.bindings {
+                if b.binding_id.is_empty() || b.binding_id.len() > MAX_IDENTIFIER_LEN {
+                    return Err("HTTP binding_id is invalid".to_owned());
+                }
+                if !seen_binding_ids.insert(b.binding_id.as_str()) {
+                    return Err(format!("duplicate binding_id {:?}", b.binding_id));
+                }
+                if !seen_env_keys.insert(b.env_key.as_str()) {
+                    return Err(format!("duplicate env_key {:?}", b.env_key));
+                }
             }
             if http.proxy_token.len() != 64
                 || !http
@@ -762,6 +842,8 @@ pub struct RelayRevokeRequest {
     pub session_id: SessionId,
     #[serde(default = "default_true")]
     pub run_end_checks: bool,
+    #[serde(default = "default_true")]
+    pub cancel_queries: bool,
 }
 
 /// Relay reply to [`RelayRevokeRequest`].
@@ -868,10 +950,16 @@ pub enum RelayWireRequest {
     Grant(Box<RelayGrantRequest>),
     Revoke(RelayRevokeRequest),
     RevokeAll,
-    CancelQueries { session_id: SessionId },
+    #[serde(rename_all = "camelCase")]
+    CancelQueries {
+        session_id: SessionId,
+    },
     Lease(RelayLeaseRequest),
     Health,
-    PollEvents { max_events: u32 },
+    #[serde(rename_all = "camelCase")]
+    PollEvents {
+        max_events: u32,
+    },
 }
 
 /// Top-level wire response sent strictly from Relay to Agent.
@@ -880,16 +968,19 @@ pub enum RelayWireRequest {
 pub enum RelayWireResponse {
     Grant(RelayGrantResponse),
     Revoke(RelayRevokeResponse),
+    #[serde(rename_all = "camelCase")]
     RevokeAll {
         revoked_count: u32,
         drain_ms: u64,
     },
+    #[serde(rename_all = "camelCase")]
     CancelQueries {
         ok: bool,
         cancelled_connections: u32,
     },
     Lease(RelayLeaseResponse),
     Health(RelayHealthResponse),
+    #[serde(rename_all = "camelCase")]
     Events {
         events: Vec<RelayEvent>,
     },

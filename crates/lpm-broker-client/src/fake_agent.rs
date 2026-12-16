@@ -373,6 +373,7 @@ fn handle_connection(
                         lpm_broker_protocol::SessionStatusResponse {
                             ok: false,
                             active: false,
+                            ended_reason: None,
                             expires_at_ms: None,
                             relay_throttled: false,
                             error: Some(err),

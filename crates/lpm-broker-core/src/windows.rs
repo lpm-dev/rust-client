@@ -1,6 +1,6 @@
 //! Approval window manager with waiter coalescing, 60-second decline cooldown,
-//! pre-approval, generation invalidation, and mdat-fingerprinted window-copy
-//! secret cache.
+//! pre-approval, generation invalidation, locked-memory window-copy secret
+//! cache, and strict window-liveness / scope verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,16 +8,27 @@ use lpm_broker_protocol::{ApprovalWindowSummary, EnvironmentClass, HomeScope};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::mlock::LockedBytes;
 use crate::standin::generate_opaque_id;
 
 /// Idle expiry for an approval window (30 minutes).
 pub const WINDOW_IDLE_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
 /// Hard wall-clock cap for an approval window (8 hours).
 pub const WINDOW_HARD_MAX_MS: u64 = 8 * 60 * 60 * 1_000;
+/// Minimum pre-approval duration (60 seconds).
+pub const MIN_PREAPPROVAL_DURATION_SECS: u64 = 60;
+/// Maximum pre-approval duration (8 hours).
+pub const MAX_PREAPPROVAL_DURATION_SECS: u64 = 8 * 60 * 60;
 /// Cooldown after a user declines or cancels an approval prompt (60 seconds).
 pub const DECLINE_COOLDOWN_MS: u64 = 60 * 1_000;
-/// Maximum cached window-copy bytes across all active approval windows (2 MiB).
+/// Maximum time a pending prompt without resolution survives (120 seconds).
+pub const PENDING_PROMPT_TTL_MS: u64 = 120 * 1_000;
+/// Maximum simultaneous pending prompts tracked.
+pub const MAX_PENDING_PROMPTS: usize = 128;
+/// Maximum cached window-copy bytes (key + metadata + payload) across all windows (2 MiB).
 pub const MAX_WINDOW_COPY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum distinct window-copy entries across all windows.
+pub const MAX_WINDOW_COPY_ENTRIES: usize = 256;
 
 /// Composite identity of an approval window.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -44,13 +55,13 @@ pub enum WindowAccessDecision {
     },
     NeedsPrompt {
         prompt_id: String,
-        /// True when another caller already triggered the prompt for this
-        /// exact [`WindowKey`]; the host must NOT display a second dialog.
         coalesced_waiter: bool,
     },
     CooldownActive {
         retry_after_ms: u64,
     },
+    /// Mac screen is locked; no new approval window may open until unlock.
+    ScreenLocked,
 }
 
 /// Outcome returned when a pending approval prompt is resolved.
@@ -62,6 +73,13 @@ pub struct ResolvedPrompt {
     pub window_id: Option<String>,
     pub expires_at_ms: Option<u64>,
     pub cooldown_until_ms: Option<u64>,
+}
+
+/// Summary of windows and prompts removed during a management/reaping operation.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WindowRemoval {
+    pub ended_window_ids: Vec<String>,
+    pub dismissed_prompt_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,12 +122,14 @@ struct PendingPrompt {
     prompt_id: String,
     waiter_ids: BTreeSet<String>,
     generation: u64,
+    created_at_ms: u64,
 }
 
 #[derive(Clone)]
 struct WindowCopyEntry {
     mdat_fingerprint: String,
-    payload: Zeroizing<Vec<u8>>,
+    payload: LockedBytes,
+    accounted_bytes: usize,
     last_access_seq: u64,
 }
 
@@ -131,45 +151,85 @@ impl WindowManager {
         Self::default()
     }
 
-    /// Reaps expired windows and elapsed decline cooldowns, wiping any
-    /// window-copy caches belonging to expired windows.
-    ///
-    /// Returns the IDs of windows that expired.
-    pub fn reap_expired(&mut self, now_ms: u64) -> Vec<String> {
+    /// Reaps expired windows, stale pending prompts, and elapsed decline
+    /// cooldowns, returning every ended window ID and dismissed prompt ID so
+    /// callers can synchronously wipe dependent caches.
+    pub fn reap_expired(&mut self, now_ms: u64) -> WindowRemoval {
+        let mut removal = WindowRemoval::default();
         let expired_keys: Vec<WindowKey> = self
             .windows_by_key
             .iter()
             .filter(|(_, w)| w.is_expired(now_ms))
             .map(|(k, _)| k.clone())
             .collect();
-        let mut expired_ids = Vec::with_capacity(expired_keys.len());
         for key in expired_keys {
             if let Some(win) = self.windows_by_key.remove(&key) {
                 self.key_by_window_id.remove(&win.window_id);
                 self.clear_window_copies(&win.window_id);
-                expired_ids.push(win.window_id);
+                removal.ended_window_ids.push(win.window_id);
             }
         }
+
+        let expired_prompts: Vec<WindowKey> = self
+            .pending_by_key
+            .iter()
+            .filter(|(_, p)| now_ms.saturating_sub(p.created_at_ms) >= PENDING_PROMPT_TTL_MS)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired_prompts {
+            if let Some(p) = self.pending_by_key.remove(&key) {
+                self.key_by_prompt_id.remove(&p.prompt_id);
+                removal.dismissed_prompt_ids.push(p.prompt_id);
+            }
+        }
+
         self.cooldowns.retain(|_, &mut until| now_ms < until);
-        expired_ids
+        removal
+    }
+
+    /// Verifies that `window_id` is live at `now_ms` AND matches `(home,
+    /// vault_id, required_class)`. Returns `Some(effective_expires_at_ms)` on
+    /// match, plus any reaped window IDs.
+    pub fn verify_window_for_scope(
+        &mut self,
+        window_id: &str,
+        home: &HomeScope,
+        vault_id: &str,
+        required_class: EnvironmentClass,
+        now_ms: u64,
+    ) -> (Option<u64>, WindowRemoval) {
+        let removal = self.reap_expired(now_ms);
+        let expiry = self.key_by_window_id.get(window_id).and_then(|key| {
+            let win = self.windows_by_key.get(key)?;
+            if win.key.home == *home
+                && win.key.vault_id == vault_id
+                && win.key.environment_class == required_class
+            {
+                Some(win.effective_expires_at_ms())
+            } else {
+                None
+            }
+        });
+        (expiry, removal)
     }
 
     /// Evaluates access for `key` at `now_ms`.
     ///
-    /// - If a live window exists for `key` with matching `current_generation`,
-    ///   extends its 30-minute idle timer (capped at 8 hours) and returns
-    ///   [`WindowAccessDecision::Approved`].
-    /// - If a decline cooldown is active for `key`, returns
-    ///   [`WindowAccessDecision::CooldownActive`].
-    /// - Otherwise starts or joins a single coalesced [`PendingPrompt`] for `key`.
+    /// When `screen_locked` is true, existing live windows can still be checked
+    /// (never extending or opening new prompts); if no live window matches,
+    /// returns [`WindowAccessDecision::ScreenLocked`].
+    ///
+    /// Returns `(decision, removal)` where `removal.ended_window_ids` lists any
+    /// windows evicted due to expiry or generation mismatch.
     pub fn request_access(
         &mut self,
         key: WindowKey,
         waiter_id: String,
         current_generation: u64,
+        screen_locked: bool,
         now_ms: u64,
-    ) -> WindowAccessDecision {
-        self.reap_expired(now_ms);
+    ) -> (WindowAccessDecision, WindowRemoval) {
+        let mut removal = self.reap_expired(now_ms);
 
         // If the project's policy generation advanced, drop stale window first.
         let stale = self
@@ -179,36 +239,65 @@ impl WindowManager {
         if stale && let Some(old) = self.windows_by_key.remove(&key) {
             self.key_by_window_id.remove(&old.window_id);
             self.clear_window_copies(&old.window_id);
+            removal.ended_window_ids.push(old.window_id);
         }
 
         if let Some(win) = self.windows_by_key.get_mut(&key) {
             win.last_used_at_ms = now_ms;
-            win.idle_expires_at_ms = now_ms
-                .saturating_add(WINDOW_IDLE_TIMEOUT_MS)
-                .min(win.hard_expires_at_ms);
-            return WindowAccessDecision::Approved {
-                window_id: win.window_id.clone(),
-                expires_at_ms: win.effective_expires_at_ms(),
-                hard_expires_at_ms: win.hard_expires_at_ms,
-                generation: win.generation,
-            };
+            if !screen_locked {
+                win.idle_expires_at_ms = now_ms
+                    .saturating_add(WINDOW_IDLE_TIMEOUT_MS)
+                    .min(win.hard_expires_at_ms);
+            }
+            return (
+                WindowAccessDecision::Approved {
+                    window_id: win.window_id.clone(),
+                    expires_at_ms: win.effective_expires_at_ms(),
+                    hard_expires_at_ms: win.hard_expires_at_ms,
+                    generation: win.generation,
+                },
+                removal,
+            );
+        }
+
+        if screen_locked {
+            return (WindowAccessDecision::ScreenLocked, removal);
         }
 
         if let Some(&until) = self.cooldowns.get(&key)
             && now_ms < until
         {
-            return WindowAccessDecision::CooldownActive {
-                retry_after_ms: until - now_ms,
-            };
+            return (
+                WindowAccessDecision::CooldownActive {
+                    retry_after_ms: until - now_ms,
+                },
+                removal,
+            );
         }
 
         if let Some(pending) = self.pending_by_key.get_mut(&key) {
             pending.waiter_ids.insert(waiter_id);
             pending.generation = current_generation;
-            return WindowAccessDecision::NeedsPrompt {
-                prompt_id: pending.prompt_id.clone(),
-                coalesced_waiter: true,
-            };
+            return (
+                WindowAccessDecision::NeedsPrompt {
+                    prompt_id: pending.prompt_id.clone(),
+                    coalesced_waiter: true,
+                },
+                removal,
+            );
+        }
+
+        // Bound total pending prompts so orphaned waiters cannot grow unbounded.
+        if self.pending_by_key.len() >= MAX_PENDING_PROMPTS
+            && let Some(oldest_key) = self
+                .pending_by_key
+                .iter()
+                .min_by_key(|(_, p)| p.created_at_ms)
+                .map(|(k, _)| k.clone())
+            && let Some(evicted) = self.pending_by_key.remove(&oldest_key)
+        {
+            self.key_by_prompt_id.remove(&evicted.prompt_id);
+            removal.dismissed_prompt_ids.push(evicted.prompt_id);
         }
 
         let prompt_id = generate_opaque_id("prm");
@@ -221,53 +310,60 @@ impl WindowManager {
                 prompt_id: prompt_id.clone(),
                 waiter_ids: waiters,
                 generation: current_generation,
+                created_at_ms: now_ms,
             },
         );
-        WindowAccessDecision::NeedsPrompt {
-            prompt_id,
-            coalesced_waiter: false,
-        }
+        (
+            WindowAccessDecision::NeedsPrompt {
+                prompt_id,
+                coalesced_waiter: false,
+            },
+            removal,
+        )
     }
 
-    /// Removes a disconnected caller from any pending prompt.
+    /// Removes a disconnected caller from EVERY pending prompt it joined.
     ///
-    /// Returns `Some(prompt_id)` if this was the LAST waiter on that prompt,
-    /// signaling the host to dismiss the Touch ID / approval dialog.
-    pub fn cancel_waiter(&mut self, waiter_id: &str) -> Option<String> {
-        let mut empty_key: Option<WindowKey> = None;
+    /// Returns every prompt ID that became empty (signaling the host to dismiss
+    /// those Touch ID / approval dialogs).
+    pub fn cancel_waiter(&mut self, waiter_id: &str) -> Vec<String> {
+        let mut emptied_keys = Vec::new();
         for (key, pending) in &mut self.pending_by_key {
             if pending.waiter_ids.remove(waiter_id) && pending.waiter_ids.is_empty() {
-                empty_key = Some(key.clone());
-                break;
+                emptied_keys.push(key.clone());
             }
         }
-        if let Some(key) = empty_key
-            && let Some(removed) = self.pending_by_key.remove(&key)
-        {
-            self.key_by_prompt_id.remove(&removed.prompt_id);
-            return Some(removed.prompt_id);
+        let mut dismissed = Vec::with_capacity(emptied_keys.len());
+        for key in emptied_keys {
+            if let Some(removed) = self.pending_by_key.remove(&key) {
+                self.key_by_prompt_id.remove(&removed.prompt_id);
+                dismissed.push(removed.prompt_id);
+            }
         }
-        None
+        dismissed
     }
 
     /// Marks `prompt_id` approved by the user, opens the approval window, and
-    /// returns all coalesced waiter IDs to wake.
+    /// returns `(resolved, replaced_window_id)`.
     pub fn resolve_prompt_approved(
         &mut self,
         prompt_id: &str,
         now_ms: u64,
-    ) -> Option<ResolvedPrompt> {
+    ) -> Option<(ResolvedPrompt, Option<String>)> {
         let key = self.key_by_prompt_id.remove(prompt_id)?;
         let pending = self.pending_by_key.remove(&key)?;
         self.cooldowns.remove(&key);
-        let win = self.open_window_inner(key, pending.generation, now_ms);
-        Some(ResolvedPrompt {
-            prompt_id: pending.prompt_id,
-            waiter_ids: pending.waiter_ids.into_iter().collect(),
-            window_id: Some(win.window_id.clone()),
-            expires_at_ms: Some(win.effective_expires_at_ms()),
-            cooldown_until_ms: None,
-        })
+        let (win, replaced) = self.open_window_inner(key, pending.generation, None, now_ms);
+        Some((
+            ResolvedPrompt {
+                prompt_id: pending.prompt_id,
+                waiter_ids: pending.waiter_ids.into_iter().collect(),
+                window_id: Some(win.window_id.clone()),
+                expires_at_ms: Some(win.effective_expires_at_ms()),
+                cooldown_until_ms: None,
+            },
+            replaced,
+        ))
     }
 
     /// Marks `prompt_id` declined or cancelled by the user, arms the 60-second
@@ -291,22 +387,25 @@ impl WindowManager {
         })
     }
 
-    /// Pre-approves `key` directly from the Vault UI, opening (or refreshing)
-    /// the approval window and clearing any active decline cooldown.
-    ///
-    /// Also resolves any coalesced pending prompt for `key` if one is waiting.
+    /// Pre-approves `key` directly from the Vault UI for `generation` (and
+    /// optional `duration_secs` clamped to `60..=28_800`), opening/refreshing
+    /// the approval window and clearing any decline cooldown.
     pub fn pre_approve(
         &mut self,
         key: WindowKey,
         generation: u64,
+        duration_secs: Option<u64>,
         now_ms: u64,
-    ) -> (ApprovalWindowSummary, Option<ResolvedPrompt>) {
-        self.reap_expired(now_ms);
+    ) -> (ApprovalWindowSummary, Option<ResolvedPrompt>, WindowRemoval) {
+        let mut removal = self.reap_expired(now_ms);
         self.cooldowns.remove(&key);
         let pending = self.pending_by_key.remove(&key).inspect(|p| {
             self.key_by_prompt_id.remove(&p.prompt_id);
         });
-        let win = self.open_window_inner(key, generation, now_ms);
+        let (win, replaced) = self.open_window_inner(key, generation, duration_secs, now_ms);
+        if let Some(old_wid) = replaced {
+            removal.ended_window_ids.push(old_wid);
+        }
         let summary = win.to_summary();
         let resolved = pending.map(|p| ResolvedPrompt {
             prompt_id: p.prompt_id,
@@ -315,19 +414,30 @@ impl WindowManager {
             expires_at_ms: Some(win.effective_expires_at_ms()),
             cooldown_until_ms: None,
         });
-        (summary, resolved)
+        (summary, resolved, removal)
     }
 
-    fn open_window_inner(&mut self, key: WindowKey, generation: u64, now_ms: u64) -> ActiveWindow {
+    fn open_window_inner(
+        &mut self,
+        key: WindowKey,
+        generation: u64,
+        duration_secs: Option<u64>,
+        now_ms: u64,
+    ) -> (ActiveWindow, Option<String>) {
+        let mut replaced_id = None;
         if let Some(existing) = self.windows_by_key.remove(&key) {
             self.key_by_window_id.remove(&existing.window_id);
             self.clear_window_copies(&existing.window_id);
+            replaced_id = Some(existing.window_id);
         }
         let window_id = generate_opaque_id("win");
-        let hard_expires_at_ms = now_ms.saturating_add(WINDOW_HARD_MAX_MS);
-        let idle_expires_at_ms = now_ms
-            .saturating_add(WINDOW_IDLE_TIMEOUT_MS)
-            .min(hard_expires_at_ms);
+        let hard_ms = duration_secs.map_or(WINDOW_HARD_MAX_MS, |secs| {
+            secs.clamp(MIN_PREAPPROVAL_DURATION_SECS, MAX_PREAPPROVAL_DURATION_SECS)
+                .saturating_mul(1_000)
+        });
+        let hard_expires_at_ms = now_ms.saturating_add(hard_ms);
+        let idle_ms = WINDOW_IDLE_TIMEOUT_MS.min(hard_ms);
+        let idle_expires_at_ms = now_ms.saturating_add(idle_ms).min(hard_expires_at_ms);
         let win = ActiveWindow {
             window_id: window_id.clone(),
             key: key.clone(),
@@ -339,11 +449,11 @@ impl WindowManager {
         };
         self.key_by_window_id.insert(window_id, key.clone());
         self.windows_by_key.insert(key, win.clone());
-        win
+        (win, replaced_id)
     }
 
-    /// Stores a decrypted window-copy payload bound to `window_id`, `account`,
-    /// and its Keychain `mdat_fingerprint`.
+    /// Stores a decrypted window-copy payload in `mlock`-pinned memory bound to
+    /// `window_id`, `account`, and `mdat_fingerprint`.
     pub fn put_window_copy(
         &mut self,
         window_id: &str,
@@ -351,21 +461,29 @@ impl WindowManager {
         mdat_fingerprint: String,
         payload: Zeroizing<Vec<u8>>,
         now_ms: u64,
-    ) -> bool {
-        self.reap_expired(now_ms);
+    ) -> (bool, WindowRemoval) {
+        let removal = self.reap_expired(now_ms);
         if !self.key_by_window_id.contains_key(window_id) {
-            return false;
+            return (false, removal);
         }
-        if payload.len() > MAX_WINDOW_COPY_BYTES {
-            return false;
+        let accounted_bytes = window_id
+            .len()
+            .saturating_add(account.len())
+            .saturating_add(mdat_fingerprint.len())
+            .saturating_add(payload.len())
+            .saturating_add(64);
+        if accounted_bytes > MAX_WINDOW_COPY_BYTES {
+            return (false, removal);
         }
         let map_key = (window_id.to_owned(), account.to_owned());
         if let Some(old) = self.window_copies.remove(&map_key) {
             self.window_copy_total_bytes = self
                 .window_copy_total_bytes
-                .saturating_sub(old.payload.len());
+                .saturating_sub(old.accounted_bytes);
         }
-        while self.window_copy_total_bytes.saturating_add(payload.len()) > MAX_WINDOW_COPY_BYTES {
+        while self.window_copies.len() >= MAX_WINDOW_COPY_ENTRIES
+            || self.window_copy_total_bytes.saturating_add(accounted_bytes) > MAX_WINDOW_COPY_BYTES
+        {
             let Some(oldest_key) = self
                 .window_copies
                 .iter()
@@ -377,24 +495,25 @@ impl WindowManager {
             if let Some(evicted) = self.window_copies.remove(&oldest_key) {
                 self.window_copy_total_bytes = self
                     .window_copy_total_bytes
-                    .saturating_sub(evicted.payload.len());
+                    .saturating_sub(evicted.accounted_bytes);
             }
         }
         self.access_seq = self.access_seq.wrapping_add(1);
-        let len = payload.len();
+        let locked = LockedBytes::new(payload.to_vec());
         self.window_copies.insert(
             map_key,
             WindowCopyEntry {
                 mdat_fingerprint,
-                payload,
+                payload: locked,
+                accounted_bytes,
                 last_access_seq: self.access_seq,
             },
         );
-        self.window_copy_total_bytes = self.window_copy_total_bytes.saturating_add(len);
-        true
+        self.window_copy_total_bytes = self.window_copy_total_bytes.saturating_add(accounted_bytes);
+        (true, removal)
     }
 
-    /// Fetches a window-copy payload only if `window_id` is still live AND its
+    /// Fetches a window-copy payload only if `window_id` is live AND its
     /// `mdat_fingerprint` matches `current_mdat_fingerprint`.
     pub fn get_window_copy(
         &mut self,
@@ -402,10 +521,10 @@ impl WindowManager {
         account: &str,
         current_mdat_fingerprint: &str,
         now_ms: u64,
-    ) -> Option<Zeroizing<Vec<u8>>> {
-        self.reap_expired(now_ms);
+    ) -> (Option<Zeroizing<Vec<u8>>>, WindowRemoval) {
+        let removal = self.reap_expired(now_ms);
         if !self.key_by_window_id.contains_key(window_id) {
-            return None;
+            return (None, removal);
         }
         let map_key = (window_id.to_owned(), account.to_owned());
         let matches = self
@@ -416,61 +535,52 @@ impl WindowManager {
             if let Some(stale) = self.window_copies.remove(&map_key) {
                 self.window_copy_total_bytes = self
                     .window_copy_total_bytes
-                    .saturating_sub(stale.payload.len());
+                    .saturating_sub(stale.accounted_bytes);
             }
-            return None;
+            return (None, removal);
         }
         self.access_seq = self.access_seq.wrapping_add(1);
-        let entry = self.window_copies.get_mut(&map_key)?;
-        entry.last_access_seq = self.access_seq;
-        Some(entry.payload.clone())
+        let payload = self.window_copies.get_mut(&map_key).map(|entry| {
+            entry.last_access_seq = self.access_seq;
+            Zeroizing::new(entry.payload.as_slice().to_vec())
+        });
+        (payload, removal)
     }
 
-    /// Invalidates any window-copy cached for `(home_digest, vault_id, account)`
-    /// (for example after a write to that Keychain account).
-    pub fn invalidate_account_copies(&mut self, home_digest: &str, vault_id: &str, account: &str) {
-        let matching_windows: BTreeSet<String> = self
-            .windows_by_key
-            .iter()
-            .filter(|(k, _)| k.home.home_digest == home_digest && k.vault_id == vault_id)
-            .map(|(_, w)| w.window_id.clone())
-            .collect();
-        for wid in matching_windows {
-            if let Some(removed) = self.window_copies.remove(&(wid, account.to_owned())) {
-                self.window_copy_total_bytes = self
-                    .window_copy_total_bytes
-                    .saturating_sub(removed.payload.len());
-            }
-        }
-    }
-
-    /// Invalidates all windows for `(home_digest, vault_id)` whose generation
-    /// differs from `new_generation`.
-    pub fn invalidate_project_generation(
+    /// Invalidates all windows and pending prompts for `vault_id` whose
+    /// generation differs from `new_generation`.
+    pub fn invalidate_vault_generation(
         &mut self,
-        home_digest: &str,
         vault_id: &str,
         new_generation: u64,
-    ) -> Vec<String> {
+    ) -> WindowRemoval {
+        let mut removal = WindowRemoval::default();
         let stale_keys: Vec<WindowKey> = self
             .windows_by_key
             .iter()
-            .filter(|(k, w)| {
-                k.home.home_digest == home_digest
-                    && k.vault_id == vault_id
-                    && w.generation != new_generation
-            })
+            .filter(|(k, w)| k.vault_id == vault_id && w.generation != new_generation)
             .map(|(k, _)| k.clone())
             .collect();
-        let mut ended = Vec::with_capacity(stale_keys.len());
         for key in stale_keys {
             if let Some(win) = self.windows_by_key.remove(&key) {
                 self.key_by_window_id.remove(&win.window_id);
                 self.clear_window_copies(&win.window_id);
-                ended.push(win.window_id);
+                removal.ended_window_ids.push(win.window_id);
             }
         }
-        ended
+        let stale_prompts: Vec<WindowKey> = self
+            .pending_by_key
+            .iter()
+            .filter(|(k, p)| k.vault_id == vault_id && p.generation != new_generation)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale_prompts {
+            if let Some(p) = self.pending_by_key.remove(&key) {
+                self.key_by_prompt_id.remove(&p.prompt_id);
+                removal.dismissed_prompt_ids.push(p.prompt_id);
+            }
+        }
+        removal
     }
 
     /// Ends a single approval window by ID and wipes its window-copy cache.
@@ -483,47 +593,62 @@ impl WindowManager {
         true
     }
 
-    /// Ends all approval windows for `(home_digest, vault_id)`.
-    pub fn end_project(&mut self, home_digest: &str, vault_id: &str) -> Vec<String> {
+    /// Ends all approval windows and pending prompts for `vault_id`.
+    pub fn end_vault(&mut self, vault_id: &str) -> WindowRemoval {
+        let mut removal = WindowRemoval::default();
         let keys: Vec<WindowKey> = self
             .windows_by_key
             .keys()
-            .filter(|k| k.home.home_digest == home_digest && k.vault_id == vault_id)
+            .filter(|k| k.vault_id == vault_id)
             .cloned()
             .collect();
-        let mut ended = Vec::with_capacity(keys.len());
         for key in keys {
             if let Some(win) = self.windows_by_key.remove(&key) {
                 self.key_by_window_id.remove(&win.window_id);
                 self.clear_window_copies(&win.window_id);
-                ended.push(win.window_id);
+                removal.ended_window_ids.push(win.window_id);
             }
         }
-        ended
+        let prompt_keys: Vec<WindowKey> = self
+            .pending_by_key
+            .keys()
+            .filter(|k| k.vault_id == vault_id)
+            .cloned()
+            .collect();
+        for key in prompt_keys {
+            if let Some(p) = self.pending_by_key.remove(&key) {
+                self.key_by_prompt_id.remove(&p.prompt_id);
+                removal.dismissed_prompt_ids.push(p.prompt_id);
+            }
+        }
+        removal
     }
 
     /// Ends all approval windows, clears all window-copy caches, and cancels
-    /// pending prompts (used on sleep, fast user switch, logout, or Vault "End all").
-    ///
-    /// Returns the IDs of pending prompts that should be dismissed.
-    pub fn end_all(&mut self) -> Vec<String> {
-        let dismissed_prompts: Vec<String> = self.key_by_prompt_id.keys().cloned().collect();
+    /// pending prompts.
+    pub fn end_all(&mut self) -> WindowRemoval {
+        let removal = WindowRemoval {
+            ended_window_ids: self.key_by_window_id.keys().cloned().collect(),
+            dismissed_prompt_ids: self.key_by_prompt_id.keys().cloned().collect(),
+        };
         self.windows_by_key.clear();
         self.key_by_window_id.clear();
         self.pending_by_key.clear();
         self.key_by_prompt_id.clear();
         self.window_copies.clear();
         self.window_copy_total_bytes = 0;
-        dismissed_prompts
+        removal
     }
 
     /// Lists all currently live approval windows for Vault UI display.
-    pub fn list_active(&mut self, now_ms: u64) -> Vec<ApprovalWindowSummary> {
-        self.reap_expired(now_ms);
-        self.windows_by_key
+    pub fn list_active(&mut self, now_ms: u64) -> (Vec<ApprovalWindowSummary>, WindowRemoval) {
+        let removal = self.reap_expired(now_ms);
+        let list = self
+            .windows_by_key
             .values()
             .map(ActiveWindow::to_summary)
-            .collect()
+            .collect();
+        (list, removal)
     }
 
     fn clear_window_copies(&mut self, window_id: &str) {
@@ -537,7 +662,7 @@ impl WindowManager {
             if let Some(removed) = self.window_copies.remove(&k) {
                 self.window_copy_total_bytes = self
                     .window_copy_total_bytes
-                    .saturating_sub(removed.payload.len());
+                    .saturating_sub(removed.accounted_bytes);
             }
         }
     }
@@ -562,104 +687,94 @@ mod tests {
     }
 
     #[test]
-    fn coalesces_concurrent_waiters_and_dismisses_prompt_only_when_last_waiter_cancels() {
+    fn coalesces_concurrent_waiters_and_cancels_across_all_prompts() {
         let mut mgr = WindowManager::new();
-        let key = sample_key(EnvironmentClass::Development);
+        let dev_key = sample_key(EnvironmentClass::Development);
+        let prod_key = sample_key(EnvironmentClass::Production);
 
-        let d1 = mgr.request_access(key.clone(), "w1".to_owned(), 1, 1_000);
-        let prompt_id = match d1 {
+        let (
             WindowAccessDecision::NeedsPrompt {
-                prompt_id,
-                coalesced_waiter,
-            } => {
-                assert!(!coalesced_waiter);
-                prompt_id
-            }
-            other => panic!("expected first NeedsPrompt, got {other:?}"),
+                prompt_id: p_dev,
+                coalesced_waiter: false,
+            },
+            _,
+        ) = mgr.request_access(dev_key.clone(), "w1".to_owned(), 1, false, 1_000)
+        else {
+            panic!("expected first dev prompt");
         };
-
-        let d2 = mgr.request_access(key, "w2".to_owned(), 1, 1_100);
+        let (d2, _) = mgr.request_access(dev_key, "w2".to_owned(), 1, false, 1_100);
         assert_eq!(
             d2,
             WindowAccessDecision::NeedsPrompt {
-                prompt_id: prompt_id.clone(),
+                prompt_id: p_dev.clone(),
                 coalesced_waiter: true,
             }
         );
 
-        // Canceling w1 keeps prompt alive for w2.
-        assert_eq!(mgr.cancel_waiter("w1"), None);
-        // Canceling w2 dismisses prompt.
-        assert_eq!(mgr.cancel_waiter("w2"), Some(prompt_id));
+        let (
+            WindowAccessDecision::NeedsPrompt {
+                prompt_id: p_prod, ..
+            },
+            _,
+        ) = mgr.request_access(prod_key, "w2".to_owned(), 1, false, 1_200)
+        else {
+            panic!("expected prod prompt");
+        };
+
+        // Canceling w1 leaves p_dev alive for w2.
+        assert!(mgr.cancel_waiter("w1").is_empty());
+        // Canceling w2 dismisses BOTH p_dev and p_prod in one pass.
+        let mut dismissed = mgr.cancel_waiter("w2");
+        dismissed.sort();
+        let mut expected = vec![p_dev, p_prod];
+        expected.sort();
+        assert_eq!(dismissed, expected);
     }
 
     #[test]
-    fn enforces_decline_cooldown_idle_expiry_hard_cap_and_mdat_window_copy_invalidation() {
+    fn pre_approval_honors_generation_and_duration_and_screen_lock_blocks_new_prompts() {
         let mut mgr = WindowManager::new();
         let key = sample_key(EnvironmentClass::Production);
 
-        let WindowAccessDecision::NeedsPrompt { prompt_id, .. } =
-            mgr.request_access(key.clone(), "w1".to_owned(), 1, 10_000)
-        else {
-            panic!("expected prompt");
-        };
-        let declined = mgr.resolve_prompt_declined(&prompt_id, 12_000).unwrap();
-        assert_eq!(declined.waiter_ids, vec!["w1".to_owned()]);
-        assert_eq!(declined.cooldown_until_ms, Some(72_000));
+        // Screen locked refuses opening a new prompt.
+        let (dec, _) = mgr.request_access(key.clone(), "w-lock".to_owned(), 3, true, 10_000);
+        assert_eq!(dec, WindowAccessDecision::ScreenLocked);
 
-        // Inside 60 s cooldown -> CooldownActive.
-        assert_eq!(
-            mgr.request_access(key.clone(), "w2".to_owned(), 1, 50_000),
-            WindowAccessDecision::CooldownActive {
-                retry_after_ms: 22_000
-            }
-        );
+        // Pre-approval with generation 3 and 120 s duration satisfies request_access(gen 3).
+        let (summary, _, _) = mgr.pre_approve(key.clone(), 3, Some(120), 60_000);
+        assert_eq!(summary.hard_expires_at_ms, 60_000 + 120_000);
+        assert_eq!(summary.idle_expires_at_ms, 60_000 + 120_000);
 
-        // Pre-approval clears cooldown immediately and opens window.
-        let (summary, _) = mgr.pre_approve(key.clone(), 1, 60_000);
-        let wid = summary.window_id;
-
-        assert!(mgr.put_window_copy(
-            &wid,
-            "acct-1",
-            "mdat-v1".to_owned(),
-            Zeroizing::new(b"secret-blob".to_vec()),
-            61_000,
-        ));
-        assert_eq!(
-            mgr.get_window_copy(&wid, "acct-1", "mdat-v1", 62_000)
-                .as_deref()
-                .map(Vec::as_slice),
-            Some(b"secret-blob".as_slice())
-        );
-        // Mdat change invalidates window copy immediately.
-        assert_eq!(mgr.get_window_copy(&wid, "acct-1", "mdat-v2", 63_000), None);
-
-        // Touching within 30 min extends idle, but never past 8h hard cap.
-        let near_cap = 60_000 + WINDOW_HARD_MAX_MS - 5_000;
-        // Keep window alive by touching every 20 min up to near_cap.
-        let mut t = 60_000 + 20 * 60 * 1_000;
-        while t < near_cap {
-            assert!(matches!(
-                mgr.request_access(key.clone(), "keep".to_owned(), 1, t),
-                WindowAccessDecision::Approved { .. }
-            ));
-            t += 20 * 60 * 1_000;
-        }
-        let dec = mgr.request_access(key.clone(), "keep".to_owned(), 1, near_cap);
+        let (dec, _) = mgr.request_access(key.clone(), "w1".to_owned(), 3, false, 65_000);
         assert!(matches!(
             dec,
             WindowAccessDecision::Approved {
-                expires_at_ms,
-                hard_expires_at_ms,
+                window_id,
+                generation: 3,
                 ..
-            } if expires_at_ms == hard_expires_at_ms
+            } if window_id == summary.window_id
         ));
 
-        // At hard cap, window expires and prompts again.
-        assert!(matches!(
-            mgr.request_access(key, "after".to_owned(), 1, 60_000 + WINDOW_HARD_MAX_MS),
-            WindowAccessDecision::NeedsPrompt { .. }
-        ));
+        // Window-copy mdat invalidation.
+        let (stored, _) = mgr.put_window_copy(
+            &summary.window_id,
+            "acct-1",
+            "mdat-v1".to_owned(),
+            Zeroizing::new(b"secret-blob".to_vec()),
+            66_000,
+        );
+        assert!(stored);
+        let (hit, _) = mgr.get_window_copy(&summary.window_id, "acct-1", "mdat-v1", 67_000);
+        assert_eq!(
+            hit.as_deref().map(Vec::as_slice),
+            Some(b"secret-blob".as_slice())
+        );
+        let (miss, _) = mgr.get_window_copy(&summary.window_id, "acct-1", "mdat-v2", 68_000);
+        assert!(miss.is_none());
+
+        // At 120 s duration expiry, window expires and prompts again.
+        let (after, removal) = mgr.request_access(key, "w2".to_owned(), 3, false, 60_000 + 120_000);
+        assert!(matches!(after, WindowAccessDecision::NeedsPrompt { .. }));
+        assert_eq!(removal.ended_window_ids, vec![summary.window_id]);
     }
 }

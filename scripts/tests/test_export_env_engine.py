@@ -795,7 +795,7 @@ def stub_check_output(args, **kwargs):
         return 'host: aarch64-apple-darwin\ncommit-hash: ' + 'c' * 40 + '\n'
     if args[0] == 'otool':
         arch = args[args.index('-arch') + 1]
-        return '      cmd LC_BUILD_VERSION\n    minos ' + ('11.0' if arch == 'arm64' else '10.12') + '\n'
+        return 'lib.a(obj.o):\nLoad command 0\n      cmd LC_BUILD_VERSION\n platform 1\n    minos ' + ('11.0' if arch == 'arm64' else '10.12') + '\n'
     if args[0] == 'cargo':
         return engine_tree if 'tree' in args else engine_metadata
     if args[1] == 'show':
@@ -920,6 +920,7 @@ class MultiLibraryAndReproducibilityTests(unittest.TestCase):
             if args[0] == '/usr/bin/clang':
                 return 'Apple clang version 16.0.0 (clang-1600.0.26.6)\nTarget: arm64-apple-darwin\n'
             if args[0] == 'xcrun':
+                self.assertEqual(args, ['xcrun', '--sdk', 'macosx', '--show-sdk-version'])
                 return '15.2\n'
             if args[0] == 'cargo':
                 return tree_txt if 'tree' in args else meta_json
@@ -962,13 +963,20 @@ class MultiLibraryAndReproducibilityTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'aarch64-apple-darwin host toolchain'):
                 self._run_library_export('LPMAgentCore', temporary, host='x86_64-apple-darwin')
 
-    def test_post_objcopy_min_os_guard_rejects_mismatched_macho_object(self):
+    def test_post_objcopy_min_os_guard_rejects_mismatched_or_missing_member_version(self):
         with tempfile.TemporaryDirectory() as temporary:
-            bad_otool = lambda args: '      cmd LC_BUILD_VERSION\n    minos 14.0\n'
+            bad_otool = lambda args: 'lib.a(a.o):\nLoad command 0\n      cmd LC_BUILD_VERSION\n platform 1\n    minos 14.0\n'
             with self.assertRaisesRegex(RuntimeError, 'Mach-O minimum macOS version mismatch'):
                 self._run_library_export('LPMRelayCore', temporary, otool_override=bad_otool)
 
-    def test_relay_core_records_c_toolchain_provenance_and_verifies_before_rebuild(self):
+            missing_member_otool = lambda args: (
+                'lib.a(good.o):\nLoad command 0\n      cmd LC_BUILD_VERSION\n platform 1\n    minos 11.0\n'
+                'lib.a(asm_without_ver.o):\nLoad command 0\n      cmd LC_SEGMENT_64\n'
+            )
+            with self.assertRaisesRegex(RuntimeError, 'missing minimum macOS version.*asm_without_ver.o'):
+                self._run_library_export('LPMRelayCore', temporary, otool_override=missing_member_otool)
+
+    def test_relay_core_records_c_toolchain_provenance_and_verifies_automatically_on_rebuild(self):
         with tempfile.TemporaryDirectory() as temporary:
             output, _, _ = self._run_library_export('LPMRelayCore', temporary)
             prov_path = output / 'provenance.json'
@@ -979,16 +987,25 @@ class MultiLibraryAndReproducibilityTests(unittest.TestCase):
                 'clang': 'Apple clang version 16.0.0 (clang-1600.0.26.6)',
                 'sdk': '15.2',
             })
-            # Matching toolchain passes --verify-provenance.
+            # Matching toolchain passes --verify-provenance AND automatic rebuild check.
             self._run_library_export('LPMRelayCore', temporary, verify_provenance=prov_path)
-            # Different Xcode build fails before rebuilding.
-            with self.assertRaisesRegex(RuntimeError, 'C toolchain does not match recorded provenance'):
+            # Pure-Rust verify-provenance also validates library name mismatch!
+            with self.assertRaisesRegex(RuntimeError, 'Build environment does not match recorded provenance'):
+                self._run_library_export('LPMAgentCore', temporary, verify_provenance=prov_path)
+            # Different Xcode build fails automatically when rebuilding over existing output/provenance.json.
+            with self.assertRaisesRegex(RuntimeError, 'Build environment does not match recorded provenance'):
                 self._run_library_export(
                     'LPMRelayCore',
                     temporary,
-                    verify_provenance=prov_path,
                     xcode_version='Xcode 16.3\nBuild version 16E140\n',
                 )
+
+    def test_pure_rust_library_guard_refuses_c_crates(self):
+        with self.assertRaisesRegex(RuntimeError, 'links C crates: aws-lc-sys'):
+            exporter.verify_pure_rust_packages(
+                exporter.library_spec('LPMAgentCore'),
+                [package('aws-lc-sys', version='0.1.0')],
+            )
 
 
 if __name__ == '__main__':

@@ -241,9 +241,16 @@ impl EnvironmentScope {
 
 /// Idempotency token attached to every mutating Keychain operation so a
 /// disconnect retry never applies the same mutation twice.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct OperationId(String);
+
+impl<'de> Deserialize<'de> for OperationId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl OperationId {
     pub fn new(raw: impl Into<String>) -> Result<Self, String> {

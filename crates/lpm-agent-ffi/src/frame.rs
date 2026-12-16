@@ -91,6 +91,8 @@ impl OutputFrame {
             out.extend_from_slice(&(blob.len() as u32).to_be_bytes());
             out.extend_from_slice(blob);
         }
+        debug_assert_eq!(out.len(), total);
+        debug_assert_eq!(out.len(), out.capacity());
         Ok(out)
     }
 }

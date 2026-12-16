@@ -454,13 +454,12 @@ impl BrokerClient {
                 "LPM Vault helper does not advertise Level-3 credential brokering support",
             ));
         }
-        self.round_trip_level3_once(
-            BrokerWireRequestRef::OpenSession(request),
-            |resp| match resp {
+        self.round_trip_level3_once(BrokerWireRequestRef::OpenSession(request), false, |resp| {
+            match resp {
                 BrokerWireResponse::OpenSession(r) => Ok(*r),
                 _ => Err("open_session"),
-            },
-        )
+            }
+        })
     }
 
     /// Renews a live Level-3 session's lease within its 12-hour wall-clock cap.
@@ -475,13 +474,12 @@ impl BrokerClient {
                 "LPM Vault helper does not advertise Level-3 credential brokering support",
             ));
         }
-        self.round_trip_level3_once(
-            BrokerWireRequestRef::RenewSession(request),
-            |resp| match resp {
+        self.round_trip_level3_once(BrokerWireRequestRef::RenewSession(request), true, |resp| {
+            match resp {
                 BrokerWireResponse::RenewSession(r) => Ok(r),
                 _ => Err("renew_session"),
-            },
-        )
+            }
+        })
     }
 
     /// Closes a live Level-3 session and tears down its Relay listeners.
@@ -496,13 +494,12 @@ impl BrokerClient {
                 "LPM Vault helper does not advertise Level-3 credential brokering support",
             ));
         }
-        self.round_trip_level3_once(
-            BrokerWireRequestRef::CloseSession(request),
-            |resp| match resp {
+        self.round_trip_level3_once(BrokerWireRequestRef::CloseSession(request), true, |resp| {
+            match resp {
                 BrokerWireResponse::CloseSession(r) => Ok(r),
                 _ => Err("close_session"),
-            },
-        )
+            }
+        })
     }
 
     /// Queries the status of a Level-3 session.
@@ -517,13 +514,12 @@ impl BrokerClient {
                 "LPM Vault helper does not advertise Level-3 credential brokering support",
             ));
         }
-        self.round_trip_level3_once(
-            BrokerWireRequestRef::SessionStatus(request),
-            |resp| match resp {
+        self.round_trip_level3_once(BrokerWireRequestRef::SessionStatus(request), true, |resp| {
+            match resp {
                 BrokerWireResponse::SessionStatus(r) => Ok(r),
                 _ => Err("session_status"),
-            },
-        )
+            }
+        })
     }
 
     /// Cancels in-flight PostgreSQL queries belonging to a Level-3 session.
@@ -540,6 +536,7 @@ impl BrokerClient {
         }
         self.round_trip_level3_once(
             BrokerWireRequestRef::CancelSessionQueries(request),
+            true,
             |resp| match resp {
                 BrokerWireResponse::CancelSessionQueries(r) => Ok(r),
                 _ => Err("cancel_session_queries"),
@@ -559,18 +556,18 @@ impl BrokerClient {
                 "LPM Vault helper does not advertise Level-3 credential brokering support",
             ));
         }
-        self.round_trip_level3_once(
-            BrokerWireRequestRef::SessionLog(request),
-            |resp| match resp {
+        self.round_trip_level3_once(BrokerWireRequestRef::SessionLog(request), true, |resp| {
+            match resp {
                 BrokerWireResponse::SessionLog(r) => Ok(r),
                 _ => Err("session_log"),
-            },
-        )
+            }
+        })
     }
 
     fn round_trip_level3_once<T>(
         &mut self,
         wire: BrokerWireRequestRef<'_>,
+        idempotent_after_send: bool,
         extract: impl Fn(BrokerWireResponse) -> Result<T, &'static str>,
     ) -> Result<T, BrokerError> {
         match self.transport.round_trip(wire, self.request_timeout) {
@@ -585,9 +582,14 @@ impl BrokerClient {
                     ))
                 }
             },
-            Err(TransportError::PreSendInterrupted | TransportError::Interrupted) => {
+            Err(err @ (TransportError::PreSendInterrupted | TransportError::Interrupted)) => {
                 self.hello = None;
                 self.transport.reset();
+                if matches!(err, TransportError::Interrupted) && !idempotent_after_send {
+                    return Err(BrokerError::default_for(
+                        BrokerErrorCode::HelperUnresponsive,
+                    ));
+                }
                 let resp = self.send_hello_strict(self.retry_hello_timeout)?;
                 if !resp.capabilities.level3_sessions {
                     return Err(BrokerError::new(

@@ -447,7 +447,48 @@ impl HttpBrokerServer {
     /// Starts the shared loopback listener in the broker port block (`23552..=23615`)
     /// or on `config.bind_port`, with no address-reuse options.
     pub async fn start(config: HttpBrokerConfig) -> Result<Self, HttpBrokerError> {
-        let (listener, listen_addr) = bind_loopback_listener(config.bind_port)?;
+        Self::start_with_listener(config, None).await
+    }
+
+    /// Starts the shared loopback listener using an optional pre-bound loopback
+    /// socket passed from the Agent (for example via `xpc_fd_create`).
+    pub async fn start_with_listener(
+        config: HttpBrokerConfig,
+        prebound_listener: Option<std::net::TcpListener>,
+    ) -> Result<Self, HttpBrokerError> {
+        let (listener, listen_addr) = match prebound_listener {
+            Some(std_listener) => {
+                let addr = std_listener
+                    .local_addr()
+                    .map_err(|e| HttpBrokerError::BindFailed(e.to_string()))?;
+                if !addr.ip().is_loopback() {
+                    return Err(HttpBrokerError::BindFailed(format!(
+                        "prebound HTTP listener {addr} is not loopback"
+                    )));
+                }
+                if !(BROKER_PORT_BLOCK_START..=BROKER_PORT_BLOCK_END).contains(&addr.port()) {
+                    return Err(HttpBrokerError::BindFailed(format!(
+                        "prebound HTTP listener port {} outside broker port block",
+                        addr.port()
+                    )));
+                }
+                if let Some(expected) = config.bind_port
+                    && addr.port() != expected
+                {
+                    return Err(HttpBrokerError::BindFailed(format!(
+                        "prebound HTTP listener port {} does not match granted port {expected}",
+                        addr.port()
+                    )));
+                }
+                std_listener
+                    .set_nonblocking(true)
+                    .map_err(|e| HttpBrokerError::BindFailed(e.to_string()))?;
+                let tokio_listener = TcpListener::from_std(std_listener)
+                    .map_err(|e| HttpBrokerError::BindFailed(e.to_string()))?;
+                (tokio_listener, addr)
+            }
+            None => bind_loopback_listener(config.bind_port)?,
+        };
         if let Some(chain) = &config.chained_proxy {
             validate_chained_proxy_target(&chain.host, chain.port, listen_addr)
                 .map_err(|msg| HttpBrokerError::InvalidChainedProxy(msg.to_owned()))?;
@@ -510,6 +551,10 @@ impl HttpBrokerServer {
     pub fn session_log(&self, session_id: &str) -> Option<SessionLogSnapshot> {
         let sessions = self.shared.sessions.read();
         sessions.get(session_id).map(|s| s.log.snapshot())
+    }
+
+    pub fn active_session_ids(&self) -> Vec<String> {
+        self.shared.sessions.read().keys().cloned().collect()
     }
 
     /// Immediately revokes a session, terminating all active tunnels, HTTP/1.1

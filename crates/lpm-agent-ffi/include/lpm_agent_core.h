@@ -38,6 +38,12 @@ void lpm_agent_release(LPMAgentResult result);
 /* Non-secret JSON endpoints */
 LPMAgentResult lpm_agent_tick(LPMAgentHandle *handle, uint64_t now_ms);
 LPMAgentResult lpm_agent_state_snapshot(LPMAgentHandle *handle, uint64_t now_ms);
+LPMAgentResult lpm_agent_export_persistent_state(LPMAgentHandle *handle);
+LPMAgentResult lpm_agent_import_persistent_state(
+    LPMAgentHandle *handle,
+    const uint8_t *json,
+    size_t json_len
+);
 LPMAgentResult lpm_agent_handle_manage(
     LPMAgentHandle *handle,
     const uint8_t *json,

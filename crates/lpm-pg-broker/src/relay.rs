@@ -46,6 +46,12 @@ use crate::checks::{
     diff_cluster_wide_snapshots, diff_snapshots, end_check_delay, end_check_startup_options,
     evaluate_end_check_result,
 };
+#[cfg(unix)]
+use crate::connect::{
+    CancelTarget, DEFAULT_CONNECT_TIMEOUT, UnixUpstreamConnector, UpstreamTransport,
+    dial_cancel_target_with_connector, dial_upstream_with_connector,
+};
+#[cfg(not(unix))]
 use crate::connect::{
     CancelTarget, DEFAULT_CONNECT_TIMEOUT, UpstreamTransport, dial_cancel_target, dial_upstream,
 };
@@ -159,6 +165,10 @@ pub struct PgSessionConfig {
     /// When true (default), `run_end_check` waits `end_check_delay(...)` before
     /// probing Supavisor custom-role bindings.
     pub apply_supavisor_delay: bool,
+    /// Optional delegate for opening Unix-domain PostgreSQL upstream sockets
+    /// when running inside a sandboxed Relay.
+    #[cfg(unix)]
+    pub unix_upstream_connector: Option<UnixUpstreamConnector>,
 }
 
 impl std::fmt::Debug for PgSessionConfig {
@@ -194,6 +204,8 @@ impl PgSessionConfig {
             initial_scram_plus_pin: false,
             circuit_breaker: None,
             apply_supavisor_delay: true,
+            #[cfg(unix)]
+            unix_upstream_connector: None,
         }
     }
 }
@@ -284,6 +296,8 @@ struct SessionShared {
     privilege_report: Mutex<Option<RolePrivilegeReport>>,
     opening_snapshots: Mutex<BTreeMap<String, SessionSnapshot>>,
     circuit_breaker: Arc<Mutex<EndCheckCircuitBreaker>>,
+    #[cfg(unix)]
+    unix_upstream_connector: Option<UnixUpstreamConnector>,
 }
 
 struct ActiveConnectionGuard {
@@ -411,19 +425,51 @@ pub struct PgBrokerSession {
     standin: PgStandInEnv,
     session_token: Zeroizing<String>,
     shared: Arc<SessionShared>,
-    accept_task: Option<JoinHandle<()>>,
+    accept_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl PgBrokerSession {
     /// Starts a new brokered PostgreSQL session listening on `127.0.0.1:<port>`
     /// inside the frozen broker port block (`23552..=23615`).
     pub async fn start(config: PgSessionConfig) -> Result<Self, RelayError> {
+        Self::start_with_listener(config, None).await
+    }
+
+    /// Starts a new brokered PostgreSQL session using an optional pre-bound
+    /// loopback listener passed from the Agent (for example via `xpc_fd_create`).
+    pub async fn start_with_listener(
+        config: PgSessionConfig,
+        prebound_listener: Option<std::net::TcpListener>,
+    ) -> Result<Self, RelayError> {
         config
             .binding
             .validate(&config.binding_label)
             .map_err(|e| RelayError::InvalidBinding(e.to_string()))?;
 
-        let listener = bind_in_port_block(config.listen_port).await?;
+        let listener = match prebound_listener {
+            Some(std_listener) => {
+                let addr = std_listener.local_addr()?;
+                if !addr.ip().is_loopback() {
+                    return Err(RelayError::InvalidBinding(format!(
+                        "prebound listener address {addr} is not loopback"
+                    )));
+                }
+                if !(PORT_BLOCK_START..=PORT_BLOCK_END).contains(&addr.port()) {
+                    return Err(RelayError::PortOutsideBlock(addr.port()));
+                }
+                if let Some(expected) = config.listen_port
+                    && addr.port() != expected
+                {
+                    return Err(RelayError::InvalidBinding(format!(
+                        "prebound listener port {} does not match granted port {expected}",
+                        addr.port()
+                    )));
+                }
+                std_listener.set_nonblocking(true)?;
+                TcpListener::from_std(std_listener)?
+            }
+            None => bind_in_port_block(config.listen_port).await?,
+        };
         let port = listener.local_addr()?.port();
 
         let session_token = match config.session_token {
@@ -512,6 +558,8 @@ impl PgBrokerSession {
             privilege_report: Mutex::new(None),
             opening_snapshots: Mutex::new(BTreeMap::new()),
             circuit_breaker,
+            #[cfg(unix)]
+            unix_upstream_connector: config.unix_upstream_connector,
         });
 
         let accept_shared = Arc::clone(&shared);
@@ -524,7 +572,7 @@ impl PgBrokerSession {
             standin,
             session_token,
             shared,
-            accept_task: Some(accept_task),
+            accept_task: Mutex::new(Some(accept_task)),
         })
     }
 
@@ -595,14 +643,15 @@ impl PgBrokerSession {
     ///    active connection, waits within the <= 100 ms revoke budget, and
     ///    force-aborts any remaining backpressured connection tasks so no
     ///    upstream socket or open transaction outlives revocation.
-    pub async fn revoke(&mut self) -> usize {
+    pub async fn revoke(&self) -> usize {
         self.shared.revoked.store(true, Ordering::Release);
         // Snapshot active cancels BEFORE waking relays so fast local teardown
         // cannot unregister an entry before we dispatch its upstream cancel.
         let entries: Vec<ActiveCancelEntry> = self.shared.active_cancels.lock().clone();
         let entry_count = entries.len();
         let _ = self.shared.revoke_tx.send(true);
-        if let Some(handle) = self.accept_task.take() {
+        let accept_handle = self.accept_task.lock().take();
+        if let Some(handle) = accept_handle {
             handle.abort();
             let _ = handle.await;
         }
@@ -841,7 +890,7 @@ impl Drop for PgBrokerSession {
     fn drop(&mut self) {
         self.shared.revoked.store(true, Ordering::Release);
         let _ = self.shared.revoke_tx.send(true);
-        if let Some(handle) = self.accept_task.take() {
+        if let Some(handle) = self.accept_task.lock().take() {
             handle.abort();
         }
         self.shared.abort_all_active_tasks();
@@ -2180,6 +2229,15 @@ async fn connect_and_auth_upstream(
     // Dial TCP/Unix and negotiate upstream TLS concurrently WITHOUT holding
     // `auth_flight_gate` so slow DNS/TCP/TLS handshakes never head-of-line block
     // sibling connections or `run_end_check` (neither step transmits credentials).
+    #[cfg(unix)]
+    let transport = dial_upstream_with_connector(
+        &shared.binding,
+        shared.connect_timeout,
+        shared.unix_upstream_connector.as_ref(),
+    )
+    .await
+    .map_err(|e| UpstreamAuthError::new("08006", e.to_string()))?;
+    #[cfg(not(unix))]
     let transport = dial_upstream(&shared.binding, shared.connect_timeout)
         .await
         .map_err(|e| UpstreamAuthError::new("08006", e.to_string()))?;
@@ -2713,6 +2771,16 @@ async fn forward_upstream_cancel(
     entry: &ActiveCancelEntry,
 ) -> Result<(), String> {
     let cancel_deadline = Instant::now() + shared.connect_timeout;
+    #[cfg(unix)]
+    let transport = dial_cancel_target_with_connector(
+        &shared.binding,
+        &entry.target,
+        shared.connect_timeout,
+        shared.unix_upstream_connector.as_ref(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    #[cfg(not(unix))]
     let transport = dial_cancel_target(&shared.binding, &entry.target, shared.connect_timeout)
         .await
         .map_err(|e| e.to_string())?;

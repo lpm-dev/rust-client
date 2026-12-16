@@ -43,13 +43,15 @@ pub enum StandInError {
 pub fn generate_pg_session_token() -> Zeroizing<String> {
     let mut raw = Zeroizing::new([0u8; 32]);
     rand::rng().fill_bytes(&mut *raw);
-    let encoded = URL_SAFE_NO_PAD.encode(raw.as_slice());
-    debug_assert_eq!(encoded.len(), PG_SESSION_TOKEN_RANDOM_CHARS);
     let mut token = Zeroizing::new(String::with_capacity(
-        PG_SESSION_TOKEN_PREFIX.len() + encoded.len(),
+        PG_SESSION_TOKEN_PREFIX.len() + PG_SESSION_TOKEN_RANDOM_CHARS,
     ));
     token.push_str(PG_SESSION_TOKEN_PREFIX);
-    token.push_str(&encoded);
+    URL_SAFE_NO_PAD.encode_string(raw.as_slice(), &mut token);
+    debug_assert_eq!(
+        token.len(),
+        PG_SESSION_TOKEN_PREFIX.len() + PG_SESSION_TOKEN_RANDOM_CHARS
+    );
     token
 }
 
@@ -78,50 +80,61 @@ pub fn build_pg_standin_env(
     let mut out = BTreeMap::new();
     match binding.url_syntax {
         PgUrlSyntax::Uri => {
-            let mut url = format!(
-                "postgresql://{}:{}@127.0.0.1:{}/{}?sslmode=disable",
-                percent_encode_component(&binding.user),
-                percent_encode_component(session_token),
-                port,
-                percent_encode_component(&binding.database),
-            );
+            let user = percent_encode_component(&binding.user);
+            let db = percent_encode_component(&binding.database);
+            let mut url = Zeroizing::new(String::with_capacity(
+                64 + user.len() + session_token.len() + db.len(),
+            ));
+            url.push_str("postgresql://");
+            url.push_str(&user);
+            url.push(':');
+            push_percent_encoded_component(&mut url, session_token);
+            url.push_str(&format!("@127.0.0.1:{port}/{db}?sslmode=disable"));
             for (k, v) in &binding.kept_params {
                 url.push('&');
                 url.push_str(&percent_encode_query(k));
                 url.push('=');
                 url.push_str(&percent_encode_query(v));
             }
-            out.insert(env_key.to_owned(), Zeroizing::new(url));
+            out.insert(env_key.to_owned(), url);
         }
         PgUrlSyntax::Jdbc => {
-            let mut url = format!(
-                "jdbc:postgresql://127.0.0.1:{}/{}?user={}&password={}&sslmode=disable",
-                port,
-                percent_encode_component(&binding.database),
-                percent_encode_query(&binding.user),
-                percent_encode_query(session_token),
-            );
+            let db = percent_encode_component(&binding.database);
+            let user = percent_encode_query(&binding.user);
+            let mut url = Zeroizing::new(String::with_capacity(
+                80 + db.len() + user.len() + session_token.len(),
+            ));
+            url.push_str(&format!(
+                "jdbc:postgresql://127.0.0.1:{port}/{db}?user={user}&password="
+            ));
+            push_percent_encoded_component(&mut url, session_token);
+            url.push_str("&sslmode=disable");
             for (k, v) in &binding.kept_params {
                 url.push('&');
                 url.push_str(&percent_encode_query(k));
                 url.push('=');
                 url.push_str(&percent_encode_query(v));
             }
-            out.insert(env_key.to_owned(), Zeroizing::new(url));
+            out.insert(env_key.to_owned(), url);
         }
         PgUrlSyntax::KeywordValue => {
-            let mut parts = vec![
-                "host=127.0.0.1".to_owned(),
-                format!("port={port}"),
-                format!("dbname={}", quote_conninfo_value(&binding.database)),
-                format!("user={}", quote_conninfo_value(&binding.user)),
-                format!("password={}", quote_conninfo_value(session_token)),
-                "sslmode=disable".to_owned(),
-            ];
+            let db = quote_conninfo_value(&binding.database);
+            let user = quote_conninfo_value(&binding.user);
+            let mut conninfo = Zeroizing::new(String::with_capacity(
+                96 + db.len() + user.len() + session_token.len(),
+            ));
+            conninfo.push_str(&format!(
+                "host=127.0.0.1 port={port} dbname={db} user={user} password="
+            ));
+            push_quoted_conninfo_value(&mut conninfo, session_token);
+            conninfo.push_str(" sslmode=disable");
             for (k, v) in &binding.kept_params {
-                parts.push(format!("{k}={}", quote_conninfo_value(v)));
+                conninfo.push(' ');
+                conninfo.push_str(k);
+                conninfo.push('=');
+                conninfo.push_str(&quote_conninfo_value(v));
             }
-            out.insert(env_key.to_owned(), Zeroizing::new(parts.join(" ")));
+            out.insert(env_key.to_owned(), conninfo);
         }
         PgUrlSyntax::DiscreteVars => {
             out.insert(env_key.to_owned(), Zeroizing::new(session_token.to_owned()));
@@ -309,23 +322,39 @@ fn generate_jwt_standin(
 }
 
 fn quote_conninfo_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    push_quoted_conninfo_value(&mut out, value);
+    out
+}
+
+fn push_quoted_conninfo_value(out: &mut String, value: &str) {
     if !value.is_empty()
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':'))
     {
-        return value.to_owned();
+        out.push_str(value);
+        return;
     }
-    let mut quoted = String::with_capacity(value.len() + 2);
-    quoted.push('\'');
+    out.push('\'');
     for ch in value.chars() {
         if ch == '\'' || ch == '\\' {
-            quoted.push('\\');
+            out.push('\\');
         }
-        quoted.push(ch);
+        out.push(ch);
     }
-    quoted.push('\'');
-    quoted
+    out.push('\'');
+}
+
+fn push_percent_encoded_component(out: &mut String, input: &str) {
+    use std::fmt::Write as _;
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
 }
 
 fn percent_encode_component(input: &str) -> String {

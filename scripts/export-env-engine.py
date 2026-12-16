@@ -257,23 +257,67 @@ def normalize_os_version(version):
 
 
 def parse_otool_min_os(output):
-    """Parses every min-OS version recorded across all Mach-O objects in `otool -arch <arch> -l` output."""
+    """Parses min-OS versions across every Mach-O object member in `otool -arch <arch> -l` output.
+
+    Returns `(versions, missing_members)` where `missing_members` lists any
+    archive `.o` member that emitted zero valid macOS min-OS load commands.
+    """
     versions = []
+    missing_members = []
+    current_member = None
+    current_member_versions = 0
     in_build_version = False
     in_version_min_macosx = False
+    build_platform_ok = False
+
+    def finish_member():
+        nonlocal current_member, current_member_versions
+        if current_member is not None and current_member_versions == 0:
+            missing_members.append(current_member)
+        current_member = None
+        current_member_versions = 0
+
     for raw_line in output.splitlines():
         line = raw_line.strip()
+        if not raw_line.startswith((' ', '\t')) and line.endswith(':'):
+            finish_member()
+            in_build_version = False
+            in_version_min_macosx = False
+            build_platform_ok = False
+            if not line.startswith('Archive'):
+                current_member = line[:-1]
+            continue
+        if line.startswith('Load command '):
+            in_build_version = False
+            in_version_min_macosx = False
+            build_platform_ok = False
+            continue
         if line.startswith('cmd '):
             in_build_version = line == 'cmd LC_BUILD_VERSION'
             in_version_min_macosx = line == 'cmd LC_VERSION_MIN_MACOSX'
+            build_platform_ok = False
             continue
-        if in_build_version and line.startswith('minos '):
-            versions.append(normalize_os_version(line.split()[1]))
-            in_build_version = False
+        if in_build_version:
+            if line.startswith('platform '):
+                platform_val = line.split()[1].upper()
+                build_platform_ok = platform_val in {'1', 'MACOS'}
+            elif line.startswith('minos '):
+                if build_platform_ok:
+                    versions.append(normalize_os_version(line.split()[1]))
+                    current_member_versions += 1
+                else:
+                    raise RuntimeError(
+                        'Unexpected non-macOS platform in LC_BUILD_VERSION for '
+                        + (current_member or '<object>')
+                    )
+                in_build_version = False
         elif in_version_min_macosx and line.startswith('version '):
             versions.append(normalize_os_version(line.split()[1]))
+            current_member_versions += 1
             in_version_min_macosx = False
-    return versions
+
+    finish_member()
+    return versions, missing_members
 
 
 def verify_archive_min_os(library, deployment_targets, env):
@@ -281,7 +325,12 @@ def verify_archive_min_os(library, deployment_targets, env):
     for target, expected in deployment_targets.items():
         arch = TARGET_TO_ARCH[target]
         output = subprocess.check_output(['otool', '-arch', arch, '-l', str(library)], env=env, text=True)
-        found = parse_otool_min_os(output)
+        found, missing_members = parse_otool_min_os(output)
+        if missing_members:
+            raise RuntimeError(
+                'Mach-O member missing minimum macOS version load command in ' + arch + ' slice: '
+                + ', '.join(missing_members[:5])
+            )
         if not found:
             raise RuntimeError('No Mach-O minimum macOS version load commands found in ' + arch + ' slice of ' + library.name)
         expected_norm = normalize_os_version(expected)
@@ -309,9 +358,9 @@ def probe_c_toolchain(env):
     ]
     if not clang_lines:
         raise RuntimeError('/usr/bin/clang --version returned empty output')
-    sdk_version = subprocess.check_output(['xcrun', '--show-sdk-version'], env=env, text=True).strip()
+    sdk_version = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-version'], env=env, text=True).strip()
     if not sdk_version:
-        raise RuntimeError('xcrun --show-sdk-version returned empty output')
+        raise RuntimeError('xcrun --sdk macosx --show-sdk-version returned empty output')
     return {
         'xcode': ' / '.join(xcode_lines),
         'clang': clang_lines[0],
@@ -319,19 +368,48 @@ def probe_c_toolchain(env):
     }
 
 
-def verify_c_toolchain_against_provenance(provenance_path, current_c_toolchain):
-    """Fails before rebuilding if recorded C toolchain provenance does not match the current host."""
+def verify_provenance_matches(provenance_path, spec, channel, host, deployment_targets, current_c_toolchain):
+    """Fails before rebuilding if recorded provenance does not match the current build environment."""
     recorded = json.loads(Path(provenance_path).read_text())
-    expected = recorded.get('cToolchain')
-    if expected is None:
-        raise RuntimeError('Provenance file does not record cToolchain: ' + str(provenance_path))
-    mismatches = [
-        f'{key}: expected {expected.get(key)!r}, got {current_c_toolchain.get(key)!r}'
-        for key in ('xcode', 'clang', 'sdk')
-        if expected.get(key) != current_c_toolchain.get(key)
-    ]
+    mismatches = []
+    if recorded.get('library') is not None and recorded.get('library') != spec.name:
+        mismatches.append(f"library: expected {recorded.get('library')!r}, got {spec.name!r}")
+    if recorded.get('toolchain') != channel:
+        mismatches.append(f"toolchain: expected {recorded.get('toolchain')!r}, got {channel!r}")
+    if recorded.get('host') is not None and recorded.get('host') != host:
+        mismatches.append(f"host: expected {recorded.get('host')!r}, got {host!r}")
+    if recorded.get('deploymentTargets') is not None and recorded.get('deploymentTargets') != deployment_targets:
+        mismatches.append(
+            f"deploymentTargets: expected {recorded.get('deploymentTargets')!r}, got {deployment_targets!r}"
+        )
+    if spec.has_c_objects:
+        expected_c = recorded.get('cToolchain')
+        if expected_c is None:
+            mismatches.append('cToolchain: missing from recorded provenance')
+        else:
+            for key in ('xcode', 'clang', 'sdk'):
+                if expected_c.get(key) != (current_c_toolchain or {}).get(key):
+                    mismatches.append(
+                        f"cToolchain.{key}: expected {expected_c.get(key)!r}, got {(current_c_toolchain or {}).get(key)!r}"
+                    )
+    elif 'cToolchain' in recorded:
+        mismatches.append('cToolchain: pure-Rust provenance must not record cToolchain')
     if mismatches:
-        raise RuntimeError('C toolchain does not match recorded provenance: ' + '; '.join(mismatches))
+        raise RuntimeError('Build environment does not match recorded provenance: ' + '; '.join(mismatches))
+
+
+FORBIDDEN_PURE_RUST_CRATES = {'aws-lc-sys', 'aws-lc-fips-sys', 'zstd-sys', 'ring', 'openssl-sys', 'cc', 'cmake'}
+
+
+def verify_pure_rust_packages(spec, packages):
+    """Machine-checks that libraries declaring `has_c_objects=False` link zero C-building crates."""
+    if spec.has_c_objects:
+        return
+    offenders = sorted({pkg['name'] for pkg in packages if pkg['name'] in FORBIDDEN_PURE_RUST_CRATES})
+    if offenders:
+        raise RuntimeError(
+            spec.name + ' is declared pure-Rust (has_c_objects=False) but links C crates: ' + ', '.join(offenders)
+        )
 
 
 def local_paths_in(library, directories):
@@ -396,10 +474,24 @@ def is_apache_license(text):
     return re.match(r'\s*Apache License\s+Version 2\.0', text) is not None
 
 
-def license_texts(package, mit_text):
+def extra_license_texts(crate_dir):
+    """Reviewed license texts shipped under `<crate_dir>/third-party-licenses/<name>-<version>.txt`
+    for crates whose crates.io archive omits a LICENSE file."""
+    directory = crate_dir / 'third-party-licenses'
+    if not directory.is_dir():
+        return {}
+    return {
+        path.stem: normalized(path.read_bytes())
+        for path in sorted(directory.glob('*.txt'))
+        if path.is_file()
+    }
+
+
+def license_texts(package, mit_text, reviewed_extras=None):
     """The license, copyright and notice files a package ships. A package that may
     be used under MIT alone leaves out its Apache License text when it ships an MIT
     one. One that ships none and offers MIT gets the MIT text in its authors' name;
+    one with a reviewed per-version text under `third-party-licenses/` uses that;
     any other fails, to be reviewed."""
     directory = Path(package['manifest_path']).parent
     paths = {path for path in directory.iterdir() if path.is_file() and path.name.upper().startswith(LICENSE_FILE_PREFIXES)}
@@ -413,13 +505,17 @@ def license_texts(package, mit_text):
         texts = [text for text in texts if not is_apache_license(text)]
     if texts:
         return texts
+    if reviewed_extras:
+        key = package['name'] + '-' + package['version']
+        if key in reviewed_extras:
+            return [reviewed_extras[key]]
     if 'MIT' in terms:
         holders = ', '.join(package.get('authors') or []) or 'the ' + package['name'] + ' authors'
         return [normalized(mit_text.replace('<year> <copyright holders>', holders).encode())]
     raise RuntimeError(package['name'] + ' ' + package['version'] + ' ships no license text; review its license and add its notice')
 
 
-def third_party_notices(packages, mit_text, data_notices, std_notice, title='Third-party notices for the LPM env engine'):
+def third_party_notices(packages, mit_text, data_notices, std_notice, title='Third-party notices for the LPM env engine', reviewed_extras=None):
     """One HTML document of the notices for everything the library links."""
     body = re.search(r'<body>(.*)</body>', std_notice, re.DOTALL | re.IGNORECASE)
     if body is None:
@@ -427,7 +523,7 @@ def third_party_notices(packages, mit_text, data_notices, std_notice, title='Thi
     numbers = {}
     items = []
     for package in packages:
-        texts = [numbers.setdefault(text, len(numbers) + 1) for text in license_texts(package, mit_text)]
+        texts = [numbers.setdefault(text, len(numbers) + 1) for text in license_texts(package, mit_text, reviewed_extras=reviewed_extras)]
         name, version = html.escape(package['name']), html.escape(package['version'])
         if package['source'] in {None, CRATES_IO}:
             origin = 'https://crates.io/crates/' + name + '/' + version + (' with changes by LPM' if package['source'] is None else '')
@@ -477,16 +573,23 @@ def capture(root, paths, frozen):
         shutil.copymode(source, destination)
 
 
-def export(root, target_dir, output, library='LPMEnv', verify_provenance=None):
+def export(root, target_dir, output, library='LPMEnv', verify_provenance=None, allow_c_toolchain_change=False):
     spec = library_spec(library)
     target_dir = target_dir.resolve() / 'env-engine-export'
     target_dir.mkdir(parents=True, exist_ok=True)
     with (target_dir / 'export.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return export_locked(root, target_dir, output, spec, verify_provenance=verify_provenance)
+        return export_locked(
+            root,
+            target_dir,
+            output,
+            spec,
+            verify_provenance=verify_provenance,
+            allow_c_toolchain_change=allow_c_toolchain_change,
+        )
 
 
-def export_locked(root, target_dir, output, spec=None, verify_provenance=None):
+def export_locked(root, target_dir, output, spec=None, verify_provenance=None, allow_c_toolchain_change=False):
     spec = library_spec(spec or 'LPMEnv')
     target_dir = target_dir.resolve()
     output = output.resolve()
@@ -523,11 +626,7 @@ def export_locked(root, target_dir, output, spec=None, verify_provenance=None):
         }}
         sysroot, host, commit = toolchain_identity(full_toolchain, env)
 
-        c_toolchain = None
-        if spec.has_c_objects:
-            c_toolchain = probe_c_toolchain(env)
-            if verify_provenance is not None:
-                verify_c_toolchain_against_provenance(verify_provenance, c_toolchain)
+        c_toolchain = probe_c_toolchain(env) if spec.has_c_objects else None
 
         cargo_home = Path(env.get('CARGO_HOME', str(Path.home() / '.cargo')))
         if not cargo_home.is_absolute():
@@ -556,6 +655,16 @@ def export_locked(root, target_dir, output, spec=None, verify_provenance=None):
             target: query_deployment_target(full_toolchain, target, env)
             for target in targets
         }
+        if verify_provenance is not None:
+            verify_provenance_matches(
+                verify_provenance, spec, channel, host, deployment_targets, c_toolchain
+            )
+        elif spec.has_c_objects and not allow_c_toolchain_change:
+            existing_provenance = output / 'provenance.json'
+            if existing_provenance.is_file():
+                verify_provenance_matches(
+                    existing_provenance, spec, channel, host, deployment_targets, c_toolchain
+                )
         target_envs = {
             target: {**env, 'MACOSX_DEPLOYMENT_TARGET': deployment_targets[target]}
             for target in targets
@@ -643,12 +752,15 @@ def export_locked(root, target_dir, output, spec=None, verify_provenance=None):
             for target in targets
         ]
         licenses = sysroot / 'share/doc/rust'
+        linked = linked_packages(metadata, trees, root_crate=spec.crate)
+        verify_pure_rust_packages(spec, linked)
         notices = third_party_notices(
-            linked_packages(metadata, trees, root_crate=spec.crate),
+            linked,
             (licenses / 'licenses/MIT.txt').read_text(),
             [path.read_bytes() for path in sorted((frozen / spec.crate_dir / 'include').glob('*NOTICE*'))],
             (licenses / 'COPYRIGHT-library.html').read_text(),
             title=spec.notice_title,
+            reviewed_extras=extra_license_texts(frozen / spec.crate_dir),
         )
         (staging / NOTICES).write_text(notices)
         fixtures = {}
@@ -696,6 +808,7 @@ def main():
     parser.add_argument('--target-dir', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--verify-provenance', type=Path, default=None)
+    parser.add_argument('--allow-c-toolchain-change', action='store_true')
     args = parser.parse_args()
     export(
         Path(__file__).resolve().parents[1],
@@ -703,6 +816,7 @@ def main():
         args.output,
         library=args.library,
         verify_provenance=args.verify_provenance,
+        allow_c_toolchain_change=args.allow_c_toolchain_change,
     )
 
 

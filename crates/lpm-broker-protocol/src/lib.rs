@@ -30,8 +30,8 @@ pub use session::{
     RelayHealthResponse, RelayHttpBindingGrant, RelayHttpSessionGrant, RelayLeaseRequest,
     RelayLeaseResponse, RelayPgBindingGrant, RelayRevokeRequest, RelayRevokeResponse,
     RelaySessionCaMaterial, RelayWireRequest, RelayWireResponse, RenewSessionRequest,
-    RenewSessionResponse, SessionId, SessionLogEntryKind, SessionLogQuery, SessionLogResponse,
-    SessionStatusRequest, SessionStatusResponse, SystemLifecycleEvent,
+    RenewSessionResponse, SessionEndReason, SessionId, SessionLogEntryKind, SessionLogQuery,
+    SessionLogResponse, SessionStatusRequest, SessionStatusResponse, SystemLifecycleEvent,
 };
 
 /// Current CLI-to-Agent wire protocol version.
