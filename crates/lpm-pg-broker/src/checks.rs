@@ -3,6 +3,7 @@
 //! circuit breaker per v4 §7 and Appendix D.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use lpm_env_companion::brokered::{PgConnectionMode, PgProvider, PgReadabilityProbe};
@@ -22,12 +23,13 @@ const MAX_INSPECTION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INSPECTION_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// Hardened transaction preamble executed before every probe/snapshot/end-check
-/// query so a client's `options=-c role=...`, `search_path`, `TimeZone`,
-/// `DateStyle`, `IntervalStyle`, `extra_float_digits`, or `bytea_output` cannot
-/// weaken or cause false alarms on the check.
+/// query so a client's `options=-c role=...`, `search_path`, `client_encoding`,
+/// `TimeZone`, `DateStyle`, `IntervalStyle`, `extra_float_digits`, or
+/// `bytea_output` cannot weaken or cause false alarms on the check.
 pub const HARDENED_TX_PREAMBLE: &str = "BEGIN READ ONLY; \
 SET LOCAL ROLE NONE; \
 SET LOCAL search_path = pg_catalog, pg_temp; \
+SET LOCAL client_encoding = 'UTF8'; \
 SET LOCAL statement_timeout = '5000'; \
 SET LOCAL lock_timeout = '2000'; \
 SET LOCAL idle_in_transaction_session_timeout = '0'; \
@@ -36,6 +38,17 @@ SET LOCAL DateStyle = 'ISO, MDY'; \
 SET LOCAL IntervalStyle = 'postgres'; \
 SET LOCAL extra_float_digits = '0'; \
 SET LOCAL bytea_output = 'hex';";
+
+/// Builds the hardened transaction preamble, adding PG 17+ `transaction_timeout`
+/// neutralization so a role-level `ALTER ROLE ... SET transaction_timeout = '1ms'`
+/// cannot abort opening or end-of-session checks.
+pub fn hardened_tx_preamble(server_version_major: Option<u16>) -> String {
+    if server_version_major.is_some_and(|major| major >= 17) {
+        format!("{HARDENED_TX_PREAMBLE} SET LOCAL transaction_timeout = '0';")
+    } else {
+        HARDENED_TX_PREAMBLE.to_owned()
+    }
+}
 
 /// Readability capabilities probed once per binding (and re-probed whenever
 /// server major version or role changes).
@@ -164,19 +177,35 @@ pub struct InspectionError {
 }
 
 /// Per-credential-group circuit breaker ensuring at most ONE failed login
-/// (`28P01`) ever reaches an upstream server (Supabase bans IPs on repeated failures).
-#[derive(Debug, Default)]
+/// (`28P01`) ever reaches an upstream server (Supabase bans IPs on repeated failures),
+/// including a single-flight authentication gate so concurrent connection bursts
+/// cannot race past an untripped breaker.
+#[derive(Debug)]
 pub struct EndCheckCircuitBreaker {
     tripped: bool,
+    auth_flight_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Default for EndCheckCircuitBreaker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EndCheckCircuitBreaker {
     pub fn new() -> Self {
-        Self { tripped: false }
+        Self {
+            tripped: false,
+            auth_flight_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
     }
 
     pub fn is_tripped(&self) -> bool {
         self.tripped
+    }
+
+    pub fn auth_flight_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.auth_flight_lock)
     }
 
     pub fn record_auth_rejected(&mut self) {
@@ -239,7 +268,9 @@ pub fn build_readability_probe_sql() -> &'static str {
              AND EXISTS (\
                  SELECT 1 FROM pg_catalog.pg_depend d \
                  JOIN pg_catalog.pg_extension e ON e.oid OPERATOR(pg_catalog.=) d.refobjid \
-                 WHERE d.objid OPERATOR(pg_catalog.=) pg_catalog.to_regclass('cron.job') \
+                 WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass \
+                   AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_extension'::pg_catalog.regclass \
+                   AND d.objid OPERATOR(pg_catalog.=) pg_catalog.to_regclass('cron.job') \
                    AND d.deptype OPERATOR(pg_catalog.=) 'e' \
                    AND e.extname OPERATOR(pg_catalog.=) 'pg_cron'\
              ) \
@@ -262,27 +293,27 @@ pub fn build_role_privilege_sql() -> &'static str {
 }
 
 /// Builds the hardened session snapshot SQL tailored to `readability` so no
-/// statement fails on missing privileges or absent `pg_cron`. All operators are
-/// schema-qualified against `pg_catalog` and nullable columns are wrapped in
-/// `COALESCE`.
+/// statement fails on missing privileges or absent `pg_cron`. Uses FIPS-safe
+/// `sha256`, qualifies all operators against `pg_catalog`, wraps nullable
+/// columns in `COALESCE`, and includes PG 16+ `inherit_option` and `set_option`.
 pub fn build_snapshot_sql(readability: CatalogReadability) -> String {
     let authid_digest_expr = if readability.pg_authid_readable {
-        "pg_catalog.md5(COALESCE((\
+        "pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(COALESCE((\
             SELECT pg_catalog.string_agg(\
                 a.rolname OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
                 COALESCE(a.rolpassword, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
                 COALESCE(a.rolvaliduntil::pg_catalog.text, ''), \
                 '|' ORDER BY a.rolname\
             ) FROM pg_catalog.pg_authid a\
-        ), ''))"
+        ), ''), 'UTF8')), 'hex')"
     } else {
         "''"
     };
     let own_pw_expr = if readability.pg_authid_readable {
-        "pg_catalog.md5(COALESCE((\
+        "pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(COALESCE((\
             SELECT a.rolpassword FROM pg_catalog.pg_authid a \
             WHERE a.rolname OPERATOR(pg_catalog.=) CURRENT_USER\
-        ), ''))"
+        ), ''), 'UTF8')), 'hex')"
     } else {
         "''"
     };
@@ -296,25 +327,39 @@ pub fn build_snapshot_sql(readability: CatalogReadability) -> String {
         "''"
     };
     let cron_digest_expr = if readability.cron_job_readable {
-        "pg_catalog.md5(COALESCE((\
+        "pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(COALESCE((\
             SELECT pg_catalog.string_agg(\
                 COALESCE(j.jobid::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
                 COALESCE(j.schedule::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
                 COALESCE(j.command::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
                 COALESCE(j.nodename::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                COALESCE(j.nodeport::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
                 COALESCE(j.database::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
                 COALESCE(j.username::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
                 COALESCE(j.active::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
                 COALESCE(j.jobname::pg_catalog.text, ''), \
                 '|' ORDER BY j.jobid\
             ) FROM cron.job j\
-        ), ''))"
+        ), ''), 'UTF8')), 'hex')"
     } else {
         "''"
     };
+    let auth_members_cols = if readability.server_version_num >= 160_000 {
+        "m.roleid::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+         m.member::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+         m.grantor::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+         m.admin_option::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+         m.inherit_option::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+         m.set_option::pg_catalog.text"
+    } else {
+        "m.roleid::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+         m.member::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+         m.grantor::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+         m.admin_option::pg_catalog.text"
+    };
     format!(
         "SELECT \
-            pg_catalog.md5(COALESCE((\
+            pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(COALESCE((\
                 SELECT pg_catalog.string_agg(\
                     r.rolname OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
                     r.rolcanlogin::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
@@ -325,17 +370,14 @@ pub fn build_snapshot_sql(readability: CatalogReadability) -> String {
                     COALESCE(r.rolvaliduntil::pg_catalog.text, ''), \
                     '|' ORDER BY r.rolname\
                 ) FROM pg_catalog.pg_roles r\
-            ), '')), \
-            pg_catalog.md5(COALESCE((\
+            ), ''), 'UTF8')), 'hex'), \
+            pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(COALESCE((\
                 SELECT pg_catalog.string_agg(\
-                    m.roleid::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
-                    m.member::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
-                    m.grantor::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
-                    m.admin_option::pg_catalog.text, \
+                    {auth_members_cols}, \
                     '|' ORDER BY m.roleid, m.member, m.grantor\
                 ) FROM pg_catalog.pg_auth_members m\
-            ), '')), \
-            pg_catalog.md5(COALESCE((\
+            ), ''), 'UTF8')), 'hex'), \
+            pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(COALESCE((\
                 SELECT pg_catalog.string_agg(\
                     COALESCE(e.evtname::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
                     COALESCE(e.evtevent::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
@@ -343,7 +385,7 @@ pub fn build_snapshot_sql(readability: CatalogReadability) -> String {
                     COALESCE(e.evtfoid::pg_catalog.text, ''), \
                     '|' ORDER BY e.evtname\
                 ) FROM pg_catalog.pg_event_trigger e\
-            ), '')), \
+            ), ''), 'UTF8')), 'hex'), \
             {cron_digest_expr}, \
             {authid_digest_expr}, \
             {own_pw_expr}, \
@@ -405,6 +447,23 @@ pub fn populate_privilege_warnings(report: &mut RolePrivilegeReport) {
 /// Diffs a session's opening `before` snapshot against its end-check `after`
 /// snapshot and produces all security alerts per §7 & Appendix D.
 pub fn diff_snapshots(before: &SessionSnapshot, after: &SessionSnapshot) -> Vec<SessionAlert> {
+    let mut alerts = diff_cluster_wide_snapshots(before, after);
+    if before.event_triggers_digest != after.event_triggers_digest {
+        alerts.push(SessionAlert::EventTriggersChanged);
+    }
+    if before.cron_jobs_digest != after.cron_jobs_digest {
+        alerts.push(SessionAlert::CronJobsChanged);
+    }
+    alerts
+}
+
+/// Diffs ONLY cluster-wide catalogs (roles, `pg_auth_members`, `pg_authid`, own
+/// password) between two snapshots, so cluster-wide changes can be detected even
+/// when the originally touched database was dropped before the end check.
+pub fn diff_cluster_wide_snapshots(
+    before: &SessionSnapshot,
+    after: &SessionSnapshot,
+) -> Vec<SessionAlert> {
     let mut alerts = Vec::new();
 
     if let (Some(b_pw), Some(a_pw)) = (&before.own_password_digest, &after.own_password_digest)
@@ -475,12 +534,6 @@ pub fn diff_snapshots(before: &SessionSnapshot, after: &SessionSnapshot) -> Vec<
 
     if before.auth_members_digest != after.auth_members_digest {
         alerts.push(SessionAlert::PrivilegedMembershipChanged);
-    }
-    if before.event_triggers_digest != after.event_triggers_digest {
-        alerts.push(SessionAlert::EventTriggersChanged);
-    }
-    if before.cron_jobs_digest != after.cron_jobs_digest {
-        alerts.push(SessionAlert::CronJobsChanged);
     }
     if before.pg_authid_digest != after.pg_authid_digest
         || (before.pg_authid_write_count.is_some()
@@ -617,7 +670,8 @@ fn decode_data_row(payload: &[u8]) -> Result<Vec<String>, String> {
         return Err("malformed DataRow: too short".to_owned());
     }
     let col_count = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-    let mut cols = Vec::with_capacity(col_count);
+    let max_possible_cols = (payload.len() - 2) / 4;
+    let mut cols = Vec::with_capacity(col_count.min(max_possible_cols));
     let mut pos = 2;
     for _ in 0..col_count {
         if pos + 4 > payload.len() {
@@ -717,37 +771,48 @@ fn parse_snapshot_rows(
     })
 }
 
+/// Rolls back an open or aborted transaction ONLY when `last_tx_status` is
+/// `Some(...)` (meaning the prior query's `ReadyForQuery` was already consumed
+/// cleanly). When `last_tx_status` is `None`, unread frames remain on the stream
+/// so the connection is desynchronized and must be closed (`false`).
 async fn ensure_idle_tx<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     last_tx_status: Option<u8>,
 ) -> bool {
-    if last_tx_status == Some(b'I') {
-        return true;
+    match last_tx_status {
+        Some(b'I') => true,
+        Some(_) => {
+            let rollback_deadline = Instant::now() + Duration::from_secs(2);
+            matches!(
+                run_batched_queries(stream, "ROLLBACK;", rollback_deadline).await,
+                Ok(outcome) if outcome.tx_status == b'I'
+            )
+        }
+        None => false,
     }
-    let rollback_deadline = Instant::now() + Duration::from_secs(2);
-    matches!(
-        run_batched_queries(stream, "ROLLBACK;", rollback_deadline).await,
-        Ok(outcome) if outcome.tx_status == b'I'
-    )
 }
 
 /// Runs the hardened readability probe + role privilege report + opening
 /// snapshot inside a single `BEGIN READ ONLY` transaction on an already
 /// authenticated upstream connection, always finishing with `ROLLBACK`.
 ///
-/// When `cached_readability` is `Some`, executes in 1 network round-trip;
-/// otherwise executes in 2 round-trips (probe + role privilege, then snapshot +
-/// roles + `ROLLBACK`).
+/// When `cached_readability` is `Some` (and carries a known server version),
+/// executes in 1 network round-trip; otherwise executes in 2 round-trips
+/// (probe + role privilege, then snapshot + roles + `ROLLBACK`).
 pub async fn capture_opening_inspection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     database: &str,
+    server_version_major: Option<u16>,
     cached_readability: Option<CatalogReadability>,
 ) -> Result<(RolePrivilegeReport, SessionSnapshot), InspectionError> {
     let deadline = Instant::now() + INSPECTION_QUERY_TIMEOUT;
+    let preamble = hardened_tx_preamble(server_version_major);
 
-    if let Some(readability) = cached_readability {
+    if let Some(readability) = cached_readability
+        && readability.server_version_num > 0
+    {
         let batch_sql = format!(
-            "{HARDENED_TX_PREAMBLE} {} {} {} ROLLBACK;",
+            "{preamble} {} {} {} ROLLBACK;",
             build_role_privilege_sql(),
             build_snapshot_sql(readability),
             build_roles_listing_sql(),
@@ -775,7 +840,7 @@ pub async fn capture_opening_inspection<S: AsyncRead + AsyncWrite + Unpin>(
             }
             Err((_err, tx_status)) => {
                 // Cached readability may be stale (e.g. privileges revoked); clean up
-                // the aborted transaction and fall through to live probing.
+                // the aborted transaction if the stream is still synchronized, then probe live.
                 if !ensure_idle_tx(stream, tx_status).await {
                     return Err(InspectionError {
                         message: "failed to roll back after stale readability probe".to_owned(),
@@ -787,7 +852,7 @@ pub async fn capture_opening_inspection<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     let rt1_sql = format!(
-        "{HARDENED_TX_PREAMBLE} {} {}",
+        "{preamble} {} {}",
         build_readability_probe_sql(),
         build_role_privilege_sql()
     );
@@ -887,8 +952,11 @@ pub async fn capture_snapshot<S: AsyncRead + AsyncWrite + Unpin>(
     readability: CatalogReadability,
 ) -> Result<SessionSnapshot, String> {
     let deadline = Instant::now() + INSPECTION_QUERY_TIMEOUT;
+    let server_major = (readability.server_version_num >= 10_000)
+        .then_some((readability.server_version_num / 10_000) as u16);
+    let preamble = hardened_tx_preamble(server_major);
     let batch_sql = format!(
-        "{HARDENED_TX_PREAMBLE} {} {} ROLLBACK;",
+        "{preamble} {} {} ROLLBACK;",
         build_snapshot_sql(readability),
         build_roles_listing_sql(),
     );
@@ -1054,10 +1122,23 @@ mod tests {
         assert!(!sql.contains(" + "));
         assert!(sql.contains("OPERATOR(pg_catalog.||)"));
         assert!(sql.contains("OPERATOR(pg_catalog.+)"));
+        assert!(sql.contains("pg_catalog.sha256"));
+        assert!(!sql.contains("pg_catalog.md5"));
         assert!(sql.contains("m.grantor"));
+        assert!(sql.contains("m.inherit_option"));
+        assert!(sql.contains("m.set_option"));
+        assert!(sql.contains("j.nodeport"));
         assert!(sql.contains("j.active"));
         assert!(sql.contains("j.database"));
         assert!(sql.contains("j.jobname"));
+
+        let pg15_sql = build_snapshot_sql(CatalogReadability {
+            pg_authid_readable: false,
+            cron_job_readable: false,
+            server_version_num: 150000,
+        });
+        assert!(!pg15_sql.contains("m.inherit_option"));
+        assert!(!pg15_sql.contains("m.set_option"));
     }
 
     #[test]

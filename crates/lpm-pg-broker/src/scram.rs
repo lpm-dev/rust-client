@@ -94,6 +94,10 @@ fn is_rfc3454_c12_non_ascii_space(ch: char) -> bool {
 
 fn is_saslprep_prohibited(ch: char) -> bool {
     let cp = ch as u32;
+    // A.1 Unassigned code points in Unicode 3.2 (matches PostgreSQL `pg_saslprep`).
+    if is_rfc3454_a1_unassigned(cp) {
+        return true;
+    }
     // C.1.2 (any remaining non-ASCII space after NFKC)
     if is_rfc3454_c12_non_ascii_space(ch) {
         return true;
@@ -159,6 +163,134 @@ fn is_saslprep_prohibited(ch: char) -> bool {
             | 0xE0001
             | 0xE0020..=0xE007F
     )
+}
+
+/// RFC 3454 Table A.1 — unassigned code points in Unicode 3.2.
+/// Ensures `pg_saslprep` falls back to raw bytes identically to PostgreSQL / libpq
+/// for passwords containing post-Unicode-3.2 characters such as emoji (`U+1F000..`).
+fn is_rfc3454_a1_unassigned(cp: u32) -> bool {
+    const RANGES: &[(u32, u32)] = &[
+        (0x0221, 0x0221),
+        (0x0234, 0x024F),
+        (0x02AE, 0x02AF),
+        (0x02EF, 0x02FF),
+        (0x0350, 0x035F),
+        (0x0370, 0x0373),
+        (0x0376, 0x0379),
+        (0x037B, 0x037D),
+        (0x037F, 0x0383),
+        (0x038B, 0x038B),
+        (0x038D, 0x038D),
+        (0x03A2, 0x03A2),
+        (0x03CF, 0x03CF),
+        (0x03F7, 0x03FF),
+        (0x0487, 0x0487),
+        (0x04CF, 0x04CF),
+        (0x04F6, 0x04F7),
+        (0x04FA, 0x04FF),
+        (0x0510, 0x0530),
+        (0x0557, 0x0558),
+        (0x0560, 0x0560),
+        (0x0588, 0x0588),
+        (0x058B, 0x0590),
+        (0x05A2, 0x05A2),
+        (0x05BA, 0x05BA),
+        (0x05C5, 0x05CF),
+        (0x05EB, 0x05EF),
+        (0x05F5, 0x060B),
+        (0x060D, 0x061A),
+        (0x061C, 0x061E),
+        (0x0620, 0x0620),
+        (0x063B, 0x063F),
+        (0x0656, 0x065F),
+        (0x06EE, 0x06EF),
+        (0x06FF, 0x06FF),
+        (0x070E, 0x070E),
+        (0x072D, 0x072F),
+        (0x074B, 0x077F),
+        (0x07B2, 0x0900),
+        (0x1900, 0x1DFF),
+        (0x2053, 0x2056),
+        (0x2058, 0x205E),
+        (0x2064, 0x2069),
+        (0x2072, 0x2073),
+        (0x208F, 0x209F),
+        (0x20B2, 0x20CF),
+        (0x20EB, 0x20FF),
+        (0x213B, 0x213C),
+        (0x214C, 0x2152),
+        (0x2184, 0x218F),
+        (0x23CF, 0x23FF),
+        (0x2427, 0x243F),
+        (0x244B, 0x245F),
+        (0x24FF, 0x24FF),
+        (0x2614, 0x2615),
+        (0x2618, 0x2618),
+        (0x267E, 0x267F),
+        (0x268A, 0x2700),
+        (0x2B00, 0x2E7F),
+        (0xA4C7, 0xABFF),
+        (0xD7A4, 0xD7FF),
+        (0xFE10, 0xFE1F),
+        (0x10000, 0x102FF),
+        (0x1031F, 0x1031F),
+        (0x10324, 0x1032F),
+        (0x1034B, 0x103FF),
+        (0x10426, 0x10427),
+        (0x1044E, 0x1CFFF),
+        (0x1D0F6, 0x1D0FF),
+        (0x1D127, 0x1D129),
+        (0x1D1DE, 0x1D3FF),
+        (0x1D455, 0x1D455),
+        (0x1D49D, 0x1D49D),
+        (0x1D4A0, 0x1D4A1),
+        (0x1D4A3, 0x1D4A4),
+        (0x1D4A7, 0x1D4A8),
+        (0x1D4AD, 0x1D4AD),
+        (0x1D4BA, 0x1D4BA),
+        (0x1D4BC, 0x1D4BC),
+        (0x1D4C1, 0x1D4C1),
+        (0x1D4C4, 0x1D4C4),
+        (0x1D506, 0x1D506),
+        (0x1D50B, 0x1D50C),
+        (0x1D515, 0x1D515),
+        (0x1D51D, 0x1D51D),
+        (0x1D53A, 0x1D53A),
+        (0x1D53F, 0x1D53F),
+        (0x1D545, 0x1D545),
+        (0x1D547, 0x1D549),
+        (0x1D551, 0x1D551),
+        (0x1D6A4, 0x1D6A7),
+        (0x1D7CC, 0x1D7CD),
+        (0x1D800, 0x1FFFD),
+        (0x2A6D7, 0x2F7FF),
+        (0x2FA1E, 0x2FFFD),
+        (0x30000, 0x3FFFD),
+        (0x40000, 0x4FFFD),
+        (0x50000, 0x5FFFD),
+        (0x60000, 0x6FFFD),
+        (0x70000, 0x7FFFD),
+        (0x80000, 0x8FFFD),
+        (0x90000, 0x9FFFD),
+        (0xA0000, 0xAFFFD),
+        (0xB0000, 0xBFFFD),
+        (0xC0000, 0xCFFFD),
+        (0xD0000, 0xDFFFD),
+        (0xE0000, 0xE0000),
+        (0xE0002, 0xE001F),
+        (0xE0080, 0xEFFFD),
+    ];
+    RANGES
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                std::cmp::Ordering::Greater
+            } else if cp > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
 }
 
 fn check_rfc3454_bidi(s: &str) -> bool {
@@ -614,6 +746,8 @@ mod tests {
         );
         // Prohibited ASCII control character -> falls back to raw bytes like libpq
         assert_eq!(pg_saslprep(b"abc\x07def").as_slice(), b"abc\x07def");
+        // Post-Unicode-3.2 emoji (RFC 3454 Table A.1) -> falls back to raw bytes like PostgreSQL/libpq
+        assert_eq!(pg_saslprep("ｆ😀".as_bytes()).as_slice(), "ｆ😀".as_bytes());
         // Invalid UTF-8 -> falls back to raw bytes like libpq
         assert_eq!(pg_saslprep(b"\xff\xfe").as_slice(), b"\xff\xfe");
     }

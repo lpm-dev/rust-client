@@ -147,12 +147,15 @@ pub(crate) fn is_macos_vm_bridge_iface(iface: &str) -> bool {
 }
 
 /// Returns true iff `iface` is a known local VM / container bridge interface
-/// on Linux (`docker*`, `br-*`, `virbr*`, `podman*`, `cni*`, `veth*`,
-/// `incusbr*`, `lxdbr*`, `orb*`, `colima*`, `lima*`).
+/// on Linux (`docker*`, Docker `br-<12 hex>`, `virbr*`, `podman*`, `cni*`,
+/// `veth*`, `incusbr*`, `lxdbr*`, `orb*`, `colima*`, `lima*`).
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn is_linux_vm_bridge_iface(iface: &str) -> bool {
-    iface.starts_with("docker")
-        || iface.starts_with("br-")
+    let is_docker_br = iface
+        .strip_prefix("br-")
+        .is_some_and(|rest| rest.len() == 12 && rest.bytes().all(|b| b.is_ascii_hexdigit()));
+    is_docker_br
+        || iface.starts_with("docker")
         || iface.starts_with("virbr")
         || iface.starts_with("podman")
         || iface.starts_with("cni")
@@ -164,16 +167,116 @@ pub(crate) fn is_linux_vm_bridge_iface(iface: &str) -> bool {
         || iface.starts_with("lima")
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn parse_macos_route_interface(stdout: &str) -> Option<String> {
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("interface:") {
-            let iface = rest.trim();
-            if !iface.is_empty() {
-                return Some(iface.to_owned());
+#[cfg(target_os = "macos")]
+fn lookup_macos_route_interface_native(ip: IpAddr) -> Option<String> {
+    use std::ffi::CStr;
+    use std::mem::{size_of, zeroed};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static ROUTE_SEQ: AtomicI32 = AtomicI32::new(1);
+    const RTM_GET: u8 = 0x4;
+    const RTA_DST: i32 = 0x1;
+
+    // SAFETY: `PF_ROUTE`/`SOCK_RAW` socket creation and owned fd management.
+    let raw_fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0) };
+    if raw_fd < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 200_000,
+    };
+    unsafe {
+        let _ = libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const tv).cast(),
+            size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+
+    let pid = unsafe { libc::getpid() };
+    let seq = ROUTE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let hdr_len = size_of::<libc::rt_msghdr>();
+    let mut req = [0u8; 256];
+    let sa_len = match ip {
+        IpAddr::V4(v4) => {
+            let mut sin: libc::sockaddr_in = unsafe { zeroed() };
+            sin.sin_len = size_of::<libc::sockaddr_in>() as u8;
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes(v4.octets()),
+            };
+            let len = size_of::<libc::sockaddr_in>();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&raw const sin).cast::<u8>(),
+                    req.as_mut_ptr().add(hdr_len),
+                    len,
+                );
             }
+            len
         }
+        IpAddr::V6(v6) => {
+            let mut sin6: libc::sockaddr_in6 = unsafe { zeroed() };
+            sin6.sin6_len = size_of::<libc::sockaddr_in6>() as u8;
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_addr = libc::in6_addr {
+                s6_addr: v6.octets(),
+            };
+            let len = size_of::<libc::sockaddr_in6>();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&raw const sin6).cast::<u8>(),
+                    req.as_mut_ptr().add(hdr_len),
+                    len,
+                );
+            }
+            len
+        }
+    };
+    let total_len = hdr_len + sa_len;
+    let mut hdr: libc::rt_msghdr = unsafe { zeroed() };
+    hdr.rtm_msglen = total_len as u16;
+    hdr.rtm_version = libc::RTM_VERSION as u8;
+    hdr.rtm_type = RTM_GET;
+    hdr.rtm_addrs = RTA_DST;
+    hdr.rtm_pid = pid;
+    hdr.rtm_seq = seq;
+    unsafe {
+        std::ptr::copy_nonoverlapping((&raw const hdr).cast::<u8>(), req.as_mut_ptr(), hdr_len);
+    }
+
+    let written = unsafe { libc::write(fd.as_raw_fd(), req.as_ptr().cast(), total_len) };
+    if written as usize != total_len {
+        return None;
+    }
+
+    let mut resp = [0u8; 2048];
+    for _ in 0..64 {
+        let n = unsafe { libc::read(fd.as_raw_fd(), resp.as_mut_ptr().cast(), resp.len()) };
+        if n < hdr_len as isize {
+            return None;
+        }
+        let reply: libc::rt_msghdr =
+            unsafe { std::ptr::read_unaligned(resp.as_ptr().cast::<libc::rt_msghdr>()) };
+        if reply.rtm_pid != pid || reply.rtm_seq != seq || reply.rtm_type != RTM_GET {
+            continue;
+        }
+        if reply.rtm_errno != 0 || reply.rtm_index == 0 {
+            return None;
+        }
+        let mut ifname = [0 as libc::c_char; libc::IFNAMSIZ];
+        let ptr = unsafe { libc::if_indextoname(u32::from(reply.rtm_index), ifname.as_mut_ptr()) };
+        if ptr.is_null() {
+            return None;
+        }
+        let cstr = unsafe { CStr::from_ptr(ptr) };
+        return cstr.to_str().ok().map(str::to_owned);
     }
     None
 }
@@ -306,20 +409,7 @@ pub async fn verify_local_vm_bridge_route(
 
 #[cfg(target_os = "macos")]
 fn is_ip_routed_via_local_vm_bridge(ip: IpAddr) -> bool {
-    let mut cmd = std::process::Command::new("/sbin/route");
-    cmd.args(["-n", "get"]);
-    if ip.is_ipv6() {
-        cmd.arg("-inet6");
-    }
-    cmd.arg(ip.to_string());
-    let Ok(output) = cmd.output() else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_macos_route_interface(&stdout).is_some_and(|iface| is_macos_vm_bridge_iface(&iface))
+    lookup_macos_route_interface_native(ip).is_some_and(|iface| is_macos_vm_bridge_iface(&iface))
 }
 
 #[cfg(target_os = "linux")]
@@ -689,6 +779,7 @@ mod tests {
 
         assert!(is_linux_vm_bridge_iface("docker0"));
         assert!(is_linux_vm_bridge_iface("br-1234567890ab"));
+        assert!(!is_linux_vm_bridge_iface("br-lan"));
         assert!(is_linux_vm_bridge_iface("virbr0"));
         assert!(is_linux_vm_bridge_iface("podman0"));
         assert!(is_linux_vm_bridge_iface("cni0"));
@@ -700,11 +791,17 @@ mod tests {
 
     #[test]
     fn macos_and_linux_route_table_parsers_select_longest_prefix_interface() {
-        let mac_out = "   route to: 192.168.64.2\ndestination: 192.168.64.0\n       mask: 255.255.255.0\n  interface: bridge100\n";
-        assert_eq!(
-            parse_macos_route_interface(mac_out).as_deref(),
-            Some("bridge100")
-        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                lookup_macos_route_interface_native(IpAddr::V4(Ipv4Addr::LOCALHOST)).as_deref(),
+                Some("lo0")
+            );
+            assert_eq!(
+                lookup_macos_route_interface_native(IpAddr::V6(Ipv6Addr::LOCALHOST)).as_deref(),
+                Some("lo0")
+            );
+        }
 
         let dest_default = format!("{:08X}", u32::from_ne_bytes([0, 0, 0, 0]));
         let mask_default = format!("{:08X}", u32::from_ne_bytes([0, 0, 0, 0]));

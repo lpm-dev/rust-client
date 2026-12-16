@@ -10,8 +10,9 @@
 //! - Post-startup relay using 8 KiB initial buffers (grown up to 64 KiB on
 //!   demand and shrunk back to 8 KiB after spikes or idle silence to stay
 //!   within §14's <= 64 KiB idle connection budget), with coalesced backend
-//!   message-boundary tracking for 6543 transaction-pooler hint injection and
-//!   clean mid-stream revocation within <= 100 ms.
+//!   message-boundary tracking, explicit TLS flushes under backpressure,
+//!   6543 transaction-pooler hint injection, and clean mid-stream revocation
+//!   within <= 100 ms.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -34,7 +35,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, Wr
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OnceCell, Semaphore, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use zeroize::Zeroizing;
@@ -42,7 +43,8 @@ use zeroize::Zeroizing;
 use crate::checks::{
     CatalogReadability, EndCheckCircuitBreaker, EndCheckOutcome, RolePrivilegeReport,
     SessionSnapshot, TouchedDatabases, capture_opening_inspection, capture_snapshot,
-    end_check_delay, end_check_startup_options, evaluate_end_check_result,
+    diff_cluster_wide_snapshots, diff_snapshots, end_check_delay, end_check_startup_options,
+    evaluate_end_check_result,
 };
 use crate::connect::{
     CancelTarget, DEFAULT_CONNECT_TIMEOUT, UpstreamTransport, dial_cancel_target, dial_upstream,
@@ -58,13 +60,14 @@ use crate::tls::{
 };
 use crate::wire::{
     AuthMessage, ErrorFields, InitialPacket, MAX_BACKEND_MESSAGE_BYTES, MAX_STARTUP_MESSAGE_BYTES,
-    PROTOCOL_V3_0, PROTOCOL_V3_2, WireError, decode_auth_message, decode_backend_key_data,
-    decode_negotiate_protocol_minor, decode_sasl_initial_response, encode_auth_ok,
-    encode_auth_sasl, encode_auth_sasl_continue, encode_auth_sasl_final, encode_backend_key_data,
-    encode_cancel_request, encode_error_response, encode_negotiate_protocol_version,
-    encode_sasl_initial_response, encode_ssl_request, encode_startup_message,
-    filter_startup_params, maybe_inject_tx_pooler_hint, preserved_sqlstate, push_typed_message,
-    read_initial_packet_counted, read_typed_message, send_fatal, write_typed_message,
+    MAX_STARTUP_PACKET_BYTES, PROTOCOL_V3_0, PROTOCOL_V3_2, WireError, decode_auth_message,
+    decode_backend_key_data, decode_negotiate_protocol_minor, decode_sasl_initial_response,
+    encode_auth_ok, encode_auth_sasl, encode_auth_sasl_continue, encode_auth_sasl_final,
+    encode_backend_key_data, encode_cancel_request, encode_error_response,
+    encode_negotiate_protocol_version, encode_sasl_initial_response, encode_ssl_request,
+    encode_startup_message, filter_startup_params, maybe_inject_tx_pooler_hint, preserved_sqlstate,
+    push_typed_message, read_initial_packet_counted, read_typed_message, send_fatal,
+    write_typed_message,
 };
 
 /// Initial per-direction relay buffer size (Appendix D: 8 KiB to meet <= 64 KiB idle budget).
@@ -80,10 +83,10 @@ pub const CONNECTION_SLOT_WAIT: Duration = Duration::from_secs(5);
 /// Maximum time `s2c` waits for an in-flight backend frame to finish once revoked.
 const REVOKE_FRAME_DRAIN_TIMEOUT: Duration = Duration::from_millis(40);
 /// Maximum time `s2c` spends writing FATAL 57P01 and shutting down on revoke.
-const REVOKE_FATAL_WRITE_TIMEOUT: Duration = Duration::from_millis(30);
+const REVOKE_FATAL_WRITE_TIMEOUT: Duration = Duration::from_millis(25);
 /// Maximum time `revoke()` waits for local connection teardown and fast cancels.
 const REVOKE_TOTAL_WAIT_BUDGET: Duration = Duration::from_millis(85);
-/// Maximum time `s2c` drains after `c2s` half-closes cleanly.
+/// Maximum time `s2c` drains after clean (non-revoked) `c2s` half-close.
 const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum cancel requests accepted per second per session (per bucket).
 const MAX_CANCELS_PER_SECOND: u32 = 32;
@@ -247,20 +250,32 @@ struct SessionShared {
     /// subsequent downgrade to plain SCRAM or cleartext.
     seen_scram_plus: AtomicBool,
     /// Set once upstream advertises `server_version` >= 18 and has not downgraded
-    /// protocol 3.2 via `NegotiateProtocolVersion`.
+    /// protocol 3.2 via `NegotiateProtocolVersion` or `0A000`.
     upstream_supports_v3_2: AtomicBool,
+    /// Sticky latch set once upstream downgrades 3.2 -> 3.0 so a later
+    /// `ParameterStatus("server_version") >= 18` cannot re-enable 3.2.
+    upstream_v3_2_downgraded: AtomicBool,
     observed_server_version_major: AtomicU32,
     revoked: AtomicBool,
     revoke_tx: watch::Sender<bool>,
     active_connections: AtomicUsize,
     connections_drained: Notify,
+    active_conn_tasks: Mutex<BTreeMap<u64, AbortHandle>>,
     failed_auth_count: AtomicU32,
     next_conn_id: AtomicU64,
     active_cancels: Mutex<Vec<ActiveCancelEntry>>,
     valid_cancel_rate: Mutex<CancelRateLimiter>,
     unknown_cancel_rate: Mutex<CancelRateLimiter>,
     touched_databases: Mutex<TouchedDatabases>,
-    inspection_in_flight: Mutex<BTreeSet<String>>,
+    /// Serializes opening inspection so concurrent first connections wait until
+    /// the pre-client baseline finishes before receiving `ReadyForQuery`.
+    inspection_lock: tokio::sync::Mutex<()>,
+    /// Databases whose opening inspection failed (never replaced by a late baseline).
+    opening_inspection_failed: Mutex<BTreeSet<String>>,
+    /// True once any local client has reached `ReadyForQuery` (can run SQL).
+    client_reached_ready: AtomicBool,
+    /// Earliest cluster-wide baseline captured strictly before any client reached `ReadyForQuery`.
+    earliest_cluster_baseline: Mutex<Option<SessionSnapshot>>,
     privilege_report: Mutex<Option<RolePrivilegeReport>>,
     opening_snapshots: Mutex<BTreeMap<String, SessionSnapshot>>,
     circuit_breaker: Arc<Mutex<EndCheckCircuitBreaker>>,
@@ -268,19 +283,22 @@ struct SessionShared {
 
 struct ActiveConnectionGuard {
     shared: Arc<SessionShared>,
+    task_id: u64,
 }
 
 impl ActiveConnectionGuard {
-    fn enter(shared: &Arc<SessionShared>) -> Self {
+    fn enter(shared: &Arc<SessionShared>, task_id: u64) -> Self {
         shared.active_connections.fetch_add(1, Ordering::AcqRel);
         Self {
             shared: Arc::clone(shared),
+            task_id,
         }
     }
 }
 
 impl Drop for ActiveConnectionGuard {
     fn drop(&mut self) {
+        self.shared.active_conn_tasks.lock().remove(&self.task_id);
         if self
             .shared
             .active_connections
@@ -328,6 +346,13 @@ impl SessionShared {
         self.active_cancels.lock().retain(|e| e.conn_id != conn_id);
     }
 
+    fn abort_all_active_tasks(&self) {
+        let handles: Vec<AbortHandle> = self.active_conn_tasks.lock().values().cloned().collect();
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
     /// Constant-time lookup across active cancel entries with separate rate
     /// limits for matched vs. unknown keys so forged cancel floods cannot
     /// starve legitimate cancels.
@@ -361,18 +386,17 @@ impl SessionShared {
         }
     }
 
-    fn try_claim_opening_inspection(&self, database: &str) -> bool {
+    fn needs_opening_inspection(&self, database: &str) -> bool {
         if !self.capture_opening_inspection {
             return false;
         }
         if self.opening_snapshots.lock().contains_key(database) {
             return false;
         }
-        self.inspection_in_flight.lock().insert(database.to_owned())
-    }
-
-    fn release_opening_inspection(&self, database: &str) {
-        self.inspection_in_flight.lock().remove(database);
+        if self.opening_inspection_failed.lock().contains(database) {
+            return false;
+        }
+        true
     }
 }
 
@@ -413,16 +437,11 @@ impl PgBrokerSession {
             && config.binding.unix_socket_path.is_none();
         let upstream_tls = if uses_tls {
             let trust = config.binding.trust.clone();
-            let cfg = match trust {
-                PgUpstreamTrust::CustomCa { .. } => {
-                    tokio::task::spawn_blocking(move || build_upstream_tls_config(&trust))
-                        .await
-                        .map_err(|e| {
-                            RelayError::InvalidBinding(format!("TLS config task failed: {e}"))
-                        })??
-                }
-                _ => build_upstream_tls_config(&trust)?,
-            };
+            let cfg = tokio::task::spawn_blocking(move || build_upstream_tls_config(&trust))
+                .await
+                .map_err(|e| {
+                    RelayError::InvalidBinding(format!("TLS config task failed: {e}"))
+                })??;
             Some(cfg)
         } else {
             None
@@ -458,18 +477,23 @@ impl PgBrokerSession {
             apply_supavisor_delay: config.apply_supavisor_delay,
             seen_scram_plus: AtomicBool::new(initial_plus_pin),
             upstream_supports_v3_2: AtomicBool::new(upstream_v3_2),
+            upstream_v3_2_downgraded: AtomicBool::new(false),
             observed_server_version_major: AtomicU32::new(0),
             revoked: AtomicBool::new(false),
             revoke_tx,
             active_connections: AtomicUsize::new(0),
             connections_drained: Notify::new(),
+            active_conn_tasks: Mutex::new(BTreeMap::new()),
             failed_auth_count: AtomicU32::new(0),
             next_conn_id: AtomicU64::new(1),
             active_cancels: Mutex::new(Vec::new()),
             valid_cancel_rate: Mutex::new(CancelRateLimiter::new()),
             unknown_cancel_rate: Mutex::new(CancelRateLimiter::new()),
             touched_databases: Mutex::new(TouchedDatabases::default()),
-            inspection_in_flight: Mutex::new(BTreeSet::new()),
+            inspection_lock: tokio::sync::Mutex::new(()),
+            opening_inspection_failed: Mutex::new(BTreeSet::new()),
+            client_reached_ready: AtomicBool::new(false),
+            earliest_cluster_baseline: Mutex::new(None),
             privilege_report: Mutex::new(None),
             opening_snapshots: Mutex::new(BTreeMap::new()),
             circuit_breaker,
@@ -526,7 +550,9 @@ impl PgBrokerSession {
     ///    to send FATAL `57P01` at the next message boundary and close.
     /// 2. Stops accepting new connections and waits for the listener task to exit.
     /// 3. Dispatches bounded-concurrency upstream `CancelRequest`s for every
-    ///    active connection and waits within the <= 100 ms revoke budget.
+    ///    active connection, waits within the <= 100 ms revoke budget, and
+    ///    force-aborts any remaining backpressured connection tasks so no
+    ///    upstream socket or open transaction outlives revocation.
     pub async fn revoke(&mut self) -> usize {
         self.shared.revoked.store(true, Ordering::Release);
         // Snapshot active cancels BEFORE waking relays so fast local teardown
@@ -570,16 +596,22 @@ impl PgBrokerSession {
         })
         .await;
 
+        // Abort any backpressured/stuck connection tasks so upstream sockets close immediately.
+        self.shared.abort_all_active_tasks();
+
         entry_count
     }
 
     /// Runs the hardened end-of-session check off the CLI exit path against every
-    /// database touched during this session (using the opening snapshot), honoring
-    /// the Supavisor credential-cache delay and the per-credential-group
-    /// single-failure circuit breaker.
+    /// database touched during this session (using the pre-client opening snapshot
+    /// AND the earliest cluster-wide baseline), honoring the Supavisor
+    /// credential-cache delay and the per-credential-group single-failure circuit
+    /// breaker.
     pub async fn run_end_check(&self) -> BTreeMap<String, EndCheckOutcome> {
         let touched = self.touched_databases();
         let snapshots = self.opening_snapshots();
+        let failed_dbs = self.shared.opening_inspection_failed.lock().clone();
+        let earliest_cluster = self.shared.earliest_cluster_baseline.lock().clone();
         let mut outcomes = BTreeMap::new();
 
         if touched.is_empty() {
@@ -599,6 +631,9 @@ impl PgBrokerSession {
                 sleep(delay).await;
             }
         }
+
+        let mut cluster_verified_via_surviving_db = false;
+        let mut removed_dbs: Vec<String> = Vec::new();
 
         for db in touched {
             if self.shared.circuit_breaker.lock().is_tripped() {
@@ -621,6 +656,16 @@ impl PgBrokerSession {
                 }
                 continue;
             }
+            if failed_dbs.contains(&db) {
+                outcomes.insert(
+                    db,
+                    EndCheckOutcome::Unverified {
+                        reason: "opening session inspection failed before client queries"
+                            .to_owned(),
+                    },
+                );
+                continue;
+            }
             let Some(before) = snapshots.get(&db) else {
                 outcomes.insert(
                     db,
@@ -633,6 +678,32 @@ impl PgBrokerSession {
             };
             let (rejected_28p01, removed_3d000, after_res) =
                 connect_and_capture_end_snapshot(&self.shared, &db, before.readability).await;
+            if removed_3d000 {
+                removed_dbs.push(db.clone());
+                outcomes.insert(db, EndCheckOutcome::DatabaseRemoved);
+                continue;
+            }
+            if !rejected_28p01 && let Ok(after_snap) = &after_res {
+                let mut alerts = diff_snapshots(before, after_snap);
+                if let Some(ref earliest) = earliest_cluster {
+                    for alert in diff_cluster_wide_snapshots(earliest, after_snap) {
+                        if !alerts.contains(&alert) {
+                            alerts.push(alert);
+                        }
+                    }
+                    cluster_verified_via_surviving_db = true;
+                }
+                let outcome = if alerts.is_empty() {
+                    EndCheckOutcome::Clean
+                } else {
+                    EndCheckOutcome::Alerts {
+                        alerts,
+                        hold_binding: false,
+                    }
+                };
+                outcomes.insert(db, outcome);
+                continue;
+            }
             let mut cb = self.shared.circuit_breaker.lock();
             let outcome = evaluate_end_check_result(
                 &mut cb,
@@ -643,6 +714,79 @@ impl PgBrokerSession {
             );
             outcomes.insert(db, outcome);
         }
+
+        // If every database with a pre-client baseline was dropped (`3D000`) and no
+        // surviving database verified cluster-wide catalogs against `earliest_cluster`,
+        // probe the binding's default database (or `postgres`) so dropped temporary DBs
+        // can never hide newly created roles or privilege escalations.
+        if let Some(ref earliest) = earliest_cluster
+            && !cluster_verified_via_surviving_db
+            && !removed_dbs.is_empty()
+            && !self.shared.circuit_breaker.lock().is_tripped()
+        {
+            let mut fallback_candidates: Vec<&str> = Vec::new();
+            if !removed_dbs
+                .iter()
+                .any(|d| d == &self.shared.binding.database)
+            {
+                fallback_candidates.push(&self.shared.binding.database);
+            }
+            if !removed_dbs.iter().any(|d| d == "postgres")
+                && !fallback_candidates.contains(&"postgres")
+            {
+                fallback_candidates.push("postgres");
+            }
+            let mut fallback_outcome: Option<EndCheckOutcome> = None;
+            for fallback_db in fallback_candidates {
+                let (rejected_28p01, removed_3d000, after_res) = connect_and_capture_end_snapshot(
+                    &self.shared,
+                    fallback_db,
+                    earliest.readability,
+                )
+                .await;
+                if rejected_28p01 {
+                    self.shared.circuit_breaker.lock().record_auth_rejected();
+                    fallback_outcome = Some(EndCheckOutcome::PasswordRejected {
+                        sqlstate: "28P01".to_owned(),
+                    });
+                    break;
+                }
+                if removed_3d000 {
+                    continue;
+                }
+                match after_res {
+                    Ok(after_snap) => {
+                        let alerts = diff_cluster_wide_snapshots(earliest, &after_snap);
+                        fallback_outcome = Some(if alerts.is_empty() {
+                            EndCheckOutcome::DatabaseRemoved
+                        } else {
+                            EndCheckOutcome::Alerts {
+                                alerts,
+                                hold_binding: false,
+                            }
+                        });
+                        break;
+                    }
+                    Err(reason) => {
+                        fallback_outcome = Some(EndCheckOutcome::Unverified { reason });
+                        break;
+                    }
+                }
+            }
+            let final_removed_outcome = fallback_outcome.unwrap_or_else(|| {
+                EndCheckOutcome::Unverified {
+                    reason:
+                        "all touched databases were removed and no fallback database was reachable to verify cluster-wide catalogs"
+                            .to_owned(),
+                }
+            });
+            if final_removed_outcome != EndCheckOutcome::DatabaseRemoved
+                && let Some(first_removed) = removed_dbs.first()
+            {
+                outcomes.insert(first_removed.clone(), final_removed_outcome);
+            }
+        }
+
         outcomes
     }
 }
@@ -654,6 +798,7 @@ impl Drop for PgBrokerSession {
         if let Some(handle) = self.accept_task.take() {
             handle.abort();
         }
+        self.shared.abort_all_active_tasks();
     }
 }
 
@@ -758,12 +903,20 @@ async fn accept_loop(listener: TcpListener, shared: Arc<SessionShared>) {
                     }
                     continue;
                 };
+                let task_id = shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
+                let active_guard = ActiveConnectionGuard::enter(&shared, task_id);
                 let conn_shared = Arc::clone(&shared);
-                tokio::spawn(async move {
-                    let _active_guard = ActiveConnectionGuard::enter(&conn_shared);
+                let handle = tokio::spawn(async move {
+                    let _active_guard = active_guard;
                     let _ = stream.set_nodelay(true);
                     handle_local_connection(stream, conn_shared, hs_permit).await;
                 });
+                let abort_handle = handle.abort_handle();
+                if shared.revoked.load(Ordering::Acquire) {
+                    abort_handle.abort();
+                } else {
+                    shared.active_conn_tasks.lock().insert(task_id, abort_handle);
+                }
             }
         }
     }
@@ -1165,7 +1318,7 @@ async fn handle_local_connection(
 ) {
     let mut revoke_rx = shared.revoke_tx.subscribe();
     let hs_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let mut unauth_budget = MAX_STARTUP_MESSAGE_BYTES;
+    let mut unauth_budget = MAX_STARTUP_PACKET_BYTES;
 
     // 1. Read first byte to distinguish direct TLS (0x16) from PostgreSQL startup packet.
     let Some(Ok(Ok(first_byte))) =
@@ -1218,7 +1371,7 @@ async fn handle_local_connection(
             Ok((stream, packet)) => {
                 if let InitialPacket::CancelRequest { pid, secret } = packet {
                     drop(handshake_permit);
-                    handle_local_cancel(stream, &shared, pid, &secret).await;
+                    handle_local_cancel(stream, &shared, &mut revoke_rx, pid, &secret).await;
                     return;
                 }
                 let InitialPacket::Startup {
@@ -1262,7 +1415,7 @@ async fn handle_local_connection(
     match packet {
         InitialPacket::CancelRequest { pid, secret } => {
             drop(handshake_permit);
-            handle_local_cancel(local, &shared, pid, &secret).await;
+            handle_local_cancel(local, &shared, &mut revoke_rx, pid, &secret).await;
         }
         InitialPacket::Startup {
             protocol_version,
@@ -1389,15 +1542,21 @@ async fn negotiate_local_initial_loop(
 async fn handle_local_cancel(
     mut local: LocalStreamAny,
     shared: &SessionShared,
+    revoke_rx: &mut watch::Receiver<bool>,
     pid: i32,
     secret: &[u8],
 ) {
     if let Some(entry) = shared.lookup_cancel_constant_time(pid, secret)
-        && let Ok(_permit) = Arc::clone(&shared.cancel_forward_semaphore)
-            .acquire_owned()
-            .await
+        && let Some(Ok(Ok(_permit))) = race_with_revoke(
+            revoke_rx,
+            timeout(
+                shared.connect_timeout,
+                Arc::clone(&shared.cancel_forward_semaphore).acquire_owned(),
+            ),
+        )
+        .await
     {
-        let _ = forward_upstream_cancel(shared, &entry).await;
+        let _ = race_with_revoke(revoke_rx, forward_upstream_cancel(shared, &entry)).await;
     }
     // Appendix D: when a cancel arrives inside local TLS (libpq 17+ PQcancelCreate),
     // forward upstream first, then close cleanly with TLS `close_notify`.
@@ -1547,7 +1706,7 @@ async fn finish_local_startup(
     };
     drop(slot_wait_permit);
 
-    // 4. Connect and authenticate upstream (abortable on revoke).
+    // 4. Connect and authenticate upstream (single-flight gated & abortable on revoke).
     let upstream_conn = match race_with_revoke(
         &mut revoke_rx,
         connect_and_auth_upstream(&shared, &filtered.database, &filtered.upstream_params),
@@ -1581,67 +1740,111 @@ async fn finish_local_startup(
         ready_for_query_body,
     ) = upstream_conn;
 
-    // 5. Record touched database and run opening privilege report + snapshot on first connection
-    // (retrying on subsequent connections if an earlier inspection failed).
+    // 5. Record touched database and serialize opening inspection BEFORE any
+    // concurrent connection to that database (or to the session before the
+    // initial cluster baseline exists) can receive `ReadyForQuery`.
     shared.touched_databases.lock().record(&filtered.database);
-    if shared.try_claim_opening_inspection(&filtered.database) {
-        let cached_readability = shared.binding.readability.as_ref().and_then(|probe| {
-            let live_major = shared.observed_major_version();
-            let version_compatible = shared.binding.server_version_major.is_none()
-                || live_major.is_none()
-                || shared.binding.server_version_major == live_major;
-            version_compatible.then(|| CatalogReadability::from_probe(probe, live_major))
-        });
-
-        let inspection_res = race_with_revoke(
+    if shared.needs_opening_inspection(&filtered.database) {
+        let Some(Ok(_inspect_guard)) = race_with_revoke(
             &mut revoke_rx,
-            capture_opening_inspection(&mut upstream, &filtered.database, cached_readability),
+            timeout(HANDSHAKE_TIMEOUT, shared.inspection_lock.lock()),
         )
-        .await;
-        shared.release_opening_inspection(&filtered.database);
+        .await
+        else {
+            let _ = timeout(
+                REVOKE_FATAL_WRITE_TIMEOUT,
+                local.send_fatal("57P01", "LPM Vault: session ended", None),
+            )
+            .await;
+            return;
+        };
 
-        match inspection_res {
-            None => {
-                let _ = timeout(
-                    REVOKE_FATAL_WRITE_TIMEOUT,
-                    local.send_fatal("57P01", "LPM Vault: session ended", None),
+        if shared.needs_opening_inspection(&filtered.database) {
+            if shared.client_reached_ready.load(Ordering::Acquire)
+                && shared.earliest_cluster_baseline.lock().is_none()
+            {
+                // A prior connection already allowed client SQL without any pre-client
+                // cluster baseline; refuse to fabricate a late baseline.
+                shared
+                    .opening_inspection_failed
+                    .lock()
+                    .insert(filtered.database.clone());
+            } else {
+                let live_major = shared.observed_major_version();
+                let cached_readability = shared.binding.readability.as_ref().and_then(|probe| {
+                    let version_compatible = shared.binding.server_version_major.is_none()
+                        || live_major.is_none()
+                        || shared.binding.server_version_major == live_major;
+                    version_compatible
+                        .then(|| CatalogReadability::from_probe(probe, live_major))
+                        .filter(|r| r.server_version_num > 0)
+                });
+
+                let inspection_res = race_with_revoke(
+                    &mut revoke_rx,
+                    capture_opening_inspection(
+                        &mut upstream,
+                        &filtered.database,
+                        live_major,
+                        cached_readability,
+                    ),
                 )
                 .await;
-                return;
-            }
-            Some(Ok((report, snapshot))) => {
-                let mut priv_guard = shared.privilege_report.lock();
-                if priv_guard.is_none() {
-                    *priv_guard = Some(report);
-                }
-                drop(priv_guard);
-                shared
-                    .opening_snapshots
-                    .lock()
-                    .insert(filtered.database.clone(), snapshot);
-            }
-            Some(Err(err)) => {
-                tracing::warn!(
-                    binding = %shared.binding_label,
-                    database = %filtered.database,
-                    error = %err.message,
-                    connection_dirty = err.connection_dirty,
-                    "opening PostgreSQL session inspection failed"
-                );
-                if err.connection_dirty {
-                    let _ = timeout(
-                        Duration::from_millis(200),
-                        local.send_fatal(
-                            "08006",
-                            &format!(
-                                "LPM Vault ({}): opening inspection left upstream connection in an unrecoverable state",
-                                shared.binding_label
-                            ),
-                            None,
-                        ),
-                    )
-                    .await;
-                    return;
+
+                match inspection_res {
+                    None => {
+                        let _ = timeout(
+                            REVOKE_FATAL_WRITE_TIMEOUT,
+                            local.send_fatal("57P01", "LPM Vault: session ended", None),
+                        )
+                        .await;
+                        return;
+                    }
+                    Some(Ok((report, snapshot))) => {
+                        let mut priv_guard = shared.privilege_report.lock();
+                        if priv_guard.is_none() {
+                            *priv_guard = Some(report);
+                        }
+                        drop(priv_guard);
+                        if !shared.client_reached_ready.load(Ordering::Acquire) {
+                            let mut cluster_guard = shared.earliest_cluster_baseline.lock();
+                            if cluster_guard.is_none() {
+                                *cluster_guard = Some(snapshot.clone());
+                            }
+                        }
+                        shared
+                            .opening_snapshots
+                            .lock()
+                            .insert(filtered.database.clone(), snapshot);
+                    }
+                    Some(Err(err)) => {
+                        tracing::warn!(
+                            binding = %shared.binding_label,
+                            database = %filtered.database,
+                            error = %err.message,
+                            connection_dirty = err.connection_dirty,
+                            "opening PostgreSQL session inspection failed"
+                        );
+                        shared
+                            .opening_inspection_failed
+                            .lock()
+                            .insert(filtered.database.clone());
+                        if err.connection_dirty {
+                            let _ = timeout(
+                                Duration::from_millis(200),
+                                local.send_fatal(
+                                    "08006",
+                                    &format!(
+                                        "LPM Vault ({}): opening inspection left upstream connection in an unrecoverable state",
+                                        shared.binding_label
+                                    ),
+                                    None,
+                                ),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -1678,7 +1881,7 @@ async fn finish_local_startup(
                     local_pid: *up_pid,
                     local_secret: local_secret.clone(),
                     upstream_pid: *up_pid,
-                    upstream_secret: Zeroizing::new(up_secret.clone()),
+                    upstream_secret: up_secret.clone(),
                     target: cancel_target.clone(),
                 });
                 registered_cancel = true;
@@ -1726,6 +1929,8 @@ async fn finish_local_startup(
         .await;
         return;
     }
+
+    shared.client_reached_ready.store(true, Ordering::Release);
 
     let write_res = race_with_revoke(
         &mut revoke_rx,
@@ -1831,7 +2036,7 @@ async fn authenticate_local_scram(
 type UpstreamAuthOutput = (
     UpstreamStream,
     CancelTarget,
-    Option<(i32, Vec<u8>)>,
+    Option<(i32, Zeroizing<Vec<u8>>)>,
     Vec<(u8, Vec<u8>)>,
     Vec<u8>,
 );
@@ -1861,6 +2066,20 @@ async fn connect_and_auth_upstream(
     upstream_params: &[(String, String)],
 ) -> Result<UpstreamAuthOutput, UpstreamAuthError> {
     let label = &shared.binding_label;
+    let auth_deadline = Instant::now() + shared.connect_timeout + HANDSHAKE_TIMEOUT;
+
+    // Single-flight authentication gate on the per-credential-group circuit breaker
+    // so concurrent pool bursts can send at most ONE failed login (`28P01`) upstream.
+    let flight_gate = shared.circuit_breaker.lock().auth_flight_gate();
+    let _flight_guard = timeout_at(auth_deadline, flight_gate.lock())
+        .await
+        .map_err(|_| {
+            UpstreamAuthError::new(
+                "08006",
+                format!("LPM Vault ({label}): timed out waiting for upstream authentication gate"),
+            )
+        })?;
+
     if shared.circuit_breaker.lock().is_tripped() {
         return Err(UpstreamAuthError::new(
             "28P01",
@@ -1879,7 +2098,9 @@ async fn connect_and_auth_upstream(
         .await
         .map_err(|e| UpstreamAuthError::new("08006", format!("LPM Vault ({label}): {e}")))?;
 
-    let upstream_proto = if shared.upstream_supports_v3_2.load(Ordering::Relaxed) {
+    let upstream_proto = if shared.upstream_supports_v3_2.load(Ordering::Acquire)
+        && !shared.upstream_v3_2_downgraded.load(Ordering::Acquire)
+    {
         PROTOCOL_V3_2
     } else {
         PROTOCOL_V3_0
@@ -1890,32 +2111,36 @@ async fn connect_and_auth_upstream(
             format!("LPM Vault ({label}): failed to encode upstream startup: {e}"),
         )
     })?;
-    upstream.write_all(&startup_bytes).await.map_err(|e| {
+    timeout_at(auth_deadline, async {
+        upstream.write_all(&startup_bytes).await?;
+        upstream.flush().await
+    })
+    .await
+    .map_err(|_| {
+        UpstreamAuthError::new(
+            "08006",
+            format!("LPM Vault ({label}): timed out sending upstream startup"),
+        )
+    })?
+    .map_err(|e| {
         UpstreamAuthError::new(
             "08006",
             format!("LPM Vault ({label}): failed sending upstream startup: {e}"),
         )
     })?;
-    upstream.flush().await.map_err(|e| {
-        UpstreamAuthError::new(
-            "08006",
-            format!("LPM Vault ({label}): failed flushing upstream startup: {e}"),
-        )
-    })?;
 
     // Drive upstream authentication phase under one cumulative deadline.
-    let auth_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut challenged = false;
     let mut authenticated_ok = false;
     let mut buffered_msgs: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut buffered_bytes = 0usize;
-    let mut key_data: Option<(i32, Vec<u8>)> = None;
+    let mut key_data: Option<(i32, Zeroizing<Vec<u8>>)> = None;
     let mut scram_client: Option<ScramClient> = None;
     let mut scram_server_verified = false;
     let mut used_scram_plus = false;
 
     loop {
-        let (tag, body) = timeout_at(
+        let (tag, mut body) = timeout_at(
             auth_deadline,
             read_typed_message(&mut upstream, MAX_STARTUP_MESSAGE_BYTES),
         )
@@ -1997,16 +2222,23 @@ async fn connect_and_auth_upstream(
                             Zeroizing::new(Vec::with_capacity(shared.upstream_password.len() + 1));
                         pw_body.extend_from_slice(&shared.upstream_password);
                         pw_body.push(0);
-                        write_typed_message(&mut upstream, b'p', &pw_body)
-                            .await
-                            .map_err(|e| {
-                                UpstreamAuthError::new(
-                                    "08006",
-                                    format!(
-                                        "LPM Vault ({label}): failed sending upstream auth: {e}"
-                                    ),
-                                )
-                            })?;
+                        timeout_at(
+                            auth_deadline,
+                            write_typed_message(&mut upstream, b'p', &pw_body),
+                        )
+                        .await
+                        .map_err(|_| {
+                            UpstreamAuthError::new(
+                                "08006",
+                                format!("LPM Vault ({label}): timed out sending upstream auth"),
+                            )
+                        })?
+                        .map_err(|e| {
+                            UpstreamAuthError::new(
+                                "08006",
+                                format!("LPM Vault ({label}): failed sending upstream auth: {e}"),
+                            )
+                        })?;
                     }
                     AuthMessage::Sasl { mechanisms } => {
                         let has_plus = mechanisms.iter().any(|m| m == MECH_SCRAM_SHA_256_PLUS);
@@ -2059,14 +2291,23 @@ async fn connect_and_auth_upstream(
                             client_first.as_bytes(),
                         );
                         scram_client = Some(client);
-                        write_typed_message(&mut upstream, b'p', &init_body)
-                            .await
-                            .map_err(|e| {
-                                UpstreamAuthError::new(
-                                    "08006",
-                                    format!("LPM Vault ({label}): failed sending SASL init: {e}"),
-                                )
-                            })?;
+                        timeout_at(
+                            auth_deadline,
+                            write_typed_message(&mut upstream, b'p', &init_body),
+                        )
+                        .await
+                        .map_err(|_| {
+                            UpstreamAuthError::new(
+                                "08006",
+                                format!("LPM Vault ({label}): timed out sending SASL init"),
+                            )
+                        })?
+                        .map_err(|e| {
+                            UpstreamAuthError::new(
+                                "08006",
+                                format!("LPM Vault ({label}): failed sending SASL init: {e}"),
+                            )
+                        })?;
                     }
                     AuthMessage::SaslContinue(data) => {
                         let Some(mut client) = scram_client.take() else {
@@ -2110,14 +2351,23 @@ async fn connect_and_auth_upstream(
                             )
                         })?;
                         scram_client = Some(client);
-                        write_typed_message(&mut upstream, b'p', client_final.as_bytes())
-                            .await
-                            .map_err(|e| {
-                                UpstreamAuthError::new(
-                                    "08006",
-                                    format!("LPM Vault ({label}): failed sending SCRAM final: {e}"),
-                                )
-                            })?;
+                        timeout_at(
+                            auth_deadline,
+                            write_typed_message(&mut upstream, b'p', client_final.as_bytes()),
+                        )
+                        .await
+                        .map_err(|_| {
+                            UpstreamAuthError::new(
+                                "08006",
+                                format!("LPM Vault ({label}): timed out sending SCRAM final"),
+                            )
+                        })?
+                        .map_err(|e| {
+                            UpstreamAuthError::new(
+                                "08006",
+                                format!("LPM Vault ({label}): failed sending SCRAM final: {e}"),
+                            )
+                        })?;
                     }
                     AuthMessage::SaslFinal(data) => {
                         let Some(client) = scram_client.as_ref() else {
@@ -2149,6 +2399,14 @@ async fn connect_and_auth_upstream(
             b'E' => {
                 let fields = ErrorFields::parse(&body).unwrap_or_default();
                 let sqlstate = preserved_sqlstate(&fields, "08006").to_owned();
+                if !authenticated_ok && upstream_proto >= PROTOCOL_V3_2 && sqlstate == "0A000" {
+                    shared
+                        .upstream_v3_2_downgraded
+                        .store(true, Ordering::Release);
+                    shared
+                        .upstream_supports_v3_2
+                        .store(false, Ordering::Release);
+                }
                 let password_rejected_before_auth_ok =
                     !authenticated_ok && sqlstate == "28P01" && shared.uses_upstream_tls();
                 if password_rejected_before_auth_ok {
@@ -2169,29 +2427,36 @@ async fn connect_and_auth_upstream(
                     && minor < 2
                 {
                     shared
+                        .upstream_v3_2_downgraded
+                        .store(true, Ordering::Release);
+                    shared
                         .upstream_supports_v3_2
-                        .store(false, Ordering::Relaxed);
+                        .store(false, Ordering::Release);
                 }
             }
             b'K' => {
                 if key_data.is_some() {
+                    zeroize::Zeroize::zeroize(&mut body);
                     return Err(UpstreamAuthError::new(
                         "08P01",
                         format!("LPM Vault ({label}): upstream sent duplicate BackendKeyData"),
                     ));
                 }
-                let parsed = decode_backend_key_data(&body).map_err(|e| {
+                let parsed = decode_backend_key_data(&body);
+                zeroize::Zeroize::zeroize(&mut body);
+                let parsed = parsed.map_err(|e| {
                     UpstreamAuthError::new(
                         "08P01",
                         format!("LPM Vault ({label}): invalid upstream BackendKeyData: {e}"),
                     )
                 })?;
                 key_data = Some(parsed);
+                // Store only a sentinel marker; raw upstream cancel bytes stay in `Zeroizing`.
                 push_bounded_startup_msg(
                     &mut buffered_msgs,
                     &mut buffered_bytes,
                     tag,
-                    body,
+                    Vec::new(),
                     label,
                 )?;
             }
@@ -2200,8 +2465,8 @@ async fn connect_and_auth_upstream(
                     shared
                         .observed_server_version_major
                         .store(u32::from(ver), Ordering::Relaxed);
-                    if ver >= 18 {
-                        shared.upstream_supports_v3_2.store(true, Ordering::Relaxed);
+                    if ver >= 18 && !shared.upstream_v3_2_downgraded.load(Ordering::Acquire) {
+                        shared.upstream_supports_v3_2.store(true, Ordering::Release);
                     }
                 }
                 push_bounded_startup_msg(
@@ -2321,15 +2586,24 @@ async fn forward_upstream_cancel(
     shared: &SessionShared,
     entry: &ActiveCancelEntry,
 ) -> Result<(), String> {
+    let cancel_deadline = Instant::now() + shared.connect_timeout;
     let transport = dial_cancel_target(&shared.binding, &entry.target, shared.connect_timeout)
         .await
         .map_err(|e| e.to_string())?;
     let (mut upstream, _) = upgrade_upstream_transport(transport, shared).await?;
-    let wire = encode_cancel_request(entry.upstream_pid, &entry.upstream_secret)
-        .map_err(|e| e.to_string())?;
-    upstream.write_all(&wire).await.map_err(|e| e.to_string())?;
-    let _ = upstream.flush().await;
-    let _ = upstream.shutdown().await;
+    let wire = Zeroizing::new(
+        encode_cancel_request(entry.upstream_pid, &entry.upstream_secret)
+            .map_err(|e| e.to_string())?,
+    );
+    timeout_at(cancel_deadline, async {
+        upstream.write_all(&wire).await?;
+        upstream.flush().await?;
+        let _ = upstream.shutdown().await;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| "upstream cancel write timed out".to_owned())?
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -2347,11 +2621,37 @@ async fn connect_and_capture_end_snapshot(
         ("database".to_owned(), database.to_owned()),
         ("options".to_owned(), startup_opts),
     ];
-    match connect_and_auth_upstream(shared, database, &params).await {
+    let conn_res = match connect_and_auth_upstream(shared, database, &params).await {
+        Ok(conn) => Ok(conn),
+        Err(err)
+            if shared.binding.mode != PgConnectionMode::Direct
+                && matches!(err.sqlstate.as_str(), "08P01" | "42704") =>
+        {
+            // Strict poolers (PgBouncer/Supavisor) can reject `-c` startup options;
+            // retry once with routing options only (HARDENED_TX_PREAMBLE still sets
+            // timeouts inside the read-only transaction).
+            let mut fallback_params = vec![
+                ("user".to_owned(), shared.binding.user.clone()),
+                ("database".to_owned(), database.to_owned()),
+            ];
+            if let Some(routing) = shared.binding.routing_options.as_deref()
+                && !routing.trim().is_empty()
+            {
+                fallback_params.push(("options".to_owned(), routing.trim().to_owned()));
+            }
+            connect_and_auth_upstream(shared, database, &fallback_params).await
+        }
+        Err(err) => Err(err),
+    };
+
+    match conn_res {
         Ok((mut upstream, _, _, _, _)) => {
             let snap = capture_snapshot(&mut upstream, database, readability).await;
-            let _ = write_typed_message(&mut upstream, b'X', &[]).await;
-            let _ = upstream.shutdown().await;
+            let _ = timeout(Duration::from_secs(2), async {
+                let _ = write_typed_message(&mut upstream, b'X', &[]).await;
+                let _ = upstream.shutdown().await;
+            })
+            .await;
             (false, false, snap)
         }
         Err(err) => {
@@ -2382,9 +2682,10 @@ fn parse_server_version_major(param_status_body: &[u8]) -> Option<u16> {
 }
 
 /// Post-startup bidirectional relay with 8 KiB initial buffers (grown up to
-/// 64 KiB under load and shrunk back to 8 KiB after spikes or idle silence),
-/// coalesced backend message-boundary tracking for 6543 transaction-pooler hint
-/// injection, clean half-close teardown, and bounded mid-stream revocation.
+/// 64 KiB under load and shrunk back to 8 KiB after spikes or idle silence via
+/// a single pinned timer), explicit TLS flushes, coalesced backend
+/// message-boundary tracking for 6543 transaction-pooler hint injection, clean
+/// half-close teardown, and bounded mid-stream revocation.
 async fn relay_bidirectional(
     local: LocalStreamAny,
     upstream: UpstreamStream,
@@ -2411,15 +2712,12 @@ async fn relay_bidirectional(
 
     let c2s = async {
         let mut buf = vec![0u8; INITIAL_RELAY_BUF_BYTES];
+        let mut last_read_at = Instant::now();
+        let mut shrink_armed = false;
+        let idle_timer = tokio::time::sleep(IDLE_SHRINK_DELAY);
+        tokio::pin!(idle_timer);
+
         loop {
-            let buf_grown = buf.len() > INITIAL_RELAY_BUF_BYTES;
-            let idle_shrink = async move {
-                if buf_grown {
-                    sleep(IDLE_SHRINK_DELAY).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            };
             tokio::select! {
                 biased;
                 _ = wait_revoked(&mut revoke_rx_c2s) => {
@@ -2429,15 +2727,32 @@ async fn relay_bidirectional(
                     match read {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            if up_w.write_all(&buf[..n]).await.is_err() {
+                            last_read_at = Instant::now();
+                            let write_res = race_with_revoke(&mut revoke_rx_c2s, async {
+                                up_w.write_all(&buf[..n]).await?;
+                                up_w.flush().await
+                            })
+                            .await;
+                            if !matches!(write_res, Some(Ok(()))) {
                                 break;
                             }
                             adjust_relay_buffer(&mut buf, n);
+                            if buf.len() > INITIAL_RELAY_BUF_BYTES && !shrink_armed {
+                                idle_timer.as_mut().reset(last_read_at + IDLE_SHRINK_DELAY);
+                                shrink_armed = true;
+                            } else if buf.len() <= INITIAL_RELAY_BUF_BYTES {
+                                shrink_armed = false;
+                            }
                         }
                     }
                 }
-                _ = idle_shrink => {
-                    shrink_relay_buffer(&mut buf);
+                () = &mut idle_timer, if shrink_armed => {
+                    if last_read_at.elapsed() >= IDLE_SHRINK_DELAY {
+                        shrink_relay_buffer(&mut buf);
+                        shrink_armed = false;
+                    } else {
+                        idle_timer.as_mut().reset(last_read_at + IDLE_SHRINK_DELAY);
+                    }
                 }
             }
         }
@@ -2453,6 +2768,10 @@ async fn relay_bidirectional(
         let mut revoked =
             *revoke_rx_s2c.borrow_and_update() || shared.revoked.load(Ordering::Acquire);
         let mut revoke_deadline: Option<Instant> = None;
+        let mut last_read_at = Instant::now();
+        let mut shrink_armed = false;
+        let idle_timer = tokio::time::sleep(IDLE_SHRINK_DELAY);
+        tokio::pin!(idle_timer);
 
         if revoked {
             let _ = timeout(
@@ -2471,19 +2790,12 @@ async fn relay_bidirectional(
                     None => std::future::pending::<()>().await,
                 }
             };
-            let buf_grown = !revoked && read_buf.len() > INITIAL_RELAY_BUF_BYTES;
-            let idle_shrink = async move {
-                if buf_grown {
-                    sleep(IDLE_SHRINK_DELAY).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            };
 
             tokio::select! {
                 biased;
                 _ = wait_revoked(&mut revoke_rx_s2c), if !revoked => {
                     revoked = true;
+                    shrink_armed = false;
                     if state.is_at_boundary() {
                         let _ = timeout(
                             REVOKE_FATAL_WRITE_TIMEOUT,
@@ -2510,33 +2822,44 @@ async fn relay_bidirectional(
                             break;
                         }
                         Ok(n) => {
-                            let write_res = if revoked {
-                                timeout(
-                                    REVOKE_FATAL_WRITE_TIMEOUT,
-                                    forward_backend_chunk(
-                                        &read_buf[..n],
-                                        &mut state,
-                                        &mut local_w,
-                                        is_tx_pooler,
-                                        &label,
-                                        true,
-                                    ),
+                            last_read_at = Instant::now();
+                            let write_ok = if revoked {
+                                let dl = revoke_deadline.unwrap_or_else(|| Instant::now() + REVOKE_FRAME_DRAIN_TIMEOUT);
+                                matches!(
+                                    timeout_at(dl, async {
+                                        forward_backend_chunk(
+                                            &read_buf[..n],
+                                            &mut state,
+                                            &mut local_w,
+                                            is_tx_pooler,
+                                            &label,
+                                            true,
+                                        )
+                                        .await?;
+                                        local_w.flush().await
+                                    })
+                                    .await,
+                                    Ok(Ok(()))
                                 )
-                                .await
-                                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "revoke flush timed out"))
-                                .and_then(|r| r)
                             } else {
-                                forward_backend_chunk(
-                                    &read_buf[..n],
-                                    &mut state,
-                                    &mut local_w,
-                                    is_tx_pooler,
-                                    &label,
-                                    false,
+                                matches!(
+                                    race_with_revoke(&mut revoke_rx_s2c, async {
+                                        forward_backend_chunk(
+                                            &read_buf[..n],
+                                            &mut state,
+                                            &mut local_w,
+                                            is_tx_pooler,
+                                            &label,
+                                            false,
+                                        )
+                                        .await?;
+                                        local_w.flush().await
+                                    })
+                                    .await,
+                                    Some(Ok(()))
                                 )
-                                .await
                             };
-                            if write_res.is_err() {
+                            if !write_ok {
                                 break;
                             }
                             if revoked && state.is_at_boundary() {
@@ -2548,11 +2871,22 @@ async fn relay_bidirectional(
                                 break;
                             }
                             adjust_relay_buffer(&mut read_buf, n);
+                            if !revoked && read_buf.len() > INITIAL_RELAY_BUF_BYTES && !shrink_armed {
+                                idle_timer.as_mut().reset(last_read_at + IDLE_SHRINK_DELAY);
+                                shrink_armed = true;
+                            } else if read_buf.len() <= INITIAL_RELAY_BUF_BYTES {
+                                shrink_armed = false;
+                            }
                         }
                     }
                 }
-                _ = idle_shrink => {
-                    shrink_relay_buffer(&mut read_buf);
+                () = &mut idle_timer, if shrink_armed && !revoked => {
+                    if last_read_at.elapsed() >= IDLE_SHRINK_DELAY {
+                        shrink_relay_buffer(&mut read_buf);
+                        shrink_armed = false;
+                    } else {
+                        idle_timer.as_mut().reset(last_read_at + IDLE_SHRINK_DELAY);
+                    }
                 }
             }
         }
@@ -2567,8 +2901,12 @@ async fn relay_bidirectional(
             // Backend closed or revoked: abort c2s immediately on return.
         }
         _ = &mut c2s => {
-            // Client closed cleanly (half-closed upstream): allow up to 2 s for final server frames.
-            let _ = timeout(HALF_CLOSE_DRAIN_TIMEOUT, &mut s2c).await;
+            let drain_limit = if shared.revoked.load(Ordering::Acquire) {
+                REVOKE_FRAME_DRAIN_TIMEOUT + REVOKE_FATAL_WRITE_TIMEOUT
+            } else {
+                HALF_CLOSE_DRAIN_TIMEOUT
+            };
+            let _ = timeout(drain_limit, &mut s2c).await;
         }
     }
 }

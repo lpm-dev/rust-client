@@ -15,7 +15,7 @@ use lpm_env_companion::brokered::{
     PgConnectionMode, PgCredentialMode, PgPinMethod, PgProvider, PgUpstreamAuth, PgUpstreamTrust,
     PgUrlSyntax, PostgresqlBinding,
 };
-use lpm_pg_broker::checks::{EndCheckCircuitBreaker, EndCheckOutcome};
+use lpm_pg_broker::checks::{EndCheckCircuitBreaker, EndCheckOutcome, SessionAlert};
 use lpm_pg_broker::relay::{PgBrokerSession, PgSessionConfig, RelayError};
 use lpm_pg_broker::scram::{
     ChannelBinding, MECH_SCRAM_SHA_256, MECH_SCRAM_SHA_256_PLUS, ScramClient, ScramServer,
@@ -100,9 +100,16 @@ enum FakeAuthBehavior {
     HangDuringAuth,
     FailInspectionCleanly,
     FailInspectionDirtyTx,
+    FailInspectionFirstThenSucceed,
+    SlowInspectionSerialized,
+    DroppedDbWithCreatedRole,
+    OversizedInspectionRows,
+    BlastLargeBackpressurePayload,
     PostAuth28P01LoginTriggerOnSecond,
     PreAuth28P01OnSecond,
+    PreAuth28P01Always,
     DowngradeProtocolV32ToV30,
+    DowngradeProtocolV32BeforeAuthPg18,
 }
 
 struct FakeServerState {
@@ -112,6 +119,10 @@ struct FakeServerState {
     cancel_received: AtomicBool,
     cancel_notify: Notify,
     auth_entered_notify: Notify,
+    upstream_closed_notify: Notify,
+    upstream_closed: AtomicBool,
+    inspection_finished: AtomicBool,
+    created_backdoor_role: AtomicBool,
     upstream_pid: i32,
     upstream_secret: Vec<u8>,
     emit_42p05_on_query: bool,
@@ -128,6 +139,10 @@ impl FakeServerState {
             cancel_received: AtomicBool::new(false),
             cancel_notify: Notify::new(),
             auth_entered_notify: Notify::new(),
+            upstream_closed_notify: Notify::new(),
+            upstream_closed: AtomicBool::new(false),
+            inspection_finished: AtomicBool::new(false),
+            created_backdoor_role: AtomicBool::new(false),
             upstream_pid: 4242,
             upstream_secret: vec![1, 2, 3, 4],
             emit_42p05_on_query: false,
@@ -190,18 +205,26 @@ async fn spawn_fake_pg_upstream(
                 };
                 match pkt {
                     InitialPacket::CancelRequest { pid, secret } => {
-                        if pid == state.upstream_pid && secret == state.upstream_secret {
+                        if pid == state.upstream_pid
+                            && secret.as_slice() == state.upstream_secret.as_slice()
+                        {
                             state.cancel_received.store(true, Ordering::Release);
                             state.cancel_notify.notify_waiters();
                         }
                     }
                     InitialPacket::Startup {
-                        protocol_version, ..
+                        protocol_version,
+                        params,
                     } => {
+                        let requested_db = params
+                            .iter()
+                            .find_map(|(k, v)| (k == "database").then(|| v.clone()))
+                            .unwrap_or_else(|| "appdb".to_owned());
                         state.observed_protocols.lock().push(protocol_version);
                         let idx = state.conn_count.fetch_add(1, Ordering::Relaxed);
                         let mut post_auth_28p01 = false;
                         let mut emit_downgrade_v = false;
+                        let mut server_ver: &[u8] = b"server_version\x0017.4\x00";
                         let ok = match state.behavior {
                             FakeAuthBehavior::TrustNoChallenge => {
                                 let _ =
@@ -235,9 +258,24 @@ async fn spawn_fake_pg_upstream(
                                 tokio::time::sleep(Duration::from_secs(30)).await;
                                 false
                             }
+                            FakeAuthBehavior::PreAuth28P01Always => {
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                                let err = encode_error_response(
+                                    "FATAL",
+                                    "28P01",
+                                    "password authentication failed for user \"app\"",
+                                    None,
+                                );
+                                let _ = write_typed_message(&mut tls_stream, b'E', &err).await;
+                                false
+                            }
                             FakeAuthBehavior::ScramPlusOnly
                             | FakeAuthBehavior::FailInspectionCleanly
-                            | FakeAuthBehavior::FailInspectionDirtyTx => {
+                            | FakeAuthBehavior::FailInspectionDirtyTx
+                            | FakeAuthBehavior::FailInspectionFirstThenSucceed
+                            | FakeAuthBehavior::SlowInspectionSerialized
+                            | FakeAuthBehavior::OversizedInspectionRows
+                            | FakeAuthBehavior::BlastLargeBackpressurePayload => {
                                 fake_server_scram_plus(
                                     &mut tls_stream,
                                     &state.password,
@@ -245,8 +283,42 @@ async fn spawn_fake_pg_upstream(
                                 )
                                 .await
                             }
+                            FakeAuthBehavior::DroppedDbWithCreatedRole => {
+                                if requested_db == "poc_b"
+                                    && state.created_backdoor_role.load(Ordering::Acquire)
+                                {
+                                    let err = encode_error_response(
+                                        "FATAL",
+                                        "3D000",
+                                        "database \"poc_b\" does not exist",
+                                        None,
+                                    );
+                                    let _ = write_typed_message(&mut tls_stream, b'E', &err).await;
+                                    false
+                                } else {
+                                    fake_server_scram_plus(
+                                        &mut tls_stream,
+                                        &state.password,
+                                        &tls.leaf_cb_hash,
+                                    )
+                                    .await
+                                }
+                            }
                             FakeAuthBehavior::DowngradeProtocolV32ToV30 => {
                                 emit_downgrade_v = protocol_version >= PROTOCOL_V3_2;
+                                fake_server_scram_plus(
+                                    &mut tls_stream,
+                                    &state.password,
+                                    &tls.leaf_cb_hash,
+                                )
+                                .await
+                            }
+                            FakeAuthBehavior::DowngradeProtocolV32BeforeAuthPg18 => {
+                                server_ver = b"server_version\x0018.1\x00";
+                                if protocol_version >= PROTOCOL_V3_2 {
+                                    let neg = encode_negotiate_protocol_version(0, &[]);
+                                    let _ = write_typed_message(&mut tls_stream, b'v', &neg).await;
+                                }
                                 fake_server_scram_plus(
                                     &mut tls_stream,
                                     &state.password,
@@ -327,8 +399,7 @@ async fn spawn_fake_pg_upstream(
                             let neg = encode_negotiate_protocol_version(0, &[]);
                             let _ = write_typed_message(&mut tls_stream, b'v', &neg).await;
                         }
-                        let ver_body = b"server_version\x0017.4\x00";
-                        let _ = write_typed_message(&mut tls_stream, b'S', ver_body).await;
+                        let _ = write_typed_message(&mut tls_stream, b'S', server_ver).await;
                         let key_body =
                             encode_backend_key_data(state.upstream_pid, &state.upstream_secret);
                         let _ = write_typed_message(&mut tls_stream, b'K', &key_body).await;
@@ -343,9 +414,48 @@ async fn spawn_fake_pg_upstream(
                                     let sql = String::from_utf8_lossy(&body);
                                     if matches!(
                                         state.behavior,
+                                        FakeAuthBehavior::BlastLargeBackpressurePayload
+                                    ) {
+                                        let big_col = "x".repeat(4096);
+                                        for _ in 0..8192 {
+                                            let mut row_body = Vec::with_capacity(4110);
+                                            row_body.extend_from_slice(&1u16.to_be_bytes());
+                                            row_body.extend_from_slice(
+                                                &(big_col.len() as i32).to_be_bytes(),
+                                            );
+                                            row_body.extend_from_slice(big_col.as_bytes());
+                                            if write_typed_message(&mut tls_stream, b'D', &row_body)
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        state.upstream_closed.store(true, Ordering::Release);
+                                        state.upstream_closed_notify.notify_waiters();
+                                        return;
+                                    }
+                                    if sql.contains("CREATE ROLE backdoor") {
+                                        state.created_backdoor_role.store(true, Ordering::Release);
+                                        let _ = write_typed_message(
+                                            &mut tls_stream,
+                                            b'C',
+                                            b"CREATE ROLE\0",
+                                        )
+                                        .await;
+                                        let _ =
+                                            write_typed_message(&mut tls_stream, b'Z', b"I").await;
+                                        continue;
+                                    }
+                                    if (matches!(
+                                        state.behavior,
                                         FakeAuthBehavior::FailInspectionCleanly
                                             | FakeAuthBehavior::FailInspectionDirtyTx
-                                    ) && sql.contains("BEGIN READ ONLY")
+                                    ) || (matches!(
+                                        state.behavior,
+                                        FakeAuthBehavior::FailInspectionFirstThenSucceed
+                                    ) && idx == 0))
+                                        && sql.contains("BEGIN READ ONLY")
                                     {
                                         let err = encode_error_response(
                                             "ERROR",
@@ -392,6 +502,12 @@ async fn spawn_fake_pg_upstream(
                                     if sql.contains("BEGIN READ ONLY")
                                         && sql.contains("has_table_privilege")
                                     {
+                                        if matches!(
+                                            state.behavior,
+                                            FakeAuthBehavior::SlowInspectionSerialized
+                                        ) {
+                                            tokio::time::sleep(Duration::from_millis(250)).await;
+                                        }
                                         // Valid RT1 opening probe + role privilege reply.
                                         write_minimal_row_desc(&mut tls_stream, 3).await;
                                         write_fake_data_row(&mut tls_stream, &["f", "f", "170004"])
@@ -421,9 +537,12 @@ async fn spawn_fake_pg_upstream(
                                     if sql.contains("pg_event_trigger") {
                                         // Valid snapshot digest + role listing reply.
                                         write_minimal_row_desc(&mut tls_stream, 7).await;
+                                        let has_backdoor =
+                                            state.created_backdoor_role.load(Ordering::Acquire);
+                                        let r_digest = if has_backdoor { "r2" } else { "r1" };
                                         write_fake_data_row(
                                             &mut tls_stream,
-                                            &["r1", "m1", "e1", "", "", "", ""],
+                                            &[r_digest, "m1", "e1", "", "", "", ""],
                                         )
                                         .await;
                                         let _ = write_typed_message(
@@ -433,11 +552,35 @@ async fn spawn_fake_pg_upstream(
                                         )
                                         .await;
                                         write_minimal_row_desc(&mut tls_stream, 9).await;
-                                        write_fake_data_row(
-                                            &mut tls_stream,
-                                            &["app", "t", "f", "f", "f", "f", "", "f", "f"],
-                                        )
-                                        .await;
+                                        if matches!(
+                                            state.behavior,
+                                            FakeAuthBehavior::OversizedInspectionRows
+                                        ) {
+                                            for i in 0..17_000u32 {
+                                                let name = format!("role_{i}");
+                                                write_fake_data_row(
+                                                    &mut tls_stream,
+                                                    &[&name, "f", "f", "f", "f", "f", "", "f", "f"],
+                                                )
+                                                .await;
+                                            }
+                                        } else {
+                                            write_fake_data_row(
+                                                &mut tls_stream,
+                                                &["app", "t", "f", "f", "f", "f", "", "f", "f"],
+                                            )
+                                            .await;
+                                            if has_backdoor {
+                                                write_fake_data_row(
+                                                    &mut tls_stream,
+                                                    &[
+                                                        "backdoor", "t", "f", "f", "f", "f", "",
+                                                        "t", "f",
+                                                    ],
+                                                )
+                                                .await;
+                                            }
+                                        }
                                         let _ = write_typed_message(
                                             &mut tls_stream,
                                             b'C',
@@ -446,6 +589,7 @@ async fn spawn_fake_pg_upstream(
                                         .await;
                                         let _ =
                                             write_typed_message(&mut tls_stream, b'Z', b"I").await;
+                                        state.inspection_finished.store(true, Ordering::Release);
                                         continue;
                                     }
                                     if state.hold_query_until_cancel {
@@ -490,6 +634,8 @@ async fn spawn_fake_pg_upstream(
                                 _ => {}
                             }
                         }
+                        state.upstream_closed.store(true, Ordering::Release);
+                        state.upstream_closed_notify.notify_waiters();
                     }
                     _ => {}
                 }
@@ -713,7 +859,10 @@ async fn client_scram_login<S: AsyncRead + AsyncWrite + Unpin>(
             b'K' => {
                 key_data = Some(decode_backend_key_data(&body).unwrap());
             }
-            b'Z' => return Ok(key_data.expect("BackendKeyData")),
+            b'Z' => {
+                let (pid, secret) = key_data.expect("BackendKeyData");
+                return Ok((pid, secret.to_vec()));
+            }
             _ => {}
         }
     }
@@ -759,6 +908,10 @@ async fn relay_end_to_end_scram_plus_local_direct_tls_v32_cancel_and_db_passthro
         cancel_received: AtomicBool::new(false),
         cancel_notify: Notify::new(),
         auth_entered_notify: Notify::new(),
+        upstream_closed_notify: Notify::new(),
+        upstream_closed: AtomicBool::new(false),
+        inspection_finished: AtomicBool::new(false),
+        created_backdoor_role: AtomicBool::new(false),
         upstream_pid: 7777,
         upstream_secret: vec![1, 2, 3, 4],
         emit_42p05_on_query: false,
@@ -850,6 +1003,10 @@ async fn relay_enforces_scram_plus_downgrade_pin_spki_pin_tx_hint_and_revoke() {
         cancel_received: AtomicBool::new(false),
         cancel_notify: Notify::new(),
         auth_entered_notify: Notify::new(),
+        upstream_closed_notify: Notify::new(),
+        upstream_closed: AtomicBool::new(false),
+        inspection_finished: AtomicBool::new(false),
+        created_backdoor_role: AtomicBool::new(false),
         upstream_pid: 101,
         upstream_secret: vec![9, 9, 9, 9],
         emit_42p05_on_query: true,
@@ -1491,4 +1648,363 @@ async fn start_validates_binding_hides_user_before_auth_and_persisted_pin_blocks
     .await
     .expect_err("persisted SCRAM-PLUS pin must refuse cleartext downgrade");
     assert_eq!(downgrade_err.code.as_deref(), Some("28000"));
+}
+
+#[tokio::test]
+async fn baseline_integrity_blocks_retried_dropped_db_and_concurrent_first_connection_bypasses() {
+    let tls = generate_fake_upstream_tls();
+
+    // 1. Retried inspection after first failure must NOT manufacture a late Clean baseline.
+    let retry_state = FakeServerState::new("pw", FakeAuthBehavior::FailInspectionFirstThenSucceed);
+    let (p1, _s1) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&retry_state)).await;
+    let s1 = PgBrokerSession::start(PgSessionConfig::new(
+        "RetryBaselineDB",
+        binding_for_fake(
+            p1,
+            PgUpstreamTrust::CustomCa {
+                ca_pem: tls.ca_pem.clone(),
+            },
+            PgUpstreamAuth::ScramPlus,
+            PgConnectionMode::Direct,
+        ),
+        Zeroizing::new(b"pw".to_vec()),
+    ))
+    .await
+    .unwrap();
+    let mut c1 = TcpStream::connect((Ipv4Addr::LOCALHOST, s1.port()))
+        .await
+        .unwrap();
+    client_scram_login(&mut c1, PROTOCOL_V3_0, "app", "poc_a", s1.session_token())
+        .await
+        .unwrap();
+    write_typed_message(&mut c1, b'Q', b"CREATE ROLE backdoor LOGIN\0")
+        .await
+        .unwrap();
+    let _ = read_typed_message(&mut c1, MAX_STARTUP_MESSAGE_BYTES)
+        .await
+        .unwrap();
+    let _ = read_typed_message(&mut c1, MAX_STARTUP_MESSAGE_BYTES)
+        .await
+        .unwrap();
+    // Second connection to same DB must NOT overwrite failed opening inspection with a late baseline.
+    let mut c2 = TcpStream::connect((Ipv4Addr::LOCALHOST, s1.port()))
+        .await
+        .unwrap();
+    client_scram_login(&mut c2, PROTOCOL_V3_0, "app", "poc_a", s1.session_token())
+        .await
+        .unwrap();
+    let outcomes1 = s1.run_end_check().await;
+    assert!(
+        matches!(
+            outcomes1.get("poc_a"),
+            Some(EndCheckOutcome::Unverified { .. })
+        ),
+        "retried inspection after client SQL must remain Unverified, got {outcomes1:?}"
+    );
+
+    // 2. Dropped database (`3D000`) after creating a backdoor role must still be caught via
+    // earliest cluster-wide baseline on surviving database `postgres`!
+    let drop_state = FakeServerState::new("pw", FakeAuthBehavior::DroppedDbWithCreatedRole);
+    let (p2, _s2) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&drop_state)).await;
+    let s2 = PgBrokerSession::start(PgSessionConfig::new(
+        "DroppedDbCheck",
+        binding_for_fake(
+            p2,
+            PgUpstreamTrust::CustomCa {
+                ca_pem: tls.ca_pem.clone(),
+            },
+            PgUpstreamAuth::ScramPlus,
+            PgConnectionMode::Direct,
+        ),
+        Zeroizing::new(b"pw".to_vec()),
+    ))
+    .await
+    .unwrap();
+    let mut c_poc_b = TcpStream::connect((Ipv4Addr::LOCALHOST, s2.port()))
+        .await
+        .unwrap();
+    client_scram_login(
+        &mut c_poc_b,
+        PROTOCOL_V3_0,
+        "app",
+        "poc_b",
+        s2.session_token(),
+    )
+    .await
+    .unwrap();
+    write_typed_message(&mut c_poc_b, b'Q', b"CREATE ROLE backdoor LOGIN\0")
+        .await
+        .unwrap();
+    let _ = read_typed_message(&mut c_poc_b, MAX_STARTUP_MESSAGE_BYTES)
+        .await
+        .unwrap();
+    let _ = read_typed_message(&mut c_poc_b, MAX_STARTUP_MESSAGE_BYTES)
+        .await
+        .unwrap();
+    // Connect to surviving DB AFTER backdoor role already exists, then end-check when poc_b is gone.
+    let mut c_pg = TcpStream::connect((Ipv4Addr::LOCALHOST, s2.port()))
+        .await
+        .unwrap();
+    client_scram_login(
+        &mut c_pg,
+        PROTOCOL_V3_0,
+        "app",
+        "postgres",
+        s2.session_token(),
+    )
+    .await
+    .unwrap();
+    let outcomes2 = s2.run_end_check().await;
+    assert_eq!(
+        outcomes2.get("poc_b"),
+        Some(&EndCheckOutcome::DatabaseRemoved)
+    );
+    match outcomes2.get("postgres") {
+        Some(EndCheckOutcome::Alerts { alerts, .. }) => {
+            assert!(
+                alerts.iter().any(|a| matches!(
+                    a,
+                    SessionAlert::NewLoginRole { role, .. } if role == "backdoor"
+                )),
+                "expected NewLoginRole alert for backdoor via earliest cluster baseline, got {alerts:?}"
+            );
+        }
+        other => panic!("dropped-db bypass must still alert on surviving DB, got {other:?}"),
+    }
+
+    // 3. Concurrent first connections must wait for the serialized opening inspection to finish
+    // BEFORE either client receives ReadyForQuery.
+    let slow_state = FakeServerState::new("pw", FakeAuthBehavior::SlowInspectionSerialized);
+    let (p3, _s3) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&slow_state)).await;
+    let s3 = PgBrokerSession::start(PgSessionConfig::new(
+        "SlowInspectDB",
+        binding_for_fake(
+            p3,
+            PgUpstreamTrust::CustomCa { ca_pem: tls.ca_pem },
+            PgUpstreamAuth::ScramPlus,
+            PgConnectionMode::Direct,
+        ),
+        Zeroizing::new(b"pw".to_vec()),
+    ))
+    .await
+    .unwrap();
+    let port3 = s3.port();
+    let tok3 = s3.session_token().to_owned();
+    let slow_check = Arc::clone(&slow_state);
+    let t1 = tokio::spawn({
+        let tok = tok3.clone();
+        async move {
+            let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, port3))
+                .await
+                .unwrap();
+            client_scram_login(&mut c, PROTOCOL_V3_0, "app", "appdb", &tok)
+                .await
+                .unwrap();
+            slow_check.inspection_finished.load(Ordering::Acquire)
+        }
+    });
+    let slow_check2 = Arc::clone(&slow_state);
+    let t2 = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, port3))
+            .await
+            .unwrap();
+        client_scram_login(&mut c, PROTOCOL_V3_0, "app", "appdb", &tok3)
+            .await
+            .unwrap();
+        slow_check2.inspection_finished.load(Ordering::Acquire)
+    });
+    assert!(
+        t1.await.unwrap(),
+        "conn 1 must see inspection finished before ReadyForQuery"
+    );
+    assert!(
+        t2.await.unwrap(),
+        "conn 2 must wait for inspection before ReadyForQuery"
+    );
+}
+
+#[tokio::test]
+async fn pg18_protocol_downgrade_sticks_and_single_flight_breaker_limits_28p01_to_one() {
+    let tls = generate_fake_upstream_tls();
+
+    // 1. Upstream sends `v` minor=0 BEFORE auth and `server_version=18.1` AFTER auth:
+    // broker must NOT re-enable 3.2 on connections 2 and 3.
+    let v_state = FakeServerState::new("pw", FakeAuthBehavior::DowngradeProtocolV32BeforeAuthPg18);
+    let (p1, _s1) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&v_state)).await;
+    let mut b1 = binding_for_fake(
+        p1,
+        PgUpstreamTrust::CustomCa {
+            ca_pem: tls.ca_pem.clone(),
+        },
+        PgUpstreamAuth::ScramPlus,
+        PgConnectionMode::Direct,
+    );
+    b1.server_version_major = Some(18);
+    let mut cfg1 = PgSessionConfig::new("Pg18Downgrade", b1, Zeroizing::new(b"pw".to_vec()));
+    cfg1.capture_opening_inspection = false;
+    let s1 = PgBrokerSession::start(cfg1).await.unwrap();
+    for _ in 0..3 {
+        let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, s1.port()))
+            .await
+            .unwrap();
+        client_scram_login(&mut c, PROTOCOL_V3_0, "app", "appdb", s1.session_token())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        *v_state.observed_protocols.lock(),
+        vec![PROTOCOL_V3_2, PROTOCOL_V3_0, PROTOCOL_V3_0]
+    );
+
+    // 2. 8 concurrent connections against an upstream rejecting passwords (`28P01`):
+    // single-flight circuit breaker must let AT MOST ONE failed login reach upstream.
+    let cb = Arc::new(Mutex::new(EndCheckCircuitBreaker::new()));
+    let burst_state = FakeServerState::new("pw", FakeAuthBehavior::PreAuth28P01Always);
+    let (p2, _s2) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&burst_state)).await;
+    let mut cfg2 = PgSessionConfig::new(
+        "BurstBreaker",
+        binding_for_fake(
+            p2,
+            PgUpstreamTrust::CustomCa { ca_pem: tls.ca_pem },
+            PgUpstreamAuth::ScramPlus,
+            PgConnectionMode::Direct,
+        ),
+        Zeroizing::new(b"pw".to_vec()),
+    );
+    cfg2.capture_opening_inspection = false;
+    cfg2.circuit_breaker = Some(Arc::clone(&cb));
+    let s2 = PgBrokerSession::start(cfg2).await.unwrap();
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let port = s2.port();
+        let tok = s2.session_token().to_owned();
+        handles.push(tokio::spawn(async move {
+            let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap();
+            let err = client_scram_login(&mut c, PROTOCOL_V3_0, "app", "appdb", &tok)
+                .await
+                .expect_err("all 8 connections must fail with 28P01");
+            assert_eq!(err.code.as_deref(), Some("28P01"));
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert!(cb.lock().is_tripped());
+    assert_eq!(
+        burst_state.conn_count.load(Ordering::Relaxed),
+        1,
+        "at most ONE failed login may ever reach upstream"
+    );
+}
+
+#[tokio::test]
+async fn desynced_oversized_inspection_backpressured_revoke_and_10kib_unauth_cap() {
+    let tls = generate_fake_upstream_tls();
+
+    // 1. Mid-response row-cap overflow during opening inspection must mark connection dirty (08006)
+    // rather than leaving unread frames on the stream.
+    let over_state = FakeServerState::new("pw", FakeAuthBehavior::OversizedInspectionRows);
+    let (p1, _s1) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&over_state)).await;
+    let s1 = PgBrokerSession::start(PgSessionConfig::new(
+        "OversizedInspect",
+        binding_for_fake(
+            p1,
+            PgUpstreamTrust::CustomCa {
+                ca_pem: tls.ca_pem.clone(),
+            },
+            PgUpstreamAuth::ScramPlus,
+            PgConnectionMode::Direct,
+        ),
+        Zeroizing::new(b"pw".to_vec()),
+    ))
+    .await
+    .unwrap();
+    let mut c1 = TcpStream::connect((Ipv4Addr::LOCALHOST, s1.port()))
+        .await
+        .unwrap();
+    let err1 = client_scram_login(&mut c1, PROTOCOL_V3_0, "app", "appdb", s1.session_token())
+        .await
+        .expect_err("mid-response cap overflow must close dirty upstream with 08006");
+    assert_eq!(err1.code.as_deref(), Some("08006"));
+
+    // 2. Unauthenticated startup packet > 10 KiB must be rejected before SCRAM.
+    let mut c_big = TcpStream::connect((Ipv4Addr::LOCALHOST, s1.port()))
+        .await
+        .unwrap();
+    let mut huge_startup = Vec::with_capacity(20 * 1024 + 64);
+    huge_startup.extend_from_slice(&[0u8; 4]);
+    huge_startup.extend_from_slice(&PROTOCOL_V3_0.to_be_bytes());
+    huge_startup.extend_from_slice(b"user\0app\0application_name\0");
+    huge_startup.resize(huge_startup.len() + 20 * 1024, b'a');
+    huge_startup.extend_from_slice(b"\0\0");
+    let huge_len = huge_startup.len() as u32;
+    huge_startup[0..4].copy_from_slice(&huge_len.to_be_bytes());
+    let _ = c_big.write_all(&huge_startup).await;
+    let _ = c_big.flush().await;
+    let mut buf = [0u8; 16];
+    let read_res = tokio::time::timeout(Duration::from_secs(2), c_big.read(&mut buf))
+        .await
+        .expect("oversized unauth startup must close promptly");
+    assert!(
+        matches!(read_res, Ok(0) | Err(_)),
+        "oversized unauth startup (> 10 KiB) must be rejected without SCRAM challenge"
+    );
+
+    // 3. Backpressured s2c TLS relay: client stops reading while upstream blasts 32 MiB;
+    // revoke() must finish promptly and close the upstream socket immediately (not 2 s / 4 s).
+    let blast_state = FakeServerState::new("pw", FakeAuthBehavior::BlastLargeBackpressurePayload);
+    let (p2, _s2) = spawn_fake_pg_upstream(tls.clone(), Arc::clone(&blast_state)).await;
+    let mut cfg2 = PgSessionConfig::new(
+        "BackpressureRevoke",
+        binding_for_fake(
+            p2,
+            PgUpstreamTrust::CustomCa { ca_pem: tls.ca_pem },
+            PgUpstreamAuth::ScramPlus,
+            PgConnectionMode::Direct,
+        ),
+        Zeroizing::new(b"pw".to_vec()),
+    );
+    cfg2.capture_opening_inspection = false;
+    let mut s2 = PgBrokerSession::start(cfg2).await.unwrap();
+    let tcp2 = TcpStream::connect((Ipv4Addr::LOCALHOST, s2.port()))
+        .await
+        .unwrap();
+    let mut tls_client = local_test_tls_connector()
+        .connect(ServerName::try_from("localhost").unwrap(), tcp2)
+        .await
+        .unwrap();
+    client_scram_login(
+        &mut tls_client,
+        PROTOCOL_V3_0,
+        "app",
+        "appdb",
+        s2.session_token(),
+    )
+    .await
+    .unwrap();
+    write_typed_message(&mut tls_client, b'Q', b"SELECT huge()\0")
+        .await
+        .unwrap();
+    // Let upstream fill the loopback/TLS send buffers while client deliberately stops reading.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let rev_start = std::time::Instant::now();
+    let _ = s2.revoke().await;
+    assert!(
+        rev_start.elapsed() < Duration::from_millis(250),
+        "backpressured revoke must stay within budget, took {:?}",
+        rev_start.elapsed()
+    );
+    if !blast_state.upstream_closed.load(Ordering::Acquire) {
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            blast_state.upstream_closed_notify.notified(),
+        )
+        .await
+        .expect("upstream socket must close promptly after backpressured revoke");
+    }
+    assert!(blast_state.upstream_closed.load(Ordering::Acquire));
 }

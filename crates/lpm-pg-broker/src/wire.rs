@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::Zeroizing;
 
 pub const PROTOCOL_V3_0: u32 = 0x0003_0000;
 pub const PROTOCOL_V3_2: u32 = 0x0003_0002;
@@ -86,7 +87,7 @@ pub enum InitialPacket {
     GssEncRequest,
     CancelRequest {
         pid: i32,
-        secret: Vec<u8>,
+        secret: Zeroizing<Vec<u8>>,
     },
     Startup {
         protocol_version: u32,
@@ -229,7 +230,7 @@ pub fn decode_initial_packet_body(body: &[u8]) -> Result<InitialPacket, WireErro
                 )));
             }
             let pid = i32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
-            let secret = rest[4..].to_vec();
+            let secret = Zeroizing::new(rest[4..].to_vec());
             Ok(InitialPacket::CancelRequest { pid, secret })
         }
         version if (version >> 16) == 3 => {
@@ -495,7 +496,7 @@ pub fn decode_sasl_initial_response(body: &[u8]) -> Result<(String, Vec<u8>), Wi
 }
 
 /// Decodes `BackendKeyData` (`K` body) supporting variable-length keys (4..=256 bytes).
-pub fn decode_backend_key_data(body: &[u8]) -> Result<(i32, Vec<u8>), WireError> {
+pub fn decode_backend_key_data(body: &[u8]) -> Result<(i32, Zeroizing<Vec<u8>>), WireError> {
     if body.len() < 4 + MIN_CANCEL_KEY_BYTES || body.len() > 4 + MAX_CANCEL_KEY_BYTES {
         return Err(WireError::Malformed(format!(
             "BackendKeyData length {} out of range",
@@ -503,7 +504,7 @@ pub fn decode_backend_key_data(body: &[u8]) -> Result<(i32, Vec<u8>), WireError>
         )));
     }
     let pid = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-    Ok((pid, body[4..].to_vec()))
+    Ok((pid, Zeroizing::new(body[4..].to_vec())))
 }
 
 /// Encodes `BackendKeyData` (`K` body).
@@ -747,10 +748,10 @@ fn is_safe_guc_assignment(pair: &str) -> bool {
     {
         return false;
     }
-    // Reject ASCII control chars (including \x0b vertical tab) and non-ASCII whitespace
-    // so PostgreSQL's `pg_split_opts` never sees a different token boundary than ours.
+    // Reject ASCII control chars (including \x0b vertical tab), non-ASCII whitespace,
+    // and `&` (which query-style pooler option parsers split as parameter separators).
     !val.chars()
-        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+        .any(|c| c == '&' || c.is_control() || (c.is_whitespace() && c != ' '))
 }
 
 /// Splits a PostgreSQL `options` string matching `pg_split_opts` (including
@@ -892,7 +893,7 @@ mod tests {
             ("_pq_.internal".to_owned(), "1".to_owned()),
             (
                 "options".to_owned(),
-                "endpoint=attacker-ep project=evil -c work_mem=7MB --statement-timeout=5000\x0breference=evil"
+                "endpoint=attacker-ep project=evil -c application_name=a&reference=evil -c work_mem=7MB --statement-timeout=5000\x0breference=evil"
                     .to_owned(),
             ),
         ];
@@ -949,7 +950,13 @@ mod tests {
             let secret = vec![0xab; key_len];
             let wire = encode_cancel_request(4242, &secret).expect("encode cancel");
             let decoded = decode_initial_packet_body(&wire[4..]).expect("decode cancel");
-            assert_eq!(decoded, InitialPacket::CancelRequest { pid: 4242, secret });
+            assert_eq!(
+                decoded,
+                InitialPacket::CancelRequest {
+                    pid: 4242,
+                    secret: Zeroizing::new(secret),
+                }
+            );
         }
         assert!(encode_cancel_request(1, &[1, 2, 3]).is_err());
         assert!(encode_cancel_request(1, &[0u8; 257]).is_err());
