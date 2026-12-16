@@ -1164,7 +1164,7 @@ pub(crate) fn enter_vault_lock_pin() -> VaultLockPinGuard {
 }
 
 /// Runs `work` with `.vault-keychain.lock` pinned (never released).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn with_vault_lock_pinned<T>(work: impl FnOnce() -> T) -> T {
     let _pin = enter_vault_lock_pin();
     work()
