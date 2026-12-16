@@ -378,22 +378,22 @@ fn read_file_data_key_readonly(
 /// populates the thread-local `SCOPED_DATA_KEY` cache.
 pub(crate) fn load_data_key_readonly_no_cache(
     directory: &crate::storage_transaction::VaultStorageDirectory,
-) -> Result<Option<[u8; 32]>, String> {
-    let file_key = read_file_data_key_readonly(directory)?;
+) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, String> {
+    let file_key = read_file_data_key_readonly(directory)?.map(zeroize::Zeroizing::new);
     if force_file_data_key() {
         return Ok(file_key);
     }
     match read_native_data_key(&KeyringNativeDataKeyStore) {
         Ok(Some(native)) => {
-            if let Some(file_bytes) = file_key
-                && file_bytes != native.bytes
+            if let Some(ref file_bytes) = file_key
+                && **file_bytes != native.bytes
             {
                 return Err(
                     "native and file-fallback vault data keys conflict; both were preserved"
                         .to_owned(),
                 );
             }
-            Ok(Some(native.bytes))
+            Ok(Some(zeroize::Zeroizing::new(native.bytes)))
         }
         Ok(None) => Ok(file_key),
         Err(err) => {
@@ -766,7 +766,8 @@ pub(crate) fn read_run_environment_unlocked(
     let overrides = read.overrides(vault_id, env)?;
     let overrides_identity = read.overrides_identity();
     let protection = read.effective_protection(vault_id);
-    let has_brokered_credentials = read.has_brokered_credentials();
+    let brokered = read.brokered().clone();
+    let has_brokered_credentials = brokered.is_present();
     let Some((name, content)) = &read.values else {
         return Ok(crate::StoredRunEnvironment {
             values: None,
@@ -774,6 +775,7 @@ pub(crate) fn read_run_environment_unlocked(
             overrides,
             overrides_identity,
             protection,
+            brokered,
             has_brokered_credentials,
             other_env_values: EnvironmentMap::new(),
             other_env_overrides: std::collections::BTreeMap::new(),
@@ -801,6 +803,7 @@ pub(crate) fn read_run_environment_unlocked(
         overrides,
         overrides_identity,
         protection,
+        brokered,
         has_brokered_credentials,
         other_env_values,
         other_env_overrides,
@@ -816,7 +819,8 @@ pub(crate) fn read_all_run_environments_unlocked(
     let overrides = read.all_overrides(vault_id)?;
     let overrides_identity = read.overrides_identity();
     let protection = read.effective_protection(vault_id);
-    let has_brokered_credentials = read.has_brokered_credentials();
+    let brokered = read.brokered().clone();
+    let has_brokered_credentials = brokered.is_present();
     let environments = read
         .values
         .as_ref()
@@ -831,6 +835,7 @@ pub(crate) fn read_all_run_environments_unlocked(
         overrides,
         overrides_identity,
         protection,
+        brokered,
         has_brokered_credentials,
     })
 }
@@ -854,7 +859,7 @@ pub(crate) fn read_all_environments_with_digest_unlocked(
     directory: &crate::storage_transaction::VaultStorageDirectory,
     vault_id: &str,
 ) -> Result<(Option<EnvironmentMap>, Option<[u8; 32]>), String> {
-    let (environments, digest, _) = read_environments_with_digest(directory, vault_id)?;
+    let (environments, digest) = read_environments_with_digest(directory, vault_id)?;
     crate::history::scope::observe_read(vault_id, environments.as_ref());
     Ok((environments, digest))
 }
@@ -862,42 +867,44 @@ pub(crate) fn read_all_environments_with_digest_unlocked(
 pub(crate) fn read_all_environments_excluding_overrides_unlocked(
     directory: &crate::storage_transaction::VaultStorageDirectory,
     vault_id: &str,
-) -> Result<(Option<EnvironmentMap>, crate::EffectiveProtection), String> {
-    let (environments, _, protection) = read_environments_with_digest(directory, vault_id)?;
+) -> Result<
+    (
+        Option<EnvironmentMap>,
+        crate::EffectiveProtection,
+        crate::EffectiveBrokered,
+    ),
+    String,
+> {
+    let (protection, brokered) =
+        companion::read_protection_and_brokered_unlocked(directory, vault_id)?;
+    let vaults = directory.open_or_create_directory("vaults")?;
+    let environments = match read_vault_content(&vaults, vault_id)? {
+        Some((name, content)) => {
+            let json = decrypt_vault_content(directory, vault_id, &vaults, &name, &content)?;
+            Some(parse_environments(&json)?)
+        }
+        None => None,
+    };
     crate::history::scope::observe_read(vault_id, environments.as_ref());
-    Ok((environments, protection))
+    Ok((environments, protection, brokered))
 }
-
-type EnvironmentsRead = (
-    Option<EnvironmentMap>,
-    Option<[u8; 32]>,
-    crate::EffectiveProtection,
-);
 
 /// A project's values and their payload digest, which history doesn't see:
 /// the caller says what its operation read.
 fn read_environments_with_digest(
     directory: &crate::storage_transaction::VaultStorageDirectory,
     vault_id: &str,
-) -> Result<EnvironmentsRead, String> {
+) -> Result<(Option<EnvironmentMap>, Option<[u8; 32]>), String> {
     use sha2::Digest as _;
 
-    let gate =
-        companion::authorize_unlocked(directory, vault_id, Operation::ReadExcludingOverrides)?;
-    let protection = if crate::companion::protection::is_protected_marker(gate.marker()) {
-        crate::EffectiveProtection::FailClosed {
-            reason: "personal overrides excluded on a protected project".to_owned(),
-        }
-    } else {
-        crate::EffectiveProtection::Unprotected
-    };
+    crate::authorize_companion(directory, vault_id, Operation::ReadExcludingOverrides)?;
     let vaults = directory.open_or_create_directory("vaults")?;
     let Some((name, content)) = read_vault_content(&vaults, vault_id)? else {
-        return Ok((None, None, protection));
+        return Ok((None, None));
     };
     let digest = sha2::Sha256::digest(&content).into();
     let json = decrypt_vault_content(directory, vault_id, &vaults, &name, &content)?;
-    Ok((Some(parse_environments(&json)?), Some(digest), protection))
+    Ok((Some(parse_environments(&json)?), Some(digest)))
 }
 
 pub(crate) fn vault_payload_digest_unlocked(
@@ -958,9 +965,9 @@ fn commit_environments(
     environments: std::borrow::Cow<'_, EnvironmentMap>,
     recording: &crate::history::scope::Recording,
 ) -> Result<(), String> {
-    crate::authorize_companion(directory, vault_id, Operation::Write)?;
+    companion::check_brokered_write_unlocked(directory, vault_id, &environments)?;
     crate::history::scope::observe_before(recording, || {
-        read_environments_with_digest(directory, vault_id).map(|(before, _, _)| before)
+        read_environments_with_digest(directory, vault_id).map(|(before, _)| before)
     });
     let json = crate::selected_environment::serialize(&environments)?;
     let encrypted =

@@ -29,7 +29,11 @@ pub(super) fn read_all_with_storage(
 ) -> Result<crate::overrides::AllOverrides, String> {
     super::validate_vault_id(vault_id)?;
     let gate = authorize(storage, vault_id, Operation::ReadApplyingOverrides)?;
-    let is_protected = crate::companion::protection::is_protected_marker(gate.marker());
+    let is_protected = crate::companion::protection::is_protected_marker(gate.marker())
+        || !matches!(
+            super::companion_gate::has_unlisted_protection_or_brokered(storage, vault_id),
+            Ok(false)
+        );
     // Overrides live beside values: a project without them has none.
     let Some(protected_values) = values_demand_approval(storage, vault_id)? else {
         return Ok((BTreeMap::new(), None, is_protected));
@@ -104,6 +108,21 @@ pub(super) fn change_with_storage(
     super::validate_vault_id(vault_id)?;
     let mut listed = ListedStorage::new(storage);
     let mut plan = plan_listed(&mut listed, vault_id, edits, expect)?;
+    if edits.iter().any(|edit| matches!(edit, Edit::Set { .. })) {
+        let values_access = if crate::companion::protection::is_protected_marker(plan.gate.marker())
+        {
+            listed.claimed_access(vault_id)?
+        } else {
+            None
+        };
+        let brokered = super::companion_gate::read_keychain_brokered(
+            &mut listed,
+            plan.gate.marker(),
+            vault_id,
+            values_access,
+        );
+        crate::check_override_edits_against_brokered(&brokered, edits)?;
+    }
     let mutations = std::mem::take(&mut plan.mutations);
     if !mutations.is_empty() {
         if let Err(error) = KeychainCompanion(&mut listed).commit(mutations) {

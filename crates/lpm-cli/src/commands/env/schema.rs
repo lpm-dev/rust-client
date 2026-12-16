@@ -229,8 +229,6 @@ fn format_print_env(
         ),
         None => lpm_runner::dotenv::announce_personal_overrides(&composed, &environment),
     }
-    let mut env_vars = composed.into_vars();
-
     // Collect secret keys for masking
     let secret_keys: std::collections::HashSet<String> = schema
         .map(|s| {
@@ -242,6 +240,31 @@ fn format_print_env(
         })
         .unwrap_or_default();
 
+    if composed.protection().is_protected() {
+        let include_rule: Option<&dyn Fn(&lpm_env::EnvVarRule) -> bool> =
+            (schema_only || client_only).then_some(&shown as &dyn Fn(&lpm_env::EnvVarRule) -> bool);
+        let brokered_env = composed.values_environment().unwrap_or(&environment);
+        let out = super::protection::format_protected_env_output(
+            composed.vars(),
+            composed.protection(),
+            composed.brokered(),
+            brokered_env,
+            |key, value| composed.is_value_hidden(key, value),
+            schema,
+            lpm_env::EvalContext {
+                environment: &environment,
+                stage: scope.stage.unwrap_or_default(),
+                service: scope.service.as_deref(),
+            },
+            include_rule,
+            format,
+            &secret_keys,
+        )?;
+        super::protection::note_omitted_hidden_keys(&out.omitted_keys);
+        return Ok(out.rendered);
+    }
+
+    let mut env_vars = composed.into_vars();
     if let Some(schema) = filter {
         env_vars.retain(|key, _| schema.vars.get(key).is_some_and(shown));
     }
@@ -311,6 +334,10 @@ pub(super) fn vars_check(
         .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?
         .unwrap_or_default(),
     };
+    struct CheckedCharacterWarning {
+        stored: lpm_runner::dotenv::StoredValueCharacters,
+        hidden: bool,
+    }
     struct Checked {
         name: String,
         total: usize,
@@ -318,7 +345,7 @@ pub(super) fn vars_check(
         /// For each error, whether a personal override caused it.
         from_overrides: Vec<bool>,
         ignored: Vec<String>,
-        characters: Vec<lpm_runner::dotenv::StoredValueCharacters>,
+        characters: Vec<CheckedCharacterWarning>,
     }
     let mut results: Vec<Checked> = Vec::with_capacity(all_envs.len());
     let mut all_valid = true;
@@ -351,8 +378,18 @@ pub(super) fn vars_check(
                 lpm_config.as_ref(),
                 lpm_runner::dotenv::OverridePolicy::Apply,
             )?;
-            let characters = layers.stored_value_characters();
+            let raw_characters = layers.stored_value_characters();
             let mut composed = layers.compose(lpm_config.as_ref(), scope.service.as_deref())?;
+            let characters: Vec<CheckedCharacterWarning> = raw_characters
+                .into_iter()
+                .map(|stored| {
+                    let current_value =
+                        lpm_runner::dotenv::env_map_get(composed.vars(), &stored.key)
+                            .map_or("", String::as_str);
+                    let hidden = composed.is_value_hidden(&stored.key, current_value);
+                    CheckedCharacterWarning { stored, hidden }
+                })
+                .collect();
             let verdict = composed.evaluate(
                 Some(&validator),
                 lpm_env::EvalContext {
@@ -381,10 +418,23 @@ pub(super) fn vars_check(
             .map(|Checked { name, total, errors, from_overrides, ignored, characters }| {
                 let value_warnings: Vec<serde_json::Value> = characters
                     .iter()
-                    .map(|stored| {
-                        let mut warning = super::characters::json(&stored.key, &stored.characters);
-                        warning["personal_override"] = serde_json::json!(stored.personal_override);
-                        warning
+                    .map(|entry| {
+                        if entry.hidden {
+                            serde_json::json!({
+                                "key": entry.stored.key,
+                                "hidden": true,
+                                "has_invisible_characters": true,
+                                "personal_override": entry.stored.personal_override,
+                            })
+                        } else {
+                            let mut warning = super::characters::json(
+                                &entry.stored.key,
+                                &entry.stored.characters,
+                            );
+                            warning["personal_override"] =
+                                serde_json::json!(entry.stored.personal_override);
+                            warning
+                        }
                     })
                     .collect();
                 serde_json::json!({
@@ -476,7 +526,8 @@ pub(super) fn vars_check(
                 install_ui::yellow(&lpm_runner::dotenv::ignored_env_note(ignored))
             );
         }
-        for stored in characters {
+        for entry in characters {
+            let stored = &entry.stored;
             let heading = if stored.personal_override {
                 format!(
                     "{} (a personal override on {}) has characters that are hard to see",
@@ -487,8 +538,10 @@ pub(super) fn vars_check(
                 format!("{} has characters that are hard to see", stored.key)
             };
             println!("    {}", install_ui::yellow(&heading));
-            for line in super::characters::lines(&stored.characters) {
-                println!("{}", install_ui::terminal_line!("      {}", line));
+            if !entry.hidden {
+                for line in super::characters::lines(&stored.characters) {
+                    println!("{}", install_ui::terminal_line!("      {}", line));
+                }
             }
         }
     }

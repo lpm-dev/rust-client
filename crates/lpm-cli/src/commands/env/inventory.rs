@@ -409,11 +409,7 @@ pub(super) fn vars_ls(project_dir: &std::path::Path, json_output: bool) -> Resul
     let schema = config.as_ref().and_then(|c| c.env_schema.as_ref());
     // Status is what each environment would run with on this machine, so it
     // includes the personal overrides.
-    let lpm_vault::AllRunEnvironments {
-        values: vault_envs,
-        overrides: overrides_by_env,
-        ..
-    } = match vault_id.as_deref() {
+    let all_run = match vault_id.as_deref() {
         Some(vault_id) => lpm_vault::try_get_all_run_environments_for_vault_id(vault_id)
             .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?,
         None => {
@@ -422,10 +418,13 @@ pub(super) fn vars_ls(project_dir: &std::path::Path, json_output: bool) -> Resul
             lpm_vault::AllRunEnvironments::default()
         }
     };
+    let classifier = super::protection::ProjectEnvClassifier::new(&all_run, schema);
+    let vault_envs = &all_run.values;
+    let overrides_by_env = &all_run.overrides;
     let all_envs = lpm_env::resolver::list_all_from_vault_names(
         env_map,
         environments,
-        lpm_vault::run_environment_names(&vault_envs, &overrides_by_env),
+        lpm_vault::run_environment_names(vault_envs, overrides_by_env),
     );
 
     if all_envs.is_empty() {
@@ -460,7 +459,7 @@ pub(super) fn vars_ls(project_dir: &std::path::Path, json_output: bool) -> Resul
         // If the env-specific vault is completely empty, fall back to default.
         // If it has any secrets, use ONLY it (no per-key fallback to default).
         let env_specific = vault_envs.get(&env.canonical);
-        let effective_vars = effective_schema_vars(&env.canonical, &vault_envs);
+        let effective_vars = effective_schema_vars(&env.canonical, vault_envs);
         let var_count = env_specific.map_or(0, |v| v.len());
         let storage_environment = if env.implicit_default {
             "default"
@@ -481,11 +480,33 @@ pub(super) fn vars_ls(project_dir: &std::path::Path, json_output: bool) -> Resul
             if let Some(stored) = effective_vars {
                 lpm_runner::dotenv::merge_stored_project_env(&mut values, stored)?;
             }
-            Ok(lpm_runner::dotenv::compose_with_overrides(
+            let mut child = lpm_runner::dotenv::compose_with_overrides(
                 values,
                 overrides,
                 lpm_runner::dotenv::OverridePolicy::Apply,
-            ))
+            );
+            if classifier.is_protected() {
+                let values_env = if env_specific.is_some_and(|v| !v.is_empty()) {
+                    env.canonical.as_str()
+                } else {
+                    "default"
+                };
+                let hidden_keys = classifier.hidden_keys_for_environment(
+                    values_env,
+                    effective_vars.unwrap_or(&HashMap::new()),
+                    env.canonical.as_str(),
+                    overrides,
+                );
+                child = child.with_protection(
+                    all_run.protection.clone(),
+                    all_run.brokered.clone(),
+                    values_env.to_owned(),
+                    env.canonical.clone(),
+                    hidden_keys,
+                    classifier.taint_patterns(),
+                );
+            }
+            Ok(child)
         })();
         // Without the project's files, count what the overrides change in
         // its stored values, as a run would count them over those alone.
@@ -700,11 +721,24 @@ pub(super) fn vars_copy(
         ));
     }
 
-    let copy = lpm_vault::copy_environment(
+    let schema_secret_keys: std::collections::HashSet<String> = config
+        .as_ref()
+        .and_then(|c| c.env_schema.as_ref())
+        .map(|schema| {
+            schema
+                .vars
+                .iter()
+                .filter(|(_, rule)| rule.secret)
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let copy = lpm_vault::copy_environment_with_schema_secrets(
         project_dir,
         &resolved_src.storage_key,
         &resolved_dst.storage_key,
         overwrite,
+        &schema_secret_keys,
         &lpm_vault::history::Source::new(lpm_vault::history::Action::CopyEnvironment),
     )
     .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;

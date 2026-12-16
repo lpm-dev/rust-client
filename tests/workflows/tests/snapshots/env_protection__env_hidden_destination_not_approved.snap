@@ -1,0 +1,11 @@
+---
+source: tests/workflows/tests/env_protection.rs
+expression: connect_err
+---
+{
+  "schema_version": 1,
+  "success": false,
+  "error": "Approve this destination in LPM Vault.",
+  "error_code": "env_hidden.destination_not_approved",
+  "target": "vercel/*/prj_123/default"
+}

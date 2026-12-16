@@ -60,6 +60,173 @@ pub struct ApprovedDestination {
 }
 
 impl ApprovedDestination {
+    /// Canonical provider string for lpm.dev-mediated cloud/CI operations bound
+    /// to `registry_origin` (e.g., `lpm@https://lpm.dev`).
+    pub fn lpm_provider_for_origin(registry_origin: &str) -> String {
+        format!("lpm@{registry_origin}")
+    }
+
+    /// Canonical provider string for OIDC policies bound to both the CI
+    /// provider (`github`, `gitlab`, `vercel`) and the LPM `registry_origin`.
+    pub fn oidc_provider_for_origin(ci_provider: &str, registry_origin: &str) -> String {
+        format!("{ci_provider}@{registry_origin}")
+    }
+
+    pub fn cloud_push(registry_origin: &str, principal_id: &str, vault_id: &str) -> Self {
+        Self {
+            kind: DestinationKind::CloudPush,
+            provider: Self::lpm_provider_for_origin(registry_origin),
+            account: principal_id.to_owned(),
+            project: vault_id.to_owned(),
+            environment: "all".to_owned(),
+        }
+    }
+
+    pub fn cloud_share(registry_origin: &str, organization_id: &str, vault_id: &str) -> Self {
+        Self {
+            kind: DestinationKind::CloudShare,
+            provider: Self::lpm_provider_for_origin(registry_origin),
+            account: organization_id.to_owned(),
+            project: vault_id.to_owned(),
+            environment: "all".to_owned(),
+        }
+    }
+
+    pub fn ci_policy(registry_origin: &str, principal_id: &str, vault_id: &str) -> Self {
+        Self {
+            kind: DestinationKind::CiPolicy,
+            provider: Self::lpm_provider_for_origin(registry_origin),
+            account: principal_id.to_owned(),
+            project: vault_id.to_owned(),
+            environment: "all".to_owned(),
+        }
+    }
+
+    pub fn oidc_github(
+        registry_origin: &str,
+        repo_owner: &str,
+        repository_id: &str,
+        environment: &str,
+    ) -> Self {
+        Self {
+            kind: DestinationKind::Oidc,
+            provider: Self::oidc_provider_for_origin("github", registry_origin),
+            account: repo_owner.to_owned(),
+            project: repository_id.to_owned(),
+            environment: environment.to_owned(),
+        }
+    }
+
+    pub fn oidc_gitlab(registry_origin: &str, project_id: &str, environment: &str) -> Self {
+        Self {
+            kind: DestinationKind::Oidc,
+            provider: Self::oidc_provider_for_origin("gitlab", registry_origin),
+            account: "gitlab".to_owned(),
+            project: project_id.to_owned(),
+            environment: environment.to_owned(),
+        }
+    }
+
+    pub fn oidc_vercel(
+        registry_origin: &str,
+        team_id: &str,
+        project_id: &str,
+        environment: &str,
+    ) -> Self {
+        Self {
+            kind: DestinationKind::Oidc,
+            provider: Self::oidc_provider_for_origin("vercel", registry_origin),
+            account: team_id.to_owned(),
+            project: project_id.to_owned(),
+            environment: environment.to_owned(),
+        }
+    }
+
+    pub fn platform_vercel(
+        kind: DestinationKind,
+        account_id: &str,
+        project_id: &str,
+        environment: &str,
+    ) -> Self {
+        Self {
+            kind,
+            provider: "vercel".to_owned(),
+            account: account_id.to_owned(),
+            project: project_id.to_owned(),
+            environment: environment.to_owned(),
+        }
+    }
+
+    pub fn platform_coolify(
+        kind: DestinationKind,
+        origin: &str,
+        application_id: &str,
+        environment: &str,
+    ) -> Self {
+        Self {
+            kind,
+            provider: "coolify".to_owned(),
+            account: origin.to_owned(),
+            project: application_id.to_owned(),
+            environment: environment.to_owned(),
+        }
+    }
+
+    pub fn platform_fly(
+        kind: DestinationKind,
+        organization_id: &str,
+        app_id: &str,
+        environment: &str,
+    ) -> Self {
+        Self {
+            kind,
+            provider: "fly".to_owned(),
+            account: organization_id.to_owned(),
+            project: app_id.to_owned(),
+            environment: environment.to_owned(),
+        }
+    }
+
+    pub fn platform_railway(
+        kind: DestinationKind,
+        environment_id: &str,
+        project_id: &str,
+        service_id: Option<&str>,
+        environment: &str,
+    ) -> Self {
+        let project = match service_id {
+            Some(service) => format!("{project_id}/{service}"),
+            None => project_id.to_owned(),
+        };
+        Self {
+            kind,
+            provider: "railway".to_owned(),
+            account: environment_id.to_owned(),
+            project,
+            environment: environment.to_owned(),
+        }
+    }
+
+    pub fn platform_github_actions(
+        kind: DestinationKind,
+        repo_owner: &str,
+        repository_id: &str,
+        github_environment: Option<&str>,
+        environment: &str,
+    ) -> Self {
+        let project = match github_environment {
+            Some(gh_env) => format!("{repository_id}/{gh_env}"),
+            None => repository_id.to_owned(),
+        };
+        Self {
+            kind,
+            provider: "github-actions".to_owned(),
+            account: repo_owner.to_owned(),
+            project,
+            environment: environment.to_owned(),
+        }
+    }
+
     /// Zero-allocation exact match against borrowed destination fields.
     #[inline]
     pub fn matches_parts(
@@ -431,6 +598,270 @@ impl EffectiveProtection {
     }
 }
 
+/// One level-3 converted key entry inside the `brokered` companion mirror.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BrokeredKeyEntry {
+    pub binding_id: String,
+    pub generation: u64,
+    pub kind: String,
+    pub label: String,
+    pub hidden_form: String,
+    pub placeholder_shape: String,
+}
+
+impl BrokeredKeyEntry {
+    fn validate(&self) -> Result<(), InvalidProtectionRecord> {
+        if !matches!(self.kind.as_str(), "postgresql" | "http") {
+            return Err(invalid("brokered key entry has an unknown kind"));
+        }
+        if self.generation == 0 || self.generation > MAX_GENERATION {
+            return Err(invalid("brokered key entry generation is out of range"));
+        }
+        for (field, value) in [
+            ("bindingId", self.binding_id.as_str()),
+            ("label", self.label.as_str()),
+            ("hiddenForm", self.hidden_form.as_str()),
+            ("placeholderShape", self.placeholder_shape.as_str()),
+        ] {
+            if value.is_empty()
+                || value.len() > MAX_DESTINATION_FIELD_BYTES
+                || value.chars().any(is_disallowed_metadata_char)
+            {
+                return Err(invalid(format!("brokered key entry {field} is invalid")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Per-environment mirror of level-3 converted keys stored in companion kind
+/// `brokered`: `{ env: { KEY: BrokeredKeyEntry } }`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BrokeredMirror(pub BTreeMap<String, BTreeMap<String, BrokeredKeyEntry>>);
+
+struct UniqueBrokeredEnvMap;
+
+impl<'de> Visitor<'de> for UniqueBrokeredEnvMap {
+    type Value = BTreeMap<String, BrokeredKeyEntry>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a map of unique variable names to brokered entries")
+    }
+
+    fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut keys = BTreeMap::new();
+        while let Some(key) = access.next_key::<String>()? {
+            if keys.len() >= MAX_PUBLIC_KEYS_PER_ENV {
+                return Err(serde::de::Error::custom(
+                    "the brokered mirror lists too many keys in an environment",
+                ));
+            }
+            if keys.contains_key(&key) {
+                return Err(serde::de::Error::custom(
+                    "the brokered mirror lists a duplicate variable key",
+                ));
+            }
+            let entry = access.next_value::<BrokeredKeyEntry>()?;
+            keys.insert(key, entry);
+        }
+        Ok(keys)
+    }
+}
+
+struct BrokeredEnvWrapper(BTreeMap<String, BrokeredKeyEntry>);
+
+impl<'de> Deserialize<'de> for BrokeredEnvWrapper {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(UniqueBrokeredEnvMap).map(Self)
+    }
+}
+
+impl<'de> Deserialize<'de> for BrokeredMirror {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct MirrorVisitor;
+
+        impl<'de> Visitor<'de> for MirrorVisitor {
+            type Value = BrokeredMirror;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map of unique environments to brokered key entries")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut envs = BTreeMap::new();
+                while let Some(env) = access.next_key::<String>()? {
+                    if envs.len() >= MAX_PUBLIC_ENVIRONMENTS {
+                        return Err(serde::de::Error::custom(
+                            "the brokered mirror lists too many environments",
+                        ));
+                    }
+                    if envs.contains_key(&env) {
+                        return Err(serde::de::Error::custom(
+                            "the brokered mirror lists a duplicate environment",
+                        ));
+                    }
+                    let wrapper = access.next_value::<BrokeredEnvWrapper>()?;
+                    envs.insert(env, wrapper.0);
+                }
+                Ok(BrokeredMirror(envs))
+            }
+        }
+
+        deserializer.deserialize_map(MirrorVisitor)
+    }
+}
+
+impl BrokeredMirror {
+    /// Parses and validates a `brokered` companion record.
+    pub fn parse(bytes: &[u8]) -> Result<Self, InvalidProtectionRecord> {
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(invalid("the brokered mirror record is too large"));
+        }
+        let mirror: Self = serde_json::from_slice(bytes).map_err(|error| {
+            invalid(format!(
+                "the brokered mirror record is malformed: {}",
+                describe_json_error(&error)
+            ))
+        })?;
+        mirror.validate()?;
+        Ok(mirror)
+    }
+
+    /// Validates and encodes this mirror to compact JSON within `MAX_RECORD_BYTES`.
+    pub fn encode(&self) -> Result<Vec<u8>, InvalidProtectionRecord> {
+        self.validate()?;
+        let encoded = serde_json::to_vec(self)
+            .map_err(|error| invalid(format!("the brokered mirror can't be encoded: {error}")))?;
+        if encoded.len() > MAX_RECORD_BYTES {
+            return Err(invalid("the brokered mirror record is too large"));
+        }
+        Ok(encoded)
+    }
+
+    pub fn validate(&self) -> Result<(), InvalidProtectionRecord> {
+        if self.0.len() > MAX_PUBLIC_ENVIRONMENTS {
+            return Err(invalid("the brokered mirror lists too many environments"));
+        }
+        for (environment, keys) in &self.0 {
+            if !is_valid_environment_name(environment) {
+                return Err(invalid("the brokered mirror names an invalid environment"));
+            }
+            if keys.len() > MAX_PUBLIC_KEYS_PER_ENV {
+                return Err(invalid(
+                    "the brokered mirror lists too many keys in an environment",
+                ));
+            }
+            for (key, entry) in keys {
+                if !is_valid_variable_name(key) {
+                    return Err(invalid("the brokered mirror names an invalid key"));
+                }
+                entry.validate()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn entry(&self, environment: &str, key: &str) -> Option<&BrokeredKeyEntry> {
+        self.0.get(environment).and_then(|keys| keys.get(key))
+    }
+
+    #[inline]
+    pub fn environment(&self, environment: &str) -> Option<&BTreeMap<String, BrokeredKeyEntry>> {
+        self.0.get(environment)
+    }
+}
+
+/// Effective level-3 brokered mirror state for a project, failing closed when a
+/// `brokered` companion record exists but cannot be parsed or trusted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum EffectiveBrokered {
+    #[default]
+    None,
+    Mirror(BrokeredMirror),
+    FailClosed {
+        reason: String,
+    },
+}
+
+impl EffectiveBrokered {
+    #[inline]
+    pub fn is_present(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Looks up a converted key in `environment`. Returns `Err(reason)` under
+    /// [`Self::FailClosed`].
+    #[inline]
+    pub fn entry(&self, environment: &str, key: &str) -> Result<Option<&BrokeredKeyEntry>, &str> {
+        match self {
+            Self::None => Ok(None),
+            Self::Mirror(mirror) => Ok(mirror.entry(environment, key)),
+            Self::FailClosed { reason } => Err(reason.as_str()),
+        }
+    }
+
+    /// Lists converted keys in `environment`, or `Err(reason)` under
+    /// [`Self::FailClosed`].
+    #[inline]
+    pub fn environment_entries(
+        &self,
+        environment: &str,
+    ) -> Result<Option<&BTreeMap<String, BrokeredKeyEntry>>, &str> {
+        match self {
+            Self::None => Ok(None),
+            Self::Mirror(mirror) => Ok(mirror.environment(environment)),
+            Self::FailClosed { reason } => Err(reason.as_str()),
+        }
+    }
+
+    /// Returns the first key in `keys` that is converted in `environment`, or
+    /// `Err(reason)` under [`Self::FailClosed`] (blocking all writes when the
+    /// mirror is unreadable).
+    pub fn first_converted_key<'a>(
+        &self,
+        environment: &str,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Option<&'a str>, &str> {
+        match self {
+            Self::None => Ok(None),
+            Self::Mirror(mirror) => {
+                let Some(env_entries) = mirror.environment(environment) else {
+                    return Ok(None);
+                };
+                Ok(keys.into_iter().find(|key| env_entries.contains_key(*key)))
+            }
+            Self::FailClosed { reason } => Err(reason.as_str()),
+        }
+    }
+}
+
+/// Evaluates effective brokered-mirror state from raw companion record bytes.
+pub fn evaluate_brokered(record: Option<&[u8]>) -> EffectiveBrokered {
+    match record {
+        None => EffectiveBrokered::None,
+        Some(bytes) => match BrokeredMirror::parse(bytes) {
+            Ok(mirror) => EffectiveBrokered::Mirror(mirror),
+            Err(error) => EffectiveBrokered::FailClosed {
+                reason: error.to_string(),
+            },
+        },
+    }
+}
+
 /// Evaluates effective protection for `vault_id` from its gate and optional
 /// `protection` companion record bytes.
 ///
@@ -525,9 +956,15 @@ pub fn brokered_account(vault_id: &str) -> CompanionAccount {
     }
 }
 
-/// Whether `marker` declares the `protected` feature (in any state or version).
+/// Whether `marker` declares the `protected` feature (in `features` or an
+/// in-flight `restore.features`).
 pub fn is_protected_marker(marker: Option<&Marker>) -> bool {
-    marker.is_some_and(|m| m.feature(PROTECTION_FEATURE).is_some())
+    marker.is_some_and(|m| {
+        m.feature(PROTECTION_FEATURE).is_some()
+            || m.restore
+                .as_ref()
+                .is_some_and(|restore| restore.features.contains_key(PROTECTION_FEATURE))
+    })
 }
 
 /// Why turning hiding on or updating protection couldn't be planned.
@@ -1874,5 +2311,145 @@ mod tests {
             );
         }
         assert!(gate.authorize(Operation::Maintenance).is_ok());
+    }
+
+    #[test]
+    fn brokered_mirror_round_trips_and_fails_closed_on_malformed_or_invalid_entries() {
+        let mut mirror = BrokeredMirror::default();
+        mirror.0.entry("default".to_owned()).or_default().insert(
+            "DATABASE_URL".to_owned(),
+            BrokeredKeyEntry {
+                binding_id: "bind_pg_1".to_owned(),
+                generation: 2,
+                kind: "postgresql".to_owned(),
+                label: "db.example.com:5432/app".to_owned(),
+                hidden_form: "postgres://postgres:[hidden]@db.example.com:5432/app".to_owned(),
+                placeholder_shape: "lpm_pg_placeholder".to_owned(),
+            },
+        );
+        let bytes = mirror.encode().expect("encode valid mirror");
+        let parsed = BrokeredMirror::parse(&bytes).expect("parse valid mirror");
+        assert_eq!(parsed, mirror);
+        assert_eq!(
+            parsed
+                .entry("default", "DATABASE_URL")
+                .map(|e| e.label.as_str()),
+            Some("db.example.com:5432/app")
+        );
+
+        assert_eq!(evaluate_brokered(None), EffectiveBrokered::None);
+        assert_eq!(
+            evaluate_brokered(Some(&bytes)),
+            EffectiveBrokered::Mirror(mirror)
+        );
+        assert!(matches!(
+            evaluate_brokered(Some(b"{malformed")),
+            EffectiveBrokered::FailClosed { .. }
+        ));
+
+        // Unknown kind, zero generation, and duplicate environment/key entries are rejected.
+        let bad_kind = br#"{"default":{"K":{"bindingId":"b","generation":1,"kind":"ssh","label":"h","hiddenForm":"[hidden:K]","placeholderShape":"p"}}}"#;
+        assert!(BrokeredMirror::parse(bad_kind).is_err());
+        let zero_gen = br#"{"default":{"K":{"bindingId":"b","generation":0,"kind":"http","label":"h","hiddenForm":"[hidden:K]","placeholderShape":"p"}}}"#;
+        assert!(BrokeredMirror::parse(zero_gen).is_err());
+        let dup_key = br#"{"default":{"K":{"bindingId":"b1","generation":1,"kind":"http","label":"h1","hiddenForm":"[hidden:K]","placeholderShape":"p"},"K":{"bindingId":"b2","generation":1,"kind":"http","label":"h2","hiddenForm":"[hidden:K]","placeholderShape":"p"}}}"#;
+        assert!(matches!(
+            evaluate_brokered(Some(dup_key)),
+            EffectiveBrokered::FailClosed { .. }
+        ));
+        let dup_env = br#"{"default":{},"default":{}}"#;
+        assert!(matches!(
+            evaluate_brokered(Some(dup_env)),
+            EffectiveBrokered::FailClosed { .. }
+        ));
+    }
+
+    #[test]
+    fn canonical_destination_builders_match_frozen_contract_tuples() {
+        let origin = "https://lpm.dev";
+        let cases = [
+            (
+                ApprovedDestination::cloud_push(origin, "usr_1", "v_proj"),
+                r#"{"kind":"cloudPush","provider":"lpm@https://lpm.dev","account":"usr_1","project":"v_proj","environment":"all"}"#,
+            ),
+            (
+                ApprovedDestination::cloud_share(origin, "org_1", "v_proj"),
+                r#"{"kind":"cloudShare","provider":"lpm@https://lpm.dev","account":"org_1","project":"v_proj","environment":"all"}"#,
+            ),
+            (
+                ApprovedDestination::ci_policy(origin, "usr_1", "v_proj"),
+                r#"{"kind":"ciPolicy","provider":"lpm@https://lpm.dev","account":"usr_1","project":"v_proj","environment":"all"}"#,
+            ),
+            (
+                ApprovedDestination::oidc_github(origin, "acme", "12345", "production"),
+                r#"{"kind":"oidc","provider":"github@https://lpm.dev","account":"acme","project":"12345","environment":"production"}"#,
+            ),
+            (
+                ApprovedDestination::oidc_gitlab(origin, "67890", "staging"),
+                r#"{"kind":"oidc","provider":"gitlab@https://lpm.dev","account":"gitlab","project":"67890","environment":"staging"}"#,
+            ),
+            (
+                ApprovedDestination::oidc_vercel(origin, "team_1", "prj_1", "production"),
+                r#"{"kind":"oidc","provider":"vercel@https://lpm.dev","account":"team_1","project":"prj_1","environment":"production"}"#,
+            ),
+            (
+                ApprovedDestination::platform_vercel(
+                    DestinationKind::Push,
+                    "user_1",
+                    "prj_1",
+                    "production",
+                ),
+                r#"{"kind":"push","provider":"vercel","account":"user_1","project":"prj_1","environment":"production"}"#,
+            ),
+            (
+                ApprovedDestination::platform_coolify(
+                    DestinationKind::Connect,
+                    "https://coolify.example.com",
+                    "app_1",
+                    "preview",
+                ),
+                r#"{"kind":"connect","provider":"coolify","account":"https://coolify.example.com","project":"app_1","environment":"preview"}"#,
+            ),
+            (
+                ApprovedDestination::platform_fly(
+                    DestinationKind::Push,
+                    "org_fly",
+                    "app_fly",
+                    "production",
+                ),
+                r#"{"kind":"push","provider":"fly","account":"org_fly","project":"app_fly","environment":"production"}"#,
+            ),
+            (
+                ApprovedDestination::platform_railway(
+                    DestinationKind::Push,
+                    "env_1",
+                    "proj_1",
+                    Some("svc_1"),
+                    "production",
+                ),
+                r#"{"kind":"push","provider":"railway","account":"env_1","project":"proj_1/svc_1","environment":"production"}"#,
+            ),
+            (
+                ApprovedDestination::platform_github_actions(
+                    DestinationKind::Connect,
+                    "acme",
+                    "12345",
+                    Some("prod"),
+                    "production",
+                ),
+                r#"{"kind":"connect","provider":"github-actions","account":"acme","project":"12345/prod","environment":"production"}"#,
+            ),
+        ];
+        for (dest, expected_json) in cases {
+            let mut record = ProtectionRecord::empty("v_proj");
+            record.destinations.insert(dest.clone());
+            record
+                .validate()
+                .expect("canonical destination must validate");
+            assert_eq!(
+                serde_json::to_string(&dest).expect("serialize"),
+                expected_json
+            );
+        }
     }
 }

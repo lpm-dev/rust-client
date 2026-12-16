@@ -16,6 +16,7 @@ mod oidc;
 mod pairing;
 mod personal_overrides;
 mod platform;
+mod protection;
 mod pull;
 mod push;
 mod remote;
@@ -419,6 +420,7 @@ mod tests {
         include_str!("platform/fly.rs"),
         include_str!("platform/github_actions.rs"),
         include_str!("platform/railway.rs"),
+        include_str!("protection.rs"),
         include_str!("pull.rs"),
         include_str!("push.rs"),
         include_str!("remote.rs"),

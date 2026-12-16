@@ -35,13 +35,22 @@ pub struct Change {
 /// Every environment's personal overrides of the env project at
 /// `project_dir`, by environment; empty when it has none or no env project.
 pub fn read_all(project_dir: &Path) -> Result<BTreeMap<String, PersonalOverrides>, String> {
+    read_all_with_protection_flag(project_dir).map(|(overrides, _)| overrides)
+}
+
+/// Like [`read_all`], also returning whether secret protection is active (or
+/// fail-closed due to marker loss) from the same single vault lock.
+pub fn read_all_with_protection_flag(
+    project_dir: &Path,
+) -> Result<(BTreeMap<String, PersonalOverrides>, bool), String> {
     let Some(vault_id) = crate::checked_linked_vault_id(project_dir)? else {
         crate::override_marker::report_no_project(project_dir)?;
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), false));
     };
     let (overrides, identity, is_protected) =
         in_overrides_lock(|directory| read_all_unlocked(directory, &vault_id))?;
-    reported(&vault_id, overrides, identity, is_protected)
+    let overrides = reported(&vault_id, overrides, identity, is_protected)?;
+    Ok((overrides, is_protected))
 }
 
 /// Every environment's personal overrides of a project, with what
@@ -53,6 +62,42 @@ pub(crate) type AllOverrides = (
     bool,
 );
 
+/// Reports a protected-project override read (for taint classification) to any
+/// enclosing task cache marker, HMAC-keyed so raw override digests never leak.
+pub(crate) fn report_protected_overrides_access(
+    vault_id: &str,
+    identity: Option<crate::OverridesIdentity>,
+) -> Result<(), String> {
+    crate::override_marker::report_access_with(|| {
+        match crate::protection_records::get_or_create_cache_hmac_key() {
+            Ok(hmac_key) => crate::override_marker::Access::Overrides {
+                vault_id,
+                overrides: identity.map(|id| id.keyed(&hmac_key)),
+            },
+            Err(_) => crate::override_marker::Access::Uncertain,
+        }
+    })
+}
+
+/// Like [`report_protected_overrides_access`], using an already-held
+/// [`VaultStorageDirectory`] lock so callers inside a vault transaction never
+/// re-enter `vault.lock`.
+pub(crate) fn report_protected_overrides_access_unlocked(
+    directory: &VaultStorageDirectory,
+    vault_id: &str,
+    identity: Option<crate::OverridesIdentity>,
+) -> Result<(), String> {
+    crate::override_marker::report_access_with(|| {
+        match crate::protection_records::get_or_create_cache_hmac_key_unlocked(directory) {
+            Ok(hmac_key) => crate::override_marker::Access::Overrides {
+                vault_id,
+                overrides: identity.map(|id| id.keyed(&hmac_key)),
+            },
+            Err(_) => crate::override_marker::Access::Uncertain,
+        }
+    })
+}
+
 /// The overrides of the env project `vault_id`, once every `lpm` above this
 /// one knows they were read.
 fn reported(
@@ -61,22 +106,14 @@ fn reported(
     identity: Option<crate::OverridesIdentity>,
     is_protected: bool,
 ) -> Result<BTreeMap<String, PersonalOverrides>, String> {
-    crate::override_marker::report_access_with(|| {
-        if is_protected {
-            match crate::protection_records::get_or_create_cache_hmac_key() {
-                Ok(hmac_key) => crate::override_marker::Access::Overrides {
-                    vault_id,
-                    overrides: identity.map(|id| id.keyed(&hmac_key)),
-                },
-                Err(_) => crate::override_marker::Access::Uncertain,
-            }
-        } else {
-            crate::override_marker::Access::Overrides {
-                vault_id,
-                overrides: identity,
-            }
-        }
-    })?;
+    if is_protected {
+        report_protected_overrides_access(vault_id, identity)?;
+    } else {
+        crate::override_marker::report_access(crate::override_marker::Access::Overrides {
+            vault_id,
+            overrides: identity,
+        })?;
+    }
     Ok(overrides)
 }
 
@@ -402,7 +439,7 @@ fn in_overrides_lock<T>(
     }
 }
 
-fn read_all_unlocked(
+pub(crate) fn read_all_unlocked(
     directory: &VaultStorageDirectory,
     vault_id: &str,
 ) -> Result<AllOverrides, String> {

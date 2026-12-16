@@ -69,6 +69,25 @@ impl PolicyIdentity {
             Self::Vercel(target) => target.describe(),
         }
     }
+
+    fn destination_parts(&self) -> (&'static str, String, String) {
+        match self {
+            Self::Github {
+                full_name,
+                repository_id,
+            } => (
+                "github",
+                full_name.split('/').next().unwrap_or("").to_owned(),
+                repository_id.clone(),
+            ),
+            Self::Gitlab { project_id } => ("gitlab", "gitlab".to_owned(), project_id.clone()),
+            Self::Vercel(target) => (
+                "vercel",
+                target.team_id().to_owned(),
+                target.project_id().to_owned(),
+            ),
+        }
+    }
 }
 
 const GITHUB_API_VERSION: &str = "2022-11-28";
@@ -462,6 +481,20 @@ pub(super) async fn vars_oidc_allow(
         .map_err(LpmError::Env)?
         .ok_or_else(|| LpmError::Env("no env project configured".into()))?
         .to_owned();
+    // Fail fast before Vercel API discovery when hiding is active and no OIDC
+    // destination for this provider on this registry is approved.
+    let pre_provider = super::protection::oidc_provider_for_registry(
+        provider.as_str(),
+        registry_client.base_url(),
+    )?;
+    super::protection::require_any_approved_destination_for_vault_id(
+        &vault_id,
+        lpm_vault::DestinationKind::Oidc,
+        &pre_provider,
+        "*",
+        None,
+        None,
+    )?;
     let identity = match pending {
         PendingIdentity::Ready(identity) => identity,
         PendingIdentity::Vercel(request) => {
@@ -476,6 +509,17 @@ pub(super) async fn vars_oidc_allow(
             PolicyIdentity::Vercel(target)
         }
     };
+    let (dest_provider, dest_account, dest_project) = identity.destination_parts();
+    let exact_pre_provider =
+        super::protection::oidc_provider_for_registry(dest_provider, registry_client.base_url())?;
+    super::protection::require_destinations_approved_for_vault_id(
+        &vault_id,
+        lpm_vault::DestinationKind::Oidc,
+        &exact_pre_provider,
+        &dest_account,
+        &dest_project,
+        &envs,
+    )?;
     let identity_label = identity.label();
     let mut policy_body = serde_json::json!({
         "vaultId": vault_id,
@@ -497,10 +541,28 @@ pub(super) async fn vars_oidc_allow(
     let approval_policy = policy_for_approval(&policy_body);
     let write_policy = |step_up_proof: Option<String>| {
         let policy_body = policy_body.clone();
+        let vault_id = vault_id.clone();
+        let dest_account = dest_account.clone();
+        let dest_project = dest_project.clone();
+        let envs = envs.clone();
         super::auth::execute_lpm_with_bearer(registry_client, move |registry_url, auth_token| {
             let policy_body = policy_body.clone();
             let step_up_proof = step_up_proof.clone();
+            let vault_id = vault_id.clone();
+            let dest_account = dest_account.clone();
+            let dest_project = dest_project.clone();
+            let envs = envs.clone();
             async move {
+                let send_provider =
+                    super::protection::oidc_provider_for_registry(dest_provider, &registry_url)?;
+                super::protection::require_destinations_approved_for_vault_id(
+                    &vault_id,
+                    lpm_vault::DestinationKind::Oidc,
+                    &send_provider,
+                    &dest_account,
+                    &dest_project,
+                    &envs,
+                )?;
                 if let Some(org) = org {
                     super::sync_payload::fresh_org_mutation_manifest(
                         project_dir,
@@ -606,6 +668,10 @@ pub(super) async fn vars_oidc_allow(
             org,
             &vault_id,
             &expected_principal_id,
+            dest_provider,
+            &dest_account,
+            &dest_project,
+            &envs,
         )
         .await?;
     }

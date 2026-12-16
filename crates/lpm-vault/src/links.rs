@@ -24,6 +24,8 @@ const LINKS_SERVICE: &str = "dev.lpm.vault.links";
 struct LinkRecord {
     schema_version: u8,
     folders: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault_id: Option<String>,
 }
 
 /// Whether a folder may use the vault its `lpm.json` names.
@@ -176,6 +178,7 @@ fn record_of(folders: BTreeSet<String>) -> LinkRecord {
     LinkRecord {
         schema_version: LINKS_SCHEMA_VERSION,
         folders,
+        vault_id: None,
     }
 }
 
@@ -183,6 +186,41 @@ fn file_name(vault_id: &str) -> String {
     let vault_file = crate::fallback::vault_file_name(vault_id);
     let digest = vault_file.trim_end_matches(".vault");
     format!("{digest}.links")
+}
+
+pub(crate) struct ReadonlyLinkInfo {
+    pub(crate) vault_id: Option<String>,
+    pub(crate) folders: BTreeSet<String>,
+}
+
+/// Reads the optional recorded `vault_id` and linked project folder paths for a
+/// vault identified by its file-store `digest` without creating directories or
+/// mutating state.
+pub(crate) fn read_link_info_for_digest_readonly(
+    vaults: &VaultStorageDirectory,
+    digest: &str,
+) -> Result<Option<ReadonlyLinkInfo>, String> {
+    let name = format!("{digest}.links");
+    let Some(bytes) = vaults.read_regular_file_readonly_capped(
+        &name,
+        "vault folder links",
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    let record: LinkRecord = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("failed to parse folder links: {error}"))?;
+    if record.schema_version != LINKS_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported folder links schema version {}",
+            record.schema_version
+        ));
+    }
+    Ok(Some(ReadonlyLinkInfo {
+        vault_id: record.vault_id,
+        folders: record.folders,
+    }))
 }
 
 /// The link list beside the vault's file, for the file backend.
@@ -198,7 +236,16 @@ impl LinkStore for FileLinkStore<'_> {
 
     fn write(&mut self, vault_id: &str, record: &LinkRecord) -> Result<(), String> {
         let vaults = self.directory.open_or_create_directory("vaults")?;
-        vaults.write_owner_only_file(&file_name(vault_id), &encode(record)?, "vault folder links")
+        let stored = LinkRecord {
+            schema_version: record.schema_version,
+            folders: record.folders.clone(),
+            vault_id: Some(vault_id.to_owned()),
+        };
+        vaults.write_owner_only_file(
+            &file_name(vault_id),
+            &encode(&stored)?,
+            "vault folder links",
+        )
     }
 
     fn holds_values(&mut self, vault_id: &str) -> Result<bool, String> {
@@ -616,6 +663,7 @@ mod tests {
                 LinkRecord {
                     schema_version: record.schema_version,
                     folders: record.folders.clone(),
+                    vault_id: record.vault_id.clone(),
                 },
             );
             Ok(())

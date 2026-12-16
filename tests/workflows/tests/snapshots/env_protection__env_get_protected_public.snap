@@ -1,0 +1,10 @@
+---
+source: tests/workflows/tests/env_protection.rs
+expression: public_json
+---
+{
+  "success": true,
+  "key": "APP_NAME",
+  "value": "acme-web",
+  "hidden": false
+}

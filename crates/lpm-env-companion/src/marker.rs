@@ -272,15 +272,17 @@ impl Marker {
 /// What a feature contributes to its project's level, or `None` when this
 /// client supports its version.
 fn unsupported_contribution(name: &str, entry: &FeatureEntry) -> Option<Level> {
+    if graph::is_supported_feature_version(name, entry.version) {
+        return None;
+    }
     match graph::known_feature(name) {
-        Some(known) if known.supported_versions.contains(&entry.version) => None,
         Some(known) => Some(entry.if_unsupported.max(known.minimum)),
         None => Some(entry.if_unsupported),
     }
 }
 
 pub fn is_supported(name: &str, version: u16) -> bool {
-    graph::known_feature(name).is_some_and(|known| known.supported_versions.contains(&version))
+    graph::is_supported_feature_version(name, version)
 }
 
 fn validate_features(

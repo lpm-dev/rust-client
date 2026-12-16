@@ -397,6 +397,45 @@ impl fmt::Display for TyposquatErrorContext {
     }
 }
 
+/// Structured error context for secret-hiding refusals (`env_hidden.*`).
+///
+/// Carries only non-secret identifiers (`key`, `stage`, `target`), never a
+/// secret value or a URL containing credentials.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct EnvHiddenErrorContext {
+    pub code: &'static str,
+    pub message: String,
+    pub key: Option<String>,
+    pub stage: Option<String>,
+    pub target: Option<String>,
+}
+
+impl fmt::Display for EnvHiddenErrorContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Stable error code when a reveal command targets a hidden value.
+pub const ENV_HIDDEN_REVEAL_UNAVAILABLE: &str = "env_hidden.reveal_unavailable";
+/// Canonical user-facing message for [`ENV_HIDDEN_REVEAL_UNAVAILABLE`].
+pub const ENV_HIDDEN_REVEAL_UNAVAILABLE_MESSAGE: &str =
+    "This value stays in LPM Vault. Open LPM Vault to see it.";
+
+/// Stable error code when an outbound send targets an unapproved destination.
+pub const ENV_HIDDEN_DESTINATION_NOT_APPROVED: &str = "env_hidden.destination_not_approved";
+/// Canonical user-facing message for [`ENV_HIDDEN_DESTINATION_NOT_APPROVED`].
+pub const ENV_HIDDEN_DESTINATION_NOT_APPROVED_MESSAGE: &str =
+    "Approve this destination in LPM Vault.";
+
+/// Stable error code when `env print` / `env export` omits a required key.
+pub const ENV_HIDDEN_REQUIRED_KEY_HIDDEN: &str = "env_hidden.required_key_hidden";
+
+/// Stable error code when a command would weaken secret hiding (e.g. writing to
+/// a converted key, copying a hidden key over a public one, or pairing a
+/// browser without a Vault pairing allowance).
+pub const ENV_HIDDEN_WEAKEN_REFUSED: &str = "env_hidden.weaken_refused";
+
 /// Top-level error type for all LPM operations.
 ///
 /// Integrates with `miette` for rich, user-friendly error display.
@@ -1182,6 +1221,13 @@ pub enum LpmError {
     #[diagnostic(code(lpm::history))]
     History { code: &'static str, message: String },
 
+    /// Secret hiding refused the operation. `code` is the stable `env_hidden.*`
+    /// code JSON output gives, with optional non-secret `key`, `stage`, and
+    /// `target` metadata.
+    #[error("{0}")]
+    #[diagnostic(code(lpm::env_hidden))]
+    EnvHidden(Box<EnvHiddenErrorContext>),
+
     #[error("environment generation failed:\n{reason}")]
     #[diagnostic(code(lpm::env_generation), help("{help}"))]
     EnvGeneration { reason: String, help: &'static str },
@@ -1672,6 +1718,58 @@ impl LpmError {
         }
     }
 
+    /// Construct an `env_hidden.reveal_unavailable` refusal.
+    pub fn env_hidden_reveal_unavailable(key: Option<String>) -> Self {
+        Self::EnvHidden(Box::new(EnvHiddenErrorContext {
+            code: ENV_HIDDEN_REVEAL_UNAVAILABLE,
+            message: ENV_HIDDEN_REVEAL_UNAVAILABLE_MESSAGE.to_owned(),
+            key,
+            stage: None,
+            target: None,
+        }))
+    }
+
+    /// Construct an `env_hidden.destination_not_approved` refusal.
+    pub fn env_hidden_destination_not_approved(target: Option<String>) -> Self {
+        Self::EnvHidden(Box::new(EnvHiddenErrorContext {
+            code: ENV_HIDDEN_DESTINATION_NOT_APPROVED,
+            message: ENV_HIDDEN_DESTINATION_NOT_APPROVED_MESSAGE.to_owned(),
+            key: None,
+            stage: None,
+            target,
+        }))
+    }
+
+    /// Construct an `env_hidden.required_key_hidden` refusal.
+    pub fn env_hidden_required_key_hidden(
+        key: String,
+        stage: Option<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::EnvHidden(Box::new(EnvHiddenErrorContext {
+            code: ENV_HIDDEN_REQUIRED_KEY_HIDDEN,
+            message: message.into(),
+            key: Some(key),
+            stage,
+            target: None,
+        }))
+    }
+
+    /// Construct an `env_hidden.weaken_refused` refusal.
+    pub fn env_hidden_weaken_refused(
+        message: impl Into<String>,
+        key: Option<String>,
+        target: Option<String>,
+    ) -> Self {
+        Self::EnvHidden(Box::new(EnvHiddenErrorContext {
+            code: ENV_HIDDEN_WEAKEN_REFUSED,
+            message: message.into(),
+            key,
+            stage: None,
+            target,
+        }))
+    }
+
     /// Machine-readable error code for structured JSON output.
     ///
     /// Used by the CLI's `--json` flag to provide parseable error responses
@@ -1792,6 +1890,7 @@ impl LpmError {
             LpmError::EnvProjectRefused(_) => "env_project_refused",
             LpmError::PersonalOverridesUnreported(_) => "personal_overrides_unreported",
             LpmError::History { code, .. } => code,
+            LpmError::EnvHidden(context) => context.code,
             LpmError::EnvGeneration { .. } => "env_generation",
             LpmError::EngineMismatch(_) | LpmError::RunEngineMismatch(_) => "engine_mismatch",
             LpmError::SelfUpdatePaused(_) => "self_update_paused",
@@ -2201,6 +2300,7 @@ mod tests {
                 code: "history.entry_not_found",
                 message: "x".into(),
             },
+            LpmError::env_hidden_reveal_unavailable(Some("API_KEY".into())),
             LpmError::Env("x".into()),
             LpmError::EngineMismatch(Box::new(EngineMismatchErrorContext {
                 engine: "lpm".into(),
@@ -2557,6 +2657,32 @@ mod tests {
             }
             .error_code(),
             "history.entry_not_found"
+        );
+        assert_eq!(
+            LpmError::env_hidden_reveal_unavailable(Some("API_KEY".into())).error_code(),
+            ENV_HIDDEN_REVEAL_UNAVAILABLE
+        );
+        assert_eq!(
+            LpmError::env_hidden_destination_not_approved(Some("vercel".into())).error_code(),
+            ENV_HIDDEN_DESTINATION_NOT_APPROVED
+        );
+        assert_eq!(
+            LpmError::env_hidden_required_key_hidden(
+                "DATABASE_URL".into(),
+                Some("development".into()),
+                "required key DATABASE_URL is hidden",
+            )
+            .error_code(),
+            ENV_HIDDEN_REQUIRED_KEY_HIDDEN
+        );
+        assert_eq!(
+            LpmError::env_hidden_weaken_refused(
+                "cannot weaken protection",
+                Some("API_KEY".into()),
+                Some("dev".into()),
+            )
+            .error_code(),
+            ENV_HIDDEN_WEAKEN_REFUSED
         );
         assert_eq!(
             LpmError::EngineMismatch(Box::new(EngineMismatchErrorContext {

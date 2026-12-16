@@ -115,13 +115,79 @@ pub(super) fn env_get(
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let (resolved_env, _config) = resolve_env_from_flag(env_input, project_dir)?;
+    let (resolved_env, config) = resolve_env_from_flag(env_input, project_dir)?;
+    let env_label = resolved_env.as_deref().unwrap_or("default");
 
-    let value = match &resolved_env {
-        Some(env) => lpm_vault::try_get_env(project_dir, env, key),
-        None => lpm_vault::try_get(project_dir, key),
-    };
-    let value = value.map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    let stored = lpm_vault::try_get_all_environments_with_protection(project_dir)
+        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+
+    if stored.protection.is_protected() {
+        let schema = config.as_ref().and_then(|c| c.env_schema.as_ref());
+        let classifier = super::protection::ProjectEnvClassifier::from_stored(&stored, schema);
+        if let Some(value) = stored.values.get(env_label).and_then(|map| map.get(key)) {
+            let (shown, is_hidden) = classifier.display_entry(env_label, key, value);
+            if is_hidden && reveal {
+                return Err(LpmError::env_hidden_reveal_unavailable(Some(
+                    key.to_owned(),
+                )));
+            }
+            if json_output {
+                println!("{}", env_get_protected_json(key, &shown, is_hidden, None));
+            } else if reveal {
+                println!("{shown}");
+            } else if is_hidden {
+                println!(
+                    "{}",
+                    install_ui::terminal_line!(
+                        "{} = {}",
+                        install_ui::bold(key),
+                        install_ui::dim(&shown),
+                    )
+                );
+            } else {
+                println!(
+                    "{}",
+                    install_ui::terminal_line!("{} = {}", install_ui::bold(key), &shown)
+                );
+            }
+            return Ok(());
+        }
+        match classifier.brokered_entry(env_label, key) {
+            Ok(Some(entry)) => {
+                if reveal {
+                    return Err(LpmError::env_hidden_reveal_unavailable(Some(
+                        key.to_owned(),
+                    )));
+                }
+                let context = lpm_common::secret_mask::format_brokered_context(&entry.label);
+                if json_output {
+                    println!(
+                        "{}",
+                        env_get_protected_json(key, &entry.hidden_form, true, Some(&context))
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        install_ui::terminal_line!(
+                            "{} = {} {}",
+                            install_ui::bold(key),
+                            install_ui::dim(&entry.hidden_form),
+                            install_ui::dim(&context),
+                        )
+                    );
+                }
+                return Ok(());
+            }
+            Ok(None) => {
+                return Err(LpmError::Env(format!("secret '{key}' not found")));
+            }
+            Err(_) => {
+                return Err(super::protection::unreadable_brokered_mirror_error());
+            }
+        }
+    }
+
+    let value = stored.values.get(env_label).and_then(|map| map.get(key));
 
     match value {
         Some(value) => {
@@ -165,14 +231,38 @@ fn env_get_json(key: &str, shown: &str) -> serde_json::Value {
     serde_json::Value::Object(object)
 }
 
+fn env_get_protected_json(
+    key: &str,
+    shown: &str,
+    hidden: bool,
+    brokered_context: Option<&str>,
+) -> serde_json::Value {
+    let mut object = serde_json::Map::with_capacity(6);
+    object.insert("success".to_owned(), true.into());
+    object.insert("key".to_owned(), key.into());
+    object.insert("value".to_owned(), shown.into());
+    object.insert("hidden".to_owned(), hidden.into());
+    if let Some(context) = brokered_context {
+        object.insert("brokered".to_owned(), true.into());
+        object.insert("context".to_owned(), context.into());
+    }
+    serde_json::Value::Object(object)
+}
+
 pub(super) fn env_list(
     env_input: Option<&str>,
     reveal: bool,
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let (resolved_env, _config) = resolve_env_from_flag(env_input, project_dir)?;
-    vars_list(project_dir, resolved_env.as_deref(), reveal, json_output)?;
+    let (resolved_env, config) = resolve_env_from_flag(env_input, project_dir)?;
+    vars_list(
+        project_dir,
+        resolved_env.as_deref(),
+        config.as_ref(),
+        reveal,
+        json_output,
+    )?;
     Ok(())
 }
 
@@ -354,14 +444,93 @@ pub(super) fn env_export(
     }
     let path = invocation_relative(file)?;
 
-    let (resolved_env, _config) = resolve_env_from_flag(env_input, project_dir)?;
+    let (resolved_env, config) = resolve_env_from_flag(env_input, project_dir)?;
     let env_label = resolved_env.as_deref().unwrap_or("default");
 
-    let content = match &resolved_env {
-        Some(env) => lpm_vault::export_env_content_from_env(project_dir, env),
-        None => lpm_vault::export_env_content(project_dir),
+    let stored = lpm_vault::try_get_all_environments_with_protection(project_dir)
+        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+
+    if stored.protection.is_protected() {
+        let schema = config.as_ref().and_then(|c| c.env_schema.as_ref());
+        let classifier = super::protection::ProjectEnvClassifier::from_stored(&stored, schema);
+        let empty_map = HashMap::new();
+        let env_vars = stored.values.get(env_label).unwrap_or(&empty_map);
+        let secret_keys: std::collections::HashSet<String> = schema
+            .map(|s| {
+                s.vars
+                    .iter()
+                    .filter(|(_, rule)| rule.secret)
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let out = super::protection::format_protected_env_output(
+            env_vars,
+            &stored.protection,
+            &stored.brokered,
+            env_label,
+            |key, value| classifier.is_hidden(env_label, key, value),
+            schema,
+            lpm_env::EvalContext {
+                environment: env_label,
+                stage: lpm_env::EnvStage::Runtime,
+                service: None,
+            },
+            None,
+            lpm_env::PrintFormat::Dotenv,
+            &secret_keys,
+        )?;
+        super::protection::note_omitted_hidden_keys(&out.omitted_keys);
+        let warnings = if out.emitted_count > 0 || !out.omitted_keys.is_empty() {
+            let mut content = out.rendered;
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            let write = lpm_common::project_secret::write_secret_file(
+                project_dir,
+                &path,
+                content.as_bytes(),
+                lpm_common::project_secret::SecretFileOptions {
+                    ignore_file: lpm_common::project_secret::IgnoreFile::ProjectGitignore,
+                    on_ignore_failure: lpm_common::project_secret::IgnoreFailure::Refuse,
+                    existing: lpm_common::project_secret::Existing::Replace,
+                },
+            )
+            .map_err(LpmError::from)?;
+            write.warnings
+        } else {
+            Vec::new()
+        };
+        if json_output {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "success": true,
+                    "exported": out.emitted_count,
+                    "omitted_hidden": out.omitted_keys.len(),
+                    "to": file,
+                    "env": env_label,
+                    "warnings": warnings,
+                })
+            );
+        } else {
+            print_secret_file_warnings(&warnings);
+            output::success_line(install_ui::terminal_line!(
+                "exported {} secret{} to {} ({})",
+                install_ui::bold(&out.emitted_count.to_string()),
+                if out.emitted_count == 1 { "" } else { "s" },
+                install_ui::cyan(file),
+                env_label,
+            ));
+        }
+        return Ok(());
     }
-    .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+
+    let content = stored
+        .values
+        .get(env_label)
+        .filter(|secrets| !secrets.is_empty())
+        .map(|secrets| (lpm_vault::format_env_file_content(secrets), secrets.len()));
     let (count, warnings) = match content {
         None => (0, Vec::new()),
         Some((content, count)) => {
@@ -498,15 +667,97 @@ pub(super) fn resolve_env_from_flag(
 pub(super) fn vars_list(
     project_dir: &std::path::Path,
     env_name: Option<&str>,
+    config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     reveal: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let secrets = match env_name {
-        Some(env) => lpm_vault::try_get_all_env(project_dir, env),
-        None => lpm_vault::try_get_all(project_dir),
-    };
-    let secrets = secrets.map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
     let env_label = env_name.unwrap_or("default");
+
+    let stored = lpm_vault::try_get_all_environments_with_protection(project_dir)
+        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+
+    if stored.protection.is_protected() {
+        let schema = config.and_then(|c| c.env_schema.as_ref());
+        let classifier = super::protection::ProjectEnvClassifier::from_stored(&stored, schema);
+        let brokered_entries = classifier
+            .brokered_entries(env_label)
+            .map_err(|_| super::protection::unreadable_brokered_mirror_error())?;
+        let env_secrets = stored.values.get(env_label);
+        let mut rows: Vec<(String, String, bool, Option<String>)> = Vec::with_capacity(
+            env_secrets.map_or(0, HashMap::len) + brokered_entries.map_or(0, |m| m.len()),
+        );
+        if let Some(secrets) = env_secrets {
+            for (key, value) in secrets {
+                let (shown, is_hidden) = classifier.display_entry(env_label, key, value);
+                rows.push((key.clone(), shown, is_hidden, None));
+            }
+        }
+        if let Some(entries) = brokered_entries {
+            for (key, entry) in entries {
+                if !env_secrets.is_some_and(|secrets| secrets.contains_key(key)) {
+                    let context = lpm_common::secret_mask::format_brokered_context(&entry.label);
+                    rows.push((key.clone(), entry.hidden_form.clone(), true, Some(context)));
+                }
+            }
+        }
+        rows.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        let any_hidden = rows.iter().any(|(_, _, is_hidden, _)| *is_hidden);
+        if reveal && any_hidden {
+            eprintln!("lpm: hidden values stay in LPM Vault; showing hidden forms");
+        }
+        if json_output {
+            let mut values = serde_json::Map::with_capacity(rows.len());
+            for (key, shown, _, _) in &rows {
+                values.insert(key.clone(), serde_json::Value::String(shown.clone()));
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "success": true,
+                    "env": env_label,
+                    "count": rows.len(),
+                    "values": values,
+                }))
+                .expect("the env list should serialize")
+            );
+        } else if rows.is_empty() {
+            output::info(&format!("No secrets in vault ({env_label})"));
+            println!("  Run {} to add one", "lpm env set KEY".cyan());
+        } else {
+            output::info(&format!("Vault secrets — {} ({})", env_label, rows.len()));
+            for (key, shown, is_hidden, context) in &rows {
+                if let Some(context) = context {
+                    println!(
+                        "{}",
+                        install_ui::terminal_line!(
+                            "  {} = {} {}",
+                            install_ui::bold(key),
+                            install_ui::dim(shown),
+                            install_ui::dim(context),
+                        )
+                    );
+                } else if *is_hidden {
+                    println!(
+                        "{}",
+                        install_ui::terminal_line!(
+                            "  {} = {}",
+                            install_ui::bold(key),
+                            install_ui::dim(shown),
+                        )
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        install_ui::terminal_line!("  {} = {}", install_ui::bold(key), shown)
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let empty = HashMap::new();
+    let secrets = stored.values.get(env_label).unwrap_or(&empty);
 
     if json_output {
         let mut entries: Vec<(&str, &str)> = secrets

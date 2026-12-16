@@ -1,0 +1,12 @@
+---
+source: tests/workflows/tests/env_protection.rs
+expression: err
+---
+{
+  "schema_version": 1,
+  "success": false,
+  "error": "required key 'SERVER_SECRET' is hidden by LPM Vault and cannot be printed or exported",
+  "error_code": "env_hidden.required_key_hidden",
+  "key": "SERVER_SECRET",
+  "stage": "runtime"
+}

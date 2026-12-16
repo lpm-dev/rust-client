@@ -1136,7 +1136,7 @@ pub(crate) fn add_open_bytes_non_interactive(
 
 /// Write or replace an open (no-ACL) Keychain item strictly non-interactively,
 /// never triggering Touch ID.
-#[cfg(test)]
+#[cfg(any(test, feature = "acceptance-test-hooks"))]
 pub(crate) fn write_open_bytes_non_interactive(
     service: &str,
     account: &str,
@@ -1179,6 +1179,38 @@ pub(crate) fn write_open_bytes_non_interactive(
     match read_open_bytes_non_interactive(service, account)? {
         Some(stored) if stored.as_slice() == value => Ok(()),
         _ => Err(KeychainStorageError::VerificationFailed.to_string()),
+    }
+}
+
+/// Checks whether `account` exists in `service` using an attributes-only
+/// strictly non-interactive query (never reads data, never prompts).
+/// Returns `Ok(true)` if the item exists (including when protected by an
+/// approval ACL), `Ok(false)` if absent, or `Err` on storage error.
+pub(crate) fn item_exists_non_interactive(service: &str, account: &str) -> Result<bool, String> {
+    let mut pairs = SecurityFrameworkBackend::identity_pairs(service, account);
+    pairs.push((
+        unsafe { CFString::wrap_under_get_rule(kSecUseAuthenticationContext) },
+        non_interactive_context(),
+    ));
+    pairs.push((
+        unsafe { CFString::wrap_under_get_rule(kSecReturnAttributes) },
+        CFBoolean::from(true).into_CFType(),
+    ));
+    let query = CFDictionary::from_CFType_pairs(&pairs);
+    let mut result: CFTypeRef = std::ptr::null();
+    let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
+    if !result.is_null() {
+        let _ = unsafe { CFType::wrap_under_create_rule(result) };
+    }
+    if status == 0 {
+        return Ok(true);
+    }
+    if status == ERR_SEC_ITEM_NOT_FOUND {
+        return Ok(false);
+    }
+    match SecurityFrameworkBackend::map_status("read", status) {
+        KeychainStorageError::InteractionNotAllowed => Ok(true),
+        error => Err(error.to_string()),
     }
 }
 
@@ -1272,6 +1304,19 @@ fn held(
 /// one attributes-only listing.
 pub(crate) fn accounts_with_access(service: &str) -> Result<Vec<(String, ClaimedAccess)>, String> {
     SecurityFrameworkBackend::accounts(service).map_err(|error| error.to_string())
+}
+
+/// Non-interactive attributes-only listing of `service`. Returns `Ok(None)`
+/// when the listing requires interactive authentication (`InteractionNotAllowed`)
+/// so callers can check open items first without prompting.
+pub(crate) fn accounts_with_access_non_interactive(
+    service: &str,
+) -> Result<Option<Vec<(String, ClaimedAccess)>>, String> {
+    match SecurityFrameworkBackend::accounts_through(service, non_interactive_context()) {
+        Ok(accounts) => Ok(Some(accounts)),
+        Err(KeychainStorageError::InteractionNotAllowed) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Read `account` without authentication UI to learn whether it demands user
