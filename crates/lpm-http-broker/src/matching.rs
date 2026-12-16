@@ -681,14 +681,6 @@ fn is_unquoted_multipart_delim(b: u8) -> bool {
         )
 }
 
-#[inline]
-fn is_allowed_rfc2231_charset(charset: &[u8]) -> bool {
-    matches!(
-        charset,
-        b"" | b"utf-8" | b"utf8" | b"us-ascii" | b"ascii" | b"iso-8859-1" | b"latin1" | b"latin-1"
-    )
-}
-
 /// Maximum non-whitespace scan window for a single multipart `name*=` or
 /// escaped-quote candidate before failing closed.
 pub const MULTIPART_OVERRIDE_WINDOW: usize = 128;
@@ -908,25 +900,9 @@ enum MpState {
     MatchName(u8),
     AfterName {
         is_ext: bool,
+        seen_ws: bool,
     },
-    AfterEq {
-        is_ext: bool,
-    },
-    ExtPrefix {
-        quotes_seen: u8,
-        len: usize,
-        quoted: bool,
-        charset: [u8; 12],
-        charset_len: u8,
-        nested_name: u8,
-        nested_prev_ident: bool,
-        plain: FormOverrideScanner,
-    },
-    ExtValue {
-        scanner: FormOverrideScanner,
-        non_ws: usize,
-        quoted: bool,
-    },
+    AfterEq,
     Quoted {
         quote: u8,
         len: usize,
@@ -940,14 +916,15 @@ enum MpState {
     },
 }
 
-/// Single-pass, O(1)-memory carried-state scanner for multipart `name` / `name*`
+/// Single-pass, O(1)-memory carried-state scanner for multipart `name`
 /// `_method` / `.method` override parameters across arbitrary frame splits.
 ///
 /// Produces identical results regardless of how the request body is chunked,
-/// visits every input byte exactly once, kills non-matching candidates on the
-/// first mismatched byte so a following `name=` is never swallowed, and fails
-/// closed when an RFC 2231 `name*=` prefix/value or escaped quoted parameter
-/// exceeds `MULTIPART_OVERRIDE_WINDOW` non-whitespace bytes without resolving.
+/// visits every input byte once, kills non-matching candidates on the first
+/// mismatched byte so a following `name=` is never swallowed, and fails closed
+/// immediately on any RFC 2231 extended or continuation `name*=` / `name*<digit>`
+/// parameter (while leaving `filename*=` / `filename*0=` unaffected via the
+/// identifier-boundary check).
 #[derive(Clone, Debug)]
 pub struct MultipartOverrideScanner {
     state: MpState,
@@ -977,153 +954,6 @@ impl MultipartOverrideScanner {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn push_ext_prefix(
-        &mut self,
-        b: u8,
-        mut quotes_seen: u8,
-        mut len: usize,
-        quoted: bool,
-        mut charset: [u8; 12],
-        mut charset_len: u8,
-        mut nested_name: u8,
-        nested_prev_ident: bool,
-        mut plain: FormOverrideScanner,
-    ) -> bool {
-        // Track any nested `name[*]=` appearing inside the RFC 2231 prefix BEFORE
-        // checking unprefixed delimiters (such as `=`) so `name*=name=_method`
-        // can never swallow the second `name=`.
-        let nested_hit = match nested_name {
-            0 => {
-                if !nested_prev_ident && b.eq_ignore_ascii_case(&b'n') {
-                    nested_name = 1;
-                }
-                false
-            }
-            1 => {
-                nested_name = if b.eq_ignore_ascii_case(&b'a') { 2 } else { 0 };
-                false
-            }
-            2 => {
-                nested_name = if b.eq_ignore_ascii_case(&b'm') { 3 } else { 0 };
-                false
-            }
-            3 => {
-                nested_name = if b.eq_ignore_ascii_case(&b'e') { 4 } else { 0 };
-                false
-            }
-            _ => {
-                if b == b'=' {
-                    true
-                } else if b == b'*' || is_c_space(b) {
-                    false
-                } else {
-                    nested_name = if !nested_prev_ident && b.eq_ignore_ascii_case(&b'n') {
-                        1
-                    } else {
-                        0
-                    };
-                    false
-                }
-            }
-        };
-        if nested_hit {
-            self.state = MpState::Idle;
-            return true;
-        }
-        // Before the first `'`, this may be an unprefixed `name*=_method` /
-        // `name*="_method"` value or the start of `charset'lang'value`. On a
-        // delimiter, check `plain.finish()` immediately; only `;` (unquoted)
-        // and NUL end the prefix scan, while any other delimiter (space, tab,
-        // CR, LF, `/`, `=`, `"`, etc.) marks `plain` dead and stays in
-        // `ExtPrefix` so any subsequent `'` hits the charset allowlist and
-        // fails closed. After the first `'` (`quotes_seen == 1`), only the
-        // second `'`, a nested `name[*]=`, or the 128-byte cap ends the tag.
-        if quotes_seen == 0 {
-            if b == 0 || (!quoted && b == b';') {
-                let matched = plain.finish();
-                self.state = MpState::Idle;
-                return matched;
-            }
-            let delim_for_plain = if quoted {
-                b == b'"' || ((b == b'\r' || b == b'\n') && plain.started)
-            } else {
-                is_unquoted_multipart_delim(b)
-            };
-            if delim_for_plain {
-                if plain.finish() {
-                    self.state = MpState::Idle;
-                    return true;
-                }
-                plain.mismatch = true;
-            }
-        }
-        let next_prev_ident = is_mp_ident(b);
-
-        if b == b'\'' {
-            if quotes_seen == 0
-                && ((charset_len as usize) > charset.len()
-                    || !is_allowed_rfc2231_charset(&charset[..charset_len as usize]))
-            {
-                // Fail closed on any charset outside ASCII-compatible supersets
-                // (e.g. `cp037`, `utf-16`) where `_method` is encoded differently.
-                self.state = MpState::Idle;
-                return true;
-            }
-            quotes_seen += 1;
-            len += 1;
-            if quotes_seen == 2 {
-                self.state = MpState::ExtValue {
-                    scanner: FormOverrideScanner::new(),
-                    non_ws: 0,
-                    quoted,
-                };
-                return false;
-            }
-            if len >= MULTIPART_OVERRIDE_WINDOW {
-                self.state = MpState::Idle;
-                return true;
-            }
-            self.state = MpState::ExtPrefix {
-                quotes_seen,
-                len,
-                quoted,
-                charset,
-                charset_len,
-                nested_name,
-                nested_prev_ident: next_prev_ident,
-                plain,
-            };
-            false
-        } else {
-            if quotes_seen == 0 {
-                plain.push_key_byte(b);
-                if (charset_len as usize) < charset.len() {
-                    charset[charset_len as usize] = b.to_ascii_lowercase();
-                    charset_len += 1;
-                } else {
-                    charset_len = (charset.len() + 1) as u8;
-                }
-            }
-            len += 1;
-            if len >= MULTIPART_OVERRIDE_WINDOW {
-                self.state = MpState::Idle;
-                return true;
-            }
-            self.state = MpState::ExtPrefix {
-                quotes_seen,
-                len,
-                quoted,
-                charset,
-                charset_len,
-                nested_name,
-                nested_prev_ident: next_prev_ident,
-                plain,
-            };
-            false
-        }
-    }
-
     fn push_unquoted(&mut self, b: u8, mut len: usize) -> bool {
         if is_unquoted_multipart_delim(b) {
             let matched = len == 7;
@@ -1150,7 +980,10 @@ impl MultipartOverrideScanner {
                 let expected = b"name"[m as usize];
                 if b.eq_ignore_ascii_case(&expected) {
                     if m == 3 {
-                        self.state = MpState::AfterName { is_ext: false };
+                        self.state = MpState::AfterName {
+                            is_ext: false,
+                            seen_ws: false,
+                        };
                     } else {
                         self.state = MpState::MatchName(m + 1);
                     }
@@ -1159,55 +992,45 @@ impl MultipartOverrideScanner {
                 }
                 false
             }
-            MpState::AfterName { is_ext } => {
-                if !is_ext && b == b'*' {
-                    self.state = MpState::AfterName { is_ext: true };
+            MpState::AfterName { is_ext, seen_ws } => {
+                if !is_ext && !seen_ws && b == b'*' {
+                    self.state = MpState::AfterName {
+                        is_ext: true,
+                        seen_ws: false,
+                    };
                     false
                 } else if is_ext && b.is_ascii_digit() {
                     // Fail closed on RFC 2231 continuations (`name*0=`, `name*0*=`, `name*1=`).
                     self.state = MpState::Idle;
                     true
                 } else if is_c_space(b) {
-                    self.state = MpState::AfterName { is_ext };
+                    self.state = MpState::AfterName {
+                        is_ext,
+                        seen_ws: true,
+                    };
                     false
                 } else if b == b'=' {
-                    self.state = MpState::AfterEq { is_ext };
-                    false
+                    if is_ext {
+                        // Fail closed on any RFC 2231 extended `name*=` parameter:
+                        // legitimate API field names are plain ASCII (`filename*=`
+                        // is already excluded by the preceding-identifier check),
+                        // whereas backend parsers diverge wildly on `name*=` charsets,
+                        // quoting, NULs, and embedded delimiters.
+                        self.state = MpState::Idle;
+                        true
+                    } else {
+                        self.state = MpState::AfterEq;
+                        false
+                    }
                 } else {
                     self.enter_idle(b);
                     false
                 }
             }
-            MpState::AfterEq { is_ext } => {
+            MpState::AfterEq => {
                 if is_c_space(b) {
-                    self.state = MpState::AfterEq { is_ext };
+                    self.state = MpState::AfterEq;
                     false
-                } else if is_ext {
-                    if b == b'"' {
-                        self.state = MpState::ExtPrefix {
-                            quotes_seen: 0,
-                            len: 0,
-                            quoted: true,
-                            charset: [0; 12],
-                            charset_len: 0,
-                            nested_name: 0,
-                            nested_prev_ident: false,
-                            plain: FormOverrideScanner::new(),
-                        };
-                        false
-                    } else {
-                        self.push_ext_prefix(
-                            b,
-                            0,
-                            0,
-                            false,
-                            [0; 12],
-                            0,
-                            0,
-                            false,
-                            FormOverrideScanner::new(),
-                        )
-                    }
                 } else if b == b'"' || b == b'\'' {
                     self.state = MpState::Quoted {
                         quote: b,
@@ -1220,78 +1043,6 @@ impl MultipartOverrideScanner {
                     false
                 } else {
                     self.push_unquoted(b, 0)
-                }
-            }
-            MpState::ExtPrefix {
-                quotes_seen,
-                len,
-                quoted,
-                charset,
-                charset_len,
-                nested_name,
-                nested_prev_ident,
-                plain,
-            } => self.push_ext_prefix(
-                b,
-                quotes_seen,
-                len,
-                quoted,
-                charset,
-                charset_len,
-                nested_name,
-                nested_prev_ident,
-                plain,
-            ),
-            MpState::ExtValue {
-                mut scanner,
-                mut non_ws,
-                quoted,
-            } => {
-                if !scanner.started && (is_c_space(b) || b == b'+') {
-                    scanner.push_key_byte(b);
-                    self.state = MpState::ExtValue {
-                        scanner,
-                        non_ws,
-                        quoted,
-                    };
-                    false
-                } else if (quoted && (b == b'"' || b == b';' || b == b'\r' || b == b'\n'))
-                    || (!quoted && is_unquoted_multipart_delim(b))
-                {
-                    let matched = scanner.finish();
-                    self.state = MpState::Idle;
-                    matched
-                } else if quoted && matches!(b, b' ' | b'\t' | b'+' | 0x0b | 0x0c) {
-                    scanner.push_key_byte(b);
-                    self.state = MpState::ExtValue {
-                        scanner,
-                        non_ws,
-                        quoted,
-                    };
-                    false
-                } else {
-                    non_ws += 1;
-                    if non_ws > MULTIPART_OVERRIDE_WINDOW {
-                        self.state = MpState::Idle;
-                        true
-                    } else {
-                        scanner.push_key_byte(b);
-                        if scanner.nul_seen {
-                            let matched = scanner.finish();
-                            self.state = MpState::Idle;
-                            matched
-                        } else if scanner.mismatch {
-                            self.enter_idle(b);
-                            false
-                        } else {
-                            self.state = MpState::ExtValue {
-                                scanner,
-                                non_ws,
-                                quoted,
-                            };
-                            false
-                        }
-                    }
                 }
             }
             MpState::Quoted {
@@ -1408,7 +1159,8 @@ impl MultipartOverrideScanner {
     }
 
     /// Feeds `chunk` and returns `true` as soon as a `_method` / `.method`
-    /// multipart parameter (or fail-closed window exhaustion) is detected.
+    /// multipart parameter (or fail-closed RFC 2231 `name*=` / `name*<digit>`)
+    /// is detected.
     pub fn push(&mut self, chunk: &[u8]) -> bool {
         for &b in chunk {
             if self.push_byte(b) {
@@ -1422,12 +1174,6 @@ impl MultipartOverrideScanner {
     pub fn finish(&mut self) -> bool {
         let state = std::mem::replace(&mut self.state, MpState::Idle);
         match state {
-            MpState::ExtPrefix {
-                quotes_seen: 0,
-                mut plain,
-                ..
-            } => plain.finish(),
-            MpState::ExtValue { mut scanner, .. } => scanner.finish(),
             MpState::Quoted { len, .. } | MpState::Unquoted { len } => len == 7,
             _ => false,
         }
@@ -2812,23 +2558,48 @@ mod tests {
                 true,
             ),
             (
+                "continuation after dead quoted prefix",
+                b"x-name*=\"x\"; name*0=\"_method\"".to_vec(),
+                true,
+            ),
+            (
+                "extended continuation after dead quoted prefix",
+                b"x-name*=\"x\"; name*0*=utf-8''_met; name*1=hod".to_vec(),
+                true,
+            ),
+            (
+                "continuation inside quoted prefix with single quote",
+                b"x-name*=\"utf-8'\"; name*0=\"_method\"; y=\"'\"".to_vec(),
+                true,
+            ),
+            (
+                "unquoted semicolon after odd quote before charset",
+                b"name*=utf-8\";''_method".to_vec(),
+                true,
+            ),
+            (
+                "nul inside charset prefix",
+                b"name*=x\0''_method".to_vec(),
+                true,
+            ),
+            (
+                "quoted nul inside charset prefix",
+                b"name*=\"x\0''_method\"".to_vec(),
+                true,
+            ),
+            (
                 "methodology not false positive",
                 b"; name=\"_methodology\"".to_vec(),
                 false,
             ),
             (
-                "benign name*= with =",
-                b"; name*=utf-8''foo=bar; next=1".to_vec(),
+                "source code multiplication expression not false positive",
+                b"let x = name * 2;\n".to_vec(),
                 false,
             ),
             (
                 "benign filename*= long lang",
                 format!("; name=\"upload\"; filename*=UTF-8'{lang200}'report.pdf").into_bytes(),
-                false,
-            ),
-            (
-                "benign binary after name*=",
-                b"name*=\xff\x00\xfe\x01".repeat(64),
                 false,
             ),
         ];
@@ -2890,7 +2661,7 @@ mod tests {
         // Bounded O(1) stack state (no heap allocations) and exact results on
         // 256 KiB adversarial inputs.
         assert!(
-            std::mem::size_of::<MultipartOverrideScanner>() <= 128,
+            std::mem::size_of::<MultipartOverrideScanner>() <= 48,
             "MultipartOverrideScanner must stay compact O(1) state, got {} bytes",
             std::mem::size_of::<MultipartOverrideScanner>()
         );
@@ -2901,13 +2672,8 @@ mod tests {
                 false,
             ),
             (
-                "repeated name*=utf-8''x;",
-                b"name*=utf-8''x;".repeat((256 * 1024) / 15),
-                false,
-            ),
-            (
-                "repeated name*=''=",
-                b"name*=''=".repeat((256 * 1024) / 9),
+                "repeated filename*=utf-8''x;",
+                b"filename*=utf-8''x;".repeat((256 * 1024) / 19),
                 false,
             ),
             (
