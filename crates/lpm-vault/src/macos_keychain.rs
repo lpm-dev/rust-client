@@ -1081,6 +1081,121 @@ pub(crate) fn read_bytes(service: &str, account: &str) -> Result<Option<Vec<u8>>
     SecurityFrameworkBackend::read(service, account).map_err(|error| error.to_string())
 }
 
+/// Read an open (no-ACL) Keychain item strictly non-interactively: never
+/// triggers Touch ID or allocates an operation prompt. On a locked Keychain or
+/// unexpected ACL (`errSecInteractionNotAllowed`), fails closed immediately.
+pub(crate) fn read_open_bytes_non_interactive(
+    service: &str,
+    account: &str,
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
+    let mut pairs = SecurityFrameworkBackend::identity_pairs(service, account);
+    pairs.push((
+        unsafe { CFString::wrap_under_get_rule(kSecUseAuthenticationContext) },
+        non_interactive_context(),
+    ));
+    pairs.push((
+        unsafe { CFString::wrap_under_get_rule(kSecReturnData) },
+        CFBoolean::from(true).into_CFType(),
+    ));
+    let query = CFDictionary::from_CFType_pairs(&pairs);
+    let mut result: CFTypeRef = std::ptr::null();
+    let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
+    if status == ERR_SEC_ITEM_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != 0 {
+        return Err(SecurityFrameworkBackend::map_status("read", status).to_string());
+    }
+    if result.is_null() {
+        return Err(KeychainStorageError::VerificationFailed.to_string());
+    }
+    let value = unsafe { CFType::wrap_under_create_rule(result) };
+    let data = value
+        .downcast_into::<CFData>()
+        .ok_or_else(|| KeychainStorageError::VerificationFailed.to_string())?;
+    Ok(Some(zeroize::Zeroizing::new(data.bytes().to_vec())))
+}
+
+/// Add an open (no-ACL) Keychain item only if absent, strictly
+/// non-interactively. Returns `Ok(true)` if added and verified, or `Ok(false)`
+/// if another writer created it first (`errSecDuplicateItem`).
+pub(crate) fn add_open_bytes_non_interactive(
+    service: &str,
+    account: &str,
+    value: &[u8],
+) -> Result<bool, String> {
+    match SecurityFrameworkBackend::add(service, account, value) {
+        Ok(()) => match read_open_bytes_non_interactive(service, account)? {
+            Some(stored) if stored.as_slice() == value => Ok(true),
+            _ => Err(KeychainStorageError::VerificationFailed.to_string()),
+        },
+        Err(KeychainStorageError::DuplicateItem) => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Write or replace an open (no-ACL) Keychain item strictly non-interactively,
+/// never triggering Touch ID.
+#[cfg(test)]
+pub(crate) fn write_open_bytes_non_interactive(
+    service: &str,
+    account: &str,
+    value: &[u8],
+    update_first: bool,
+) -> Result<(), String> {
+    let update = |value: &[u8]| {
+        let attributes = CFDictionary::from_CFType_pairs(
+            &SecurityFrameworkBackend::attribute_pairs(Some(value)),
+        );
+        SecurityFrameworkBackend::update_through(
+            service,
+            account,
+            &attributes,
+            non_interactive_context(),
+            "write",
+        )
+    };
+    let write_res = if update_first {
+        match update(value) {
+            Ok(()) => Ok(()),
+            Err(KeychainStorageError::Security {
+                code: ERR_SEC_ITEM_NOT_FOUND,
+                ..
+            }) => match SecurityFrameworkBackend::add(service, account, value) {
+                Ok(()) => Ok(()),
+                Err(KeychainStorageError::DuplicateItem) => update(value),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        }
+    } else {
+        match SecurityFrameworkBackend::add(service, account, value) {
+            Ok(()) => Ok(()),
+            Err(KeychainStorageError::DuplicateItem) => update(value),
+            Err(error) => Err(error),
+        }
+    };
+    write_res.map_err(|error| error.to_string())?;
+    match read_open_bytes_non_interactive(service, account)? {
+        Some(stored) if stored.as_slice() == value => Ok(()),
+        _ => Err(KeychainStorageError::VerificationFailed.to_string()),
+    }
+}
+
+/// Delete an open (no-ACL) Keychain item strictly non-interactively.
+pub(crate) fn delete_open_non_interactive(service: &str, account: &str) -> Result<(), String> {
+    let mut pairs = SecurityFrameworkBackend::identity_pairs(service, account);
+    pairs.push((
+        unsafe { CFString::wrap_under_get_rule(kSecUseAuthenticationContext) },
+        non_interactive_context(),
+    ));
+    let query = CFDictionary::from_CFType_pairs(&pairs);
+    match unsafe { SecItemDelete(query.as_concrete_TypeRef()) } {
+        0 | ERR_SEC_ITEM_NOT_FOUND => Ok(()),
+        status => Err(SecurityFrameworkBackend::map_status("delete", status).to_string()),
+    }
+}
+
 pub(crate) fn read_bytes_with_access(
     service: &str,
     account: &str,

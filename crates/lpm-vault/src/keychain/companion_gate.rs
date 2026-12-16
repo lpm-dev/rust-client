@@ -45,6 +45,28 @@ impl<S: ProjectStorage> CompanionBackend for KeychainCompanion<'_, S> {
         ))
     }
 
+    /// Never read `protection` with less approval than the values demand.
+    fn read_protection_beside_values(
+        &mut self,
+        vault_id: &str,
+    ) -> Result<Option<crate::companion::Checked>, String> {
+        use crate::companion::Checked;
+        let Some(protected) = values_demand_approval(self.0, vault_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            read_record_following_values(
+                self.0,
+                vault_id,
+                crate::companion::protection::PROTECTION_KIND,
+                "secret protection record",
+                CONTRADICTORY_PROTECTION,
+                protected,
+            )?
+            .map_or(Checked::Absent, Checked::Present),
+        ))
+    }
+
     fn inventory(&mut self, vault_id: &str) -> Result<Vec<CompanionAccount>, String> {
         let encoded = lpm_env_companion::account::encode_vault_id(vault_id);
         Ok(self
@@ -152,6 +174,11 @@ pub(super) const APPROVAL_UNCONFIRMED: &str = "the macOS Keychain is unavailable
 /// attributes contradict each other.
 pub(super) const CONTRADICTORY_RECORD: &str =
     "the personal overrides' approval attributes contradict each other";
+
+/// Why the protection record damages a project's access, when its approval
+/// attributes contradict each other.
+pub(super) const CONTRADICTORY_PROTECTION: &str =
+    "the secret protection record's approval attributes contradict each other";
 
 pub(super) fn contradictory_record() -> String {
     damaged(Damage::Access(CONTRADICTORY_RECORD.to_owned()))
@@ -273,16 +300,36 @@ pub(super) fn read_overrides_record(
     vault_id: &str,
     protected_values: bool,
 ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
-    let overrides_account = record_account(OVERRIDES_KIND, vault_id, None);
+    read_record_following_values(
+        storage,
+        vault_id,
+        OVERRIDES_KIND,
+        "personal overrides",
+        CONTRADICTORY_RECORD,
+        protected_values,
+    )
+}
+
+fn read_record_following_values(
+    storage: &mut impl ProjectStorage,
+    vault_id: &str,
+    kind: &str,
+    label: &str,
+    contradictory: &'static str,
+    protected_values: bool,
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
+    let account = record_account(kind, vault_id, None);
     let mut claimed = None;
     if protected_values {
-        match storage.claimed_access(&overrides_account)? {
+        match storage.claimed_access(&account)? {
             None => return Ok(None),
-            Some(ClaimedAccess::Contradictory) => return Err(contradictory_record()),
+            Some(ClaimedAccess::Contradictory) => {
+                return Err(damaged(Damage::Access(contradictory.to_owned())));
+            }
             Some(claim) => {
                 // A record just strengthened claims approval, so a read that
                 // finds it claiming none was weakened in between.
-                let strengthened = match_values_approval(storage, vault_id, &overrides_account)?;
+                let strengthened = match_values_approval(storage, vault_id, &account)?;
                 claimed = Some(if strengthened {
                     ClaimedAccess::RequireApproval
                 } else {
@@ -291,15 +338,16 @@ pub(super) fn read_overrides_record(
             }
         }
     }
-    match storage.read_with_access(&overrides_account)? {
+    match storage.read_with_access(&account)? {
         None => Ok(None),
         Some((bytes, access)) => {
             let bytes = zeroize::Zeroizing::new(bytes);
             match access {
-                ClaimedAccess::Contradictory => Err(contradictory_record()),
+                ClaimedAccess::Contradictory => {
+                    Err(damaged(Damage::Access(contradictory.to_owned())))
+                }
                 ClaimedAccess::Automatic if claimed == Some(ClaimedAccess::RequireApproval) => Err(
-                    "the personal overrides' approval changed while they were read; try again"
-                        .to_owned(),
+                    format!("the {label}'s approval changed while it was read; try again"),
                 ),
                 ClaimedAccess::Automatic | ClaimedAccess::RequireApproval => Ok(Some(bytes)),
             }

@@ -16,7 +16,8 @@ use lpm_env_companion::lifecycle::{Mutation, needs_resume};
 use lpm_env_companion::marker::MAX_RECORD_BYTES;
 use lpm_env_companion::overrides::change::{
     ChangePlan, Edit, EditError, Effect, EnvironmentMove, Inventory, InventoryNeed, PlanError,
-    check_edit, check_set, check_writable, plan_change, plan_without_values,
+    check_edit, check_purge_names, check_purge_token, check_set, check_writable, plan_change,
+    plan_without_values,
 };
 use lpm_env_companion::overrides::evaluate_all;
 use serde::{Deserialize, Serialize};
@@ -202,6 +203,12 @@ enum EditRequest<'b> {
         renamed: Bounded<Object<RenameRequest>, MAX_EDITS, true>,
         removed: Bounded<String, MAX_EDITS, true>,
     },
+    Purge {
+        environments: Vec<String>,
+        keys: Vec<String>,
+        values: Vec<(usize, &'b str)>,
+        tokens: Vec<(usize, &'b str)>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -233,6 +240,14 @@ struct DecodedEdit {
     renamed: Option<Bounded<Object<RenameRequest>, MAX_EDITS, true>>,
     #[serde(default, deserialize_with = "present")]
     removed: Option<Bounded<String, MAX_EDITS, true>>,
+    #[serde(default, deserialize_with = "present")]
+    environments: Option<Bounded<String, MAX_EDITS, true>>,
+    #[serde(default, deserialize_with = "present")]
+    keys: Option<Bounded<String, MAX_EDITS, true>>,
+    #[serde(default, deserialize_with = "present")]
+    values: Option<Bounded<usize, MAX_EDITS, true>>,
+    #[serde(default, deserialize_with = "present")]
+    tokens: Option<Bounded<usize, MAX_EDITS, true>>,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -248,6 +263,7 @@ enum Action {
     EnvironmentDuplicated,
     EnvironmentCreated,
     EnvironmentsChanged,
+    Purge,
 }
 
 /// The text of each blob a set names, read once however many sets name it.
@@ -288,7 +304,42 @@ impl DecodedEdit {
             to,
             renamed,
             removed,
+            environments,
+            keys,
+            values,
+            tokens,
         } = self;
+        if matches!(action, Action::Purge) {
+            if environment.is_some()
+                || key.is_some()
+                || value.is_some()
+                || from.is_some()
+                || to.is_some()
+                || renamed.is_some()
+                || removed.is_some()
+            {
+                return None;
+            }
+            let value_indices = values.map_or_else(Vec::new, |v| v.0);
+            let mut decoded_values = Vec::with_capacity(value_indices.len());
+            for index in value_indices {
+                decoded_values.push((index, texts.text(index)?));
+            }
+            let token_indices = tokens.map_or_else(Vec::new, |t| t.0);
+            let mut decoded_tokens = Vec::with_capacity(token_indices.len());
+            for index in token_indices {
+                decoded_tokens.push((index, texts.text(index)?));
+            }
+            return Some(EditRequest::Purge {
+                environments: environments.map_or_else(Vec::new, |e| e.0),
+                keys: keys.map_or_else(Vec::new, |k| k.0),
+                values: decoded_values,
+                tokens: decoded_tokens,
+            });
+        }
+        if environments.is_some() || keys.is_some() || values.is_some() || tokens.is_some() {
+            return None;
+        }
         Some(
             match (action, environment, key, value, from, to, renamed, removed) {
                 (
@@ -565,8 +616,64 @@ fn edits(
                     .collect(),
                 removed: removed.0,
             },
+            EditRequest::Purge {
+                environments,
+                keys,
+                values,
+                tokens,
+            } => {
+                // Validate environment, key names, and purge token lengths in O(1)
+                // before copying secret blobs or enforcing the batch byte cap,
+                // preserving the documented refusal order even when `hasValues` is false.
+                check_purge_names(&environments, &keys).map_err(refused(index))?;
+                for &(_, token) in &tokens {
+                    check_purge_token(token).map_err(refused(index))?;
+                }
+                let mut copied_values = Vec::new();
+                if has_values && !values.is_empty() {
+                    let mut seen_blobs = std::collections::HashSet::with_capacity(values.len());
+                    copied_values.reserve(values.len());
+                    for (blob_index, value) in values {
+                        if !seen_blobs.insert(blob_index)
+                            || value.is_empty()
+                            || value.len() > MAX_RECORD_BYTES
+                        {
+                            continue;
+                        }
+                        copied = copied.saturating_add(value.len());
+                        if copied > MAX_BATCH_VALUE_BYTES {
+                            return Err(EditsFailure::ValuesTooLarge { index });
+                        }
+                        copied_values.push(Zeroizing::new(value.to_owned()));
+                    }
+                }
+                let mut copied_tokens = Vec::new();
+                if has_values && !tokens.is_empty() {
+                    let mut seen_blobs = std::collections::HashSet::with_capacity(tokens.len());
+                    copied_tokens.reserve(tokens.len());
+                    for (blob_index, token) in tokens {
+                        if !seen_blobs.insert(blob_index)
+                            || token.is_empty()
+                            || token.len() > MAX_RECORD_BYTES
+                        {
+                            continue;
+                        }
+                        copied = copied.saturating_add(token.len());
+                        if copied > MAX_BATCH_VALUE_BYTES {
+                            return Err(EditsFailure::ValuesTooLarge { index });
+                        }
+                        copied_tokens.push(Zeroizing::new(token.to_owned()));
+                    }
+                }
+                Edit::Purge {
+                    environments,
+                    keys,
+                    values: copied_values,
+                    tokens: copied_tokens,
+                }
+            }
         };
-        if !matches!(edit, Edit::Set { .. }) {
+        if !matches!(edit, Edit::Set { .. } | Edit::Purge { .. }) {
             check_edit(&edit).map_err(refused(index))?;
         }
         edits.push(edit);
@@ -590,7 +697,7 @@ fn refusal_details(error: &PlanError) -> serde_json::Map<String, Value> {
                 EditError::DeniedName(key) | EditError::NulValue(key) => {
                     details.insert("key".to_owned(), json!(key));
                 }
-                EditError::InvalidKey => {}
+                EditError::InvalidKey | EditError::TokenTooShort => {}
             }
         }
         PlanError::TooLarge(bytes) => {
@@ -648,6 +755,15 @@ enum EffectOutput<'a> {
         moved: Vec<MoveOutput<'a>>,
         removed: Vec<RemovedOutput<'a>>,
     },
+    #[serde(rename_all = "camelCase")]
+    Purged { removed: Vec<PurgedKeyOutput<'a>> },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PurgedKeyOutput<'a> {
+    environment: &'a str,
+    key: &'a str,
 }
 
 #[derive(Serialize)]
@@ -745,6 +861,12 @@ impl<'a> From<&'a Effect> for EffectOutput<'a> {
                     })
                     .collect(),
             },
+            Effect::Purged { removed } => Self::Purged {
+                removed: removed
+                    .iter()
+                    .map(|(environment, key)| PurgedKeyOutput { environment, key })
+                    .collect(),
+            },
         }
     }
 }
@@ -812,7 +934,7 @@ pub unsafe extern "C" fn lpm_env_overrides_plan(input: *const u8, length: usize)
                         return refused_with(
                             "overrides.too_large",
                             Some(format!(
-                                "the values one batch sets total more than {} MiB",
+                                "the values in one batch total more than {} MiB",
                                 MAX_BATCH_VALUE_BYTES / (1024 * 1024)
                             )),
                             details,

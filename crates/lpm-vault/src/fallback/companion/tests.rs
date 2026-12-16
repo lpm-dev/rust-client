@@ -1481,3 +1481,192 @@ fn a_damaged_record_refuses_override_changes_in_the_file_store() {
         );
     });
 }
+
+#[test]
+fn file_store_repair_never_discards_protection_record_on_unreadable_or_invalid_marker() {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        seed_values();
+        let prot_bytes = crate::companion::protection::ProtectionRecord::empty(VAULT)
+            .encode()
+            .expect("encode protection");
+        with_vault_transaction(|directory| {
+            commit_unchecked(
+                directory,
+                VAULT,
+                vec![
+                    write(marker_account(), b"{corrupt marker".to_vec()),
+                    write(record("protection", None), prot_bytes.clone()),
+                ],
+            )
+        })
+        .expect("seed invalid marker beside protection record");
+        crate::companion::forget(VAULT);
+
+        let reviewed = review();
+        assert!(!reviewed.problems.is_empty());
+        assert!(
+            reviewed.repairs().is_empty(),
+            "CLI repair must offer no discard when protection record is present: {reviewed:?}"
+        );
+
+        // Even an unreadable (corrupted ciphertext) marker beside a protection record
+        // must map to no CLI repair, never DiscardProject.
+        let marker_file = vaults_path(home)
+            .join(companion_folder_name(VAULT))
+            .join(entry_name(&marker_account()));
+        std::fs::write(
+            &marker_file,
+            vec![0_u8; MAX_SEALED_ENTRY_BYTES as usize + 1],
+        )
+        .expect("corrupt marker past cap");
+        crate::companion::forget(VAULT);
+
+        let reviewed_unreadable = review();
+        assert!(!reviewed_unreadable.problems.is_empty());
+        assert!(
+            reviewed_unreadable.repairs().is_empty(),
+            "file store must not discard protection when marker is unreadable: {reviewed_unreadable:?}"
+        );
+
+        // Defense in depth: forcing a DiscardProject through run_repairs is refused
+        // and leaves the protection record intact.
+        let forced = CompanionReview::discard(VAULT, "forced".to_owned());
+        let err = with_vault_transaction(|directory| {
+            let mut companion = FileCompanion::open(directory)?;
+            crate::companion::repair::run_repairs(&mut companion, VAULT, &forced)
+        })
+        .expect_err("run_repairs must refuse DiscardProject when protection is present");
+        assert!(err.contains("LPM Vault"), "{err}");
+
+        let still_there = with_vault_transaction(|directory| {
+            let mut companion = FileCompanion::open(directory)?;
+            companion.read(&record("protection", None))
+        })
+        .expect("read protection");
+        assert_eq!(still_there, Some(prot_bytes));
+    });
+}
+
+#[test]
+fn file_store_repair_never_discards_marker_only_protected_project_with_strays_or_stuck_journal() {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        seed_values();
+        let mut protected_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+        protected_marker.features.insert(
+            crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+            crate::companion::protection::protected_feature_entry(),
+        );
+        let marker_bytes = protected_marker.encode().expect("encode protected marker");
+        with_vault_transaction(|directory| {
+            commit_unchecked(
+                directory,
+                VAULT,
+                vec![write(marker_account(), marker_bytes.clone())],
+            )
+        })
+        .expect("seed protected marker without protection record");
+        crate::companion::forget(VAULT);
+
+        // (a) Active protected marker with missing record.protection + stray file -> no discard!
+        let stray = vaults_path(home)
+            .join(companion_folder_name(VAULT))
+            .join(".DS_Store");
+        std::fs::write(&stray, b"stray").expect("write stray");
+        let reviewed_stray = review();
+        assert!(!reviewed_stray.problems.is_empty());
+        assert!(
+            reviewed_stray.repairs().is_empty(),
+            "stray file beside marker-only protected project must not offer DiscardProject: {reviewed_stray:?}"
+        );
+        std::fs::remove_file(&stray).expect("remove stray");
+
+        // (b) Corrupt stuck .journal beside marker-only protected project -> no discard!
+        let stuck_journal = journal_path(home, VAULT);
+        std::fs::write(&stuck_journal, b"{not valid journal").expect("corrupt journal");
+        set_owner_only(&stuck_journal);
+        crate::companion::forget(VAULT);
+        let reviewed_stuck = review();
+        assert!(!reviewed_stuck.problems.is_empty());
+        assert!(
+            reviewed_stuck.repairs().is_empty(),
+            "stuck journal beside marker-only protected project must not offer DiscardProject: {reviewed_stuck:?}"
+        );
+
+        // Defense in depth: discard_project itself refuses when the marker declares protected.
+        let err = with_vault_transaction(|directory| {
+            let mut companion = FileCompanion::open(directory)?;
+            companion.discard_project(VAULT)
+        })
+        .expect_err("discard_project must refuse protected marker");
+        assert!(err.contains("LPM Vault"), "{err}");
+
+        std::fs::remove_file(journal_path(home, VAULT)).expect("remove corrupt journal");
+        let still_there = with_vault_transaction(|directory| {
+            let mut companion = FileCompanion::open(directory)?;
+            companion.read(&marker_account())
+        })
+        .expect("read marker");
+        assert_eq!(still_there, Some(marker_bytes));
+    });
+}
+
+#[test]
+fn file_store_review_reports_corrupted_protection_ciphertext_as_unrepairable_damage() {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        seed_values();
+        let mut protected_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+        protected_marker.features.insert(
+            crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+            crate::companion::protection::protected_feature_entry(),
+        );
+        let marker_bytes = protected_marker.encode().expect("encode marker");
+        let prot_bytes = crate::companion::protection::ProtectionRecord::empty(VAULT)
+            .encode()
+            .expect("encode protection");
+        with_vault_transaction(|directory| {
+            commit_unchecked(
+                directory,
+                VAULT,
+                vec![
+                    write(marker_account(), marker_bytes),
+                    write(record("protection", None), prot_bytes),
+                ],
+            )
+        })
+        .expect("seed protected project");
+
+        // Corrupt the sealed protection file ciphertext.
+        let prot_file = vaults_path(home)
+            .join(companion_folder_name(VAULT))
+            .join(entry_name(&record("protection", None)));
+        let mut sealed = std::fs::read(&prot_file).expect("read sealed protection");
+        let last = sealed.len() - 1;
+        sealed[last] ^= 0xff;
+        std::fs::write(&prot_file, sealed).expect("write corrupted protection");
+        crate::companion::forget(VAULT);
+
+        let reviewed = review();
+        assert_eq!(reviewed.problems.len(), 1);
+        assert!(reviewed.problems[0].repair.is_none());
+        assert!(reviewed.repairs().is_empty());
+
+        // Without values, `read_protection_beside_values` skips reading the orphaned record.
+        let values_file = vaults_path(home).join(crate::fallback::vault_file_name(VAULT));
+        std::fs::remove_file(&values_file).expect("remove values file");
+        let beside = with_vault_transaction(|directory| {
+            let mut companion = FileCompanion::open(directory)?;
+            companion.read_protection_beside_values(VAULT)
+        })
+        .expect("read beside absent values");
+        assert!(beside.is_none());
+    });
+}

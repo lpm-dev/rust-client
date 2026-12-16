@@ -527,7 +527,7 @@ impl EnvSchema {
                 .any(|prefix| name.starts_with(prefix))
     }
 
-    pub(crate) fn has_framework_client_prefix(name: &str) -> bool {
+    pub fn has_framework_client_prefix(name: &str) -> bool {
         name.get(..10)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("REACT_APP_"))
             || [

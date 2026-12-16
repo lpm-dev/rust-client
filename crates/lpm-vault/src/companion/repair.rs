@@ -4,7 +4,11 @@
 //! repair runs only against the state the person reviewed.
 
 use super::account::CompanionAccount;
-use super::assessment::{Observed, Repair, assess_gate, gate_of, reads_overrides_record};
+use super::assessment::{
+    Observed, Repair, assess_gate, gate_of, raw_marker_mentions_protected, reads_overrides_record,
+    reads_protection_record,
+};
+use super::graph::PROTECTED;
 use super::lifecycle::{FoundMarker, execute, plan_discard};
 use super::marker::Marker;
 use super::overrides::OVERRIDES_KIND;
@@ -80,6 +84,20 @@ impl CompanionReview {
         }
     }
 
+    /// A review of one problem that the CLI refuses to repair (Vault-only),
+    /// such as damaged protection records or an unreadable marker beside a
+    /// `protection` or `brokered` record.
+    pub(crate) fn unrepairable(vault_id: &str, description: String) -> Self {
+        Self {
+            vault_id: vault_id.to_owned(),
+            problems: vec![CompanionProblem {
+                description,
+                repair: None,
+            }],
+            repairs: Vec::new(),
+        }
+    }
+
     /// The distinct repairs to run, a project-wide discard alone when one
     /// is needed, since it removes everything the others would.
     pub fn repairs(&self) -> &[CompanionRepair] {
@@ -101,30 +119,49 @@ fn marker_account(vault_id: &str) -> CompanionAccount {
     }
 }
 
+pub(crate) fn inventory_has_protection(inventory: &[CompanionAccount]) -> bool {
+    inventory.iter().any(|account| {
+        account
+            .kind()
+            .is_some_and(|kind| PROTECTED.kinds.contains(&kind))
+    })
+}
+
 /// Review `vault_id`'s companion data as the engine judges it, after its
 /// interrupted steps were finished. `access` is why the store found the
 /// project's access damaged, if it did, and `opened` what opening the
 /// project found in this lock scope: its gate, or why its interrupted step
 /// can never be finished. Records aren't read with damaged access or such a
 /// step, since the approval that protects them can't be told, or what they
-/// hold can't be trusted. Otherwise the overrides record is read only where
-/// the listing shows it and the engine judges what it holds, and only beside
-/// values.
+/// hold can't be trusted. Otherwise the overrides and protection records (both
+/// following values) are read only where the listing shows each record and the
+/// engine judges what it holds, and only beside values.
 pub(crate) fn review(
     backend: &mut impl CompanionBackend,
     vault_id: &str,
     access: Option<&str>,
     opened: Opened,
 ) -> Result<CompanionReview, String> {
-    let (gate, unfinished) = match opened {
-        Opened::Gate(gate) => (gate, None),
-        Opened::Unfinished(reason) => (
-            gate_of(
-                vault_id,
-                backend.read(&marker_account(vault_id))?.as_deref(),
-            ),
-            Some(reason),
-        ),
+    let (gate, raw_marker, unfinished) = match opened {
+        Opened::Gate(gate) => {
+            let raw_marker = if matches!(gate, super::gate::ProjectGate::Damaged(_)) {
+                match backend.read_checked(&marker_account(vault_id))? {
+                    Checked::Present(bytes) => Some(bytes),
+                    Checked::Absent | Checked::Unreadable(_) => None,
+                }
+            } else {
+                None
+            };
+            (gate, raw_marker, None)
+        }
+        Opened::Unfinished(reason) => {
+            let raw_marker = match backend.read_checked(&marker_account(vault_id))? {
+                Checked::Present(bytes) => Some(bytes),
+                Checked::Absent | Checked::Unreadable(_) => None,
+            };
+            let gate = gate_of(vault_id, raw_marker.as_deref().map(Vec::as_slice));
+            (gate, raw_marker, Some(reason))
+        }
     };
     let unfinished = unfinished.as_deref();
     let inventory = backend.inventory(vault_id)?;
@@ -147,6 +184,23 @@ pub(crate) fn review(
     } else {
         None
     };
+    let protection_is_judged =
+        reads_protection_record(vault_id, &gate, Some(&inventory), access, unfinished);
+    let mut unreadable_protection = None;
+    let protection = if protection_is_judged {
+        backend
+            .read_protection_beside_values(vault_id)?
+            .map(|checked| match checked {
+                Checked::Present(bytes) => Some(bytes),
+                Checked::Absent => None,
+                Checked::Unreadable(reason) => {
+                    unreadable_protection = Some(reason);
+                    Some(zeroize::Zeroizing::new(Vec::new()))
+                }
+            })
+    } else {
+        None
+    };
     let history = match (unfinished, gate.marker()) {
         (None, Some(parsed)) => history_damage(backend, vault_id, parsed)?,
         _ => Vec::new(),
@@ -155,9 +209,12 @@ pub(crate) fn review(
         vault_id,
         gate,
         Observed {
-            marker: None,
+            marker: raw_marker.as_deref().map(Vec::as_slice),
             inventory: Some(&inventory),
             overrides: overrides
+                .as_ref()
+                .map(|record| record.as_deref().map(Vec::as_slice)),
+            protection: protection
                 .as_ref()
                 .map(|record| record.as_deref().map(Vec::as_slice)),
             access,
@@ -165,15 +222,30 @@ pub(crate) fn review(
             history: &history,
         },
     );
-    let described = |damage: &super::gate::Damage| match (damage, &unreadable_overrides) {
-        (super::gate::Damage::InvalidRecord { kind, .. }, Some(reason))
-            if kind == OVERRIDES_KIND =>
-        {
-            super::gate::Damage::InvalidRecord {
-                kind: kind.clone(),
-                reason: format!("it can't be read: {reason}"),
+    let described = |damage: &super::gate::Damage| match damage {
+        super::gate::Damage::InvalidRecord { kind, .. } if kind == OVERRIDES_KIND => {
+            if let Some(reason) = &unreadable_overrides {
+                super::gate::Damage::InvalidRecord {
+                    kind: kind.clone(),
+                    reason: format!("it can't be read: {reason}"),
+                }
+                .to_string()
+            } else {
+                damage.to_string()
             }
-            .to_string()
+        }
+        super::gate::Damage::InvalidRecord { kind, .. }
+            if kind == super::protection::PROTECTION_KIND =>
+        {
+            if let Some(reason) = &unreadable_protection {
+                super::gate::Damage::InvalidRecord {
+                    kind: kind.clone(),
+                    reason: format!("it can't be read: {reason}"),
+                }
+                .to_string()
+            } else {
+                damage.to_string()
+            }
         }
         _ => damage.to_string(),
     };
@@ -279,16 +351,52 @@ pub(crate) fn run_repairs(
 ) -> Result<Vec<CompanionRepair>, String> {
     let repairs = reviewed.repairs().to_vec();
     for repair in &repairs {
-        let marker = backend
-            .read(&marker_account(vault_id))?
-            .map(|bytes| Marker::parse(vault_id, &bytes));
         let inventory = backend.inventory(vault_id)?;
+        let has_protected_inventory = inventory_has_protection(&inventory);
+        if matches!(repair, CompanionRepair::DiscardProject) && has_protected_inventory {
+            return Err(
+                "refusing to discard secret protection data from the CLI; repair it in LPM Vault"
+                    .to_owned(),
+            );
+        }
+        if matches!(repair, CompanionRepair::RemoveFeature(feature) if feature == PROTECTED.name) {
+            return Err(
+                "refusing to remove secret protection from the CLI; repair it in LPM Vault"
+                    .to_owned(),
+            );
+        }
+        let raw_marker = match backend.read_checked(&marker_account(vault_id))? {
+            Checked::Present(bytes) => Some(Ok(bytes)),
+            Checked::Absent => None,
+            Checked::Unreadable(_) => Some(Err(())),
+        };
+        let marker = raw_marker.as_ref().map(|entry| match entry {
+            Ok(bytes) => Marker::parse(vault_id, bytes).map_err(|_| ()),
+            Err(()) => Err(()),
+        });
+        let has_protected_marker = match (&raw_marker, &marker) {
+            (_, Some(Ok(parsed))) => {
+                parsed.feature(PROTECTED.name).is_some()
+                    || parsed
+                        .restore
+                        .as_ref()
+                        .is_some_and(|r| r.features.contains_key(PROTECTED.name))
+            }
+            (Some(Ok(bytes)), Some(Err(()))) => raw_marker_mentions_protected(bytes),
+            _ => false,
+        };
         let valid = || match &marker {
             Some(Ok(marker)) => Ok(marker),
             _ => Err(CHANGED_SINCE_REVIEW.to_owned()),
         };
         let plan = match repair {
             CompanionRepair::DiscardProject => {
+                if has_protected_marker {
+                    return Err(
+                        "refusing to discard secret protection data from the CLI; repair it in LPM Vault"
+                            .to_owned(),
+                    );
+                }
                 let found = match &marker {
                     None => FoundMarker::Absent,
                     Some(Err(_)) => FoundMarker::Invalid,

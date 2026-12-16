@@ -260,6 +260,31 @@ pub fn change(project_dir: &Path, edits: &[Edit]) -> Result<Change, String> {
     })
 }
 
+/// Purge personal overrides matching any key in `keys`, any non-empty set
+/// value in `values`, or any secret token (`>= 4` bytes, raw or percent-decoded)
+/// in `tokens`, scoped to `environments` (or every environment when empty).
+pub fn purge(
+    project_dir: &Path,
+    environments: &[&str],
+    keys: &[&str],
+    values: &[&str],
+    tokens: &[&str],
+) -> Result<Change, String> {
+    let edit = Edit::Purge {
+        environments: environments.iter().map(|s| (*s).to_owned()).collect(),
+        keys: keys.iter().map(|s| (*s).to_owned()).collect(),
+        values: values
+            .iter()
+            .map(|s| zeroize::Zeroizing::new((*s).to_owned()))
+            .collect(),
+        tokens: tokens
+            .iter()
+            .map(|s| zeroize::Zeroizing::new((*s).to_owned()))
+            .collect(),
+    };
+    change(project_dir, &[edit])
+}
+
 /// Refuse what `edits` are refused for whatever project they change: an
 /// invalid environment or name, or a name LPM never passes to a process.
 /// Nothing is read.
@@ -570,6 +595,60 @@ mod tests {
                 "mine",
                 "the reviewed project keeps its override too"
             );
+        });
+    }
+
+    #[test]
+    fn purge_removes_matching_keys_and_value_aliases_and_cleans_empty_record() {
+        with_temp_vault_home(|home| {
+            force_file_vault();
+            let dir = home.join("project");
+            std::fs::create_dir_all(&dir).expect("project dir");
+            crate::set(&dir, &[("DB_URL", "v0")], &Source::new(Action::Set)).expect("base value");
+            change(
+                &dir,
+                &[
+                    Edit::Set {
+                        environment: "default".to_owned(),
+                        key: "DB_URL".to_owned(),
+                        value: zeroize::Zeroizing::new("secret-login".to_owned()),
+                    },
+                    Edit::Set {
+                        environment: "default".to_owned(),
+                        key: "DIRECT_URL".to_owned(),
+                        value: zeroize::Zeroizing::new("secret-login".to_owned()),
+                    },
+                    Edit::Set {
+                        environment: "default".to_owned(),
+                        key: "KEEP".to_owned(),
+                        value: zeroize::Zeroizing::new("other".to_owned()),
+                    },
+                ],
+            )
+            .expect("seed overrides");
+
+            let purged = purge(&dir, &[], &["DB_URL"], &["secret-login"], &[]).expect("purge");
+            assert_eq!(
+                purged.effects,
+                vec![Effect::Purged {
+                    removed: vec![
+                        ("default".to_owned(), "DB_URL".to_owned()),
+                        ("default".to_owned(), "DIRECT_URL".to_owned()),
+                    ],
+                }]
+            );
+            let remaining = read_all(&dir).expect("read remaining");
+            assert_eq!(remaining["default"].set.len(), 1);
+            assert_eq!(remaining["default"].set["KEEP"], "other");
+
+            let purged_last = purge(&dir, &["default"], &["KEEP"], &[], &[]).expect("purge last");
+            assert_eq!(
+                purged_last.effects,
+                vec![Effect::Purged {
+                    removed: vec![("default".to_owned(), "KEEP".to_owned())],
+                }]
+            );
+            assert!(read_all(&dir).expect("empty after last purge").is_empty());
         });
     }
 }

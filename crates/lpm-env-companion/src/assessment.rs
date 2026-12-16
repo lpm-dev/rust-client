@@ -10,11 +10,12 @@ use std::collections::HashSet;
 
 use crate::account::CompanionAccount;
 use crate::gate::{Damage, GateError, Operation, ProjectGate};
-use crate::graph::{HISTORY, HISTORY_OFF, OVERRIDES, SHARED_KEY_KIND, known_feature};
+use crate::graph::{HISTORY, HISTORY_OFF, OVERRIDES, PROTECTED, SHARED_KEY_KIND, known_feature};
 use crate::invariants::is_listed;
 use crate::lifecycle::needs_resume;
 use crate::marker::{FeatureState, Marker};
 use crate::overrides;
+use crate::protection;
 
 /// What a client saw of one project.
 #[derive(Debug, Clone, Copy, Default)]
@@ -26,6 +27,8 @@ pub struct Observed<'a> {
     pub inventory: Option<&'a [CompanionAccount]>,
     /// The overrides record when the client read it, found or not.
     pub overrides: Option<Option<&'a [u8]>>,
+    /// The protection record when the client read it, found or not.
+    pub protection: Option<Option<&'a [u8]>>,
     /// Why the client found the project's access damaged, if it did.
     pub access: Option<&'a str>,
     /// Why the project's interrupted step can never be finished, when the
@@ -43,6 +46,10 @@ pub struct Assessment {
     /// Every way the project is damaged beyond an invalid marker, each once,
     /// in the order found.
     pub damage: Vec<Damage>,
+    /// True when the marker lists `protected`, the inventory holds a
+    /// `protection` or `brokered` record, or a `protection` record was read.
+    /// Suppresses CLI repairs that would discard or remove protection data.
+    protected_present: bool,
 }
 
 /// How a person repairs one damage, after fresh authentication.
@@ -116,8 +123,57 @@ pub fn reads_overrides_record(
         && judges_overrides(gate)
 }
 
+/// Whether `gate` judges the `protection` record's contents: only when no
+/// interrupted step is pending and `protected` is active at the schema version
+/// this engine understands. Future versions are judged only as unsupported.
+pub fn judges_protection(gate: &ProjectGate) -> bool {
+    gate.marker().is_some_and(|marker| {
+        !needs_resume(marker)
+            && marker.feature(PROTECTED.name).is_some_and(|entry| {
+                entry.state == FeatureState::Active
+                    && entry.version == protection::PROTECTION_VERSION
+            })
+    })
+}
+
+/// Whether a client reads `vault_id`'s `protection` record for an assessment:
+/// only where [`judges_protection`] holds under `gate`, the names-only listing
+/// `inventory` shows the record, and neither `access` damage nor an
+/// unfinishable step (`unfinished`) is reported. A record left without values
+/// isn't read either, which the client tells itself.
+pub fn reads_protection_record(
+    vault_id: &str,
+    gate: &ProjectGate,
+    inventory: Option<&[CompanionAccount]>,
+    access: Option<&str>,
+    unfinished: Option<&str>,
+) -> bool {
+    access.is_none()
+        && unfinished.is_none()
+        && inventory.is_some_and(|inventory| {
+            inventory.iter().any(|account| {
+                matches!(
+                    account,
+                    CompanionAccount::Record { kind, vault_id: owner, part: None }
+                        if kind == protection::PROTECTION_KIND && owner == vault_id
+                )
+            })
+        })
+        && judges_protection(gate)
+}
+
 pub fn assess(vault_id: &str, observed: Observed<'_>) -> Assessment {
     assess_gate(vault_id, gate_of(vault_id, observed.marker), observed)
+}
+
+/// Whether raw unparsed marker bytes appear to mention the `"protected"`
+/// feature key. Used as a fail-closed guard so an unparseable future marker
+/// (for example `schemaVersion: 2` or an unknown field) is never discarded by
+/// CLI repair even when no `protection` or `brokered` record is listed.
+#[inline]
+pub fn raw_marker_mentions_protected(bytes: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"\"protected\"";
+    bytes.windows(NEEDLE.len()).any(|window| window == NEEDLE)
 }
 
 /// [`assess`] under `gate`, the one `observed`'s marker gives, parsed once
@@ -174,7 +230,9 @@ pub fn assess_gate(vault_id: &str, gate: ProjectGate, observed: Observed<'_>) ->
             {
                 let Some(known) = known_feature(name).filter(|known| {
                     entry.state == FeatureState::Active
-                        && known.supported_versions.contains(&entry.version)
+                        && (known.supported_versions.contains(&entry.version)
+                            || (name == PROTECTED.name
+                                && entry.version == protection::PROTECTION_VERSION))
                 }) else {
                     continue;
                 };
@@ -204,6 +262,25 @@ pub fn assess_gate(vault_id: &str, gate: ProjectGate, observed: Observed<'_>) ->
         {
             found(damaged);
         }
+        if observed.access.is_none()
+            && observed.unfinished.is_none()
+            && judges_protection(&gate)
+            && let Some(record) = observed.protection
+        {
+            match record {
+                None => found(Damage::MissingRecord {
+                    kind: protection::PROTECTION_KIND.to_owned(),
+                }),
+                Some(bytes) => {
+                    if let Err(err) = protection::ProtectionRecord::parse(vault_id, bytes) {
+                        found(Damage::InvalidRecord {
+                            kind: protection::PROTECTION_KIND.to_owned(),
+                            reason: err.to_string(),
+                        });
+                    }
+                }
+            }
+        }
     }
     for damage in observed.history {
         found(damage.clone());
@@ -211,7 +288,31 @@ pub fn assess_gate(vault_id: &str, gate: ProjectGate, observed: Observed<'_>) ->
     if let Some(reason) = observed.access {
         found(Damage::Access(reason.to_owned()));
     }
-    Assessment { gate, damage }
+    let has_protected_marker = match gate.marker() {
+        Some(marker) => {
+            marker.feature(PROTECTED.name).is_some()
+                || marker
+                    .restore
+                    .as_ref()
+                    .is_some_and(|restore| restore.features.contains_key(PROTECTED.name))
+        }
+        None => observed.marker.is_some_and(raw_marker_mentions_protected),
+    };
+    let has_protected_inventory = observed.inventory.is_some_and(|inventory| {
+        inventory.iter().any(|account| {
+            account.vault_id() == vault_id
+                && account
+                    .kind()
+                    .is_some_and(|kind| PROTECTED.kinds.contains(&kind))
+        })
+    });
+    let has_protected_record = observed.protection.flatten().is_some();
+    let protected_present = has_protected_marker || has_protected_inventory || has_protected_record;
+    Assessment {
+        gate,
+        damage,
+        protected_present,
+    }
 }
 
 impl Assessment {
@@ -293,12 +394,22 @@ impl Assessment {
         repairs
     }
 
-    /// The repair for `damage`, or `None` for damaged access, which the
-    /// app's reconcile fixes.
+    /// The repair for `damage`, or `None` for damaged access or any repair
+    /// that would discard or delete protection records or a `protected` marker,
+    /// which only LPM Vault repairs.
     pub fn repair(&self, damage: &Damage) -> Option<Repair> {
         let marker = self.gate.marker();
-        match damage {
+        let repair = match damage {
             Damage::Access(_) => None,
+            // Damage to `protection` or `brokered` (whether missing, invalid, or
+            // unlisted) is Vault-only so CLI repair can never weaken protection.
+            Damage::MissingRecord { kind }
+            | Damage::InvalidRecord { kind, .. }
+            | Damage::UnlistedRecord { kind }
+                if PROTECTED.kinds.contains(&kind.as_str()) =>
+            {
+                None
+            }
             Damage::InvalidMarker(_) | Damage::Unfinished(_) => Some(Repair::DiscardProject),
             Damage::UnlistedRecord { .. } if marker.is_none() => Some(Repair::DiscardProject),
             Damage::UnlistedRecord { .. } => Some(Repair::RemoveUnlisted),
@@ -318,6 +429,11 @@ impl Assessment {
                         Repair::RemoveFeature(name.clone())
                     }),
             ),
+        }?;
+        match &repair {
+            Repair::DiscardProject if self.protected_present => None,
+            Repair::RemoveFeature(feature) if feature == PROTECTED.name => None,
+            _ => Some(repair),
         }
     }
 }
@@ -470,6 +586,7 @@ mod tests {
                     marker: Some(OVERRIDES_MARKER),
                     inventory: Some(&inventory),
                     overrides: Some(Some(b"not a record")),
+                    protection: None,
                     access,
                     unfinished,
                     history: &[],
@@ -500,6 +617,7 @@ mod tests {
                     marker: Some(marker),
                     inventory: Some(&inventory),
                     overrides: Some(overrides),
+                    protection: None,
                     access: None,
                     unfinished: None,
                     history: &[],
@@ -523,6 +641,7 @@ mod tests {
                 marker: Some(OVERRIDES_MARKER),
                 inventory: Some(&inventory),
                 overrides: Some(Some(RECORD)),
+                protection: None,
                 access: None,
                 unfinished: None,
                 history: &[],

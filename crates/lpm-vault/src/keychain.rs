@@ -998,6 +998,9 @@ fn recover_project_transaction(
             Ok(TransactionRecovery::DiscardedPreparing)
         }
         TransactionState::Committed => {
+            if journal.operations.iter().any(operation_is_vault_only) {
+                return Err("Open LPM Vault to finish an interrupted change".to_owned());
+            }
             let mut changed: Vec<String> = Vec::new();
             for account in journal
                 .operations
@@ -1049,7 +1052,7 @@ fn validate_transaction_journal(journal: &TransactionJournal) -> Result<(), Stri
         if !targets.insert(operation.target_account.as_str()) {
             return Err("vault transaction marker has duplicate targets".to_owned());
         }
-        validate_transaction_target(&operation.target_account, None)?;
+        validate_transaction_target_structure(&operation.target_account, None)?;
         match operation.action.as_str() {
             "write" => {
                 let expected_stage = transaction_stage_account(&journal.transaction_id, index);
@@ -1346,7 +1349,44 @@ fn delete_verified(storage: &mut impl ProjectStorage, account: &str) -> Result<(
     Ok(())
 }
 
+fn account_is_vault_only(account: &str, is_write: bool) -> bool {
+    if account == crate::protection_records::PAIRING_ALLOWANCE_ACCOUNT {
+        return is_write;
+    }
+    if crate::companion::account::is_in_companion_namespace(account)
+        && let Some(CompanionAccount::Record { kind, .. } | CompanionAccount::Staged { kind, .. }) =
+            CompanionAccount::parse(account)
+        && crate::companion::graph::PROTECTED
+            .kinds
+            .contains(&kind.as_str())
+    {
+        return true;
+    }
+    false
+}
+
+fn operation_is_vault_only(operation: &TransactionJournalOperation) -> bool {
+    account_is_vault_only(&operation.target_account, operation.action == "write")
+}
+
 fn validate_transaction_target(account: &str, value: Option<&[u8]>) -> Result<(), String> {
+    validate_transaction_target_structure(account, value)?;
+    if account == crate::protection_records::PAIRING_ALLOWANCE_ACCOUNT && value.is_some() {
+        return Err("pairing allowance is written by LPM Vault only".to_owned());
+    }
+    if account_is_vault_only(account, value.is_some()) {
+        return Err(
+            "this project's secret protection can only be changed or repaired in LPM Vault"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_transaction_target_structure(
+    account: &str,
+    value: Option<&[u8]>,
+) -> Result<(), String> {
     if account.len() > 512
         || account == TRANSACTION_MARKER_ACCOUNT
         || account.starts_with(TRANSACTION_STAGE_PREFIX)
@@ -1365,6 +1405,15 @@ fn validate_transaction_target(account: &str, value: Option<&[u8]>) -> Result<()
             Marker::parse(vault_id, value)
                 .map_err(|error| format!("vault transaction feature marker is invalid: {error}"))?;
         }
+        return Ok(());
+    }
+    if account == crate::protection_records::CACHE_HMAC_ACCOUNT {
+        if let Some(value) = value {
+            crate::protection_records::validate_cache_hmac_bytes(value)?;
+        }
+        return Ok(());
+    }
+    if account == crate::protection_records::PAIRING_ALLOWANCE_ACCOUNT {
         return Ok(());
     }
     let value = value
@@ -2077,9 +2126,9 @@ pub(crate) fn repair_companion_data(
 /// Finish `vault_id`'s interrupted step if it can be finished, then report
 /// why its access is damaged, if it is, and why the step can never be
 /// finished, if it can't. Access is damaged when the values' approval
-/// attributes contradict each other, or, beside values, the overrides
-/// record's do; a record left without values is never read, whatever it
-/// claims.
+/// attributes contradict each other, or, beside values, the overrides or
+/// protection record's do; a record left without values is never read,
+/// whatever it claims.
 fn open_for_repair(
     storage: &mut impl ProjectStorage,
     vault_id: &str,
@@ -2092,12 +2141,25 @@ fn open_for_repair(
     let access = match storage.claimed_access(vault_id)? {
         Some(ClaimedAccess::Contradictory) => Some(companion_gate::CONTRADICTORY_VALUES),
         None => None,
-        Some(_) => (storage.claimed_access(&crate::companion::account::record_account(
-            crate::companion::overrides::OVERRIDES_KIND,
-            vault_id,
-            None,
-        ))? == Some(ClaimedAccess::Contradictory))
-        .then_some(companion_gate::CONTRADICTORY_RECORD),
+        Some(_) => {
+            if storage.claimed_access(&crate::companion::account::record_account(
+                crate::companion::overrides::OVERRIDES_KIND,
+                vault_id,
+                None,
+            ))? == Some(ClaimedAccess::Contradictory)
+            {
+                Some(companion_gate::CONTRADICTORY_RECORD)
+            } else if storage.claimed_access(&crate::companion::account::record_account(
+                crate::companion::protection::PROTECTION_KIND,
+                vault_id,
+                None,
+            ))? == Some(ClaimedAccess::Contradictory)
+            {
+                Some(companion_gate::CONTRADICTORY_PROTECTION)
+            } else {
+                None
+            }
+        }
     };
     Ok((access, opened))
 }
@@ -4285,6 +4347,92 @@ mod tests {
                 validate_transaction_sync_metadata(account, Some(&invalid)).is_err(),
                 "accepted {invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn mac_level_open_records_validate_in_vault_transactions() {
+        use crate::protection_records::{
+            CACHE_HMAC_ACCOUNT, PAIRING_ALLOWANCE_ACCOUNT, PairingAllowance,
+        };
+
+        // Raw non-UTF-8 32-byte cache HMAC key is accepted; wrong lengths are rejected.
+        let key = [0xffu8; 32];
+        assert!(validate_transaction_target(CACHE_HMAC_ACCOUNT, Some(&key)).is_ok());
+        assert!(validate_transaction_target(CACHE_HMAC_ACCOUNT, None).is_ok());
+        assert!(validate_transaction_target(CACHE_HMAC_ACCOUNT, Some(&[0xffu8; 31])).is_err());
+        assert!(validate_transaction_target(CACHE_HMAC_ACCOUNT, Some(&[0xffu8; 33])).is_err());
+
+        // Pairing allowance writes are refused on the CLI transaction path; deletions are allowed.
+        let allowance =
+            PairingAllowance::new("AB12CD", "usr_123", "https://lpm.dev", 1_797_100_600)
+                .expect("valid allowance");
+        let encoded = allowance.encode().expect("encode");
+        assert!(validate_transaction_target(PAIRING_ALLOWANCE_ACCOUNT, Some(&encoded)).is_err());
+        assert!(validate_transaction_target(PAIRING_ALLOWANCE_ACCOUNT, None).is_ok());
+
+        // Protection and brokered companion records cannot be modified by CLI transactions,
+        // and the refusal directs the caller to LPM Vault.
+        for kind in ["protection", "brokered"] {
+            let account = crate::companion::account::record_account(kind, "proj-1", None);
+            let write_err = validate_transaction_target(&account, Some(b"{}")).unwrap_err();
+            let delete_err = validate_transaction_target(&account, None).unwrap_err();
+            assert!(write_err.contains("LPM Vault"), "{write_err}");
+            assert!(delete_err.contains("LPM Vault"), "{delete_err}");
+        }
+    }
+
+    #[test]
+    fn interrupted_vault_journal_on_protection_records_discards_preparing_and_guides_committed() {
+        for kind in ["protection", "brokered"] {
+            let target = crate::companion::account::record_account(kind, "proj-1", None);
+            let tx_id = generate_project_storage_id();
+            let stage = transaction_stage_account(&tx_id, 0);
+            let payload = b"{}";
+
+            // Preparing journal touching protection/brokered is cleanly discarded so
+            // unrelated CLI commands stay unblocked.
+            let mut storage = MemoryProjectStorage::default();
+            storage.write_verified("other-proj", b"{}").expect("seed");
+            storage.write_verified(&stage, payload).expect("stage");
+            let preparing = TransactionJournal {
+                schema_version: TRANSACTION_SCHEMA_VERSION,
+                transaction_id: tx_id.to_owned(),
+                state: TransactionState::Preparing,
+                operations: vec![TransactionJournalOperation {
+                    action: "write".to_owned(),
+                    target_account: target.clone(),
+                    staged_account: Some(stage.clone()),
+                    operation_sha256: transaction_operation_sha256("write", &target, Some(payload)),
+                }],
+            };
+            write_journal(&mut storage, &preparing, false).expect("write preparing journal");
+            assert_eq!(
+                recover_project_transaction(&mut storage).expect("discard preparing"),
+                TransactionRecovery::DiscardedPreparing
+            );
+            assert!(
+                storage
+                    .read(TRANSACTION_MARKER_ACCOUNT)
+                    .expect("read")
+                    .is_none()
+            );
+            assert_eq!(
+                storage.read("other-proj").expect("read unrelated"),
+                Some(b"{}".to_vec())
+            );
+
+            // Committed journal touching protection/brokered fails closed with a
+            // Vault-specific message instead of corrupting ACLs or claiming CLI misuse.
+            storage.write_verified(&stage, payload).expect("stage");
+            let committed = TransactionJournal {
+                state: TransactionState::Committed,
+                ..preparing
+            };
+            write_journal(&mut storage, &committed, false).expect("write committed journal");
+            let err = recover_project_transaction(&mut storage)
+                .expect_err("committed vault-only journal must wait for LPM Vault");
+            assert_eq!(err, "Open LPM Vault to finish an interrupted change");
         }
     }
 }

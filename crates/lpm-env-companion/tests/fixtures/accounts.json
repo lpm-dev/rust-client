@@ -16,6 +16,22 @@
       "accessClass": "followsValues"
     },
     {
+      "account": "__vault_companion_v1__:protection:cHJvai0x",
+      "valid": true,
+      "type": "record",
+      "vaultId": "proj-1",
+      "kind": "protection",
+      "accessClass": "followsValues"
+    },
+    {
+      "account": "__vault_companion_v1__:brokered:cHJvai0x",
+      "valid": true,
+      "type": "record",
+      "vaultId": "proj-1",
+      "kind": "brokered",
+      "accessClass": "followsValues"
+    },
+    {
       "account": "__vault_companion_v1__:history:cHJvai0x:00f",
       "valid": true,
       "type": "record",

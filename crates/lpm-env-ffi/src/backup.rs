@@ -1,15 +1,148 @@
 //! Backup files: passphrases, sealing and opening, through `lpm-env-backup`.
 
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use lpm_env_backup::passphrase::{self, MAX_INPUT_BYTES};
+use lpm_env_backup::payload::MAX_PROJECTS;
+use lpm_env_backup::restore::{
+    BackupProjectRestore, LocalProjectState, RestoreGuardError, plan_restore,
+};
 use lpm_env_backup::{
     ContainerError, MAX_FILE_BYTES, MAX_PAYLOAD_BYTES, OpenError, Passphrase, PassphraseError,
     PayloadError, SealError,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{ABI_VERSION, LPMEnvResult, bytes, failure, result};
+
+const RESTORE_PLAN_INPUT_LIMIT: usize = 8 * 1024 * 1024;
+const MAX_RESTORE_PLAN_KEYS: usize = 100_000;
+
+thread_local! {
+    static RESTORE_PLAN_KEYS_LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+    static RESTORE_PLAN_TOO_MANY_PROJECTS: Cell<bool> = const { Cell::new(false) };
+}
+
+struct RestorePlanKeyBudget;
+
+impl RestorePlanKeyBudget {
+    fn start() -> Self {
+        RESTORE_PLAN_KEYS_LEFT.set(MAX_RESTORE_PLAN_KEYS);
+        RESTORE_PLAN_TOO_MANY_PROJECTS.set(false);
+        Self
+    }
+
+    fn too_many_projects() -> bool {
+        RESTORE_PLAN_TOO_MANY_PROJECTS.get()
+    }
+}
+
+impl Drop for RestorePlanKeyBudget {
+    fn drop(&mut self) {
+        RESTORE_PLAN_KEYS_LEFT.set(usize::MAX);
+        RESTORE_PLAN_TOO_MANY_PROJECTS.set(false);
+    }
+}
+
+struct BoundedList<T, const LIMIT: usize, const BUDGET_KEYS: bool>(Vec<T>);
+
+impl<T, const LIMIT: usize, const BUDGET_KEYS: bool> Default
+    for BoundedList<T, LIMIT, BUDGET_KEYS>
+{
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<'de, T: Deserialize<'de>, const LIMIT: usize, const BUDGET_KEYS: bool> Deserialize<'de>
+    for BoundedList<T, LIMIT, BUDGET_KEYS>
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Items<T, const LIMIT: usize, const BUDGET_KEYS: bool>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>, const LIMIT: usize, const BUDGET_KEYS: bool>
+            serde::de::Visitor<'de> for Items<T, LIMIT, BUDGET_KEYS>
+        {
+            type Value = Vec<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "a list of at most {LIMIT} items")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Vec<T>, A::Error> {
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(LIMIT));
+                while let Some(item) = seq.next_element()? {
+                    let within_budget = !BUDGET_KEYS
+                        || RESTORE_PLAN_KEYS_LEFT.with(|left| {
+                            let rem = left.get();
+                            left.set(rem.saturating_sub(1));
+                            rem > 0
+                        });
+                    if items.len() == LIMIT {
+                        if !BUDGET_KEYS {
+                            RESTORE_PLAN_TOO_MANY_PROJECTS.set(true);
+                        }
+                        return Err(serde::de::Error::invalid_length(items.len() + 1, &self));
+                    }
+                    if !within_budget {
+                        return Err(serde::de::Error::invalid_length(items.len() + 1, &self));
+                    }
+                    items.push(item);
+                }
+                Ok(items)
+            }
+        }
+        deserializer
+            .deserialize_seq(Items::<T, LIMIT, BUDGET_KEYS>(PhantomData))
+            .map(Self)
+    }
+}
+
+#[derive(Default)]
+struct BoundedEnvKeys(BTreeMap<String, Vec<String>>);
+
+impl<'de> Deserialize<'de> for BoundedEnvKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EnvMapVisitor;
+        impl<'de> serde::de::Visitor<'de> for EnvMapVisitor {
+            type Value = BTreeMap<String, Vec<String>>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map of environments to variable name lists")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut access: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut map = BTreeMap::new();
+                while let Some(env) = access.next_key::<String>()? {
+                    let within_budget = RESTORE_PLAN_KEYS_LEFT.with(|left| {
+                        let rem = left.get();
+                        left.set(rem.saturating_sub(1));
+                        rem > 0
+                    });
+                    if !within_budget || map.contains_key(&env) {
+                        return Err(serde::de::Error::custom("invalid or oversized env map"));
+                    }
+                    let keys = access
+                        .next_value::<BoundedList<String, MAX_RESTORE_PLAN_KEYS, true>>()?
+                        .0;
+                    map.insert(env, keys);
+                }
+                Ok(map)
+            }
+        }
+        deserializer.deserialize_map(EnvMapVisitor).map(Self)
+    }
+}
 
 const REFUSED: u32 = 5;
 
@@ -289,6 +422,137 @@ pub unsafe extern "C" fn lpm_env_backup_open_split(
     })
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestorePlanRequest {
+    backup_projects: BoundedList<RestoreProjectInput, MAX_PROJECTS, false>,
+    local_projects: BoundedList<LocalProjectInput, MAX_PROJECTS, false>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestoreProjectInput {
+    vault_id: String,
+    has_raw_values: bool,
+    #[serde(default)]
+    raw_keys: BoundedEnvKeys,
+    has_broker_items: bool,
+    has_protection: bool,
+    #[serde(default)]
+    backup_generation: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LocalProjectInput {
+    vault_id: String,
+    exists: bool,
+    is_protected: bool,
+    is_converted: bool,
+    #[serde(default)]
+    converted_keys: BoundedEnvKeys,
+    state_unknown: bool,
+    #[serde(default)]
+    local_generation: Option<u64>,
+}
+
+/// Validate a restore against local project protection/conversion states on
+/// this Mac and return the mandatory four-stage restore order.
+///
+/// # Safety
+/// `input` must reference `length` readable bytes during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpm_env_backup_plan_restore(
+    input: *const u8,
+    length: usize,
+) -> LPMEnvResult {
+    if length > RESTORE_PLAN_INPUT_LIMIT {
+        return refusal("backup.too_large", Value::Null);
+    }
+    // SAFETY: Forwarded from this function's contract; length is bounded above.
+    let Some(raw) = (unsafe { bytes(input, length) }) else {
+        return failure(2, "env.invalid_input");
+    };
+    let _budget = RestorePlanKeyBudget::start();
+    catch_unwind(AssertUnwindSafe(|| {
+        let request = match serde_json::from_slice::<RestorePlanRequest>(raw) {
+            Ok(request) => request,
+            Err(_) if RestorePlanKeyBudget::too_many_projects() => {
+                return refusal("backup.too_many_projects", Value::Null);
+            }
+            Err(_) => return failure(2, "env.invalid_input"),
+        };
+        let backup_projects: Vec<BackupProjectRestore> = request
+            .backup_projects
+            .0
+            .into_iter()
+            .map(|p| BackupProjectRestore {
+                vault_id: p.vault_id,
+                has_raw_values: p.has_raw_values,
+                raw_keys: p.raw_keys.0,
+                has_broker_items: p.has_broker_items,
+                has_protection: p.has_protection,
+                backup_generation: p.backup_generation,
+            })
+            .collect();
+        let local_states: Vec<LocalProjectState> = request
+            .local_projects
+            .0
+            .into_iter()
+            .map(|l| LocalProjectState {
+                vault_id: l.vault_id,
+                exists: l.exists,
+                is_protected: l.is_protected,
+                is_converted: l.is_converted,
+                converted_keys: l.converted_keys.0,
+                state_unknown: l.state_unknown,
+                local_generation: l.local_generation,
+            })
+            .collect();
+        match plan_restore(&backup_projects, &local_states) {
+            Ok(plan) => {
+                let stages: Vec<&'static str> =
+                    plan.stages.iter().map(|stage| stage.as_str()).collect();
+                let output = json!({
+                    "abiVersion": ABI_VERSION,
+                    "stages": stages,
+                    "projects": plan.projects,
+                    "writeGenerations": plan.write_generations,
+                });
+                result(0, serde_json::to_vec(&output).unwrap_or_default(), None)
+            }
+            Err(
+                RestoreGuardError::InvalidVaultId
+                | RestoreGuardError::InvalidEnvironmentName
+                | RestoreGuardError::InvalidVariableName
+                | RestoreGuardError::InvalidGeneration,
+            ) => failure(2, "env.invalid_input"),
+            Err(RestoreGuardError::TooManyProjects) => {
+                refusal("backup.too_many_projects", Value::Null)
+            }
+            Err(error) => {
+                let code = format!("backup.{}", error.code());
+                let details = match &error {
+                    RestoreGuardError::DuplicateProject { vault_id }
+                    | RestoreGuardError::InconsistentBackupProject { vault_id }
+                    | RestoreGuardError::UnknownLocalState { vault_id }
+                    | RestoreGuardError::ProtectedProjectDowngrade { vault_id }
+                    | RestoreGuardError::ConvertedProjectWouldReceiveRawValues { vault_id } => {
+                        json!({ "vaultId": vault_id })
+                    }
+                    RestoreGuardError::TooManyProjects
+                    | RestoreGuardError::InvalidVaultId
+                    | RestoreGuardError::InvalidEnvironmentName
+                    | RestoreGuardError::InvalidVariableName
+                    | RestoreGuardError::InvalidGeneration => Value::Null,
+                };
+                refusal(&code, details)
+            }
+        }
+    }))
+    .unwrap_or_else(|_| failure(3, "env.engine_panic"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
@@ -446,7 +710,7 @@ mod tests {
         let sealed = seal(PAYLOAD, PASSPHRASE);
         assert_eq!(sealed.status(), 0);
         let file = sealed.data().to_vec();
-        assert_eq!(&file[..12], b"LPMBKUP\0\0\x01\x01\x01");
+        assert_eq!(&file[..12], b"LPMBKUP\0\0\x02\x01\x01");
         let (opened, offset, length) = open(&file, PASSPHRASE);
         assert_eq!(opened.status(), 0);
         assert_eq!(&opened.data()[offset..offset + length], PAYLOAD);
@@ -480,10 +744,10 @@ mod tests {
         let file = seal(PAYLOAD, PASSPHRASE).data().to_vec();
         let info = inspect(&file);
         assert_eq!(info.status(), 0);
-        assert_eq!(info.json(), json!({ "abiVersion": 2, "formatVersion": 1 }));
+        assert_eq!(info.json(), json!({ "abiVersion": 2, "formatVersion": 2 }));
         let mut newer = file.clone();
-        newer[9] = 2;
-        assert_eq!(inspect(&newer).json()["formatVersion"], 2);
+        newer[9] = 3;
+        assert_eq!(inspect(&newer).json()["formatVersion"], 3);
         for (bytes, code) in [
             (b"not a backup".to_vec(), "backup.not_a_backup"),
             (file[..100].to_vec(), "backup.damaged"),
@@ -563,7 +827,11 @@ mod tests {
         assert_eq!(MAX_FILE_BYTES, 64 * 1024 * 1024);
         assert!(header.contains("#define LPM_ENV_BACKUP_PASSPHRASE_LIMIT (4 * 1024)"));
         assert_eq!(MAX_INPUT_BYTES, 4 * 1024);
-        for function in [
+        assert!(
+            header.contains("#define LPM_ENV_BACKUP_RESTORE_PLAN_INPUT_LIMIT (8 * 1024 * 1024)")
+        );
+        assert_eq!(RESTORE_PLAN_INPUT_LIMIT, 8 * 1024 * 1024);
+        for item in [
             "lpm_env_backup_check_passphrase(const uint8_t *passphrase, size_t length);",
             "lpm_env_backup_generate_passphrase(void);",
             "lpm_env_backup_seal(const uint8_t *payload, size_t payload_length,",
@@ -572,9 +840,190 @@ mod tests {
             "size_t *payload_offset, size_t *payload_length);",
             "lpm_env_backup_open_split(const uint8_t *file, size_t file_length,",
             "size_t *keys_offset, size_t *keys_length);",
+            "lpm_env_backup_plan_restore(const uint8_t *input, size_t length);",
+            "backup.converted_project_raw_values",
+            "backup.protected_project_downgrade",
+            "backup.inconsistent_project",
+            "backup.unknown_local_state",
+            "backup.duplicate_project",
+            "backup.too_large",
         ] {
-            assert!(header.contains(function), "{function}");
+            assert!(header.contains(item), "{item}");
         }
+    }
+
+    #[test]
+    fn opening_split_hands_over_format_v2_broker_credentials_in_wiped_key_channel() {
+        let payload = br#"{"createdAt":1761171075,"producer":{"name":"LPM Vault","version":"1.5.0"},"projects":[{"vaultId":"proj-1","name":"demo","hidden":false,"cliAccess":"automatic","environments":{}}],"keys":{"brokerCredentials":[{"vaultId":"proj-1","bindingId":"b-db","credential":"c2VjcmV0"}]}}"#;
+        let sealed = seal(payload, PASSPHRASE);
+        assert_eq!(sealed.status(), 0);
+        let file = sealed.data().to_vec();
+        let (opened, payload_range, keys_range) = open_split(&file, PASSPHRASE);
+        assert_eq!(opened.status(), 0);
+        assert_eq!(
+            &opened.data()[payload_range],
+            br#"{"createdAt":1761171075,"producer":{"name":"LPM Vault","version":"1.5.0"},"projects":[{"vaultId":"proj-1","name":"demo","hidden":false,"cliAccess":"automatic","environments":{}}]}"#
+        );
+        let record = &opened.data()[keys_range];
+        assert_eq!(record[0], 6);
+        assert_eq!(u16::from_be_bytes([record[1], record[2]]) as usize, 6);
+        assert_eq!(&record[3..9], b"proj-1");
+        assert_eq!(u16::from_be_bytes([record[9], record[10]]) as usize, 4);
+        assert_eq!(&record[11..15], b"b-db");
+        assert_eq!(
+            u32::from_be_bytes([record[15], record[16], record[17], record[18]]) as usize,
+            8
+        );
+        assert_eq!(&record[19..], b"c2VjcmV0");
+    }
+
+    #[test]
+    fn plan_restore_enforces_four_stage_order_downgrade_guards_and_never_echoes_invalid_ids() {
+        let plan_call = |req: &Value| {
+            let bytes = serde_json::to_vec(req).expect("json");
+            // SAFETY: Slice stays live for the synchronous call.
+            Owned(unsafe { lpm_env_backup_plan_restore(bytes.as_ptr(), bytes.len()) })
+        };
+
+        let ok = plan_call(&json!({
+            "backupProjects": [
+                {"vaultId": "proj-1", "hasRawValues": true, "rawKeys": {"development": ["DATABASE_URL"], "production": ["APP_URL"]}, "hasBrokerItems": true, "hasProtection": true, "backupGeneration": 2}
+            ],
+            "localProjects": [
+                {"vaultId": "proj-1", "exists": true, "isProtected": true, "isConverted": true, "convertedKeys": {"production": ["DATABASE_URL"]}, "stateUnknown": false, "localGeneration": 5}
+            ]
+        }));
+        assert_eq!(ok.status(), 0);
+        assert_eq!(
+            ok.json(),
+            json!({
+                "abiVersion": 2,
+                "stages": [
+                    "protectionAndMarker",
+                    "stageDisabledBrokerItems",
+                    "writeValues",
+                    "activateBrokerItems"
+                ],
+                "projects": ["proj-1"],
+                "writeGenerations": { "proj-1": 6 }
+            })
+        );
+
+        let refused_raw = plan_call(&json!({
+            "backupProjects": [
+                {"vaultId": "proj-1", "hasRawValues": true, "rawKeys": {"production": ["DATABASE_URL"]}, "hasBrokerItems": false, "hasProtection": true, "backupGeneration": 1}
+            ],
+            "localProjects": [
+                {"vaultId": "proj-1", "exists": true, "isProtected": true, "isConverted": true, "convertedKeys": {"production": ["DATABASE_URL"]}, "stateUnknown": false, "localGeneration": 1}
+            ]
+        }));
+        assert_eq!(refused_raw.status(), REFUSED);
+        assert_eq!(
+            refused_raw.json(),
+            json!({
+                "abiVersion": 2,
+                "code": "backup.converted_project_raw_values",
+                "vaultId": "proj-1"
+            })
+        );
+
+        let refused_downgrade = plan_call(&json!({
+            "backupProjects": [
+                {"vaultId": "proj-1", "hasRawValues": true, "rawKeys": {"default": ["API_KEY"]}, "hasBrokerItems": false, "hasProtection": false}
+            ],
+            "localProjects": [
+                {"vaultId": "proj-1", "exists": true, "isProtected": true, "isConverted": false, "stateUnknown": false, "localGeneration": 2}
+            ]
+        }));
+        assert_eq!(refused_downgrade.status(), REFUSED);
+        assert_eq!(
+            refused_downgrade.json()["code"],
+            "backup.protected_project_downgrade"
+        );
+
+        // Omitting localGeneration for an existing protected local project fails closed.
+        let missing_local_gen = plan_call(&json!({
+            "backupProjects": [
+                {"vaultId": "proj-1", "hasRawValues": false, "hasBrokerItems": false, "hasProtection": true, "backupGeneration": 3}
+            ],
+            "localProjects": [
+                {"vaultId": "proj-1", "exists": true, "isProtected": true, "isConverted": false, "stateUnknown": false}
+            ]
+        }));
+        assert_eq!(missing_local_gen.status(), REFUSED);
+        assert_eq!(
+            missing_local_gen.json()["code"],
+            "backup.unknown_local_state"
+        );
+
+        // Omitting backupGeneration for a protected backup fails closed.
+        let missing_backup_gen = plan_call(&json!({
+            "backupProjects": [
+                {"vaultId": "proj-1", "hasRawValues": false, "hasBrokerItems": false, "hasProtection": true}
+            ],
+            "localProjects": [
+                {"vaultId": "proj-1", "exists": false, "isProtected": false, "isConverted": false, "stateUnknown": false}
+            ]
+        }));
+        assert_eq!(missing_backup_gen.status(), REFUSED);
+        assert_eq!(
+            missing_backup_gen.json()["code"],
+            "backup.inconsistent_project"
+        );
+
+        // Omitting `localProjects` or required backup/local booleans fails with status 2.
+        let omitted_local_list = plan_call(&json!({
+            "backupProjects": [
+                {"vaultId": "proj-1", "hasRawValues": true, "hasBrokerItems": false, "hasProtection": false}
+            ]
+        }));
+        assert_eq!(omitted_local_list.status(), 2);
+        assert_eq!(omitted_local_list.json()["code"], "env.invalid_input");
+
+        let omitted_backup_flags = plan_call(&json!({
+            "backupProjects": [
+                {"vaultId": "proj-1", "hasRawValues": true}
+            ],
+            "localProjects": [
+                {"vaultId": "proj-1", "exists": false, "isProtected": false, "isConverted": false, "stateUnknown": false}
+            ]
+        }));
+        assert_eq!(omitted_backup_flags.status(), 2);
+        assert_eq!(omitted_backup_flags.json()["code"], "env.invalid_input");
+
+        let omitted_local_entry = plan_call(&json!({
+            "backupProjects": [
+                {"vaultId": "proj-1", "hasRawValues": true, "hasBrokerItems": false, "hasProtection": false}
+            ],
+            "localProjects": []
+        }));
+        assert_eq!(omitted_local_entry.status(), REFUSED);
+        assert_eq!(
+            omitted_local_entry.json()["code"],
+            "backup.unknown_local_state"
+        );
+
+        // > 10,000 projects returns documented status 5 `backup.too_many_projects`.
+        let too_many: Vec<Value> = (0..=MAX_PROJECTS)
+            .map(|i| json!({"vaultId": format!("p-{i}"), "hasRawValues": false, "hasBrokerItems": false, "hasProtection": false}))
+            .collect();
+        let refused_many = plan_call(&json!({
+            "backupProjects": too_many,
+            "localProjects": []
+        }));
+        assert_eq!(refused_many.status(), REFUSED);
+        assert_eq!(refused_many.json()["code"], "backup.too_many_projects");
+
+        // Invalid vaultId fails with status 2 and NEVER echoes the untrusted input.
+        let invalid_id = plan_call(&json!({
+            "backupProjects": [
+                {"vaultId": "../secret_do_not_echo", "hasRawValues": false, "hasBrokerItems": false, "hasProtection": false}
+            ],
+            "localProjects": []
+        }));
+        assert_eq!(invalid_id.status(), 2);
+        assert_eq!(invalid_id.json()["code"], "env.invalid_input");
+        assert!(!String::from_utf8_lossy(invalid_id.data()).contains("secret_do_not_echo"));
     }
 
     #[test]
@@ -635,6 +1084,10 @@ mod tests {
                     ),
                     "backup.passphrase_too_long",
                 ),
+                (
+                    lpm_env_backup_plan_restore(pointer, usize::MAX),
+                    "backup.too_large",
+                ),
             ]
         };
         for (result, code) in results {
@@ -652,6 +1105,7 @@ mod tests {
                 lpm_env_backup_check_passphrase(std::ptr::null(), 1),
                 lpm_env_backup_inspect(std::ptr::null(), 1),
                 lpm_env_backup_seal(std::ptr::null(), 1, PASSPHRASE.as_ptr(), PASSPHRASE.len()),
+                lpm_env_backup_plan_restore(std::ptr::null(), 1),
                 lpm_env_backup_open(
                     PAYLOAD.as_ptr(),
                     PAYLOAD.len(),

@@ -18,9 +18,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use lpm_common::stored_env::{is_valid_environment_name, is_valid_variable_name};
+use lpm_common::stored_env::{
+    PurgeTokenMatcher, is_valid_environment_name, is_valid_variable_name,
+};
 use serde::Serialize;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::account::{CompanionAccount, marker_account, record_account};
 use crate::budgets::{self, Admission, OverBudget};
@@ -29,6 +31,16 @@ use crate::lifecycle::{Mutation, needs_resume, plan_feature_removal};
 use crate::marker::{MAX_RECORD_BYTES, Marker, ProjectState};
 
 use super::{EnvironmentEntry, Keep, OVERRIDES_KIND, VERSION, feature_entry};
+
+/// Minimum byte length for a secret token matched as a substring (raw or
+/// percent-decoded) by [`Edit::Purge`]; shorter non-empty tokens are refused
+/// so callers cannot silently skip purging short values.
+pub const MIN_PURGE_TOKEN_BYTES: usize = lpm_common::secret_mask::MIN_PATTERN_BYTES;
+
+/// Character-count ceiling for word-boundary matching in [`Edit::Purge`],
+/// shared with streaming secret masking (`<= 8` Unicode scalar values require
+/// word boundaries; longer tokens match anywhere).
+pub const WORD_BOUNDARY_PURGE_TOKEN_CHARS: usize = lpm_common::secret_mask::WORD_BOUNDARY_MAX_CHARS;
 
 /// One change to a project's personal overrides.
 #[derive(Clone)]
@@ -64,6 +76,17 @@ pub enum Edit {
     EnvironmentsChanged {
         renamed: Vec<(String, String)>,
         removed: Vec<String>,
+    },
+    /// Purge every override in `environments` (or every environment when
+    /// empty) whose name matches `keys` (set or unset), whose set value
+    /// equals one of non-empty `values`, or whose set value contains any
+    /// secret token in `tokens` (`>= MIN_PURGE_TOKEN_BYTES` bytes, matched raw
+    /// or after URL percent-decoding).
+    Purge {
+        environments: Vec<String>,
+        keys: Vec<String>,
+        values: Vec<Zeroizing<String>>,
+        tokens: Vec<Zeroizing<String>>,
     },
 }
 
@@ -115,6 +138,18 @@ impl fmt::Debug for Edit {
                 .field("renamed", renamed)
                 .field("removed", removed)
                 .finish(),
+            Self::Purge {
+                environments,
+                keys,
+                values,
+                tokens,
+            } => formatter
+                .debug_struct("Purge")
+                .field("environments", environments)
+                .field("keys", keys)
+                .field("value_count", &values.len())
+                .field("token_count", &tokens.len())
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -177,6 +212,11 @@ pub enum Effect {
         moved: Vec<EnvironmentMove>,
         removed: Vec<(String, usize)>,
     },
+    /// Overrides purged by key or value match: sorted `(environment, key)`
+    /// pairs, never values.
+    Purged {
+        removed: Vec<(String, String)>,
+    },
 }
 
 /// One rename of [`Effect::EnvironmentsChanged`].
@@ -203,6 +243,7 @@ impl Effect {
                 moved.iter().any(|change| change.moved > 0)
                     || removed.iter().any(|(_, count)| *count > 0)
             }
+            Self::Purged { removed } => !removed.is_empty(),
         }
     }
 }
@@ -288,6 +329,9 @@ pub enum EditError {
     },
     /// Environments changed together name one more than once.
     EnvironmentNamedTwice(String),
+    /// A non-empty purge token shorter than [`MIN_PURGE_TOKEN_BYTES`] (never
+    /// echoes the token).
+    TokenTooShort,
 }
 
 impl EditError {
@@ -299,6 +343,7 @@ impl EditError {
             Self::NulValue(_) => "nul_value",
             Self::SameEnvironment { .. } => "same_environment",
             Self::EnvironmentNamedTwice(_) => "environment_named_twice",
+            Self::TokenTooShort => "token_too_short",
         }
     }
 }
@@ -328,6 +373,10 @@ impl fmt::Display for EditError {
             Self::EnvironmentNamedTwice(environment) => write!(
                 formatter,
                 "environment {environment:?} is renamed or removed more than once in one change"
+            ),
+            Self::TokenTooShort => write!(
+                formatter,
+                "a purge token must be at least {MIN_PURGE_TOKEN_BYTES} bytes long"
             ),
         }
     }
@@ -645,6 +694,33 @@ pub fn check_set(environment: &str, key: &str, value: &str) -> Result<(), EditEr
     Ok(())
 }
 
+/// Refuse invalid environments or variable names in a [`Edit::Purge`] edit
+/// before any value or token blobs are copied. Denied variable names are
+/// allowed so stale overrides can always be purged.
+pub fn check_purge_names(environments: &[String], keys: &[String]) -> Result<(), EditError> {
+    for environment in environments {
+        check_environment(environment)?;
+    }
+    for key in keys {
+        if !is_valid_variable_name(key) {
+            return Err(EditError::InvalidKey);
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a non-empty purge token shorter than [`MIN_PURGE_TOKEN_BYTES`].
+/// Empty tokens are ignored. Checks raw byte length in O(1) without decoding,
+/// so literal secrets of 4+ bytes containing `%XX` (such as `"a%41b"`) remain
+/// purgeable while short decoded variants are skipped during matching.
+#[inline]
+pub fn check_purge_token(token: &str) -> Result<(), EditError> {
+    if !token.is_empty() && token.len() < MIN_PURGE_TOKEN_BYTES {
+        return Err(EditError::TokenTooShort);
+    }
+    Ok(())
+}
+
 /// Refuse what `edit` is refused for whatever overrides a project has: an
 /// invalid environment or name, a name LPM never passes to a process, a NUL
 /// in a value, or environments changed together that name one twice.
@@ -887,6 +963,140 @@ impl Overrides {
                     .collect();
                 Ok(Effect::EnvironmentsChanged { moved, removed })
             }
+            Edit::Purge {
+                environments,
+                keys,
+                values,
+                tokens,
+            } => {
+                check_purge_names(environments, keys)?;
+                for token in tokens {
+                    check_purge_token(token.as_str())?;
+                }
+                if self.environments.is_empty() {
+                    return Ok(Effect::Purged {
+                        removed: Vec::new(),
+                    });
+                }
+                let value_set: std::collections::HashSet<&str> = values
+                    .iter()
+                    .map(|value| value.as_str())
+                    .filter(|value| !value.is_empty())
+                    .collect();
+
+                let env_filter: Option<std::collections::HashSet<&str>> = if environments.is_empty()
+                {
+                    None
+                } else {
+                    Some(environments.iter().map(String::as_str).collect())
+                };
+                // Percent-decoding never lengthens a stored value, so tokens
+                // longer than the longest stored override value in scope can
+                // never match and need not enter the automaton.
+                let max_stored_len = self
+                    .environments
+                    .iter()
+                    .filter(|(env, _)| {
+                        env_filter
+                            .as_ref()
+                            .is_none_or(|filter| filter.contains(env.as_str()))
+                    })
+                    .flat_map(|(_, names)| names.values())
+                    .filter_map(|named| match &named.decision {
+                        Decision::Set(stored) => Some(stored.len()),
+                        Decision::Unset => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+
+                // Collect both raw and percent-decoded token variants so an
+                // encoded token also matches a raw stored value; the shared
+                // matcher deduplicates tokens, applies the <=8 char boundary
+                // rule, and switches to ContiguousNFA for large batches.
+                let mut decoded_token_storage: Vec<Zeroizing<String>> = Vec::new();
+                let mut decode_buf = Zeroizing::new(Vec::new());
+                if max_stored_len >= MIN_PURGE_TOKEN_BYTES {
+                    for token in tokens {
+                        let raw = token.as_str();
+                        if raw.is_empty() || !raw.as_bytes().contains(&b'%') {
+                            continue;
+                        }
+                        percent_decode_lossy_into(raw.as_bytes(), &mut decode_buf);
+                        if let Ok(decoded_str) = std::str::from_utf8(&decode_buf)
+                            && decoded_str.len() >= MIN_PURGE_TOKEN_BYTES
+                            && decoded_str.len() <= max_stored_len
+                            && decoded_str != raw
+                        {
+                            decoded_token_storage.push(Zeroizing::new(decoded_str.to_owned()));
+                        }
+                    }
+                }
+                let token_matcher = if max_stored_len >= MIN_PURGE_TOKEN_BYTES {
+                    PurgeTokenMatcher::new(
+                        tokens
+                            .iter()
+                            .map(|token| token.as_str())
+                            .filter(|token| token.len() <= max_stored_len)
+                            .chain(decoded_token_storage.iter().map(|token| token.as_str())),
+                    )
+                } else {
+                    None
+                };
+                if keys.is_empty() && value_set.is_empty() && token_matcher.is_none() {
+                    return Ok(Effect::Purged {
+                        removed: Vec::new(),
+                    });
+                }
+                let key_set: std::collections::HashSet<std::borrow::Cow<'_, str>> = keys
+                    .iter()
+                    .map(|key| {
+                        if self.case_insensitive {
+                            std::borrow::Cow::Owned(key.to_ascii_uppercase())
+                        } else {
+                            std::borrow::Cow::Borrowed(key.as_str())
+                        }
+                    })
+                    .collect();
+
+                let mut removed = Vec::new();
+                let mut env_removed = Vec::new();
+                self.environments.retain(|environment, names| {
+                    if let Some(filter) = &env_filter
+                        && !filter.contains(environment.as_str())
+                    {
+                        return true;
+                    }
+                    env_removed.clear();
+                    names.retain(|matched, named| {
+                        let matches_key = key_set.contains(matched.as_str());
+                        let matches_value = match &named.decision {
+                            Decision::Set(stored) => {
+                                value_set.contains(stored.as_str())
+                                    || token_matcher.as_ref().is_some_and(|matcher| {
+                                        value_matches_any_token(
+                                            stored.as_str(),
+                                            matcher,
+                                            &mut decode_buf,
+                                        )
+                                    })
+                            }
+                            Decision::Unset => false,
+                        };
+                        if matches_key || matches_value {
+                            env_removed.push(named.spelling.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    env_removed.sort_unstable();
+                    for key in env_removed.drain(..) {
+                        removed.push((environment.clone(), key));
+                    }
+                    !names.is_empty()
+                });
+                Ok(Effect::Purged { removed })
+            }
         }
     }
 
@@ -1031,6 +1241,60 @@ fn match_key(key: &str, case_insensitive: bool) -> String {
         key.to_ascii_uppercase()
     } else {
         key.to_owned()
+    }
+}
+
+/// Whether `stored` contains any secret token, checking the raw value first and
+/// falling back to a wiped percent-decoded copy (reusing `decode_buf`) when
+/// `stored` contains `%`.
+fn value_matches_any_token(
+    stored: &str,
+    matcher: &PurgeTokenMatcher<'_>,
+    decode_buf: &mut Zeroizing<Vec<u8>>,
+) -> bool {
+    if matcher.matches(stored) {
+        return true;
+    }
+    if !stored.as_bytes().contains(&b'%') {
+        return false;
+    }
+    percent_decode_lossy_into(stored.as_bytes(), decode_buf);
+    decode_buf
+        .utf8_chunks()
+        .any(|chunk| matcher.matches(chunk.valid()))
+}
+
+fn percent_decode_lossy_into(bytes: &[u8], out: &mut Zeroizing<Vec<u8>>) {
+    // Wipe the previously active prefix before resetting `len` to 0 so every
+    // byte ever written is already zero before `reserve()` can reallocate (and
+    // `Zeroizing<Vec<u8>>` wipes the full capacity on drop).
+    out.as_mut_slice().zeroize();
+    out.clear();
+    if out.capacity() < bytes.len() {
+        out.reserve(bytes.len());
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+}
+
+#[inline]
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 

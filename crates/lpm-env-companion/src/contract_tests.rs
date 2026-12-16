@@ -315,3 +315,114 @@ fn every_override_change_fixture_plans_the_transaction_it_records() {
         }
     }
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProtectedMarkerCase {
+    name: String,
+    vault_id: String,
+    json: String,
+    valid_under_v084: bool,
+    refused_under_v084: bool,
+    listed_kinds: Vec<String>,
+}
+
+#[test]
+fn protected_marker_v1_fixture_matches_frozen_shape_and_refuses_reads_and_writes() {
+    use crate::protection::frozen_v084::{
+        V084Level, V084Operation, authorize_v084, is_listed_v084, parse_v084,
+    };
+
+    let fixture: Fixture<ProtectedMarkerCase> =
+        serde_json::from_str(include_str!("../tests/fixtures/protected-marker-v1.json"))
+            .expect("protected marker fixture decodes");
+    assert_eq!(fixture.schema_version, 1);
+    for case in fixture.cases {
+        // Verify exact fixture bytes against the self-contained frozen v0.84
+        // validator and gate (decoupled from the live engine's supported_versions).
+        let frozen_parsed = parse_v084(&case.vault_id, case.json.as_bytes());
+        assert_eq!(
+            frozen_parsed.is_ok(),
+            case.valid_under_v084,
+            "{} under frozen v0.84: {frozen_parsed:?}",
+            case.name
+        );
+        let live_parsed = Marker::parse(&case.vault_id, case.json.as_bytes());
+        assert_eq!(
+            live_parsed.is_ok(),
+            case.valid_under_v084,
+            "{} under live engine: {live_parsed:?}",
+            case.name
+        );
+        if !case.valid_under_v084 {
+            continue;
+        }
+        let frozen_marker = frozen_parsed.expect("valid under frozen v0.84");
+        if case.refused_under_v084 {
+            for op in [
+                V084Operation::ReadExcludingOverrides,
+                V084Operation::ReadApplyingOverrides,
+                V084Operation::Write,
+            ] {
+                let err = authorize_v084(&frozen_marker, op)
+                    .expect_err("frozen v0.84 must refuse reads and writes");
+                assert_eq!(err.level, V084Level::Refuse, "{}", case.name);
+            }
+            assert!(
+                authorize_v084(&frozen_marker, V084Operation::Maintenance).is_ok(),
+                "{}: maintenance allowed under v0.84",
+                case.name
+            );
+        }
+        for kind in &case.listed_kinds {
+            assert!(
+                is_listed_v084(&frozen_marker, kind),
+                "{}: frozen v0.84 missing kind {kind}",
+                case.name
+            );
+        }
+
+        // Verify live engine canonical round-trip as well.
+        let marker = live_parsed.expect("valid under live engine");
+        assert_eq!(
+            marker.encode().expect("encode"),
+            case.json.as_bytes(),
+            "{} canonical JSON",
+            case.name
+        );
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProtectionRecordCase {
+    name: String,
+    vault_id: String,
+    json: String,
+    valid: bool,
+    canonical: bool,
+}
+
+#[test]
+fn protection_record_v1_fixture_validates_and_round_trips_canonically() {
+    use crate::protection::ProtectionRecord;
+
+    let fixture: Fixture<ProtectionRecordCase> =
+        serde_json::from_str(include_str!("../tests/fixtures/protection-record-v1.json"))
+            .expect("protection record fixture decodes");
+    assert_eq!(fixture.schema_version, 1);
+    for case in fixture.cases {
+        let parsed = ProtectionRecord::parse(&case.vault_id, case.json.as_bytes());
+        assert_eq!(parsed.is_ok(), case.valid, "{}: {parsed:?}", case.name);
+        if let Ok(record) = parsed
+            && case.canonical
+        {
+            assert_eq!(
+                record.encode().expect("encode"),
+                case.json.as_bytes(),
+                "{} canonical JSON",
+                case.name
+            );
+        }
+    }
+}

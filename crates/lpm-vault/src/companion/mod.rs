@@ -6,10 +6,8 @@
 //! reads the project's marker inside its lock, finishes any interrupted
 //! lifecycle step, and applies the operation matrix before touching values.
 
-#[cfg(target_os = "macos")]
-pub(crate) use lpm_env_companion::graph;
 pub(crate) use lpm_env_companion::{
-    account, assessment, gate, invariants, lifecycle, marker, overrides,
+    account, assessment, gate, graph, invariants, lifecycle, marker, overrides, protection,
 };
 
 #[cfg(debug_assertions)]
@@ -44,6 +42,10 @@ pub(crate) trait CompanionBackend: LifecycleStore {
     /// reads it, for a damage check; `None` when the project has no values:
     /// a record left without them is one LPM Vault collects, never reads.
     fn read_overrides_beside_values(&mut self, vault_id: &str) -> Result<Option<Checked>, String>;
+
+    /// `vault_id`'s `protection` record (which follows values), read beside
+    /// values for a damage check; `None` when the project has no values.
+    fn read_protection_beside_values(&mut self, vault_id: &str) -> Result<Option<Checked>, String>;
 }
 
 /// A record as a damage check found it. A present record may be a key, so

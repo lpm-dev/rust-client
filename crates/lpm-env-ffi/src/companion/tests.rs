@@ -695,3 +695,106 @@ fn the_header_declares_every_companion_function_and_the_input_limit() {
         assert!(header.contains(function), "{function}");
     }
 }
+
+#[test]
+fn reads_protection_gates_protection_record_judgment_and_suppresses_cli_discard() {
+    let protected_marker = r#"{"schemaVersion":1,"vaultId":"proj","state":"active","features":{"protected":{"version":1,"ifUnsupported":"refuse","kinds":["protection","brokered"],"state":"active"}}}"#;
+    let protected_v2_marker = protected_marker.replace(r#""version":1"#, r#""version":2"#);
+
+    // Without inventory -> readsProtection is false and passed protection bytes are ignored.
+    let (_, without_inv) = call(
+        lpm_env_companion_assess,
+        &json!({
+            "vaultId": "proj",
+            "marker": base64(protected_marker.as_bytes()),
+            "protection": { "bytes": base64(b"not valid json") },
+        }),
+    );
+    assert_eq!(without_inv["readsProtection"], false);
+    assert_eq!(without_inv["damage"], json!([]));
+
+    // Without hasValues: true -> readsProtection is false (protection follows values)
+    // and passed protection bytes are ignored.
+    let (_, without_values) = call(
+        lpm_env_companion_assess,
+        &json!({
+            "vaultId": "proj",
+            "marker": base64(protected_marker.as_bytes()),
+            "inventory": [record_name("protection", None)],
+            "protection": { "bytes": base64(b"not valid json") },
+        }),
+    );
+    assert_eq!(without_values["readsProtection"], false);
+    assert_eq!(without_values["damage"], json!([]));
+
+    let (_, has_values_false) = call(
+        lpm_env_companion_assess,
+        &json!({
+            "vaultId": "proj",
+            "marker": base64(protected_marker.as_bytes()),
+            "inventory": [record_name("protection", None)],
+            "hasValues": false,
+            "protection": { "bytes": base64(b"not valid json") },
+        }),
+    );
+    assert_eq!(has_values_false["readsProtection"], false);
+    assert_eq!(has_values_false["damage"], json!([]));
+
+    // With protection in inventory AND hasValues: true -> readsProtection is true and
+    // malformed bytes are judged with repair: null (Vault-only).
+    let (_, with_inv) = call(
+        lpm_env_companion_assess,
+        &json!({
+            "vaultId": "proj",
+            "marker": base64(protected_marker.as_bytes()),
+            "inventory": [record_name("protection", None)],
+            "hasValues": true,
+            "protection": { "bytes": base64(b"not valid json") },
+        }),
+    );
+    assert_eq!(with_inv["readsProtection"], true);
+    assert_eq!(with_inv["damage"][0]["code"], "invalidRecord");
+    assert_eq!(with_inv["damage"][0]["kind"], "protection");
+    assert_eq!(with_inv["damage"][0]["repair"], Value::Null);
+    assert_eq!(with_inv["repairs"], json!([]));
+
+    // Protected v2 -> readsProtection is false and v1 parser never flags future bytes.
+    let (_, v2) = call(
+        lpm_env_companion_assess,
+        &json!({
+            "vaultId": "proj",
+            "marker": base64(protected_v2_marker.as_bytes()),
+            "inventory": [record_name("protection", None)],
+            "hasValues": true,
+            "protection": { "bytes": base64(b"{\"schemaVersion\":2}") },
+        }),
+    );
+    assert_eq!(v2["readsProtection"], false);
+    assert_eq!(v2["damage"], json!([]));
+
+    // Active protected v1 with empty inventory -> MissingRecord("protection") with repair: null.
+    let (_, missing_prot) = call(
+        lpm_env_companion_assess,
+        &json!({
+            "vaultId": "proj",
+            "marker": base64(protected_marker.as_bytes()),
+            "inventory": [],
+        }),
+    );
+    assert_eq!(missing_prot["readsProtection"], false);
+    assert_eq!(missing_prot["damage"][0]["code"], "missingRecord");
+    assert_eq!(missing_prot["damage"][0]["kind"], "protection");
+    assert_eq!(missing_prot["damage"][0]["repair"], Value::Null);
+    assert_eq!(missing_prot["repairs"], json!([]));
+
+    // Invalid marker + protection record in inventory -> repairs is empty (never DiscardProject).
+    let (_, invalid_with_prot) = call(
+        lpm_env_companion_assess,
+        &json!({
+            "vaultId": "proj",
+            "marker": base64(b"{bad"),
+            "inventory": [record_name("protection", None), record_name("overrides", None)],
+        }),
+    );
+    assert_eq!(invalid_with_prot["repairs"], json!([]));
+}

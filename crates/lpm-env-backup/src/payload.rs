@@ -87,8 +87,12 @@ pub const MAX_APP_DEPTH: usize = 32;
 pub const MAX_APP_KEYS: usize = 1_000_000;
 /// The longest key in `app`, decoded.
 pub const MAX_APP_KEY_BYTES: usize = 256;
-/// The most entries each list in `keys` holds.
+/// The most entries each sync key list in `keys` holds.
 pub const MAX_KEY_ENTRIES: usize = 64;
+/// The most entries `keys.brokerCredentials` holds in a format v2 backup.
+pub const MAX_BROKER_CREDENTIAL_ENTRIES: usize = 1_024;
+/// The longest base64-encoded broker credential accepted in `keys.brokerCredentials`.
+pub const MAX_BROKER_CREDENTIAL_BYTES: usize = 64 * 1024;
 /// The latest `createdAt`: the last second of 9999.
 const MAX_CREATED_AT: u64 = 253_402_300_799;
 const MAX_LABEL_BYTES: usize = 64;
@@ -161,20 +165,29 @@ impl PayloadErrorKind {
     }
 }
 
-/// Checks that `payload` is a valid version 1 backup.
+/// Checks that `payload` is a valid format v2 backup.
 pub fn validate(payload: &[u8]) -> Result<(), PayloadError> {
+    validate_for_version(payload, crate::container::FORMAT_VERSION)
+}
+
+/// Checks that `payload` is a valid backup for `format_version` (`1` or `2`).
+pub fn validate_for_version(payload: &[u8], format_version: u16) -> Result<(), PayloadError> {
     let text = std::str::from_utf8(payload).map_err(|error| PayloadError {
         kind: PayloadErrorKind::Syntax,
         offset: error.valid_up_to(),
     })?;
-    read_whole(text, &mut ()).map(|_| ())
+    read_whole(text, format_version, &mut ()).map(|_| ())
 }
 
 /// Reads all of `text` as a backup, giving `keys` the spans of its keys, and
 /// returns where its `keys` member lies, when it has one.
-fn read_whole(text: &str, keys: &mut impl KeySpans) -> Result<Option<Range<usize>>, PayloadError> {
+fn read_whole(
+    text: &str,
+    format_version: u16,
+    keys: &mut impl KeySpans,
+) -> Result<Option<Range<usize>>, PayloadError> {
     let mut reader = Reader { text, at: 0 };
-    let member = read_backup(&mut reader, keys)?;
+    let member = read_backup(&mut reader, format_version, keys)?;
     reader.skip_whitespace();
     if reader.at == text.len() {
         Ok(member)
@@ -196,10 +209,27 @@ fn read_whole(text: &str, keys: &mut impl KeySpans) -> Result<Option<Range<usize
 ///   then its 44 base64 digits;
 /// - 4, the legacy wrapping key: its 64 hex digits;
 /// - 5, a key floor: its name's 32-byte digest, then its version as a
-///   big-endian u32.
+///   big-endian u32;
+/// - 6, a broker credential (format v2): `vault_id_len` (big-endian u16),
+///   `vault_id`, `binding_id_len` (big-endian u16), `binding_id`,
+///   `credential_len` (big-endian u32), then the base64 credential bytes.
 pub fn take_keys(
     buffer: &mut [u8],
     payload: Range<usize>,
+) -> Result<(Range<usize>, Range<usize>), PayloadError> {
+    take_keys_for_version(buffer, payload, crate::container::FORMAT_VERSION)
+}
+
+/// [`take_keys`] validated under `format_version` (`1` or `2`).
+///
+/// Compacts every key record strictly in place inside `buffer[cut_start..]`
+/// with O(1) extra stack memory (no duplicate heap buffer for `brokerCredentials`),
+/// then rotates the trailing JSON suffix ahead of the records and zeroes all
+/// reclaimed bytes.
+pub fn take_keys_for_version(
+    buffer: &mut [u8],
+    payload: Range<usize>,
+    format_version: u16,
 ) -> Result<(Range<usize>, Range<usize>), PayloadError> {
     let mut spans = Vec::new();
     let member = {
@@ -207,32 +237,63 @@ pub fn take_keys(
             kind: PayloadErrorKind::Syntax,
             offset: error.valid_up_to(),
         })?;
-        read_whole(text, &mut spans)?
+        read_whole(text, format_version, &mut spans)?
     };
     let Some(member) = member else {
         return Ok((payload.clone(), payload.end..payload.end));
     };
-    let text = &buffer[payload.clone()];
-    let mut records = Zeroizing::new(Vec::with_capacity(
-        spans.iter().map(KeySpan::record_len).sum(),
-    ));
-    for span in &spans {
-        span.write_record(text, &mut records);
-    }
-    let cut = member_cut(text, member);
-    let (cut_start, cut_end) = (payload.start + cut.start, payload.start + cut.end);
-    if records.len() > cut.len() {
+    let cut = member_cut(&buffer[payload.clone()], member);
+    let total_records: usize = spans.iter().map(KeySpan::record_len).sum();
+    if total_records > cut.len() {
         return Err(PayloadError {
             kind: PayloadErrorKind::Keys,
             offset: cut.start,
         });
     }
-    buffer.copy_within(cut_end..payload.end, cut_start);
+    let (cut_start, cut_end) = (payload.start + cut.start, payload.start + cut.end);
+    let mut write_pos = cut_start;
+    for span in &spans {
+        span.compact_in_place(buffer, payload.start, &mut write_pos);
+    }
+    let records_len = write_pos - cut_start;
+    debug_assert_eq!(records_len, total_records);
+    let suffix_len = payload.end - cut_end;
+    buffer.copy_within(cut_end..payload.end, write_pos);
+    rotate_left_wiped(&mut buffer[cut_start..write_pos + suffix_len], records_len);
     let payload_end = payload.end - cut.len();
-    let keys = payload_end..payload_end + records.len();
-    buffer[keys.clone()].copy_from_slice(&records);
+    let keys = payload_end..payload_end + records_len;
     buffer[keys.end..payload.end].zeroize();
     Ok((payload.start..payload_end, keys))
+}
+
+/// Rotates `slice` left by `mid` without leaving secret bytes in std's unwiped
+/// 256-byte `ptr_rotate_memmove` stack buffer. Uses a symmetric wiped 4 KiB
+/// scratch fast path when either side is small, falling back to in-place
+/// 3-reversal (`<[u8]>::reverse`, which swaps in registers with no stack spill).
+fn rotate_left_wiped(slice: &mut [u8], mid: usize) {
+    const SCRATCH: usize = 4096;
+    let len = slice.len();
+    if mid == 0 || mid == len {
+        return;
+    }
+    let suffix_len = len - mid;
+    if suffix_len <= SCRATCH {
+        let mut scratch = zeroize::Zeroizing::new([0u8; SCRATCH]);
+        scratch[..suffix_len].copy_from_slice(&slice[mid..]);
+        slice.copy_within(..mid, suffix_len);
+        slice[..suffix_len].copy_from_slice(&scratch[..suffix_len]);
+        return;
+    }
+    if mid <= SCRATCH {
+        let mut scratch = zeroize::Zeroizing::new([0u8; SCRATCH]);
+        scratch[..mid].copy_from_slice(&slice[..mid]);
+        slice.copy_within(mid.., 0);
+        slice[suffix_len..].copy_from_slice(&scratch[..mid]);
+        return;
+    }
+    slice[..mid].reverse();
+    slice[mid..].reverse();
+    slice.reverse();
 }
 
 /// The bytes to cut to remove the member at `member` from the object it's
@@ -269,48 +330,165 @@ enum KeyKind {
 }
 
 const FLOOR_RECORD: u8 = 5;
+/// Binary record tag emitted by [`take_keys`] for each `brokerCredentials` entry.
+pub const BROKER_CREDENTIAL_RECORD: u8 = 6;
 
 /// One of `keys`' entries, where its text lies in the payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum KeySpan {
-    Key {
-        kind: KeyKind,
-        account: Option<Range<usize>>,
+    PersonalRoot {
+        account: Range<usize>,
+        value: Range<usize>,
+    },
+    Sharing {
+        account: Range<usize>,
+        live: Option<Range<usize>>,
+        pending: Option<Range<usize>>,
+    },
+    WrappingKey {
         value: Range<usize>,
     },
     Floor {
         name: Range<usize>,
         version: u32,
     },
+    BrokerCredential {
+        vault_id: Range<usize>,
+        binding_id: Range<usize>,
+        credential: Range<usize>,
+    },
 }
 
 impl KeySpan {
     fn record_len(&self) -> usize {
         match self {
-            Self::Key { account, value, .. } => {
-                1 + account.as_ref().map_or(0, |_| 32) + value.len()
+            Self::PersonalRoot { value, .. } => 1 + 32 + value.len(),
+            Self::Sharing { live, pending, .. } => {
+                live.as_ref().map_or(0, |v| 1 + 32 + v.len())
+                    + pending.as_ref().map_or(0, |v| 1 + 32 + v.len())
             }
+            Self::WrappingKey { value } => 1 + value.len(),
             Self::Floor { .. } => 1 + 32 + 4,
+            Self::BrokerCredential {
+                vault_id,
+                binding_id,
+                credential,
+            } => 1 + 2 + vault_id.len() + 2 + binding_id.len() + 4 + credential.len(),
         }
     }
 
-    fn write_record(&self, text: &[u8], record: &mut Vec<u8>) {
+    /// Writes this entry's binary record(s) directly into `buffer[*write_pos..]`
+    /// using only small zeroized stack buffers and overlap-safe `copy_within`.
+    /// Because every entry's binary record is strictly shorter than its JSON
+    /// text, `*write_pos` stays strictly ahead of all subsequent spans.
+    fn compact_in_place(&self, buffer: &mut [u8], payload_start: usize, write_pos: &mut usize) {
         match self {
-            Self::Key {
-                kind,
+            Self::PersonalRoot { account, value } => {
+                let digest =
+                    hex_digest(&buffer[payload_start + account.start..payload_start + account.end]);
+                let mut key_bytes = Zeroizing::new([0u8; 64]);
+                key_bytes.copy_from_slice(
+                    &buffer[payload_start + value.start..payload_start + value.end],
+                );
+                let pos = *write_pos;
+                buffer[pos] = KeyKind::PersonalRoot as u8;
+                buffer[pos + 1..pos + 33].copy_from_slice(&digest);
+                buffer[pos + 33..pos + 97].copy_from_slice(&*key_bytes);
+                *write_pos = pos + 97;
+            }
+            Self::Sharing {
                 account,
-                value,
+                live,
+                pending,
             } => {
-                record.push(*kind as u8);
-                if let Some(account) = account {
-                    record.extend_from_slice(&hex_digest(&text[account.clone()]));
+                // Copy all fields of this entry to stack before writing either
+                // record so arbitrary JSON field order cannot overlap.
+                let digest =
+                    hex_digest(&buffer[payload_start + account.start..payload_start + account.end]);
+                let live_bytes = live.as_ref().map(|range| {
+                    let mut buf = Zeroizing::new([0u8; 44]);
+                    buf.copy_from_slice(
+                        &buffer[payload_start + range.start..payload_start + range.end],
+                    );
+                    buf
+                });
+                let pending_bytes = pending.as_ref().map(|range| {
+                    let mut buf = Zeroizing::new([0u8; 44]);
+                    buf.copy_from_slice(
+                        &buffer[payload_start + range.start..payload_start + range.end],
+                    );
+                    buf
+                });
+                for (kind, value) in [
+                    (KeyKind::SharingLive, live_bytes),
+                    (KeyKind::SharingPending, pending_bytes),
+                ] {
+                    if let Some(bytes) = value {
+                        let pos = *write_pos;
+                        buffer[pos] = kind as u8;
+                        buffer[pos + 1..pos + 33].copy_from_slice(&digest);
+                        buffer[pos + 33..pos + 77].copy_from_slice(&*bytes);
+                        *write_pos = pos + 77;
+                    }
                 }
-                record.extend_from_slice(&text[value.clone()]);
+            }
+            Self::WrappingKey { value } => {
+                let mut key_bytes = Zeroizing::new([0u8; 64]);
+                key_bytes.copy_from_slice(
+                    &buffer[payload_start + value.start..payload_start + value.end],
+                );
+                let pos = *write_pos;
+                buffer[pos] = KeyKind::WrappingKey as u8;
+                buffer[pos + 1..pos + 65].copy_from_slice(&*key_bytes);
+                *write_pos = pos + 65;
             }
             Self::Floor { name, version } => {
-                record.push(FLOOR_RECORD);
-                record.extend_from_slice(&hex_digest(&text[name.clone()]));
-                record.extend_from_slice(&version.to_be_bytes());
+                let digest =
+                    hex_digest(&buffer[payload_start + name.start..payload_start + name.end]);
+                let pos = *write_pos;
+                buffer[pos] = FLOOR_RECORD;
+                buffer[pos + 1..pos + 33].copy_from_slice(&digest);
+                buffer[pos + 33..pos + 37].copy_from_slice(&version.to_be_bytes());
+                *write_pos = pos + 37;
+            }
+            Self::BrokerCredential {
+                vault_id,
+                binding_id,
+                credential,
+            } => {
+                let v_len = vault_id.len();
+                let b_len = binding_id.len();
+                let c_len = credential.len();
+                let mut v_buf = [0u8; MAX_VAULT_ID_BYTES];
+                let mut b_buf = [0u8; MAX_VAULT_ID_BYTES];
+                v_buf[..v_len].copy_from_slice(
+                    &buffer[payload_start + vault_id.start..payload_start + vault_id.end],
+                );
+                b_buf[..b_len].copy_from_slice(
+                    &buffer[payload_start + binding_id.start..payload_start + binding_id.end],
+                );
+                let pos = *write_pos;
+                let header_len = 1 + 2 + v_len + 2 + b_len + 4;
+                let cred_dest = pos + header_len;
+                // Move credential bytes first via overlap-safe memmove; v_buf
+                // and b_buf are already safely on the stack.
+                buffer.copy_within(
+                    payload_start + credential.start..payload_start + credential.end,
+                    cred_dest,
+                );
+                let mut cursor = pos;
+                buffer[cursor] = BROKER_CREDENTIAL_RECORD;
+                cursor += 1;
+                buffer[cursor..cursor + 2].copy_from_slice(&(v_len as u16).to_be_bytes());
+                cursor += 2;
+                buffer[cursor..cursor + v_len].copy_from_slice(&v_buf[..v_len]);
+                cursor += v_len;
+                buffer[cursor..cursor + 2].copy_from_slice(&(b_len as u16).to_be_bytes());
+                cursor += 2;
+                buffer[cursor..cursor + b_len].copy_from_slice(&b_buf[..b_len]);
+                cursor += b_len;
+                buffer[cursor..cursor + 4].copy_from_slice(&(c_len as u32).to_be_bytes());
+                *write_pos = cred_dest + c_len;
             }
         }
     }
@@ -354,10 +532,12 @@ fn first(seen: &mut bool, reader: &Reader<'_>, at: usize) -> Result<(), PayloadE
 
 fn read_backup(
     reader: &mut Reader<'_>,
+    format_version: u16,
     keys: &mut impl KeySpans,
 ) -> Result<Option<Range<usize>>, PayloadError> {
-    let (mut created_at, mut producer, mut device_name, mut projects, mut app) =
-        (false, false, false, false, false);
+    let (mut created_at, mut producer, mut device_name, mut app) = (false, false, false, false);
+    let mut project_vault_ids: Option<HashSet<Cow<'_, str>>> = None;
+    let mut broker_vault_ids: Vec<(Range<usize>, usize)> = Vec::new();
     let mut keys_member = None;
     reader.object(MAX_FIELD_NAME_BYTES, |reader, key, at| {
         match key.as_deref() {
@@ -390,8 +570,11 @@ fn read_backup(
                     .map(|_| ())
             }
             Some("projects") => {
-                first(&mut projects, reader, at)?;
-                read_projects(reader)
+                if project_vault_ids.is_some() {
+                    return Err(reader.error_at(PayloadErrorKind::Structure, at));
+                }
+                project_vault_ids = Some(read_projects(reader)?);
+                Ok(())
             }
             Some("app") => {
                 first(&mut app, reader, at)?;
@@ -401,23 +584,40 @@ fn read_backup(
                 if keys_member.is_some() {
                     return Err(reader.error_at(PayloadErrorKind::Structure, at));
                 }
-                reader.optional(|reader| read_keys(reader, keys))?;
+                reader.optional(|reader| {
+                    read_keys(reader, format_version, keys, &mut broker_vault_ids)
+                })?;
                 keys_member = Some(at..reader.at);
                 Ok(())
             }
             _ => Err(reader.error_at(PayloadErrorKind::Structure, at)),
         }
     })?;
-    if created_at && producer && projects {
-        Ok(keys_member)
-    } else {
-        Err(reader.error(PayloadErrorKind::Structure))
+    let Some(project_vault_ids) = project_vault_ids else {
+        return Err(reader.error(PayloadErrorKind::Structure));
+    };
+    if !created_at || !producer {
+        return Err(reader.error(PayloadErrorKind::Structure));
     }
+    for (vault_id_span, entry_at) in broker_vault_ids {
+        if !project_vault_ids.contains(&reader.text[vault_id_span]) {
+            return Err(reader.error_at(PayloadErrorKind::Keys, entry_at));
+        }
+    }
+    Ok(keys_member)
 }
 
-/// `keys`, giving `spans` where each entry lies.
-fn read_keys(reader: &mut Reader<'_>, spans: &mut impl KeySpans) -> Result<(), PayloadError> {
-    let (mut roots, mut sharing, mut wrapping, mut floors) = (false, false, false, false);
+/// `keys`, giving `spans` where each entry lies and recording every
+/// `brokerCredentials` entry's `vaultId` span so the caller can bind it to
+/// `projects`.
+fn read_keys(
+    reader: &mut Reader<'_>,
+    format_version: u16,
+    spans: &mut impl KeySpans,
+    broker_vault_ids: &mut Vec<(Range<usize>, usize)>,
+) -> Result<(), PayloadError> {
+    let (mut roots, mut sharing, mut wrapping, mut floors, mut broker_credentials) =
+        (false, false, false, false, false);
     reader.object(MAX_FIELD_NAME_BYTES, |reader, key, at| {
         match key.as_deref() {
             Some("personalRoots") => {
@@ -436,11 +636,7 @@ fn read_keys(reader: &mut Reader<'_>, spans: &mut impl KeySpans) -> Result<(), P
                         return Err(reader.error(PayloadErrorKind::Structure));
                     };
                     claim(accounts, reader, &account, entry_at)?;
-                    spans.found(KeySpan::Key {
-                        kind: KeyKind::PersonalRoot,
-                        account: Some(account),
-                        value,
-                    });
+                    spans.found(KeySpan::PersonalRoot { account, value });
                     Ok(())
                 })
             }
@@ -463,29 +659,18 @@ fn read_keys(reader: &mut Reader<'_>, spans: &mut impl KeySpans) -> Result<(), P
                         return Err(reader.error_at(PayloadErrorKind::Keys, entry_at));
                     }
                     claim(accounts, reader, &account, entry_at)?;
-                    for (kind, value) in [
-                        (KeyKind::SharingLive, live),
-                        (KeyKind::SharingPending, pending),
-                    ] {
-                        if let Some(value) = value {
-                            spans.found(KeySpan::Key {
-                                kind,
-                                account: Some(account.clone()),
-                                value,
-                            });
-                        }
-                    }
+                    spans.found(KeySpan::Sharing {
+                        account,
+                        live,
+                        pending,
+                    });
                     Ok(())
                 })
             }
             Some("wrappingKey") => {
                 first(&mut wrapping, reader, at)?;
                 let value = reader.hex_text()?;
-                spans.found(KeySpan::Key {
-                    kind: KeyKind::WrappingKey,
-                    account: None,
-                    value,
-                });
+                spans.found(KeySpan::WrappingKey { value });
                 Ok(())
             }
             Some("keyFloors") => {
@@ -504,6 +689,55 @@ fn read_keys(reader: &mut Reader<'_>, spans: &mut impl KeySpans) -> Result<(), P
                     };
                     claim(names, reader, &name, entry_at)?;
                     spans.found(KeySpan::Floor { name, version });
+                    Ok(())
+                })
+            }
+            Some("brokerCredentials") if format_version >= crate::container::FORMAT_VERSION => {
+                first(&mut broker_credentials, reader, at)?;
+                let mut pairs: HashSet<(&str, &str)> = HashSet::new();
+                let mut count = 0;
+                reader.list(|reader| {
+                    reader.skip_whitespace();
+                    let entry_at = reader.at;
+                    if count == MAX_BROKER_CREDENTIAL_ENTRIES {
+                        return Err(reader.error_at(PayloadErrorKind::Keys, entry_at));
+                    }
+                    count += 1;
+                    let (mut vault_id, mut binding_id, mut credential) = (None, None, None);
+                    reader.object(MAX_FIELD_NAME_BYTES, |reader, key, at| {
+                        match key.as_deref() {
+                            Some("vaultId") => {
+                                once(&mut vault_id, reader, at, Reader::safe_id_text)
+                            }
+                            Some("bindingId") => {
+                                once(&mut binding_id, reader, at, Reader::binding_id_text)
+                            }
+                            Some("credential") => once(
+                                &mut credential,
+                                reader,
+                                at,
+                                Reader::base64_broker_credential,
+                            ),
+                            _ => Err(reader.error_at(PayloadErrorKind::Structure, at)),
+                        }
+                    })?;
+                    let (Some(vault_id), Some(binding_id), Some(credential)) =
+                        (vault_id, binding_id, credential)
+                    else {
+                        return Err(reader.error(PayloadErrorKind::Structure));
+                    };
+                    if !pairs.insert((
+                        &reader.text[vault_id.clone()],
+                        &reader.text[binding_id.clone()],
+                    )) {
+                        return Err(reader.error_at(PayloadErrorKind::Keys, entry_at));
+                    }
+                    broker_vault_ids.push((vault_id.clone(), entry_at));
+                    spans.found(KeySpan::BrokerCredential {
+                        vault_id,
+                        binding_id,
+                        credential,
+                    });
                     Ok(())
                 })
             }
@@ -577,6 +811,34 @@ fn is_canonical_base64_of_32_bytes(text: &[u8]) -> bool {
         && digit(text[42]).is_some_and(|value| value & 0b11 == 0)
 }
 
+/// Canonical standard padded base64 of non-empty broker credential bytes,
+/// bounded by [`MAX_BROKER_CREDENTIAL_BYTES`].
+fn is_canonical_standard_base64(text: &[u8]) -> bool {
+    let digit = |byte: u8| match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    if text.is_empty() || text.len() > MAX_BROKER_CREDENTIAL_BYTES || !text.len().is_multiple_of(4)
+    {
+        return false;
+    }
+    let len = text.len();
+    if text[len - 2] == b'=' {
+        text[len - 1] == b'='
+            && text[..len - 3].iter().all(|&byte| digit(byte).is_some())
+            && digit(text[len - 3]).is_some_and(|value| value & 0b1111 == 0)
+    } else if text[len - 1] == b'=' {
+        text[..len - 2].iter().all(|&byte| digit(byte).is_some())
+            && digit(text[len - 2]).is_some_and(|value| value & 0b11 == 0)
+    } else {
+        text.iter().all(|&byte| digit(byte).is_some())
+    }
+}
+
 /// `app`, which fails as [`PayloadErrorKind::App`] where it breaks the
 /// section's rules once it's known to be JSON up to there: an object where
 /// it breaks one, and anything else at its start, once it's read through.
@@ -647,7 +909,7 @@ fn is_direction_control(character: char) -> bool {
 
 /// The projects, checked as they're read, each vault ID once, so a payload
 /// can't make the reader hold more than [`MAX_PROJECTS`] of them.
-fn read_projects(reader: &mut Reader<'_>) -> Result<(), PayloadError> {
+fn read_projects<'a>(reader: &mut Reader<'a>) -> Result<HashSet<Cow<'a, str>>, PayloadError> {
     let mut vault_ids = HashSet::new();
     reader.list(|reader| {
         reader.skip_whitespace();
@@ -661,7 +923,8 @@ fn read_projects(reader: &mut Reader<'_>) -> Result<(), PayloadError> {
         } else {
             Err(reader.error_at(PayloadErrorKind::DuplicateVaultId, at))
         }
-    })
+    })?;
+    Ok(vault_ids)
 }
 
 /// The CLI's index record for a project, around its strings and summaries:
@@ -1129,6 +1392,35 @@ impl<'a> Reader<'a> {
     /// without escapes. Returns where its text lies, never copying it.
     fn base64_key(&mut self) -> Result<Range<usize>, PayloadError> {
         self.stored_text(is_canonical_base64_of_32_bytes)
+    }
+
+    /// A safe vault ID without JSON escapes, measured in place.
+    fn safe_id_text(&mut self) -> Result<Range<usize>, PayloadError> {
+        self.stored_text(|bytes| {
+            !bytes.is_empty()
+                && bytes.len() <= MAX_VAULT_ID_BYTES
+                && std::str::from_utf8(bytes).is_ok_and(is_safe_vault_id)
+        })
+    }
+
+    /// A strict binding ID (`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`, no `..`) without
+    /// JSON escapes, measured in place.
+    fn binding_id_text(&mut self) -> Result<Range<usize>, PayloadError> {
+        self.stored_text(|bytes| {
+            !bytes.is_empty()
+                && bytes.len() <= MAX_VAULT_ID_BYTES
+                && bytes[0].is_ascii_alphanumeric()
+                && bytes
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                && !bytes.windows(2).any(|w| w == b"..")
+        })
+    }
+
+    /// A broker credential encoded as canonical padded standard base64 without
+    /// JSON escapes. Returns where its text lies, never copying it.
+    fn base64_broker_credential(&mut self) -> Result<Range<usize>, PayloadError> {
+        self.stored_text(is_canonical_standard_base64)
     }
 
     fn stored_text(&mut self, valid: impl Fn(&[u8]) -> bool) -> Result<Range<usize>, PayloadError> {
@@ -2728,5 +3020,29 @@ mod tests {
         ];
         let codes: HashSet<_> = kinds.iter().map(|kind| kind.code()).collect();
         assert_eq!(codes.len(), kinds.len());
+    }
+
+    #[test]
+    fn rotate_left_wiped_matches_std_rotate_left_across_all_three_paths() {
+        for (len, mid) in [
+            (0, 0),
+            (10, 0),
+            (10, 10),
+            // suffix_len <= 4096 fast path
+            (5_000, 4_999),
+            (5_000, 904),
+            // mid <= 4096 symmetric fast path (suffix_len > 4096)
+            (10_000, 97),
+            (10_000, 4_096),
+            // both > 4096 reversal path
+            (12_000, 5_000),
+            (12_000, 7_001),
+        ] {
+            let mut actual: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut expected = actual.clone();
+            rotate_left_wiped(&mut actual, mid);
+            expected.rotate_left(mid);
+            assert_eq!(actual, expected, "mismatch for len={len}, mid={mid}");
+        }
     }
 }

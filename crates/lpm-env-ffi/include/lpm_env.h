@@ -9,6 +9,7 @@
 #define LPM_ENV_SEAL_INPUT_LIMIT (64 * 1024)
 #define LPM_ENV_BACKUP_FILE_LIMIT (64 * 1024 * 1024)
 #define LPM_ENV_BACKUP_PASSPHRASE_LIMIT (4 * 1024)
+#define LPM_ENV_BACKUP_RESTORE_PLAN_INPUT_LIMIT (8 * 1024 * 1024)
 #define LPM_ENV_HISTORY_INPUT_LIMIT (4 * 1024 * 1024)
 #define LPM_ENV_OVERRIDES_INPUT_LIMIT (16 * 1024 * 1024)
 
@@ -208,7 +209,11 @@ LPMEnvResult lpm_env_backup_open(const uint8_t *file, size_t file_length,
  *   2 live sharing key, 3 pending sharing key: account digest (32 bytes), key as
  *     44 standard base64 digits;
  *   4 legacy wrapping key: key as 64 lowercase hex digits;
- *   5 key floor: name digest (32 bytes), version as a big-endian uint32.
+ *   5 key floor: name digest (32 bytes), version as a big-endian uint32;
+ *   6 broker credential (format v2, up to 1024 entries): vault_id length
+ *     (big-endian uint16), vault_id bytes, binding_id length (big-endian
+ *     uint16), binding_id bytes, credential length (big-endian uint32),
+ *     canonical standard base64 credential bytes.
  * Keys and floors are written as their stores keep them; an account digest's hex
  * is its store account (sharing keys under "__x25519_private_key__." and its
  * ".pending" form), and a floor's is its file name after
@@ -218,6 +223,31 @@ LPMEnvResult lpm_env_backup_open_split(const uint8_t *file, size_t file_length,
                                      const uint8_t *passphrase, size_t passphrase_length,
                                      size_t *payload_offset, size_t *payload_length,
                                      size_t *keys_offset, size_t *keys_length);
+/* Validate a backup restore against local project protection/conversion states
+ * on this Mac and return the mandatory four-stage restore order. Stage 1
+ * (`protectionAndMarker`) writes the active `protected` marker first and then
+ * the protection record directly (never staged or replaced via
+ * `marker.restore`).
+ * Input {backupProjects: [{vaultId, hasRawValues, rawKeys?: {env: [KEY]},
+ * hasBrokerItems, hasProtection, backupGeneration?}], localProjects:
+ * [{vaultId, exists, isProtected, isConverted, convertedKeys?: {env: [KEY]},
+ * stateUnknown, localGeneration?}]}, at most LPM_ENV_BACKUP_RESTORE_PLAN_INPUT_LIMIT
+ * bytes (at most 10000 projects per list and 100000 total keys). Every backup
+ * project must have an explicit localProjects entry (pass exists: false when
+ * absent from this Mac) or planning fails closed with backup.unknown_local_state;
+ * each protected side requires a non-zero generation (backupGeneration when
+ * hasProtection is true, localGeneration when exists and locally protected),
+ * and writeGenerations[vaultId] returns max(local, backup) + 1.
+ * Output {stages: ["protectionAndMarker", "stageDisabledBrokerItems",
+ * "writeValues", "activateBrokerItems"], projects: [vaultId], writeGenerations:
+ * {vaultId: generation}}. Status 2 refuses malformed JSON, missing required
+ * fields, or invalid vault/env/key/generation values without echoing input.
+ * Status 5 refuses with backup.too_large, backup.too_many_projects,
+ * backup.duplicate_project {vaultId}, backup.inconsistent_project {vaultId},
+ * backup.unknown_local_state {vaultId}, backup.protected_project_downgrade
+ * {vaultId}, or backup.converted_project_raw_values {vaultId}.
+ * status: 0=planned, 2=invalid input, 3=panic, 5=refused. */
+LPMEnvResult lpm_env_backup_plan_restore(const uint8_t *input, size_t length);
 /* Companion storage: records kept next to an env project's values item in the
  * shared credential store, with a feature marker, decided exactly as the CLI
  * decides them. Nothing here reads or writes a store. Each function takes one
@@ -239,10 +269,11 @@ LPMEnvResult lpm_env_companion_account_names(const uint8_t *input, size_t input_
  * scope. Input {vaultId, marker: bytes | null (absent), inventory?: [names] from a
  * names-only listing in the same scope (other projects' names are ignored),
  * overrides?: {bytes: bytes | null} when the overrides record was read, found or
- * not, accessDamage?: why access was found damaged, unfinished?: why a resume
+ * not, protection?: {bytes: bytes | null} when the protection record was read,
+ * found or not, accessDamage?: why access was found damaged, unfinished?: why a resume
  * found the interrupted step can never be finished, hasValues?: whether the
- * values item exists, which a caller that doesn't read overrides may leave out,
- * as unknown}. Output {marker: "absent" |
+ * values item exists, which a caller that reads neither overrides nor
+ * protection may leave out, as unknown}. Output {marker: "absent" |
  * "invalid" | "valid", state, restorePhase, needsResume, level: "ignore" |
  * "readOnly" | "refuse" (null unless valid), unsupported: {feature, version,
  * level} | null, features: [{name, version, ifUnsupported, kinds, state,
@@ -251,12 +282,14 @@ LPMEnvResult lpm_env_companion_account_names(const uint8_t *input, size_t input_
  * reason?, repair:
  * {action: "discardProject" | "removeFeature" | "removeUnlisted", feature?} |
  * null}], repairs: [{action, feature?}], allows: {readExcludingOverrides,
- * readApplyingOverrides, write}, readsOverrides}. readsOverrides says whether
- * the client reads the overrides record, with the values' approval, and
- * assesses again with it: only when the record's contents decide part of the
+ * readApplyingOverrides, write}, readsOverrides, readsProtection}. readsOverrides
+ * says whether the client reads the overrides record, with the values' approval,
+ * and assesses again with it: only when the record's contents decide part of the
  * assessment, inventory shows the record, hasValues is true, and neither
- * accessDamage nor unfinished is given. A record given otherwise is ignored,
- * so its contents never count.
+ * accessDamage nor unfinished is given. readsProtection says the same for the
+ * protection record (which follows values), only when protected is active at a
+ * supported schema version. A record given otherwise is ignored, so its
+ * contents never count.
  * repairs lists what sets every damage right, each once in the order found: a
  * discardProject alone when any damage needs one, none for damaged access.
  * allows applies the operation matrix to the marker and to every damage listed,
@@ -465,8 +498,10 @@ LPMEnvResult lpm_env_overrides_read(const uint8_t *input, size_t input_length);
  * "environmentRenamed", from, to} | {action: "environmentRemoved", environment}
  * | {action: "environmentDuplicated", from, to} | {action: "environmentCreated",
  * environment} | {action: "environmentsChanged", renamed: [{from, to}],
- * removed: [environment]}]}, at most 1024 edits, with at most 1024 renames and
- * removals of environments changed together across them, and at most 131072
+ * removed: [environment]} | {action: "purge", environments?: [environment],
+ * keys?: [key], values?: [blob], tokens?: [blob]}]}, at most 1024 edits, with
+ * at most 1024 list entries across environmentsChanged and purge edits, and at
+ * most 131072
  * names; past any of them is invalid input. hasValues, which every plan
  * states, is false when the project's values item is absent: overrides live
  * beside values, so after the marker's refusals a batch that gives no key an
@@ -504,7 +539,8 @@ LPMEnvResult lpm_env_overrides_read(const uint8_t *input, size_t input_length);
  * to, moved, replaced, kept} | {kind: "notCopied", from, to, count, existing} |
  * {kind: "existing", environment, count} | {kind: "environmentsChanged",
  * moved: [{from, to, moved, replaced, kept}], removed: [{environment,
- * removed}]}. A set's value blob holds UTF-8 text: a value blob past the
+ * removed}]} | {kind: "purged", removed: [{environment, key}]}. A set's or
+ * purge's value blob holds UTF-8 text: a value blob past the
  * input's blobs, or one that isn't UTF-8, is invalid input, refused with the
  * rest of the input's shape. Refusals then come in this order: the marker's
  * (overrides.damaged, overrides.unsupported, overrides.needs_resume); each
@@ -519,7 +555,9 @@ LPMEnvResult lpm_env_overrides_read(const uint8_t *input, size_t input_length);
  * value's size), overrides.denied_name {key} (a name LPM never passes to a
  * process can't be set or unset, only removed), overrides.nul_value {key},
  * overrides.same_environment {environment},
- * overrides.environment_named_twice {environment}, overrides.too_large ({edit,
+ * overrides.environment_named_twice {environment}, overrides.token_too_short
+ * (a non-empty purge token shorter than 4 bytes; never repeated),
+ * overrides.too_large ({edit,
  * key, limit: 102400} for one value, {edit, limit: 4194304} for the values a
  * batch sets, {bytes, limit: 102400} for the record), overrides.no_values,
  * overrides.damaged, overrides.unsupported, overrides.needs_resume,

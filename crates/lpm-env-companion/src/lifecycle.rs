@@ -507,7 +507,12 @@ pub fn plan_unlisted_removal(
     }
     let unlisted = inventory
         .into_iter()
-        .filter(|account| !is_listed(Some(marker), account))
+        .filter(|account| {
+            !is_listed(Some(marker), account)
+                && !account
+                    .kind()
+                    .is_some_and(|kind| crate::graph::PROTECTED.kinds.contains(&kind))
+        })
         .collect();
     let mut plan = Plan {
         vault_id: marker.vault_id.clone(),

@@ -1372,3 +1372,398 @@ fn a_project_without_values_keeps_the_gate_a_plan_with_values_keeps() {
         "damaged"
     );
 }
+
+fn purge(environments: &[&str], keys: &[&str], values: &[&str]) -> Edit {
+    purge_with_tokens(environments, keys, values, &[])
+}
+
+fn purge_with_tokens(
+    environments: &[&str],
+    keys: &[&str],
+    values: &[&str],
+    tokens: &[&str],
+) -> Edit {
+    Edit::Purge {
+        environments: environments.iter().map(|s| (*s).to_owned()).collect(),
+        keys: keys.iter().map(|s| (*s).to_owned()).collect(),
+        values: values
+            .iter()
+            .map(|s| Zeroizing::new((*s).to_owned()))
+            .collect(),
+        tokens: tokens
+            .iter()
+            .map(|s| Zeroizing::new((*s).to_owned()))
+            .collect(),
+    }
+}
+
+#[test]
+fn purge_by_token_catches_url_query_encoded_variants_word_boundaries_and_refuses_short_tokens() {
+    let gate = ProjectGate::Marked(overrides_marker());
+    let record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"DB_QUERY":"postgres://u:p@ssw0rd@h/db?sslmode=require","DB_ENCODED":"postgres://u:p%40ssw0rd@h/db","DB_BARE":"p@ssw0rd","DB_SHORT_PIN":"postgres://u:1234@h/db","PORT":"12345","EMPTY":"","SHORT_FLAG":"ok","KEEP":"unrelated"},"unset":[]}}}"#;
+
+    // Empty string in `values` or `tokens` is a safe no-op.
+    let noop = plan(
+        &gate,
+        Some(record),
+        vec![purge_with_tokens(&[], &[], &[""], &[""])],
+        None,
+    )
+    .expect("empty purge is safe no-op");
+    assert!(noop.mutations.is_empty());
+    assert_eq!(
+        noop.effects,
+        vec![Effect::Purged {
+            removed: Vec::new()
+        }]
+    );
+
+    // Non-empty tokens shorter than 4 raw bytes are refused loudly without echoing.
+    for short in ["xz", "987"] {
+        let err = plan(
+            &gate,
+            Some(record),
+            vec![purge_with_tokens(&[], &[], &[], &[short])],
+            None,
+        )
+        .expect_err("short token must be refused");
+        assert_eq!(
+            err,
+            PlanError::Edit {
+                index: 0,
+                reason: EditError::TokenTooShort,
+            }
+        );
+        assert!(!err.to_string().contains(short));
+    }
+
+    // Literal 5-byte secret containing `%41` is accepted (not refused because its
+    // decoded form is 3 bytes) and purges matching literal overrides.
+    let pct_record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"LITERAL_PCT":"k=a%41b","UNRELATED":"aAb"},"unset":[]}}}"#;
+    let pct_planned = plan(
+        &gate,
+        Some(pct_record),
+        vec![purge_with_tokens(&[], &[], &[], &["a%41b"])],
+        None,
+    )
+    .expect("literal 5-byte token with %XX succeeds");
+    assert_eq!(
+        pct_planned.effects,
+        vec![Effect::Purged {
+            removed: vec![("development".to_owned(), "LITERAL_PCT".to_owned())],
+        }]
+    );
+
+    // Tokens of <= 8 Unicode chars respect word boundaries (matching secret_mask):
+    // 8-char `postgres` skips `postgresql://` and `postgres_admin` while purging `user=postgres`,
+    // and 3-char CJK token respects word boundaries too.
+    let wb_record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"PG_SCHEME":"https://postgresql.org","PG_ADMIN":"postgres_admin","PG_USER":"user=postgres","CJK_EMBED":"あ秘密鍵い","CJK_EXACT":"k=秘密鍵!"},"unset":[]}}}"#;
+    let wb_planned = plan(
+        &gate,
+        Some(wb_record),
+        vec![purge_with_tokens(&[], &[], &[], &["postgres", "秘密鍵"])],
+        None,
+    )
+    .expect("8-char and multibyte word-boundary purge succeeds");
+    assert_eq!(
+        wb_planned.effects,
+        vec![Effect::Purged {
+            removed: vec![
+                ("development".to_owned(), "CJK_EXACT".to_owned()),
+                ("development".to_owned(), "PG_USER".to_owned()),
+            ],
+        }]
+    );
+
+    // Percent-decode buffer reuse wipes prior secret bytes in spare capacity.
+    let mut scratch = Zeroizing::new(Vec::new());
+    percent_decode_lossy_into(b"very_long_secret_%40_tail_bytes_0123456789", &mut scratch);
+    let old_cap = scratch.capacity();
+    percent_decode_lossy_into(b"%41b", &mut scratch);
+    assert_eq!(scratch.as_slice(), b"Ab");
+    assert!(old_cap >= 10);
+    // Inspect spare capacity directly: bytes past len must be zeroed.
+    // SAFETY: `scratch` holds an allocated buffer of `capacity()` initialized
+    // bytes written by the prior decode and wiped by `zeroize()`.
+    let spare = unsafe {
+        std::slice::from_raw_parts(scratch.as_ptr().add(scratch.len()), old_cap - scratch.len())
+    };
+    assert!(
+        spare.iter().all(|&b| b == 0),
+        "spare capacity must not retain prior secret bytes"
+    );
+
+    // Dormant protected v1 marker currently refuses Edit::Purge until protected v1
+    // is marked supported in the final Stack A PR (pin so the flip is explicit).
+    let mut protected_marker = overrides_marker();
+    protected_marker.features.insert(
+        crate::protection::PROTECTION_FEATURE.to_owned(),
+        crate::protection::protected_feature_entry(),
+    );
+    assert!(matches!(
+        plan(
+            &ProjectGate::Marked(protected_marker),
+            Some(record),
+            vec![purge_with_tokens(&[], &[], &[], &["p@ssw0rd"])],
+            None,
+        ),
+        Err(PlanError::Refused(GateError::Unsupported { feature, .. }))
+            if feature == crate::protection::PROTECTION_FEATURE
+    ));
+
+    // `max_stored_len` pruning skips tokens longer than every in-scope override
+    // while keeping a long percent-encoded token whose decoded form fits.
+    let short_val_record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"SHORT_DB":"k=p@ss","KEEP":"ok"},"unset":[]}}}"#;
+    let pruned = plan(
+        &gate,
+        Some(short_val_record),
+        vec![purge_with_tokens(
+            &[],
+            &[],
+            &[],
+            &["way_longer_than_any_stored_override_value", "%70%40%73%73"],
+        )],
+        None,
+    )
+    .expect("long encoded token with short decoded form still matches");
+    assert_eq!(
+        pruned.effects,
+        vec![Effect::Purged {
+            removed: vec![("development".to_owned(), "SHORT_DB".to_owned())],
+        }]
+    );
+
+    // 4..=8 char tokens respect word boundaries: "1234" removes DB_SHORT_PIN
+    // (`:1234@`) without touching `PORT=12345`.
+    let pin_planned = plan(
+        &gate,
+        Some(record),
+        vec![purge_with_tokens(&[], &[], &[], &["1234"])],
+        None,
+    )
+    .expect("4-byte token purge succeeds");
+    assert_eq!(
+        pin_planned.effects,
+        vec![Effect::Purged {
+            removed: vec![("development".to_owned(), "DB_SHORT_PIN".to_owned())],
+        }]
+    );
+
+    // Encoded token `p%40ssw0rd` also matches raw stored values `p@ssw0rd` and
+    // percent-encoded stored values `p%40ssw0rd`.
+    let planned = plan(
+        &gate,
+        Some(record),
+        vec![purge_with_tokens(&[], &[], &[], &["p%40ssw0rd"])],
+        None,
+    )
+    .expect("token purge succeeds");
+    assert_eq!(
+        planned.effects,
+        vec![Effect::Purged {
+            removed: vec![
+                ("development".to_owned(), "DB_BARE".to_owned()),
+                ("development".to_owned(), "DB_ENCODED".to_owned()),
+                ("development".to_owned(), "DB_QUERY".to_owned()),
+            ],
+        }]
+    );
+    let written = written_record(&planned).expect("record rewritten");
+    assert!(written.contains("\"EMPTY\":\"\""));
+    assert!(written.contains("\"PORT\":\"12345\""));
+    assert!(written.contains("\"SHORT_FLAG\":\"ok\""));
+    assert!(written.contains("\"KEEP\":\"unrelated\""));
+    assert!(!written.contains("ssw0rd"));
+}
+
+#[test]
+fn purge_by_token_is_linear_on_repetitive_percent_decoded_values_and_handles_invalid_utf8_escapes()
+{
+    let gate = ProjectGate::Marked(overrides_marker());
+    let big_value = format!("%20{}", "a".repeat(64_000));
+    let invalid_utf8_then_secret = "%FF%FEsecret_token_99";
+    let record = serde_json::json!({
+        "schemaVersion": 2,
+        "vaultId": "proj",
+        "environments": {
+            "development": {
+                "set": {
+                    "BIG": big_value,
+                    "BINARY_PREFIX": invalid_utf8_then_secret,
+                },
+                "unset": []
+            }
+        }
+    })
+    .to_string();
+
+    let mut tokens: Vec<String> = (0..256)
+        .map(|i| format!("{}b{i}", "a".repeat(4_000)))
+        .collect();
+    tokens.push("secret_token_99".to_owned());
+    let token_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+
+    let planned = plan(
+        &gate,
+        Some(&record),
+        vec![purge_with_tokens(&[], &[], &[], &token_refs)],
+        None,
+    )
+    .expect("linear-time token purge succeeds");
+    assert_eq!(
+        planned.effects,
+        vec![Effect::Purged {
+            removed: vec![("development".to_owned(), "BINARY_PREFIX".to_owned())],
+        }]
+    );
+}
+
+#[test]
+fn purge_removes_matching_keys_and_values_across_all_environments() {
+    let gate = ProjectGate::Marked(overrides_marker());
+    let record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"DATABASE_URL":"postgres://u:secret@h/db","DIRECT_URL":"postgres://u:secret@h/db","KEEP":"safe"},"unset":["OLD_KEY"]},"production":{"set":{"ALIAS_DB":"postgres://u:secret@h/db","OTHER":"keep"},"unset":["DATABASE_URL"]}}}"#;
+
+    let planned = plan(
+        &gate,
+        Some(record),
+        vec![purge(
+            &[],
+            &["DATABASE_URL", "OLD_KEY"],
+            &["postgres://u:secret@h/db"],
+        )],
+        None,
+    )
+    .expect("purge succeeds");
+
+    assert_eq!(
+        planned.effects,
+        vec![Effect::Purged {
+            removed: vec![
+                ("development".to_owned(), "DATABASE_URL".to_owned()),
+                ("development".to_owned(), "DIRECT_URL".to_owned()),
+                ("development".to_owned(), "OLD_KEY".to_owned()),
+                ("production".to_owned(), "ALIAS_DB".to_owned()),
+                ("production".to_owned(), "DATABASE_URL".to_owned()),
+            ],
+        }]
+    );
+    let written = written_record(&planned).expect("record rewritten");
+    assert!(written.contains("\"KEEP\":\"safe\""));
+    assert!(written.contains("\"OTHER\":\"keep\""));
+    assert!(!written.contains("secret"));
+    assert!(!written.contains("DATABASE_URL"));
+    assert!(!written.contains("DIRECT_URL"));
+    assert!(!written.contains("ALIAS_DB"));
+    assert!(!written.contains("OLD_KEY"));
+}
+
+#[test]
+fn purge_scoped_to_environments_leaves_other_environments_intact() {
+    let gate = ProjectGate::Marked(overrides_marker());
+    let record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"A":"v1"},"unset":[]},"production":{"set":{"A":"v1"},"unset":[]}}}"#;
+
+    let planned = plan(
+        &gate,
+        Some(record),
+        vec![purge(&["development"], &["A"], &[])],
+        None,
+    )
+    .expect("scoped purge succeeds");
+
+    assert_eq!(
+        planned.effects,
+        vec![Effect::Purged {
+            removed: vec![("development".to_owned(), "A".to_owned())],
+        }]
+    );
+    let written = written_record(&planned).expect("record rewritten");
+    assert!(!written.contains("development"));
+    assert!(written.contains("\"production\":{\"set\":{\"A\":\"v1\""));
+}
+
+#[test]
+fn purge_emptying_record_deletes_overrides_record_and_preserves_other_features() {
+    let marker = with_history(overrides_marker());
+    let gate = ProjectGate::Marked(marker);
+    let record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"SECRET":"val"},"unset":[]}}}"#;
+
+    let need = needed(plan(
+        &gate,
+        Some(record),
+        vec![purge(&[], &[], &["val"])],
+        None,
+    ));
+    assert_eq!(need, Some(InventoryNeed::Project));
+
+    let mut project = history_inventory();
+    project.push(overrides_account());
+    let inv = project_inventory(project);
+    let planned = plan(
+        &gate,
+        Some(record),
+        vec![purge(&[], &[], &["val"])],
+        Some(&inv),
+    )
+    .expect("purge removes last override and record");
+
+    assert_eq!(
+        planned.effects,
+        vec![Effect::Purged {
+            removed: vec![("development".to_owned(), "SECRET".to_owned())],
+        }]
+    );
+    assert_eq!(deleted(&planned), vec![overrides_account().name()]);
+    let next_marker = written_marker(&planned).expect("marker kept for history");
+    assert!(!next_marker.features.contains_key(OVERRIDES_KIND));
+    assert!(next_marker.features.contains_key(crate::history::FEATURE));
+}
+
+#[test]
+fn purge_respects_case_insensitive_key_matching_and_redacts_debug() {
+    let gate = ProjectGate::Marked(overrides_marker());
+    let record = r#"{"schemaVersion":2,"vaultId":"proj","environments":{"development":{"set":{"db_pass":"secret-value","KEEP":"ok"},"unset":[]}}}"#;
+
+    let edit = purge(&[], &["DB_PASS"], &["secret-value"]);
+    let debug = format!("{edit:?}");
+    assert!(!debug.contains("secret-value"), "Debug must redact values");
+    assert!(debug.contains("value_count: 1"));
+
+    let planned =
+        plan_change_with_case_policy(VAULT, &gate, Some(record.as_bytes()), &[edit], None, true)
+            .expect("case-insensitive purge succeeds");
+    assert_eq!(
+        planned.effects,
+        vec![Effect::Purged {
+            removed: vec![("development".to_owned(), "db_pass".to_owned())],
+        }]
+    );
+}
+
+#[test]
+fn purge_validates_environments_and_keys_and_succeeds_without_values() {
+    assert_eq!(
+        check_edit(&purge(&["bad env!"], &[], &[])),
+        Err(EditError::InvalidEnvironment("bad env!".to_owned()))
+    );
+    assert_eq!(
+        check_edit(&purge(&[], &["1BAD_KEY"], &[])),
+        Err(EditError::InvalidKey)
+    );
+    assert!(
+        check_edit(&purge(&[], &["LD_PRELOAD"], &[])).is_ok(),
+        "purge accepts denied variable names so stale overrides can be removed"
+    );
+
+    let planned = plan_without_values(
+        &ProjectGate::Plain,
+        &[purge(&["development"], &["SECRET"], &["val"])],
+    )
+    .expect("purge on project without values succeeds as no-op");
+    assert!(planned.mutations.is_empty());
+    assert_eq!(
+        planned.effects,
+        vec![Effect::Purged {
+            removed: Vec::new(),
+        }]
+    );
+}
