@@ -600,21 +600,31 @@ impl HttpBrokerServer {
     /// Shuts down the shared listener and revokes all active sessions concurrently.
     pub async fn shutdown(&self) {
         let _ = self.shared.shutdown_tx.send(true);
+        // Drain and signal currently active sessions synchronously BEFORE
+        // awaiting the accept task so live tunnels observe revocation
+        // immediately even if an outer timeout drops `shutdown()`.
+        let mut all: Vec<Arc<ActiveSession>> = {
+            let mut guard = self.shared.sessions.write();
+            guard.drain().map(|(_, s)| s).collect()
+        };
+        for s in &all {
+            s.revoked.store(true, Ordering::Release);
+            let _ = s.revoke_tx.send(true);
+        }
         let handle = self.accept_task.lock().take();
         if let Some(handle) = handle {
             handle.abort();
             let _ = handle.await;
         }
-        let all: Vec<Arc<ActiveSession>> = {
+        let stragglers: Vec<Arc<ActiveSession>> = {
             let mut guard = self.shared.sessions.write();
             guard.drain().map(|(_, s)| s).collect()
         };
-        // Signal revocation synchronously before spawning drain tasks so live
-        // tunnels observe cancellation immediately even under runtime load.
-        for s in &all {
+        for s in &stragglers {
             s.revoked.store(true, Ordering::Release);
             let _ = s.revoke_tx.send(true);
         }
+        all.extend(stragglers);
         let mut join = tokio::task::JoinSet::new();
         for s in all {
             join.spawn(async move {

@@ -22,6 +22,8 @@ typedef struct LPMAgentHandle LPMAgentHandle;
  *
  * Every returned LPMAgentResult MUST be passed back to lpm_agent_release(),
  * which wipes data bytes before freeing them.
+ *
+ * All `now_ms` parameters are Unix epoch timestamps in milliseconds.
  */
 typedef struct {
     uint32_t status;

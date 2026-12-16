@@ -407,6 +407,7 @@ struct LiveSession {
     http_env_keys: BTreeSet<String>,
     touched_databases: BTreeSet<String>,
     binding_use_counts: BTreeMap<String, u64>,
+    resumed_from: Option<(SessionId, Option<u64>)>,
 }
 
 impl LiveSession {
@@ -487,6 +488,7 @@ pub struct SessionManager {
     held_bindings: BTreeMap<String, BTreeSet<String>>,
     update_draining: bool,
     relay_throttled: bool,
+    last_now_ms: u64,
 }
 
 impl SessionManager {
@@ -517,6 +519,45 @@ impl SessionManager {
     #[inline]
     pub fn is_relay_throttled(&self) -> bool {
         self.relay_throttled
+    }
+
+    #[inline]
+    pub(crate) fn observe_now_ms(&mut self, now_ms: u64) {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocate_test_orphan_ports(
+        &mut self,
+        sid: &SessionId,
+        pg_count: usize,
+        need_http: bool,
+        now_ms: u64,
+    ) {
+        let reqs: Vec<(String, Option<u16>, bool)> = (0..pg_count)
+            .map(|i| (format!("pg-orphan-{i}"), None, false))
+            .collect();
+        let _ = self
+            .ports
+            .allocate_session(now_ms, sid, &reqs, need_http)
+            .expect("allocate orphan test ports");
+    }
+
+    fn insert_ended_tombstone(&mut self, sid: SessionId, info: EndedSessionInfo) {
+        if !self.ended_sessions.contains_key(&sid) {
+            while self.ended_sessions.len() >= MAX_ENDED_SESSION_TOMBSTONES {
+                let Some(oldest) = self
+                    .ended_sessions
+                    .iter()
+                    .min_by_key(|(_, info)| info.ended_at_ms)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.ended_sessions.remove(&oldest);
+            }
+        }
+        self.ended_sessions.insert(sid, info);
     }
 
     #[inline]
@@ -608,18 +649,7 @@ impl SessionManager {
             .into_iter()
             .take(MAX_ENDED_SESSION_TOMBSTONES)
         {
-            while self.ended_sessions.len() >= MAX_ENDED_SESSION_TOMBSTONES {
-                let Some(oldest) = self
-                    .ended_sessions
-                    .iter()
-                    .min_by_key(|(_, info)| info.ended_at_ms)
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                self.ended_sessions.remove(&oldest);
-            }
-            self.ended_sessions.insert(
+            self.insert_ended_tombstone(
                 ended.session_id,
                 EndedSessionInfo {
                     home_digest: sanitize_text(&ended.home_digest, &[]),
@@ -653,6 +683,7 @@ impl SessionManager {
     /// queuing Relay revoke requests into `pending_relay_revokes` so callers
     /// that do not drain revokes directly never drop a Relay revoke.
     pub fn reap_expired(&mut self, now_ms: u64) -> Vec<RelayRevokeRequest> {
+        self.observe_now_ms(now_ms);
         self.ports.reap_expired_holds(now_ms);
         for info in self.ended_sessions.values_mut() {
             if !info.scrub_secrets.is_empty()
@@ -706,9 +737,7 @@ impl SessionManager {
     /// their ports into a 60-second hold so no new session immediately collides
     /// with a port Relay is still tearing down.
     pub fn recover_after_panic(&mut self) {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
+        let now_ms = self.last_now_ms;
         let live_ids: Vec<SessionId> = self.sessions.keys().cloned().collect();
         for sid in live_ids {
             if let Some(session) = self.sessions.remove(&sid) {
@@ -724,6 +753,8 @@ impl SessionManager {
                 );
             }
         }
+        // Reclaim any ports allocated before a panic that never reached `sessions.insert`.
+        self.ports.release_all(now_ms);
     }
 
     /// Opens a new Level-3 session (or resumes PostgreSQL bindings after an
@@ -769,7 +800,7 @@ impl SessionManager {
                 .or_else(|| self.known_session_deadlines.get(prev_id).copied())
             {
                 if now_ms >= orig_exp {
-                    self.ended_sessions.insert(
+                    self.insert_ended_tombstone(
                         prev_id.clone(),
                         EndedSessionInfo {
                             home_digest: request.home.home_digest.clone(),
@@ -1114,6 +1145,28 @@ impl SessionManager {
         };
 
         let locked_grant = LockedRelayGrant::from_grant(&relay_grant);
+        // Retire a resumed predecessor ID so it cannot be replayed repeatedly
+        // to mint multiple live sessions, while recording enough rollback state
+        // for `abort_failed_open` to restore it if the initial Relay grant fails.
+        let resumed_from = if is_pg_resume && let Some(prev_id) = &request.resume_session_id {
+            let prev_deadline = self.known_session_deadlines.remove(prev_id);
+            self.insert_ended_tombstone(
+                prev_id.clone(),
+                EndedSessionInfo {
+                    home_digest: request.home.home_digest.clone(),
+                    vault_id: request.vault_id.clone(),
+                    reason: SessionEndReason::Closed,
+                    ended_at_ms: now_ms,
+                    hard_expires_at_ms,
+                    pg_binding_ids: pg_binding_ids.clone(),
+                    scrub_secrets: Vec::new(),
+                },
+            );
+            Some((prev_id.clone(), prev_deadline))
+        } else {
+            None
+        };
+
         let live = LiveSession {
             session_id: session_id.clone(),
             home_digest: request.home.home_digest.clone(),
@@ -1134,28 +1187,11 @@ impl SessionManager {
             http_env_keys,
             touched_databases: BTreeSet::new(),
             binding_use_counts: BTreeMap::new(),
+            resumed_from,
         };
         self.known_session_deadlines
             .insert(session_id.clone(), hard_expires_at_ms);
         self.sessions.insert(session_id, live);
-
-        // Retire a resumed predecessor ID so it cannot be replayed repeatedly
-        // to mint multiple live sessions.
-        if is_pg_resume && let Some(prev_id) = &request.resume_session_id {
-            self.known_session_deadlines.remove(prev_id);
-            self.ended_sessions.insert(
-                prev_id.clone(),
-                EndedSessionInfo {
-                    home_digest: request.home.home_digest.clone(),
-                    vault_id: request.vault_id.clone(),
-                    reason: SessionEndReason::Closed,
-                    ended_at_ms: now_ms,
-                    hard_expires_at_ms,
-                    pg_binding_ids: BTreeSet::new(),
-                    scrub_secrets: Vec::new(),
-                },
-            );
-        }
 
         Ok(PreparedSessionOpen {
             opened,
@@ -1165,7 +1201,16 @@ impl SessionManager {
 
     /// Rolls back a session whose initial Relay grant failed before becoming live.
     pub fn abort_failed_open(&mut self, session_id: &SessionId) -> bool {
-        let existed = self.sessions.remove(session_id).is_some();
+        let removed = self.sessions.remove(session_id);
+        let existed = removed.is_some();
+        if let Some(live) = removed
+            && let Some((prev_id, prev_deadline)) = live.resumed_from
+        {
+            self.ended_sessions.remove(&prev_id);
+            if let Some(orig_exp) = prev_deadline {
+                self.known_session_deadlines.insert(prev_id, orig_exp);
+            }
+        }
         self.known_session_deadlines.remove(session_id);
         self.ports.abort_session(session_id);
         existed
@@ -1331,19 +1376,8 @@ impl SessionManager {
         reason: SessionEndReason,
         now_ms: u64,
     ) {
-        while self.ended_sessions.len() >= MAX_ENDED_SESSION_TOMBSTONES {
-            let Some(oldest) = self
-                .ended_sessions
-                .iter()
-                .min_by_key(|(_, info)| info.ended_at_ms)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.ended_sessions.remove(&oldest);
-        }
         self.known_session_deadlines.remove(sid);
-        self.ended_sessions.insert(
+        self.insert_ended_tombstone(
             sid.clone(),
             EndedSessionInfo {
                 home_digest: session.home_digest,

@@ -148,6 +148,7 @@ impl BrokerCore {
         current_generation: u64,
         now_ms: u64,
     ) -> (WindowAccessDecision, Vec<String>) {
+        self.sessions.observe_now_ms(now_ms);
         let locked = self.locked_cache.is_screen_locked();
         let (decision, removal) =
             self.windows
@@ -166,6 +167,7 @@ impl BrokerCore {
         prompt_id: &str,
         now_ms: u64,
     ) -> Option<ResolvedPrompt> {
+        self.sessions.observe_now_ms(now_ms);
         let (resolved, removal) = self.windows.resolve_prompt_approved(prompt_id, now_ms);
         self.apply_window_removal(&removal);
         let (prompt, replaced) = resolved?;
@@ -187,6 +189,7 @@ impl BrokerCore {
         payload: &[u8],
         now_ms: u64,
     ) -> bool {
+        self.sessions.observe_now_ms(now_ms);
         let mode = match (window_id, approval_mode) {
             (Some(wid), _) => {
                 let expected_key = scope.to_window_key();
@@ -232,6 +235,7 @@ impl BrokerCore {
         window_id: Option<&str>,
         now_ms: u64,
     ) -> Option<Zeroizing<Vec<u8>>> {
+        self.sessions.observe_now_ms(now_ms);
         let removal = self.windows.reap_expired(now_ms);
         self.apply_window_removal(&removal);
         if !self.locked_cache.is_screen_locked() {
@@ -326,6 +330,7 @@ impl BrokerCore {
         event: SystemLifecycleEvent,
         now_ms: u64,
     ) -> ManageEffects {
+        self.sessions.observe_now_ms(now_ms);
         let mut effects = ManageEffects::default();
         match event {
             SystemLifecycleEvent::ScreenLocked => {
@@ -357,6 +362,7 @@ impl BrokerCore {
         payload: &[u8],
         now_ms: u64,
     ) -> bool {
+        self.sessions.observe_now_ms(now_ms);
         let expected_key = scope.to_window_key();
         let (expiry, removal) = self.windows.verify_window_for_scope(
             window_id,
@@ -385,6 +391,7 @@ impl BrokerCore {
         current_mdat_fingerprint: &str,
         now_ms: u64,
     ) -> Option<Zeroizing<Vec<u8>>> {
+        self.sessions.observe_now_ms(now_ms);
         let expected_key = scope.to_window_key();
         let (expiry, removal) = self.windows.verify_window_for_scope(
             window_id,
@@ -440,6 +447,7 @@ impl BrokerCore {
     /// Dispatches a Vault `.manage` request and returns the reply plus any
     /// Relay revocations / prompt dismissals for the host to execute.
     pub fn handle_manage(&mut self, request: ManageRequest, now_ms: u64) -> ManageEffects {
+        self.sessions.observe_now_ms(now_ms);
         let mut effects = ManageEffects::default();
         match request {
             ManageRequest::ListState => {
@@ -916,5 +924,233 @@ mod tests {
             .open_session(&req, &wrong_gen_meta, &[sample_pg()], &[], None, now_ms)
             .expect_err("window approved for gen 1 must not open session for gen 2");
         assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
+    }
+
+    #[test]
+    fn window_copy_put_and_get_reject_mismatched_scope_and_generation_at_core_boundary() {
+        let mut core = BrokerCore::new();
+        let now_ms = 1_800_000_000_000u64;
+        let vault_id = "0123456789abcdef0123456789abcdef".to_owned();
+        let home = sample_home();
+
+        let pre = core.handle_manage(
+            ManageRequest::PreApproveWindow {
+                home: home.clone(),
+                vault_id: vault_id.clone(),
+                desktop_session_id: "501-aqua".to_owned(),
+                environment_class: EnvironmentClass::Production,
+                app_label: "Terminal".to_owned(),
+                agent_qualifier: None,
+                generation: 3,
+                duration_secs: Some(600),
+            },
+            now_ms,
+        );
+        let wid = pre.response.unwrap().created_window_id.unwrap();
+
+        let valid_scope = LockedCacheCallerScope {
+            home: &home,
+            vault_id: &vault_id,
+            desktop_session_id: "501-aqua",
+            environment_class: EnvironmentClass::Production,
+            app_label: "Terminal",
+            agent_qualifier: None,
+            generation: 3,
+        };
+        let wrong_app_scope = LockedCacheCallerScope {
+            app_label: "Cursor",
+            ..valid_scope
+        };
+        let wrong_gen_scope = LockedCacheCallerScope {
+            generation: 4,
+            ..valid_scope
+        };
+
+        // Put with wrong app or generation must fail closed.
+        assert!(!core.window_copy_put(
+            &wrong_app_scope,
+            &wid,
+            "values",
+            "mdat-1".to_owned(),
+            b"secret-blob",
+            now_ms,
+        ));
+        assert!(!core.window_copy_put(
+            &wrong_gen_scope,
+            &wid,
+            "values",
+            "mdat-1".to_owned(),
+            b"secret-blob",
+            now_ms,
+        ));
+
+        // Put with matching scope succeeds; get with wrong app or generation fails closed.
+        assert!(core.window_copy_put(
+            &valid_scope,
+            &wid,
+            "values",
+            "mdat-1".to_owned(),
+            b"secret-blob",
+            now_ms,
+        ));
+        assert!(
+            core.window_copy_get(&wrong_app_scope, &wid, "values", "mdat-1", now_ms)
+                .is_none()
+        );
+        assert!(
+            core.window_copy_get(&wrong_gen_scope, &wid, "values", "mdat-1", now_ms)
+                .is_none()
+        );
+        assert_eq!(
+            core.window_copy_get(&valid_scope, &wid, "values", "mdat-1", now_ms)
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(b"secret-blob".as_slice())
+        );
+    }
+
+    #[test]
+    fn resumed_predecessor_session_id_cannot_be_replayed_and_recovers_on_abort_failed_open() {
+        let mut core = BrokerCore::new();
+        let now_ms = 1_800_000_000_000u64;
+        let vault_id = "0123456789abcdef0123456789abcdef".to_owned();
+        let meta = SessionOpenMetadata {
+            desktop_session_id: "501-aqua".to_owned(),
+            app_label: "Terminal".to_owned(),
+            agent_qualifier: None,
+            window_id: None,
+            approval_mode: SessionApprovalMode::ApprovalOff,
+            bindings_generation: 1,
+            sensitive_environments: BTreeSet::new(),
+            preload_enabled: true,
+        };
+        let initial_req = OpenSessionRequest {
+            home: sample_home(),
+            vault_id,
+            environment: "development".to_owned(),
+            project_root: None,
+            command_label: Some("lpm dev".to_owned()),
+            binding_ids: None,
+            requested_lifetime_secs: Some(3600),
+            resume_ports: BTreeMap::new(),
+            resume_session_id: None,
+            resume_had_https: false,
+            mode: RequestMode::Normal,
+        };
+        let initial = core
+            .open_session(&initial_req, &meta, &[sample_pg()], &[], None, now_ms)
+            .expect("initial open");
+        let prev_id = initial.opened.session_id.clone();
+        let prev_port = initial.relay_grant.pg_bindings[0].local_port;
+        let exported = core.sessions.export_persistent_state();
+
+        // Simulate Agent restart: new core with imported persistent state (including deadline).
+        let mut restarted = BrokerCore::new();
+        restarted.sessions.import_persistent_state(exported);
+
+        let mut resume_ports = BTreeMap::new();
+        resume_ports.insert("pg-1".to_owned(), prev_port);
+        let resume_req = OpenSessionRequest {
+            resume_ports,
+            resume_session_id: Some(prev_id),
+            ..initial_req
+        };
+
+        // First resume attempt fails during Relay grant and aborts: predecessor must be restored.
+        let failed_resume = restarted
+            .open_session(
+                &resume_req,
+                &meta,
+                &[sample_pg()],
+                &[],
+                None,
+                now_ms + 1_000,
+            )
+            .expect("first resume attempt");
+        assert!(
+            restarted
+                .sessions
+                .abort_failed_open(&failed_resume.opened.session_id)
+        );
+
+        // Retrying resume with the same predecessor succeeds and keeps the original 12 h cap.
+        let committed_resume = restarted
+            .open_session(
+                &resume_req,
+                &meta,
+                &[sample_pg()],
+                &[],
+                None,
+                now_ms + 2_000,
+            )
+            .expect("retry resume after abort_failed_open must succeed");
+        assert_eq!(
+            committed_resume.relay_grant.pg_bindings[0].local_port,
+            prev_port
+        );
+        assert!(committed_resume.opened.expires_at_ms <= initial.opened.expires_at_ms);
+
+        // Replaying the committed predecessor ID a second time MUST fail with SessionEnded.
+        let replay_err = restarted
+            .open_session(
+                &resume_req,
+                &meta,
+                &[sample_pg()],
+                &[],
+                None,
+                now_ms + 3_000,
+            )
+            .expect_err("replaying retired predecessor session_id must fail");
+        assert_eq!(replay_err.code, BrokerErrorCode::SessionEnded);
+    }
+
+    #[test]
+    fn handle_relay_restarted_preserves_pending_dismissed_prompts() {
+        let mut core = BrokerCore::new();
+        let now_ms = 1_800_000_000_000u64;
+        let key = WindowKey {
+            home: sample_home(),
+            vault_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            desktop_session_id: "501-aqua".to_owned(),
+            environment_class: EnvironmentClass::Production,
+            app_label: "Terminal".to_owned(),
+            agent_qualifier: None,
+        };
+        let (decision, _) = core.request_window(key, "w1".to_owned(), 1, now_ms);
+        let prompt_id = match decision {
+            WindowAccessDecision::NeedsPrompt { prompt_id, .. } => prompt_id,
+            other => panic!("expected NeedsPrompt, got {other:?}"),
+        };
+
+        // Relay restart happens after the 120 s prompt timeout expires.
+        let _regrants = core.handle_relay_restarted(now_ms + 180_000);
+
+        // The next tick MUST still report the expired prompt's dismissed ID.
+        let ticked = core.tick(now_ms + 181_000);
+        assert!(
+            ticked.dismissed_prompt_ids.contains(&prompt_id),
+            "handle_relay_restarted must not drop pending dismissed prompt IDs"
+        );
+    }
+
+    #[test]
+    fn recover_after_panic_reclaims_orphaned_ports_not_yet_inserted_into_sessions() {
+        let mut core = BrokerCore::new();
+        let now_ms = 1_800_000_000_000u64;
+        core.tick(now_ms);
+
+        // Simulate a panic in `open_session` after port allocation but before `sessions.insert`.
+        let orphan_sid = lpm_broker_protocol::SessionId::new("s_orphan_panic_0001").unwrap();
+        core.sessions
+            .allocate_test_orphan_ports(&orphan_sid, 2, true, now_ms);
+        assert_eq!(core.sessions.ports().active_count(), 3);
+
+        core.reset_volatile_state_after_panic();
+        assert_eq!(core.sessions.ports().active_count(), 0);
+        assert_eq!(core.sessions.ports().held_count(), 3);
+
+        // After the 60 s port hold expires at the observed simulated clock, all 3 ports are free.
+        core.tick(now_ms + 61_000);
+        assert_eq!(core.sessions.ports().held_count(), 0);
     }
 }

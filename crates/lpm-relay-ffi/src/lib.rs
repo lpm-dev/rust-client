@@ -157,25 +157,25 @@ impl RelayState {
     }
 }
 
-struct InFlightEndCheckGuard(Arc<RelayShared>);
+struct InFlightTeardownGuard(Arc<RelayShared>);
 
-impl InFlightEndCheckGuard {
+impl InFlightTeardownGuard {
     fn acquire(shared: &Arc<RelayShared>) -> Self {
-        shared.in_flight_end_checks.fetch_add(1, Ordering::AcqRel);
+        shared.in_flight_teardowns.fetch_add(1, Ordering::AcqRel);
         Self(Arc::clone(shared))
     }
 }
 
-impl Drop for InFlightEndCheckGuard {
+impl Drop for InFlightTeardownGuard {
     fn drop(&mut self) {
-        self.0.in_flight_end_checks.fetch_sub(1, Ordering::AcqRel);
+        self.0.in_flight_teardowns.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 struct RelayShared {
     state: Mutex<RelayState>,
     events: Mutex<VecDeque<RelayEvent>>,
-    in_flight_end_checks: AtomicUsize,
+    in_flight_teardowns: AtomicUsize,
     end_check_semaphore: Arc<Semaphore>,
 }
 
@@ -184,7 +184,7 @@ impl RelayShared {
         Self {
             state: Mutex::new(RelayState::new()),
             events: Mutex::new(VecDeque::new()),
-            in_flight_end_checks: AtomicUsize::new(0),
+            in_flight_teardowns: AtomicUsize::new(0),
             end_check_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_END_CHECKS)),
         }
     }
@@ -593,7 +593,8 @@ pub unsafe extern "C" fn lpm_relay_release(result: LPMRelayResult) {
 
 /// # Safety
 /// `handle` must be valid. When `callback` is non-null, `user_data` must remain
-/// valid until `lpm_relay_destroy` returns, and `callback` must be thread-safe.
+/// valid until `lpm_relay_destroy` returns and any already-in-flight callback
+/// invocation has returned, and `callback` must be thread-safe.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpm_relay_set_unix_dial_callback(
     handle: *mut LPMRelayHandle,
@@ -1352,10 +1353,11 @@ struct DetachedSession {
     http_server: Option<Arc<HttpBrokerServer>>,
     shutdown_http_server: bool,
     http_cursor: SessionLogCursor,
+    _teardown_guard: InFlightTeardownGuard,
 }
 
 fn detach_session(
-    shared: &RelayShared,
+    shared: &Arc<RelayShared>,
     session_id: &SessionId,
     abort_expiry_timer: bool,
 ) -> Option<DetachedSession> {
@@ -1367,6 +1369,10 @@ fn detach_session(
             None
         }
         SessionSlot::Active(mut sess) => {
+            // Acquire the teardown guard while still holding `state.lock()` so
+            // `lpm_relay_check_drained` cannot observe an empty session map
+            // before teardown completes and end-checks are spawned.
+            let teardown_guard = InFlightTeardownGuard::acquire(shared);
             if abort_expiry_timer && let Some(abort) = sess.expiry_abort.take() {
                 abort.abort();
             } else {
@@ -1393,6 +1399,7 @@ fn detach_session(
                 http_server,
                 shutdown_http_server,
                 http_cursor: sess.http_cursor,
+                _teardown_guard: teardown_guard,
             })
         }
     }
@@ -1409,6 +1416,7 @@ async fn revoke_session_async(
     let Some(detached) = detach_session(&shared, &session_id, abort_expiry_timer) else {
         return (false, 0);
     };
+    let _teardown_guard = detached._teardown_guard;
 
     // Fan out HTTP session revocation and ALL PG binding revocations
     // CONCURRENTLY under one shared <= 85 ms budget (strictly above PG's 65 ms
@@ -1480,7 +1488,7 @@ fn spawn_pg_end_checks(
     for (binding_id, pg) in pg_for_checks {
         let shared_bg = Arc::clone(shared);
         let sid_bg = session_id.clone();
-        let guard = InFlightEndCheckGuard::acquire(&shared_bg);
+        let guard = InFlightTeardownGuard::acquire(&shared_bg);
         tokio::spawn(async move {
             let _guard = guard;
             let _permit = shared_bg.end_check_semaphore.acquire().await;
@@ -1701,17 +1709,19 @@ pub unsafe extern "C" fn lpm_relay_revoke_all(handle: *mut LPMRelayHandle) -> LP
         // SAFETY: Non-null handle created by `lpm_relay_create`.
         let h = unsafe { &*handle };
         let started = Instant::now();
-        let (all_sessions, all_servers) = {
+        let (all_sessions, all_servers, teardown_guard) = {
             let mut st = h.shared.state.lock();
-            (
-                std::mem::take(&mut st.sessions),
-                std::mem::take(&mut st.http_servers),
-            )
+            let sessions = std::mem::take(&mut st.sessions);
+            let servers = std::mem::take(&mut st.http_servers);
+            let guard = (!sessions.is_empty() || !servers.is_empty())
+                .then(|| InFlightTeardownGuard::acquire(&h.shared));
+            (sessions, servers, guard)
         };
         let revoked_count = all_sessions.len() as u32;
         let mut end_check_batches = Vec::new();
         let shared_for_revokes = Arc::clone(&h.shared);
         h.runtime.block_on(async move {
+            let _teardown_guard = teardown_guard;
             let mut join_set = JoinSet::new();
             for (sid, slot) in all_sessions {
                 match slot {
@@ -1914,19 +1924,17 @@ pub unsafe extern "C" fn lpm_relay_poll_events(
         }
         let mut http_items = Vec::new();
         let mut pg_items = Vec::new();
+        let mut health_event = None;
         {
             let mut st = h.shared.state.lock();
             if let Some(prio) = scheduling_priority
                 && st.last_reported_throttled != Some(relay_throttled)
             {
                 st.last_reported_throttled = Some(relay_throttled);
-                push_event(
-                    &h.shared.events,
-                    RelayEvent::HealthSample {
-                        scheduling_priority: prio,
-                        relay_throttled,
-                    },
-                );
+                health_event = Some(RelayEvent::HealthSample {
+                    scheduling_priority: prio,
+                    relay_throttled,
+                });
             }
             for (sid, slot) in &st.sessions {
                 let SessionSlot::Active(sess) = slot else {
@@ -1949,6 +1957,9 @@ pub unsafe extern "C" fn lpm_relay_poll_events(
                     });
                 }
             }
+        }
+        if let Some(ev) = health_event {
+            push_event(&h.shared.events, ev);
         }
 
         // Collect incremental HTTP log deltas outside `state.lock()`.
@@ -2065,11 +2076,16 @@ pub unsafe extern "C" fn lpm_relay_check_drained(
         let Ok(req) = serde_json::from_slice::<RelayLeaseRequest>(raw) else {
             return failure(STATUS_INVALID_INPUT, "invalid_json");
         };
-        let active_sessions = h.shared.state.lock().sessions.len() as u32;
-        let in_flight_checks = h.shared.in_flight_end_checks.load(Ordering::Acquire);
+        let (active_sessions, in_flight_teardowns) = {
+            let st = h.shared.state.lock();
+            (
+                st.sessions.len() as u32,
+                h.shared.in_flight_teardowns.load(Ordering::Acquire),
+            )
+        };
         ok_json(&RelayLeaseResponse {
             lease_id: req.lease_id,
-            drained: active_sessions == 0 && in_flight_checks == 0,
+            drained: active_sessions == 0 && in_flight_teardowns == 0,
             active_sessions,
         })
     }))
@@ -2099,6 +2115,48 @@ mod tests {
         for b in blobs {
             out.extend_from_slice(&(b.len() as u32).to_be_bytes());
             out.extend_from_slice(b);
+        }
+        out
+    }
+
+    fn allocate_disjoint_test_port() -> (std::net::TcpListener, u16) {
+        use std::sync::atomic::AtomicU16;
+        static NEXT_PORT: AtomicU16 = AtomicU16::new(lpm_broker_protocol::PORT_BLOCK_END);
+        loop {
+            let candidate = NEXT_PORT.fetch_sub(1, Ordering::Relaxed);
+            assert!(
+                candidate >= lpm_broker_protocol::PORT_BLOCK_START,
+                "exhausted broker test port block"
+            );
+            if let Ok(listener) =
+                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, candidate))
+            {
+                return (listener, candidate);
+            }
+        }
+    }
+
+    fn encode_base64_for_test(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
         }
         out
     }
@@ -2133,15 +2191,7 @@ mod tests {
         let now_ms = now_unix_ms();
 
         // Bind a real loopback listener inside 23552..=23615 (simulating Agent xpc_fd_create).
-        let (prebound_listener, free_http_port) = (lpm_broker_protocol::PORT_BLOCK_START
-            ..=lpm_broker_protocol::PORT_BLOCK_END)
-            .rev()
-            .find_map(|p| {
-                std::net::TcpListener::bind(("127.0.0.1", p))
-                    .ok()
-                    .map(|l| (l, p))
-            })
-            .expect("free port in broker block");
+        let (prebound_listener, free_http_port) = allocate_disjoint_test_port();
 
         let mut core = BrokerCore::new();
         let req = OpenSessionRequest {
@@ -2371,14 +2421,7 @@ mod tests {
         let relay = lpm_relay_create();
         assert!(!relay.is_null());
 
-        let (prebound, http_port) = (23552u16..=23615)
-            .rev()
-            .find_map(|p| {
-                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, p))
-                    .ok()
-                    .map(|l| (l, p))
-            })
-            .expect("free port in broker block");
+        let (prebound, http_port) = allocate_disjoint_test_port();
         let wrong_port = if http_port > 23552 {
             http_port - 1
         } else {
@@ -2489,14 +2532,21 @@ mod tests {
 
     #[test]
     fn expiry_timer_revokes_session_without_self_abort_and_schedules_end_checks() {
+        use std::io::{Read as _, Write as _};
+
         let relay = lpm_relay_create();
         assert!(!relay.is_null());
 
-        let free_pg_port = (lpm_broker_protocol::PORT_BLOCK_START
-            ..=lpm_broker_protocol::PORT_BLOCK_END)
-            .rev()
-            .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
-            .expect("free port in broker block");
+        let (pg_probe, free_pg_port) = allocate_disjoint_test_port();
+        let (http_probe, free_http_port) = allocate_disjoint_test_port();
+        drop(pg_probe);
+        drop(http_probe);
+
+        let now_ms = now_unix_ms();
+        let hosts = vec!["api.example.com".to_owned()];
+        let ca = lpm_broker_core::ca::generate_session_ca(&hosts, 3600, now_ms).unwrap();
+        let http_binding = make_http_binding("b-http-timer", "API_KEY", "api.example.com").binding;
+        let proxy_token = "c".repeat(64);
 
         let pg_binding = lpm_env_companion::brokered::PostgresqlBinding {
             host: "127.0.0.1".to_owned(),
@@ -2535,19 +2585,61 @@ mod tests {
                 "maxConnections": 4,
                 "initialScramPlusPin": false,
                 "credentialGroupKey": "grp-timer"
-            }]
+            }],
+            "httpSession": {
+                "localPort": free_http_port,
+                "proxyTokenBlob": 3,
+                "rootCertPem": ca.root_cert_pem,
+                "intermediateCertPem": ca.intermediate_cert_pem,
+                "intermediateKeyDerBlob": 4,
+                "bindings": [{
+                    "bindingId": "b-http-timer",
+                    "envKey": "API_KEY",
+                    "binding": http_binding,
+                    "realSecretBlob": 5,
+                    "standin": "lpm_proxy_timer_test_standin_001"
+                }]
+            }
         });
         let frame = encode_test_lpmf(
             &header,
-            &[b"real-pg-pw", b"lpm_pg_timer_session_token_0001"],
+            &[
+                b"real-pg-pw",
+                b"lpm_pg_timer_session_token_0001",
+                proxy_token.as_bytes(),
+                ca.intermediate_key_der.as_slice(),
+                b"real-http-secret",
+            ],
         );
         let grant_res =
             unsafe { lpm_relay_apply_grant(relay, frame.as_ptr(), frame.len(), ptr::null(), 0) };
         assert_eq!(grant_res.status, STATUS_OK);
         unsafe { lpm_relay_release(grant_res) };
 
+        // Record an authenticated HTTP CONNECT on the session without calling
+        // `lpm_relay_poll_events` beforehand; its final delta event is ONLY
+        // emitted after `revoke_session_async` finishes its teardown `.await`.
+        let mut conn =
+            std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, free_http_port))
+                .expect("connect to timer HTTP listener");
+        let auth = encode_base64_for_test(format!("lpm:{proxy_token}").as_bytes());
+        write!(
+            conn,
+            "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+        )
+        .expect("send CONNECT");
+        let mut resp = [0u8; 64];
+        let n = conn.read(&mut resp).expect("read CONNECT status");
+        assert!(
+            std::str::from_utf8(&resp[..n])
+                .unwrap_or("")
+                .starts_with("HTTP/1.1 200"),
+            "expected 200 Connection Established"
+        );
+        drop(conn);
+
         // Wait for the 1 s wall-clock backstop timer to fire and complete
-        // revocation + detached end-check without self-aborting.
+        // revocation + post-await HTTP delta emission + detached end-checks.
         let mut drained = false;
         for _ in 0..30 {
             std::thread::sleep(Duration::from_millis(100));
@@ -2573,8 +2665,117 @@ mod tests {
             "1 s session must expire and drain via backstop timer"
         );
 
-        // Confirm the PG listener port was closed and is bindable again.
+        // Verify post-await revocation work actually ran by polling the final
+        // HTTP delta event emitted after the teardown await.
+        let poll_res = unsafe { lpm_relay_poll_events(relay, 64) };
+        assert_eq!(poll_res.status, STATUS_OK);
+        let polled: serde_json::Value = serde_json::from_slice(unsafe {
+            slice::from_raw_parts(poll_res.data, poll_res.data_len)
+        })
+        .unwrap();
+        unsafe { lpm_relay_release(poll_res) };
+        let events: Vec<RelayEvent> =
+            serde_json::from_value(polled["events"].clone()).expect("decode RelayEvent list");
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                RelayEvent::ObservedConnectHost { session_id, host }
+                    if session_id.as_str() == "s_timer_exp_0001" && host == "api.example.com"
+            )),
+            "expiry timer must complete post-await final HTTP delta emission without self-aborting; got {events:?}"
+        );
+
+        // Confirm both listeners were closed and are bindable again.
         assert!(std::net::TcpListener::bind(("127.0.0.1", free_pg_port)).is_ok());
+        assert!(std::net::TcpListener::bind(("127.0.0.1", free_http_port)).is_ok());
+
+        unsafe { lpm_relay_destroy(relay) };
+    }
+
+    #[test]
+    fn check_drained_reports_not_drained_while_detached_session_teardown_is_in_flight() {
+        let relay = lpm_relay_create();
+        assert!(!relay.is_null());
+
+        let (http_probe, free_http_port) = allocate_disjoint_test_port();
+        drop(http_probe);
+
+        let now_ms = now_unix_ms();
+        let hosts = vec!["api.example.com".to_owned()];
+        let ca = lpm_broker_core::ca::generate_session_ca(&hosts, 3600, now_ms).unwrap();
+        let http_binding = make_http_binding("b-http-drain", "API_KEY", "api.example.com").binding;
+        let proxy_token = "d".repeat(64);
+        let header = serde_json::json!({
+            "sessionId": "s_drain_race_0001",
+            "vaultId": "v-drain-test",
+            "environment": "development",
+            "lifetimeSecs": 300,
+            "pgBindings": [],
+            "httpSession": {
+                "localPort": free_http_port,
+                "proxyTokenBlob": 1,
+                "rootCertPem": ca.root_cert_pem,
+                "intermediateCertPem": ca.intermediate_cert_pem,
+                "intermediateKeyDerBlob": 2,
+                "bindings": [{
+                    "bindingId": "b-http-drain",
+                    "envKey": "API_KEY",
+                    "binding": http_binding,
+                    "realSecretBlob": 3,
+                    "standin": "lpm_proxy_drain_test_standin_001"
+                }]
+            }
+        });
+        let frame = encode_test_lpmf(
+            &header,
+            &[
+                proxy_token.as_bytes(),
+                ca.intermediate_key_der.as_slice(),
+                b"real-drain-secret",
+            ],
+        );
+        let grant_res =
+            unsafe { lpm_relay_apply_grant(relay, frame.as_ptr(), frame.len(), ptr::null(), 0) };
+        assert_eq!(grant_res.status, STATUS_OK);
+        unsafe { lpm_relay_release(grant_res) };
+
+        let sid = SessionId::new("s_drain_race_0001").unwrap();
+        let shared = Arc::clone(unsafe { &(&*relay).shared });
+        let detached = detach_session(&shared, &sid, true).expect("detach active session");
+
+        let check_drained = || -> RelayLeaseResponse {
+            let lease_json = serde_json::to_vec(&RelayLeaseRequest {
+                lease_id: "lease-mid-teardown".to_owned(),
+            })
+            .unwrap();
+            let lease_res =
+                unsafe { lpm_relay_check_drained(relay, lease_json.as_ptr(), lease_json.len()) };
+            assert_eq!(lease_res.status, STATUS_OK);
+            let lease: RelayLeaseResponse = serde_json::from_slice(unsafe {
+                slice::from_raw_parts(lease_res.data, lease_res.data_len)
+            })
+            .unwrap();
+            unsafe { lpm_relay_release(lease_res) };
+            lease
+        };
+
+        // While the detached session is still mid-teardown, `sessions` is empty
+        // yet `check_drained` MUST report `drained == false`.
+        let mid = check_drained();
+        assert_eq!(mid.active_sessions, 0);
+        assert!(
+            !mid.drained,
+            "lpm_relay_check_drained must not report drained while a detached session teardown is still in flight"
+        );
+
+        // Once teardown finishes and drops the guard, `check_drained` reports `drained == true`.
+        if let Some(srv) = detached.http_server.as_ref() {
+            unsafe { (&*relay).runtime.block_on(srv.shutdown()) };
+        }
+        drop(detached);
+        let after = check_drained();
+        assert_eq!(after.active_sessions, 0);
+        assert!(after.drained);
 
         unsafe { lpm_relay_destroy(relay) };
     }
