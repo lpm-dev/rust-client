@@ -81,7 +81,7 @@ pub const BROKERED: KnownFeature = KnownFeature {
     kinds: &[BROKERED_SENTINEL_KIND],
     required: &[],
     minimum: Level::Refuse,
-    supported_versions: &[],
+    supported_versions: &[1],
 };
 
 const KNOWN_FEATURES: [KnownFeature; 7] = [
@@ -185,11 +185,12 @@ mod tests {
     }
 
     #[test]
-    fn this_client_supports_overrides_one_and_two_and_history_history_off_and_protected_one() {
+    fn this_client_supports_overrides_one_and_two_and_history_history_off_protected_and_brokered_one()
+     {
         for feature in KNOWN_FEATURES {
             let expected: &[u16] = match feature.name {
                 "overrides" => &[1, 2],
-                "history" | "history-off" | "protected" => &[1],
+                "history" | "history-off" | "protected" | "brokered" => &[1],
                 _ => &[],
             };
             assert_eq!(feature.supported_versions, expected, "{}", feature.name);
@@ -197,11 +198,11 @@ mod tests {
     }
 
     #[test]
-    fn protected_v1_is_supported_and_brokered_v1_remains_dormant() {
+    fn protected_v1_and_brokered_v1_are_supported() {
         assert!(is_supported_feature_version(PROTECTED.name, 1));
         assert!(!is_supported_feature_version(PROTECTED.name, 2));
         assert!(!is_supported_feature_version(PROTECTED.name, 0));
-        assert!(!is_supported_feature_version(BROKERED.name, 1));
+        assert!(is_supported_feature_version(BROKERED.name, 1));
         assert!(!is_supported_feature_version(BROKERED.name, 2));
         assert!(!is_supported_feature_version(BROKERED.name, 0));
     }
