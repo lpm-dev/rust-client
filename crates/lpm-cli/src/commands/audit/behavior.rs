@@ -353,6 +353,8 @@ mod tests {
             }],
             lpm_lockfile: None,
             workspace_root: None,
+            dev_optional_paths: std::collections::HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
         };
         let mut results = Vec::new();
 
@@ -418,6 +420,8 @@ mod tests {
             }],
             lpm_lockfile: None,
             workspace_root: None,
+            dev_optional_paths: std::collections::HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
         };
         std::fs::rename(&package_dir, project.path().join("detached-package")).unwrap();
         symlink(outside.path(), &package_dir).unwrap();

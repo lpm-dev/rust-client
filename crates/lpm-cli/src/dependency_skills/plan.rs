@@ -686,7 +686,20 @@ fn reads_parents(selector: &Selector) -> bool {
             parts.iter().any(reads_parents)
         }
         Selector::Not(inner) => reads_parents(inner),
-        Selector::Id(_) | Selector::PseudoClass(_) | Selector::Skill(_) => false,
+        Selector::Id(_)
+        | Selector::PseudoClass(_)
+        | Selector::Attr(_)
+        | Selector::Semver(_)
+        | Selector::SourceType(_)
+        | Selector::Script(_)
+        | Selector::Provenance(_)
+        | Selector::Age(_)
+        | Selector::Size(_)
+        | Selector::Platform(_)
+        | Selector::Engine { .. }
+        | Selector::Domain(_)
+        | Selector::TestOnly(_)
+        | Selector::Skill(_) => false,
     }
 }
 
@@ -702,7 +715,20 @@ fn reads_parent_skills(selector: &Selector) -> bool {
             parts.iter().any(reads_parent_skills)
         }
         Selector::Not(inner) => reads_parent_skills(inner),
-        Selector::Id(_) | Selector::PseudoClass(_) | Selector::Skill(_) => false,
+        Selector::Id(_)
+        | Selector::PseudoClass(_)
+        | Selector::Attr(_)
+        | Selector::Semver(_)
+        | Selector::SourceType(_)
+        | Selector::Script(_)
+        | Selector::Provenance(_)
+        | Selector::Age(_)
+        | Selector::Size(_)
+        | Selector::Platform(_)
+        | Selector::Engine { .. }
+        | Selector::Domain(_)
+        | Selector::TestOnly(_)
+        | Selector::Skill(_) => false,
     }
 }
 
@@ -735,7 +761,20 @@ fn selector_names(selector: &Selector) -> Option<HashSet<String>> {
             Some(names)
         }
         Selector::DirectChild { child, .. } => selector_names(child),
-        Selector::Not(_) | Selector::PseudoClass(_) | Selector::Skill(_) => None,
+        Selector::Not(_)
+        | Selector::PseudoClass(_)
+        | Selector::Attr(_)
+        | Selector::Semver(_)
+        | Selector::SourceType(_)
+        | Selector::Script(_)
+        | Selector::Provenance(_)
+        | Selector::Age(_)
+        | Selector::Size(_)
+        | Selector::Platform(_)
+        | Selector::Engine { .. }
+        | Selector::Domain(_)
+        | Selector::TestOnly(_)
+        | Selector::Skill(_) => None,
     }
 }
 
@@ -2026,6 +2065,7 @@ fn decide_importer(
             } else {
                 malware_verdict(scope, releases[index].as_ref())
             },
+            ..Default::default()
         })
         .collect();
     let all_packages: HashMap<&str, PackageContext<'_>> = graph_keys
@@ -2171,6 +2211,7 @@ fn decide_importer(
             skills: Some(&names),
             skill: None,
             malware: Some(false),
+            ..Default::default()
         };
         for (index, skill) in names.iter().enumerate() {
             let mut candidate = copy_context(&context);
@@ -2442,7 +2483,20 @@ fn selector_naming(
         Selector::DirectChild { child, .. } => {
             selector_naming(child, candidate, key, graph, all_packages, holds)
         }
-        Selector::PseudoClass(_) | Selector::Not(_) | Selector::Skill(_) => Naming::None,
+        Selector::PseudoClass(_)
+        | Selector::Not(_)
+        | Selector::Attr(_)
+        | Selector::Semver(_)
+        | Selector::SourceType(_)
+        | Selector::Script(_)
+        | Selector::Provenance(_)
+        | Selector::Age(_)
+        | Selector::Size(_)
+        | Selector::Platform(_)
+        | Selector::Engine { .. }
+        | Selector::Domain(_)
+        | Selector::TestOnly(_)
+        | Selector::Skill(_) => Naming::None,
     }
 }
 
@@ -2468,7 +2522,20 @@ fn names_candidate_skill(
         Selector::DirectChild { child, .. } => {
             names_candidate_skill(child, candidate, key, graph, all_packages, holds)
         }
-        Selector::PseudoClass(_) | Selector::Id(_) | Selector::Not(_) => false,
+        Selector::PseudoClass(_)
+        | Selector::Id(_)
+        | Selector::Not(_)
+        | Selector::Attr(_)
+        | Selector::Semver(_)
+        | Selector::SourceType(_)
+        | Selector::Script(_)
+        | Selector::Provenance(_)
+        | Selector::Age(_)
+        | Selector::Size(_)
+        | Selector::Platform(_)
+        | Selector::Engine { .. }
+        | Selector::Domain(_)
+        | Selector::TestOnly(_) => false,
     }
 }
 
@@ -2815,6 +2882,11 @@ fn copy_context<'a>(context: &PackageContext<'a>) -> PackageContext<'a> {
         skills: context.skills,
         skill: context.skill,
         malware: context.malware,
+        scope: context.scope,
+        lockfile: context.lockfile,
+        manifest: context.manifest,
+        is_trusted: context.is_trusted,
+        now_unix_secs: context.now_unix_secs,
     }
 }
 
@@ -3015,6 +3087,7 @@ mod tests {
             skills: Some(&skills),
             skill: Some(skill),
             malware: None,
+            ..Default::default()
         };
         let graph = DepGraph::empty();
         selector_naming(
@@ -3049,6 +3122,7 @@ mod tests {
             skills: Some(skills),
             skill: skills.first().map(String::as_str),
             malware: None,
+            ..Default::default()
         }
     }
 

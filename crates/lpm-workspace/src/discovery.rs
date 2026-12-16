@@ -621,26 +621,111 @@ fn locate_workspace(
     Ok(None)
 }
 
+/// Compiled workspace member glob matcher bound to a single workspace root.
+///
+/// Reuses the parsed root manifests and compiled globs across many membership
+/// checks instead of re-reading `package.json` / `pnpm-workspace.yaml` per path.
+pub struct WorkspaceMemberMatcher {
+    root: PathBuf,
+    inclusions: Vec<WorkspaceGlob>,
+    exclusions: Vec<WorkspaceGlob>,
+    root_canon: std::sync::OnceLock<PathBuf>,
+}
+
+impl WorkspaceMemberMatcher {
+    /// Load and compile workspace patterns for `root`. Returns `Ok(None)` when
+    /// `root` does not have a workspace root manifest.
+    pub fn from_root(root: &Path) -> Result<Option<Self>, WorkspaceError> {
+        let (root_package, pnpm_workspace) = match read_workspace_root(root) {
+            Ok(declarations) => declarations,
+            Err(WorkspaceError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
+        let (inclusions, exclusions) = compile_workspace_globs(root, &globs)?;
+        Ok(Some(Self {
+            root: root.to_path_buf(),
+            inclusions,
+            exclusions,
+            root_canon: std::sync::OnceLock::new(),
+        }))
+    }
+
+    /// Check whether `project` matches this workspace's compiled member globs
+    /// and has a valid `package.json` inside `root`.
+    pub fn declares_member(&self, project: &Path) -> Result<bool, WorkspaceError> {
+        if project == self.root || !project.starts_with(&self.root) {
+            return Ok(false);
+        }
+        let Some(dir_has_symlink) = directory_reachable_under_workspace_globs(
+            project,
+            &self.root,
+            &self.inclusions,
+            &self.exclusions,
+        )?
+        else {
+            return Ok(false);
+        };
+        let manifest = project.join("package.json");
+        match std::fs::symlink_metadata(&manifest) {
+            Ok(metadata) => {
+                let needs_canonical =
+                    if metadata.file_type().is_file() && !path_is_link_or_reparse(&metadata) {
+                        dir_has_symlink
+                    } else if path_is_link_or_reparse(&metadata) && manifest.is_file() {
+                        true
+                    } else {
+                        return Ok(false);
+                    };
+                if needs_canonical {
+                    let root_canon = self.root_canon.get_or_init(|| {
+                        self.root
+                            .canonicalize()
+                            .unwrap_or_else(|_| self.root.clone())
+                    });
+                    let canonical_match =
+                        manifest.canonicalize().unwrap_or_else(|_| manifest.clone());
+                    return Ok(canonical_match.starts_with(root_canon));
+                }
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(WorkspaceError::Io(format!(
+                "failed to inspect {}: {error}",
+                manifest.display()
+            ))),
+        }
+    }
+
+    /// Lexical-only check against compiled workspace patterns without touching
+    /// member directories on disk (used by `--from-lockfile`).
+    pub fn matches_lexical_path(&self, project: &Path) -> bool {
+        if project == self.root || !project.starts_with(&self.root) {
+            return false;
+        }
+        let Ok(relative) = project.strip_prefix(&self.root) else {
+            return false;
+        };
+        self.inclusions
+            .iter()
+            .any(|glob| glob.matches_relative_directory(relative))
+            && !self
+                .exclusions
+                .iter()
+                .any(|glob| glob.matches_relative_directory(relative))
+    }
+}
+
 /// Check whether a root's workspace patterns include an exact member directory.
 /// A member must have a manifest, but its contents are not read.
 pub fn workspace_declares_member(root: &Path, project: &Path) -> Result<bool, WorkspaceError> {
     if project == root || !project.starts_with(root) {
         return Ok(false);
     }
-    let (root_package, pnpm_workspace) = match read_workspace_root(root) {
-        Ok(declarations) => declarations,
-        Err(WorkspaceError::NotFound(_)) => return Ok(false),
-        Err(error) => return Err(error),
+    let Some(matcher) = WorkspaceMemberMatcher::from_root(root)? else {
+        return Ok(false);
     };
-    let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
-    let (inclusions, exclusions) = compile_workspace_globs(root, &globs)?;
-    directory_is_discovered_member(
-        project,
-        root,
-        &inclusions,
-        &exclusions,
-        std::fs::symlink_metadata(project.join("package.json")),
-    )
+    matcher.declares_member(project)
 }
 
 pub fn find_workspace_root_from_open_project(

@@ -222,6 +222,8 @@ sig = "MEQCIEvidence"
             }],
             lpm_lockfile: None,
             workspace_root: None,
+            dev_optional_paths: std::collections::HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
         };
 
         let inputs = registry_signature_inputs_from_discovery(SnapshotDiscovery::Other(discovery));

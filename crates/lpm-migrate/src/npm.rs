@@ -27,6 +27,9 @@ use tracing::warn;
 pub struct ParsedNpmLockfile {
     pub version: u32,
     pub packages: Vec<MigratedPackage>,
+    /// Installed paths (`packages` keys) marked `"devOptional": true` in npm's
+    /// lockfile (optional in production and also reachable from dev).
+    pub dev_optional_paths: HashSet<String>,
 }
 
 const MAX_NPM_DEPENDENCIES_PER_PACKAGE: usize = 10_000;
@@ -50,16 +53,26 @@ enum V1Dependencies {
     NonMap,
 }
 
-impl<'de> Deserialize<'de> for NpmLockfile {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+struct NpmLockfileSeed {
+    allow_missing_resolved: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for NpmLockfileSeed {
+    type Value = NpmLockfile;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        deserializer.deserialize_map(NpmLockfileVisitor)
+        deserializer.deserialize_map(NpmLockfileVisitor {
+            allow_missing_resolved: self.allow_missing_resolved,
+        })
     }
 }
 
-struct NpmLockfileVisitor;
+struct NpmLockfileVisitor {
+    allow_missing_resolved: bool,
+}
 
 impl<'de> Visitor<'de> for NpmLockfileVisitor {
     type Value = NpmLockfile;
@@ -89,7 +102,9 @@ impl<'de> Visitor<'de> for NpmLockfileVisitor {
                     if packages.is_some() {
                         return Err(de::Error::duplicate_field("packages"));
                     }
-                    packages = Some(map.next_value_seed(V2PackagesSeed)?);
+                    packages = Some(map.next_value_seed(V2PackagesSeed {
+                        allow_missing_resolved: self.allow_missing_resolved,
+                    })?);
                 }
                 "dependencies" => {
                     if saw_dependencies {
@@ -105,7 +120,10 @@ impl<'de> Visitor<'de> for NpmLockfileVisitor {
                         dependencies = Some(V1Dependencies::NonMap);
                         continue;
                     }
-                    let mut state = V1DecodeState::default();
+                    let mut state = V1DecodeState {
+                        allow_missing_resolved: self.allow_missing_resolved,
+                        ..Default::default()
+                    };
                     map.next_value_seed(V1DependenciesSeed {
                         state: &mut state,
                         parent_path: String::new(),
@@ -137,18 +155,36 @@ pub fn parse(path: &Path, lockfile_version: u32) -> Result<Vec<MigratedPackage>,
     parse_str(&content, lockfile_version)
 }
 
-/// Decode an npm lockfile snapshot once for audit discovery.
+/// Decode an npm lockfile snapshot once for migration.
 pub fn parse_snapshot(content: &str) -> Result<ParsedNpmLockfile, LpmError> {
-    let lockfile = decode_lockfile(content)?;
-    let version = lockfile_version_from_field(lockfile.lockfile_version.as_ref())?;
-    let packages = parse_lockfile_maps(lockfile, version)?;
+    parse_snapshot_with_options(content, false)
+}
 
-    Ok(ParsedNpmLockfile { version, packages })
+/// Decode an npm lockfile snapshot for audit/query inventory, preserving
+/// versioned non-link entries even when `resolved` is omitted (e.g., npm's
+/// `omit-lockfile-registry-resolved`).
+pub fn parse_snapshot_for_inventory(content: &str) -> Result<ParsedNpmLockfile, LpmError> {
+    parse_snapshot_with_options(content, true)
+}
+
+fn parse_snapshot_with_options(
+    content: &str,
+    allow_missing_resolved: bool,
+) -> Result<ParsedNpmLockfile, LpmError> {
+    let lockfile = decode_lockfile(content, allow_missing_resolved)?;
+    let version = lockfile_version_from_field(lockfile.lockfile_version.as_ref())?;
+    let (packages, dev_optional_paths) = parse_lockfile_maps_with_meta(lockfile, version)?;
+
+    Ok(ParsedNpmLockfile {
+        version,
+        packages,
+        dev_optional_paths,
+    })
 }
 
 /// Parse npm `package-lock.json` content from a string.
 pub fn parse_str(content: &str, lockfile_version: u32) -> Result<Vec<MigratedPackage>, LpmError> {
-    let lockfile = decode_lockfile(content)?;
+    let lockfile = decode_lockfile(content, false)?;
     let detected_version = lockfile_version_from_field(lockfile.lockfile_version.as_ref())?;
     if detected_version != lockfile_version {
         return Err(LpmError::Migrate(format!(
@@ -158,9 +194,15 @@ pub fn parse_str(content: &str, lockfile_version: u32) -> Result<Vec<MigratedPac
     parse_lockfile_maps(lockfile, detected_version)
 }
 
-fn decode_lockfile(content: &str) -> Result<NpmLockfile, LpmError> {
-    serde_json::from_str(content)
-        .map_err(|error| LpmError::Migrate(format!("invalid package-lock.json: {error}")))
+fn decode_lockfile(content: &str, allow_missing_resolved: bool) -> Result<NpmLockfile, LpmError> {
+    let mut deserializer = serde_json::Deserializer::from_str(content);
+    let lockfile = NpmLockfileSeed {
+        allow_missing_resolved,
+    }
+    .deserialize(&mut deserializer)
+    .and_then(|value| deserializer.end().map(|()| value))
+    .map_err(|error| LpmError::Migrate(format!("invalid package-lock.json: {error}")))?;
+    Ok(lockfile)
 }
 
 /// Read and validate `lockfileVersion` from a parsed package-lock snapshot.
@@ -196,17 +238,37 @@ fn parse_lockfile_maps(
     lockfile: NpmLockfile,
     lockfile_version: u32,
 ) -> Result<Vec<MigratedPackage>, LpmError> {
+    parse_lockfile_maps_with_meta(lockfile, lockfile_version).map(|(packages, _)| packages)
+}
+
+fn parse_lockfile_maps_with_meta(
+    lockfile: NpmLockfile,
+    lockfile_version: u32,
+) -> Result<(Vec<MigratedPackage>, HashSet<String>), LpmError> {
     if !(1..=3).contains(&lockfile_version) {
         return Err(LpmError::Migrate(format!(
             "unsupported npm lockfile version {lockfile_version}; supported versions are 1, 2, and 3"
         )));
     }
     if let Some(packages) = lockfile.packages {
-        return finalize_v2_decoded(packages);
+        let dev_optional_paths: HashSet<String> = packages
+            .entries
+            .iter()
+            .filter(|entry| entry.is_dev_optional)
+            .map(|entry| entry.key.clone())
+            .collect();
+        return finalize_v2_decoded(packages).map(|pkgs| (pkgs, dev_optional_paths));
     }
     if lockfile_version == 1 {
         return match lockfile.dependencies {
-            Some(V1Dependencies::Map(entries)) => finalize_entries(entries),
+            Some(V1Dependencies::Map(entries)) => {
+                let dev_optional_paths: HashSet<String> = entries
+                    .iter()
+                    .filter(|entry| entry.is_dev_optional)
+                    .map(|entry| entry.key.clone())
+                    .collect();
+                finalize_entries(entries).map(|pkgs| (pkgs, dev_optional_paths))
+            }
             Some(V1Dependencies::NonMap) => Err(LpmError::Migrate(
                 "npm dependencies must be a package map".to_string(),
             )),
@@ -349,6 +411,7 @@ struct RawEntry {
     integrity: Option<String>,
     is_optional: bool,
     is_dev: bool,
+    is_dev_optional: bool,
     /// Dependency names declared by this package (semver ranges, not exact versions).
     dep_names: Vec<String>,
     /// The full key in the packages map (for nested resolution).
@@ -734,6 +797,7 @@ struct V2PackageEntry {
     integrity: Option<String>,
     is_optional: bool,
     is_dev: bool,
+    is_dev_optional: bool,
     declared_dep_count: usize,
     dep_names: Vec<String>,
 }
@@ -769,6 +833,7 @@ impl<'de> DeserializeSeed<'de> for V2PackageEntrySeed<'_> {
                     integrity: None,
                     is_optional: false,
                     is_dev: false,
+                    is_dev_optional: false,
                     declared_dep_count: 0,
                     dep_names: Vec::new(),
                 };
@@ -781,6 +846,7 @@ impl<'de> DeserializeSeed<'de> for V2PackageEntrySeed<'_> {
                         "integrity" => entry.integrity = map.next_value::<OptString>()?.0,
                         "optional" => entry.is_optional = map.next_value::<OptBool>()?.0,
                         "dev" => entry.is_dev = map.next_value::<OptBool>()?.0,
+                        "devOptional" => entry.is_dev_optional = map.next_value::<OptBool>()?.0,
                         "dependencies" | "optionalDependencies" => {
                             if self.may_keep {
                                 map.next_value_seed(V2DepMapSeed {
@@ -855,7 +921,9 @@ impl<'de> DeserializeSeed<'de> for V2PackageEntrySeed<'_> {
     }
 }
 
-struct V2PackagesSeed;
+struct V2PackagesSeed {
+    allow_missing_resolved: bool,
+}
 
 impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
     type Value = V2PackagesDecoded;
@@ -864,7 +932,9 @@ impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
     where
         D: serde::Deserializer<'de>,
     {
-        struct V2PackagesVisitor;
+        struct V2PackagesVisitor {
+            allow_missing_resolved: bool,
+        }
 
         impl<'de> Visitor<'de> for V2PackagesVisitor {
             type Value = V2PackagesDecoded;
@@ -900,7 +970,13 @@ impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
                     entry_count += 1;
 
                     let maybe_entry = match decoded {
-                        Some(mut pkg) if may_keep && !pkg.link && pkg.resolved.is_some() => {
+                        Some(mut pkg)
+                            if may_keep
+                                && !pkg.link
+                                && (pkg.resolved.is_some()
+                                    || (self.allow_missing_resolved
+                                        && pkg.integrity.is_some())) =>
+                        {
                             validate_package_path(&key).map_err(de::Error::custom)?;
                             let name = extract_name_from_key(&key).ok_or_else(|| {
                                 de::Error::custom(format!(
@@ -926,6 +1002,7 @@ impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
                                     integrity: pkg.integrity,
                                     is_optional: pkg.is_optional,
                                     is_dev: pkg.is_dev,
+                                    is_dev_optional: pkg.is_dev_optional,
                                     dep_names: pkg.dep_names,
                                     key: key.clone(),
                                 })
@@ -950,7 +1027,9 @@ impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
             }
         }
 
-        deserializer.deserialize_map(V2PackagesVisitor)
+        deserializer.deserialize_map(V2PackagesVisitor {
+            allow_missing_resolved: self.allow_missing_resolved,
+        })
     }
 }
 
@@ -991,6 +1070,10 @@ fn parse_packages_block(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let is_dev = value.get("dev").and_then(|v| v.as_bool()).unwrap_or(false);
+        let is_dev_optional = value
+            .get("devOptional")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let dep_names = dependency_names(value, &name, &mut dependency_edge_count)?;
 
@@ -1003,6 +1086,7 @@ fn parse_packages_block(
             integrity,
             is_optional,
             is_dev,
+            is_dev_optional,
             dep_names,
             key: key.clone(),
         });
@@ -1242,7 +1326,7 @@ fn migrated_package(entry: RawEntry, dependencies: Vec<(String, String)>) -> Mig
         resolved: entry.resolved,
         integrity: entry.integrity,
         dependencies,
-        is_optional: entry.is_optional,
+        is_optional: entry.is_optional || entry.is_dev_optional,
         is_dev: entry.is_dev,
         published_as,
         fetched_from,
@@ -1268,6 +1352,7 @@ struct V1DecodeState {
     package_count: usize,
     dependency_edge_count: usize,
     root_was_map: bool,
+    allow_missing_resolved: bool,
 }
 
 struct V1DependenciesSeed<'a> {
@@ -1428,6 +1513,7 @@ impl<'de> Visitor<'de> for V1PackageVisitor<'_> {
         let mut integrity = None;
         let mut is_optional = false;
         let mut is_dev = false;
+        let mut is_dev_optional = false;
         let mut dep_names = Vec::new();
         let mut saw_dependencies = false;
         let mut saw_requires = false;
@@ -1453,6 +1539,10 @@ impl<'de> Visitor<'de> for V1PackageVisitor<'_> {
                 "dev" => {
                     let value = map.next_value::<Value>()?;
                     is_dev = value.as_bool().unwrap_or(false);
+                }
+                "devOptional" => {
+                    let value = map.next_value::<Value>()?;
+                    is_dev_optional = value.as_bool().unwrap_or(false);
                 }
                 "dependencies" => {
                     if saw_dependencies {
@@ -1489,17 +1579,22 @@ impl<'de> Visitor<'de> for V1PackageVisitor<'_> {
             )));
         }
 
-        if let (Some(version), Some(resolved)) = (version, resolved) {
+        if let Some(version) = version
+            && !version.starts_with("file:")
+            && !version.starts_with("link:")
+            && (resolved.is_some() || (self.state.allow_missing_resolved && integrity.is_some()))
+        {
             let (version, registry_name) = split_v1_alias(&version);
             self.state.entries.push(RawEntry {
                 name: self.name,
                 version,
                 registry_name,
                 fetched_from_spec: false,
-                resolved: Some(resolved),
+                resolved,
                 integrity,
                 is_optional,
                 is_dev,
+                is_dev_optional,
                 dep_names,
                 key: self.package_path,
             });
@@ -1692,6 +1787,10 @@ fn collect_v1_entries(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 is_dev: value.get("dev").and_then(Value::as_bool).unwrap_or(false),
+                is_dev_optional: value
+                    .get("devOptional")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 dep_names,
                 key: package_path.clone(),
             });

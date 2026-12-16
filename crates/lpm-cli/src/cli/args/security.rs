@@ -171,7 +171,7 @@ pub(crate) struct QueryArgs {
     pub(crate) selector: Option<commands::query::QuerySelector>,
 
     /// Show tag counts across all packages, grouped by severity.
-    #[arg(long, conflicts_with_all = ["selector", "assert_none", "expect", "query_verbose", "format"])]
+    #[arg(long, conflicts_with_all = ["selector", "assert_none", "expect", "query_verbose", "format", "from_lockfile"])]
     pub(crate) count: bool,
 
     /// Show tag details for each match. Long form only — `-V`
@@ -197,6 +197,10 @@ pub(crate) struct QueryArgs {
     /// Output format: list (default), count (number of matches), or mermaid (dependency subgraph diagram).
     #[arg(long, value_enum, default_value = "list")]
     pub(crate) format: commands::query::QueryFormat,
+
+    /// Answer lockfile-native selectors directly from the lockfile without acquiring the store lock or reading installed files.
+    #[arg(long)]
+    pub(crate) from_lockfile: bool,
 }
 
 #[derive(Args)]

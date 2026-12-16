@@ -23,12 +23,16 @@
 use crate::behavioral::PackageAnalysis;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 /// Maximum nesting depth allowed in a parsed selector expression.
 pub const MAX_SELECTOR_DEPTH: usize = 32;
 
 /// Maximum AST nodes allowed in a single parsed selector expression.
 pub const MAX_SELECTOR_NODES: usize = 256;
+
+/// Maximum byte length allowed for a single quoted or raw selector argument.
+const MAX_SELECTOR_ARG_LEN: usize = 256;
 
 /// Data and graph capabilities a selector requires to evaluate.
 ///
@@ -50,6 +54,11 @@ impl QueryCapabilities {
     pub const DEPENDENCY_GRAPH: Self = Self(1 << 8);
     pub const ROOT: Self = Self(1 << 9);
     pub const WORKSPACE_ROOT: Self = Self(1 << 10);
+    pub const SCOPE: Self = Self(1 << 11);
+    pub const ATTRIBUTES: Self = Self(1 << 12);
+    pub const LOCKFILE_METADATA: Self = Self(1 << 13);
+    pub const MANIFEST_METADATA: Self = Self(1 << 14);
+    pub const TRUST: Self = Self(1 << 15);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -171,6 +180,416 @@ impl fmt::Display for ExpectConstraint {
     }
 }
 
+/// Package attribute target for `[attr ...]` selectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttrName {
+    Name,
+    Version,
+    License,
+    Private,
+}
+
+impl AttrName {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "name" => Some(Self::Name),
+            "version" => Some(Self::Version),
+            "license" => Some(Self::License),
+            "private" => Some(Self::Private),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Version => "version",
+            Self::License => "license",
+            Self::Private => "private",
+        }
+    }
+
+    pub const fn capabilities(self) -> QueryCapabilities {
+        match self {
+            Self::Name | Self::Version => QueryCapabilities::ATTRIBUTES,
+            Self::License | Self::Private => QueryCapabilities::MANIFEST_METADATA,
+        }
+    }
+}
+
+/// Comparison operator for `[attr ...]` selectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttrOp {
+    Exists,
+    Eq,
+    Prefix,
+    Suffix,
+    Contains,
+}
+
+impl AttrOp {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exists => "",
+            Self::Eq => "=",
+            Self::Prefix => "^=",
+            Self::Suffix => "$=",
+            Self::Contains => "*=",
+        }
+    }
+}
+
+/// A parsed `[attr]` or `[attr op value]` attribute selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttrSelector {
+    pub name: AttrName,
+    pub op: AttrOp,
+    pub value: Option<String>,
+}
+
+impl AttrSelector {
+    fn matches_str(&self, candidate: &str) -> bool {
+        match (self.op, self.value.as_deref()) {
+            (AttrOp::Exists, _) => !candidate.is_empty(),
+            (AttrOp::Eq, Some(val)) => candidate == val,
+            (AttrOp::Prefix, Some(val)) => candidate.starts_with(val),
+            (AttrOp::Suffix, Some(val)) => candidate.ends_with(val),
+            (AttrOp::Contains, Some(val)) => candidate.contains(val),
+            (_, None) => false,
+        }
+    }
+}
+
+/// Lockfile package source classification for `:type(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourceKind {
+    Registry,
+    Git,
+    Tarball,
+    File,
+    Link,
+    Workspace,
+}
+
+impl SourceKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "registry" => Some(Self::Registry),
+            "git" => Some(Self::Git),
+            "tarball" => Some(Self::Tarball),
+            "file" | "directory" => Some(Self::File),
+            "link" => Some(Self::Link),
+            "workspace" => Some(Self::Workspace),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Registry => "registry",
+            Self::Git => "git",
+            Self::Tarball => "tarball",
+            Self::File => "file",
+            Self::Link => "link",
+            Self::Workspace => "workspace",
+        }
+    }
+}
+
+/// Ordering operator for `:age(...)` and `:size(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompareOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CompareOp {
+    fn parse_prefix(input: &str) -> Option<(Self, &str)> {
+        if let Some(rest) = input.strip_prefix("==") {
+            Some((Self::Eq, rest))
+        } else if let Some(rest) = input.strip_prefix("!=") {
+            Some((Self::Ne, rest))
+        } else if let Some(rest) = input.strip_prefix("<=") {
+            Some((Self::Le, rest))
+        } else if let Some(rest) = input.strip_prefix(">=") {
+            Some((Self::Ge, rest))
+        } else if let Some(rest) = input.strip_prefix('=') {
+            Some((Self::Eq, rest))
+        } else if let Some(rest) = input.strip_prefix('<') {
+            Some((Self::Lt, rest))
+        } else if let Some(rest) = input.strip_prefix('>') {
+            Some((Self::Gt, rest))
+        } else {
+            None
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+
+    #[inline]
+    pub const fn matches_u64(self, actual: u64, threshold: u64) -> bool {
+        match self {
+            Self::Eq => actual == threshold,
+            Self::Ne => actual != threshold,
+            Self::Lt => actual < threshold,
+            Self::Le => actual <= threshold,
+            Self::Gt => actual > threshold,
+            Self::Ge => actual >= threshold,
+        }
+    }
+}
+
+/// Time unit for `:age(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DurationUnit {
+    Seconds,
+    Minutes,
+    Hours,
+    Days,
+    Weeks,
+    Years,
+}
+
+impl DurationUnit {
+    const fn multiplier_secs(self) -> u64 {
+        match self {
+            Self::Seconds => 1,
+            Self::Minutes => 60,
+            Self::Hours => 3_600,
+            Self::Days => 86_400,
+            Self::Weeks => 7 * 86_400,
+            Self::Years => 365 * 86_400,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Seconds => "s",
+            Self::Minutes => "m",
+            Self::Hours => "h",
+            Self::Days => "d",
+            Self::Weeks => "w",
+            Self::Years => "y",
+        }
+    }
+}
+
+/// Parsed duration comparison for `:age(...)`, e.g. `<7d` or `>=30d`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DurationComparison {
+    pub op: CompareOp,
+    pub amount: u64,
+    pub unit: DurationUnit,
+    pub secs: u64,
+}
+
+impl DurationComparison {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let (op, rest) = CompareOp::parse_prefix(trimmed).ok_or_else(|| {
+            format!(
+                "invalid age comparison '{raw}': expected an operator (<, <=, >, >=, =, !=) followed by a duration such as <7d or >=24h"
+            )
+        })?;
+        let rest = rest.trim();
+        let digit_end = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_end == 0 {
+            return Err(format!(
+                "invalid age duration '{raw}': expected a non-negative integer before the unit (s, m, h, d, w, y)"
+            ));
+        }
+        let amount = rest[..digit_end]
+            .parse::<u64>()
+            .map_err(|_| format!("invalid age duration '{raw}': number is out of range"))?;
+        let unit_str = rest[digit_end..].trim();
+        let unit = match unit_str.to_ascii_lowercase().as_str() {
+            "s" => DurationUnit::Seconds,
+            "m" => DurationUnit::Minutes,
+            "h" => DurationUnit::Hours,
+            "d" => DurationUnit::Days,
+            "w" => DurationUnit::Weeks,
+            "y" => DurationUnit::Years,
+            _ => {
+                return Err(format!(
+                    "invalid age unit '{unit_str}' in '{raw}': expected one of s, m, h, d, w, y"
+                ));
+            }
+        };
+        let secs = amount
+            .checked_mul(unit.multiplier_secs())
+            .ok_or_else(|| format!("age duration '{raw}' overflows supported range"))?;
+        Ok(Self {
+            op,
+            amount,
+            unit,
+            secs,
+        })
+    }
+
+    #[inline]
+    pub const fn matches_secs(self, age_secs: u64) -> bool {
+        self.op.matches_u64(age_secs, self.secs)
+    }
+}
+
+/// Byte-size unit for `:size(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SizeUnit {
+    Bytes,
+    Kilobytes,
+    Megabytes,
+    Gigabytes,
+}
+
+impl SizeUnit {
+    const fn multiplier_bytes(self) -> u64 {
+        match self {
+            Self::Bytes => 1,
+            Self::Kilobytes => 1024,
+            Self::Megabytes => 1024 * 1024,
+            Self::Gigabytes => 1024 * 1024 * 1024,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bytes => "B",
+            Self::Kilobytes => "KB",
+            Self::Megabytes => "MB",
+            Self::Gigabytes => "GB",
+        }
+    }
+}
+
+/// Parsed byte-size comparison for `:size(...)`, e.g. `>10MB` or `<=512KB`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SizeComparison {
+    pub op: CompareOp,
+    pub amount: u64,
+    pub unit: SizeUnit,
+    pub bytes: u64,
+}
+
+impl SizeComparison {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let (op, rest) = CompareOp::parse_prefix(trimmed).ok_or_else(|| {
+            format!(
+                "invalid size comparison '{raw}': expected an operator (<, <=, >, >=, =, !=) followed by a size such as >10MB or <=512KB"
+            )
+        })?;
+        let rest = rest.trim();
+        let digit_end = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_end == 0 {
+            return Err(format!(
+                "invalid size value '{raw}': expected a non-negative integer before the unit (B, KB, MB, GB)"
+            ));
+        }
+        let amount = rest[..digit_end]
+            .parse::<u64>()
+            .map_err(|_| format!("invalid size value '{raw}': number is out of range"))?;
+        let unit_str = rest[digit_end..].trim();
+        let unit = match unit_str.to_ascii_lowercase().as_str() {
+            "" | "b" => SizeUnit::Bytes,
+            "k" | "kb" => SizeUnit::Kilobytes,
+            "m" | "mb" => SizeUnit::Megabytes,
+            "g" | "gb" => SizeUnit::Gigabytes,
+            _ => {
+                return Err(format!(
+                    "invalid size unit '{unit_str}' in '{raw}': expected one of B, KB, MB, GB"
+                ));
+            }
+        };
+        let bytes = amount
+            .checked_mul(unit.multiplier_bytes())
+            .ok_or_else(|| format!("size value '{raw}' overflows supported range"))?;
+        Ok(Self {
+            op,
+            amount,
+            unit,
+            bytes,
+        })
+    }
+
+    #[inline]
+    pub const fn matches_bytes(self, actual_bytes: u64) -> bool {
+        self.op.matches_u64(actual_bytes, self.bytes)
+    }
+}
+
+/// Runtime engine target for `:engine(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EngineKind {
+    Node,
+}
+
+impl EngineKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "node" => Some(Self::Node),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+        }
+    }
+}
+
+/// Pre-parsed strict semver range for `:semver(...)`.
+#[derive(Debug, Clone)]
+pub struct SemverSelector {
+    raw: String,
+    req: Arc<lpm_semver::StrictVersionReq>,
+}
+
+impl SemverSelector {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty semver range in :semver()".into());
+        }
+        let req = lpm_semver::StrictVersionReq::parse(trimmed)
+            .map_err(|error| format!("invalid semver range '{trimmed}' in :semver(): {error}"))?;
+        Ok(Self {
+            raw: trimmed.to_owned(),
+            req: Arc::new(req),
+        })
+    }
+
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    #[inline]
+    pub fn matches(&self, version: &lpm_semver::Version) -> bool {
+        self.req.matches(version)
+    }
+}
+
+impl PartialEq for SemverSelector {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+impl Eq for SemverSelector {}
+
 /// A parsed selector expression.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Selector {
@@ -178,6 +597,31 @@ pub enum Selector {
     PseudoClass(PseudoClass),
     /// Match a package by exact name (`#express`)
     Id(String),
+    /// Match a package attribute (`[name^="@scope/"]`, `[license="MIT"]`, `[private=true]`)
+    Attr(AttrSelector),
+    /// Match package version against a semver range (`:semver("^4.17.0")`)
+    Semver(SemverSelector),
+    /// Match package source kind (`:type(git, tarball)`)
+    SourceType(Vec<SourceKind>),
+    /// Match declared script phase name (`:script(postinstall)`)
+    Script(Vec<String>),
+    /// Match verified provenance publisher glob (`:provenance("github:org/*")`)
+    Provenance(Vec<String>),
+    /// Match package publish age (`:age(<7d)`)
+    Age(DurationComparison),
+    /// Match package unpacked byte size (`:size(>10MB)`)
+    Size(SizeComparison),
+    /// Match platform restrictions (`:platform(linux, arm64)`)
+    Platform(Vec<String>),
+    /// Match compatibility with a runtime engine version (`:engine(node, "20.0.0")`)
+    Engine {
+        engine: EngineKind,
+        target: lpm_semver::Version,
+    },
+    /// Match URL domains extracted during local behavioral analysis (`:domain("*.evil.com")`)
+    Domain(Vec<String>),
+    /// Match behavioral tags observed exclusively in test files (`:test-only(eval)`)
+    TestOnly(Vec<PseudoClass>),
     /// AND: all sub-selectors must match (`:eval:network`)
     And(Vec<Selector>),
     /// OR: any sub-selector must match (`:eval,:network`)
@@ -202,6 +646,16 @@ impl Selector {
         match self {
             Self::PseudoClass(class) => class.capabilities(),
             Self::Id(_) => QueryCapabilities::IDENTITY,
+            Self::Attr(attr) => attr.name.capabilities(),
+            Self::Semver(_) => QueryCapabilities::ATTRIBUTES,
+            Self::SourceType(_)
+            | Self::Provenance(_)
+            | Self::Age(_)
+            | Self::Size(_)
+            | Self::Platform(_)
+            | Self::Engine { .. } => QueryCapabilities::LOCKFILE_METADATA,
+            Self::Script(_) => QueryCapabilities::MANIFEST_METADATA,
+            Self::Domain(_) | Self::TestOnly(_) => QueryCapabilities::BEHAVIORAL,
             Self::Skill(_) => QueryCapabilities::SKILLS,
             Self::And(parts) | Self::Or(parts) | Self::Is(parts) => {
                 parts.iter().fold(QueryCapabilities::EMPTY, |acc, part| {
@@ -216,9 +670,9 @@ impl Selector {
     }
 
     /// Return the first construct in DFS order whose required capabilities are
-    /// not covered by `allowed`. Covers pseudo-classes as well as `:skill()`,
-    /// `#id`, and `>` combinators so consumers fail closed on any missing
-    /// capability.
+    /// not covered by `allowed`. Covers pseudo-classes as well as attributes,
+    /// parameterized selectors, `#id`, and `>` combinators so consumers fail
+    /// closed on any missing capability.
     pub fn first_unsupported_capability(
         &self,
         allowed: QueryCapabilities,
@@ -228,6 +682,38 @@ impl Selector {
                 .then_some(UnsupportedSelector::PseudoClass(*class)),
             Self::Id(_) => (!allowed.contains(QueryCapabilities::IDENTITY))
                 .then_some(UnsupportedSelector::Feature("#id")),
+            Self::Attr(attr) => {
+                if allowed.contains(attr.name.capabilities()) {
+                    None
+                } else {
+                    Some(UnsupportedSelector::Feature(match attr.name {
+                        AttrName::Name => "[name]",
+                        AttrName::Version => "[version]",
+                        AttrName::License => "[license]",
+                        AttrName::Private => "[private]",
+                    }))
+                }
+            }
+            Self::Semver(_) => (!allowed.contains(QueryCapabilities::ATTRIBUTES))
+                .then_some(UnsupportedSelector::Feature(":semver()")),
+            Self::SourceType(_) => (!allowed.contains(QueryCapabilities::LOCKFILE_METADATA))
+                .then_some(UnsupportedSelector::Feature(":type()")),
+            Self::Script(_) => (!allowed.contains(QueryCapabilities::MANIFEST_METADATA))
+                .then_some(UnsupportedSelector::Feature(":script()")),
+            Self::Provenance(_) => (!allowed.contains(QueryCapabilities::LOCKFILE_METADATA))
+                .then_some(UnsupportedSelector::Feature(":provenance()")),
+            Self::Age(_) => (!allowed.contains(QueryCapabilities::LOCKFILE_METADATA))
+                .then_some(UnsupportedSelector::Feature(":age()")),
+            Self::Size(_) => (!allowed.contains(QueryCapabilities::LOCKFILE_METADATA))
+                .then_some(UnsupportedSelector::Feature(":size()")),
+            Self::Platform(_) => (!allowed.contains(QueryCapabilities::LOCKFILE_METADATA))
+                .then_some(UnsupportedSelector::Feature(":platform()")),
+            Self::Engine { .. } => (!allowed.contains(QueryCapabilities::LOCKFILE_METADATA))
+                .then_some(UnsupportedSelector::Feature(":engine()")),
+            Self::Domain(_) => (!allowed.contains(QueryCapabilities::BEHAVIORAL))
+                .then_some(UnsupportedSelector::Feature(":domain()")),
+            Self::TestOnly(_) => (!allowed.contains(QueryCapabilities::BEHAVIORAL))
+                .then_some(UnsupportedSelector::Feature(":test-only()")),
             Self::Skill(_) => (!allowed.contains(QueryCapabilities::SKILLS))
                 .then_some(UnsupportedSelector::Feature(":skill()")),
             Self::And(parts) | Self::Or(parts) | Self::Is(parts) => parts
@@ -254,7 +740,19 @@ impl Selector {
     ) -> Option<PseudoClass> {
         match self {
             Self::PseudoClass(class) => (!allowed.contains(class.capabilities())).then_some(*class),
-            Self::Id(_) | Self::Skill(_) => None,
+            Self::Id(_)
+            | Self::Attr(_)
+            | Self::Semver(_)
+            | Self::SourceType(_)
+            | Self::Script(_)
+            | Self::Provenance(_)
+            | Self::Age(_)
+            | Self::Size(_)
+            | Self::Platform(_)
+            | Self::Engine { .. }
+            | Self::Domain(_)
+            | Self::TestOnly(_)
+            | Self::Skill(_) => None,
             Self::And(parts) | Self::Or(parts) | Self::Is(parts) => parts
                 .iter()
                 .find_map(|part| part.first_unsupported_pseudo_class(allowed)),
@@ -268,7 +766,20 @@ impl Selector {
     /// Nesting depth of this AST (`0` for leaf atoms).
     pub fn depth(&self) -> usize {
         match self {
-            Self::PseudoClass(_) | Self::Id(_) | Self::Skill(_) => 0,
+            Self::PseudoClass(_)
+            | Self::Id(_)
+            | Self::Attr(_)
+            | Self::Semver(_)
+            | Self::SourceType(_)
+            | Self::Script(_)
+            | Self::Provenance(_)
+            | Self::Age(_)
+            | Self::Size(_)
+            | Self::Platform(_)
+            | Self::Engine { .. }
+            | Self::Domain(_)
+            | Self::TestOnly(_)
+            | Self::Skill(_) => 0,
             Self::And(parts) if parts.is_empty() => 0,
             Self::And(parts) | Self::Or(parts) => parts.iter().map(Self::depth).max().unwrap_or(0),
             Self::Is(parts) => 1 + parts.iter().map(Self::depth).max().unwrap_or(0),
@@ -301,7 +812,19 @@ impl Selector {
             Self::DirectChild { parent, child } => {
                 parent.uses_pseudo_class(predicate) || child.uses_pseudo_class(predicate)
             }
-            Self::Id(_) | Self::Skill(_) => false,
+            Self::Id(_)
+            | Self::Attr(_)
+            | Self::Semver(_)
+            | Self::SourceType(_)
+            | Self::Script(_)
+            | Self::Provenance(_)
+            | Self::Age(_)
+            | Self::Size(_)
+            | Self::Platform(_)
+            | Self::Engine { .. }
+            | Self::Domain(_)
+            | Self::TestOnly(_)
+            | Self::Skill(_) => false,
         }
     }
 
@@ -309,6 +832,18 @@ impl Selector {
     pub fn uses_skills(&self) -> bool {
         self.capabilities().contains(QueryCapabilities::SKILLS)
     }
+}
+
+fn write_quoted_selector_str(formatter: &mut fmt::Formatter<'_>, value: &str) -> fmt::Result {
+    formatter.write_str("\"")?;
+    for ch in value.chars() {
+        match ch {
+            '\\' => formatter.write_str("\\\\")?,
+            '"' => formatter.write_str("\\\"")?,
+            other => write!(formatter, "{other}")?,
+        }
+    }
+    formatter.write_str("\"")
 }
 
 /// Writes the selector in canonical form, which parses back to an equal
@@ -319,6 +854,95 @@ impl fmt::Display for Selector {
         match self {
             Self::PseudoClass(class) => formatter.write_str(class.display_name()),
             Self::Id(id) => write!(formatter, "#{id}"),
+            Self::Attr(attr) => {
+                write!(formatter, "[{}", attr.name.as_str())?;
+                if attr.op != AttrOp::Exists {
+                    formatter.write_str(attr.op.as_str())?;
+                    if let Some(value) = attr.value.as_deref() {
+                        if attr.name == AttrName::Private {
+                            formatter.write_str(value)?;
+                        } else {
+                            write_quoted_selector_str(formatter, value)?;
+                        }
+                    }
+                }
+                formatter.write_str("]")
+            }
+            Self::Semver(req) => {
+                formatter.write_str(":semver(")?;
+                write_quoted_selector_str(formatter, req.raw())?;
+                formatter.write_str(")")
+            }
+            Self::SourceType(kinds) => {
+                formatter.write_str(":type(")?;
+                for (index, kind) in kinds.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(", ")?;
+                    }
+                    formatter.write_str(kind.as_str())?;
+                }
+                formatter.write_str(")")
+            }
+            Self::Script(phases) => {
+                formatter.write_str(":script(")?;
+                for (index, phase) in phases.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(", ")?;
+                    }
+                    formatter.write_str(phase)?;
+                }
+                formatter.write_str(")")
+            }
+            Self::Provenance(patterns) => {
+                formatter.write_str(":provenance(")?;
+                for (index, pattern) in patterns.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(", ")?;
+                    }
+                    write_quoted_selector_str(formatter, pattern)?;
+                }
+                formatter.write_str(")")
+            }
+            Self::Age(cmp) => write!(
+                formatter,
+                ":age({}{}{})",
+                cmp.op.as_str(),
+                cmp.amount,
+                cmp.unit.as_str()
+            ),
+            Self::Size(cmp) => write!(
+                formatter,
+                ":size({}{}{})",
+                cmp.op.as_str(),
+                cmp.amount,
+                cmp.unit.as_str()
+            ),
+            Self::Platform(tokens) => write!(formatter, ":platform({})", tokens.join(", ")),
+            Self::Engine { engine, target } => {
+                write!(formatter, ":engine({}, ", engine.as_str())?;
+                write_quoted_selector_str(formatter, &target.to_string())?;
+                formatter.write_str(")")
+            }
+            Self::Domain(patterns) => {
+                formatter.write_str(":domain(")?;
+                for (index, pattern) in patterns.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(", ")?;
+                    }
+                    write_quoted_selector_str(formatter, pattern)?;
+                }
+                formatter.write_str(")")
+            }
+            Self::TestOnly(tags) => {
+                formatter.write_str(":test-only(")?;
+                for (index, tag) in tags.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(", ")?;
+                    }
+                    formatter.write_str(tag.display_name().trim_start_matches(':'))?;
+                }
+                formatter.write_str(")")
+            }
             Self::And(parts) if parts.is_empty() => formatter.write_str("*"),
             Self::And(parts) => parts
                 .iter()
@@ -725,6 +1349,32 @@ pub enum PseudoClass {
     /// Unknown, never false, when no verdict is available.
     Malware,
 
+    // Dependency scope selectors
+    Prod,
+    Dev,
+    Optional,
+    Peer,
+    Direct,
+    Transitive,
+
+    // Lockfile supply-chain & metadata selectors
+    Patched,
+    /// `:provenance` — `lpm.lock` records verified provenance evidence bound to
+    /// the package's identity, integrity, and recorded digest. Absent entries
+    /// mean the lockfile does not record verified provenance (not that the
+    /// upstream registry lacks attestations).
+    Provenance,
+    /// `:signed` — the lockfile records registry signature metadata (`dist.signatures`)
+    /// alongside an artifact integrity hash. Use `lpm audit --signatures` to
+    /// verify signatures cryptographically against registry signing keys.
+    Signed,
+    Integrity,
+    Platform,
+    MultiVersion,
+    MultiInstance,
+    MultiSource,
+    Trusted,
+
     // Severity aliases (expand to OR of constituent tags)
     Critical,
     High,
@@ -787,6 +1437,21 @@ impl PseudoClass {
             Self::Lpm | Self::Npm => QueryCapabilities::IDENTITY,
             Self::Skills => QueryCapabilities::SKILLS,
             Self::Malware => QueryCapabilities::SECURITY_VERDICT,
+            Self::Prod
+            | Self::Dev
+            | Self::Optional
+            | Self::Peer
+            | Self::Direct
+            | Self::Transitive => QueryCapabilities::SCOPE,
+            Self::Patched
+            | Self::Provenance
+            | Self::Signed
+            | Self::Integrity
+            | Self::Platform
+            | Self::MultiVersion
+            | Self::MultiInstance
+            | Self::MultiSource => QueryCapabilities::LOCKFILE_METADATA,
+            Self::Trusted => QueryCapabilities::TRUST,
             Self::Root => QueryCapabilities::ROOT,
             Self::WorkspaceRoot => QueryCapabilities::WORKSPACE_ROOT,
         }
@@ -848,6 +1513,25 @@ impl PseudoClass {
             "skills" => Some(Self::Skills),
             "malware" => Some(Self::Malware),
 
+            // Dependency scope
+            "prod" => Some(Self::Prod),
+            "dev" => Some(Self::Dev),
+            "optional" => Some(Self::Optional),
+            "peer" => Some(Self::Peer),
+            "direct" => Some(Self::Direct),
+            "transitive" => Some(Self::Transitive),
+
+            // Lockfile supply-chain & metadata
+            "patched" => Some(Self::Patched),
+            "provenance" => Some(Self::Provenance),
+            "signed" => Some(Self::Signed),
+            "integrity" => Some(Self::Integrity),
+            "platform" => Some(Self::Platform),
+            "multi-version" => Some(Self::MultiVersion),
+            "multi-instance" => Some(Self::MultiInstance),
+            "multi-source" => Some(Self::MultiSource),
+            "trusted" => Some(Self::Trusted),
+
             // Severity aliases
             "critical" => Some(Self::Critical),
             "high" => Some(Self::High),
@@ -901,6 +1585,21 @@ impl PseudoClass {
             Self::Npm => ":npm",
             Self::Skills => ":skills",
             Self::Malware => ":malware",
+            Self::Prod => ":prod",
+            Self::Dev => ":dev",
+            Self::Optional => ":optional",
+            Self::Peer => ":peer",
+            Self::Direct => ":direct",
+            Self::Transitive => ":transitive",
+            Self::Patched => ":patched",
+            Self::Provenance => ":provenance",
+            Self::Signed => ":signed",
+            Self::Integrity => ":integrity",
+            Self::Platform => ":platform",
+            Self::MultiVersion => ":multi-version",
+            Self::MultiInstance => ":multi-instance",
+            Self::MultiSource => ":multi-source",
+            Self::Trusted => ":trusted",
             Self::Critical => ":critical",
             Self::High => ":high",
             Self::Medium => ":medium",
@@ -947,6 +1646,42 @@ impl PseudoClass {
         ]
     }
 
+    /// Whether this pseudo-class is one of the 28 behavioral analysis tags.
+    #[inline]
+    pub const fn is_behavioral_tag(self) -> bool {
+        matches!(
+            self,
+            Self::Eval
+                | Self::Network
+                | Self::Fs
+                | Self::Shell
+                | Self::ChildProcess
+                | Self::Native
+                | Self::Crypto
+                | Self::DynamicRequire
+                | Self::Env
+                | Self::Ws
+                | Self::Obfuscated
+                | Self::PossibleObfuscation
+                | Self::HighEntropy
+                | Self::Minified
+                | Self::Telemetry
+                | Self::UrlStrings
+                | Self::Trivial
+                | Self::Protestware
+                | Self::CredentialExfiltration
+                | Self::DestructiveFilesystem
+                | Self::DownloadedExecution
+                | Self::EncryptedExecution
+                | Self::GitDep
+                | Self::HttpDep
+                | Self::WildcardDep
+                | Self::Copyleft
+                | Self::NoLicense
+                | Self::CustomLicense
+        )
+    }
+
     pub fn behavioral_policy(self) -> Option<&'static BehavioralTagInfo> {
         BEHAVIORAL_TAG_POLICIES
             .iter()
@@ -986,6 +1721,21 @@ impl PseudoClass {
             | Self::Lpm
             | Self::Npm
             | Self::Skills
+            | Self::Prod
+            | Self::Dev
+            | Self::Optional
+            | Self::Peer
+            | Self::Direct
+            | Self::Transitive
+            | Self::Patched
+            | Self::Provenance
+            | Self::Signed
+            | Self::Integrity
+            | Self::Platform
+            | Self::MultiVersion
+            | Self::MultiInstance
+            | Self::MultiSource
+            | Self::Trusted
             | Self::Root
             | Self::WorkspaceRoot => Severity::Info,
             _ => unreachable!("behavioral tags return from their shared policy"),
@@ -1099,18 +1849,45 @@ enum Token {
     Colon(String),
     /// `#package-name`
     Hash(String),
-    /// `,` (OR separator)
+    /// `,` (OR separator or argument separator)
     Comma,
     /// `>` (direct child combinator)
     Gt,
-    /// `(` opening paren (inside :not)
+    /// `(` opening paren
     LParen,
     /// `)` closing paren
     RParen,
+    /// `[` opening attribute bracket
+    LBracket,
+    /// `]` closing attribute bracket
+    RBracket,
+    /// Attribute comparison operator (`=`, `^=`, `$=`, `*=`)
+    AttrOp(AttrOp),
     /// `*` wildcard (matches any package)
     Star,
-    /// A skill name inside `:skill(...)`
+    /// An attribute name inside `[...]`
     Ident(String),
+    /// A quoted or unquoted argument value inside `[...]` or leaf `:fn(...)`
+    Arg(String),
+}
+
+/// Whether `name` is a leaf parameterized pseudo-class whose parentheses hold
+/// raw/quoted arguments rather than nested selectors.
+fn is_raw_arg_pseudo(name: &str) -> bool {
+    matches!(
+        name,
+        "skill"
+            | "semver"
+            | "type"
+            | "script"
+            | "provenance"
+            | "age"
+            | "size"
+            | "platform"
+            | "engine"
+            | "domain"
+            | "test-only"
+    )
 }
 
 /// Parse error with position info.
@@ -1132,6 +1909,72 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// Scan a single- or double-quoted string literal starting at `byte_pos`.
+fn scan_quoted_string(
+    input: &str,
+    byte_pos: &mut usize,
+    char_pos: &mut usize,
+) -> Result<String, ParseError> {
+    let bytes = input.as_bytes();
+    let quote = bytes[*byte_pos] as char;
+    let start_char = *char_pos;
+    *byte_pos += 1;
+    *char_pos += 1;
+
+    let mut value = String::new();
+    while *byte_pos < bytes.len() {
+        let ch = input[*byte_pos..].chars().next().unwrap();
+        *byte_pos += ch.len_utf8();
+        *char_pos += 1;
+        if ch == quote {
+            return Ok(value);
+        }
+        if matches!(ch, '\n' | '\r' | '\0') {
+            return Err(ParseError {
+                message: "invalid control character inside quoted string".into(),
+                position: *char_pos - 1,
+            });
+        }
+        if ch == '\\' {
+            if *byte_pos >= bytes.len() {
+                return Err(ParseError {
+                    message: "unterminated escape sequence in quoted string".into(),
+                    position: start_char,
+                });
+            }
+            let escaped = input[*byte_pos..].chars().next().unwrap();
+            *byte_pos += escaped.len_utf8();
+            *char_pos += 1;
+            match escaped {
+                '\\' | '"' | '\'' => value.push(escaped),
+                other => {
+                    return Err(ParseError {
+                        message: format!(
+                            "unsupported escape sequence '\\{other}' in quoted string"
+                        ),
+                        position: *char_pos - 1,
+                    });
+                }
+            }
+        } else {
+            value.push(ch);
+        }
+        if value.len() > MAX_SELECTOR_ARG_LEN {
+            return Err(ParseError {
+                message: format!(
+                    "selector argument exceeds maximum length of {MAX_SELECTOR_ARG_LEN} bytes"
+                ),
+                position: start_char,
+            });
+        }
+    }
+
+    Err(ParseError {
+        message: "unterminated quoted string in selector".into(),
+        position: start_char,
+    })
+}
+
 /// Tokenize a selector string into tokens without intermediate `Vec<char>` or
 /// heap-allocated parenthesis stacks.
 fn tokenize(input: &str) -> Result<Vec<(Token, usize)>, ParseError> {
@@ -1147,23 +1990,81 @@ fn tokenize(input: &str) -> Result<Vec<(Token, usize)>, ParseError> {
         let in_raw_args = paren_depth > 0 && (raw_arg_mask & (1u64 << (paren_depth - 1))) != 0;
         let current = input[byte_pos..].chars().next().unwrap();
 
-        if in_raw_args && is_skill_name_char(current) {
-            let start_byte = byte_pos;
-            let start_char = char_pos;
-            while byte_pos < bytes.len() {
-                let ch = input[byte_pos..].chars().next().unwrap();
-                if !is_skill_name_char(ch) {
-                    break;
+        if in_raw_args {
+            match current {
+                ' ' | '\t' => {
+                    byte_pos += 1;
+                    char_pos += 1;
                 }
-                byte_pos += ch.len_utf8();
-                char_pos += 1;
+                ',' => {
+                    push_token(&mut tokens, Token::Comma, char_pos, max_tokens)?;
+                    byte_pos += 1;
+                    char_pos += 1;
+                }
+                ')' => {
+                    paren_depth -= 1;
+                    raw_arg_mask &= !(1u64 << paren_depth);
+                    push_token(&mut tokens, Token::RParen, char_pos, max_tokens)?;
+                    byte_pos += 1;
+                    char_pos += 1;
+                }
+                '(' => {
+                    return Err(ParseError {
+                        message: "unexpected '(' inside selector arguments".into(),
+                        position: char_pos,
+                    });
+                }
+                '"' | '\'' => {
+                    let start_char = char_pos;
+                    let value = scan_quoted_string(input, &mut byte_pos, &mut char_pos)?;
+                    while byte_pos < bytes.len() && matches!(bytes[byte_pos], b' ' | b'\t') {
+                        byte_pos += 1;
+                        char_pos += 1;
+                    }
+                    if byte_pos < bytes.len() && !matches!(bytes[byte_pos], b',' | b')') {
+                        return Err(ParseError {
+                            message: "expected ',' or ')' after quoted selector argument".into(),
+                            position: char_pos,
+                        });
+                    }
+                    push_token(&mut tokens, Token::Arg(value), start_char, max_tokens)?;
+                }
+                _ => {
+                    let start_byte = byte_pos;
+                    let start_char = char_pos;
+                    while byte_pos < bytes.len() {
+                        let ch = input[byte_pos..].chars().next().unwrap();
+                        if matches!(ch, ',' | ')') {
+                            break;
+                        }
+                        if matches!(ch, '(' | '"' | '\'' | '\n' | '\r' | '\0') {
+                            return Err(ParseError {
+                                message: format!(
+                                    "unexpected character '{ch}' inside selector arguments"
+                                ),
+                                position: char_pos,
+                            });
+                        }
+                        byte_pos += ch.len_utf8();
+                        char_pos += 1;
+                        if byte_pos - start_byte > MAX_SELECTOR_ARG_LEN {
+                            return Err(ParseError {
+                                message: format!(
+                                    "selector argument exceeds maximum length of {MAX_SELECTOR_ARG_LEN} bytes"
+                                ),
+                                position: start_char,
+                            });
+                        }
+                    }
+                    let trimmed = input[start_byte..byte_pos].trim_end_matches([' ', '\t']);
+                    push_token(
+                        &mut tokens,
+                        Token::Arg(trimmed.to_owned()),
+                        start_char,
+                        max_tokens,
+                    )?;
+                }
             }
-            push_token(
-                &mut tokens,
-                Token::Ident(input[start_byte..byte_pos].to_owned()),
-                start_char,
-                max_tokens,
-            )?;
             continue;
         }
 
@@ -1224,6 +2125,144 @@ fn tokenize(input: &str) -> Result<Vec<(Token, usize)>, ParseError> {
                     max_tokens,
                 )?;
             }
+            '[' => {
+                push_token(&mut tokens, Token::LBracket, char_pos, max_tokens)?;
+                byte_pos += 1;
+                char_pos += 1;
+
+                while byte_pos < bytes.len() && matches!(bytes[byte_pos], b' ' | b'\t') {
+                    byte_pos += 1;
+                    char_pos += 1;
+                }
+                let attr_start_byte = byte_pos;
+                let attr_start_char = char_pos;
+                while byte_pos < bytes.len() {
+                    let ch = input[byte_pos..].chars().next().unwrap();
+                    if !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+                        break;
+                    }
+                    byte_pos += ch.len_utf8();
+                    char_pos += 1;
+                }
+                if byte_pos == attr_start_byte {
+                    return Err(ParseError {
+                        message: "expected attribute name after '['".into(),
+                        position: attr_start_char,
+                    });
+                }
+                push_token(
+                    &mut tokens,
+                    Token::Ident(input[attr_start_byte..byte_pos].to_owned()),
+                    attr_start_char,
+                    max_tokens,
+                )?;
+
+                while byte_pos < bytes.len() && matches!(bytes[byte_pos], b' ' | b'\t') {
+                    byte_pos += 1;
+                    char_pos += 1;
+                }
+                if byte_pos >= bytes.len() {
+                    return Err(ParseError {
+                        message: "expected ']' to close attribute selector".into(),
+                        position: char_pos,
+                    });
+                }
+                if bytes[byte_pos] == b']' {
+                    push_token(&mut tokens, Token::RBracket, char_pos, max_tokens)?;
+                    byte_pos += 1;
+                    char_pos += 1;
+                    continue;
+                }
+
+                let op_pos = char_pos;
+                let op = if input[byte_pos..].starts_with("^=") {
+                    byte_pos += 2;
+                    char_pos += 2;
+                    AttrOp::Prefix
+                } else if input[byte_pos..].starts_with("$=") {
+                    byte_pos += 2;
+                    char_pos += 2;
+                    AttrOp::Suffix
+                } else if input[byte_pos..].starts_with("*=") {
+                    byte_pos += 2;
+                    char_pos += 2;
+                    AttrOp::Contains
+                } else if bytes[byte_pos] == b'=' {
+                    byte_pos += 1;
+                    char_pos += 1;
+                    AttrOp::Eq
+                } else {
+                    return Err(ParseError {
+                        message: "expected attribute operator ('=', '^=', '$=', '*=') or ']'"
+                            .into(),
+                        position: op_pos,
+                    });
+                };
+                push_token(&mut tokens, Token::AttrOp(op), op_pos, max_tokens)?;
+
+                while byte_pos < bytes.len() && matches!(bytes[byte_pos], b' ' | b'\t') {
+                    byte_pos += 1;
+                    char_pos += 1;
+                }
+                if byte_pos >= bytes.len() {
+                    return Err(ParseError {
+                        message: "expected attribute value before end of input".into(),
+                        position: char_pos,
+                    });
+                }
+                let val_start_char = char_pos;
+                let val = if matches!(bytes[byte_pos], b'"' | b'\'') {
+                    scan_quoted_string(input, &mut byte_pos, &mut char_pos)?
+                } else {
+                    let val_start_byte = byte_pos;
+                    while byte_pos < bytes.len() {
+                        let ch = input[byte_pos..].chars().next().unwrap();
+                        if matches!(ch, ' ' | '\t' | ']') {
+                            break;
+                        }
+                        if matches!(ch, '[' | '"' | '\'' | '\n' | '\r' | '\0') {
+                            return Err(ParseError {
+                                message: format!(
+                                    "unexpected character '{ch}' in attribute value; wrap special values in quotes"
+                                ),
+                                position: char_pos,
+                            });
+                        }
+                        byte_pos += ch.len_utf8();
+                        char_pos += 1;
+                        if byte_pos - val_start_byte > MAX_SELECTOR_ARG_LEN {
+                            return Err(ParseError {
+                                message: format!(
+                                    "attribute value exceeds maximum length of {MAX_SELECTOR_ARG_LEN} bytes"
+                                ),
+                                position: val_start_char,
+                            });
+                        }
+                    }
+                    if byte_pos == val_start_byte {
+                        return Err(ParseError {
+                            message: "expected attribute value after operator".into(),
+                            position: val_start_char,
+                        });
+                    }
+                    input[val_start_byte..byte_pos].to_owned()
+                };
+                push_token(&mut tokens, Token::Arg(val), val_start_char, max_tokens)?;
+
+                while byte_pos < bytes.len() && matches!(bytes[byte_pos], b' ' | b'\t') {
+                    byte_pos += 1;
+                    char_pos += 1;
+                }
+                if byte_pos >= bytes.len() || bytes[byte_pos] != b']' {
+                    return Err(ParseError {
+                        message: "expected ']' to close attribute selector".into(),
+                        position: char_pos,
+                    });
+                }
+                push_token(&mut tokens, Token::RBracket, char_pos, max_tokens)?;
+                byte_pos += 1;
+                char_pos += 1;
+            }
             ',' => {
                 push_token(&mut tokens, Token::Comma, char_pos, max_tokens)?;
                 byte_pos += 1;
@@ -1240,7 +2279,7 @@ fn tokenize(input: &str) -> Result<Vec<(Token, usize)>, ParseError> {
                 }
                 let is_raw = matches!(
                     tokens.last(),
-                    Some((Token::Colon(name), _)) if name == "skill"
+                    Some((Token::Colon(name), _)) if is_raw_arg_pseudo(name)
                 );
                 let max_paren_depth = if is_raw {
                     MAX_SELECTOR_DEPTH + 1
@@ -1307,8 +2346,47 @@ fn push_token(
     Ok(())
 }
 
-fn is_skill_name_char(character: char) -> bool {
-    character.is_ascii_alphanumeric() || character == '-' || character == '_'
+fn is_valid_script_phase(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.'))
+}
+
+fn is_valid_platform_token(token: &str) -> bool {
+    let body = token.strip_prefix('!').unwrap_or(token);
+    !body.is_empty()
+        && body.len() <= 32
+        && body
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn parse_engine_version(raw: &str) -> Result<lpm_semver::Version, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty version in :engine()".into());
+    }
+    if let Ok(version) = lpm_semver::Version::parse(trimmed) {
+        return Ok(version);
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() == 1 && parts[0].bytes().all(|b| b.is_ascii_digit()) {
+        return lpm_semver::Version::parse(&format!("{trimmed}.0.0"))
+            .map_err(|error| format!("invalid engine version '{trimmed}': {error}"));
+    }
+    if parts.len() == 2
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return lpm_semver::Version::parse(&format!("{trimmed}.0"))
+            .map_err(|error| format!("invalid engine version '{trimmed}': {error}"));
+    }
+    Err(format!(
+        "invalid engine version '{trimmed}': expected a semver version such as \"20\", \"20.11\", or \"20.11.1\""
+    ))
 }
 
 /// Whether `name` follows the Agent Skills naming rules: lowercase letters,
@@ -1476,7 +2554,7 @@ impl Parser {
 
         while matches!(
             self.peek(),
-            Some(Token::Colon(_) | Token::Hash(_) | Token::Star)
+            Some(Token::Colon(_) | Token::Hash(_) | Token::Star | Token::LBracket)
         ) {
             parts.push(self.parse_atom()?);
         }
@@ -1489,7 +2567,8 @@ impl Parser {
         }
     }
 
-    /// Parse an atom: pseudo-class, id, :not(), :is(), :skill(), or *
+    /// Parse an atom: pseudo-class, id, `[attr...]`, parameterized pseudo-class,
+    /// `:not()`, `:is()`, or `*`.
     fn parse_atom(&mut self) -> Result<Selector, ParseError> {
         match self.advance() {
             Some((Token::Colon(name), pos)) => {
@@ -1521,6 +2600,169 @@ impl Parser {
                     self.alloc_node(pos)?;
                     return self.parse_skill_arguments();
                 }
+                if name == "semver" {
+                    self.alloc_node(pos)?;
+                    let (raw, arg_pos) = self.parse_single_arg("semver")?;
+                    let req = SemverSelector::parse(&raw).map_err(|message| ParseError {
+                        message,
+                        position: arg_pos,
+                    })?;
+                    return Ok(Selector::Semver(req));
+                }
+                if name == "type" {
+                    self.alloc_node(pos)?;
+                    let args = self.parse_arg_list("type")?;
+                    let mut kinds = Vec::with_capacity(args.len());
+                    for (raw, arg_pos) in args {
+                        let kind =
+                            SourceKind::from_name(&raw.to_ascii_lowercase()).ok_or_else(|| {
+                                ParseError {
+                                    message: format!(
+                                        "unknown source type '{raw}' in :type(); expected one of registry, git, tarball, file, link, workspace"
+                                    ),
+                                    position: arg_pos,
+                                }
+                            })?;
+                        if !kinds.contains(&kind) {
+                            kinds.push(kind);
+                        }
+                    }
+                    return Ok(Selector::SourceType(kinds));
+                }
+                if name == "script" {
+                    self.alloc_node(pos)?;
+                    let args = self.parse_arg_list("script")?;
+                    let mut phases = Vec::with_capacity(args.len());
+                    for (raw, arg_pos) in args {
+                        if !is_valid_script_phase(&raw) {
+                            return Err(ParseError {
+                                message: format!("invalid script phase '{raw}' in :script()"),
+                                position: arg_pos,
+                            });
+                        }
+                        if !phases.contains(&raw) {
+                            phases.push(raw);
+                        }
+                    }
+                    return Ok(Selector::Script(phases));
+                }
+                if name == "provenance" && matches!(self.peek(), Some(Token::LParen)) {
+                    self.alloc_node(pos)?;
+                    let args = self.parse_arg_list("provenance")?;
+                    let mut patterns = Vec::with_capacity(args.len());
+                    for (raw, arg_pos) in args {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return Err(ParseError {
+                                message: "empty provenance pattern in :provenance()".into(),
+                                position: arg_pos,
+                            });
+                        }
+                        let owned = trimmed.to_owned();
+                        if !patterns.contains(&owned) {
+                            patterns.push(owned);
+                        }
+                    }
+                    return Ok(Selector::Provenance(patterns));
+                }
+                if name == "age" {
+                    self.alloc_node(pos)?;
+                    let (raw, arg_pos) = self.parse_single_arg("age")?;
+                    let cmp = DurationComparison::parse(&raw).map_err(|message| ParseError {
+                        message,
+                        position: arg_pos,
+                    })?;
+                    return Ok(Selector::Age(cmp));
+                }
+                if name == "size" {
+                    self.alloc_node(pos)?;
+                    let (raw, arg_pos) = self.parse_single_arg("size")?;
+                    let cmp = SizeComparison::parse(&raw).map_err(|message| ParseError {
+                        message,
+                        position: arg_pos,
+                    })?;
+                    return Ok(Selector::Size(cmp));
+                }
+                if name == "platform" && matches!(self.peek(), Some(Token::LParen)) {
+                    self.alloc_node(pos)?;
+                    let args = self.parse_arg_list("platform")?;
+                    let mut tokens = Vec::with_capacity(args.len());
+                    for (raw, arg_pos) in args {
+                        let normalized = raw.trim().to_ascii_lowercase();
+                        if !is_valid_platform_token(&normalized) {
+                            return Err(ParseError {
+                                message: format!("invalid platform token '{raw}' in :platform()"),
+                                position: arg_pos,
+                            });
+                        }
+                        if !tokens.contains(&normalized) {
+                            tokens.push(normalized);
+                        }
+                    }
+                    return Ok(Selector::Platform(tokens));
+                }
+                if name == "engine" {
+                    self.alloc_node(pos)?;
+                    let args = self.parse_arg_list("engine")?;
+                    if args.len() != 2 {
+                        return Err(ParseError {
+                            message: "expected two arguments in :engine(node, \"<version>\")"
+                                .into(),
+                            position: pos,
+                        });
+                    }
+                    let (engine_raw, engine_pos) = &args[0];
+                    let engine = EngineKind::from_name(&engine_raw.to_ascii_lowercase())
+                        .ok_or_else(|| ParseError {
+                            message: format!(
+                                "unsupported engine '{engine_raw}' in :engine(); expected 'node'"
+                            ),
+                            position: *engine_pos,
+                        })?;
+                    let (version_raw, version_pos) = &args[1];
+                    let target =
+                        parse_engine_version(version_raw).map_err(|message| ParseError {
+                            message,
+                            position: *version_pos,
+                        })?;
+                    return Ok(Selector::Engine { engine, target });
+                }
+                if name == "domain" {
+                    self.alloc_node(pos)?;
+                    let args = self.parse_arg_list("domain")?;
+                    let mut patterns = Vec::with_capacity(args.len());
+                    for (raw, arg_pos) in args {
+                        let normalized = raw.trim().to_ascii_lowercase();
+                        if normalized.is_empty() {
+                            return Err(ParseError {
+                                message: "empty domain pattern in :domain()".into(),
+                                position: arg_pos,
+                            });
+                        }
+                        if !patterns.contains(&normalized) {
+                            patterns.push(normalized);
+                        }
+                    }
+                    return Ok(Selector::Domain(patterns));
+                }
+                if name == "test-only" {
+                    self.alloc_node(pos)?;
+                    let args = self.parse_arg_list("test-only")?;
+                    let mut tags = Vec::with_capacity(args.len());
+                    for (raw, arg_pos) in args {
+                        let tag_name = raw.trim().strip_prefix(':').unwrap_or(raw.trim());
+                        let tag = PseudoClass::from_name(tag_name)
+                            .filter(|pc| pc.tag_key().is_some())
+                            .ok_or_else(|| ParseError {
+                                message: format!("'{raw}' is not a behavioral tag in :test-only()"),
+                                position: arg_pos,
+                            })?;
+                        if !tags.contains(&tag) {
+                            tags.push(tag);
+                        }
+                    }
+                    return Ok(Selector::TestOnly(tags));
+                }
 
                 let pc = PseudoClass::from_name(&name).ok_or_else(|| ParseError {
                     message: format!("unknown pseudo-class ':{name}'"),
@@ -1532,6 +2774,10 @@ impl Parser {
             Some((Token::Hash(name), pos)) => {
                 self.alloc_node(pos)?;
                 Ok(Selector::Id(name))
+            }
+            Some((Token::LBracket, pos)) => {
+                self.alloc_node(pos)?;
+                self.parse_attr_selector(pos)
             }
             Some((Token::Star, pos)) => {
                 self.alloc_node(pos)?;
@@ -1548,13 +2794,169 @@ impl Parser {
         }
     }
 
+    /// Parse `[attr]` or `[attr op value]` after consuming `[`.
+    fn parse_attr_selector(&mut self, open_pos: usize) -> Result<Selector, ParseError> {
+        let (attr_name_raw, name_pos) = match self.advance() {
+            Some((Token::Ident(name), pos)) => (name, pos),
+            Some((token, pos)) => {
+                return Err(ParseError {
+                    message: format!("expected attribute name after '[', got {token:?}"),
+                    position: pos,
+                });
+            }
+            None => {
+                return Err(ParseError {
+                    message: "expected attribute name after '['".into(),
+                    position: open_pos,
+                });
+            }
+        };
+        let name = AttrName::from_name(&attr_name_raw).ok_or_else(|| ParseError {
+            message: format!(
+                "unknown attribute '{attr_name_raw}'; expected one of name, version, license, private"
+            ),
+            position: name_pos,
+        })?;
+
+        match self.advance() {
+            Some((Token::RBracket, _)) => Ok(Selector::Attr(AttrSelector {
+                name,
+                op: AttrOp::Exists,
+                value: None,
+            })),
+            Some((Token::AttrOp(op), op_pos)) => {
+                let (value, val_pos) = match self.advance() {
+                    Some((Token::Arg(val), pos)) => (val, pos),
+                    Some((token, pos)) => {
+                        return Err(ParseError {
+                            message: format!("expected attribute value, got {token:?}"),
+                            position: pos,
+                        });
+                    }
+                    None => {
+                        return Err(ParseError {
+                            message: "expected attribute value".into(),
+                            position: op_pos,
+                        });
+                    }
+                };
+                self.expect(&Token::RBracket)?;
+                if name == AttrName::Private {
+                    if op != AttrOp::Eq {
+                        return Err(ParseError {
+                            message: "attribute 'private' only supports `[private]`, `[private=true]`, or `[private=false]`".into(),
+                            position: op_pos,
+                        });
+                    }
+                    if value != "true" && value != "false" {
+                        return Err(ParseError {
+                            message: format!(
+                                "invalid boolean value '{value}' for attribute 'private'; expected 'true' or 'false'"
+                            ),
+                            position: val_pos,
+                        });
+                    }
+                }
+                Ok(Selector::Attr(AttrSelector {
+                    name,
+                    op,
+                    value: Some(value),
+                }))
+            }
+            Some((token, pos)) => Err(ParseError {
+                message: format!("expected attribute operator or ']', got {token:?}"),
+                position: pos,
+            }),
+            None => Err(ParseError {
+                message: "expected ']' to close attribute selector".into(),
+                position: self.position(),
+            }),
+        }
+    }
+
+    /// Parse `(arg)` after a single-argument parameterized pseudo-class.
+    fn parse_single_arg(&mut self, pseudo_name: &str) -> Result<(String, usize), ParseError> {
+        self.expect(&Token::LParen)?;
+        let arg = match self.advance() {
+            Some((Token::Arg(value), pos)) => {
+                self.alloc_node(pos)?;
+                (value, pos)
+            }
+            Some((token, pos)) => {
+                return Err(ParseError {
+                    message: format!("expected an argument in :{pseudo_name}(), got {token:?}"),
+                    position: pos,
+                });
+            }
+            None => {
+                return Err(ParseError {
+                    message: format!("expected an argument in :{pseudo_name}()"),
+                    position: self.position(),
+                });
+            }
+        };
+        match self.advance() {
+            Some((Token::RParen, _)) => Ok(arg),
+            Some((token, pos)) => Err(ParseError {
+                message: format!("expected ')' to close :{pseudo_name}(), got {token:?}"),
+                position: pos,
+            }),
+            None => Err(ParseError {
+                message: format!("expected ')' to close :{pseudo_name}()"),
+                position: self.position(),
+            }),
+        }
+    }
+
+    /// Parse `(arg, arg...)` after a multi-argument parameterized pseudo-class.
+    fn parse_arg_list(&mut self, pseudo_name: &str) -> Result<Vec<(String, usize)>, ParseError> {
+        self.expect(&Token::LParen)?;
+        let mut args = Vec::new();
+        loop {
+            match self.advance() {
+                Some((Token::Arg(value), position)) => {
+                    self.alloc_node(position)?;
+                    args.push((value, position));
+                }
+                Some((token, position)) => {
+                    return Err(ParseError {
+                        message: format!("expected an argument in :{pseudo_name}(), got {token:?}"),
+                        position,
+                    });
+                }
+                None => {
+                    return Err(ParseError {
+                        message: format!("expected an argument in :{pseudo_name}()"),
+                        position: self.position(),
+                    });
+                }
+            }
+            match self.advance() {
+                Some((Token::Comma, _)) => {}
+                Some((Token::RParen, _)) => return Ok(args),
+                Some((token, position)) => {
+                    return Err(ParseError {
+                        message: format!("expected ',' or ')' in :{pseudo_name}(), got {token:?}"),
+                        position,
+                    });
+                }
+                None => {
+                    return Err(ParseError {
+                        message: format!("expected ')' to close :{pseudo_name}()"),
+                        position: self.position(),
+                    });
+                }
+            }
+        }
+    }
+
     /// Parse `(name, name...)` after `:skill`.
     fn parse_skill_arguments(&mut self) -> Result<Selector, ParseError> {
         self.expect(&Token::LParen)?;
         let mut names = Vec::new();
         loop {
             match self.advance() {
-                Some((Token::Ident(name), position)) => {
+                Some((Token::Arg(name), position)) => {
                     self.alloc_node(position)?;
                     if !is_valid_skill_name(&name) {
                         return Err(ParseError {
@@ -1625,9 +3027,68 @@ pub fn parse_selector(input: &str) -> Result<Selector, ParseError> {
 
 // ─── Matching ────────────────────────────────────────────────────────────────
 
+/// Dependency-scope classification for one package in the active project graph.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackageScopeFacts {
+    pub is_prod: Option<bool>,
+    pub is_dev: Option<bool>,
+    pub is_optional: Option<bool>,
+    pub is_peer: Option<bool>,
+    pub is_direct: Option<bool>,
+    pub is_transitive: Option<bool>,
+}
+
+/// Verified lockfile provenance summary for one package.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackageProvenanceFact<'a> {
+    pub present: bool,
+    pub publisher: Option<&'a str>,
+}
+
+/// Platform restrictions (`os`, `cpu`, `libc`) recorded for one package.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackagePlatformFacts<'a> {
+    pub os: &'a [String],
+    pub cpu: &'a [String],
+    pub libc: &'a [String],
+    /// True when an older lockfile may have lost `libc` metadata for a row
+    /// that restricts `os` or `cpu` (pre-v14 `lpm.lock`), leaving negative
+    /// `libc` checks undecided.
+    pub libc_uncertain: bool,
+}
+
+/// Lockfile-native supply-chain and source facts for one package.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackageLockfileFacts<'a> {
+    pub source_kind: Option<SourceKind>,
+    pub is_patched: Option<bool>,
+    pub provenance: Option<PackageProvenanceFact<'a>>,
+    pub is_signed: Option<bool>,
+    pub has_integrity: Option<bool>,
+    pub published_at_secs: Option<i64>,
+    pub unpacked_size: Option<u64>,
+    pub platform: Option<PackagePlatformFacts<'a>>,
+    /// `None`: lockfile does not carry engine constraints; `Some(None)`: no
+    /// restriction (matches any Node version); `Some(Some(range))`: semver range.
+    pub node_engine: Option<Option<&'a str>>,
+    pub is_multi_version: Option<bool>,
+    pub is_multi_instance: Option<bool>,
+    pub is_multi_source: Option<bool>,
+}
+
+/// Package-manifest metadata read from the package's `package.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackageManifestFacts<'a> {
+    pub license_expression: Option<&'a str>,
+    pub licenses: &'a [String],
+    pub is_private: Option<bool>,
+    pub script_phases: Option<&'a [String]>,
+}
+
 /// Context for matching a package against selectors.
 ///
 /// Contains all the data needed to evaluate any selector against a single package.
+#[derive(Default)]
 pub struct PackageContext<'a> {
     /// Package name (e.g., "express" or "@lpm.dev/neo.highlight")
     pub name: &'a str,
@@ -1664,6 +3125,16 @@ pub struct PackageContext<'a> {
     /// Whether a security verdict calls this version malicious; `None` when
     /// no verdict is available.
     pub malware: Option<bool>,
+    /// Dependency scope facts (`:prod`, `:dev`, `:optional`, `:peer`, `:direct`, `:transitive`).
+    pub scope: Option<&'a PackageScopeFacts>,
+    /// Lockfile supply-chain and source facts.
+    pub lockfile: Option<&'a PackageLockfileFacts<'a>>,
+    /// Package manifest facts (`[license]`, `[private]`, `:script()`).
+    pub manifest: Option<&'a PackageManifestFacts<'a>>,
+    /// Whether `package.json > lpm > trustedDependencies` trusts this package; `None` when not loaded or undecided.
+    pub is_trusted: Option<bool>,
+    /// Reference UTC timestamp (seconds since UNIX epoch) used for `:age(...)`.
+    pub now_unix_secs: Option<i64>,
 }
 
 /// How the dependency graph is keyed.
@@ -1691,9 +3162,15 @@ pub struct DepGraph<'a> {
     pub parents: HashMap<&'a str, Vec<&'a str>>,
     /// Keys of the root project's direct dependencies.
     pub root_deps: HashSet<&'a str>,
+    /// Keys of packages whose direct-root-dependency status is ambiguous
+    /// (for example, multiple instances of a root-declared name in a lockfile
+    /// without hoisting paths). `:root >` evaluates to `Truth::Unknown` for them.
+    pub uncertain_root_deps: HashSet<&'a str>,
     /// Keys of the workspace root's direct dependencies (monorepo only).
     /// Empty when not in a workspace or when workspace root == invocation root.
     pub workspace_root_deps: HashSet<&'a str>,
+    /// Keys of packages whose workspace-root-dependency status is ambiguous.
+    pub uncertain_workspace_root_deps: HashSet<&'a str>,
     /// Keys of packages whose install is uncertain: whether the project
     /// holds them is unknown, so an edge from one may not hold.
     pub uncertain_installs: HashSet<&'a str>,
@@ -1721,7 +3198,9 @@ impl<'a> DepGraph<'a> {
             children: HashMap::new(),
             parents: HashMap::new(),
             root_deps: HashSet::new(),
+            uncertain_root_deps: HashSet::new(),
             workspace_root_deps: HashSet::new(),
+            uncertain_workspace_root_deps: HashSet::new(),
             uncertain_installs: HashSet::new(),
         }
     }
@@ -1767,7 +3246,9 @@ impl<'a> DepGraph<'a> {
             children,
             parents,
             root_deps,
+            uncertain_root_deps: HashSet::new(),
             workspace_root_deps: HashSet::new(),
+            uncertain_workspace_root_deps: HashSet::new(),
             uncertain_installs: HashSet::new(),
         }
     }
@@ -1855,7 +3336,9 @@ impl<'a> DepGraph<'a> {
             children,
             parents,
             root_deps,
+            uncertain_root_deps: HashSet::new(),
             workspace_root_deps: HashSet::new(),
+            uncertain_workspace_root_deps: HashSet::new(),
             uncertain_installs: HashSet::new(),
         }
     }
@@ -1868,26 +3351,65 @@ impl<'a> DepGraph<'a> {
     /// its dep `qs@1.0.0` resolves to `node_modules/a/node_modules/qs`
     /// first, then falls back to `node_modules/qs`.
     pub fn from_instances(entries: &[DepGraphEntry<'a>], root_dep_names: &HashSet<String>) -> Self {
-        // Build (name, version) → paths lookup.
+        Self::from_instances_with_snapshot_keys(entries, &[], root_dep_names)
+    }
+
+    /// Build an instance-based dependency graph from discovered packages,
+    /// optionally using lockfile snapshot keys (such as pnpm peer-qualified
+    /// keys like `plugin@1.0.0(react@18.0.0)`) to resolve peer-qualified edges.
+    pub fn from_instances_with_snapshot_keys(
+        entries: &[DepGraphEntry<'a>],
+        snapshot_keys: &[Option<&'a str>],
+        root_dep_names: &HashSet<String>,
+    ) -> Self {
         let mut nv_to_paths: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
 
-        for entry in entries {
+        for (index, entry) in entries.iter().enumerate() {
             nv_to_paths
                 .entry((entry.name, entry.version))
                 .or_default()
                 .push(entry.path);
+            if let Some(Some(snapshot_key)) = snapshot_keys.get(index)
+                && let Some(qualified_ver) =
+                    extract_snapshot_qualified_version(snapshot_key, entry.name)
+                && qualified_ver != entry.version
+            {
+                nv_to_paths
+                    .entry((entry.name, qualified_ver))
+                    .or_default()
+                    .push(entry.path);
+            }
         }
 
+        let has_snapshot_keys = snapshot_keys.iter().any(Option::is_some);
         let mut children: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
         let mut parents: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
 
         for entry in entries {
             let mut deps: Vec<&str> = Vec::new();
             for (dep_name, dep_ver) in entry.dependencies {
-                if let Some(paths) = nv_to_paths.get(&(dep_name.as_str(), dep_ver.as_str())) {
-                    // Resolve to the closest matching path (npm walk-up).
-                    // A package at `node_modules/a` prefers
-                    // `node_modules/a/node_modules/qs` over `node_modules/qs`.
+                let resolved_paths = nv_to_paths
+                    .get(&(dep_name.as_str(), dep_ver.as_str()))
+                    .or_else(|| {
+                        let normalized =
+                            extract_snapshot_qualified_version(dep_ver.as_str(), dep_name.as_str())
+                                .unwrap_or(dep_ver.as_str());
+                        if normalized != dep_ver.as_str()
+                            && let Some(paths) = nv_to_paths.get(&(dep_name.as_str(), normalized))
+                        {
+                            return Some(paths);
+                        }
+                        if has_snapshot_keys {
+                            // Do not guess an unrelated peer instance when exact snapshot keys
+                            // were supplied and the requested peer-qualified target is absent.
+                            return None;
+                        }
+                        let base_ver = normalized.split(['(', '_']).next().unwrap_or(normalized);
+                        (base_ver != dep_ver.as_str())
+                            .then(|| nv_to_paths.get(&(dep_name.as_str(), base_ver)))
+                            .flatten()
+                    });
+                if let Some(paths) = resolved_paths {
                     let dep_path = resolve_closest_path(entry.path, dep_name, paths);
                     deps.push(dep_path);
                     parents.entry(dep_path).or_default().push(entry.path);
@@ -1913,14 +3435,31 @@ impl<'a> DepGraph<'a> {
             children,
             parents,
             root_deps,
+            uncertain_root_deps: HashSet::new(),
             workspace_root_deps: HashSet::new(),
+            uncertain_workspace_root_deps: HashSet::new(),
             uncertain_installs: HashSet::new(),
         }
+    }
+
+    /// Replace the root project's direct dependencies.
+    pub fn set_root_deps(&mut self, deps: HashSet<&'a str>) {
+        self.root_deps = deps;
+    }
+
+    /// Set keys whose direct-root-dependency status is uncertain.
+    pub fn set_uncertain_root_deps(&mut self, deps: HashSet<&'a str>) {
+        self.uncertain_root_deps = deps;
     }
 
     /// Set workspace root dependencies (call after construction for monorepos).
     pub fn set_workspace_root_deps(&mut self, deps: HashSet<&'a str>) {
         self.workspace_root_deps = deps;
+    }
+
+    /// Set keys whose workspace-root-dependency status is uncertain.
+    pub fn set_uncertain_workspace_root_deps(&mut self, deps: HashSet<&'a str>) {
+        self.uncertain_workspace_root_deps = deps;
     }
 
     /// Sets the keys of packages whose install is uncertain.
@@ -1983,6 +3522,14 @@ fn resolve_closest_path<'a>(parent_path: &str, dep_name: &str, candidates: &[&'a
 
     // No resolution found — return first candidate
     candidates[0]
+}
+
+fn extract_snapshot_qualified_version<'a>(snapshot_key: &'a str, name: &str) -> Option<&'a str> {
+    let stripped = snapshot_key.strip_prefix('/').unwrap_or(snapshot_key);
+    let rest = stripped.strip_prefix(name)?;
+    rest.strip_prefix('@')
+        .or_else(|| rest.strip_prefix('/'))
+        .filter(|ver| !ver.is_empty())
 }
 
 fn top_level_node_modules_name(path: &str) -> Option<&str> {
@@ -2061,11 +3608,12 @@ impl Truth {
     }
 }
 
-/// Memoization cache for parent evaluations across a fixed `(Selector, DepGraph,
-/// all_packages)` session. Binding `'sel` prevents mutating or dropping the
-/// selector while its node addresses live in the cache.
+/// Memoization cache for parent evaluations and parsed engine ranges across a
+/// fixed `(Selector, DepGraph, all_packages)` session. Binding `'sel` prevents
+/// mutating or dropping the selector while its node addresses live in the cache.
 pub struct EvalCache<'sel, 'a> {
     parent_results: HashMap<(*const Selector, &'a str), Truth>,
+    engine_ranges: HashMap<String, Option<lpm_semver::StrictVersionReq>>,
     _selector: std::marker::PhantomData<&'sel Selector>,
 }
 
@@ -2079,8 +3627,25 @@ impl<'sel, 'a> EvalCache<'sel, 'a> {
     pub fn new() -> Self {
         Self {
             parent_results: HashMap::new(),
+            engine_ranges: HashMap::new(),
             _selector: std::marker::PhantomData,
         }
+    }
+
+    fn matches_engine_range(&mut self, range: &str, target: &lpm_semver::Version) -> Truth {
+        if let Some(parsed) = self.engine_ranges.get(range) {
+            return match parsed {
+                Some(req) => Truth::from_bool(req.matches(target)),
+                None => Truth::Unknown,
+            };
+        }
+        let parsed = lpm_semver::StrictVersionReq::parse(range).ok();
+        let truth = match parsed.as_ref() {
+            Some(req) => Truth::from_bool(req.matches(target)),
+            None => Truth::Unknown,
+        };
+        self.engine_ranges.insert(range.to_owned(), parsed);
+        truth
     }
 }
 
@@ -2127,6 +3692,106 @@ fn evaluate_inner<'sel, 'a>(
     match selector {
         Selector::PseudoClass(pc) => evaluate_pseudo_class(*pc, pkg),
         Selector::Id(id) => Truth::from_bool(matches_id(id, pkg)),
+        Selector::Attr(attr) => evaluate_attr(attr, pkg),
+        Selector::Semver(req) => lpm_semver::Version::parse(pkg.version)
+            .map_or(Truth::Unknown, |version| {
+                Truth::from_bool(req.matches(&version))
+            }),
+        Selector::SourceType(kinds) => match pkg.lockfile.and_then(|lf| lf.source_kind) {
+            Some(kind) => Truth::from_bool(kinds.contains(&kind)),
+            None => Truth::Unknown,
+        },
+        Selector::Script(phases) => match pkg.manifest.and_then(|m| m.script_phases) {
+            Some(declared) => Truth::from_bool(
+                phases
+                    .iter()
+                    .any(|phase| declared.iter().any(|existing| existing == phase)),
+            ),
+            None => Truth::Unknown,
+        },
+        Selector::Provenance(patterns) => match pkg.lockfile.and_then(|lf| lf.provenance) {
+            None => Truth::Unknown,
+            Some(prov) if !prov.present => Truth::False,
+            Some(prov) => match prov.publisher {
+                Some(publisher) => Truth::from_bool(
+                    patterns
+                        .iter()
+                        .any(|pattern| glob_match_ascii_ci(pattern, publisher)),
+                ),
+                None => Truth::Unknown,
+            },
+        },
+        Selector::Age(cmp) => match (
+            pkg.lockfile.and_then(|lf| lf.published_at_secs),
+            pkg.now_unix_secs,
+        ) {
+            (Some(published_at), Some(now)) => {
+                let age_secs = now.saturating_sub(published_at).max(0) as u64;
+                Truth::from_bool(cmp.matches_secs(age_secs))
+            }
+            _ => Truth::Unknown,
+        },
+        Selector::Size(cmp) => match pkg.lockfile.and_then(|lf| lf.unpacked_size) {
+            Some(bytes) => Truth::from_bool(cmp.matches_bytes(bytes)),
+            None => Truth::Unknown,
+        },
+        Selector::Platform(tokens) => match pkg.lockfile.and_then(|lf| lf.platform) {
+            Some(platform) => {
+                let mut result = Truth::False;
+                for token in tokens {
+                    result = result.or(platform_matches_token(platform, token));
+                    if result == Truth::True {
+                        break;
+                    }
+                }
+                result
+            }
+            None => Truth::Unknown,
+        },
+        Selector::Engine {
+            engine: EngineKind::Node,
+            target,
+        } => match pkg.lockfile.and_then(|lf| lf.node_engine) {
+            None => Truth::Unknown,
+            Some(None) => Truth::True,
+            Some(Some(range)) => match cache.as_deref_mut() {
+                Some(cache) => cache.matches_engine_range(range, target),
+                None => match lpm_semver::StrictVersionReq::parse(range) {
+                    Ok(req) => Truth::from_bool(req.matches(target)),
+                    Err(_) => Truth::Unknown,
+                },
+            },
+        },
+        Selector::Domain(patterns) => match pkg.analysis {
+            None => Truth::Unknown,
+            Some(analysis) => {
+                if analysis.meta.url_domains.iter().any(|domain| {
+                    patterns
+                        .iter()
+                        .any(|pattern| glob_match_ascii_ci(pattern, domain))
+                }) {
+                    Truth::True
+                } else if analysis_is_complete(analysis) {
+                    Truth::False
+                } else {
+                    Truth::Unknown
+                }
+            }
+        },
+        Selector::TestOnly(tags) => match pkg.analysis {
+            None => Truth::Unknown,
+            Some(analysis) => {
+                if analysis_is_complete(analysis) {
+                    Truth::from_bool(tags.iter().any(|tag| tag.tests_only_in_analysis(analysis)))
+                } else if tags.iter().all(|tag| {
+                    tag.matches_analysis(analysis) && !tag.tests_only_in_analysis(analysis)
+                }) {
+                    Truth::False
+                } else {
+                    Truth::Unknown
+                }
+            }
+        },
         Selector::Skill(names) => match pkg.skill {
             Some(skill) => Truth::from_bool(names.iter().any(|name| name == skill)),
             None => pkg.skills.map_or(Truth::Unknown, |shipped| {
@@ -2208,6 +3873,7 @@ fn is_unconditional_wildcard(selector: &Selector) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VirtualRootOutcome {
     NoMatch,
+    UncertainAnchor,
     WildcardOnly,
     AnchoredMatch,
 }
@@ -2221,6 +3887,8 @@ fn eval_virtual_root(
         Selector::PseudoClass(PseudoClass::WorkspaceRoot) => {
             if graph.workspace_root_deps.contains(graph_key) {
                 VirtualRootOutcome::AnchoredMatch
+            } else if graph.uncertain_workspace_root_deps.contains(graph_key) {
+                VirtualRootOutcome::UncertainAnchor
             } else {
                 VirtualRootOutcome::NoMatch
             }
@@ -2228,20 +3896,26 @@ fn eval_virtual_root(
         Selector::PseudoClass(PseudoClass::Root) => {
             if graph.root_deps.contains(graph_key) {
                 VirtualRootOutcome::AnchoredMatch
+            } else if graph.uncertain_root_deps.contains(graph_key) {
+                VirtualRootOutcome::UncertainAnchor
             } else {
                 VirtualRootOutcome::NoMatch
             }
         }
         Selector::Or(parts) | Selector::Is(parts) => {
+            let mut saw_uncertain = false;
             let mut saw_wildcard = false;
             for part in parts {
                 match eval_virtual_root(part, graph_key, graph) {
                     VirtualRootOutcome::AnchoredMatch => return VirtualRootOutcome::AnchoredMatch,
+                    VirtualRootOutcome::UncertainAnchor => saw_uncertain = true,
                     VirtualRootOutcome::WildcardOnly => saw_wildcard = true,
                     VirtualRootOutcome::NoMatch => {}
                 }
             }
-            if saw_wildcard {
+            if saw_uncertain {
+                VirtualRootOutcome::UncertainAnchor
+            } else if saw_wildcard {
                 VirtualRootOutcome::WildcardOnly
             } else {
                 VirtualRootOutcome::NoMatch
@@ -2249,14 +3923,18 @@ fn eval_virtual_root(
         }
         Selector::And(parts) => {
             let mut saw_anchor = false;
+            let mut saw_uncertain = false;
             for part in parts {
                 match eval_virtual_root(part, graph_key, graph) {
                     VirtualRootOutcome::NoMatch => return VirtualRootOutcome::NoMatch,
+                    VirtualRootOutcome::UncertainAnchor => saw_uncertain = true,
                     VirtualRootOutcome::AnchoredMatch => saw_anchor = true,
                     VirtualRootOutcome::WildcardOnly => {}
                 }
             }
-            if saw_anchor {
+            if saw_uncertain {
+                VirtualRootOutcome::UncertainAnchor
+            } else if saw_anchor {
                 VirtualRootOutcome::AnchoredMatch
             } else {
                 VirtualRootOutcome::WildcardOnly
@@ -2299,14 +3977,23 @@ fn evaluate_parent<'sel, 'a>(
     all_packages: &HashMap<&'a str, PackageContext<'_>>,
     mut cache: Option<&mut EvalCache<'sel, 'a>>,
 ) -> Truth {
-    if eval_virtual_root(parent, graph_key, graph) == VirtualRootOutcome::AnchoredMatch {
+    let virtual_root = eval_virtual_root(parent, graph_key, graph);
+    if virtual_root == VirtualRootOutcome::AnchoredMatch {
         return Truth::True;
     }
     if is_pure_virtual_root(parent) {
-        return Truth::False;
+        return if virtual_root == VirtualRootOutcome::UncertainAnchor {
+            Truth::Unknown
+        } else {
+            Truth::False
+        };
     }
 
-    let mut parent_truth = Truth::False;
+    let mut parent_truth = if virtual_root == VirtualRootOutcome::UncertainAnchor {
+        Truth::Unknown
+    } else {
+        Truth::False
+    };
     if let Some(parent_keys) = graph.parents.get(graph_key) {
         let selector_ptr = parent as *const Selector;
         for &parent_key in parent_keys {
@@ -2373,9 +4060,211 @@ fn matches_id(id: &str, pkg: &PackageContext<'_>) -> bool {
     }
 }
 
+/// Parse an RFC 3339 timestamp string into UTC seconds since the UNIX epoch.
+pub fn parse_rfc3339_unix_secs(timestamp: &str) -> Option<i64> {
+    time::OffsetDateTime::parse(
+        timestamp.trim(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()
+    .map(time::OffsetDateTime::unix_timestamp)
+}
+
+/// Linear-space ASCII case-insensitive glob matcher supporting `*` and `?`.
+fn glob_match_ascii_ci(pattern: &str, text: &str) -> bool {
+    let pat = pattern.as_bytes();
+    let txt = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < txt.len() {
+        if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < pat.len() && (pat[pi] == b'?' || pat[pi].eq_ignore_ascii_case(&txt[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(saved_pi) = star_pi {
+            pi = saved_pi + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn is_platform_restricted(entries: &[String]) -> bool {
+    !entries.is_empty() && !(entries.len() == 1 && entries[0].eq_ignore_ascii_case("any"))
+}
+
+fn npm_platform_list_allows(entries: &[String], target: &str) -> bool {
+    if !is_platform_restricted(entries) {
+        return false;
+    }
+    let mut has_positive = false;
+    let mut matched_positive = false;
+    for entry in entries {
+        if let Some(negated) = entry.strip_prefix('!') {
+            if negated.eq_ignore_ascii_case(target) {
+                return false;
+            }
+        } else {
+            has_positive = true;
+            if entry.eq_ignore_ascii_case(target) {
+                matched_positive = true;
+            }
+        }
+    }
+    !has_positive || matched_positive
+}
+
+fn is_known_os_token(token: &str) -> bool {
+    matches!(
+        token,
+        "linux"
+            | "darwin"
+            | "win32"
+            | "freebsd"
+            | "openbsd"
+            | "netbsd"
+            | "sunos"
+            | "aix"
+            | "android"
+            | "cygwin"
+            | "haiku"
+    )
+}
+
+fn is_known_cpu_token(token: &str) -> bool {
+    matches!(
+        token,
+        "x64"
+            | "arm64"
+            | "arm"
+            | "ia32"
+            | "ppc"
+            | "ppc64"
+            | "ppc64le"
+            | "s390"
+            | "s390x"
+            | "riscv64"
+            | "mips"
+            | "mipsel"
+            | "mips64el"
+            | "loong64"
+    )
+}
+
+fn is_known_libc_token(token: &str) -> bool {
+    matches!(token, "glibc" | "musl")
+}
+
+fn platform_matches_token(platform: PackagePlatformFacts<'_>, token: &str) -> Truth {
+    if let Some(negated) = token.strip_prefix('!') {
+        if is_known_os_token(negated) {
+            return Truth::from_bool(
+                is_platform_restricted(platform.os)
+                    && !npm_platform_list_allows(platform.os, negated),
+            );
+        }
+        if is_known_cpu_token(negated) {
+            return Truth::from_bool(
+                is_platform_restricted(platform.cpu)
+                    && !npm_platform_list_allows(platform.cpu, negated),
+            );
+        }
+        if is_known_libc_token(negated) {
+            if is_platform_restricted(platform.libc) {
+                return Truth::from_bool(!npm_platform_list_allows(platform.libc, negated));
+            }
+            return if platform.libc_uncertain && platform.libc.is_empty() {
+                Truth::Unknown
+            } else {
+                Truth::False
+            };
+        }
+        let matched = platform.os.iter().any(|e| e.eq_ignore_ascii_case(token))
+            || platform.cpu.iter().any(|e| e.eq_ignore_ascii_case(token))
+            || platform.libc.iter().any(|e| e.eq_ignore_ascii_case(token));
+        return if matched {
+            Truth::True
+        } else if platform.libc_uncertain && platform.libc.is_empty() {
+            Truth::Unknown
+        } else {
+            Truth::False
+        };
+    }
+    if is_known_os_token(token) {
+        return Truth::from_bool(npm_platform_list_allows(platform.os, token));
+    }
+    if is_known_cpu_token(token) {
+        return Truth::from_bool(npm_platform_list_allows(platform.cpu, token));
+    }
+    if is_known_libc_token(token) {
+        return if npm_platform_list_allows(platform.libc, token) {
+            Truth::True
+        } else if platform.libc_uncertain {
+            Truth::Unknown
+        } else {
+            Truth::False
+        };
+    }
+    let matched = platform.os.iter().any(|e| e.eq_ignore_ascii_case(token))
+        || platform.cpu.iter().any(|e| e.eq_ignore_ascii_case(token))
+        || platform.libc.iter().any(|e| e.eq_ignore_ascii_case(token));
+    if matched {
+        Truth::True
+    } else if platform.libc_uncertain && platform.libc.is_empty() {
+        Truth::Unknown
+    } else {
+        Truth::False
+    }
+}
+
+fn evaluate_attr(attr: &AttrSelector, pkg: &PackageContext<'_>) -> Truth {
+    match attr.name {
+        AttrName::Name => Truth::from_bool(attr.matches_str(pkg.name)),
+        AttrName::Version => Truth::from_bool(attr.matches_str(pkg.version)),
+        AttrName::License => {
+            let Some(manifest) = pkg.manifest else {
+                return Truth::Unknown;
+            };
+            let expr = manifest.license_expression.unwrap_or_default();
+            if attr.op == AttrOp::Exists {
+                return Truth::from_bool(!expr.is_empty() || !manifest.licenses.is_empty());
+            }
+            Truth::from_bool(
+                (!expr.is_empty() && attr.matches_str(expr))
+                    || manifest
+                        .licenses
+                        .iter()
+                        .any(|license| attr.matches_str(license)),
+            )
+        }
+        AttrName::Private => {
+            let Some(is_private) = pkg.manifest.and_then(|m| m.is_private) else {
+                return Truth::Unknown;
+            };
+            match (attr.op, attr.value.as_deref()) {
+                (AttrOp::Exists, _) | (AttrOp::Eq, Some("true")) => Truth::from_bool(is_private),
+                (AttrOp::Eq, Some("false")) => Truth::from_bool(!is_private),
+                _ => Truth::False,
+            }
+        }
+    }
+}
+
 /// Evaluate a pseudo-class against a package's data.
 fn evaluate_pseudo_class(pc: PseudoClass, pkg: &PackageContext<'_>) -> Truth {
-    if pc.behavioral_policy().is_some() {
+    if pc.is_behavioral_tag() {
         return tag_check(pkg, |analysis| pc.matches_analysis(analysis));
     }
 
@@ -2391,6 +4280,70 @@ fn evaluate_pseudo_class(pc: PseudoClass, pkg: &PackageContext<'_>) -> Truth {
             Truth::from_bool(!skills.is_empty())
         }),
         PseudoClass::Malware => pkg.malware.map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Prod => pkg
+            .scope
+            .and_then(|s| s.is_prod)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Dev => pkg
+            .scope
+            .and_then(|s| s.is_dev)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Optional => pkg
+            .scope
+            .and_then(|s| s.is_optional)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Peer => pkg
+            .scope
+            .and_then(|s| s.is_peer)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Direct => pkg
+            .scope
+            .and_then(|s| s.is_direct)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Transitive => pkg
+            .scope
+            .and_then(|s| s.is_transitive)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Patched => pkg
+            .lockfile
+            .and_then(|lf| lf.is_patched)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Provenance => pkg
+            .lockfile
+            .and_then(|lf| lf.provenance)
+            .map_or(Truth::Unknown, |prov| Truth::from_bool(prov.present)),
+        PseudoClass::Signed => pkg
+            .lockfile
+            .and_then(|lf| lf.is_signed)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Integrity => pkg
+            .lockfile
+            .and_then(|lf| lf.has_integrity)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Platform => {
+            pkg.lockfile
+                .and_then(|lf| lf.platform)
+                .map_or(Truth::Unknown, |platform| {
+                    Truth::from_bool(
+                        is_platform_restricted(platform.os)
+                            || is_platform_restricted(platform.cpu)
+                            || is_platform_restricted(platform.libc),
+                    )
+                })
+        }
+        PseudoClass::MultiVersion => pkg
+            .lockfile
+            .and_then(|lf| lf.is_multi_version)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::MultiInstance => pkg
+            .lockfile
+            .and_then(|lf| lf.is_multi_instance)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::MultiSource => pkg
+            .lockfile
+            .and_then(|lf| lf.is_multi_source)
+            .map_or(Truth::Unknown, Truth::from_bool),
+        PseudoClass::Trusted => pkg.is_trusted.map_or(Truth::Unknown, Truth::from_bool),
         PseudoClass::Root => Truth::from_bool(pkg.is_root),
         PseudoClass::WorkspaceRoot => Truth::from_bool(pkg.is_workspace_root_dep),
 
@@ -2618,6 +4571,7 @@ mod tests {
             skills: Some(&[]),
             skill: None,
             malware: None,
+            ..Default::default()
         }
     }
 
@@ -2627,7 +4581,9 @@ mod tests {
             children: HashMap::new(),
             parents: HashMap::new(),
             root_deps: HashSet::new(),
+            uncertain_root_deps: HashSet::new(),
             workspace_root_deps: HashSet::new(),
+            uncertain_workspace_root_deps: HashSet::new(),
             uncertain_installs: HashSet::new(),
         }
     }
@@ -2971,6 +4927,7 @@ mod tests {
             skills: Some(&[]),
             skill: None,
             malware: None,
+            ..Default::default()
         };
         let graph = empty_graph();
         let all = HashMap::new();
@@ -3107,6 +5064,7 @@ mod tests {
             skills: Some(&[]),
             skill: None,
             malware: None,
+            ..Default::default()
         };
 
         let mut root_deps = HashSet::new();
@@ -3117,7 +5075,9 @@ mod tests {
             children: HashMap::new(),
             parents: HashMap::new(),
             root_deps,
+            uncertain_root_deps: HashSet::new(),
             workspace_root_deps: HashSet::new(),
+            uncertain_workspace_root_deps: HashSet::new(),
             uncertain_installs: HashSet::new(),
         };
         let all = HashMap::new();
@@ -3152,6 +5112,7 @@ mod tests {
             skills: Some(&[]),
             skill: None,
             malware: None,
+            ..Default::default()
         };
 
         let parent_analysis = default_analysis();
@@ -3169,6 +5130,7 @@ mod tests {
             skills: Some(&[]),
             skill: None,
             malware: None,
+            ..Default::default()
         };
 
         let mut parents = HashMap::new();
@@ -3181,7 +5143,9 @@ mod tests {
             children,
             parents,
             root_deps: HashSet::new(),
+            uncertain_root_deps: HashSet::new(),
             workspace_root_deps: HashSet::new(),
+            uncertain_workspace_root_deps: HashSet::new(),
             uncertain_installs: HashSet::new(),
         };
 
@@ -3572,7 +5536,9 @@ mod tests {
             children,
             parents,
             root_deps: HashSet::new(),
+            uncertain_root_deps: HashSet::new(),
             workspace_root_deps: HashSet::new(),
+            uncertain_workspace_root_deps: HashSet::new(),
             uncertain_installs: HashSet::new(),
         };
 
@@ -3594,6 +5560,7 @@ mod tests {
             skills: Some(&[]),
             skill: None,
             malware: None,
+            ..Default::default()
         };
 
         let pkg_b = PackageContext {
@@ -3610,6 +5577,7 @@ mod tests {
             skills: Some(&[]),
             skill: None,
             malware: None,
+            ..Default::default()
         };
 
         let mut all = HashMap::new();
@@ -3629,6 +5597,7 @@ mod tests {
                 skills: Some(&[]),
                 skill: None,
                 malware: None,
+                ..Default::default()
             },
         );
         all.insert(
@@ -3647,6 +5616,7 @@ mod tests {
                 skills: Some(&[]),
                 skill: None,
                 malware: None,
+                ..Default::default()
             },
         );
 
@@ -3700,6 +5670,7 @@ mod tests {
                 skills: Some(&[]),
                 skill: None,
                 malware: None,
+                ..Default::default()
             })
             .collect();
 
@@ -3869,6 +5840,7 @@ mod tests {
             skills: Some(&[]),
             skill: None,
             malware: None,
+            ..Default::default()
         };
 
         let express_pkg = PackageContext {
@@ -3885,6 +5857,7 @@ mod tests {
             skills: Some(&[]),
             skill: None,
             malware: None,
+            ..Default::default()
         };
 
         let mut all: HashMap<&str, PackageContext<'_>> = HashMap::new();
@@ -4072,6 +6045,7 @@ mod tests {
             skills: Some(&[]),
             skill: None,
             malware: None,
+            ..Default::default()
         };
         let qs = PackageContext {
             name: "qs",
@@ -4087,6 +6061,7 @@ mod tests {
             skills: Some(&[]),
             skill: None,
             malware: None,
+            ..Default::default()
         };
 
         // Graph is name-keyed, so all_packages must be name-keyed too
@@ -4208,6 +6183,7 @@ mod tests {
                 skills: Some(&[]),
                 skill: None,
                 malware: None,
+                ..Default::default()
             })
             .collect::<Vec<_>>();
         let all = keys
@@ -4758,5 +6734,687 @@ mod tests {
             evaluate_with_key(&selector, &all[leaf], leaf, &graph, &all),
             Truth::False
         );
+    }
+
+    #[test]
+    fn metadata_and_supply_chain_selectors_round_trip_canonical_display() {
+        let cases = [
+            (r#"[name^="@scope/"]"#, r#"[name^="@scope/"]"#),
+            (r#"[name$=-cli]"#, r#"[name$="-cli"]"#),
+            (r#"[name*="core"]"#, r#"[name*="core"]"#),
+            (r#"[version="1.2.3"]"#, r#"[version="1.2.3"]"#),
+            ("[license]", "[license]"),
+            (
+                r#"[license="MIT OR Apache-2.0"]"#,
+                r#"[license="MIT OR Apache-2.0"]"#,
+            ),
+            ("[private]", "[private]"),
+            ("[private=true]", "[private=true]"),
+            ("[private=false]", "[private=false]"),
+            (r#":semver("^4.17.0")"#, r#":semver("^4.17.0")"#),
+            (":semver(>=1.0.0 <2.0.0)", r#":semver(">=1.0.0 <2.0.0")"#),
+            (":type(git, tarball, git)", ":type(git, tarball)"),
+            (":type(directory)", ":type(file)"),
+            (
+                ":script(postinstall, build:prod)",
+                ":script(postinstall, build:prod)",
+            ),
+            (":provenance", ":provenance"),
+            (
+                r#":provenance("github:org/*")"#,
+                r#":provenance("github:org/*")"#,
+            ),
+            (
+                ":signed:integrity:patched:trusted",
+                ":signed:integrity:patched:trusted",
+            ),
+            (":prod:direct", ":prod:direct"),
+            (
+                ":dev:optional:peer:transitive",
+                ":dev:optional:peer:transitive",
+            ),
+            (":age(<7d)", ":age(<7d)"),
+            (":age(>=24H)", ":age(>=24h)"),
+            (":size(>10mb)", ":size(>10MB)"),
+            (":size(<=512k)", ":size(<=512KB)"),
+            (":platform", ":platform"),
+            (
+                ":platform(Linux, ARM64, !win32)",
+                ":platform(linux, arm64, !win32)",
+            ),
+            (r#":engine(node, "20")"#, r#":engine(node, "20.0.0")"#),
+            (
+                ":multi-version:multi-instance:multi-source",
+                ":multi-version:multi-instance:multi-source",
+            ),
+            (
+                r#":domain("*.Evil.com", api.github.com)"#,
+                r#":domain("*.evil.com", "api.github.com")"#,
+            ),
+            (
+                ":test-only(eval, child-process)",
+                ":test-only(eval, child-process)",
+            ),
+        ];
+        for (input, expected_display) in cases {
+            let parsed =
+                parse_selector(input).unwrap_or_else(|e| panic!("failed to parse `{input}`: {e}"));
+            let rendered = parsed.to_string();
+            assert_eq!(rendered, expected_display, "display mismatch for `{input}`");
+            let reparsed = parse_selector(&rendered)
+                .unwrap_or_else(|e| panic!("failed to reparse `{rendered}`: {e}"));
+            assert_eq!(reparsed, parsed, "round-trip mismatch for `{input}`");
+        }
+    }
+
+    #[test]
+    fn metadata_and_supply_chain_parser_rejects_malformed_inputs() {
+        for invalid in [
+            "[]",
+            "[unknown=foo]",
+            "[name=]",
+            "[name^=\"unterminated]",
+            "[private^=tr]",
+            "[private=yes]",
+            ":semver()",
+            ":semver(\"not-a-range\")",
+            ":semver(\"1.0.0\", \"2.0.0\")",
+            ":semver(\"1.0.0\" junk)",
+            ":type()",
+            ":type(unknown)",
+            ":script()",
+            ":script(bad name)",
+            ":provenance()",
+            ":provenance(\"\")",
+            ":age()",
+            ":age(7d)",
+            ":age(<7q)",
+            ":age(<9999999999999999999y)",
+            ":size()",
+            ":size(10MB)",
+            ":size(>10TB)",
+            ":size(>999999999999999999GB)",
+            ":platform()",
+            ":platform(bad platform)",
+            ":engine(node)",
+            ":engine(deno, \"1.0.0\")",
+            ":engine(node, \"not-a-version\")",
+            ":domain()",
+            ":domain(\"\")",
+            ":test-only()",
+            ":test-only(scripts)",
+            ":test-only(not-a-tag)",
+        ] {
+            assert!(
+                parse_selector(invalid).is_err(),
+                "expected parse error for `{invalid}`"
+            );
+        }
+    }
+
+    #[test]
+    fn scope_attributes_and_lockfile_selectors_evaluate_three_valued_truth() {
+        let graph = empty_graph();
+        let all = HashMap::new();
+        let eval = |sel: &str, pkg: &PackageContext<'_>| {
+            evaluate_with_key(&parse_selector(sel).unwrap(), pkg, "", &graph, &all)
+        };
+
+        // Unloaded facts stay Unknown even under :not().
+        let bare = PackageContext {
+            name: "@scope/pkg-cli",
+            version: "2.3.4",
+            ..Default::default()
+        };
+        assert_eq!(
+            eval(r#"[name^="@scope/"][name$="-cli"][name*="pkg"]"#, &bare),
+            Truth::True
+        );
+        assert_eq!(eval(r#":semver("^2.0.0")"#, &bare), Truth::True);
+        assert_eq!(eval(r#":semver("^3.0.0")"#, &bare), Truth::False);
+        for unknown_sel in [
+            ":prod",
+            ":not(:prod)",
+            ":dev",
+            ":optional",
+            ":peer",
+            ":direct",
+            ":transitive",
+            ":patched",
+            ":not(:patched)",
+            ":provenance",
+            r#":provenance("github:org/*")"#,
+            ":signed",
+            ":integrity",
+            ":age(<7d)",
+            ":size(>1KB)",
+            ":platform",
+            ":platform(linux)",
+            r#":engine(node, "20")"#,
+            ":multi-version",
+            ":multi-instance",
+            ":multi-source",
+            ":trusted",
+            ":not(:trusted)",
+            "[license]",
+            r#"[license="MIT"]"#,
+            "[private=true]",
+            ":script(postinstall)",
+            r#":domain("*.example.com")"#,
+            ":test-only(eval)",
+        ] {
+            assert_eq!(
+                eval(unknown_sel, &bare),
+                Truth::Unknown,
+                "`{unknown_sel}` must be Unknown when data is unloaded"
+            );
+        }
+
+        // Populated scope, lockfile, manifest, and trust facts.
+        let scope = PackageScopeFacts {
+            is_prod: Some(true),
+            is_dev: Some(false),
+            is_optional: Some(false),
+            is_peer: Some(true),
+            is_direct: Some(true),
+            is_transitive: Some(false),
+        };
+        let os = vec!["!win32".to_string()];
+        let cpu = vec!["arm64".to_string()];
+        let libc = vec!["musl".to_string()];
+        let lockfile = PackageLockfileFacts {
+            source_kind: Some(SourceKind::Registry),
+            is_patched: Some(true),
+            provenance: Some(PackageProvenanceFact {
+                present: true,
+                publisher: Some("github:Acme/Toolkit"),
+            }),
+            is_signed: Some(true),
+            has_integrity: Some(true),
+            published_at_secs: Some(1_700_000_000),
+            unpacked_size: Some(2 * 1024 * 1024),
+            platform: Some(PackagePlatformFacts {
+                os: &os,
+                cpu: &cpu,
+                libc: &libc,
+                libc_uncertain: false,
+            }),
+            node_engine: Some(Some(">=18.0.0")),
+            is_multi_version: Some(true),
+            is_multi_instance: Some(false),
+            is_multi_source: Some(true),
+        };
+        let licenses = vec!["MIT".to_string(), "Apache-2.0".to_string()];
+        let phases = vec!["postinstall".to_string(), "build".to_string()];
+        let manifest = PackageManifestFacts {
+            license_expression: Some("(MIT OR Apache-2.0)"),
+            licenses: &licenses,
+            is_private: Some(true),
+            script_phases: Some(&phases),
+        };
+        let rich = PackageContext {
+            name: "@scope/pkg-cli",
+            version: "2.3.4",
+            scope: Some(&scope),
+            lockfile: Some(&lockfile),
+            manifest: Some(&manifest),
+            is_trusted: Some(true),
+            now_unix_secs: Some(1_700_000_000 + 3 * 86_400),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            eval(":prod:direct:peer:not(:dev):not(:transitive)", &rich),
+            Truth::True
+        );
+        assert_eq!(
+            eval(":type(registry):patched:signed:integrity:trusted", &rich),
+            Truth::True
+        );
+        assert_eq!(eval(":type(git, tarball)", &rich), Truth::False);
+        assert_eq!(
+            eval(r#":provenance:provenance("github:acme/*")"#, &rich),
+            Truth::True
+        );
+        assert_eq!(
+            eval(r#":provenance("github:other/*")"#, &rich),
+            Truth::False
+        );
+        assert_eq!(eval(":age(<7d):age(>=2d)", &rich), Truth::True);
+        assert_eq!(eval(":age(>7d)", &rich), Truth::False);
+        assert_eq!(eval(":size(>=2MB):size(<3MB)", &rich), Truth::True);
+        assert_eq!(
+            eval(
+                ":platform:platform(linux):platform(arm64):platform(musl)",
+                &rich
+            ),
+            Truth::True
+        );
+        assert_eq!(eval(":platform(win32)", &rich), Truth::False);
+        assert_eq!(eval(":platform(!win32)", &rich), Truth::True);
+        assert_eq!(eval(r#":engine(node, "20")"#, &rich), Truth::True);
+        assert_eq!(eval(r#":not(:engine(node, "16"))"#, &rich), Truth::True);
+        assert_eq!(
+            eval(":multi-version:not(:multi-instance):multi-source", &rich),
+            Truth::True
+        );
+        assert_eq!(
+            eval(
+                r#"[license][license="MIT"][license*="Apache"][private=true]"#,
+                &rich
+            ),
+            Truth::True
+        );
+        assert_eq!(eval("[private=false]", &rich), Truth::False);
+        assert_eq!(eval(":script(postinstall)", &rich), Truth::True);
+        assert_eq!(eval(":script(preinstall)", &rich), Truth::False);
+    }
+
+    #[test]
+    fn contradictory_semver_and_engine_ranges_match_nothing() {
+        let graph = empty_graph();
+        let all = HashMap::new();
+        let lockfile = PackageLockfileFacts {
+            node_engine: Some(Some(">=22 <20")),
+            ..Default::default()
+        };
+        let pkg = PackageContext {
+            name: "sample",
+            version: "22.12.0",
+            lockfile: Some(&lockfile),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_with_key(
+                &parse_selector(":semver(>=22 <20)").unwrap(),
+                &pkg,
+                "",
+                &graph,
+                &all,
+            ),
+            Truth::False
+        );
+        let mut cache = EvalCache::new();
+        let engine_sel = parse_selector(r#":engine(node, "22")"#).unwrap();
+        assert_eq!(
+            evaluate_with_cache(&engine_sel, &pkg, "", &graph, &all, &mut cache),
+            Truth::False
+        );
+    }
+
+    #[test]
+    fn provenance_without_publisher_and_uncertain_libc_stay_unknown() {
+        let graph = empty_graph();
+        let all = HashMap::new();
+        let os = vec!["linux".to_string()];
+        let lockfile = PackageLockfileFacts {
+            provenance: Some(PackageProvenanceFact {
+                present: true,
+                publisher: None,
+            }),
+            platform: Some(PackagePlatformFacts {
+                os: &os,
+                cpu: &[],
+                libc: &[],
+                libc_uncertain: true,
+            }),
+            ..Default::default()
+        };
+        let pkg = PackageContext {
+            name: "sample",
+            version: "1.0.0",
+            lockfile: Some(&lockfile),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_with_key(
+                &parse_selector(":provenance").unwrap(),
+                &pkg,
+                "",
+                &graph,
+                &all
+            ),
+            Truth::True
+        );
+        for sel in [
+            r#":provenance("github:acme/*")"#,
+            r#":not(:provenance("github:acme/*"))"#,
+            ":platform(musl)",
+            ":not(:platform(musl))",
+        ] {
+            assert_eq!(
+                evaluate_with_key(&parse_selector(sel).unwrap(), &pkg, "", &graph, &all),
+                Truth::Unknown,
+                "`{sel}` must be Unknown"
+            );
+        }
+        assert_eq!(
+            evaluate_with_key(
+                &parse_selector(":platform(linux)").unwrap(),
+                &pkg,
+                "",
+                &graph,
+                &all
+            ),
+            Truth::True
+        );
+    }
+
+    #[test]
+    fn domain_and_test_only_selectors_preserve_three_valued_completeness_semantics() {
+        let graph = empty_graph();
+        let all = HashMap::new();
+        let eval = |sel: &str, pkg: &PackageContext<'_>| {
+            evaluate_with_key(&parse_selector(sel).unwrap(), pkg, "", &graph, &all)
+        };
+
+        let mut complete = default_analysis();
+        complete.source.eval = true;
+        complete.source.network = true;
+        complete.meta.url_domains = vec!["api.github.com".into(), "cdn.evil.test".into()];
+        complete.meta.test_only_tags = vec!["eval".into()];
+
+        let pkg_complete = PackageContext {
+            name: "sample",
+            version: "1.0.0",
+            analysis: Some(&complete),
+            ..Default::default()
+        };
+        assert_eq!(
+            eval(r#":domain("*.evil.test")"#, &pkg_complete),
+            Truth::True
+        );
+        assert_eq!(
+            eval(r#":domain("*.other.test")"#, &pkg_complete),
+            Truth::False
+        );
+        assert_eq!(eval(":eval:test-only(eval)", &pkg_complete), Truth::True);
+        assert_eq!(
+            eval(":eval:not(:test-only(eval))", &pkg_complete),
+            Truth::False
+        );
+        assert_eq!(
+            eval(":network:not(:test-only(network))", &pkg_complete),
+            Truth::True
+        );
+
+        // When analysis is incomplete, negative domain/test-only checks stay Unknown,
+        // except a tag already confirmed outside tests is definitely not test-only.
+        let mut incomplete = complete.clone();
+        incomplete.meta.unparsed_files = 1;
+        let pkg_incomplete = PackageContext {
+            name: "sample",
+            version: "1.0.0",
+            analysis: Some(&incomplete),
+            ..Default::default()
+        };
+        assert_eq!(
+            eval(r#":domain("*.evil.test")"#, &pkg_incomplete),
+            Truth::True
+        );
+        assert_eq!(
+            eval(r#":domain("*.other.test")"#, &pkg_incomplete),
+            Truth::Unknown
+        );
+        assert_eq!(eval(":test-only(eval)", &pkg_incomplete), Truth::Unknown);
+        assert_eq!(eval(":test-only(network)", &pkg_incomplete), Truth::False);
+    }
+
+    #[test]
+    fn skills_capability_allowlist_rejects_new_attribute_scope_lockfile_and_trust_selectors() {
+        let skills_allowed = QueryCapabilities::IDENTITY
+            .union(QueryCapabilities::BEHAVIORAL)
+            .union(QueryCapabilities::SKILLS)
+            .union(QueryCapabilities::SECURITY_VERDICT)
+            .union(QueryCapabilities::DEPENDENCY_GRAPH)
+            .union(QueryCapabilities::ROOT)
+            .union(QueryCapabilities::WORKSPACE_ROOT);
+
+        for rejected in [
+            r#"[name^="foo"]"#,
+            r#"[license="MIT"]"#,
+            ":semver(\"^1.0.0\")",
+            ":prod",
+            ":dev",
+            ":patched",
+            ":provenance",
+            ":trusted",
+            ":script(postinstall)",
+            ":age(<7d)",
+            ":size(>1MB)",
+        ] {
+            let selector = parse_selector(rejected).unwrap();
+            assert!(
+                selector
+                    .first_unsupported_capability(skills_allowed)
+                    .is_some(),
+                "`{rejected}` must be rejected by skills capability allowlist"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_matcher_backtracks_when_text_contains_literal_asterisk() {
+        assert!(glob_match_ascii_ci("*x", "*yx"));
+        assert!(glob_match_ascii_ci("a*b", "a*xxb"));
+        assert!(!glob_match_ascii_ci("*x", "*yy"));
+    }
+
+    #[test]
+    fn non_semver_package_version_returns_unknown_for_semver_and_its_negation() {
+        let pkg = PackageContext {
+            name: "local-pkg",
+            version: "workspace:*",
+            ..Default::default()
+        };
+        let empty_graph = DepGraph::empty();
+        let empty_all = HashMap::new();
+        let sel = parse_selector(r#":semver("^1.0.0")"#).unwrap();
+        let neg = parse_selector(r#":not(:semver("^1.0.0"))"#).unwrap();
+        assert_eq!(
+            evaluate_with_key(&sel, &pkg, "", &empty_graph, &empty_all),
+            Truth::Unknown
+        );
+        assert_eq!(
+            evaluate_with_key(&neg, &pkg, "", &empty_graph, &empty_all),
+            Truth::Unknown
+        );
+    }
+
+    #[test]
+    fn negated_platform_tokens_respect_libc_uncertainty_and_exclusion_semantics() {
+        let linux_only = vec!["linux".to_string()];
+        let uncertain_lf = PackageLockfileFacts {
+            platform: Some(PackagePlatformFacts {
+                os: &linux_only,
+                cpu: &[],
+                libc: &[],
+                libc_uncertain: true,
+            }),
+            ..Default::default()
+        };
+        let pkg = PackageContext {
+            name: "native-linux",
+            version: "1.0.0",
+            lockfile: Some(&uncertain_lf),
+            ..Default::default()
+        };
+        let empty_graph = DepGraph::empty();
+        let empty_all = HashMap::new();
+
+        for selector in [
+            ":platform(!musl)",
+            ":not(:platform(!musl))",
+            ":platform(!glibc)",
+        ] {
+            let parsed = parse_selector(selector).unwrap();
+            assert_eq!(
+                evaluate_with_key(&parsed, &pkg, "", &empty_graph, &empty_all),
+                Truth::Unknown,
+                "`{selector}` must stay Unknown when libc is uncertain"
+            );
+        }
+        let not_win = parse_selector(":platform(!win32)").unwrap();
+        assert_eq!(
+            evaluate_with_key(&not_win, &pkg, "", &empty_graph, &empty_all),
+            Truth::True
+        );
+        let not_linux = parse_selector(":platform(!linux)").unwrap();
+        assert_eq!(
+            evaluate_with_key(&not_linux, &pkg, "", &empty_graph, &empty_all),
+            Truth::False
+        );
+    }
+
+    #[test]
+    fn pnpm_snapshot_keys_preserve_peer_qualified_edges_and_uncertain_root_deps_stay_unknown() {
+        let consumer_deps = vec![("plugin".into(), "1.0.0(react@18.0.0)".into())];
+        let entries = vec![
+            DepGraphEntry {
+                name: "consumer",
+                version: "1.0.0",
+                path: "node_modules/consumer",
+                dependencies: &consumer_deps,
+            },
+            DepGraphEntry {
+                name: "plugin",
+                version: "1.0.0",
+                path: "node_modules/plugin#1",
+                dependencies: &[],
+            },
+            DepGraphEntry {
+                name: "plugin",
+                version: "1.0.0",
+                path: "node_modules/plugin#2",
+                dependencies: &[],
+            },
+        ];
+        let snapshot_keys = vec![
+            Some("consumer@1.0.0"),
+            Some("plugin@1.0.0(react@18.0.0)"),
+            Some("plugin@1.0.0(react@17.0.0)"),
+        ];
+        let root_names: HashSet<String> = ["consumer".into()].into_iter().collect();
+        let mut graph =
+            DepGraph::from_instances_with_snapshot_keys(&entries, &snapshot_keys, &root_names);
+        graph.set_uncertain_root_deps(
+            ["node_modules/plugin#1", "node_modules/plugin#2"]
+                .into_iter()
+                .collect(),
+        );
+
+        let mut all = HashMap::new();
+        for entry in &entries {
+            all.insert(
+                entry.path,
+                PackageContext {
+                    name: entry.name,
+                    version: entry.version,
+                    path: entry.path,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let child_sel = parse_selector("#consumer > #plugin").unwrap();
+        assert_eq!(
+            evaluate_with_key(
+                &child_sel,
+                &all["node_modules/plugin#1"],
+                "node_modules/plugin#1",
+                &graph,
+                &all,
+            ),
+            Truth::True
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &child_sel,
+                &all["node_modules/plugin#2"],
+                "node_modules/plugin#2",
+                &graph,
+                &all,
+            ),
+            Truth::False
+        );
+
+        let root_sel = parse_selector(":root > #plugin").unwrap();
+        let not_root_sel = parse_selector(":not(:root > #plugin)").unwrap();
+        assert_eq!(
+            evaluate_with_key(
+                &root_sel,
+                &all["node_modules/plugin#1"],
+                "node_modules/plugin#1",
+                &graph,
+                &all,
+            ),
+            Truth::Unknown
+        );
+        assert_eq!(
+            evaluate_with_key(
+                &not_root_sel,
+                &all["node_modules/plugin#1"],
+                "node_modules/plugin#1",
+                &graph,
+                &all,
+            ),
+            Truth::Unknown
+        );
+
+        // Missing peer-qualified pnpm target must not fall back to an unrelated peer instance.
+        let missing_peer_deps = vec![("plugin".into(), "1.0.0(react@19.0.0)".into())];
+        let entries_missing = vec![
+            DepGraphEntry {
+                name: "consumer",
+                version: "1.0.0",
+                path: "node_modules/consumer",
+                dependencies: &missing_peer_deps,
+            },
+            DepGraphEntry {
+                name: "plugin",
+                version: "1.0.0",
+                path: "node_modules/plugin#1",
+                dependencies: &[],
+            },
+        ];
+        let snap_missing = vec![Some("consumer@1.0.0"), Some("plugin@1.0.0(react@18.0.0)")];
+        let graph_missing = DepGraph::from_instances_with_snapshot_keys(
+            &entries_missing,
+            &snap_missing,
+            &root_names,
+        );
+        assert!(
+            graph_missing
+                .direct_deps("node_modules/consumer")
+                .is_empty()
+        );
+
+        // `os: ["any"]` is unrestricted for `:platform`, `:platform(linux)`, and `:platform(!linux)`.
+        let any_os = vec!["any".to_string()];
+        let any_lf = PackageLockfileFacts {
+            platform: Some(PackagePlatformFacts {
+                os: &any_os,
+                cpu: &[],
+                libc: &[],
+                libc_uncertain: false,
+            }),
+            ..Default::default()
+        };
+        let any_pkg = PackageContext {
+            name: "any-os-pkg",
+            version: "1.0.0",
+            lockfile: Some(&any_lf),
+            ..Default::default()
+        };
+        let empty_graph = DepGraph::empty();
+        let empty_all = HashMap::new();
+        for selector in [":platform", ":platform(linux)", ":platform(!linux)"] {
+            let parsed = parse_selector(selector).unwrap();
+            assert_eq!(
+                evaluate_with_key(&parsed, &any_pkg, "", &empty_graph, &empty_all),
+                Truth::False,
+                "`{selector}` must be False for unrestricted os: [\"any\"]"
+            );
+        }
     }
 }
