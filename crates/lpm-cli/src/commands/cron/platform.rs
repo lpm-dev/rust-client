@@ -438,10 +438,8 @@ fn linux_systemd_user_available() -> bool {
     Command::new("systemctl")
         .args(["--user", "show-environment"])
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .output()
+        .is_ok_and(|out| out.status.success())
 }
 
 #[cfg(target_os = "linux")]

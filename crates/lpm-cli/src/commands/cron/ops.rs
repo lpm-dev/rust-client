@@ -711,16 +711,7 @@ pub(crate) fn cmd_update(args: CronUpdateArgs, json_output: bool) -> Result<(), 
         }
 
         if new_id != old_id {
-            let old_runs = store.runs_dir().join(format!("{old_id}.jsonl"));
-            let new_runs = store.runs_dir().join(format!("{new_id}.jsonl"));
-            if old_runs.exists() && !new_runs.exists() {
-                let _ = std::fs::rename(&old_runs, &new_runs);
-            }
-            let old_logs = store.job_logs_dir(&old_id);
-            let new_logs = store.job_logs_dir(&new_id);
-            if old_logs.exists() && !new_logs.exists() {
-                let _ = std::fs::rename(&old_logs, &new_logs);
-            }
+            migrate_job_history_and_logs(&store, &old_id, &new_id);
         }
 
         Ok(patched)
@@ -739,6 +730,19 @@ pub(crate) fn cmd_update(args: CronUpdateArgs, json_output: bool) -> Result<(), 
     }
 
     Ok(())
+}
+
+fn migrate_job_history_and_logs(store: &CronStore, old_id: &str, new_id: &str) {
+    let old_runs = store.runs_dir().join(format!("{old_id}.jsonl"));
+    let new_runs = store.runs_dir().join(format!("{new_id}.jsonl"));
+    if old_runs.exists() && !new_runs.exists() {
+        let _ = std::fs::rename(&old_runs, &new_runs);
+    }
+    let old_logs = store.job_logs_dir(old_id);
+    let new_logs = store.job_logs_dir(new_id);
+    if old_logs.exists() && !new_logs.exists() {
+        let _ = std::fs::rename(&old_logs, &new_logs);
+    }
 }
 
 pub(crate) fn cmd_set_enabled(
