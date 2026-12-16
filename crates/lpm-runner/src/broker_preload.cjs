@@ -145,7 +145,7 @@
       const slashIdx = entry.indexOf('/');
       if (slashIdx !== -1) entry = entry.slice(0, slashIdx);
       const colonIdx = entry.lastIndexOf(':');
-      if (colonIdx > 0 && !entry.includes(']')) {
+      if (colonIdx > 0 && entry.indexOf(':') === colonIdx && !entry.includes(']')) {
         entry = entry.slice(0, colonIdx);
       }
       entry = entry.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
@@ -276,12 +276,16 @@
       if (leftover.length > 0) {
         rawSock.unshift(leftover);
       }
-      const tlsSocket = tls.connect(
-        Object.assign({}, tlsOpts, {
-          socket: rawSock,
-          servername: tlsOpts.servername || targetHost,
-        })
-      );
+      const tlsOptsOut = Object.assign({}, tlsOpts, {
+        socket: rawSock,
+      });
+      const candidateSni = tlsOpts.servername || targetHost;
+      if (candidateSni && net.isIP(candidateSni) === 0) {
+        tlsOptsOut.servername = candidateSni;
+      } else {
+        delete tlsOptsOut.servername;
+      }
+      const tlsSocket = tls.connect(tlsOptsOut);
       onSocket(null, tlsSocket);
     }
 
@@ -303,7 +307,6 @@
 
       if (
         !isWebsocketUpgrade(opts) ||
-        typeof opts.createConnection === 'function' ||
         (opts.agent &&
           opts.agent !== https.globalAgent &&
           overridesAgentHooks(opts.agent, https.Agent.prototype))
@@ -323,11 +326,12 @@
       }
 
       const hostParts = !opts.hostname ? splitHostPort(opts.host) : { host: '', port: 0 };
-      const targetHost =
+      const rawTargetHost =
         (targetUrl && targetUrl.hostname) ||
         opts.hostname ||
         hostParts.host ||
         '';
+      const targetHost = String(rawTargetHost).replace(/^\[|\]$/g, '');
       const targetPort =
         Number((targetUrl && targetUrl.port) || opts.port || hostParts.port) ||
         443;
@@ -339,10 +343,11 @@
         // Must be undefined (not false) so http.ClientRequest invokes createConnection,
         // and defaultPort/protocol/hostname/port must be pinned so Node does not
         // fall back to HTTP port 80 for the Host header when agent is undefined.
+        // Replaces any default `ws` createConnection hook when no custom Agent is set.
         agent: undefined,
         protocol: opts.protocol || (targetUrl && targetUrl.protocol) || 'https:',
         hostname: targetHost,
-        host: targetHost,
+        host: undefined,
         port: targetPort,
         defaultPort: 443,
         createConnection(connOpts, onCreate) {

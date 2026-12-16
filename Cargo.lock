@@ -4286,6 +4286,7 @@ name = "lpm-runner"
 version = "0.90.0"
 dependencies = [
  "cap-std",
+ "core-foundation 0.10.1",
  "dirs",
  "fd-lock",
  "hex",
@@ -4311,6 +4312,7 @@ dependencies = [
  "rand 0.10.5",
  "schemars",
  "security-framework 3.7.0",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "serde_path_to_error",

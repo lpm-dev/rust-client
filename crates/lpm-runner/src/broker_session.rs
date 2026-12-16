@@ -42,7 +42,7 @@ use zeroize::Zeroizing;
 pub const BROKER_PRELOAD_SCRIPT: &str = include_str!("broker_preload.cjs");
 
 /// Base-CA bundle cache format version (bump if composition changes).
-const BASE_CA_CACHE_VERSION: u32 = 2;
+const BASE_CA_CACHE_VERSION: u32 = 3;
 /// Replacing CA bundle env variables (must receive a full root bundle + session CA).
 const REPLACING_CA_ENV_VARS: [&str; 4] = [
     "SSL_CERT_FILE",
@@ -93,10 +93,58 @@ struct SharedSessionKey {
     endpoint_key: Option<String>,
 }
 
+enum SharedSessionEntry {
+    InFlight(Arc<(Mutex<bool>, Condvar)>),
+    Live(Weak<BrokerSessionInner>),
+}
+
+/// RAII guard that removes an `InFlight` placeholder from `SHARED_SESSIONS` and
+/// wakes all waiting parallel tasks if opening fails, panics, or finishes.
+struct SharedOpenGuard {
+    key: SharedSessionKey,
+    notify: Arc<(Mutex<bool>, Condvar)>,
+    committed: bool,
+}
+
+impl SharedOpenGuard {
+    fn commit(mut self, inner: &Arc<BrokerSessionInner>) {
+        if let Ok(mut shared) = SHARED_SESSIONS.lock() {
+            shared.insert(
+                self.key.clone(),
+                SharedSessionEntry::Live(Arc::downgrade(inner)),
+            );
+        }
+        self.committed = true;
+        let (lock, cvar) = &*self.notify;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+impl Drop for SharedOpenGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Ok(mut shared) = SHARED_SESSIONS.lock()
+                && let Some(SharedSessionEntry::InFlight(existing)) = shared.get(&self.key)
+                && Arc::ptr_eq(existing, &self.notify)
+            {
+                shared.remove(&self.key);
+            }
+            let (lock, cvar) = &*self.notify;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
 static ACTIVE_SESSIONS: LazyLock<Mutex<Vec<Weak<BrokerSessionInner>>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
-static SHARED_SESSIONS: LazyLock<Mutex<HashMap<SharedSessionKey, Weak<BrokerSessionInner>>>> =
+static SHARED_SESSIONS: LazyLock<Mutex<HashMap<SharedSessionKey, SharedSessionEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static WEBPKI_ROOTS_DIGEST: LazyLock<String> = LazyLock::new(|| {
@@ -112,7 +160,7 @@ static WEBPKI_ROOTS_DIGEST: LazyLock<String> = LazyLock::new(|| {
 /// deletes their per-run `0700` directories.
 pub fn close_all_active_sessions(cancel_queries: bool) {
     if let Ok(mut shared) = SHARED_SESSIONS.lock() {
-        shared.clear();
+        shared.retain(|_, entry| matches!(entry, SharedSessionEntry::InFlight(_)));
     }
     let sessions: Vec<Arc<BrokerSessionInner>> = {
         let Ok(mut guard) = ACTIVE_SESSIONS.lock() else {
@@ -182,6 +230,7 @@ struct BrokerSessionInner {
     session_token_inputs: Vec<SecretInput>,
     shared_key: Option<SharedSessionKey>,
     closed: AtomicBool,
+    resume_in_flight: AtomicBool,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
     renew_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -194,10 +243,12 @@ impl BrokerSessionInner {
         if let Some(key) = &self.shared_key
             && let Ok(mut shared) = SHARED_SESSIONS.lock()
         {
-            let matches_self = shared
-                .get(key)
-                .and_then(Weak::upgrade)
-                .is_none_or(|arc| std::ptr::eq(Arc::as_ptr(&arc), self));
+            let matches_self = match shared.get(key) {
+                Some(SharedSessionEntry::Live(weak)) => weak
+                    .upgrade()
+                    .is_none_or(|arc| std::ptr::eq(Arc::as_ptr(&arc), self)),
+                _ => false,
+            };
             if matches_self {
                 shared.remove(key);
             }
@@ -227,7 +278,12 @@ impl BrokerSessionInner {
             let _ = fs::remove_dir_all(dir);
         }
 
-        if let Ok(mut handle_slot) = self.renew_thread.lock()
+        // Skip blocking join during forced/error shutdown or while a 120 s
+        // interactive PG resume approval open is in flight; `attempt_pg_resume`
+        // closes any late-returned session itself when `self.closed` is set.
+        if !cancel_queries
+            && !self.resume_in_flight.load(Ordering::Acquire)
+            && let Ok(mut handle_slot) = self.renew_thread.lock()
             && let Some(handle) = handle_slot.take()
             && handle.thread().id() != thread::current().id()
         {
@@ -271,7 +327,7 @@ pub fn sanitize_command_label(raw: &str) -> Option<String> {
     let mut out = String::new();
     let mut prev_ws = false;
     for ch in raw.chars() {
-        if ch.is_control() || ch.is_whitespace() {
+        if lpm_broker_protocol::is_disallowed_ui_char(ch) || ch.is_whitespace() {
             if !out.is_empty() && !prev_ws {
                 if out.len() >= MAX_SAFE_COMMAND_LABEL_BYTES {
                     break;
@@ -509,29 +565,77 @@ pub fn open_broker_session_if_needed(
         _ => None,
     };
 
-    // Reuse an already-live session for the same `(vault, env, bindings)` in
-    // this process so parallel workspace tasks share one session and port slot.
-    if let Ok(mut shared) = SHARED_SESSIONS.lock() {
-        shared.retain(|_, w| w.strong_count() > 0);
-        if let Some(existing) = shared.get(&shared_key).and_then(Weak::upgrade)
-            && !existing.closed.load(Ordering::Acquire)
-        {
-            let trusted_env = existing.trusted_env_for_caller(existing_trusted_node_options);
-            let session_token_inputs = existing.session_token_inputs.clone();
-            let banners = collect_broker_banners(
-                &existing.initial_opened,
-                mirror_entries,
-                child_vars_for_warnings,
-                banner_command_hint,
-            );
-            return Ok(Some(BrokerSessionSetup {
-                session: ActiveBrokerSession { inner: existing },
-                trusted_env,
-                session_token_inputs,
-                banners,
-            }));
+    // Single-flight lookup/claim on `SHARED_SESSIONS` so concurrent parallel
+    // workspace tasks for the same `(vault, env, bindings)` share ONE open RPC,
+    // ONE approval prompt, and ONE port allocation.
+    let in_flight_guard = loop {
+        let wait_notify = {
+            let mut shared = SHARED_SESSIONS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            shared.retain(|_, entry| match entry {
+                SharedSessionEntry::InFlight(_) => true,
+                SharedSessionEntry::Live(w) => w.strong_count() > 0,
+            });
+            match shared.get(&shared_key) {
+                Some(SharedSessionEntry::Live(weak)) => {
+                    if let Some(existing) = weak.upgrade()
+                        && !existing.closed.load(Ordering::Acquire)
+                    {
+                        let trusted_env =
+                            existing.trusted_env_for_caller(existing_trusted_node_options);
+                        let session_token_inputs = existing.session_token_inputs.clone();
+                        let banners = collect_broker_banners(
+                            &existing.initial_opened,
+                            mirror_entries,
+                            child_vars_for_warnings,
+                            banner_command_hint,
+                        );
+                        return Ok(Some(BrokerSessionSetup {
+                            session: ActiveBrokerSession { inner: existing },
+                            trusted_env,
+                            session_token_inputs,
+                            banners,
+                        }));
+                    }
+                    let notify = Arc::new((Mutex::new(false), Condvar::new()));
+                    shared.insert(
+                        shared_key.clone(),
+                        SharedSessionEntry::InFlight(Arc::clone(&notify)),
+                    );
+                    break SharedOpenGuard {
+                        key: shared_key.clone(),
+                        notify,
+                        committed: false,
+                    };
+                }
+                Some(SharedSessionEntry::InFlight(notify)) => Some(Arc::clone(notify)),
+                None => {
+                    let notify = Arc::new((Mutex::new(false), Condvar::new()));
+                    shared.insert(
+                        shared_key.clone(),
+                        SharedSessionEntry::InFlight(Arc::clone(&notify)),
+                    );
+                    break SharedOpenGuard {
+                        key: shared_key.clone(),
+                        notify,
+                        committed: false,
+                    };
+                }
+            }
+        };
+        if let Some(notify) = wait_notify {
+            let (lock, cvar) = &*notify;
+            if let Ok(mut done) = lock.lock() {
+                while !*done {
+                    done = match cvar.wait(done) {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                }
+            }
         }
-    }
+    };
 
     let home = lpm_vault::home_scope_for_current_process().map_err(|err| {
         LpmError::env_broker(
@@ -569,7 +673,7 @@ pub fn open_broker_session_if_needed(
         HashMap::new()
     };
     let cache_root = broker_cache_root()?;
-    materialize_broker_session_setup_inner(
+    let setup = materialize_broker_session_setup_inner(
         opened,
         base_request,
         &cache_root,
@@ -580,8 +684,9 @@ pub fn open_broker_session_if_needed(
         &parent_env,
         child_vars_for_warnings,
         Some(shared_key),
-    )
-    .map(Some)
+    )?;
+    in_flight_guard.commit(&setup.session.inner);
+    Ok(Some(setup))
 }
 
 fn brokered_env_present(brokered: &lpm_vault::EffectiveBrokered, env: &str) -> bool {
@@ -766,8 +871,9 @@ fn materialize_broker_session_setup_inner(
         preload_path,
         base_trusted_env,
         session_token_inputs: session_token_inputs.clone(),
-        shared_key: shared_key.clone(),
+        shared_key,
         closed: AtomicBool::new(false),
+        resume_in_flight: AtomicBool::new(false),
         stop_signal: Arc::clone(&stop_signal),
         renew_thread: Mutex::new(None),
     });
@@ -775,12 +881,6 @@ fn materialize_broker_session_setup_inner(
     if let Ok(mut reg) = ACTIVE_SESSIONS.lock() {
         reg.retain(|w| w.strong_count() > 0);
         reg.push(Arc::downgrade(&inner));
-    }
-    if let Some(key) = shared_key
-        && let Ok(mut shared) = SHARED_SESSIONS.lock()
-    {
-        shared.retain(|_, w| w.strong_count() > 0);
-        shared.insert(key, Arc::downgrade(&inner));
     }
 
     let renew_weak = Arc::downgrade(&inner);
@@ -978,21 +1078,28 @@ fn handle_renewal_failure(
                 return true;
             }
 
+            // Keep retrying transient helper silence through the remaining
+            // lease window so brief CPU starvation never abandons a live HTTPS
+            // session prematurely.
+            if inner.had_https {
+                if now_unix_ms() < inner.expires_at_ms.load(Ordering::Relaxed) {
+                    return true;
+                }
+                eprintln!(
+                    "lpm: LPM Vault helper became unresponsive; HTTPS credentials cannot resume silently — restart this command."
+                );
+                return false;
+            }
+
             if *consecutive_transient_failures < MAX_TRANSIENT_RENEW_FAILURES {
                 return true;
             }
 
-            if inner.had_https {
-                eprintln!(
-                    "lpm: LPM Vault helper became unresponsive; HTTPS credentials cannot resume silently — restart this command."
-                );
+            let safe = detail.map(sanitize_terminal_inline);
+            if let Some(msg) = safe {
+                eprintln!("lpm: brokered session renewal failed: {msg}");
             } else {
-                let safe = detail.map(sanitize_terminal_inline);
-                if let Some(msg) = safe {
-                    eprintln!("lpm: brokered session renewal failed: {msg}");
-                } else {
-                    eprintln!("lpm: brokered session renewal failed.");
-                }
+                eprintln!("lpm: brokered session renewal failed.");
             }
             false
         }
@@ -1037,27 +1144,44 @@ fn attempt_pg_resume(
     resume_req.resume_had_https = false;
 
     // Resuming after an Agent restart may require interactive approval when
-    // Approval is On, so use a normal-timeout client here.
+    // Approval is On, so use a normal-timeout client here while marking
+    // `resume_in_flight` so `close_now` does not stall exit behind it.
+    struct ResumeInFlightGuard<'a>(&'a AtomicBool);
+    impl Drop for ResumeInFlightGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    inner.resume_in_flight.store(true, Ordering::Release);
+    let _in_flight = ResumeInFlightGuard(&inner.resume_in_flight);
+
     let mut resume_client = BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"));
     match resume_client.open_session(&resume_req) {
         Ok(resp) if resp.ok => {
+            let Some(resumed) = resp.session else {
+                return false;
+            };
             if inner.closed.load(Ordering::Acquire) {
+                // The caller closed this session while our resume open was in
+                // flight: close the newly created session so it is not orphaned.
+                let mut cleanup_client =
+                    BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"))
+                        .with_request_timeout(CLOSE_RPC_TIMEOUT);
+                let _ = cleanup_client.close_session(&CloseSessionRequest {
+                    session_id: resumed.session_id,
+                    cancel_queries: true,
+                });
                 return false;
             }
-            if let Some(resumed) = resp.session {
-                if let Ok(mut sid_guard) = inner.session_id.lock() {
-                    *sid_guard = resumed.session_id;
-                }
-                inner
-                    .expires_at_ms
-                    .store(resumed.expires_at_ms, Ordering::Relaxed);
-                *consecutive_transient_failures = 0;
-                tracing::info!(
-                    "resumed brokered PostgreSQL session across LPM Vault helper restart"
-                );
-                return true;
+            if let Ok(mut sid_guard) = inner.session_id.lock() {
+                *sid_guard = resumed.session_id;
             }
-            false
+            inner
+                .expires_at_ms
+                .store(resumed.expires_at_ms, Ordering::Relaxed);
+            *consecutive_transient_failures = 0;
+            tracing::info!("resumed brokered PostgreSQL session across LPM Vault helper restart");
+            true
         }
         Ok(resp) => {
             if let Some(err) = resp.error {
@@ -1184,9 +1308,10 @@ fn no_proxy_entry_matches_any_bound_host(entry: &str, normalized_bound: &[String
     if let Some((before_slash, _)) = norm.split_once('/') {
         norm = before_slash.to_owned();
     }
-    // Strip optional `:port` or `:*` on non-IPv6 entries.
+    // Strip optional `:port` or `:*` on single-colon (non-IPv6) entries.
     if !norm.contains(']')
         && let Some((host_part, port_part)) = norm.rsplit_once(':')
+        && !host_part.contains(':')
         && (port_part == "*"
             || (!port_part.is_empty() && port_part.chars().all(|c| c.is_ascii_digit())))
     {
@@ -1591,16 +1716,19 @@ fn verify_secure_cached_file(path: &Path) -> Result<bool, LpmError> {
 
 /// Ensures the cached base CA bundle (`Mozilla roots + macOS admin/user SSL roots`)
 /// exists under `<cache_root>/lpm-broker-ca/base-ca-bundle.pem`, rebuilding it
-/// under a file lock only when trust settings or the bundled root digest change.
+/// under a file lock whenever the live trust-settings digest or bundled root
+/// digest changes.
 pub fn ensure_cached_base_ca_bundle(cache_root: &Path) -> Result<PathBuf, LpmError> {
     verify_cache_root(cache_root)?;
     let ca_dir = cache_root.join("lpm-broker-ca");
     ensure_dir_0700(&ca_dir)?;
     let bundle_path = ca_dir.join("base-ca-bundle.pem");
     let stamp_path = ca_dir.join("base-ca-bundle.stamp");
-    let expected_stamp = compute_base_ca_stamp();
+    let snapshot = collect_base_ca_trust_snapshot();
+    let expected_stamp = compute_base_ca_stamp_from_snapshot(&snapshot);
 
-    if verify_secure_cached_file(&bundle_path)?
+    if snapshot.complete
+        && verify_secure_cached_file(&bundle_path)?
         && verify_secure_cached_file(&stamp_path)?
         && fs::read_to_string(&stamp_path).is_ok_and(|s| s.trim() == expected_stamp)
     {
@@ -1622,16 +1750,22 @@ pub fn ensure_cached_base_ca_bundle(cache_root: &Path) -> Result<PathBuf, LpmErr
         )
     })?;
 
-    if verify_secure_cached_file(&bundle_path)?
+    if snapshot.complete
+        && verify_secure_cached_file(&bundle_path)?
         && verify_secure_cached_file(&stamp_path)?
         && fs::read_to_string(&stamp_path).is_ok_and(|s| s.trim() == expected_stamp)
     {
         return Ok(bundle_path);
     }
 
-    let pem = build_base_ca_bundle_pem();
+    let pem = build_base_ca_bundle_pem(&snapshot);
     write_file_atomic_0600(&bundle_path, pem.as_bytes())?;
-    let _ = write_file_atomic_0600(&stamp_path, expected_stamp.as_bytes());
+    if snapshot.complete {
+        let _ = write_file_atomic_0600(&stamp_path, expected_stamp.as_bytes());
+    } else {
+        // Never poison the cache stamp when Security.framework enumeration failed transiently.
+        let _ = fs::remove_file(&stamp_path);
+    }
     Ok(bundle_path)
 }
 
@@ -1655,149 +1789,249 @@ fn open_lock_file_0600(path: &Path) -> Result<fs::File, LpmError> {
     })
 }
 
-fn build_base_ca_bundle_pem() -> String {
-    let mut pem = String::with_capacity(256 * 1024);
-
-    #[cfg(target_os = "macos")]
-    {
-        let overrides = collect_macos_ssl_trust_overrides();
-        let mut emitted: BTreeSet<&[u8]> = BTreeSet::new();
-        for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-            let der = cert.as_ref();
-            if matches!(overrides.get(der), Some(MacosSslTrustDecision::Deny)) {
-                continue;
-            }
-            if emitted.insert(der) {
-                append_der_as_pem(&mut pem, der);
-            }
-        }
-        for (der, decision) in &overrides {
-            if *decision == MacosSslTrustDecision::TrustRoot && !emitted.contains(der.as_slice()) {
-                append_der_as_pem(&mut pem, der);
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-            append_der_as_pem(&mut pem, cert.as_ref());
-        }
-    }
-
-    pem
-}
-
-#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MacosSslTrustDecision {
     TrustRoot,
     Deny,
 }
 
-/// Reads macOS per-user and admin SSL trust settings via `Security.framework`,
-/// matching Apple's precedence (`User` overrides `Admin`) and respecting both
-/// `TrustRoot`/`TrustAsRoot` and explicit `Deny` ("Never Trust") entries.
-#[cfg(target_os = "macos")]
-fn collect_macos_ssl_trust_overrides() -> HashMap<Vec<u8>, MacosSslTrustDecision> {
-    use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosTrustEntryResult {
+    TrustRoot,
+    TrustAsRoot,
+    Deny,
+    Unspecified,
+    Invalid,
+}
 
-    let mut decisions: HashMap<Vec<u8>, MacosSslTrustDecision> = HashMap::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MacosTrustEntry {
+    policy_name: Option<String>,
+    policy_string: Option<String>,
+    result: MacosTrustEntryResult,
+}
+
+struct BaseCaTrustSnapshot {
+    /// Sorted `DER -> decision` map from User (higher precedence) and Admin domains.
+    overrides: BTreeMap<Vec<u8>, MacosSslTrustDecision>,
+    /// False if any domain query failed transiently, preventing stamp persistence.
+    complete: bool,
+}
+
+/// Evaluates a single certificate's trust-settings array in one macOS domain:
+/// - Empty array => `Some(TrustRoot)` (Apple's documented "always trust for all policies").
+/// - Non-empty array => ignores entries for non-SSL policies (`CodeSigning`,
+///   `smime`, `IPSec`, `eap`, etc.), ignores hostname-scoped entries with
+///   `kSecTrustSettingsPolicyString`, ignores `Unspecified` / `Invalid` (so
+///   a User `Unspecified` entry never shadows an Admin `Deny`), and lets
+///   `Deny` win over `TrustRoot`/`TrustAsRoot` within the same domain.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn evaluate_macos_ssl_trust_entries(entries: &[MacosTrustEntry]) -> Option<MacosSslTrustDecision> {
+    if entries.is_empty() {
+        return Some(MacosSslTrustDecision::TrustRoot);
+    }
+    let mut trusted = false;
+    for entry in entries {
+        if entry
+            .policy_string
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        {
+            continue;
+        }
+        if entry
+            .policy_name
+            .as_deref()
+            .is_some_and(|p| p != "sslServer")
+        {
+            continue;
+        }
+        match entry.result {
+            MacosTrustEntryResult::Deny => return Some(MacosSslTrustDecision::Deny),
+            MacosTrustEntryResult::TrustRoot | MacosTrustEntryResult::TrustAsRoot => {
+                trusted = true;
+            }
+            MacosTrustEntryResult::Unspecified | MacosTrustEntryResult::Invalid => {}
+        }
+    }
+    trusted.then_some(MacosSslTrustDecision::TrustRoot)
+}
+
+fn build_base_ca_bundle_pem(snapshot: &BaseCaTrustSnapshot) -> String {
+    let mut pem = String::with_capacity(256 * 1024);
+    let mut emitted: BTreeSet<&[u8]> = BTreeSet::new();
+    for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        let der = cert.as_ref();
+        if matches!(
+            snapshot.overrides.get(der),
+            Some(MacosSslTrustDecision::Deny)
+        ) {
+            continue;
+        }
+        if emitted.insert(der) {
+            append_der_as_pem(&mut pem, der);
+        }
+    }
+    for (der, decision) in &snapshot.overrides {
+        if *decision == MacosSslTrustDecision::TrustRoot && !emitted.contains(der.as_slice()) {
+            append_der_as_pem(&mut pem, der);
+        }
+    }
+    pem
+}
+
+fn collect_base_ca_trust_snapshot() -> BaseCaTrustSnapshot {
+    #[cfg(target_os = "macos")]
+    {
+        collect_macos_ssl_trust_snapshot()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        BaseCaTrustSnapshot {
+            overrides: BTreeMap::new(),
+            complete: true,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_ssl_trust_snapshot() -> BaseCaTrustSnapshot {
+    use security_framework::trust_settings::{Domain, TrustSettings};
+
+    let mut overrides: BTreeMap<Vec<u8>, MacosSslTrustDecision> = BTreeMap::new();
+    let mut complete = true;
     for domain in [Domain::User, Domain::Admin] {
         let ts = TrustSettings::new(domain);
         let Ok(iter) = ts.iter() else {
+            complete = false;
             continue;
         };
         for cert in iter {
             let der = cert.to_der();
-            if decisions.contains_key(&der) {
+            if overrides.contains_key(&der) {
                 continue;
             }
-            // Empty trust settings array for a cert in the trust-settings table
-            // means "always trust as root" per Apple's SecTrustSettings docs.
-            let setting = match ts.tls_trust_settings_for_certificate(&cert) {
-                Ok(Some(s)) => s,
-                Ok(None) => TrustSettingsForCertificate::TrustRoot,
-                Err(_) => continue,
-            };
-            match setting {
-                TrustSettingsForCertificate::TrustRoot
-                | TrustSettingsForCertificate::TrustAsRoot => {
-                    decisions.insert(der, MacosSslTrustDecision::TrustRoot);
+            match macos_ssl_trust_decision_for_cert(&cert, domain) {
+                Ok(Some(decision)) => {
+                    overrides.insert(der, decision);
                 }
-                TrustSettingsForCertificate::Deny | TrustSettingsForCertificate::Invalid => {
-                    decisions.insert(der, MacosSslTrustDecision::Deny);
+                Ok(None) => {}
+                Err(()) => {
+                    complete = false;
                 }
-                TrustSettingsForCertificate::Unspecified => {}
             }
         }
     }
-    decisions
+    BaseCaTrustSnapshot {
+        overrides,
+        complete,
+    }
 }
 
-fn compute_base_ca_stamp() -> String {
+#[cfg(target_os = "macos")]
+fn macos_ssl_trust_decision_for_cert(
+    cert: &security_framework::certificate::SecCertificate,
+    domain: security_framework::trust_settings::Domain,
+) -> Result<Option<MacosSslTrustDecision>, ()> {
+    use core_foundation::array::{CFArray, CFArrayRef};
+    use core_foundation::base::{CFType, TCFType as _};
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::CFString;
+    use security_framework_sys::base::{errSecItemNotFound, errSecNoTrustSettings, errSecSuccess};
+    use security_framework_sys::trust_settings::{
+        SecTrustSettingsCopyTrustSettings, kSecTrustSettingsResultDeny,
+        kSecTrustSettingsResultTrustAsRoot, kSecTrustSettingsResultTrustRoot,
+        kSecTrustSettingsResultUnspecified,
+    };
+
+    const TRUST_ROOT: u32 = kSecTrustSettingsResultTrustRoot;
+    const TRUST_AS_ROOT: u32 = kSecTrustSettingsResultTrustAsRoot;
+    const DENY: u32 = kSecTrustSettingsResultDeny;
+    const UNSPECIFIED: u32 = kSecTrustSettingsResultUnspecified;
+
+    let mut array_ptr: CFArrayRef = std::ptr::null_mut();
+    // SAFETY: `cert` is a valid `SecCertificateRef` and `array_ptr` receives a
+    // +1 owned `CFArrayRef` on `errSecSuccess` wrapped with `wrap_under_create_rule`.
+    let status = unsafe {
+        SecTrustSettingsCopyTrustSettings(cert.as_concrete_TypeRef(), domain.into(), &mut array_ptr)
+    };
+    if status == errSecItemNotFound || status == errSecNoTrustSettings {
+        return Ok(None);
+    }
+    if status != errSecSuccess || array_ptr.is_null() {
+        return Err(());
+    }
+    // SAFETY: `SecTrustSettingsCopyTrustSettings` returned `errSecSuccess` with a non-null +1 CFArrayRef.
+    let trust_settings = unsafe { CFArray::<CFDictionary>::wrap_under_create_rule(array_ptr) };
+
+    let policy_name_key = CFString::from_static_string("kSecTrustSettingsPolicyName");
+    let policy_string_key = CFString::from_static_string("kSecTrustSettingsPolicyString");
+    let settings_result_key = CFString::from_static_string("kSecTrustSettingsResult");
+
+    let mut entries = Vec::with_capacity(trust_settings.len() as usize);
+    for dict in trust_settings.iter() {
+        let policy_name = dict
+            .find(policy_name_key.as_CFTypeRef().cast())
+            .and_then(|ptr| {
+                // SAFETY: Dictionary values are valid borrowed `CFTypeRef`s.
+                unsafe { CFType::wrap_under_get_rule(*ptr) }.downcast::<CFString>()
+            })
+            .map(|s| s.to_string());
+        let policy_string = dict
+            .find(policy_string_key.as_CFTypeRef().cast())
+            .and_then(|ptr| {
+                // SAFETY: Dictionary values are valid borrowed `CFTypeRef`s.
+                unsafe { CFType::wrap_under_get_rule(*ptr) }.downcast::<CFString>()
+            })
+            .map(|s| s.to_string());
+        let raw_result = dict
+            .find(settings_result_key.as_CFTypeRef().cast())
+            .and_then(|ptr| {
+                // SAFETY: Dictionary values are valid borrowed `CFTypeRef`s.
+                unsafe { CFType::wrap_under_get_rule(*ptr) }.downcast::<CFNumber>()
+            })
+            .and_then(|num| num.to_i64())
+            .unwrap_or_else(|| i64::from(TRUST_ROOT));
+        let result = match u32::try_from(raw_result) {
+            Ok(TRUST_ROOT) => MacosTrustEntryResult::TrustRoot,
+            Ok(TRUST_AS_ROOT) => MacosTrustEntryResult::TrustAsRoot,
+            Ok(DENY) => MacosTrustEntryResult::Deny,
+            Ok(UNSPECIFIED) => MacosTrustEntryResult::Unspecified,
+            _ => MacosTrustEntryResult::Invalid,
+        };
+        entries.push(MacosTrustEntry {
+            policy_name,
+            policy_string,
+            result,
+        });
+    }
+
+    Ok(evaluate_macos_ssl_trust_entries(&entries))
+}
+
+fn compute_base_ca_stamp_from_snapshot(snapshot: &BaseCaTrustSnapshot) -> String {
     let digest = WEBPKI_ROOTS_DIGEST.as_str();
-    #[cfg(target_os = "macos")]
-    {
-        let mut hasher = Sha256::new();
-        hasher.update(format!("v{BASE_CA_CACHE_VERSION}:{digest}").as_bytes());
-        hash_trust_settings_dir(&mut hasher, Path::new("/Library/Security/Trust Settings"));
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            hash_trust_settings_dir(&mut hasher, &home.join("Library/Security/Trust Settings"));
-        }
-        format!(
-            "v{BASE_CA_CACHE_VERSION}:{}",
-            hex::encode(hasher.finalize())
-        )
+    let mut hasher = Sha256::new();
+    hasher.update(format!("v{BASE_CA_CACHE_VERSION}:{digest}").as_bytes());
+    for (der, decision) in &snapshot.overrides {
+        hasher.update((der.len() as u32).to_le_bytes());
+        hasher.update(der);
+        hasher.update([match decision {
+            MacosSslTrustDecision::TrustRoot => 1u8,
+            MacosSslTrustDecision::Deny => 2u8,
+        }]);
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        format!("v{BASE_CA_CACHE_VERSION}:{digest}")
-    }
+    format!(
+        "v{BASE_CA_CACHE_VERSION}:{}",
+        hex::encode(hasher.finalize())
+    )
 }
 
-#[cfg(target_os = "macos")]
-fn hash_trust_settings_dir(hasher: &mut Sha256, dir: &Path) {
-    hasher.update(dir.to_string_lossy().as_bytes());
-    hasher.update(b"\0");
-    if let Ok(meta) = fs::metadata(dir) {
-        hash_meta(hasher, &meta);
-    } else {
-        hasher.update(b"missing\0");
-        return;
-    }
-    if let Ok(entries) = fs::read_dir(dir) {
-        let mut names: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "plist"))
-            .collect();
-        names.sort();
-        for path in names {
-            hasher.update(path.to_string_lossy().as_bytes());
-            hasher.update(b"=");
-            if let Ok(meta) = fs::metadata(&path) {
-                hash_meta(hasher, &meta);
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn hash_meta(hasher: &mut Sha256, meta: &fs::Metadata) {
-    let secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0u64, |d| d.as_secs());
-    let nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0u32, |d| d.subsec_nanos());
-    hasher.update(secs.to_le_bytes());
-    hasher.update(nanos.to_le_bytes());
-    hasher.update(meta.len().to_le_bytes());
+#[cfg(test)]
+fn compute_base_ca_stamp() -> String {
+    let snapshot = collect_base_ca_trust_snapshot();
+    compute_base_ca_stamp_from_snapshot(&snapshot)
 }
 
 fn append_der_as_pem(out: &mut String, der: &[u8]) {
@@ -2568,5 +2802,89 @@ mod tests {
         assert!(!probe_pg_ports_not_listening(&[port]));
         drop(listener);
         assert!(probe_pg_ports_not_listening(&[port]));
+    }
+
+    #[test]
+    fn evaluate_macos_ssl_trust_entries_honors_empty_ssl_only_policy_string_and_deny_precedence() {
+        // Empty array => always trust (Apple SecTrustSettings contract).
+        assert_eq!(
+            evaluate_macos_ssl_trust_entries(&[]),
+            Some(MacosSslTrustDecision::TrustRoot)
+        );
+
+        // Non-SSL policies only (CodeSigning, S/MIME, IPSec) => None (NOT trusted for TLS!).
+        assert_eq!(
+            evaluate_macos_ssl_trust_entries(&[
+                MacosTrustEntry {
+                    policy_name: Some("CodeSigning".to_owned()),
+                    policy_string: None,
+                    result: MacosTrustEntryResult::TrustRoot,
+                },
+                MacosTrustEntry {
+                    policy_name: Some("smime".to_owned()),
+                    policy_string: None,
+                    result: MacosTrustEntryResult::TrustAsRoot,
+                },
+            ]),
+            None
+        );
+
+        // Hostname-scoped SSL exception (PolicyString set) => None (never promote to global CA).
+        assert_eq!(
+            evaluate_macos_ssl_trust_entries(&[MacosTrustEntry {
+                policy_name: Some("sslServer".to_owned()),
+                policy_string: Some("single.host.internal".to_owned()),
+                result: MacosTrustEntryResult::TrustRoot,
+            }]),
+            None
+        );
+
+        // SSL Unspecified => None (leaves domain undecided so Admin Deny is NOT shadowed).
+        assert_eq!(
+            evaluate_macos_ssl_trust_entries(&[MacosTrustEntry {
+                policy_name: Some("sslServer".to_owned()),
+                policy_string: None,
+                result: MacosTrustEntryResult::Unspecified,
+            }]),
+            None
+        );
+
+        // SSL TrustAsRoot => TrustRoot.
+        assert_eq!(
+            evaluate_macos_ssl_trust_entries(&[MacosTrustEntry {
+                policy_name: Some("sslServer".to_owned()),
+                policy_string: None,
+                result: MacosTrustEntryResult::TrustAsRoot,
+            }]),
+            Some(MacosSslTrustDecision::TrustRoot)
+        );
+
+        // Deny wins over TrustRoot within the same domain.
+        assert_eq!(
+            evaluate_macos_ssl_trust_entries(&[
+                MacosTrustEntry {
+                    policy_name: Some("sslServer".to_owned()),
+                    policy_string: None,
+                    result: MacosTrustEntryResult::TrustRoot,
+                },
+                MacosTrustEntry {
+                    policy_name: Some("sslServer".to_owned()),
+                    policy_string: None,
+                    result: MacosTrustEntryResult::Deny,
+                },
+            ]),
+            Some(MacosSslTrustDecision::Deny)
+        );
+    }
+
+    #[test]
+    fn sanitize_command_label_strips_bidi_override_characters() {
+        let label = sanitize_command_label("lpm run build\u{202E}evil\u{200E}").unwrap();
+        assert!(
+            !label
+                .chars()
+                .any(lpm_broker_protocol::is_disallowed_ui_char)
+        );
+        assert_eq!(label, "lpm run build evil");
     }
 }

@@ -600,6 +600,98 @@ fn broker_session_sanitizes_command_label_shares_process_session_and_honors_vaul
 
 #[cfg(unix)]
 #[test]
+fn parallel_threads_opening_same_broker_session_coalesce_to_one_open_rpc() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("agent-singleflight.sock");
+
+    let mut state = lpm_broker_client::fake_agent::FakeAgentState::default();
+    state.level3_sessions_enabled = true;
+    for i in 0..4 {
+        state.level3_queued_opens.push_back(sample_pg_opened(
+            &format!("ses_singleflight_{i:04}"),
+            23590 + i as u16,
+            now_unix_ms() + 3_600_000,
+        ));
+    }
+
+    let agent = lpm_broker_client::fake_agent::FakeBrokerAgent::start(sock.clone(), state).unwrap();
+    let _sock_guard = BrokerSocketEnvGuard::set(&sock);
+    let brokered = Arc::new(sample_pg_mirror());
+    let root = tmp.path().to_path_buf();
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+
+    let mut handles = Vec::new();
+    for idx in 0..4 {
+        let barrier = Arc::clone(&barrier);
+        let brokered = Arc::clone(&brokered);
+        let root = root.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            BrokerRuntimeGuard::open_for_layers(
+                &root,
+                "development",
+                "development",
+                Some("0123456789abcdef0123456789abcdef"),
+                &brokered,
+                None,
+                Some(&format!("lpm task worker-{idx}")),
+                None,
+                &[],
+                &[],
+                &HashMap::new(),
+                BrokerPolicy::Open,
+            )
+            .expect("concurrent worker must open or share broker session")
+        }));
+    }
+
+    let mut guards: Vec<BrokerRuntimeGuard> = handles
+        .into_iter()
+        .map(|h| h.join().expect("worker thread panicked"))
+        .collect();
+
+    let first_id = guards[0]
+        .session()
+        .expect("first guard must hold session")
+        .current_session_id();
+    for g in &guards[1..] {
+        assert_eq!(
+            g.session()
+                .expect("shared guard must hold session")
+                .current_session_id(),
+            first_id,
+            "all 4 concurrent callers must share the exact same SessionId"
+        );
+    }
+
+    {
+        let st_arc = agent.state();
+        let st = st_arc.lock().unwrap();
+        assert_eq!(
+            st.level3_open_requests.len(),
+            1,
+            "single-flight cache must coalesce 4 concurrent opens into 1 OpenSession RPC"
+        );
+    }
+
+    let last_guard = guards.pop().unwrap();
+    drop(guards);
+    {
+        let st_arc = agent.state();
+        let st = st_arc.lock().unwrap();
+        assert_eq!(st.level3_close_requests.len(), 0);
+    }
+    drop(last_guard);
+    {
+        let st_arc = agent.state();
+        let st = st_arc.lock().unwrap();
+        assert_eq!(st.level3_close_requests.len(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn broker_session_errors_surface_exact_env_broker_codes_without_secrets() {
     let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();

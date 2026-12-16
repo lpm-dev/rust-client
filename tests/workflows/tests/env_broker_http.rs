@@ -822,8 +822,13 @@ function doWsUpgrade(opts) {
     headers: { Authorization: auth },
   });
   const r3 = await doWsUpgrade({
-    host: "api.stripe.test:443",
+    hostname: "api.stripe.test",
+    port: 443,
     path: "/v1/ws-upgrade",
+    // Exact `ws` 6-8 request shape: supplies `createConnection` without an `agent`.
+    createConnection() {
+      throw new Error("ws createConnection must be replaced by LPM proxy tunnel");
+    },
     headers: {
       Authorization: auth,
       Upgrade: "websocket",

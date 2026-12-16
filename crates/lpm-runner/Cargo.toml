@@ -49,7 +49,9 @@ libc = "0.2"
 signal-hook = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
 security-framework = { version = "3", features = ["OSX_10_15"] }
+security-framework-sys = { version = "2", features = ["OSX_10_15"] }
 
 [target.'cfg(windows)'.dependencies]
 dirs = { workspace = true }
