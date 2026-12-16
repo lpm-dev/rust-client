@@ -149,7 +149,12 @@ pub fn resolve_install_targets(
     } else {
         lpm_workspace::find_workspace_location(cwd).map_err(discovery_error)?
     };
-    let Some(lpm_workspace::WorkspaceLocation { root, member }) = location else {
+    let Some(lpm_workspace::WorkspaceLocation {
+        root,
+        member,
+        undeclared_project,
+    }) = location
+    else {
         if workspace_root_flag {
             return Err(LpmError::Workspace(
                 "`-w` requires a workspace. The current directory is a standalone project — \
@@ -186,7 +191,7 @@ pub fn resolve_install_targets(
         });
     }
     if let Some(member) = member {
-        if let Some(project) = undeclared_project_between(cwd, member) {
+        if let Some(project) = undeclared_project {
             let package = lpm_workspace::read_package_json(&member.join("package.json"))
                 .map_err(discovery_error)?;
             return Err(LpmError::Workspace(format!(
@@ -244,16 +249,6 @@ pub fn resolve_install_targets(
         member_manifests: vec![root_manifest],
         multi_member: false,
     })
-}
-
-/// The nearest folder from `cwd` up to, but not including, the member folder
-/// `member` that holds a package.json: a project the workspace doesn't
-/// declare, inside the member.
-fn undeclared_project_between(cwd: &Path, member: &Path) -> Option<PathBuf> {
-    cwd.ancestors()
-        .take_while(|dir| *dir != member && dir.starts_with(member))
-        .find(|dir| dir.join("package.json").is_file())
-        .map(Path::to_path_buf)
 }
 
 fn topologically_sorted_selection(

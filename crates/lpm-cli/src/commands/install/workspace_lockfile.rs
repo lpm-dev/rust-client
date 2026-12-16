@@ -27,6 +27,7 @@ pub(super) struct WorkspaceLockfileCoordinator {
     /// integrities every member's install must be checked against before a
     /// new lockfile replaces it.
     migrated_lockfile: bool,
+    pub(super) locked_integrities: Option<Arc<super::LockedIntegrities>>,
     valid_importers: BTreeSet<String>,
     existing_projection_metadata: Mutex<BTreeMap<String, Arc<lpm_lockfile::Lockfile>>>,
     projection_content: Mutex<BTreeMap<String, CachedProjectionContent>>,
@@ -65,6 +66,11 @@ impl WorkspaceLockfileCoordinator {
             lockfile.as_lockfile().metadata.resolved_with.as_deref()
                 == Some(lpm_migrate::MIGRATED_LOCKFILE_RESOLVER)
         });
+        // Keep the original rows before a standalone lockfile is folded into the workspace union.
+        let locked_integrities = root_lockfile
+            .as_ref()
+            .filter(|_| migrated_lockfile)
+            .and_then(|lockfile| super::LockedIntegrities::recorded(lockfile.as_lockfile()));
         let exact_graph_migration_pending = root_lockfile.as_ref().is_some_and(|lockfile| {
             lockfile.as_lockfile().metadata.lockfile_version
                 < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
@@ -179,6 +185,7 @@ impl WorkspaceLockfileCoordinator {
             migration_pending,
             exact_graph_migration_pending,
             migrated_lockfile,
+            locked_integrities,
             valid_importers,
             existing_projection_metadata: Mutex::new(BTreeMap::new()),
             projection_content: Mutex::new(BTreeMap::new()),
@@ -203,6 +210,37 @@ impl WorkspaceLockfileCoordinator {
         self.existing
             .as_ref()
             .map(|existing| lockfile_sync_noop_flags(existing.as_lockfile()))
+    }
+
+    /// Refuse a partial replacement before any member runs its install scripts.
+    /// Commit checks what was actually staged, even after this check succeeds.
+    pub(super) fn validate_migration_targets<'a>(
+        &self,
+        targets: impl Iterator<Item = &'a str>,
+    ) -> Result<(), LpmError> {
+        if !self.migrated_lockfile {
+            return Ok(());
+        }
+        let selected: std::collections::HashSet<_> = targets.collect();
+        self.validate_migration_coverage(|importer| selected.contains(importer))
+    }
+
+    fn validate_migration_coverage(&self, covered: impl Fn(&str) -> bool) -> Result<(), LpmError> {
+        if self.migrated_lockfile
+            && let Some(importer) = self
+                .valid_importers
+                .iter()
+                .find(|importer| !covered(importer))
+        {
+            return Err(LpmError::Lockfile(format!(
+                "{} was written by `lpm migrate`, and this install doesn't cover workspace \
+                 importer {importer:?}, so replacing the lockfile now would drop the integrities \
+                 recorded for it before it's checked. Run `lpm install --recursive` from the \
+                 workspace root. No lockfile changes were committed.",
+                self.root.join(lpm_lockfile::LOCKFILE_NAME).display()
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn is_multi_importer(&self) -> bool {
@@ -953,19 +991,10 @@ impl WorkspaceLockfileCoordinator {
                 )));
             }
         }
-        if self.migrated_lockfile
-            && !staged.is_empty()
-            && let Some(importer) = self.valid_importers.iter().find(|importer| {
-                !staged.contains_key(*importer) && !non_persisting_importers.contains(*importer)
-            })
-        {
-            return Err(LpmError::Lockfile(format!(
-                "{} was written by `lpm migrate`, and this install doesn't cover workspace \
-                 importer {importer:?}, so replacing the lockfile now would drop the integrities \
-                 recorded for it before it's checked. Run `lpm install --recursive` from the \
-                 workspace root. No lockfile changes were committed.",
-                self.root.join(lpm_lockfile::LOCKFILE_NAME).display()
-            )));
+        if !staged.is_empty() {
+            self.validate_migration_coverage(|importer| {
+                staged.contains_key(importer) || non_persisting_importers.contains(importer)
+            })?;
         }
         if self.exact_graph_migration_pending
             && let Some(existing) = &self.existing

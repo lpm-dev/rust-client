@@ -2521,6 +2521,32 @@ fn ci_uninstall_from_a_member_honors_the_workspace_lockfile() {
 }
 
 #[test]
+fn ci_uninstall_can_explicitly_update_the_selected_workspace_manifest() {
+    for (args, file) in [
+        (vec![], "packages/lib/package.json"),
+        (vec!["-w"], "package.json"),
+        (vec!["--filter", "lib"], "packages/lib/package.json"),
+    ] {
+        let project = workspace_with_a_folder_inside_a_member();
+        install_workspace_once(&project);
+        let mut package: serde_json::Value =
+            serde_json::from_str(&project.read_file(file)).unwrap();
+        package["dependencies"] = serde_json::json!({"ms":"2.1.3"});
+        project.write_file(file, &package.to_string());
+        let output = lpm(&project)
+            .env("CI", "true")
+            .current_dir(project.path().join("packages/lib"))
+            .args(["uninstall", "ms", "--no-frozen-lockfile"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let updated: serde_json::Value = serde_json::from_str(&project.read_file(file)).unwrap();
+        assert!(updated["dependencies"].get("ms").is_none(), "{updated}");
+    }
+}
+
+#[test]
 fn broken_siblings_do_not_mask_an_undeclared_folder_when_changing_packages() {
     for (command, sibling) in [("install", "{"), ("uninstall", r#"{"name":"lib"}"#)] {
         let project = workspace_with_a_folder_inside_a_member();
@@ -2539,4 +2565,33 @@ fn broken_siblings_do_not_mask_an_undeclared_folder_when_changing_packages() {
         );
         assert_eq!(nested_workspace_files(&project), before);
     }
+}
+
+#[test]
+fn ci_uninstall_checks_member_lockfiles_and_leaves_global_removal_separate() {
+    let project = workspace_with_a_folder_inside_a_member();
+    project.write_file("packages/lib/lpm.lock", "unreadable lockfile contents");
+    let blocked = lpm(&project)
+        .env("CI", "true")
+        .args(["un", "-w", "ms", "--json"])
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success(), "{blocked:?}");
+    let json: serde_json::Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert!(json.to_string().contains("--no-frozen-lockfile"), "{json}");
+    let conflict = lpm(&project)
+        .env("CI", "true")
+        .args(["uninstall", "-g", "ms", "--no-frozen-lockfile"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2), "{conflict:?}");
+    let unlocked =
+        TempProject::empty(r#"{"name":"app","version":"1.0.0","dependencies":{"ms":"2.1.3"}}"#);
+    let output = lpm(&unlocked)
+        .env("CI", "true")
+        .args(["uninstall", "ms"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!unlocked.read_file("package.json").contains("\"ms\""));
 }

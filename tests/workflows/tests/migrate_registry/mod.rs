@@ -1000,3 +1000,32 @@ async fn deploying_a_member_of_a_migrated_workspace_waits_for_a_workspace_instal
     );
     assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn a_filtered_install_after_migration_stops_before_running_member_scripts() {
+    let registries = registries().await;
+    let project = workspace_project(&registries.private, &registries.private_integrity);
+    let manifest = "packages/app/package.json";
+    let mut app: serde_json::Value = serde_json::from_str(&project.read_file(manifest)).unwrap();
+    app["scripts"] = serde_json::json!({"pnpm:devPreinstall":"node -e \"require('fs').writeFileSync('ran-hook', 'yes')\""});
+    project.write_file(manifest, &app.to_string());
+    let migrated = migrate(&project, &registries.public, &["--no-install"]);
+    assert!(migrated.status.success(), "{}", report(&migrated));
+    let before = project.read_file("lpm.lock");
+    let installed = lpm_with_registry(&project, &registries.public.url())
+        .args(["install", "--filter", "app", "--json"])
+        .output()
+        .unwrap();
+    assert!(!installed.status.success(), "{}", report(&installed));
+    assert!(
+        report(&installed).contains("lpm migrate"),
+        "{}",
+        report(&installed)
+    );
+    assert!(
+        !project.file_exists("packages/app/ran-hook"),
+        "the hook ran before the refusal"
+    );
+    assert!(!project.file_exists("packages/app/node_modules/corp-utils"));
+    assert_eq!(project.read_file("lpm.lock"), before);
+}

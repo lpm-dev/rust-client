@@ -1393,29 +1393,28 @@ async fn run_install_pipeline(
                 )
             })
             .unwrap_or_default();
-    let workspace_root = crate::workspace_discovery_cache::find_workspace_root(project_dir)
-        .map_err(|error| LpmError::Workspace(error.to_string()))?;
+    let workspace_error =
+        |error: lpm_workspace::WorkspaceError| LpmError::Workspace(error.to_string());
+    let (workspace_root, workspace_project) = match &integrity_source {
+        IntegritySource::Workspace(_) => (
+            crate::workspace_discovery_cache::find_workspace_root(project_dir)
+                .map_err(workspace_error)?,
+            true,
+        ),
+        IntegritySource::Detect => {
+            crate::workspace_discovery_cache::find_project_workspace(project_dir)
+                .map_err(workspace_error)?
+                .map_or((None, false), |workspace| {
+                    (Some(workspace.root), workspace.declared)
+                })
+        }
+    };
     let transaction_root = workspace_root
         .clone()
         .unwrap_or_else(|| project_dir.to_path_buf());
     if let IntegritySource::Workspace(locked) = integrity_source {
         expectations.locked_integrities = locked;
     } else {
-        // The lockfile this install replaces: the workspace's, for its root
-        // or a member it declares (a recursive install's discovery scope
-        // knows its members); otherwise the one the project reads, as for a
-        // member's publish directory, which installs on its own.
-        let workspace_project = match workspace_root.as_deref() {
-            Some(root) => {
-                lpm_workspace::is_same_directory(root, project_dir)
-                    || crate::workspace_discovery_cache::active_workspace_for_declared_member(
-                        project_dir,
-                    )
-                    .is_some()
-                    || member_closure::workspace_declares_project(root, project_dir)?
-            }
-            None => false,
-        };
         // The install writes the workspace's lockfile for a workspace project
         // and the project's own otherwise (see the setup's lockfile path).
         let lockfile_root = if workspace_project {

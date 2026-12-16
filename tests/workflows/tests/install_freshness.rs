@@ -1760,3 +1760,55 @@ fn assert_override_pinned_leaf_to_its_catalog_entry(project: &TempProject) {
         project.read_file("lpm.lock")
     );
 }
+
+#[tokio::test]
+async fn a_new_node_binary_at_the_same_version_cannot_hide_a_missing_dependency() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({"name":"engine-dep","version":"1.0.0","engines":{"node":">=20"}}),
+        &[],
+    )
+    .await;
+    for dev in [true, false] {
+        let project = TempProject::empty(
+            r#"{"name":"consumer","scripts":{"dev":"echo ok"},"dependencies":{"engine-dep":"1.0.0"}}"#,
+        );
+        write_node_shim(&project);
+        as_node_binary(&project, install(&project, &mock.url()))
+            .assert()
+            .success();
+        let dependency = project.path().join("node_modules/engine-dep");
+        let state = project.path().join(".lpm/install-hash");
+        let installed = std::fs::metadata(&state).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::rename(&dependency, project.path().join("removed")).unwrap();
+        assert!(
+            std::fs::metadata(project.path().join("node_modules"))
+                .unwrap()
+                .modified()
+                .unwrap()
+                > installed
+        );
+        replace_node_binary(&project);
+        if dev {
+            let mut command = lpm_with_registry(&project, &mock.url());
+            with_node_shim(&project, &mut command);
+            let output = as_node_binary(&project, command)
+                .args(["dev", "--no-open", "--no-dashboard"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("Dependencies out of date"), "{stderr}");
+        } else {
+            as_node_binary(&project, install(&project, &mock.url()))
+                .assert()
+                .success();
+        }
+        assert!(dependency.join("package.json").exists(), "dev={dev}");
+    }
+}

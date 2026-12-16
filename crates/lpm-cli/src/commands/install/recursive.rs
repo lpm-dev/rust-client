@@ -87,6 +87,39 @@ pub(crate) struct RecursiveInstallOptions {
     pub(crate) firewall_bypass_report: Option<Arc<super::FirewallBypassReport>>,
 }
 
+#[cfg(test)]
+pub(super) fn test_options() -> RecursiveInstallOptions {
+    RecursiveInstallOptions {
+        json_output: true,
+        emit_summary: true,
+        offline: false,
+        frozen_lockfile: crate::commands::install::FrozenLockfileMode::Never,
+        force: false,
+        allow_new: false,
+        strict_integrity: false,
+        no_engine_strict: true,
+        strict_peer_dependencies_override: None,
+        linker_override: None,
+        lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference::Disabled,
+        no_security_summary: true,
+        auto_build: false,
+        script_policy_override: None,
+        advisor_override: None,
+        min_release_age_override: None,
+        min_release_age_exclude: Vec::new(),
+        drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::EnforceAll,
+        verify_policy: crate::provenance_fetch::VerifyPolicy::default(),
+        omit_policy: crate::commands::install::InstallOmitPolicy::default(),
+        strict_sandbox: false,
+        no_sandbox: false,
+        verbose: false,
+        audit_after_install: false,
+        timing: false,
+        workspace_concurrency: None,
+        firewall_bypass_report: None,
+    }
+}
+
 struct WorkspaceInstallTarget {
     name: String,
     importer: String,
@@ -352,7 +385,7 @@ async fn run_selected_workspace_install(
                 &legacy_importers,
             )?),
         };
-        let has_any_lockfile = workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file()
+        let has_any_lockfile = || workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file()
             || legacy_importers
                 .iter()
                 .any(|(_, path)| path.join(lpm_lockfile::LOCKFILE_NAME).is_file());
@@ -362,7 +395,7 @@ async fn run_selected_workspace_install(
         let workspace_frozen = options.frozen_lockfile == super::FrozenLockfileMode::Always
             || (options.frozen_lockfile == super::FrozenLockfileMode::Auto
                 && super::install_running_in_ci()
-                && workspace_lockfile::decide_auto_frozen(&workspace.root, has_any_lockfile));
+                && workspace_lockfile::decide_auto_frozen(&workspace.root, has_any_lockfile()));
         if workspace_frozen {
             // Before any target's hooks, as the install would refuse it.
             if options.force {
@@ -397,6 +430,10 @@ async fn run_selected_workspace_install(
                     global_auto_install_peers,
                 )?;
             }
+        } else if commits_lockfile {
+            workspace_lockfile_coordinator.validate_migration_targets(
+                targets.iter().map(|target| target.importer.as_str()),
+            )?;
         }
         let workspace_project_state_coordinator =
             Arc::new(workspace_project_state::WorkspaceProjectStateCoordinator::new(targets.len()));
@@ -635,8 +672,7 @@ async fn run_selected_workspace_install(
         let client = workspace_client.as_ref().unwrap_or(client);
         let workspace_root = workspace.root.clone();
         let lpm_root = lpm_common::LpmRoot::from_env()?;
-        // Read once, before any member's install can replace the lockfile.
-        let locked_integrities = super::LockedIntegrities::detect(&workspace_root)?;
+        let locked_integrities = &workspace_lockfile_coordinator.locked_integrities;
         let options = Arc::new(options);
         let target_has_scripts: HashMap<PathBuf, bool> = targets
             .iter()
@@ -3891,6 +3927,42 @@ mod tests {
             root_defers_member_bins(&targets[root], wait),
             "the root's copy of util holds nothing tool's scripts build"
         );
+    }
+
+    #[tokio::test]
+    async fn recursive_install_never_reopens_a_plain_lockfile_for_migration_checks() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().as_os_str().to_owned()),
+            ("HOME", home.path().as_os_str().to_owned()),
+            (
+                "NPM_CONFIG_USERCONFIG",
+                home.path().join(".npmrc").into_os_string(),
+            ),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = workspace_of(dir.path(), &[("a", &[], false), ("b", &["a"], false)]);
+        write_manifests(&workspace, "");
+        let client = RegistryClient::new();
+        let options = RecursiveInstallOptions {
+            force: true,
+            emit_summary: false,
+            json_output: false,
+            ..test_options()
+        };
+        run_selected_workspace_install(&client, dir.path(), EVERYTHING, false, options.clone())
+            .await
+            .unwrap()
+            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+            .unwrap();
+        assert!(dir.path().join("lpm.lock").is_file());
+        let before = locked_integrity::DETECTIONS.get();
+        run_selected_workspace_install(&client, dir.path(), EVERYTHING, false, options)
+            .await
+            .unwrap()
+            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+            .unwrap();
+        assert_eq!(locked_integrity::DETECTIONS.get() - before, 0);
     }
 
     #[test]

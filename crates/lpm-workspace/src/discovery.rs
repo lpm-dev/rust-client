@@ -590,6 +590,8 @@ pub fn find_workspace_root_package(
 pub struct WorkspaceLocation<'a> {
     pub root: PathBuf,
     pub member: Option<&'a Path>,
+    /// Nearest package below the selected member that the workspace does not declare.
+    pub undeclared_project: Option<&'a Path>,
 }
 
 /// Locate a project without enumerating sibling packages.
@@ -632,7 +634,13 @@ pub fn workspace_declares_member(root: &Path, project: &Path) -> Result<bool, Wo
     };
     let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
     let (inclusions, exclusions) = compile_workspace_globs(root, &globs)?;
-    directory_is_discovered_member(project, root, &inclusions, &exclusions)
+    directory_is_discovered_member(
+        project,
+        root,
+        &inclusions,
+        &exclusions,
+        std::fs::symlink_metadata(project.join("package.json")),
+    )
 }
 
 pub fn find_workspace_root_from_open_project(
@@ -865,6 +873,7 @@ fn directory_is_discovered_member(
     root: &Path,
     inclusions: &[WorkspaceGlob],
     exclusions: &[WorkspaceGlob],
+    manifest_metadata: std::io::Result<std::fs::Metadata>,
 ) -> Result<bool, WorkspaceError> {
     let Some(dir_has_symlink) =
         directory_reachable_under_workspace_globs(directory, root, inclusions, exclusions)?
@@ -872,7 +881,7 @@ fn directory_is_discovered_member(
         return Ok(false);
     };
     let manifest = directory.join("package.json");
-    match std::fs::symlink_metadata(&manifest) {
+    match manifest_metadata {
         Ok(metadata) => {
             let needs_canonical =
                 if metadata.file_type().is_file() && !path_is_link_or_reparse(&metadata) {
@@ -902,26 +911,44 @@ fn locate_in_workspace<'a>(
     root: &Path,
     globs: &[String],
 ) -> Result<Option<WorkspaceLocation<'a>>, WorkspaceError> {
-    let location = |member| WorkspaceLocation {
+    let location = |member, undeclared_project| WorkspaceLocation {
         root: root.to_path_buf(),
         member,
+        undeclared_project,
     };
     if start == root {
-        return Ok(Some(location(None)));
+        return Ok(Some(location(None, None)));
     }
     if !start.starts_with(root) {
         return Ok(None);
     }
     let (inclusions, exclusions) = compile_workspace_globs(root, globs)?;
     let mut has_nested_non_member_package = false;
+    let mut undeclared_project = None;
     for directory in start.ancestors().take_while(|dir| *dir != root) {
-        if directory_is_discovered_member(directory, root, &inclusions, &exclusions)? {
-            return Ok(Some(location(Some(directory))));
+        // Under a recursive glob, checking every component of every ancestor
+        // would be quadratic. Only a directory with a manifest can be a member.
+        let manifest = directory.join("package.json");
+        let metadata = std::fs::symlink_metadata(&manifest);
+        if metadata
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
         }
-        has_nested_non_member_package =
-            has_nested_non_member_package || directory.join("package.json").exists();
+        let (exists, is_file) = match &metadata {
+            Ok(meta) if !path_is_link_or_reparse(meta) => (true, meta.is_file()),
+            _ => (manifest.exists(), manifest.is_file()),
+        };
+        if directory_is_discovered_member(directory, root, &inclusions, &exclusions, metadata)? {
+            return Ok(Some(location(Some(directory), undeclared_project)));
+        }
+        has_nested_non_member_package |= exists;
+        if is_file && undeclared_project.is_none() {
+            undeclared_project = Some(directory);
+        }
     }
-    Ok((!has_nested_non_member_package).then(|| location(None)))
+    Ok((!has_nested_non_member_package).then(|| location(None, None)))
 }
 
 fn validate_unique_package_names(
@@ -3377,6 +3404,29 @@ mod tests {
         assert_eq!(ws.root, dir.path());
         assert_eq!(ws.members.len(), 1);
         assert_eq!(ws.members[0].package.name.as_deref(), Some("app"));
+    }
+
+    #[test]
+    fn location_tracks_the_nearest_undeclared_project_under_recursive_globs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let member = root.join("packages/lib");
+        let dist = member.join("dist");
+        let src = dist.join("src/a/b/c/d");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"private":true,"workspaces":["packages/**","!packages/lib/dist"]}"#,
+        )
+        .unwrap();
+        std::fs::write(member.join("package.json"), r#"{"name":"lib"}"#).unwrap();
+        let location = find_workspace_location(&src).unwrap().unwrap();
+        assert_eq!(location.member, Some(member.as_path()));
+        assert_eq!(location.undeclared_project, None);
+        std::fs::write(dist.join("package.json"), r#"{"name":"dist"}"#).unwrap();
+        let location = find_workspace_location(&src).unwrap().unwrap();
+        assert_eq!(location.member, Some(member.as_path()));
+        assert_eq!(location.undeclared_project, Some(dist.as_path()));
     }
 
     #[test]

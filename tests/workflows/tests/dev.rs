@@ -2983,4 +2983,91 @@ async fn dev_reuses_an_install_with_dependency_node_engines_after_a_script_edit(
             "{stderr}"
         );
     }
+
+    let mut changed = lpm_with_registry(&project, &registry.url());
+    configure_fake_node(&mut changed, &project, "89.0.1");
+    let changed = changed
+        .args(["dev", "--no-open", "--no-dashboard"])
+        .output()
+        .unwrap();
+    assert!(changed.status.success(), "{changed:?}");
+    assert!(
+        String::from_utf8_lossy(&changed.stderr).contains("Dependencies out of date"),
+        "{changed:?}"
+    );
+    assert!(
+        project
+            .read_file(".lpm/install-hash")
+            .lines()
+            .any(|line| line == "e:1:89.0.1")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dev_probes_a_node_launcher_once_for_the_root_and_its_dependencies() {
+    let registry = MockRegistry::start().await;
+    registry.with_manifest_package(
+        serde_json::json!({"name":"dev-engine-dep","version":"1.0.0","engines":{"node":">=18"}}), &[]
+    ).await;
+    let project = TempProject::empty(
+        r#"{"name":"app","version":"1.0.0","engines":{"node":">=18"},"scripts":{"dev":"echo ok"},"dependencies":{"dev-engine-dep":"1.0.0"}}"#,
+    );
+    let mut install = lpm_with_registry(&project, &registry.url());
+    configure_fake_node(&mut install, &project, "22.0.0");
+    let output = install
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mut dev = lpm_with_registry(&project, &registry.url());
+    configure_fake_node(&mut dev, &project, "22.0.0");
+    std::fs::write(
+        project.home().join("fake-node-bin/node"),
+        "#!/bin/sh\necho probe >> \"$PROBE_LOG\"\necho v22.0.0\n",
+    )
+    .unwrap();
+    let log = project.home().join("probes");
+    let output = dev
+        .env("PROBE_LOG", &log)
+        .args(["dev", "--no-open", "--no-dashboard"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("up to date"),
+        "{output:?}"
+    );
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
+}
+
+#[tokio::test]
+async fn dev_reuses_dependency_engines_from_a_workspace_member_install() {
+    let registry = MockRegistry::start().await;
+    registry.with_manifest_package(
+        serde_json::json!({"name":"dev-engine-dep","version":"1.0.0","engines":{"node":">=0.10.0"}}), &[]
+    ).await;
+    let project =
+        TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file("packages/app/package.json", r#"{"name":"app","version":"1.0.0","scripts":{"dev":"echo ok"},"dependencies":{"dev-engine-dep":"1.0.0"}}"#);
+    let install = lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(install.status.success(), "{install:?}");
+    let state = project.read_file("packages/app/.lpm/install-hash");
+    assert!(
+        state.lines().any(|line| line.starts_with("e:1:")),
+        "{state}"
+    );
+    let output = lpm_with_registry(&project, &registry.url())
+        .current_dir(project.path().join("packages/app"))
+        .args(["dev", "--no-open", "--no-dashboard"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("up to date"),
+        "{output:?}"
+    );
 }

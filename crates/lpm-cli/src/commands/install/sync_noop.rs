@@ -1946,35 +1946,7 @@ mod tests {
         lockfile.write_to_file(&lock_path).unwrap();
 
         let workspace = lpm_workspace::discover_workspace(root).unwrap().unwrap();
-        let options = crate::commands::install::recursive::RecursiveInstallOptions {
-            json_output: true,
-            emit_summary: true,
-            offline: false,
-            frozen_lockfile: crate::commands::install::FrozenLockfileMode::Never,
-            force: false,
-            allow_new: false,
-            strict_integrity: false,
-            no_engine_strict: true,
-            strict_peer_dependencies_override: None,
-            linker_override: None,
-            lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference::Disabled,
-            no_security_summary: true,
-            auto_build: false,
-            script_policy_override: None,
-            advisor_override: None,
-            min_release_age_override: None,
-            min_release_age_exclude: Vec::new(),
-            drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::EnforceAll,
-            verify_policy: crate::provenance_fetch::VerifyPolicy::default(),
-            omit_policy: crate::commands::install::InstallOmitPolicy::default(),
-            strict_sandbox: false,
-            no_sandbox: false,
-            verbose: false,
-            audit_after_install: false,
-            timing: false,
-            workspace_concurrency: None,
-            firewall_bypass_report: None,
-        };
+        let options = crate::commands::install::recursive::test_options();
         let target_inputs = [
             super::WorkspaceSyncNoopTargetInput {
                 name: "@mono/ui",
@@ -2161,35 +2133,7 @@ mod tests {
             .unwrap();
 
         let workspace = lpm_workspace::discover_workspace(root).unwrap().unwrap();
-        let options = crate::commands::install::recursive::RecursiveInstallOptions {
-            json_output: true,
-            emit_summary: true,
-            offline: false,
-            frozen_lockfile: crate::commands::install::FrozenLockfileMode::Never,
-            force: false,
-            allow_new: false,
-            strict_integrity: false,
-            no_engine_strict: true,
-            strict_peer_dependencies_override: None,
-            linker_override: None,
-            lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference::Disabled,
-            no_security_summary: true,
-            auto_build: false,
-            script_policy_override: None,
-            advisor_override: None,
-            min_release_age_override: None,
-            min_release_age_exclude: Vec::new(),
-            drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::EnforceAll,
-            verify_policy: crate::provenance_fetch::VerifyPolicy::default(),
-            omit_policy: crate::commands::install::InstallOmitPolicy::default(),
-            strict_sandbox: false,
-            no_sandbox: false,
-            verbose: false,
-            audit_after_install: false,
-            timing: false,
-            workspace_concurrency: None,
-            firewall_bypass_report: None,
-        };
+        let options = crate::commands::install::recursive::test_options();
         let target_inputs = [
             super::WorkspaceSyncNoopTargetInput {
                 name: "@mono/ui",
