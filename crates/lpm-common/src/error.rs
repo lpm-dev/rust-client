@@ -436,6 +436,44 @@ pub const ENV_HIDDEN_REQUIRED_KEY_HIDDEN: &str = "env_hidden.required_key_hidden
 /// browser without a Vault pairing allowance).
 pub const ENV_HIDDEN_WEAKEN_REFUSED: &str = "env_hidden.weaken_refused";
 
+/// Structured error context for LPM Vault Agent / broker failures (`env_broker.*`).
+///
+/// Carries only non-secret identifiers (`key`, `stage`, `target`,
+/// `retry_after_secs`), never a secret value or credential URL.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct EnvBrokerErrorContext {
+    pub code: &'static str,
+    pub message: String,
+    pub key: Option<String>,
+    pub stage: Option<String>,
+    pub target: Option<String>,
+    pub retry_after_secs: Option<u64>,
+}
+
+impl fmt::Display for EnvBrokerErrorContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+pub const ENV_BROKER_HELPER_OFF: &str = "env_broker.helper_off";
+pub const ENV_BROKER_HELPER_INCOMPATIBLE: &str = "env_broker.helper_incompatible";
+pub const ENV_BROKER_HELPER_UNRESPONSIVE: &str = "env_broker.helper_unresponsive";
+pub const ENV_BROKER_HELPER_IMPOSTOR: &str = "env_broker.helper_impostor";
+pub const ENV_BROKER_CLIENT_UNSUPPORTED: &str = "env_broker.client_unsupported";
+pub const ENV_BROKER_SANDBOX_DETECTED: &str = "env_broker.sandbox_detected";
+pub const ENV_BROKER_SESSION_REFUSED: &str = "env_broker.session_refused";
+pub const ENV_BROKER_APPROVAL_UNAVAILABLE: &str = "env_broker.approval_unavailable";
+pub const ENV_BROKER_APPROVAL_DECLINED: &str = "env_broker.approval_declined";
+pub const ENV_BROKER_APPROVAL_CANCELLED: &str = "env_broker.approval_cancelled";
+pub const ENV_BROKER_MAC_LOCKED: &str = "env_broker.mac_locked";
+pub const ENV_BROKER_SCOPE_DENIED: &str = "env_broker.scope_denied";
+pub const ENV_BROKER_OPERATION_FORBIDDEN: &str = "env_broker.operation_forbidden";
+pub const ENV_BROKER_PORTS_EXHAUSTED: &str = "env_broker.ports_exhausted";
+pub const ENV_BROKER_CREDENTIAL_HELD: &str = "env_broker.credential_held";
+pub const ENV_BROKER_LOCAL_NETWORK_DENIED: &str = "env_broker.local_network_denied";
+pub const ENV_BROKER_RELAY_THROTTLED: &str = "env_broker.relay_throttled";
+
 /// Top-level error type for all LPM operations.
 ///
 /// Integrates with `miette` for rich, user-friendly error display.
@@ -1228,6 +1266,11 @@ pub enum LpmError {
     #[diagnostic(code(lpm::env_hidden))]
     EnvHidden(Box<EnvHiddenErrorContext>),
 
+    /// LPM Vault Agent / broker operation failed (`env_broker.*`).
+    #[error("{0}")]
+    #[diagnostic(code(lpm::env_broker))]
+    EnvBroker(Box<EnvBrokerErrorContext>),
+
     #[error("environment generation failed:\n{reason}")]
     #[diagnostic(code(lpm::env_generation), help("{help}"))]
     EnvGeneration { reason: String, help: &'static str },
@@ -1770,6 +1813,25 @@ impl LpmError {
         }))
     }
 
+    /// Construct a structured `env_broker.*` error.
+    pub fn env_broker(
+        code: &'static str,
+        message: impl Into<String>,
+        key: Option<String>,
+        stage: Option<String>,
+        target: Option<String>,
+        retry_after_secs: Option<u64>,
+    ) -> Self {
+        Self::EnvBroker(Box::new(EnvBrokerErrorContext {
+            code,
+            message: message.into(),
+            key,
+            stage,
+            target,
+            retry_after_secs,
+        }))
+    }
+
     /// Machine-readable error code for structured JSON output.
     ///
     /// Used by the CLI's `--json` flag to provide parseable error responses
@@ -1891,6 +1953,7 @@ impl LpmError {
             LpmError::PersonalOverridesUnreported(_) => "personal_overrides_unreported",
             LpmError::History { code, .. } => code,
             LpmError::EnvHidden(context) => context.code,
+            LpmError::EnvBroker(context) => context.code,
             LpmError::EnvGeneration { .. } => "env_generation",
             LpmError::EngineMismatch(_) | LpmError::RunEngineMismatch(_) => "engine_mismatch",
             LpmError::SelfUpdatePaused(_) => "self_update_paused",

@@ -294,6 +294,35 @@ pub(crate) trait ProjectStorage {
         &mut self,
         account: &str,
     ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String>;
+    /// Reads multiple accounts with their claimed access in one batch when the
+    /// backend supports batched broker forwarding. Direct backends skip
+    /// trailing personal-overrides reads when `accounts[0]` is absent so runs
+    /// never apply overrides left without values.
+    fn read_batch_with_access(
+        &mut self,
+        accounts: &[&str],
+    ) -> Result<Vec<crate::macos_keychain::KeychainItemWithAccess>, String> {
+        let mut out = Vec::with_capacity(accounts.len());
+        let Some((&first_account, rest)) = accounts.split_first() else {
+            return Ok(out);
+        };
+        let first = self
+            .read_with_access(first_account)?
+            .map(|(bytes, access)| (zeroize::Zeroizing::new(bytes), access));
+        let first_absent = first.is_none();
+        out.push(first);
+        for account in rest {
+            if first_absent && crate::companion::is_overrides_record_account(account) {
+                out.push(None);
+                continue;
+            }
+            out.push(
+                self.read_with_access(account)?
+                    .map(|(bytes, access)| (zeroize::Zeroizing::new(bytes), access)),
+            );
+        }
+        Ok(out)
+    }
     /// The CLI approval an item's attributes claim, without its data.
     fn claimed_access(&mut self, account: &str) -> Result<Option<ClaimedAccess>, String>;
     /// Strictly non-interactive existence probe (never shows approval UI).
@@ -304,6 +333,17 @@ pub(crate) trait ProjectStorage {
     fn probe(&mut self, account: &str, open_accounts: &[&str]) -> ProbeOutcome;
     /// Give an existing item CLI approval and confirm it by probing.
     fn require_approval(&mut self, account: &str, open_accounts: &[&str]) -> Result<(), String>;
+
+    /// Atomically creates `account` only if it does not already exist, and
+    /// verifies the stored bytes. Returns `Ok(false)` without modifying
+    /// storage when `account` already exists.
+    fn add_new_verified(&mut self, account: &str, value: &[u8]) -> Result<bool, String> {
+        if self.read(account)?.is_some() {
+            return Ok(false);
+        }
+        self.write_verified(account, value)?;
+        Ok(true)
+    }
 
     fn write_verified(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
         self.write(account, value)?;
@@ -492,6 +532,28 @@ impl<S: ProjectStorage> ProjectStorage for ListedStorage<'_, S> {
         Ok(read)
     }
 
+    fn read_batch_with_access(
+        &mut self,
+        accounts: &[&str],
+    ) -> Result<Vec<crate::macos_keychain::KeychainItemWithAccess>, String> {
+        let reads = self.storage.read_batch_with_access(accounts)?;
+        let first_absent = reads.first().is_some_and(Option::is_none);
+        for (idx, (account, read)) in accounts.iter().zip(&reads).enumerate() {
+            if idx > 0
+                && first_absent
+                && read.is_none()
+                && crate::companion::is_overrides_record_account(account)
+            {
+                continue;
+            }
+            self.claims.insert(
+                (*account).to_owned(),
+                read.as_ref().map(|(_, claim)| *claim),
+            );
+        }
+        Ok(reads)
+    }
+
     fn claimed_access(&mut self, account: &str) -> Result<Option<ClaimedAccess>, String> {
         if let Some(claim) = self.claims.get(account) {
             return Ok(*claim);
@@ -533,6 +595,18 @@ impl<S: ProjectStorage> ProjectStorage for ListedStorage<'_, S> {
         let approved = self.storage.require_approval(account, open_accounts);
         self.wrote(account, &approved);
         approved
+    }
+
+    fn add_new_verified(&mut self, account: &str, value: &[u8]) -> Result<bool, String> {
+        let added = self.storage.add_new_verified(account, value);
+        if !matches!(added, Ok(false)) {
+            let write_outcome = match &added {
+                Ok(_) => Ok(()),
+                Err(error) => Err(error.clone()),
+            };
+            self.wrote(account, &write_outcome);
+        }
+        added
     }
 
     fn write_verified(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
@@ -623,6 +697,11 @@ impl ProjectStorage for KeychainProjectStorage {
         crate::macos_keychain::write_bytes(&service(), account, value)
     }
 
+    fn add_new_verified(&mut self, account: &str, value: &[u8]) -> Result<bool, String> {
+        crate::macos_keychain::add_new_bytes(&service(), account, value)
+            .map(|outcome| outcome == crate::macos_keychain::AddNewOutcome::Added)
+    }
+
     fn write_verified(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
         crate::macos_keychain::write_bytes(&service(), account, value)
     }
@@ -696,6 +775,13 @@ impl ProjectStorage for KeychainProjectStorage {
         crate::macos_keychain::read_bytes_with_access(&service(), account)
     }
 
+    fn read_batch_with_access(
+        &mut self,
+        accounts: &[&str],
+    ) -> Result<Vec<crate::macos_keychain::KeychainItemWithAccess>, String> {
+        crate::macos_keychain::read_bytes_batch_with_access(&service(), accounts)
+    }
+
     fn claimed_access(&mut self, account: &str) -> Result<Option<ClaimedAccess>, String> {
         crate::macos_keychain::claimed_access(&service(), account)
     }
@@ -722,6 +808,7 @@ fn apply_project_transaction_after_recovery(
     storage: &mut impl ProjectStorage,
     mutations: Vec<ProjectStorageMutation>,
 ) -> Result<(), String> {
+    crate::storage_transaction::ensure_vault_lock_healthy()?;
     if mutations.is_empty() {
         return Ok(());
     }
@@ -782,6 +869,12 @@ fn apply_project_transaction_after_recovery(
             }
         }
     }
+    let stage_accounts: Vec<String> = operations
+        .iter()
+        .filter_map(|op| op.staged_account.clone())
+        .collect();
+    let _stage_guard = crate::broker::enter_allowed_stage_accounts(stage_accounts);
+
     let companion_changes: Vec<(&str, Option<&[u8]>)> = mutations
         .iter()
         .filter(|mutation| crate::companion::account::is_in_companion_namespace(mutation.account()))
@@ -797,9 +890,19 @@ fn apply_project_transaction_after_recovery(
         state: TransactionState::Preparing,
         operations,
     };
+    // Keep `.vault-keychain.lock` pinned for the entire lifetime of the open
+    // journal so no other process can observe, discard, or roll forward an
+    // in-progress transaction.
+    let _journal_pin = crate::storage_transaction::enter_vault_lock_pin();
     let mut commit_was_verified = false;
+    let mut foreign_journal_present = false;
     let result = (|| {
-        write_journal(storage, &journal, false)?;
+        if !write_new_journal(storage, &journal)? {
+            foreign_journal_present = true;
+            return Err(
+                "another vault transaction journal is present; refusing to overwrite it".to_owned(),
+            );
+        }
         let mut values_access = HashMap::new();
         let mut staged_accesses = Vec::with_capacity(journal.operations.len());
         for (mutation, operation) in mutations.iter().zip(&journal.operations) {
@@ -829,6 +932,9 @@ fn apply_project_transaction_after_recovery(
     })();
 
     if let Err(error) = result {
+        if foreign_journal_present {
+            return Err(error);
+        }
         return match recover_project_transaction(storage) {
             Ok(TransactionRecovery::RolledForwardCommitted) => Ok(()),
             Ok(TransactionRecovery::None)
@@ -1001,9 +1107,11 @@ fn check_companion_invariants(
 fn recover_project_transaction(
     storage: &mut impl ProjectStorage,
 ) -> Result<TransactionRecovery, String> {
+    crate::storage_transaction::ensure_vault_lock_healthy()?;
     let Some(encoded) = storage.read(TRANSACTION_MARKER_ACCOUNT)? else {
         return Ok(TransactionRecovery::None);
     };
+    let _journal_pin = crate::storage_transaction::enter_vault_lock_pin();
     if encoded.len() > MAX_TRANSACTION_MARKER_BYTES {
         return Err("vault transaction marker exceeds its size limit".to_owned());
     }
@@ -1038,6 +1146,18 @@ fn recover_project_transaction(
             Ok(TransactionRecovery::RolledForwardCommitted)
         }
     }
+}
+
+fn write_new_journal(
+    storage: &mut impl ProjectStorage,
+    journal: &TransactionJournal,
+) -> Result<bool, String> {
+    let encoded = serde_json::to_vec(journal)
+        .map_err(|error| format!("failed to serialize vault transaction marker: {error}"))?;
+    if encoded.len() > MAX_TRANSACTION_MARKER_BYTES {
+        return Err("vault transaction marker exceeds its size limit".to_owned());
+    }
+    storage.add_new_verified(TRANSACTION_MARKER_ACCOUNT, &encoded)
 }
 
 fn write_journal(
@@ -1101,6 +1221,18 @@ fn discard_preparing_project_transaction(
     storage: &mut impl ProjectStorage,
     journal: &TransactionJournal,
 ) -> Result<(), String> {
+    // Verify the journal still belongs to this transaction_id before deleting
+    // its stages or marker.
+    if let Some(encoded) = storage.read(TRANSACTION_MARKER_ACCOUNT)? {
+        let stored: TransactionJournal = serde_json::from_slice(&encoded)
+            .map_err(|error| format!("vault transaction marker changed unexpectedly: {error}"))?;
+        if stored.transaction_id != journal.transaction_id {
+            return Err(
+                "vault transaction marker transaction_id changed unexpectedly; refusing to delete another transaction's journal"
+                    .to_owned(),
+            );
+        }
+    }
     delete_stages(storage, journal)?;
     delete_verified(storage, TRANSACTION_MARKER_ACCOUNT)
 }
@@ -1143,7 +1275,9 @@ fn roll_forward_prepared_project_transaction(
             _ => return Err("vault transaction mutation changed after preparation".to_owned()),
         }
     }
-    finish_project_transaction(storage, journal)
+    // Atomic add + `_journal_pin` guarantee this transaction owns the marker
+    // throughout roll-forward; recovery still verifies `transaction_id`.
+    finish_project_transaction_checked(storage, journal, false)
 }
 
 /// Replay a `committed` journal. When it changes companion records, the
@@ -1293,7 +1427,25 @@ fn finish_project_transaction(
     storage: &mut impl ProjectStorage,
     journal: &TransactionJournal,
 ) -> Result<(), String> {
+    finish_project_transaction_checked(storage, journal, true)
+}
+
+fn finish_project_transaction_checked(
+    storage: &mut impl ProjectStorage,
+    journal: &TransactionJournal,
+    verify_marker_owner: bool,
+) -> Result<(), String> {
     delete_stages(storage, journal)?;
+    if verify_marker_owner && let Some(encoded) = storage.read(TRANSACTION_MARKER_ACCOUNT)? {
+        let stored: TransactionJournal = serde_json::from_slice(&encoded)
+            .map_err(|error| format!("vault transaction marker changed unexpectedly: {error}"))?;
+        if stored.transaction_id != journal.transaction_id {
+            return Err(
+                "vault transaction marker transaction_id changed unexpectedly; refusing to delete another transaction's journal"
+                    .to_owned(),
+            );
+        }
+    }
     delete_verified(storage, TRANSACTION_MARKER_ACCOUNT)
 }
 
@@ -1819,15 +1971,32 @@ pub(crate) fn try_read_all_environments_excluding_overrides_unlocked(
     ),
     String,
 > {
+    try_read_all_environments_excluding_overrides_from(&mut KeychainProjectStorage, vault_id)
+}
+
+fn try_read_all_environments_excluding_overrides_from(
+    storage: &mut impl ProjectStorage,
+    vault_id: &str,
+) -> Result<
+    (
+        Option<EnvironmentMap>,
+        crate::EffectiveProtection,
+        crate::EffectiveBrokered,
+    ),
+    String,
+> {
     let (json, protection, brokered) =
-        companion_gate::read_values_excluding_overrides_with_protection(
-            &mut KeychainProjectStorage,
-            vault_id,
-        )?;
+        companion_gate::read_values_excluding_overrides_with_protection(storage, vault_id)?;
+    let projected =
+        crate::broker::with_current_operation_scope(|s| s.last_values_projected).unwrap_or(false);
     let environments = json
         .map(|json| {
-            crate::selected_environment::parse_all(&json)
-                .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))
+            if projected {
+                crate::selected_environment::parse_all_exact(&json)
+            } else {
+                crate::selected_environment::parse_all(&json)
+            }
+            .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))
         })
         .transpose()?;
     crate::history::scope::observe_read(vault_id, environments.as_ref());
@@ -1982,21 +2151,47 @@ fn read_environments_with_digest(
 /// The values a one-environment change starts from: the Keychain's, or,
 /// when it holds none, the file store's. History's "before" is whichever
 /// the change read.
+///
+/// Re-reads once under a pinned lock if `.vault-keychain.lock` was temporarily
+/// released during approval, refuses projected partial views fail-closed, and
+/// returns the [`VaultLockPinGuard`] so callers keep the lock held through
+/// commit.
 fn read_mutation_base(
     storage: &mut impl ProjectStorage,
     directory: &crate::storage_transaction::VaultStorageDirectory,
     vault_id: &str,
-) -> Result<EnvironmentMap, String> {
-    match read_environments_with_digest(storage, vault_id)?.0 {
+) -> Result<
+    (
+        EnvironmentMap,
+        crate::storage_transaction::VaultLockPinGuard,
+    ),
+    String,
+> {
+    let gen_before = crate::storage_transaction::vault_lock_release_generation();
+    let mut read = read_environments_with_digest(storage, vault_id)?;
+    let pin = crate::storage_transaction::enter_vault_lock_pin();
+    if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+        recover_project_transaction(storage)?;
+        read = read_environments_with_digest(storage, vault_id)?;
+    }
+    let (projected, _) = crate::broker::take_current_scope_values_projection();
+    if projected {
+        return Err(crate::broker::format_env_broker_error(
+            &crate::broker::BrokerError::new(
+                crate::broker::BrokerErrorCode::ScopeDenied,
+                "refusing to read-modify-write from a projected partial environment view; approve all environment classes in LPM Vault",
+            ),
+        ));
+    }
+    let environments = match read.0 {
         Some(environments) => {
             crate::history::scope::observe_read(vault_id, Some(&environments));
-            Ok(environments)
+            environments
         }
-        None => Ok(
-            crate::fallback::read_all_environments_unlocked(directory, vault_id)?
-                .unwrap_or_default(),
-        ),
-    }
+        None => crate::fallback::read_all_environments_unlocked(directory, vault_id)?
+            .unwrap_or_default(),
+    };
+    Ok((environments, pin))
 }
 
 pub(crate) fn vault_payload_digest_unlocked(vault_id: &str) -> Result<Option<[u8; 32]>, String> {
@@ -2078,6 +2273,7 @@ fn write_all_environments_following_with_storage(
     edits: &[crate::companion::overrides::change::Edit],
 ) -> Result<(), String> {
     validate_vault_id(vault_id)?;
+    let gen_before = crate::storage_transaction::vault_lock_release_generation();
     let mut listed = ListedStorage::new(storage);
     let mut following = overrides::plan_listed(
         &mut listed,
@@ -2085,6 +2281,17 @@ fn write_all_environments_following_with_storage(
         edits,
         crate::overrides::Expect::Nothing,
     )?;
+    let _pin = crate::storage_transaction::enter_vault_lock_pin();
+    if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+        recover_project_transaction(storage)?;
+        listed = ListedStorage::new(storage);
+        following = overrides::plan_listed(
+            &mut listed,
+            vault_id,
+            edits,
+            crate::overrides::Expect::Nothing,
+        )?;
+    }
     let mutations: Vec<ProjectStorageMutation> = std::mem::take(&mut following.mutations)
         .into_iter()
         .map(companion_gate::storage_mutation)
@@ -2119,7 +2326,7 @@ pub(crate) fn mutate_vault_env<T>(
     crate::storage_transaction::with_vault_transaction(|directory| {
         recover_project_transaction(&mut KeychainProjectStorage)?;
         let recording = crate::history::scope::begin(vault_id, source);
-        let mut environments =
+        let (mut environments, _pin) =
             read_mutation_base(&mut KeychainProjectStorage, directory, vault_id)?;
         let result = operation(environments.entry(env.to_owned()).or_default());
         write_all_environments_with_storage_after_recovery(
@@ -2147,7 +2354,7 @@ pub(crate) fn mutate_existing_vault_env<T>(
     crate::storage_transaction::with_vault_transaction(|directory| {
         recover_project_transaction(&mut KeychainProjectStorage)?;
         let recording = crate::history::scope::begin(vault_id, source);
-        let mut environments =
+        let (mut environments, _pin) =
             read_mutation_base(&mut KeychainProjectStorage, directory, vault_id)?;
         let Some(secrets) = environments.get_mut(env) else {
             return Ok(None);
@@ -2215,6 +2422,7 @@ fn write_all_environments_with_storage_after_recovery(
         following,
     )?;
     crate::history::scope::committed(recording, environments);
+    crate::broker::notify_project_changed_if_protected_in_scope(vault_id);
     Ok(())
 }
 
@@ -2555,6 +2763,9 @@ fn read_for_run_from(
     let protection = read.effective_protection(vault_id);
     let brokered = read.brokered().clone();
     let has_brokered_credentials = brokered.is_present();
+    let values_blob_projected = read.values_blob_projected;
+    let values_projected = read.values_projected;
+    let cross_class_tainted_keys = read.cross_class_tainted_keys.clone();
     let other_env_overrides = if protection.is_protected() && read.values.is_some() {
         let mut all = read.all_overrides(vault_id)?;
         all.remove(env);
@@ -2573,6 +2784,8 @@ fn read_for_run_from(
             has_brokered_credentials,
             other_env_values: EnvironmentMap::new(),
             other_env_overrides,
+            values_projected,
+            cross_class_tainted_keys,
         });
     };
     let (values, values_environment, other_env_values) =
@@ -2583,6 +2796,21 @@ fn read_for_run_from(
             protection.is_protected(),
         )
         .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
+    if values_blob_projected
+        && default_fallback
+        && env != lpm_env::DEFAULT_ENVIRONMENT
+        && values_environment == lpm_env::DEFAULT_ENVIRONMENT
+        && values.is_none()
+    {
+        return Err(crate::broker::format_env_broker_error(
+            &crate::broker::BrokerError::new(
+                crate::broker::BrokerErrorCode::ScopeDenied,
+                format!(
+                    "environment `{env}` has no values of its own and `default` is absent from this partial approval view; approve all environment classes in LPM Vault or add values for `{env}`"
+                ),
+            ),
+        ));
+    }
     Ok(crate::StoredRunEnvironment {
         values,
         values_environment,
@@ -2593,6 +2821,8 @@ fn read_for_run_from(
         has_brokered_credentials,
         other_env_values,
         other_env_overrides,
+        values_projected,
+        cross_class_tainted_keys,
     })
 }
 
@@ -2617,11 +2847,18 @@ fn read_all_for_run_from(
     let protection = read.effective_protection(vault_id);
     let brokered = read.brokered().clone();
     let has_brokered_credentials = brokered.is_present();
+    let values_blob_projected = read.values_blob_projected;
+    let values_projected = read.values_projected;
+    let cross_class_tainted_keys = read.cross_class_tainted_keys.clone();
     let values = read
         .into_values_text()?
         .map(|json| {
-            crate::selected_environment::parse_all(&json)
-                .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))
+            if values_blob_projected {
+                crate::selected_environment::parse_all_exact(&json)
+            } else {
+                crate::selected_environment::parse_all(&json)
+            }
+            .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))
         })
         .transpose()?;
     Ok(crate::StoredRunEnvironments {
@@ -2631,6 +2868,8 @@ fn read_all_for_run_from(
         protection,
         brokered,
         has_brokered_credentials,
+        values_projected,
+        cross_class_tainted_keys,
     })
 }
 
@@ -3650,6 +3889,14 @@ mod tests {
                 return Err("injected final-marker deletion verification failure".to_owned());
             }
             Ok(self.values.get_bytes(account).map(<[u8]>::to_vec))
+        }
+
+        fn add_new_verified(&mut self, account: &str, value: &[u8]) -> Result<bool, String> {
+            if self.values.contains_key(account) {
+                return Ok(false);
+            }
+            self.write_verified(account, value)?;
+            Ok(true)
         }
 
         fn write_verified(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
@@ -4675,5 +4922,926 @@ mod tests {
                 .expect_err("committed vault-only journal must wait for LPM Vault");
             assert_eq!(err, "Open LPM Vault to finish an interrupted change");
         }
+    }
+
+    #[test]
+    fn finish_project_transaction_refuses_deleting_journal_with_mismatched_transaction_id() {
+        let mut storage = MemoryProjectStorage::default();
+        let make_journal = |tx_id: &str| TransactionJournal {
+            schema_version: TRANSACTION_SCHEMA_VERSION,
+            transaction_id: tx_id.to_owned(),
+            state: TransactionState::Committed,
+            operations: vec![TransactionJournalOperation {
+                action: "delete".to_owned(),
+                target_account: "proj-a".to_owned(),
+                staged_account: None,
+                operation_sha256: transaction_operation_sha256("delete", "proj-a", None),
+            }],
+        };
+        let j1 = make_journal("11111111-1111-4111-8111-111111111111");
+        let j2 = make_journal("22222222-2222-4222-8222-222222222222");
+        // Simulate another transaction's journal currently stored on disk.
+        write_journal(&mut storage, &j2, false).expect("write j2");
+
+        let err = finish_project_transaction(&mut storage, &j1)
+            .expect_err("must refuse deleting another transaction's journal");
+        assert!(err.contains("transaction_id changed"), "got: {err}");
+        assert!(
+            storage
+                .read(TRANSACTION_MARKER_ACCOUNT)
+                .expect("read")
+                .is_some(),
+            "j2's journal must remain intact"
+        );
+
+        let j1_preparing = TransactionJournal {
+            state: TransactionState::Preparing,
+            ..j1
+        };
+        let err_prep = discard_preparing_project_transaction(&mut storage, &j1_preparing)
+            .expect_err("discard_preparing must refuse deleting another transaction's journal");
+        assert!(
+            err_prep.contains("transaction_id changed"),
+            "got: {err_prep}"
+        );
+        assert!(
+            storage
+                .read(TRANSACTION_MARKER_ACCOUNT)
+                .expect("read")
+                .is_some(),
+            "j2's journal must remain intact after preparing discard refusal"
+        );
+    }
+
+    #[test]
+    fn read_mutation_base_refuses_projected_view_and_rereads_under_pin_after_lock_release() {
+        struct LockReleaseAndProjectionStorage {
+            reads: usize,
+            mark_projected: bool,
+            release_lock_on_first_read: bool,
+        }
+
+        impl ProjectStorage for LockReleaseAndProjectionStorage {
+            fn read(&mut self, _account: &str) -> Result<Option<Vec<u8>>, String> {
+                Ok(None)
+            }
+
+            fn read_with_access(
+                &mut self,
+                account: &str,
+            ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String> {
+                if account != "proj-rmw" {
+                    return Ok(None);
+                }
+                self.reads += 1;
+                if self.release_lock_on_first_read && self.reads == 1 {
+                    crate::storage_transaction::with_vault_lock_released(|| ())?;
+                    return Ok(Some((
+                        br#"{"environments":{"default":{"A":"stale"}}}"#.to_vec(),
+                        ClaimedAccess::Automatic,
+                    )));
+                }
+                if self.mark_projected {
+                    crate::broker::note_current_scope_values_projection(true, Vec::new());
+                }
+                Ok(Some((
+                    br#"{"environments":{"default":{"A":"fresh","CONCURRENT":"kept"}}}"#.to_vec(),
+                    ClaimedAccess::Automatic,
+                )))
+            }
+
+            fn write(&mut self, _account: &str, _value: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn accounts_with_access(&mut self) -> Result<Vec<(String, ClaimedAccess)>, String> {
+                Ok(Vec::new())
+            }
+            fn claimed_access(&mut self, _account: &str) -> Result<Option<ClaimedAccess>, String> {
+                Ok(None)
+            }
+            fn probe(&mut self, _account: &str, _open_accounts: &[&str]) -> ProbeOutcome {
+                ProbeOutcome::Absent
+            }
+            fn require_approval(
+                &mut self,
+                _account: &str,
+                _open_accounts: &[&str],
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        crate::fallback::tests::with_temp_vault_home(|_home| {
+            crate::storage_transaction::with_vault_transaction(|directory| {
+                // 1. Projected read is refused fail-closed before any write.
+                crate::broker::with_operation_scope(
+                    "proj-rmw",
+                    crate::broker::EnvironmentScope::AllProjectEnvironments,
+                    || {
+                        let mut storage = LockReleaseAndProjectionStorage {
+                            reads: 0,
+                            mark_projected: true,
+                            release_lock_on_first_read: false,
+                        };
+                        let err = read_mutation_base(&mut storage, directory, "proj-rmw")
+                            .expect_err("projected base must be refused");
+                        let parsed = crate::broker::parse_env_broker_error(&err)
+                            .expect("structured broker refusal");
+                        assert_eq!(parsed.code, lpm_common::ENV_BROKER_SCOPE_DENIED);
+                    },
+                );
+
+                // 2. Lock release during read triggers one pinned re-read and keeps
+                //    the lock pinned while the returned guard is alive.
+                crate::broker::with_operation_scope(
+                    "proj-rmw",
+                    crate::broker::EnvironmentScope::AllProjectEnvironments,
+                    || {
+                        let mut storage = LockReleaseAndProjectionStorage {
+                            reads: 0,
+                            mark_projected: false,
+                            release_lock_on_first_read: true,
+                        };
+                        let (envs, _pin) = read_mutation_base(&mut storage, directory, "proj-rmw")
+                            .expect("fresh base after lock release");
+                        assert_eq!(storage.reads, 2, "must re-read once after lock release");
+                        assert_eq!(
+                            envs.get("default").and_then(|m| m.get("CONCURRENT")).map(String::as_str),
+                            Some("kept")
+                        );
+                        let gen_pinned = crate::storage_transaction::vault_lock_release_generation();
+                        crate::storage_transaction::with_vault_lock_released(|| ())
+                            .expect("pinned release is a no-op");
+                        assert_eq!(
+                            crate::storage_transaction::vault_lock_release_generation(),
+                            gen_pinned,
+                            "returned VaultLockPinGuard must keep `.vault-keychain.lock` pinned through commit"
+                        );
+                    },
+                );
+                Ok(())
+            })
+            .expect("vault transaction");
+        });
+    }
+
+    #[test]
+    fn read_mutation_base_recovers_foreign_committed_journal_after_lock_release_and_apply_refuses_overwrite()
+     {
+        struct ForeignJournalStorage {
+            inner: MemoryProjectStorage,
+            reads: usize,
+            foreign_journal: Option<(TransactionJournal, String, Vec<u8>)>,
+        }
+
+        impl ProjectStorage for ForeignJournalStorage {
+            fn read(&mut self, account: &str) -> Result<Option<Vec<u8>>, String> {
+                self.inner.read(account)
+            }
+
+            fn read_with_access(
+                &mut self,
+                account: &str,
+            ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String> {
+                if account == "proj-j" {
+                    self.reads += 1;
+                    if self.reads == 1 {
+                        crate::storage_transaction::with_vault_lock_released(|| ())?;
+                        if let Some((journal, stage_acct, stage_bytes)) =
+                            self.foreign_journal.take()
+                        {
+                            self.inner.write_verified(&stage_acct, &stage_bytes)?;
+                            write_journal(&mut self.inner, &journal, false)?;
+                        }
+                    }
+                }
+                self.inner.read_with_access(account)
+            }
+
+            fn write(&mut self, account: &str, value: &[u8]) -> Result<(), String> {
+                self.inner.write(account, value)
+            }
+            fn delete(&mut self, account: &str) -> Result<bool, String> {
+                self.inner.delete(account)
+            }
+            fn accounts_with_access(&mut self) -> Result<Vec<(String, ClaimedAccess)>, String> {
+                self.inner.accounts_with_access()
+            }
+            fn claimed_access(&mut self, account: &str) -> Result<Option<ClaimedAccess>, String> {
+                self.inner.claimed_access(account)
+            }
+            fn probe(&mut self, account: &str, open_accounts: &[&str]) -> ProbeOutcome {
+                self.inner.probe(account, open_accounts)
+            }
+            fn require_approval(
+                &mut self,
+                account: &str,
+                open_accounts: &[&str],
+            ) -> Result<(), String> {
+                self.inner.require_approval(account, open_accounts)
+            }
+        }
+
+        crate::fallback::tests::with_temp_vault_home(|_home| {
+            crate::storage_transaction::with_vault_transaction(|directory| {
+                let mut inner = MemoryProjectStorage::default();
+                inner
+                    .write_verified("proj-j", br#"{"environments":{"default":{"A":"before"}}}"#)
+                    .unwrap();
+                let updated_bytes =
+                    br#"{"environments":{"default":{"A":"before","FROM_B":"rolled_forward"}}}"#
+                        .to_vec();
+                let tx_id = "33333333-3333-4333-8333-333333333333";
+                let stage_acct = format!("{TRANSACTION_STAGE_PREFIX}{tx_id}:0");
+                let make_foreign = || TransactionJournal {
+                    schema_version: TRANSACTION_SCHEMA_VERSION,
+                    transaction_id: tx_id.to_owned(),
+                    state: TransactionState::Committed,
+                    operations: vec![TransactionJournalOperation {
+                        action: "write".to_owned(),
+                        target_account: "proj-j".to_owned(),
+                        staged_account: Some(stage_acct.clone()),
+                        operation_sha256: transaction_operation_sha256(
+                            "write",
+                            "proj-j",
+                            Some(&updated_bytes),
+                        ),
+                    }],
+                };
+                let mut storage = ForeignJournalStorage {
+                    inner,
+                    reads: 0,
+                    foreign_journal: Some((
+                        make_foreign(),
+                        stage_acct.clone(),
+                        updated_bytes.clone(),
+                    )),
+                };
+                crate::broker::with_operation_scope(
+                    "proj-j",
+                    crate::broker::EnvironmentScope::AllProjectEnvironments,
+                    || {
+                        let (envs, _pin) = read_mutation_base(&mut storage, directory, "proj-j")
+                            .expect("foreign committed journal must roll forward before re-read");
+                        assert_eq!(
+                            envs.get("default")
+                                .and_then(|m| m.get("FROM_B"))
+                                .map(String::as_str),
+                            Some("rolled_forward"),
+                            "re-read must observe rolled-forward foreign transaction"
+                        );
+                        assert!(
+                            storage
+                                .inner
+                                .read(TRANSACTION_MARKER_ACCOUNT)
+                                .unwrap()
+                                .is_none(),
+                            "foreign journal must be cleaned up after roll-forward"
+                        );
+                    },
+                );
+
+                // Backstop: apply_project_transaction_after_recovery refuses overwriting
+                // any existing journal and leaves it byte-identical.
+                let foreign = make_foreign();
+                let foreign_bytes = serde_json::to_vec(&foreign).unwrap();
+                write_journal(&mut storage.inner, &foreign, false).unwrap();
+                let err = apply_project_transaction_after_recovery(
+                    &mut storage.inner,
+                    vec![ProjectStorageMutation::Write {
+                        account: "proj-j".to_owned(),
+                        value: zeroize::Zeroizing::new(br#"{"environments":{}}"#.to_vec()),
+                    }],
+                )
+                .expect_err("must refuse overwriting an existing journal");
+                assert!(err.contains("refusing to overwrite"), "got: {err}");
+                assert_eq!(
+                    storage
+                        .inner
+                        .read(TRANSACTION_MARKER_ACCOUNT)
+                        .unwrap()
+                        .as_deref(),
+                    Some(foreign_bytes.as_slice()),
+                    "refused transaction must leave the foreign journal byte-identical and unrecovered"
+                );
+                Ok(())
+            })
+            .expect("vault transaction");
+        });
+    }
+
+    #[test]
+    fn read_for_run_surfaces_overrides_only_projection() {
+        struct OverridesOnlyProjectedStorage;
+        impl ProjectStorage for OverridesOnlyProjectedStorage {
+            fn read(&mut self, _account: &str) -> Result<Option<Vec<u8>>, String> {
+                Ok(None)
+            }
+            fn read_with_access(
+                &mut self,
+                account: &str,
+            ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String> {
+                if account == "proj-ov-only" {
+                    crate::broker::note_current_scope_values_projection(false, Vec::new());
+                    Ok(Some((
+                        br#"{"environments":{"default":{"A":"1"}}}"#.to_vec(),
+                        ClaimedAccess::Automatic,
+                    )))
+                } else if account
+                    == lpm_env_companion::account::record_account("overrides", "proj-ov-only", None)
+                {
+                    crate::broker::note_current_scope_overrides_projection(true, Vec::new());
+                    Ok(Some((
+                        br#"{"schemaVersion":2,"vaultId":"proj-ov-only","environments":{"default":{"set":{},"unset":[]}}}"#.to_vec(),
+                        ClaimedAccess::Automatic,
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn write(&mut self, _account: &str, _value: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn accounts_with_access(&mut self) -> Result<Vec<(String, ClaimedAccess)>, String> {
+                Ok(Vec::new())
+            }
+            fn claimed_access(&mut self, _account: &str) -> Result<Option<ClaimedAccess>, String> {
+                Ok(None)
+            }
+            fn probe(&mut self, _account: &str, _open_accounts: &[&str]) -> ProbeOutcome {
+                ProbeOutcome::Absent
+            }
+            fn require_approval(
+                &mut self,
+                _account: &str,
+                _open_accounts: &[&str],
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let _lock = crate::companion::LockScope::enter();
+        crate::broker::with_operation_scope(
+            "proj-ov-only",
+            crate::broker::EnvironmentScope::single("default"),
+            || {
+                let mut storage = OverridesOnlyProjectedStorage;
+                let run_read = companion_gate::read_for_run(&mut storage, "proj-ov-only")
+                    .expect("read_for_run");
+                assert!(
+                    run_read.values_projected,
+                    "overrides-only projection must surface via values_projected"
+                );
+            },
+        );
+    }
+
+    struct BrokerBackedTestStorage {
+        local_open_items: HashMap<String, Vec<u8>>,
+        vault_id: String,
+    }
+
+    impl ProjectStorage for BrokerBackedTestStorage {
+        fn read(&mut self, account: &str) -> Result<Option<Vec<u8>>, String> {
+            if let Some(bytes) = self.local_open_items.get(account) {
+                return Ok(Some(bytes.clone()));
+            }
+            let env_scope = crate::broker::with_current_operation_scope(|s| s.environments.clone())
+                .unwrap_or(crate::broker::EnvironmentScope::AllProjectEnvironments);
+            match crate::broker::try_forward_typed_op(
+                crate::broker::TypedKeychainOp::ReadData {
+                    account: account.to_owned(),
+                    include_access: false,
+                    environments: env_scope,
+                },
+                crate::broker::RequestMode::Normal,
+                |res| match res {
+                    crate::broker::TypedKeychainResult::Data { data, .. } => {
+                        Ok(data.map(|mut b| std::mem::take(&mut *b)))
+                    }
+                    _ => Err(crate::broker::BrokerError::default_for(
+                        crate::broker::BrokerErrorCode::HelperIncompatible,
+                    )),
+                },
+            ) {
+                crate::broker::ForwardOutcome::Served(val) => Ok(val),
+                crate::broker::ForwardOutcome::TerminalError(err) => {
+                    Err(crate::broker::format_env_broker_error(&err))
+                }
+                other => Err(format!("unexpected forward outcome: {other:?}")),
+            }
+        }
+
+        fn write(&mut self, _account: &str, _value: &[u8]) -> Result<(), String> {
+            unimplemented!("read-only test storage")
+        }
+
+        fn delete(&mut self, _account: &str) -> Result<bool, String> {
+            unimplemented!("read-only test storage")
+        }
+
+        fn accounts_with_access(&mut self) -> Result<Vec<(String, ClaimedAccess)>, String> {
+            Ok(Vec::new())
+        }
+
+        fn read_with_access(
+            &mut self,
+            account: &str,
+        ) -> Result<Option<(Vec<u8>, ClaimedAccess)>, String> {
+            Ok(self
+                .read_batch_with_access(&[account])?
+                .pop()
+                .flatten()
+                .map(|(mut bytes, access)| (std::mem::take(&mut *bytes), access)))
+        }
+
+        fn read_batch_with_access(
+            &mut self,
+            accounts: &[&str],
+        ) -> Result<Vec<crate::macos_keychain::KeychainItemWithAccess>, String> {
+            let env_scope = crate::broker::with_current_operation_scope(|s| s.environments.clone())
+                .unwrap_or(crate::broker::EnvironmentScope::AllProjectEnvironments);
+            let ops: Vec<crate::broker::TypedKeychainOp> = accounts
+                .iter()
+                .map(|acct| crate::broker::TypedKeychainOp::ReadData {
+                    account: (*acct).to_owned(),
+                    include_access: true,
+                    environments: env_scope.clone(),
+                })
+                .collect();
+            match crate::broker::try_forward_typed_batch(ops, crate::broker::RequestMode::Normal) {
+                crate::broker::ForwardOutcome::Served(results) => {
+                    let mut out = Vec::with_capacity(results.len());
+                    for (acct, res) in accounts.iter().zip(results) {
+                        let crate::broker::TypedKeychainResult::Data {
+                            data,
+                            access,
+                            projected,
+                            cross_class_tainted_keys,
+                        } = res
+                        else {
+                            return Err("expected Data result".to_owned());
+                        };
+                        if *acct == self.vault_id {
+                            crate::broker::note_current_scope_values_projection(
+                                projected,
+                                cross_class_tainted_keys,
+                            );
+                        }
+                        out.push(data.map(|b| {
+                            (
+                                b,
+                                match access {
+                                    Some(crate::broker::KeychainAccessClass::Automatic) => {
+                                        ClaimedAccess::Automatic
+                                    }
+                                    Some(crate::broker::KeychainAccessClass::RequireApproval) => {
+                                        ClaimedAccess::RequireApproval
+                                    }
+                                    _ => ClaimedAccess::Contradictory,
+                                },
+                            )
+                        }));
+                    }
+                    Ok(out)
+                }
+                crate::broker::ForwardOutcome::TerminalError(err) => {
+                    Err(crate::broker::format_env_broker_error(&err))
+                }
+                other => Err(format!("unexpected batch outcome: {other:?}")),
+            }
+        }
+
+        fn claimed_access(&mut self, _account: &str) -> Result<Option<ClaimedAccess>, String> {
+            Ok(None)
+        }
+
+        fn probe(&mut self, _account: &str, _open_accounts: &[&str]) -> ProbeOutcome {
+            ProbeOutcome::Automatic
+        }
+
+        fn require_approval(
+            &mut self,
+            _account: &str,
+            _open_accounts: &[&str],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_for_run_batches_approval_on_items_in_one_round_trip_and_routes_locked_screen_end_to_end()
+     {
+        use lpm_broker_client::ACCEPTANCE_BROKER_SOCKET_ENV;
+        use lpm_broker_client::fake_agent::{FakeAgentState, FakeBrokerAgent};
+        use lpm_env_companion::account::{marker_account, record_account};
+        use lpm_env_companion::marker::{Marker, ProjectState};
+        use lpm_env_companion::protection::{
+            BROKERED_KIND, BrokeredMirror, PROTECTION_FEATURE, PROTECTION_KIND, ProtectionRecord,
+            protected_feature_entry,
+        };
+
+        crate::fallback::tests::with_temp_vault_home(|home| {
+            let vault_id = "proj-batch-test";
+            let mut marker = Marker::empty(vault_id, ProjectState::Active);
+            marker
+                .features
+                .insert(PROTECTION_FEATURE.to_owned(), protected_feature_entry());
+            let marker_bytes = marker.encode().expect("encode marker");
+            let mut prot = ProtectionRecord::empty(vault_id);
+            prot.public.insert(
+                "default".to_owned(),
+                std::collections::BTreeSet::from(["DEV_PUBLIC_MIRROR".to_owned()]),
+            );
+            let prot_bytes = prot.encode().expect("encode protection");
+            let brokered_bytes = BrokeredMirror::default().encode().expect("encode brokered");
+            let values_bytes = br#"{"environments":{"default":{"DEV_KEY":"dev_val_1","DEV_PUBLIC_MIRROR":"prod_secret_xyz999"},"production":{"PROD_KEY":"prod_secret_xyz999"}}}"#.to_vec();
+
+            // Part A: Approval-On unlocked — marker is local open item, all
+            // protected items (values, overrides, protection, brokered) are
+            // fetched in ONE single broker batch (`batch_count == 1`).
+            let sock_a = home.join("batch-a.sock");
+            let mut state_a = FakeAgentState::default();
+            state_a.insert_item(
+                vault_id,
+                values_bytes.clone(),
+                crate::broker::KeychainAccessClass::RequireApproval,
+            );
+            state_a.insert_item(
+                record_account(PROTECTION_KIND, vault_id, None),
+                prot_bytes.clone(),
+                crate::broker::KeychainAccessClass::RequireApproval,
+            );
+            state_a.insert_item(
+                record_account(BROKERED_KIND, vault_id, None),
+                brokered_bytes.clone(),
+                crate::broker::KeychainAccessClass::RequireApproval,
+            );
+            state_a.approved_classes.insert(
+                vault_id.to_owned(),
+                std::collections::BTreeSet::from([crate::broker::EnvironmentClass::Development]),
+            );
+            let agent_a = FakeBrokerAgent::start(sock_a.clone(), state_a).unwrap();
+            let prev = std::env::var_os(ACCEPTANCE_BROKER_SOCKET_ENV);
+            unsafe { std::env::set_var(ACCEPTANCE_BROKER_SOCKET_ENV, sock_a.as_os_str()) };
+            crate::broker::reset_broker_client_for_tests();
+
+            let mut storage_a = BrokerBackedTestStorage {
+                local_open_items: HashMap::from([(marker_account(vault_id), marker_bytes.clone())]),
+                vault_id: vault_id.to_owned(),
+            };
+            let run_a = crate::broker::with_operation_scope(
+                vault_id,
+                crate::broker::EnvironmentScope::single("default"),
+                || read_for_run_from(&mut storage_a, vault_id, "default", false),
+            )
+            .expect("batched read_for_run succeeds");
+            assert_eq!(
+                agent_a.state().lock().unwrap().batch_count,
+                1,
+                "read_for_run must fetch values, overrides, protection, and brokered in ONE single broker batch"
+            );
+            assert!(run_a.protection.is_protected());
+            assert!(run_a.values_projected);
+            assert!(
+                run_a
+                    .cross_class_tainted_keys
+                    .contains(&("default".to_owned(), "DEV_PUBLIC_MIRROR".to_owned()))
+            );
+            assert!(
+                !run_a.other_env_values.contains_key("production"),
+                "production secrets must not leak into development run"
+            );
+
+            // Part B: Screen locked — even the marker is NOT locally readable,
+            // so read_for_run routes marker + batched items to LockedScreenCacheOnly.
+            let sock_b = home.join("batch-b.sock");
+            let mut state_b = FakeAgentState::default();
+            state_b.screen_locked = true;
+            state_b.cache_for_locked_screen(
+                marker_account(vault_id),
+                marker_bytes,
+                crate::broker::KeychainAccessClass::Automatic,
+            );
+            state_b.cache_for_locked_screen(
+                vault_id,
+                values_bytes,
+                crate::broker::KeychainAccessClass::RequireApproval,
+            );
+            state_b.cache_for_locked_screen(
+                record_account(PROTECTION_KIND, vault_id, None),
+                prot_bytes,
+                crate::broker::KeychainAccessClass::RequireApproval,
+            );
+            state_b.cache_for_locked_screen(
+                record_account(BROKERED_KIND, vault_id, None),
+                brokered_bytes,
+                crate::broker::KeychainAccessClass::RequireApproval,
+            );
+            state_b.approved_classes.insert(
+                vault_id.to_owned(),
+                std::collections::BTreeSet::from([crate::broker::EnvironmentClass::Development]),
+            );
+            let agent_b = FakeBrokerAgent::start(sock_b.clone(), state_b).unwrap();
+            unsafe { std::env::set_var(ACCEPTANCE_BROKER_SOCKET_ENV, sock_b.as_os_str()) };
+            crate::broker::reset_broker_client_for_tests();
+            crate::companion::forget_all();
+
+            let mut storage_b = BrokerBackedTestStorage {
+                local_open_items: HashMap::new(),
+                vault_id: vault_id.to_owned(),
+            };
+            let run_b = crate::broker::with_operation_scope(
+                vault_id,
+                crate::broker::EnvironmentScope::single("default"),
+                || read_for_run_from(&mut storage_b, vault_id, "default", false),
+            )
+            .expect("locked-screen read_for_run must succeed end-to-end from cache");
+            assert!(run_b.protection.is_protected());
+            assert_eq!(
+                run_b
+                    .values
+                    .as_ref()
+                    .and_then(|v| v.get("DEV_KEY"))
+                    .map(String::as_str),
+                Some("dev_val_1")
+            );
+            assert!(run_b.values_projected);
+
+            unsafe {
+                match prev {
+                    Some(v) => std::env::set_var(ACCEPTANCE_BROKER_SOCKET_ENV, v),
+                    None => std::env::remove_var(ACCEPTANCE_BROKER_SOCKET_ENV),
+                }
+            }
+            crate::broker::reset_broker_client_for_tests();
+            drop(agent_a);
+            drop(agent_b);
+        });
+    }
+
+    #[test]
+    fn overrides_plan_records_protected_scope_and_existing_marker() {
+        use lpm_env_companion::account::{marker_account, record_account};
+        use lpm_env_companion::marker::{FeatureEntry, FeatureState, Level, Marker, ProjectState};
+        use lpm_env_companion::protection::{BROKERED_KIND, PROTECTION_FEATURE, PROTECTION_KIND};
+
+        let vault_id = "proj-ovr-scope";
+        let mut storage = MemoryProjectStorage::default();
+        storage
+            .write_verified(vault_id, br#"{"environments":{"default":{"A":"1"}}}"#)
+            .unwrap();
+        let mut marker = Marker::empty(vault_id, ProjectState::Active);
+        marker.features.insert(
+            PROTECTION_FEATURE.to_owned(),
+            FeatureEntry {
+                version: 1,
+                state: FeatureState::Active,
+                if_unsupported: Level::Refuse,
+                kinds: vec![PROTECTION_KIND.to_owned(), BROKERED_KIND.to_owned()],
+            },
+        );
+        let marker_bytes = marker.encode().unwrap();
+        storage
+            .write_verified(&marker_account(vault_id), &marker_bytes)
+            .unwrap();
+        let prot_bytes = lpm_env_companion::protection::ProtectionRecord::empty(vault_id)
+            .encode()
+            .unwrap();
+        storage
+            .write_verified(
+                &record_account(PROTECTION_KIND, vault_id, None),
+                &prot_bytes,
+            )
+            .unwrap();
+        crate::companion::forget_all();
+        crate::broker::clear_protected_vaults_in_scope();
+
+        crate::broker::with_operation_scope(
+            vault_id,
+            crate::broker::EnvironmentScope::AllProjectEnvironments,
+            || {
+                let mut listed = ListedStorage::new(&mut storage);
+                let _plan = super::overrides::plan_listed(
+                    &mut listed,
+                    vault_id,
+                    &[crate::companion::overrides::change::Edit::Set {
+                        environment: "default".to_owned(),
+                        key: "LOCAL_ONLY".to_owned(),
+                        value: zeroize::Zeroizing::new("val".to_owned()),
+                    }],
+                    crate::overrides::Expect::Nothing,
+                )
+                .expect("plan_listed should succeed on protected project");
+
+                let (is_protected, existing_marker) =
+                    crate::broker::with_current_operation_scope(|s| {
+                        (s.is_protected, s.existing_marker.clone())
+                    })
+                    .expect("operation scope active");
+                assert!(
+                    is_protected,
+                    "overrides::writable must mark the active broker scope protected"
+                );
+                assert_eq!(
+                    existing_marker,
+                    crate::broker::ExistingMarkerState::Present(marker_bytes.clone()),
+                    "overrides::writable must record the existing marker bytes in broker scope"
+                );
+            },
+        );
+        crate::broker::clear_protected_vaults_in_scope();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_env_run_and_excluding_overrides_enforce_scope_and_default_fallback_through_fake_agent()
+     {
+        use lpm_broker_client::ACCEPTANCE_BROKER_SOCKET_ENV;
+        use lpm_broker_client::fake_agent::{FakeAgentState, FakeBrokerAgent};
+
+        crate::fallback::tests::with_temp_vault_home(|home| {
+            let vault_id = "proj-single-e2e";
+            let prev = std::env::var_os(ACCEPTANCE_BROKER_SOCKET_ENV);
+
+            // Scenario A: Dev-only window over `{default, production}`.
+            let sock_dev = home.join("single-dev.sock");
+            let mut state_dev = FakeAgentState::default();
+            state_dev.insert_item(
+                vault_id,
+                br#"{"environments":{"default":{"DEV":"from-default"},"production":{"PROD":"secret"}}}"#
+                    .to_vec(),
+                crate::broker::KeychainAccessClass::RequireApproval,
+            );
+            state_dev.approved_classes.insert(
+                vault_id.to_owned(),
+                std::collections::BTreeSet::from([crate::broker::EnvironmentClass::Development]),
+            );
+            let agent_dev = FakeBrokerAgent::start(sock_dev.clone(), state_dev).unwrap();
+            unsafe { std::env::set_var(ACCEPTANCE_BROKER_SOCKET_ENV, sock_dev.as_os_str()) };
+            crate::broker::reset_broker_client_for_tests();
+            crate::companion::forget_all();
+
+            // 1) Requesting `production` under a dev-only window gets ScopeDenied from FakeBrokerAgent.
+            let mut storage = BrokerBackedTestStorage {
+                local_open_items: HashMap::new(),
+                vault_id: vault_id.to_owned(),
+            };
+            let err_run_prod = crate::broker::with_operation_scope(
+                vault_id,
+                crate::broker::EnvironmentScope::single("production"),
+                || read_for_run_from(&mut storage, vault_id, "production", true),
+            )
+            .err()
+            .expect("dev-only window must refuse single(production) run read");
+            assert_eq!(
+                crate::broker::parse_env_broker_error(&err_run_prod)
+                    .unwrap()
+                    .code,
+                lpm_common::ENV_BROKER_SCOPE_DENIED
+            );
+
+            let err_excl_prod = crate::broker::with_operation_scope(
+                vault_id,
+                crate::broker::EnvironmentScope::single("production"),
+                || try_read_all_environments_excluding_overrides_from(&mut storage, vault_id),
+            )
+            .expect_err("dev-only window must refuse single(production) excluding-overrides read");
+            assert_eq!(
+                crate::broker::parse_env_broker_error(&err_excl_prod)
+                    .unwrap()
+                    .code,
+                lpm_common::ENV_BROKER_SCOPE_DENIED
+            );
+
+            // 2) Requesting absent dev env `preview` under a dev-only window falls back cleanly to `default`.
+            let preview_run = crate::broker::with_operation_scope(
+                vault_id,
+                crate::broker::EnvironmentScope::single("preview"),
+                || read_for_run_from(&mut storage, vault_id, "preview", true),
+            )
+            .expect("absent in-window dev env must fall back to default on run path");
+            assert_eq!(preview_run.values_environment, "default");
+            assert_eq!(
+                preview_run
+                    .values
+                    .as_ref()
+                    .and_then(|v| v.get("DEV"))
+                    .map(String::as_str),
+                Some("from-default")
+            );
+
+            let preview_excl = crate::broker::with_operation_scope(
+                vault_id,
+                crate::broker::EnvironmentScope::single("preview"),
+                || {
+                    let (envs, protection, brokered) =
+                        try_read_all_environments_excluding_overrides_from(&mut storage, vault_id)?;
+                    let (values_projected, cross_class_tainted_keys) =
+                        crate::broker::take_current_scope_values_projection();
+                    crate::select_run_environment_excluding_overrides(
+                        crate::StoredEnvironmentsWithProtection {
+                            values: envs.unwrap_or_default(),
+                            overrides: std::collections::BTreeMap::new(),
+                            protection,
+                            brokered,
+                            values_projected,
+                            cross_class_tainted_keys,
+                        },
+                        values_projected,
+                        Some("preview"),
+                    )
+                },
+            )
+            .expect(
+                "absent in-window dev env must fall back to default on excluding-overrides path",
+            );
+            assert_eq!(preview_excl.values_environment, "default");
+            assert_eq!(
+                preview_excl.values.get("DEV").map(String::as_str),
+                Some("from-default")
+            );
+
+            // Scenario B: Production-only window over `{default, production: {}}`
+            // (empty production + omitted default) refuses silent empty fallback
+            // on BOTH Run (Apply) and Outbound (Exclude) paths.
+            let sock_prod = home.join("single-prod.sock");
+            let mut state_prod = FakeAgentState::default();
+            state_prod.insert_item(
+                vault_id,
+                br#"{"environments":{"default":{"DEV":"from-default"},"production":{}}}"#.to_vec(),
+                crate::broker::KeychainAccessClass::RequireApproval,
+            );
+            state_prod.approved_classes.insert(
+                vault_id.to_owned(),
+                std::collections::BTreeSet::from([crate::broker::EnvironmentClass::Production]),
+            );
+            let agent_prod = FakeBrokerAgent::start(sock_prod.clone(), state_prod).unwrap();
+            unsafe { std::env::set_var(ACCEPTANCE_BROKER_SOCKET_ENV, sock_prod.as_os_str()) };
+            crate::broker::reset_broker_client_for_tests();
+            crate::companion::forget_all();
+
+            let err_prod_run_fallback = crate::broker::with_operation_scope(
+                vault_id,
+                crate::broker::EnvironmentScope::single("production"),
+                || read_for_run_from(&mut storage, vault_id, "production", true),
+            )
+            .err()
+            .expect("empty production with omitted default must fail closed on run path");
+            assert_eq!(
+                crate::broker::parse_env_broker_error(&err_prod_run_fallback)
+                    .unwrap()
+                    .code,
+                lpm_common::ENV_BROKER_SCOPE_DENIED
+            );
+
+            let err_prod_excl_fallback = crate::broker::with_operation_scope(
+                vault_id,
+                crate::broker::EnvironmentScope::single("production"),
+                || {
+                    let (envs, protection, brokered) =
+                        try_read_all_environments_excluding_overrides_from(&mut storage, vault_id)?;
+                    let (values_projected, cross_class_tainted_keys) =
+                        crate::broker::take_current_scope_values_projection();
+                    crate::select_run_environment_excluding_overrides(
+                        crate::StoredEnvironmentsWithProtection {
+                            values: envs.unwrap_or_default(),
+                            overrides: std::collections::BTreeMap::new(),
+                            protection,
+                            brokered,
+                            values_projected,
+                            cross_class_tainted_keys,
+                        },
+                        values_projected,
+                        Some("production"),
+                    )
+                },
+            )
+            .expect_err(
+                "empty production with omitted default must fail closed on excluding-overrides path",
+            );
+            assert_eq!(
+                crate::broker::parse_env_broker_error(&err_prod_excl_fallback)
+                    .unwrap()
+                    .code,
+                lpm_common::ENV_BROKER_SCOPE_DENIED
+            );
+
+            unsafe {
+                match prev {
+                    Some(v) => std::env::set_var(ACCEPTANCE_BROKER_SOCKET_ENV, v),
+                    None => std::env::remove_var(ACCEPTANCE_BROKER_SOCKET_ENV),
+                }
+            }
+            crate::broker::reset_broker_client_for_tests();
+            drop(agent_dev);
+            drop(agent_prod);
+        });
     }
 }

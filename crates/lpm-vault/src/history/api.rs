@@ -302,7 +302,7 @@ fn read_values(
     directory: &crate::storage_transaction::VaultStorageDirectory,
     vault_id: &str,
 ) -> Result<ZeroizingValues, String> {
-    crate::read_all_environments_unlocked(directory, vault_id)
+    crate::read_all_environments_readonly_unlocked(directory, vault_id)
         .map(|values| ZeroizingValues::from(values.unwrap_or_default()))
 }
 
@@ -314,14 +314,24 @@ fn with_opened<T>(
     let run: Box<Run<'_, T>> = Box::new(run);
     let vault_id = project_vault_id(project_dir)?;
     let result = in_history_lock(|directory| {
-        crate::authorize_companion(directory, &vault_id, Operation::ReadExcludingOverrides)?;
-        let values = match values {
-            Values::Needed => read_values(directory, &vault_id)?,
-            Values::Unused => ZeroizingValues::default(),
-        };
-        with_history_store!(directory, |store| open_and_run(
-            store, &vault_id, &values, run
-        ))
+        crate::broker::with_operation_scope(
+            &vault_id,
+            crate::broker::EnvironmentScope::AllProjectEnvironments,
+            || {
+                crate::authorize_companion(
+                    directory,
+                    &vault_id,
+                    Operation::ReadExcludingOverrides,
+                )?;
+                let values = match values {
+                    Values::Needed => read_values(directory, &vault_id)?,
+                    Values::Unused => ZeroizingValues::default(),
+                };
+                with_history_store!(directory, |store| open_and_run(
+                    store, &vault_id, &values, run
+                ))
+            },
+        )
     });
     match result {
         Ok(result) => result,
@@ -397,79 +407,94 @@ pub fn status(project_dir: &Path) -> Result<HistoryStatus, HistoryError> {
         unreadable_parts: 0,
     };
     let result = in_history_lock(|directory| {
-        crate::authorize_companion(directory, &vault_id, Operation::ReadExcludingOverrides)?;
-        let empty = HistoryStatus {
-            state: HistoryState::On,
-            retained: 0,
-            oldest: None,
-            unreadable_parts: 0,
-        };
-        with_history_store!(directory, |store| {
-            let history = match marker_history(store, &vault_id)? {
-                MarkerHistory::Off => {
-                    return Ok(HistoryStatus {
-                        state: HistoryState::Off,
-                        ..empty
-                    });
-                }
-                MarkerHistory::Removing | MarkerHistory::Unsupported { .. } => {
-                    return Ok(paused(Paused::NewerVersion));
-                }
-                MarkerHistory::Both => return Ok(paused(Paused::Damaged)),
-                history => history,
-            };
-            // Only a project history records, or will, needs its values here.
-            let values = read_values(directory, &vault_id).map_err(HistoryError::Storage)?;
-            let too_many = too_many_values(&values_of(&values));
-            match history {
-                MarkerHistory::Default | MarkerHistory::On if too_many => {
-                    return Ok(paused(Paused::TooManyValues));
-                }
-                MarkerHistory::Default => {
-                    let inventory = store
-                        .admission_inventory(&vault_id)
-                        .map_err(HistoryError::Storage)?;
-                    let trims: usize = admission::plan_trims(
-                        inventory.count + admission::CREATION_ACCOUNTS,
-                        &inventory.rings,
-                        MAX_TRIMS_PER_OPERATION,
-                        |project| inventory.trimmable.contains(project),
-                    )
-                    .iter()
-                    .map(|planned| planned.count)
-                    .sum();
-                    let refused = admission::admit_creation(inventory.count - trims)
-                        == CreationAdmission::Refused;
-                    return Ok(if refused {
-                        paused(Paused::Limit)
-                    } else {
-                        empty
-                    });
-                }
-                _ => {}
-            }
-            let opened = match open_maintained(store, &vault_id, &mut SystemRandom) {
-                Ok(Maintained { opened, .. }) => opened,
-                Err(NotRecorded::Damaged) => return Ok(paused(Paused::Damaged)),
-                Err(NotRecorded::NewerVersion) => return Ok(paused(Paused::NewerVersion)),
-                Err(other) => return Ok(paused(Paused::Unavailable(other.to_string()))),
-            };
-            let mut read = |part: u16| read_part(store, &vault_id, part);
-            match read_retained(&opened, &mut read) {
-                Ok(retained) => Ok(HistoryStatus {
-                    state: if retained.damaged_tail {
-                        HistoryState::Paused(Paused::Damaged)
-                    } else {
-                        HistoryState::On
-                    },
-                    retained: retained.readable,
-                    oldest: retained.oldest,
-                    unreadable_parts: retained.unreadable_parts,
-                }),
-                Err(ReadError::Damaged(_)) => Ok(paused(Paused::Damaged)),
-                Err(ReadError::Storage(error)) => Ok(paused(Paused::Unavailable(error))),
-            }
-        })
+        crate::broker::with_operation_scope(
+            &vault_id,
+            crate::broker::EnvironmentScope::AllProjectEnvironments,
+            || {
+                crate::authorize_companion(
+                    directory,
+                    &vault_id,
+                    Operation::ReadExcludingOverrides,
+                )?;
+                let empty = HistoryStatus {
+                    state: HistoryState::On,
+                    retained: 0,
+                    oldest: None,
+                    unreadable_parts: 0,
+                };
+                with_history_store!(directory, |store| {
+                    let history = match marker_history(store, &vault_id)? {
+                        MarkerHistory::Off => {
+                            return Ok(HistoryStatus {
+                                state: HistoryState::Off,
+                                ..empty
+                            });
+                        }
+                        MarkerHistory::Removing | MarkerHistory::Unsupported { .. } => {
+                            return Ok(paused(Paused::NewerVersion));
+                        }
+                        MarkerHistory::Both => return Ok(paused(Paused::Damaged)),
+                        history => history,
+                    };
+                    // Only a project history records, or will, needs its values here.
+                    let values =
+                        read_values(directory, &vault_id).map_err(HistoryError::Storage)?;
+                    let too_many = too_many_values(&values_of(&values));
+                    match history {
+                        MarkerHistory::Default | MarkerHistory::On if too_many => {
+                            return Ok(paused(Paused::TooManyValues));
+                        }
+                        MarkerHistory::Default => {
+                            let inventory = store
+                                .admission_inventory(&vault_id)
+                                .map_err(HistoryError::Storage)?;
+                            let trims: usize = admission::plan_trims(
+                                inventory.count + admission::CREATION_ACCOUNTS,
+                                &inventory.rings,
+                                MAX_TRIMS_PER_OPERATION,
+                                |project| inventory.trimmable.contains(project),
+                            )
+                            .iter()
+                            .map(|planned| planned.count)
+                            .sum();
+                            let refused = admission::admit_creation(inventory.count - trims)
+                                == CreationAdmission::Refused;
+                            return Ok(if refused {
+                                paused(Paused::Limit)
+                            } else {
+                                empty
+                            });
+                        }
+                        _ => {}
+                    }
+                    let opened = match open_maintained(store, &vault_id, &mut SystemRandom) {
+                        Ok(Maintained { opened, .. }) => opened,
+                        Err(NotRecorded::Damaged) => return Ok(paused(Paused::Damaged)),
+                        Err(NotRecorded::NewerVersion) => {
+                            return Ok(paused(Paused::NewerVersion));
+                        }
+                        Err(other) => {
+                            return Ok(paused(Paused::Unavailable(other.to_string())));
+                        }
+                    };
+                    let mut read = |part: u16| read_part(store, &vault_id, part);
+                    match read_retained(&opened, &mut read) {
+                        Ok(retained) => Ok(HistoryStatus {
+                            state: if retained.damaged_tail {
+                                HistoryState::Paused(Paused::Damaged)
+                            } else {
+                                HistoryState::On
+                            },
+                            retained: retained.readable,
+                            oldest: retained.oldest,
+                            unreadable_parts: retained.unreadable_parts,
+                        }),
+                        Err(ReadError::Damaged(_)) => Ok(paused(Paused::Damaged)),
+                        Err(ReadError::Storage(error)) => Ok(paused(Paused::Unavailable(error))),
+                    }
+                })
+            },
+        )
     });
     match result {
         Ok(result) => result,
@@ -554,11 +579,37 @@ pub fn commit_rollback(
         path: &project_path,
     };
     let result = in_history_lock(|directory| {
-        let recording = super::scope::begin(&vault_id, &source);
-        crate::authorize_companion(directory, &vault_id, Operation::Write)?;
-        let values =
-            crate::read_all_environments_unlocked(directory, &vault_id)?.unwrap_or_default();
-        roll_back(directory, &project, plan, choices, &recording, values)
+        crate::broker::with_operation_scope(
+            &vault_id,
+            crate::broker::EnvironmentScope::AllProjectEnvironments,
+            || {
+                let recording = super::scope::begin(&vault_id, &source);
+                let gen_before_auth = crate::storage_transaction::vault_lock_release_generation();
+                crate::authorize_companion(directory, &vault_id, Operation::Write)?;
+                if crate::storage_transaction::vault_lock_release_generation() != gen_before_auth {
+                    let _auth_pin = crate::storage_transaction::enter_vault_lock_pin();
+                    #[cfg(target_os = "macos")]
+                    if !crate::force_file_vault_backend() {
+                        crate::keychain::recover_project_transaction_unlocked()?;
+                    }
+                    crate::authorize_companion(directory, &vault_id, Operation::Write)?;
+                }
+                let gen_before_read = crate::storage_transaction::vault_lock_release_generation();
+                let ((values, _), _pin) =
+                    crate::read_all_environments_for_write_unlocked(directory, &vault_id)?;
+                if crate::storage_transaction::vault_lock_release_generation() != gen_before_read {
+                    crate::authorize_companion(directory, &vault_id, Operation::Write)?;
+                }
+                roll_back(
+                    directory,
+                    &project,
+                    plan,
+                    choices,
+                    &recording,
+                    values.unwrap_or_default(),
+                )
+            },
+        )
     });
     match result {
         Ok(result) => result,
@@ -585,30 +636,36 @@ pub(super) fn roll_back(
 ) -> Result<Result<Vec<String>, HistoryError>, String> {
     let mut values = ZeroizingValues::from(values);
     let vault_id = project.vault_id;
-    let writes = match with_history_store!(directory, |store| {
-        match marker_history(store, vault_id)? {
-            MarkerHistory::On => {}
-            _ => return Err(HistoryError::ChangedSinceReview),
-        }
-        let (head, key) = read_head_and_key(store, vault_id)?;
-        let opened = Opened::open(vault_id, &head, &key)?;
-        // A removal that started since the review may be taking out a
-        // value the review would put back.
-        if needs_finishing(&opened) {
-            return Err(HistoryError::ChangedSinceReview);
-        }
-        apply_rollback(
-            plan,
-            choices,
-            &values_of(&values),
-            &opened.keys,
-            opened.record.current().history_key(),
-        )
-        .map_err(|refusal| match refusal {
-            Refusal::ChangedSinceReview => HistoryError::ChangedSinceReview,
-            Refusal::NothingToApply => HistoryError::TargetUnknown,
-        })
-    })? {
+    let writes = match crate::broker::with_operation_scope(
+        vault_id,
+        crate::broker::EnvironmentScope::AllProjectEnvironments,
+        || {
+            with_history_store!(directory, |store| {
+                match marker_history(store, vault_id)? {
+                    MarkerHistory::On => {}
+                    _ => return Err(HistoryError::ChangedSinceReview),
+                }
+                let (head, key) = read_head_and_key(store, vault_id)?;
+                let opened = Opened::open(vault_id, &head, &key)?;
+                // A removal that started since the review may be taking out a
+                // value the review would put back.
+                if needs_finishing(&opened) {
+                    return Err(HistoryError::ChangedSinceReview);
+                }
+                apply_rollback(
+                    plan,
+                    choices,
+                    &values_of(&values),
+                    &opened.keys,
+                    opened.record.current().history_key(),
+                )
+                .map_err(|refusal| match refusal {
+                    Refusal::ChangedSinceReview => HistoryError::ChangedSinceReview,
+                    Refusal::NothingToApply => HistoryError::TargetUnknown,
+                })
+            })
+        },
+    )? {
         Ok(writes) => writes,
         Err(error) => return Ok(Err(error)),
     };
@@ -711,36 +768,57 @@ pub fn forget(
 ) -> Result<(), HistoryError> {
     let vault_id = project_vault_id(project_dir)?;
     let result = in_history_lock(|directory| {
-        crate::authorize_companion(directory, &vault_id, Operation::Write)?;
-        let values = read_values(directory, &vault_id)?;
-        with_history_store!(directory, |store| {
-            let mut random = SystemRandom;
-            match marker_history(store, &vault_id)? {
-                MarkerHistory::On => {}
-                MarkerHistory::Off => return Err(HistoryError::Off),
-                // History was removed, or turned off and on, since the review.
-                MarkerHistory::Default => return Err(HistoryError::ChangedSinceReview),
-                MarkerHistory::Both => return Err(HistoryError::Damaged),
-                MarkerHistory::Removing | MarkerHistory::Unsupported { .. } => {
-                    return Err(HistoryError::Unsupported);
+        crate::broker::with_operation_scope(
+            &vault_id,
+            crate::broker::EnvironmentScope::AllProjectEnvironments,
+            || {
+                let gen_before_auth = crate::storage_transaction::vault_lock_release_generation();
+                crate::authorize_companion(directory, &vault_id, Operation::Write)?;
+                if crate::storage_transaction::vault_lock_release_generation() != gen_before_auth {
+                    let _auth_pin = crate::storage_transaction::enter_vault_lock_pin();
+                    #[cfg(target_os = "macos")]
+                    if !crate::force_file_vault_backend() {
+                        crate::keychain::recover_project_transaction_unlocked()?;
+                    }
+                    crate::authorize_companion(directory, &vault_id, Operation::Write)?;
                 }
-            }
-            let Maintained { opened, .. } = open_maintained(store, &vault_id, &mut random)?;
-            let approval = store
-                .claimed_approval(&vault_id)
-                .map_err(HistoryError::Storage)?;
-            let writes = start_removal(
-                &opened,
-                review,
-                selection,
-                &values_of(&values),
-                approval,
-                &mut random,
-            )?;
-            commit(store, writes)?;
-            finish_running(store, &vault_id, &mut random)?;
-            Ok(())
-        })
+                let gen_before_read = crate::storage_transaction::vault_lock_release_generation();
+                let ((values, _), _pin) =
+                    crate::read_all_environments_for_write_unlocked(directory, &vault_id)?;
+                if crate::storage_transaction::vault_lock_release_generation() != gen_before_read {
+                    crate::authorize_companion(directory, &vault_id, Operation::Write)?;
+                }
+                let values = ZeroizingValues::from(values.unwrap_or_default());
+                with_history_store!(directory, |store| {
+                    let mut random = SystemRandom;
+                    match marker_history(store, &vault_id)? {
+                        MarkerHistory::On => {}
+                        MarkerHistory::Off => return Err(HistoryError::Off),
+                        // History was removed, or turned off and on, since the review.
+                        MarkerHistory::Default => return Err(HistoryError::ChangedSinceReview),
+                        MarkerHistory::Both => return Err(HistoryError::Damaged),
+                        MarkerHistory::Removing | MarkerHistory::Unsupported { .. } => {
+                            return Err(HistoryError::Unsupported);
+                        }
+                    }
+                    let Maintained { opened, .. } = open_maintained(store, &vault_id, &mut random)?;
+                    let approval = store
+                        .claimed_approval(&vault_id)
+                        .map_err(HistoryError::Storage)?;
+                    let writes = start_removal(
+                        &opened,
+                        review,
+                        selection,
+                        &values_of(&values),
+                        approval,
+                        &mut random,
+                    )?;
+                    commit(store, writes)?;
+                    finish_running(store, &vault_id, &mut random)?;
+                    Ok(())
+                })
+            },
+        )
     });
     match result {
         Ok(result) => result,
@@ -763,28 +841,43 @@ pub fn turn_on(project_dir: &Path) -> Result<(), HistoryError> {
 fn switch(project_dir: &Path, off: bool) -> Result<(), HistoryError> {
     let vault_id = project_vault_id(project_dir)?;
     let result = in_history_lock(|directory| {
-        crate::authorize_companion(directory, &vault_id, Operation::Write)?;
-        with_history_store!(directory, |store| {
-            let gate =
-                crate::companion::open_project(store, &vault_id).map_err(HistoryError::Storage)?;
-            let marker = gate.marker().cloned();
-            let inventory = store.inventory(&vault_id).map_err(HistoryError::Storage)?;
-            let plan = if off {
-                plan_off(&vault_id, marker.as_ref(), inventory)
-            } else {
-                match &marker {
-                    Some(marker) => plan_on(marker, &inventory),
-                    None => return Ok(()),
+        crate::broker::with_operation_scope(
+            &vault_id,
+            crate::broker::EnvironmentScope::AllProjectEnvironments,
+            || {
+                let gen_before = crate::storage_transaction::vault_lock_release_generation();
+                crate::authorize_companion(directory, &vault_id, Operation::Write)?;
+                let _pin = crate::storage_transaction::enter_vault_lock_pin();
+                if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+                    #[cfg(target_os = "macos")]
+                    if !crate::force_file_vault_backend() {
+                        crate::keychain::recover_project_transaction_unlocked()?;
+                    }
+                    crate::authorize_companion(directory, &vault_id, Operation::Write)?;
                 }
-            }
-            .map_err(HistoryError::Storage)?;
-            let result = lifecycle::execute(store, plan).map_err(HistoryError::Storage)?;
-            crate::companion::remember(
-                &vault_id,
-                &result.map_or(ProjectGate::Plain, ProjectGate::Marked),
-            );
-            Ok::<(), HistoryError>(())
-        })
+                with_history_store!(directory, |store| {
+                    let gate = crate::companion::open_project(store, &vault_id)
+                        .map_err(HistoryError::Storage)?;
+                    let marker = gate.marker().cloned();
+                    let inventory = store.inventory(&vault_id).map_err(HistoryError::Storage)?;
+                    let plan = if off {
+                        plan_off(&vault_id, marker.as_ref(), inventory)
+                    } else {
+                        match &marker {
+                            Some(marker) => plan_on(marker, &inventory),
+                            None => return Ok(()),
+                        }
+                    }
+                    .map_err(HistoryError::Storage)?;
+                    let result = lifecycle::execute(store, plan).map_err(HistoryError::Storage)?;
+                    crate::companion::remember(
+                        &vault_id,
+                        &result.map_or(ProjectGate::Plain, ProjectGate::Marked),
+                    );
+                    Ok::<(), HistoryError>(())
+                })
+            },
+        )
     });
     match result {
         Ok(result) => result,

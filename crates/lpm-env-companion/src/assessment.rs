@@ -230,9 +230,7 @@ pub fn assess_gate(vault_id: &str, gate: ProjectGate, observed: Observed<'_>) ->
             {
                 let Some(known) = known_feature(name).filter(|known| {
                     entry.state == FeatureState::Active
-                        && (known.supported_versions.contains(&entry.version)
-                            || (name == PROTECTED.name
-                                && entry.version == protection::PROTECTION_VERSION))
+                        && known.supported_versions.contains(&entry.version)
                 }) else {
                     continue;
                 };

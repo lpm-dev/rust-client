@@ -2,7 +2,7 @@
 //! and outbound destination gates shared across `lpm env` commands.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use lpm_common::LpmError;
@@ -56,6 +56,8 @@ pub(super) struct ProjectEnvClassifier<'a> {
     overrides: OverridesRef<'a>,
     protection: &'a EffectiveProtection,
     brokered: &'a EffectiveBrokered,
+    cross_class_tainted_keys: &'a BTreeSet<(String, String)>,
+    cross_class_tainted_index: OnceCell<HashSet<(&'a str, &'a str)>>,
     schema: Option<&'a EnvSchema>,
     taint_patterns: OnceCell<Option<Arc<PatternSet>>>,
 }
@@ -67,6 +69,8 @@ impl<'a> ProjectEnvClassifier<'a> {
             overrides: OverridesRef::HashMap(&all.overrides),
             protection: &all.protection,
             brokered: &all.brokered,
+            cross_class_tainted_keys: &all.cross_class_tainted_keys,
+            cross_class_tainted_index: OnceCell::new(),
             schema,
             taint_patterns: OnceCell::new(),
         }
@@ -81,6 +85,8 @@ impl<'a> ProjectEnvClassifier<'a> {
             overrides: OverridesRef::BTreeMap(&stored.overrides),
             protection: &stored.protection,
             brokered: &stored.brokered,
+            cross_class_tainted_keys: &stored.cross_class_tainted_keys,
+            cross_class_tainted_index: OnceCell::new(),
             schema,
             taint_patterns: OnceCell::new(),
         }
@@ -108,6 +114,7 @@ impl<'a> ProjectEnvClassifier<'a> {
                             self.values,
                             map,
                             self.protection,
+                            self.cross_class_tainted_keys,
                             self.schema,
                         )
                     }
@@ -116,6 +123,7 @@ impl<'a> ProjectEnvClassifier<'a> {
                             self.values,
                             map,
                             self.protection,
+                            self.cross_class_tainted_keys,
                             self.schema,
                         )
                     }
@@ -146,6 +154,17 @@ impl<'a> ProjectEnvClassifier<'a> {
         }
         if !self.is_protected() {
             return false;
+        }
+        if !self.cross_class_tainted_keys.is_empty() {
+            let index = self.cross_class_tainted_index.get_or_init(|| {
+                self.cross_class_tainted_keys
+                    .iter()
+                    .map(|(env, k)| (env.as_str(), k.as_str()))
+                    .collect()
+            });
+            if index.contains(&(environment, key)) {
+                return true;
+            }
         }
         self.get_taint_patterns()
             .is_some_and(|patterns| patterns.contains_secret(value.as_bytes()))
@@ -793,5 +812,49 @@ mod tests {
             Some("before"),
             Some("after"),
         ));
+    }
+
+    #[test]
+    fn cli_classifier_hides_public_key_marked_in_cross_class_tainted_keys() {
+        let mut record = ProtectionRecord::empty("proj-taint");
+        record.public.insert(
+            "default".to_owned(),
+            BTreeSet::from(["PUBLIC_URL".to_owned(), "CLEAN_PUBLIC".to_owned()]),
+        );
+        let mut dev_vars = HashMap::new();
+        dev_vars.insert(
+            "PUBLIC_URL".to_owned(),
+            "https://example.com/?k=prod_secret_from_excluded_class".to_owned(),
+        );
+        dev_vars.insert("CLEAN_PUBLIC".to_owned(), "hello".to_owned());
+
+        let mut values = EnvironmentMap::new();
+        values.insert("default".to_owned(), dev_vars);
+        let all = AllRunEnvironments {
+            values,
+            overrides: HashMap::new(),
+            overrides_identity: None,
+            protection: EffectiveProtection::Protected(record),
+            brokered: EffectiveBrokered::None,
+            has_brokered_credentials: false,
+            values_projected: true,
+            cross_class_tainted_keys: BTreeSet::from([(
+                "default".to_owned(),
+                "PUBLIC_URL".to_owned(),
+            )]),
+        };
+        let classifier = ProjectEnvClassifier::new(&all, None);
+        let (shown_tainted, tainted_hidden) = classifier.display_entry(
+            "default",
+            "PUBLIC_URL",
+            "https://example.com/?k=prod_secret_from_excluded_class",
+        );
+        assert!(tainted_hidden);
+        assert!(!shown_tainted.contains("prod_secret_from_excluded_class"));
+
+        let (shown_clean, clean_hidden) =
+            classifier.display_entry("default", "CLEAN_PUBLIC", "hello");
+        assert!(!clean_hidden);
+        assert_eq!(shown_clean, "hello");
     }
 }

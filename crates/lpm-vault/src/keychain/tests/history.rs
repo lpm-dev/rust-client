@@ -590,7 +590,7 @@ fn a_change_built_on_the_file_store_s_values_records_them_as_its_before() {
         crate::storage_transaction::with_vault_transaction(|directory| {
             crate::history::scope::begin(VAULT, &Source::new(Action::Set));
             let mut keychain = MemoryProjectStorage::default();
-            let base = read_mutation_base(&mut keychain, directory, VAULT)?;
+            let (base, _pin) = read_mutation_base(&mut keychain, directory, VAULT)?;
             assert_eq!(base, stored);
             assert_eq!(
                 crate::history::scope::tracked(VAULT)

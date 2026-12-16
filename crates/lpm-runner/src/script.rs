@@ -12,7 +12,7 @@ mod environment;
 use environment::print_env_context;
 pub(crate) use environment::resolve_and_load_env_with_schema_validation;
 pub use environment::{
-    ProjectMaskingState, ScriptChildEnv, load_project_mask_patterns,
+    ProjectMaskingFailClosedKind, ProjectMaskingState, ScriptChildEnv, load_project_mask_patterns,
     load_script_child_env_with_config, load_script_child_env_with_config_opts, load_script_env,
     load_script_env_with_config,
 };

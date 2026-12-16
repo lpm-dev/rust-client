@@ -20,8 +20,5 @@ serde_json = { workspace = true }
 sha2 = { workspace = true, features = ["zeroize"] }
 zeroize = { version = "1", features = ["std"] }
 
-[features]
-internal-test-protected-v1 = []
-
 [lints]
 workspace = true

@@ -278,6 +278,8 @@ pub(super) fn open_maintained(
     vault_id: &str,
     random: &mut impl Random,
 ) -> Result<Maintained, NotRecorded> {
+    #[cfg(target_os = "macos")]
+    let gen_before = crate::storage_transaction::vault_lock_release_generation();
     let (head, key) = read_head_and_key(store, vault_id)?;
     let opened = Opened::open(vault_id, &head, &key).map_err(|_| NotRecorded::Damaged)?;
     let claimed = store
@@ -287,6 +289,17 @@ pub(super) fn open_maintained(
         && matches!(key_maintenance(&opened, claimed), KeyMaintenance::Nothing)
     {
         return Ok(Maintained { head, key, opened });
+    }
+    // Pin `.vault-keychain.lock` only once maintenance mutations are actually
+    // needed so read-only opens never hold the lock across an initial approval
+    // prompt; recover any journal committed while unlocked, then `maintain_key`
+    // re-reads fresh head/key state under the pin.
+    let _pin = crate::storage_transaction::enter_vault_lock_pin();
+    #[cfg(target_os = "macos")]
+    if crate::storage_transaction::vault_lock_release_generation() != gen_before
+        && !crate::force_file_vault_backend()
+    {
+        crate::keychain::recover_project_transaction_unlocked().map_err(NotRecorded::Failed)?;
     }
     maintain_key(store, vault_id, random)?;
     let (head, key) = read_head_and_key(store, vault_id)?;

@@ -1060,7 +1060,11 @@ fn authorize_with(
             .recover(vault_id)
             .map_err(RecoveryError::into_message)?;
     }
-    crate::companion::authorize(companion, vault_id, operation)
+    let gate = crate::companion::authorize(companion, vault_id, operation)?;
+    if crate::companion::protection::is_protected_marker(gate.marker()) {
+        crate::broker::mark_current_scope_protected(vault_id);
+    }
+    Ok(gate)
 }
 
 /// A record's bytes, wiped when dropped; `None` when it's absent.
@@ -1627,12 +1631,13 @@ pub(crate) fn change_overrides_unlocked(
     vault_id: &str,
     edits: &[crate::companion::overrides::change::Edit],
     expect: crate::overrides::Expect<'_>,
-) -> Result<crate::companion::overrides::change::ChangePlan, String> {
+) -> Result<(crate::companion::overrides::change::ChangePlan, bool), String> {
     let mut companion = FileCompanion::open(directory)?;
     let mut plan = plan_with(&mut companion, vault_id, edits, expect)?;
     check_brokered_override_edits(&mut companion, plan.gate.marker(), vault_id, edits)?;
+    let mutated = !plan.mutations.is_empty();
     commit_plan(&mut companion, vault_id, &mut plan)?;
-    Ok(plan)
+    Ok((plan, mutated))
 }
 
 /// Write `environments` and carry `edits`, the environments the write
@@ -1695,6 +1700,7 @@ pub(crate) fn write_values_following_unlocked(
     companion.commit_changes(vault_id, changes, true)?;
     crate::history::scope::committed(recording, std::borrow::Cow::Borrowed(environments));
     crate::companion::remember(vault_id, &plan.gate);
+    crate::broker::notify_project_changed_if_protected_in_scope(vault_id);
     Ok(())
 }
 

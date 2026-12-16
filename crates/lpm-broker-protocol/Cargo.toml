@@ -1,0 +1,20 @@
+[package]
+name = "lpm-broker-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Versioned CLI-to-Agent protocol messages, typed Keychain operation allowlists, window error codes, and frozen port block"
+
+[dependencies]
+base64 = { workspace = true }
+lpm-env = { workspace = true }
+lpm-env-companion = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { version = "1", features = ["std"] }
+
+[lints]
+workspace = true

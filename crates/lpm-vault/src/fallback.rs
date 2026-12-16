@@ -779,6 +779,8 @@ pub(crate) fn read_run_environment_unlocked(
             has_brokered_credentials,
             other_env_values: EnvironmentMap::new(),
             other_env_overrides: std::collections::BTreeMap::new(),
+            values_projected: false,
+            cross_class_tainted_keys: std::collections::BTreeSet::new(),
         });
     };
     let json = decrypt_vault_content(directory, vault_id, &read.vaults, name, content)?;
@@ -807,6 +809,8 @@ pub(crate) fn read_run_environment_unlocked(
         has_brokered_credentials,
         other_env_values,
         other_env_overrides,
+        values_projected: false,
+        cross_class_tainted_keys: std::collections::BTreeSet::new(),
     })
 }
 
@@ -837,6 +841,8 @@ pub(crate) fn read_all_run_environments_unlocked(
         protection,
         brokered,
         has_brokered_credentials,
+        values_projected: false,
+        cross_class_tainted_keys: std::collections::BTreeSet::new(),
     })
 }
 
@@ -981,6 +987,7 @@ fn commit_environments(
     // The write is durable now, so history records it even if the cleanup
     // after it fails.
     crate::history::scope::committed(recording, environments);
+    crate::broker::notify_project_changed_if_protected_in_scope(vault_id);
     remove_legacy_vault_file(&vaults, vault_id)
 }
 

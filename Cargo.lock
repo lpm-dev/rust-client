@@ -3481,6 +3481,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "lpm-broker-client"
+version = "0.90.0"
+dependencies = [
+ "block2",
+ "libc",
+ "lpm-broker-protocol",
+ "lpm-common",
+ "lpm-env-companion",
+ "serde_json",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
+name = "lpm-broker-protocol"
+version = "0.90.0"
+dependencies = [
+ "base64 0.23.1",
+ "lpm-env",
+ "lpm-env-companion",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "lpm-cert"
 version = "0.90.0"
 dependencies = [
@@ -4439,6 +4466,8 @@ dependencies = [
  "hkdf 0.13.0",
  "hmac 0.13.0",
  "libc",
+ "lpm-broker-client",
+ "lpm-broker-protocol",
  "lpm-common",
  "lpm-env",
  "lpm-env-companion",

@@ -93,7 +93,7 @@ pub(crate) fn change_unlocked(
     vault_id: &str,
     edits: &[Edit],
     expect: Expect<'_>,
-) -> Result<ChangePlan, String> {
+) -> Result<(ChangePlan, bool), String> {
     change_with_storage(&mut super::KeychainProjectStorage, vault_id, edits, expect)
 }
 
@@ -104,10 +104,17 @@ pub(super) fn change_with_storage(
     vault_id: &str,
     edits: &[Edit],
     expect: Expect<'_>,
-) -> Result<ChangePlan, String> {
+) -> Result<(ChangePlan, bool), String> {
     super::validate_vault_id(vault_id)?;
+    let gen_before = crate::storage_transaction::vault_lock_release_generation();
     let mut listed = ListedStorage::new(storage);
     let mut plan = plan_listed(&mut listed, vault_id, edits, expect)?;
+    let _pin = crate::storage_transaction::enter_vault_lock_pin();
+    if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+        super::recover_project_transaction(storage)?;
+        listed = ListedStorage::new(storage);
+        plan = plan_listed(&mut listed, vault_id, edits, expect)?;
+    }
     if edits.iter().any(|edit| matches!(edit, Edit::Set { .. })) {
         let values_access = if crate::companion::protection::is_protected_marker(plan.gate.marker())
         {
@@ -124,14 +131,15 @@ pub(super) fn change_with_storage(
         crate::check_override_edits_against_brokered(&brokered, edits)?;
     }
     let mutations = std::mem::take(&mut plan.mutations);
-    if !mutations.is_empty() {
+    let mutated = !mutations.is_empty();
+    if mutated {
         if let Err(error) = KeychainCompanion(&mut listed).commit(mutations) {
             crate::companion::forget(vault_id);
             return Err(error);
         }
         crate::companion::remember(vault_id, &plan.gate);
     }
-    Ok(plan)
+    Ok((plan, mutated))
 }
 
 /// Whether a change may write the project's overrides, and what it needs to.
@@ -152,6 +160,7 @@ fn writable<S: ProjectStorage>(
         vault_id,
         Operation::Write,
     )?;
+    super::companion_gate::note_authorized_gate(vault_id, &gate, Operation::Write);
     Ok(match values_demand_approval(listed, vault_id)? {
         None => Writable::WithoutValues(gate),
         Some(protected_values) => Writable::WithValues {
@@ -179,6 +188,14 @@ pub(super) fn plan_listed<S: ProjectStorage>(
         } => (gate, protected_values),
     };
     let record = read_overrides_record(listed, vault_id, protected_values)?;
+    if crate::broker::take_current_scope_overrides_projection() {
+        return Err(crate::broker::format_env_broker_error(
+            &crate::broker::BrokerError::new(
+                crate::broker::BrokerErrorCode::ScopeDenied,
+                "refusing to read-modify-write personal overrides from a projected partial view; approve all environment classes in LPM Vault",
+            ),
+        ));
+    }
     crate::overrides::plan(
         vault_id,
         &gate,

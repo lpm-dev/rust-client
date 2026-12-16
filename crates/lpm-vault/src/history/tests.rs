@@ -671,8 +671,9 @@ mod api {
             let recording =
                 crate::history::scope::begin(&vault_id, &Source::new(Action::RenameEnvironment));
             crate::history::scope::renamed_environment(&recording, "default", "prod");
-            let mut values =
-                crate::read_all_environments_unlocked(directory, &vault_id)?.expect("the values");
+            let ((values, _), _pin) =
+                crate::read_all_environments_for_write_unlocked(directory, &vault_id)?;
+            let mut values = values.expect("the values");
             let default = values.remove("default").expect("the default environment");
             let renamed = std::collections::HashMap::from([("prod".to_owned(), default)]);
             crate::write_all_environments_unlocked(
@@ -1343,4 +1344,143 @@ fn a_computer_s_phrases_name_only_what_it_has() {
             .to_string()
             .contains(Device::CURRENT.this())
     );
+}
+
+#[test]
+fn open_maintained_reads_unpinned_and_pins_lock_during_maintenance_writes() {
+    use crate::companion::Checked;
+    use crate::history::store::{AdmissionInventory, HistoryStore, RecordError};
+    use lpm_env_companion::keyring::{Approval, SystemRandom};
+    use zeroize::Zeroizing;
+
+    struct PinObservingStore<'a> {
+        inner: FileCompanion<'a>,
+        initial_read_released_lock: bool,
+        write_released_lock: bool,
+        writes_seen: usize,
+        reads_seen: usize,
+    }
+
+    impl lifecycle::LifecycleStore for PinObservingStore<'_> {
+        fn read(&mut self, account: &CompanionAccount) -> Result<Option<Vec<u8>>, String> {
+            self.inner.read(account)
+        }
+
+        fn commit(&mut self, mutations: Vec<lifecycle::Mutation>) -> Result<(), String> {
+            self.writes_seen += 1;
+            let gen_before = crate::storage_transaction::vault_lock_release_generation();
+            crate::storage_transaction::with_vault_lock_released(|| ())?;
+            if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+                self.write_released_lock = true;
+            }
+            self.inner.commit(mutations)
+        }
+    }
+
+    impl crate::companion::CompanionBackend for PinObservingStore<'_> {
+        fn inventory(&mut self, vault_id: &str) -> Result<Vec<CompanionAccount>, String> {
+            self.inner.inventory(vault_id)
+        }
+
+        fn read_overrides_beside_values(
+            &mut self,
+            vault_id: &str,
+        ) -> Result<Option<Checked>, String> {
+            self.inner.read_overrides_beside_values(vault_id)
+        }
+
+        fn read_protection_beside_values(
+            &mut self,
+            vault_id: &str,
+        ) -> Result<Option<Checked>, String> {
+            self.inner.read_protection_beside_values(vault_id)
+        }
+    }
+
+    impl HistoryStore for PinObservingStore<'_> {
+        fn read_following_values(
+            &mut self,
+            account: &CompanionAccount,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, RecordError> {
+            self.reads_seen += 1;
+            if self.reads_seen == 1 {
+                let gen_before = crate::storage_transaction::vault_lock_release_generation();
+                crate::storage_transaction::with_vault_lock_released(|| ())
+                    .map_err(RecordError::Store)?;
+                if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+                    self.initial_read_released_lock = true;
+                }
+            }
+            self.inner.read_following_values(account)
+        }
+
+        fn replace(&mut self, account: &CompanionAccount, bytes: &[u8]) -> Result<(), String> {
+            self.writes_seen += 1;
+            let gen_before = crate::storage_transaction::vault_lock_release_generation();
+            crate::storage_transaction::with_vault_lock_released(|| ())?;
+            if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+                self.write_released_lock = true;
+            }
+            self.inner.replace(account, bytes)
+        }
+
+        fn delete(&mut self, account: &CompanionAccount) -> Result<(), String> {
+            self.inner.delete(account)
+        }
+
+        fn admission_inventory(&mut self, vault_id: &str) -> Result<AdmissionInventory, String> {
+            self.inner.admission_inventory(vault_id)
+        }
+
+        fn claimed_approval(&mut self, _vault_id: &str) -> Result<Approval, String> {
+            // Claim Protected over a FileStore key so open_maintained executes
+            // a real key-rotation maintenance write.
+            Ok(Approval::Protected)
+        }
+
+        fn verified_approval(&mut self, _vault_id: &str) -> Result<Option<Approval>, String> {
+            Ok(Some(Approval::Protected))
+        }
+    }
+
+    with_temp_vault_home(|_home| {
+        force_file_vault();
+        assert!(matches!(set("TOKEN", "v1"), Outcome::Recorded { .. }));
+
+        with_vault_transaction(|directory| {
+            // Rewrite the seeded FileStore key to Approval::Automatic so
+            // claiming Approval::Protected triggers a real KeyMaintenance::Rotate.
+            {
+                let mut companion = FileCompanion::open(directory)?;
+                let head = companion.read(&head_account(VAULT))?.expect("head");
+                let key = companion.read(&key_account(VAULT))?.expect("key");
+                let mut opened = Opened::open(VAULT, &head, &key).map_err(|e| e.to_string())?;
+                opened.record.set_approval_at_generation(Approval::Automatic);
+                companion.replace(&key_account(VAULT), &opened.record.encode())?;
+            }
+            let mut store = PinObservingStore {
+                inner: FileCompanion::open(directory)?,
+                initial_read_released_lock: false,
+                write_released_lock: false,
+                writes_seen: 0,
+                reads_seen: 0,
+            };
+            super::record::open_maintained(&mut store, VAULT, &mut SystemRandom)
+                .map_err(|e| e.to_string())?;
+            assert!(
+                store.initial_read_released_lock,
+                "initial open_maintained read must stay unpinned so approval prompts do not hold `.vault-keychain.lock`"
+            );
+            assert!(
+                store.writes_seen > 0,
+                "key rotation maintenance must execute at least one write"
+            );
+            assert!(
+                !store.write_released_lock,
+                "maintenance writes inside open_maintained must keep `.vault-keychain.lock` pinned"
+            );
+            Ok(())
+        })
+        .expect("open_maintained pin check succeeds");
+    });
 }

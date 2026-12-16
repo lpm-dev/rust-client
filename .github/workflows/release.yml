@@ -675,6 +675,32 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Verify macOS broker release hardening
+        if: runner.os == 'macOS'
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="target/${MATRIX_TARGET}/release/lpm-rs"
+          python3 - "$BIN" <<'PY'
+          import re
+          import sys
+
+          with open(sys.argv[1], "rb") as f:
+              data = f.read()
+
+          notarized = b'and identifier "dev.lpm.vault.agent" and notarized'
+          if notarized not in data:
+              sys.exit("ERROR: release macOS binary is missing notarized broker peer requirement")
+
+          for m in re.finditer(rb'and identifier "dev\.lpm\.vault\.agent"(?: and notarized)?', data):
+              if not m.group(0).endswith(b" and notarized"):
+                  sys.exit("ERROR: release macOS binary contains un-notarized broker peer requirement")
+
+          if b"LPM_ACCEPTANCE_BROKER_SOCKET" in data:
+              sys.exit("ERROR: release macOS binary must not include acceptance-test broker socket hook")
+          PY
+
       - name: Build portable GNU Linux binary
         if: matrix.portable_glibc == true
         env:

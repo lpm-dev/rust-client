@@ -2290,27 +2290,46 @@ mod tests {
     }
 
     #[test]
-    fn current_engine_keeps_protected_v1_dormant_until_final_stack_pr() {
-        let mut marker = Marker::empty("proj-1", ProjectState::Active);
-        marker
+    fn current_engine_accepts_protected_v1_and_refuses_future_protected_versions() {
+        let mut marker_v1 = Marker::empty("proj-1", ProjectState::Active);
+        marker_v1
             .features
             .insert(PROTECTION_FEATURE.to_owned(), protected_feature_entry());
-        let gate = ProjectGate::Marked(marker);
+        let gate_v1 = ProjectGate::Marked(marker_v1);
+        for op in [
+            Operation::ReadExcludingOverrides,
+            Operation::ReadApplyingOverrides,
+            Operation::Write,
+            Operation::Maintenance,
+        ] {
+            assert!(
+                gate_v1.authorize(op).is_ok(),
+                "v1 must be accepted for {op:?}"
+            );
+        }
+
+        let mut future_entry = protected_feature_entry();
+        future_entry.version = PROTECTION_VERSION + 1;
+        let mut marker_v2 = Marker::empty("proj-1", ProjectState::Active);
+        marker_v2
+            .features
+            .insert(PROTECTION_FEATURE.to_owned(), future_entry);
+        let gate_v2 = ProjectGate::Marked(marker_v2);
         for op in [
             Operation::ReadExcludingOverrides,
             Operation::ReadApplyingOverrides,
             Operation::Write,
         ] {
             assert_eq!(
-                gate.authorize(op),
+                gate_v2.authorize(op),
                 Err(GateError::Unsupported {
                     feature: PROTECTION_FEATURE.to_owned(),
-                    version: PROTECTION_VERSION,
+                    version: PROTECTION_VERSION + 1,
                     level: Level::Refuse,
                 })
             );
         }
-        assert!(gate.authorize(Operation::Maintenance).is_ok());
+        assert!(gate_v2.authorize(Operation::Maintenance).is_ok());
     }
 
     #[test]

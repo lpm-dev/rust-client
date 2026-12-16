@@ -941,6 +941,7 @@ fn change_overrides(
 ) -> Result<crate::companion::overrides::change::ChangePlan, String> {
     with_vault_transaction(|directory| {
         change_overrides_unlocked(directory, VAULT, edits, crate::overrides::Expect::Nothing)
+            .map(|(plan, _)| plan)
     })
 }
 
@@ -2133,100 +2134,54 @@ fn try_get_all_environments_with_protection_reports_override_access_when_protect
         );
 
         // Enable protection and verify protected read reports HMAC-keyed override access.
-        #[cfg(feature = "internal-test-protected-v1")]
-        {
-            struct AcceptProtectedGuard(Option<std::ffi::OsString>);
-            impl Drop for AcceptProtectedGuard {
-                fn drop(&mut self) {
-                    // SAFETY: guarded by `with_temp_vault_home` global test lock.
-                    unsafe {
-                        match &self.0 {
-                            Some(prev) => {
-                                std::env::set_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1", prev)
-                            }
-                            None => std::env::remove_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1"),
-                        }
-                    }
-                }
-            }
-            let _accept_guard =
-                AcceptProtectedGuard(std::env::var_os("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1"));
-            // SAFETY: guarded by `with_temp_vault_home` global test lock.
-            unsafe {
-                std::env::set_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1", "1");
-            }
-
-            let mut protected_marker = crate::companion::marker::Marker::empty(
+        let mut protected_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+        protected_marker.features.insert(
+            crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+            crate::companion::protection::protected_feature_entry(),
+        );
+        let protection_record = crate::ProtectionRecord::empty(VAULT);
+        let marker_bytes = protected_marker.encode().expect("encode marker");
+        let prot_bytes = protection_record.encode().expect("encode protection");
+        with_vault_transaction(|dir| {
+            commit_unchecked(
+                dir,
                 VAULT,
-                crate::companion::marker::ProjectState::Active,
-            );
-            protected_marker.features.insert(
-                crate::companion::protection::PROTECTION_FEATURE.to_owned(),
-                crate::companion::protection::protected_feature_entry(),
-            );
-            let protection_record = crate::ProtectionRecord::empty(VAULT);
-            let marker_bytes = protected_marker.encode().expect("encode marker");
-            let prot_bytes = protection_record.encode().expect("encode protection");
-            with_vault_transaction(|dir| {
-                commit_unchecked(
-                    dir,
-                    VAULT,
-                    vec![
-                        write(marker_account(), marker_bytes),
-                        write(
-                            crate::companion::protection::protection_account(VAULT),
-                            prot_bytes,
-                        ),
-                    ],
-                )
-            })
-            .expect("seed protection");
-
-            let marker_protected = tempfile::tempdir().expect("marker dir");
-            let stored_protected = crate::override_marker::reporting_to(
-                vec![marker_protected.path().to_path_buf()],
-                || crate::try_get_all_environments_with_protection(&project),
+                vec![
+                    write(marker_account(), marker_bytes),
+                    write(
+                        crate::companion::protection::protection_account(VAULT),
+                        prot_bytes,
+                    ),
+                ],
             )
-            .expect("protected read");
-            assert!(stored_protected.protection.is_protected());
-            assert_eq!(
-                std::fs::read_dir(marker_protected.path())
-                    .expect("read marker dir")
-                    .count(),
-                1,
-                "protected read that loads overrides for taint must report override access"
-            );
-        }
+        })
+        .expect("seed protection");
+
+        let marker_protected = tempfile::tempdir().expect("marker dir");
+        let stored_protected = crate::override_marker::reporting_to(
+            vec![marker_protected.path().to_path_buf()],
+            || crate::try_get_all_environments_with_protection(&project),
+        )
+        .expect("protected read");
+        assert!(stored_protected.protection.is_protected());
+        assert_eq!(
+            std::fs::read_dir(marker_protected.path())
+                .expect("read marker dir")
+                .count(),
+            1,
+            "protected read that loads overrides for taint must report override access"
+        );
     });
 }
 
-#[cfg(feature = "internal-test-protected-v1")]
 #[test]
 fn copy_environment_with_schema_secrets_reports_override_access_without_deadlocking_on_cold_hmac_key()
  {
     with_temp_vault_home(|home| {
         force_file_vault();
-        struct AcceptProtectedGuard(Option<std::ffi::OsString>);
-        impl Drop for AcceptProtectedGuard {
-            fn drop(&mut self) {
-                // SAFETY: guarded by `with_temp_vault_home` global test lock.
-                unsafe {
-                    match &self.0 {
-                        Some(prev) => {
-                            std::env::set_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1", prev)
-                        }
-                        None => std::env::remove_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1"),
-                    }
-                }
-            }
-        }
-        let _accept_guard =
-            AcceptProtectedGuard(std::env::var_os("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1"));
-        // SAFETY: guarded by `with_temp_vault_home` global test lock.
-        unsafe {
-            std::env::set_var("LPM_INTERNAL_TEST_ACCEPT_PROTECTED_V1", "1");
-        }
-
         let project = home.join("copy-deadlock-proj");
         std::fs::create_dir_all(&project).expect("create project dir");
         std::fs::write(
@@ -2352,6 +2307,8 @@ fn stored_environments_run_environment_excluding_overrides_preserves_brokered_an
         overrides,
         protection: crate::EffectiveProtection::Protected(crate::ProtectionRecord::empty(VAULT)),
         brokered: crate::EffectiveBrokered::Mirror(mirror),
+        values_projected: false,
+        cross_class_tainted_keys: std::collections::BTreeSet::new(),
     };
 
     assert_eq!(stored.environment_names(), vec!["default", "staging"]);

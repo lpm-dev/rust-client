@@ -1,0 +1,33 @@
+[package]
+name = "lpm-broker-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Synchronous raw-libxpc client for LPM Vault Agent, with an acceptance-test-only Unix-socket fake"
+
+[dependencies]
+lpm-broker-protocol = { workspace = true }
+lpm-common = { workspace = true, optional = true }
+lpm-env-companion = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+zeroize = { version = "1", features = ["std"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", default-features = false, features = ["std"] }
+libc = "0.2"
+lpm-common = { workspace = true }
+
+[dev-dependencies]
+lpm-common = { workspace = true }
+lpm-env-companion = { workspace = true }
+serde_json = { workspace = true }
+tempfile = "3"
+zeroize = { version = "1", features = ["std"] }
+
+[features]
+acceptance-test-hooks = ["dep:lpm-common", "dep:lpm-env-companion", "dep:serde_json", "dep:zeroize"]
+
+[lints]
+workspace = true

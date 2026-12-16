@@ -1718,7 +1718,7 @@ pub async fn run(
                 inspector_state.set_mask_patterns(Some(Arc::clone(&patterns)));
                 let _ = lpm_common::secret_mask::activate_for_session(patterns);
             }
-            Ok(lpm_runner::script::ProjectMaskingState::FailClosed(reason)) => {
+            Ok(lpm_runner::script::ProjectMaskingState::FailClosed { reason, .. }) => {
                 tracing::warn!(
                     "could not load secret-masking patterns for dev inspector ({reason}); failing closed"
                 );

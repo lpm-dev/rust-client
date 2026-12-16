@@ -727,6 +727,10 @@ impl LazyHistoryClassifier {
                             all.protection = lpm_vault::EffectiveProtection::FailClosed {
                                 reason: "protection state changed during history reveal".to_owned(),
                             };
+                        } else if all.values_projected {
+                            all.protection = lpm_vault::EffectiveProtection::FailClosed {
+                                reason: "cannot verify historical values against excluded environment classes; approve all environments in LPM Vault".to_owned(),
+                            };
                         }
                         let schema = self.config.as_ref().and_then(|c| c.env_schema.as_ref());
                         self.taint_patterns = Some(

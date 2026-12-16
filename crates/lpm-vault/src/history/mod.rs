@@ -219,10 +219,28 @@ pub(crate) fn finish_scope(directory: &VaultStorageDirectory) {
         if tracked.after.is_none() {
             continue;
         }
-        let outcome = with_history_store!(directory, |store| record::record(
-            store, &vault_id, &tracked
-        ))
+        let outcome = crate::broker::with_operation_scope(
+            &vault_id,
+            crate::broker::EnvironmentScope::AllProjectEnvironments,
+            || {
+                let _pin = crate::storage_transaction::enter_vault_lock_pin();
+                with_history_store!(directory, |store| record::record(
+                    store, &vault_id, &tracked
+                ))
+            },
+        )
         .unwrap_or_else(|error| Outcome::NotRecorded(NotRecorded::Failed(error)));
+        if matches!(outcome, Outcome::Recorded { .. }) {
+            let is_protected = crate::broker::was_vault_protected_in_scope(&vault_id)
+                || crate::companion::known_gate(&vault_id).is_some_and(|gate| {
+                    crate::companion::protection::is_protected_marker(gate.marker())
+                });
+            crate::broker::notify_project_changed(
+                &vault_id,
+                crate::broker::EnvironmentScope::AllProjectEnvironments,
+                is_protected,
+            );
+        }
         OUTCOMES.with_borrow_mut(|outcomes| outcomes.push(Recorded { vault_id, outcome }));
     }
 }

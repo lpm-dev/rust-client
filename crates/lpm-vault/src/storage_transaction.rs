@@ -58,6 +58,7 @@ struct HomePrivacyCheck {
     unprotected: OnceLock<Option<Arc<str>>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct VaultStorageDirectory {
     directory: Arc<Dir>,
     display: PathBuf,
@@ -1071,6 +1072,222 @@ fn with_vault_transaction_before_lock<T>(
     )
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct ActiveTransactionLock {
+    directory: VaultStorageDirectory,
+    lock: Option<lpm_common::SingleFileExclusiveLockHandle>,
+    poisoned: bool,
+    pin_depth: usize,
+    release_generation: u64,
+}
+
+thread_local! {
+    static ACTIVE_TRANSACTION_LOCK: std::cell::RefCell<Option<ActiveTransactionLock>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ActiveTransactionLockGuard {
+    previous: Option<ActiveTransactionLock>,
+}
+
+impl Drop for ActiveTransactionLockGuard {
+    fn drop(&mut self) {
+        ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
+            *slot = self.previous.take();
+        });
+    }
+}
+
+/// Returns whether this thread currently holds `.vault-keychain.lock`.
+#[inline]
+pub(crate) fn is_vault_lock_held() -> bool {
+    ACTIVE_TRANSACTION_LOCK
+        .with_borrow(|slot| slot.as_ref().is_some_and(|active| active.lock.is_some()))
+}
+
+/// Returns how many times the active `.vault-keychain.lock` has been
+/// temporarily released and reacquired.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[inline]
+pub(crate) fn vault_lock_release_generation() -> u64 {
+    ACTIVE_TRANSACTION_LOCK
+        .with_borrow(|slot| slot.as_ref().map_or(0, |active| active.release_generation))
+}
+
+/// Verifies that if this thread entered a vault transaction lock, the lock is
+/// still held and validated (not poisoned after a failed reacquire).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn ensure_vault_lock_healthy() -> Result<(), String> {
+    ACTIVE_TRANSACTION_LOCK.with_borrow(|slot| match slot.as_ref() {
+        None => Ok(()),
+        Some(active) if active.poisoned || active.lock.is_none() => Err(
+            "vault transaction lock was invalidated after a failed reacquire; refusing to mutate storage without a validated lock".to_owned(),
+        ),
+        Some(_) => Ok(()),
+    })
+}
+
+/// RAII guard preventing [`with_vault_lock_released`] from dropping
+/// `.vault-keychain.lock` while a transaction journal is open or during a
+/// post-release base re-read.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct VaultLockPinGuard {
+    active: bool,
+}
+
+impl Drop for VaultLockPinGuard {
+    fn drop(&mut self) {
+        if self.active {
+            ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
+                if let Some(active) = slot.as_mut() {
+                    active.pin_depth = active.pin_depth.saturating_sub(1);
+                }
+            });
+        }
+    }
+}
+
+/// Pins `.vault-keychain.lock` so blocking helper calls inside its dynamic
+/// extent never drop the lock (for example while a journal is active).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn enter_vault_lock_pin() -> VaultLockPinGuard {
+    let active = ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
+        if let Some(active) = slot.as_mut() {
+            active.pin_depth += 1;
+            true
+        } else {
+            false
+        }
+    });
+    VaultLockPinGuard { active }
+}
+
+/// Runs `work` with `.vault-keychain.lock` pinned (never released).
+#[cfg(all(test, unix))]
+pub(crate) fn with_vault_lock_pinned<T>(work: impl FnOnce() -> T) -> T {
+    let _pin = enter_vault_lock_pin();
+    work()
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn reacquire_validated_vault_lock(
+    directory: &VaultStorageDirectory,
+) -> Result<lpm_common::SingleFileExclusiveLockHandle, String> {
+    let lock_file = directory.open_lock(TRANSACTION_LOCK_NAME, "vault transaction lock")?;
+    let verification_file = lock_file
+        .try_clone()
+        .map_err(|error| format!("failed to duplicate vault transaction lock: {error}"))?;
+    let lock =
+        lpm_common::acquire_single_file_exclusive_lock_from_file(lock_file).map_err(|error| {
+            format!("failed to reacquire vault transaction lock after prompt: {error}")
+        })?;
+    directory.validate_directory_path()?;
+    directory.validate_lock_path(
+        &verification_file,
+        OsStr::new(TRANSACTION_LOCK_NAME),
+        "vault transaction lock",
+    )?;
+    Ok(lock)
+}
+
+/// Temporarily releases the home-wide `.vault-keychain.lock` around a blocking
+/// approval prompt or broker round trip so other projects and LPM Vault are
+/// never stalled while waiting for the user.
+///
+/// Never releases the lock when pinned (e.g. while a transaction journal is
+/// open). Reacquires and revalidates the lock and directory path before
+/// returning, poisoning the lock slot fail-closed if reacquisition or path
+/// validation fails.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn with_vault_lock_released<T>(prompt: impl FnOnce() -> T) -> Result<T, String> {
+    let action = ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
+        let Some(active) = slot.as_mut() else {
+            return Ok(None);
+        };
+        if active.poisoned {
+            return Err(
+                "vault transaction lock was invalidated after a previous lock validation failure"
+                    .to_owned(),
+            );
+        }
+        if active.pin_depth > 0 {
+            // Keep the lock held while a journal is active or a post-release
+            // base re-read is in progress.
+            return Ok(None);
+        }
+        let Some(_released) = active.lock.take() else {
+            return Err("vault transaction lock is not held".to_owned());
+        };
+        active.release_generation = active.release_generation.wrapping_add(1);
+        Ok(Some(active.directory.clone()))
+    })?;
+
+    let Some(directory) = action else {
+        return Ok(prompt());
+    };
+
+    struct PanicReacquireGuard {
+        directory: VaultStorageDirectory,
+        completed: bool,
+    }
+    impl Drop for PanicReacquireGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                match reacquire_validated_vault_lock(&self.directory) {
+                    Ok(lock) => {
+                        ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
+                            if let Some(active) = slot.as_mut() {
+                                active.lock = Some(lock);
+                            }
+                        });
+                        crate::companion::forget_all();
+                        crate::fallback::forget_scoped_data_key();
+                    }
+                    Err(_) => {
+                        ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
+                            if let Some(active) = slot.as_mut() {
+                                active.lock = None;
+                                active.poisoned = true;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut guard = PanicReacquireGuard {
+        directory: directory.clone(),
+        completed: false,
+    };
+
+    let output = prompt();
+    guard.completed = true;
+
+    match reacquire_validated_vault_lock(&directory) {
+        Ok(lock) => {
+            ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
+                if let Some(active) = slot.as_mut() {
+                    active.lock = Some(lock);
+                }
+            });
+            crate::companion::forget_all();
+            crate::fallback::forget_scoped_data_key();
+            Ok(output)
+        }
+        Err(error) => {
+            ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
+                if let Some(active) = slot.as_mut() {
+                    active.lock = None;
+                    active.poisoned = true;
+                }
+            });
+            Err(error)
+        }
+    }
+}
+
 fn with_directory_transaction<T>(
     directory: VaultStorageDirectory,
     before_lock: Option<impl FnOnce() -> Result<(), String>>,
@@ -1091,7 +1308,7 @@ fn with_directory_transaction<T>(
             "vault transaction lock",
         )?;
     }
-    let _lock = lpm_common::acquire_single_file_exclusive_lock_from_file(lock_file)
+    let lock = lpm_common::acquire_single_file_exclusive_lock_from_file(lock_file)
         .map_err(|error| format!("failed to acquire vault transaction lock: {error}"))?;
     directory.validate_directory_path()?;
     directory.validate_lock_path(
@@ -1099,13 +1316,50 @@ fn with_directory_transaction<T>(
         OsStr::new(TRANSACTION_LOCK_NAME),
         "vault transaction lock",
     )?;
-    let scope = LockScope::enter();
-    let result = operation(&directory);
-    if scope.companion.is_outermost() {
-        // History records what the operation stored, whether or not it
-        // failed after a values write; its own failures never change the
-        // operation's result.
-        crate::history::finish_scope(&directory);
+    struct OutermostBrokerCleanupGuard {
+        outermost: bool,
+        finished_normally: bool,
+    }
+    impl Drop for OutermostBrokerCleanupGuard {
+        fn drop(&mut self) {
+            if self.outermost && !self.finished_normally {
+                crate::broker::discard_deferred_notices();
+                crate::broker::clear_protected_vaults_in_scope();
+            }
+        }
+    }
+
+    let mut broker_cleanup = OutermostBrokerCleanupGuard {
+        outermost: false,
+        finished_normally: false,
+    };
+    let (result, is_outermost) = {
+        let previous = ACTIVE_TRANSACTION_LOCK.with_borrow_mut(|slot| {
+            slot.replace(ActiveTransactionLock {
+                directory: directory.clone(),
+                lock: Some(lock),
+                poisoned: false,
+                pin_depth: 0,
+                release_generation: 0,
+            })
+        });
+        let _lock_guard = ActiveTransactionLockGuard { previous };
+        let scope = LockScope::enter();
+        let outermost = scope.companion.is_outermost();
+        broker_cleanup.outermost = outermost;
+        let result = operation(&directory);
+        if outermost {
+            // History records what the operation stored, whether or not it
+            // failed after a values write; its own failures never change the
+            // operation's result.
+            crate::history::finish_scope(&directory);
+        }
+        (result, outermost)
+    };
+    broker_cleanup.finished_normally = true;
+    if is_outermost {
+        crate::broker::flush_deferred_notices();
+        crate::broker::clear_protected_vaults_in_scope();
     }
     result
 }
@@ -1141,6 +1395,18 @@ pub(crate) fn try_acquire_named_lock(
     label: &str,
 ) -> Result<Option<lpm_common::SingleFileExclusiveLockHandle>, String> {
     let directory = VaultStorageDirectory::open_lpm()?;
+    let lock_file = directory.open_lock(name, label)?;
+    lpm_common::try_acquire_single_file_exclusive_lock_from_file(lock_file)
+        .map_err(|error| format!("failed to acquire {label}: {error}"))
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn try_acquire_named_lock_at(
+    root: &Path,
+    name: &str,
+    label: &str,
+) -> Result<Option<lpm_common::SingleFileExclusiveLockHandle>, String> {
+    let directory = VaultStorageDirectory::open_root(root)?;
     let lock_file = directory.open_lock(name, label)?;
     lpm_common::try_acquire_single_file_exclusive_lock_from_file(lock_file)
         .map_err(|error| format!("failed to acquire {label}: {error}"))

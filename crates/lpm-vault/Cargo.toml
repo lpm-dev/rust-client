@@ -8,6 +8,8 @@ repository.workspace = true
 description = "Secure local secret storage for LPM projects"
 
 [dependencies]
+lpm-broker-client = { workspace = true }
+lpm-broker-protocol = { workspace = true }
 lpm-common = { workspace = true }
 lpm-env = { workspace = true }
 lpm-env-companion = { workspace = true }
@@ -66,6 +68,7 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [dev-dependencies]
+lpm-broker-client = { workspace = true, features = ["acceptance-test-hooks"] }
 lpm-common = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
@@ -73,8 +76,7 @@ tracing-subscriber = { workspace = true }
 wiremock = "0.6"
 
 [features]
-acceptance-test-hooks = []
-internal-test-protected-v1 = ["lpm-env-companion/internal-test-protected-v1"]
+acceptance-test-hooks = ["lpm-broker-client/acceptance-test-hooks"]
 
 [lints]
 workspace = true

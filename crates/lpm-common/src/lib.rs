@@ -95,14 +95,21 @@ pub use bounded_read::{
 };
 pub use command_name::{PortableCommandNameError, validate_portable_command_name};
 pub use error::{
-    ArtifactUnavailableErrorContext, ArtifactUnavailableKind, ENV_HIDDEN_DESTINATION_NOT_APPROVED,
+    ArtifactUnavailableErrorContext, ArtifactUnavailableKind, ENV_BROKER_APPROVAL_CANCELLED,
+    ENV_BROKER_APPROVAL_DECLINED, ENV_BROKER_APPROVAL_UNAVAILABLE, ENV_BROKER_CLIENT_UNSUPPORTED,
+    ENV_BROKER_CREDENTIAL_HELD, ENV_BROKER_HELPER_IMPOSTOR, ENV_BROKER_HELPER_INCOMPATIBLE,
+    ENV_BROKER_HELPER_OFF, ENV_BROKER_HELPER_UNRESPONSIVE, ENV_BROKER_LOCAL_NETWORK_DENIED,
+    ENV_BROKER_MAC_LOCKED, ENV_BROKER_OPERATION_FORBIDDEN, ENV_BROKER_PORTS_EXHAUSTED,
+    ENV_BROKER_RELAY_THROTTLED, ENV_BROKER_SANDBOX_DETECTED, ENV_BROKER_SCOPE_DENIED,
+    ENV_BROKER_SESSION_REFUSED, ENV_HIDDEN_DESTINATION_NOT_APPROVED,
     ENV_HIDDEN_DESTINATION_NOT_APPROVED_MESSAGE, ENV_HIDDEN_REQUIRED_KEY_HIDDEN,
     ENV_HIDDEN_REVEAL_UNAVAILABLE, ENV_HIDDEN_REVEAL_UNAVAILABLE_MESSAGE,
-    ENV_HIDDEN_WEAKEN_REFUSED, EngineMismatchErrorContext, EnvHiddenErrorContext, LpmError,
-    NpmFirewallBlockSource, NpmFirewallBlockedErrorContext, NpmFirewallBlockedPackage,
-    NpmFirewallBypassedPackage, OTP_REQUIRED_HELP, PoolAttributionRetry, ResolutionErrorContext,
-    ResolutionFailureKind, SecurityApprovalRequiredErrorContext, SocketFirewallBlockedErrorContext,
-    SocketFirewallBlockedPackage, TyposquatErrorContext, TyposquatErrorFinding, UsageKind,
+    ENV_HIDDEN_WEAKEN_REFUSED, EngineMismatchErrorContext, EnvBrokerErrorContext,
+    EnvHiddenErrorContext, LpmError, NpmFirewallBlockSource, NpmFirewallBlockedErrorContext,
+    NpmFirewallBlockedPackage, NpmFirewallBypassedPackage, OTP_REQUIRED_HELP, PoolAttributionRetry,
+    ResolutionErrorContext, ResolutionFailureKind, SecurityApprovalRequiredErrorContext,
+    SocketFirewallBlockedErrorContext, SocketFirewallBlockedPackage, TyposquatErrorContext,
+    TyposquatErrorFinding, UsageKind,
 };
 pub use global_fs::{
     GlobalInstallDirectory, GlobalInstallsDirectory, GlobalStateDirectories, open_global_directory,

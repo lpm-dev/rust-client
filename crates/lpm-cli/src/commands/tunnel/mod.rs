@@ -518,7 +518,7 @@ pub(crate) async fn run_start(
             inspector_state.set_mask_patterns(Some(Arc::clone(&patterns)));
             let _ = lpm_common::secret_mask::activate_for_session(patterns);
         }
-        Ok(lpm_runner::script::ProjectMaskingState::FailClosed(reason)) => {
+        Ok(lpm_runner::script::ProjectMaskingState::FailClosed { reason, .. }) => {
             tracing::warn!(
                 "could not load secret-masking patterns for tunnel inspector ({reason}); failing closed"
             );
@@ -1883,7 +1883,7 @@ fn project_inspector_state(
         lpm_runner::script::ProjectMaskingState::Protected(Some(patterns)) => {
             state.set_mask_patterns(Some(patterns));
         }
-        lpm_runner::script::ProjectMaskingState::FailClosed(reason) => {
+        lpm_runner::script::ProjectMaskingState::FailClosed { reason, .. } => {
             tracing::warn!(
                 "could not load secret-masking patterns for inspector observer ({reason}); failing closed"
             );
@@ -1910,7 +1910,12 @@ async fn load_review_masking_state(project_dir: &Path) -> lpm_runner::script::Pr
         lpm_runner::script::load_project_mask_patterns(&dir, None, None, true)
     })
     .await
-    .unwrap_or_else(|error| lpm_runner::script::ProjectMaskingState::FailClosed(error.to_string()))
+    .unwrap_or_else(
+        |error| lpm_runner::script::ProjectMaskingState::FailClosed {
+            kind: lpm_runner::script::ProjectMaskingFailClosedKind::VaultUnavailableOrDamaged,
+            reason: error.to_string(),
+        },
+    )
 }
 
 fn mask_webhook_log_entries(
@@ -1921,7 +1926,7 @@ fn mask_webhook_log_entries(
         return;
     }
     match masking {
-        lpm_runner::script::ProjectMaskingState::FailClosed(reason) => {
+        lpm_runner::script::ProjectMaskingState::FailClosed { reason, .. } => {
             tracing::warn!(
                 "could not load secret-masking patterns for tunnel capture review ({reason}); failing closed"
             );
@@ -1972,7 +1977,7 @@ async fn mask_captured_webhook_for_review(
     masking: &lpm_runner::script::ProjectMaskingState,
 ) -> lpm_tunnel::webhook::CapturedWebhook {
     match masking {
-        lpm_runner::script::ProjectMaskingState::FailClosed(reason) => {
+        lpm_runner::script::ProjectMaskingState::FailClosed { reason, .. } => {
             tracing::warn!(
                 "could not load secret-masking patterns for tunnel capture detail ({reason}); failing closed"
             );
@@ -5557,7 +5562,10 @@ mod tests {
             lpm_common::secret_mask::SecretInput::value("WEBHOOK_SECRET", secret),
         ]);
         let protected = lpm_runner::script::ProjectMaskingState::Protected(Some(patterns));
-        let fail_closed = lpm_runner::script::ProjectMaskingState::FailClosed("damaged".into());
+        let fail_closed = lpm_runner::script::ProjectMaskingState::FailClosed {
+            kind: lpm_runner::script::ProjectMaskingFailClosedKind::VaultUnavailableOrDamaged,
+            reason: "damaged".into(),
+        };
 
         let mut entries = vec![lpm_tunnel::webhook_log::WebhookLogEntry {
             id: "req-1".into(),

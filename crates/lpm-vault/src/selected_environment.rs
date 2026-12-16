@@ -18,16 +18,24 @@ mod serde_oracle;
 
 /// Every environment of the stored payload, as [`parse_payload`] reads it.
 pub(crate) fn parse_all(json: &str) -> Result<EnvironmentMap, PayloadError> {
+    let mut environments = parse_all_exact(json)?;
+    if environments.is_empty() {
+        environments.insert(DEFAULT_ENVIRONMENT.to_owned(), HashMap::new());
+    }
+    Ok(environments)
+}
+
+/// Every environment literally present in the stored payload, without
+/// synthesizing an empty `default` map when the payload has no environments
+/// (used for broker-projected blobs where `default` may have been omitted).
+pub(crate) fn parse_all_exact(json: &str) -> Result<EnvironmentMap, PayloadError> {
     let mut environments = crate::history::ZeroizingValues::default();
-    let any = parse_payload(json, |reader, environment| {
+    let _any = parse_payload(json, |reader, environment| {
         secrets(
             reader,
             Some(environments.entry(environment.into_owned()).or_default()),
         )
     })?;
-    if !any {
-        environments.insert(DEFAULT_ENVIRONMENT.to_owned(), HashMap::new());
-    }
     Ok(std::mem::take(&mut *environments))
 }
 

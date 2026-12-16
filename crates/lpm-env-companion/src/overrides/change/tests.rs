@@ -1493,22 +1493,39 @@ fn purge_by_token_catches_url_query_encoded_variants_word_boundaries_and_refuses
         "spare capacity must not retain prior secret bytes"
     );
 
-    // Dormant protected v1 marker currently refuses Edit::Purge until protected v1
-    // is marked supported in the final Stack A PR (pin so the flip is explicit).
+    // Protected v1 allows Edit::Purge, while an unsupported future `protected`
+    // v2 marker continues to refuse with GateError::Unsupported.
     let mut protected_marker = overrides_marker();
     protected_marker.features.insert(
         crate::protection::PROTECTION_FEATURE.to_owned(),
         crate::protection::protected_feature_entry(),
     );
-    assert!(matches!(
+    assert!(
         plan(
             &ProjectGate::Marked(protected_marker),
             Some(record),
             vec![purge_with_tokens(&[], &[], &[], &["p@ssw0rd"])],
             None,
+        )
+        .is_ok()
+    );
+    let mut future_entry = crate::protection::protected_feature_entry();
+    future_entry.version = crate::protection::PROTECTION_VERSION + 1;
+    let mut future_marker = overrides_marker();
+    future_marker.features.insert(
+        crate::protection::PROTECTION_FEATURE.to_owned(),
+        future_entry,
+    );
+    assert!(matches!(
+        plan(
+            &ProjectGate::Marked(future_marker),
+            Some(record),
+            vec![purge_with_tokens(&[], &[], &[], &["p@ssw0rd"])],
+            None,
         ),
-        Err(PlanError::Refused(GateError::Unsupported { feature, .. }))
+        Err(PlanError::Refused(GateError::Unsupported { feature, version, .. }))
             if feature == crate::protection::PROTECTION_FEATURE
+                && version == crate::protection::PROTECTION_VERSION + 1
     ));
 
     // `max_stored_len` pruning skips tokens longer than every in-scope override
