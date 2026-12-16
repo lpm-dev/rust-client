@@ -2096,6 +2096,90 @@ pub static ENGINES_BUN_IGNORED: CheckEntry = CheckEntry {
     auto_fix: None,
 };
 
+pub static CRON_DISPATCHER_HEALTHY: CheckEntry = CheckEntry {
+    code: "cron_dispatcher_healthy",
+    name: "Cron dispatcher",
+    category: Category::Infrastructure,
+    tier: Tier::Extended,
+    description: "The per-user OS cron dispatcher is installed, points to the current lpm binary, and ticks on schedule.",
+    when_fires: "Emitted when enabled cron jobs exist and the OS dispatcher passes binary and heartbeat checks.",
+    remediation: "No action required.",
+    possible_severities: &[Severity::Pass],
+    auto_fix: None,
+};
+
+pub static CRON_ENTRY_MISSING: CheckEntry = CheckEntry {
+    code: "cron_entry_missing",
+    name: "Cron dispatcher missing",
+    category: Category::Infrastructure,
+    tier: Tier::Extended,
+    description: "Enabled cron jobs are registered in ~/.lpm/cron, but the per-user OS scheduler entry is missing.",
+    when_fires: "Emitted when enabled cron jobs exist but the launchd plist, systemd timer, crontab block, or Windows Task Scheduler entry is absent.",
+    remediation: "Run `lpm cron repair` to reinstall the OS cron dispatcher.",
+    possible_severities: &[Severity::Fail],
+    auto_fix: None,
+};
+
+pub static CRON_ENTRY_STALE_BINARY: CheckEntry = CheckEntry {
+    code: "cron_entry_stale_binary",
+    name: "Cron dispatcher binary path",
+    category: Category::Infrastructure,
+    tier: Tier::Extended,
+    description: "The OS cron dispatcher points to a missing or outdated lpm executable path.",
+    when_fires: "Emitted when the registered executable no longer exists or differs from the active lpm binary.",
+    remediation: "Run `lpm cron repair` to update the dispatcher executable path.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
+pub static CRON_STALLED: CheckEntry = CheckEntry {
+    code: "cron_stalled",
+    name: "Cron dispatcher heartbeat",
+    category: Category::Infrastructure,
+    tier: Tier::Extended,
+    description: "The OS cron dispatcher has not recorded a tick heartbeat within two expected wake intervals.",
+    when_fires: "Emitted when enabled cron jobs exist and `schedule.idx` shows no tick for more than twice the maximum wake-hint gap.",
+    remediation: "Run `lpm cron repair` and verify the OS scheduler is enabled (e.g., macOS Login Items or systemd user session).",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
+pub static CRON_LINGER_DISABLED: CheckEntry = CheckEntry {
+    code: "cron_linger_disabled",
+    name: "Linux systemd linger",
+    category: Category::Infrastructure,
+    tier: Tier::Extended,
+    description: "Linux systemd user lingering is disabled, so user cron timers pause when you log out.",
+    when_fires: "Emitted on Linux when systemd --user is active, cron jobs are enabled, and `loginctl show-user` reports `Linger=no`.",
+    remediation: "Run `loginctl enable-linger $USER` if you want scheduled jobs to run while logged out.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
+pub static CRON_PROJECT_MISSING: CheckEntry = CheckEntry {
+    code: "cron_project_missing",
+    name: "Cron project directories",
+    category: Category::Infrastructure,
+    tier: Tier::Extended,
+    description: "One or more registered cron jobs target a project directory that is missing or replaced.",
+    when_fires: "Emitted when a project-scoped cron job's directory does not exist or changed directory identity.",
+    remediation: "Run `lpm cron update <name> --cwd <new-path>` or `lpm cron remove <name>`.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
+pub static CRON_JOB_FAILING: CheckEntry = CheckEntry {
+    code: "cron_job_failing",
+    name: "Cron job status",
+    category: Category::Infrastructure,
+    tier: Tier::Extended,
+    description: "One or more enabled cron jobs failed on their most recent execution.",
+    when_fires: "Emitted when an enabled cron job's latest run recorded a failure, timeout, or unresolved environment.",
+    remediation: "Inspect output with `lpm cron logs <name>` and test via `lpm cron run <name>`.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
 /// Manifest-compat catalog entries in stable order (mirrors
 /// `lpm_workspace::MANIFEST_COMPAT_CATALOG`). Used by the runtime
 /// adapter in `commands::doctor` to look up the typed entry by code.
@@ -2283,6 +2367,14 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &SIGSTORE_VERIFY_DISABLED,
     &NAMED_QUERY_CHECKS_PASS,
     &NAMED_QUERY_CHECKS_FAILED,
+    // Cron scheduler
+    &CRON_DISPATCHER_HEALTHY,
+    &CRON_ENTRY_MISSING,
+    &CRON_ENTRY_STALE_BINARY,
+    &CRON_STALLED,
+    &CRON_LINGER_DISABLED,
+    &CRON_PROJECT_MISSING,
+    &CRON_JOB_FAILING,
 ];
 
 /// One row in the unified inventory surface used by `lpm doctor list`.

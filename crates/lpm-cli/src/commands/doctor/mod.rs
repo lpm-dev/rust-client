@@ -10,6 +10,7 @@ use std::time::Duration;
 
 mod check;
 mod config_file;
+mod cron;
 mod fix;
 mod global;
 mod install_fix;
@@ -972,6 +973,7 @@ async fn run_inner(
     // capabilities (kernel version, helper availability) rather than
     // current-project breakage.
     if all {
+        checks.extend(self::cron::check_cron_health());
         for check in
             check_script_policy_surface_with_global(&global_config, package_manifest.as_deref())
         {
