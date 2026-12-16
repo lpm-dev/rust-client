@@ -5,7 +5,7 @@ expression: snapshot
 {
   "success": true,
   "action": "list",
-  "count": 41,
+  "count": 42,
   "entries": [
     {
       "key": "save-prefix",
@@ -112,6 +112,12 @@ expression: snapshot
     {
       "key": "trust-policy-exclude",
       "value": [],
+      "source": "built-in default",
+      "group": "Supply-chain security"
+    },
+    {
+      "key": "block-exotic-subdeps",
+      "value": true,
       "source": "built-in default",
       "group": "Supply-chain security"
     },

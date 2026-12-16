@@ -46,8 +46,21 @@ pub(crate) fn is_up_to_date(
     let global = crate::commands::config::GlobalConfig::load_checked()?;
     crate::npm_firewall_config::config_policy_profile(&global)?;
     crate::lpm_insights_config::read_fetch_lpm_security_insights(&global)?;
-    super::socket_firewall::SocketFirewall::authorize(&global, project_dir, json_output)?;
-    crate::trust_policy_config::authorize_runtime_trust_policy_config(
+    let effective_posture = crate::security_approval::load_effective_authorized_posture()?;
+    super::socket_firewall::SocketFirewall::authorize_with_effective(
+        &effective_posture,
+        &global,
+        project_dir,
+        json_output,
+    )?;
+    crate::trust_policy_config::authorize_runtime_trust_policy_config_with_effective(
+        &effective_posture,
+        &global,
+        project_dir,
+        json_output,
+    )?;
+    let _ = crate::exotic_subdeps_config::resolve_runtime_block_exotic_subdeps_with_effective(
+        &effective_posture,
         &global,
         project_dir,
         json_output,
@@ -55,11 +68,13 @@ pub(crate) fn is_up_to_date(
     if super::peer::resolve_strict_peer_dependencies(None, &package, &global) {
         return Ok(false);
     }
-    let analysis_enabled = crate::source_analysis_config::resolve_install_time_source_analysis(
-        &global,
-        project_dir,
-        json_output,
-    )?;
+    let analysis_enabled =
+        crate::source_analysis_config::resolve_install_time_source_analysis_with_effective(
+            &effective_posture,
+            &global,
+            project_dir,
+            json_output,
+        )?;
     if analysis_enabled {
         return Ok(false);
     }
@@ -619,7 +634,7 @@ fn requires_install_access(lockfile: &lpm_lockfile::Lockfile) -> bool {
 }
 
 const WORKSPACE_SYNC_NOOP_FILENAME: &str = "workspace-sync-noop.json";
-const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 2;
+const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 3;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct FileStamp {
@@ -724,6 +739,7 @@ struct WorkspaceSyncNoopState {
     store_version: String,
     platform: String,
     auto_install_peers: bool,
+    block_exotic_subdeps: bool,
     frozen_ok: bool,
     routes_fingerprint: String,
     release_age_policy_key: Option<String>,
@@ -855,14 +871,30 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             .map_err(|e| format!("firewall config: {e}"))?;
         crate::lpm_insights_config::read_fetch_lpm_security_insights(&global)
             .map_err(|e| format!("insights config: {e}"))?;
-        super::socket_firewall::SocketFirewall::authorize(&global, root, options.json_output)
-            .map_err(|e| format!("Socket.dev firewall: {e}"))?;
-        crate::trust_policy_config::authorize_runtime_trust_policy_config(
+        let effective_posture = crate::security_approval::load_effective_authorized_posture()
+            .map_err(|e| format!("security posture: {e}"))?;
+        super::socket_firewall::SocketFirewall::authorize_with_effective(
+            &effective_posture,
+            &global,
+            root,
+            options.json_output,
+        )
+        .map_err(|e| format!("Socket.dev firewall: {e}"))?;
+        crate::trust_policy_config::authorize_runtime_trust_policy_config_with_effective(
+            &effective_posture,
             &global,
             root,
             options.json_output,
         )
         .map_err(|e| format!("trust policy: {e}"))?;
+        let block_exotic_subdeps =
+            crate::exotic_subdeps_config::resolve_runtime_block_exotic_subdeps_with_effective(
+                &effective_posture,
+                &global,
+                root,
+                options.json_output,
+            )
+            .map_err(|e| format!("exotic subdeps: {e}"))?;
         if super::peer::resolve_strict_peer_dependencies(
             options.strict_peer_dependencies_override,
             &workspace.root_package,
@@ -870,7 +902,8 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         ) {
             return Err("strict-peer-dependencies enabled".into());
         }
-        if crate::source_analysis_config::resolve_install_time_source_analysis(
+        if crate::source_analysis_config::resolve_install_time_source_analysis_with_effective(
+            &effective_posture,
             &global,
             root,
             options.json_output,
@@ -1043,6 +1076,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             store_version: store_version.to_string(),
             platform,
             auto_install_peers,
+            block_exotic_subdeps,
             frozen_ok: true,
             routes_fingerprint: routes.routing_fingerprint(),
             release_age_policy_key,
@@ -1177,16 +1211,34 @@ pub(crate) fn try_workspace_up_to_date(
     let global = crate::commands::config::GlobalConfig::load_checked()?;
     crate::npm_firewall_config::config_policy_profile(&global)?;
     crate::lpm_insights_config::read_fetch_lpm_security_insights(&global)?;
-    super::socket_firewall::SocketFirewall::authorize(&global, workspace_root, json_output)?;
-    crate::trust_policy_config::authorize_runtime_trust_policy_config(
+    let effective_posture = crate::security_approval::load_effective_authorized_posture()?;
+    super::socket_firewall::SocketFirewall::authorize_with_effective(
+        &effective_posture,
         &global,
         workspace_root,
         json_output,
     )?;
+    crate::trust_policy_config::authorize_runtime_trust_policy_config_with_effective(
+        &effective_posture,
+        &global,
+        workspace_root,
+        json_output,
+    )?;
+    let block_exotic_subdeps =
+        crate::exotic_subdeps_config::resolve_runtime_block_exotic_subdeps_with_effective(
+            &effective_posture,
+            &global,
+            workspace_root,
+            json_output,
+        )?;
+    if state.block_exotic_subdeps != block_exotic_subdeps {
+        return Ok(None);
+    }
     if super::peer::resolve_strict_peer_dependencies(None, &package, &global) {
         return Ok(None);
     }
-    if crate::source_analysis_config::resolve_install_time_source_analysis(
+    if crate::source_analysis_config::resolve_install_time_source_analysis_with_effective(
+        &effective_posture,
         &global,
         workspace_root,
         json_output,

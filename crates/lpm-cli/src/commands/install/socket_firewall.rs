@@ -87,6 +87,20 @@ impl SocketFirewall {
     /// Whether the firewall is on for a command in `project_dir`, after
     /// checking that turning it off there is approved; an install with
     /// nothing to download checks only this.
+    pub(crate) fn authorize_with_effective(
+        effective: &crate::security_approval::EffectiveAuthorizedPosture,
+        global: &GlobalConfig,
+        project_dir: &Path,
+        json_output: bool,
+    ) -> Result<bool, LpmError> {
+        crate::security_approval::resolve_runtime_socket_firewall_with_effective(
+            effective,
+            project_dir,
+            json_output,
+            crate::socket_config::firewall_request(global)?,
+        )
+    }
+
     pub(crate) fn authorize(
         global: &GlobalConfig,
         project_dir: &Path,

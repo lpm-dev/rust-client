@@ -94,6 +94,7 @@ pub(super) fn format_solution(
     root_dependencies: &RootDependencies,
     root_aliases: &HashMap<String, String>,
     skipped_dependencies: Vec<SkippedDependency>,
+    policy: &ResolverPolicy,
 ) -> Result<FormattedSolution, RejectedSolution> {
     let resolution_ids = resolution_ids_from_solution(&solution);
     let root_resolutions = root_resolutions_from_solution_with_ids(
@@ -115,6 +116,25 @@ pub(super) fn format_solution(
             .or_default()
             .push((pkg.clone(), ver_str.clone()));
         resolved_versions.insert(pkg.clone(), ver_str);
+    }
+
+    let mut skipped_edge_always: HashSet<(&ResolverPackage, &str, &str)> = HashSet::new();
+    let mut skipped_edge_exotic_only: HashSet<(&ResolverPackage, &str, &str)> = HashSet::new();
+    for skipped in &skipped_dependencies {
+        let key = (
+            &skipped.parent,
+            skipped.parent_version.as_str(),
+            skipped.local_name.as_str(),
+        );
+        if matches!(
+            skipped.reason,
+            SkippedDependencyReason::InvalidRange { .. }
+                | SkippedDependencyReason::ExoticSubdepBlocked { .. }
+        ) {
+            skipped_edge_always.insert(key);
+        } else {
+            skipped_edge_exotic_only.insert(key);
+        }
     }
 
     let mut resolved: Vec<ResolvedPackage> = solution
@@ -141,6 +161,13 @@ pub(super) fn format_solution(
                         continue;
                     }
                     let local_name = dependency.name;
+                    let edge_key = (&package, ver_str.as_str(), local_name);
+                    if skipped_edge_always.contains(&edge_key)
+                        || (skipped_edge_exotic_only.contains(&edge_key)
+                            && crate::specifier::exotic_subdep_kind(dependency.range).is_some())
+                    {
+                        continue;
+                    }
                     let target_name = dependency.alias.unwrap_or(local_name);
                     let split_target = ResolverPackage::from_transitive_dependency(
                         &package,
@@ -182,7 +209,7 @@ pub(super) fn format_solution(
             };
 
             let peer_bindings =
-                compute_resolved_peers(&package, &ver_str, cache, &resolved_peer_versions)?;
+                compute_resolved_peers(&package, &ver_str, cache, &resolved_peer_versions, policy)?;
             let peer_targets = peer_bindings
                 .iter()
                 .filter_map(|(peer, provider)| {
@@ -272,6 +299,23 @@ fn validate_selected_dependency_skips(
             }
         }
         error.get_or_insert_with(|| match &skipped.reason {
+            SkippedDependencyReason::ExoticSubdepBlocked { detail } => {
+                ResolveError::Resolution(Box::new(lpm_common::ResolutionErrorContext {
+                    package: CanonicalKey::from(&skipped.child).to_string(),
+                    requested: crate::spec_without_url_secrets(&skipped.requested).into_owned(),
+                    dependency: skipped.local_name.clone(),
+                    required_by: Some(format!(
+                        "{}@{}",
+                        CanonicalKey::from(&parent.package),
+                        parent.version
+                    )),
+                    kind: lpm_common::ResolutionFailureKind::PolicyBlocked,
+                    reason: detail.clone(),
+                    available_versions: None,
+                    newest_version: None,
+                    derivation: None,
+                }))
+            }
             SkippedDependencyReason::Fetch {
                 failure: Some(failure),
                 ..
@@ -596,9 +640,15 @@ mod root_resolution_tests {
             ("shared-dep".to_string(), "^1.0.0".to_string()),
         ]));
 
-        let FormattedSolution { packages, .. } =
-            format_solution(solution, &cache, &root_deps, &HashMap::new(), Vec::new())
-                .expect("format solution");
+        let FormattedSolution { packages, .. } = format_solution(
+            solution,
+            &cache,
+            &root_deps,
+            &HashMap::new(),
+            Vec::new(),
+            &ResolverPolicy::default(),
+        )
+        .expect("format solution");
         let parent = packages
             .iter()
             .find(|pkg| pkg.package.canonical_name() == "parent-pkg")

@@ -39,7 +39,7 @@ pub(crate) use approval::ensure_runtime_npm_firewall_config_authorized;
 pub(crate) use approval::ensure_runtime_npm_firewall_config_authorized_with_effective;
 pub(crate) use approval::record_project_trust_candidate_authorized_from_managed_flow;
 pub use approval::{
-    PersistentSecuritySetting, approval_required_error,
+    PersistentSecuritySetting, approval_required_error, authorize_persistent_block_exotic_subdeps,
     authorize_persistent_install_time_source_analysis, authorize_persistent_npm_firewall_mode,
     authorize_persistent_npm_firewall_policies, authorize_persistent_release_age,
     authorize_persistent_release_age_exclusion, authorize_persistent_release_age_policy,
@@ -50,18 +50,21 @@ pub use approval::{
     authorize_persistent_typosquat_guard, ensure_global_trust_authorized,
     ensure_global_trust_candidate_authorized_from_trust, ensure_project_policy_authorized,
     ensure_project_scope_candidate_authorized, ensure_project_trust_candidate_authorized,
-    ensure_runtime_install_time_source_analysis_authorized, ensure_runtime_sigstore_posture,
-    ensure_runtime_sigstore_posture_for_global,
+    ensure_runtime_install_time_source_analysis_authorized,
+    ensure_runtime_install_time_source_analysis_authorized_with_effective,
+    ensure_runtime_sigstore_posture, ensure_runtime_sigstore_posture_for_global,
     ensure_runtime_trust_policy_excludes_authorized_with_effective,
     ensure_runtime_typosquat_guard_config_authorized, record_project_scope_candidate_narrowing,
     reject_firewall_policies_a_managed_policy_holds, reject_saves_a_managed_policy_holds,
-    resolve_runtime_socket_firewall, resolve_runtime_trust_policy_ignore_after_with_effective,
+    resolve_runtime_block_exotic_subdeps_with_effective, resolve_runtime_socket_firewall,
+    resolve_runtime_socket_firewall_with_effective,
+    resolve_runtime_trust_policy_ignore_after_with_effective,
     resolve_runtime_trust_policy_with_effective, tighten_persistent_npm_firewall_policies,
 };
 #[cfg(test)]
 pub(crate) use approval::{
-    ensure_runtime_trust_policy_excludes_authorized, resolve_runtime_trust_policy,
-    resolve_runtime_trust_policy_ignore_after,
+    ensure_runtime_trust_policy_excludes_authorized, resolve_runtime_block_exotic_subdeps,
+    resolve_runtime_trust_policy, resolve_runtime_trust_policy_ignore_after,
 };
 pub(crate) use firewall_bypass::{
     FirewallBypassAdded, FirewallBypassApproval, FirewallBypassCommit, FirewallBypassRequests,

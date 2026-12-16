@@ -362,6 +362,7 @@ pub async fn resolve_with_shared_cache_options_and_policy_roots(
                     &root_dependencies,
                     &root_aliases,
                     skipped_dependencies,
+                    &policy,
                 ) {
                     Ok(formatted) => formatted,
                     Err(rejected) => {
@@ -369,6 +370,7 @@ pub async fn resolve_with_shared_cache_options_and_policy_roots(
                             &mut unusable_versions,
                             &cache,
                             &rejected.unusable_packages,
+                            &overrides,
                         );
                         let error = rejection.take().unwrap_or(*rejected.error);
                         if added == 0 {
@@ -505,6 +507,7 @@ fn exclude_unusable_versions(
     unusable: &mut Arc<UnusableVersions>,
     cache: &HashMap<CanonicalKey, Arc<CachedPackageInfo>>,
     packages: &[CanonicalKey],
+    overrides: &OverrideSet,
 ) -> usize {
     let mut added = 0;
     for package in packages {
@@ -512,7 +515,7 @@ fn exclude_unusable_versions(
             continue;
         };
         let versions = Arc::make_mut(unusable).entry(package.clone()).or_default();
-        for (version, reason) in unusable_versions_of(info) {
+        for (version, reason) in unusable_versions_of(package, info, overrides) {
             if versions.insert(version, reason).is_none() {
                 added += 1;
             }

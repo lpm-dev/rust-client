@@ -35,6 +35,117 @@ pub(super) fn process_edge_with_preferred(
     let parent =
         (edge.parent != 0).then(|| state.nodes[edge.parent as usize].canonical.to_string());
     let canonical = edge.canonical.to_string();
+    let rescued_entry = if !state.rescued_exotic_overrides.is_empty() {
+        let mut found = None;
+        let remove_parent =
+            if let Some(entries) = state.rescued_exotic_overrides.get_mut(&edge.parent) {
+                if let Some(pos) = entries
+                    .iter()
+                    .position(|(local, _)| local.as_str() == edge.local_name.as_str())
+                {
+                    found = Some(entries.swap_remove(pos).1);
+                }
+                entries.is_empty()
+            } else {
+                false
+            };
+        if remove_parent {
+            state.rescued_exotic_overrides.remove(&edge.parent);
+        }
+        found
+    } else {
+        None
+    };
+    if let Some(entry) = rescued_entry {
+        match select_override_target(&edge.canonical, info, &entry.target, &state.policy) {
+            Ok(forced) => {
+                let hit = OverrideHit::changed_selection(
+                    &entry,
+                    canonical,
+                    None,
+                    &forced,
+                    parent.as_deref(),
+                );
+                return process_edge_inner(edge, info, Some((forced, true, hit)), state);
+            }
+            Err(rejection) => {
+                tracing::warn!(
+                    "override {} could not select target {} for {}: {}",
+                    entry.raw_key,
+                    entry.target.raw(),
+                    canonical,
+                    rejection,
+                );
+                return match rejection {
+                    crate::provider::OverrideTargetRejection::ReleaseAge {
+                        remaining_secs,
+                        minimum_secs,
+                    } => {
+                        let version = info
+                            .versions
+                            .iter()
+                            .find(|v| info.range_satisfies(&edge.range, v))
+                            .cloned()
+                            .unwrap_or_else(|| NpmVersion::new(0, 0, 0));
+                        handle_policy_blocked(
+                            edge,
+                            PolicyBlock::ReleaseAge {
+                                version,
+                                remaining_secs,
+                                minimum_secs,
+                            },
+                            state,
+                        )
+                    }
+                    crate::provider::OverrideTargetRejection::MissingReleaseTime
+                    | crate::provider::OverrideTargetRejection::NewerThanKeptDocument => {
+                        if edge_is_optional_in_context(edge, state) {
+                            return Ok(());
+                        }
+                        let shown_target = crate::spec_without_url_secrets(entry.target.raw());
+                        let required_by = state.nodes.get(edge.parent as usize).and_then(|node| {
+                            (!matches!(node.canonical, CanonicalKey::Root))
+                                .then(|| format!("{}@{}", node.canonical, node.version))
+                        });
+                        Err(ResolveError::Resolution(Box::new(ResolutionErrorContext {
+                            package: canonical,
+                            requested: shown_target.into_owned(),
+                            dependency: edge.local_name.clone(),
+                            required_by,
+                            kind: ResolutionFailureKind::PolicyBlocked,
+                            reason: format!(
+                                "override {} could not select target {}: {rejection}",
+                                entry.raw_key,
+                                crate::spec_without_url_secrets(entry.target.raw()),
+                            ),
+                            available_versions: None,
+                            newest_version: None,
+                            derivation: None,
+                        })))
+                    }
+                    crate::provider::OverrideTargetRejection::TrustPolicy(reason) => {
+                        let version = info
+                            .versions
+                            .iter()
+                            .find(|v| info.range_satisfies(&edge.range, v))
+                            .cloned()
+                            .unwrap_or_else(|| NpmVersion::new(0, 0, 0));
+                        handle_policy_blocked(
+                            edge,
+                            PolicyBlock::TrustPolicy { version, reason },
+                            state,
+                        )
+                    }
+                    crate::provider::OverrideTargetRejection::PlatformIncompatible => {
+                        handle_no_version(edge, info, true, state)
+                    }
+                    crate::provider::OverrideTargetRejection::NotPublished => {
+                        handle_no_version(edge, info, false, state)
+                    }
+                };
+            }
+        }
+    }
     let natural_pick = preferred.map_or_else(
         || find_best_version_with_policy(&edge.canonical, info, &edge.range, &state.policy),
         VersionPick::Picked,

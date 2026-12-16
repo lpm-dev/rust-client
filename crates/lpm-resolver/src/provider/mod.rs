@@ -41,9 +41,9 @@ pub use platform::{
     is_platform_compatible, is_platform_compatible_values, is_platform_compatible_with_target,
 };
 pub(crate) use policy::{
-    release_age_status_for_version, release_age_status_for_version_unprofiled,
-    select_override_target, trust_downgrade_violation, trust_downgrade_violation_unprofiled,
-    version_allowed_by_policy,
+    OverrideTargetRejection, release_age_status_for_version,
+    release_age_status_for_version_unprofiled, select_override_target, trust_downgrade_violation,
+    trust_downgrade_violation_unprofiled, version_allowed_by_policy,
 };
 pub(crate) use pubgrub_impl::unusable_versions_of;
 pub(crate) use types::{LpmDependencyProvider, PubGrubSolution, UnusableVersions};

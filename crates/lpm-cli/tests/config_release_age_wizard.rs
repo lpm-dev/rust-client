@@ -130,13 +130,13 @@ mod tty {
 
     fn grouped_release_age_input(editor_input: &[u8]) -> Vec<u8> {
         let mut input = Vec::with_capacity(96);
-        for _ in 0..9 {
+        for _ in 0..10 {
             input.extend_from_slice(b"\x1b[B");
         }
         input.push(b'\r');
         input.extend_from_slice(editor_input);
         input.push(b'\r');
-        for _ in 0..14 {
+        for _ in 0..15 {
             input.extend_from_slice(b"\x1b[B");
         }
         input.push(b'\r');

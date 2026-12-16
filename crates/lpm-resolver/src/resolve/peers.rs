@@ -29,6 +29,7 @@ pub(super) fn compute_resolved_peers(
     consumer_version: &str,
     cache: &HashMap<CanonicalKey, std::sync::Arc<CachedPackageInfo>>,
     resolved_versions: &HashMap<String, Vec<(ResolverPackage, String)>>,
+    policy: &ResolverPolicy,
 ) -> Result<Vec<(lpm_common::PeerEdge, ResolverPackage)>, ResolveError> {
     let key = CanonicalKey::from(consumer);
     let Some(info) = cache.get(&key) else {
@@ -46,11 +47,35 @@ pub(super) fn compute_resolved_peers(
             Ok(range) => range,
             Err(_) if peer.optional => continue,
             Err(detail) => {
+                if policy.block_exotic_subdeps()
+                    && let Some(exotic_kind) = crate::specifier::exotic_subdep_kind(peer_range)
+                {
+                    let shown = crate::spec_without_url_secrets(peer_range);
+                    return Err(ResolveError::Resolution(Box::new(
+                        lpm_common::ResolutionErrorContext {
+                            package: target_name.to_owned(),
+                            requested: shown.into_owned(),
+                            dependency: peer_name.to_owned(),
+                            required_by: Some(format!(
+                                "{}@{consumer_version}",
+                                consumer.canonical_name()
+                            )),
+                            kind: lpm_common::ResolutionFailureKind::PolicyBlocked,
+                            reason: format!(
+                                "exotic {exotic_kind} peer subdependency blocked by \
+                                 block-exotic-subdeps; update or replace the requiring package"
+                            ),
+                            available_versions: None,
+                            newest_version: None,
+                            derivation: None,
+                        },
+                    )));
+                }
                 return Err(ResolveError::InvalidPeerRange {
                     package: consumer.canonical_name(),
                     version: consumer_version.to_string(),
                     peer: peer_name.to_owned(),
-                    range: peer_range.to_owned(),
+                    range: crate::spec_without_url_secrets(peer_range).into_owned(),
                     detail,
                 });
             }

@@ -26,6 +26,7 @@ pub(crate) enum SecurityScopeSelector {
     SourceAnalysisDisable,
     SocketFirewallDisable,
     TrustPolicyDisable,
+    ExoticSubdepsDisable,
     FloorEdit,
 }
 
@@ -58,6 +59,7 @@ impl SecurityScopeSelector {
             Self::SourceAnalysisDisable => ApprovalScope::SourceAnalysisDisable.as_str(),
             Self::SocketFirewallDisable => ApprovalScope::SocketFirewallDisable.as_str(),
             Self::TrustPolicyDisable => ApprovalScope::TrustPolicyDisable.as_str(),
+            Self::ExoticSubdepsDisable => ApprovalScope::ExoticSubdepsDisable.as_str(),
             Self::FloorEdit => ApprovalScope::FloorEdit.as_str(),
         }
     }
@@ -87,6 +89,7 @@ impl SecurityScopeSelector {
             Self::SourceAnalysisDisable => vec![ApprovalScope::SourceAnalysisDisable],
             Self::SocketFirewallDisable => vec![ApprovalScope::SocketFirewallDisable],
             Self::TrustPolicyDisable => vec![ApprovalScope::TrustPolicyDisable],
+            Self::ExoticSubdepsDisable => vec![ApprovalScope::ExoticSubdepsDisable],
             Self::FloorEdit => vec![ApprovalScope::FloorEdit],
         }
     }
@@ -693,6 +696,11 @@ fn print_security_status(status: &security_approval::SecurityStatus) {
             } else {
                 security_approval::PostureSourceKind::ApprovedStore
             },
+        ),
+        (
+            "block exotic subdeps",
+            bool_policy_value(floor.block_exotic_subdeps).to_owned(),
+            sources.block_exotic_subdeps,
         ),
     ] {
         let value = if source == security_approval::PostureSourceKind::BuiltinDefault {

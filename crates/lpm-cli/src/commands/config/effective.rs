@@ -26,7 +26,7 @@ const GROUP_NETWORK: &str = "Network";
 const GROUP_EXTENSIONS: &str = "Local policy extensions";
 const GROUP_ADDITIONAL: &str = "Additional saved values";
 
-const STATIC_CONFIG_ENTRY_COUNT: usize = 40;
+const STATIC_CONFIG_ENTRY_COUNT: usize = 41;
 const LEGACY_CONFIG_PATHS: &[&str] = &[
     "firewall.npm.policies.static_only_suspicious",
     "noSkills",
@@ -854,6 +854,39 @@ fn add_security_entries(
         crate::trust_policy_config::TRUST_POLICY_EXCLUDE_KEY,
         serde_json::json!(trust_excludes),
         trust_excludes_source,
+        GROUP_SECURITY,
+    ));
+
+    let exotic_subdeps_req = crate::exotic_subdeps_config::exotic_subdeps_request(global)?;
+    let (block_exotic_subdeps, block_exotic_subdeps_source) = match exotic_subdeps_req.source {
+        crate::exotic_subdeps_config::ExoticSubdepsRequestSource::Config => select_security_value(
+            exotic_subdeps_req.enabled,
+            user_source,
+            posture.posture.block_exotic_subdeps(),
+            posture.sources.block_exotic_subdeps,
+            |requested, floor| !requested && floor,
+        ),
+        crate::exotic_subdeps_config::ExoticSubdepsRequestSource::Default => {
+            if !matches!(
+                posture.sources.block_exotic_subdeps,
+                PostureSourceKind::BuiltinDefault
+            ) {
+                (
+                    posture.posture.block_exotic_subdeps(),
+                    posture_source(posture.sources.block_exotic_subdeps).to_string(),
+                )
+            } else {
+                (
+                    crate::exotic_subdeps_config::DEFAULT_BLOCK_EXOTIC_SUBDEPS,
+                    DEFAULT_SOURCE.to_string(),
+                )
+            }
+        }
+    };
+    entries.push(EffectiveConfigEntry::new(
+        crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY,
+        block_exotic_subdeps,
+        block_exotic_subdeps_source,
         GROUP_SECURITY,
     ));
 

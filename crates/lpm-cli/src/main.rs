@@ -22,6 +22,7 @@ pub mod editor_skills;
 mod elevation;
 pub mod engine_check;
 pub mod engine_strict_config;
+mod exotic_subdeps_config;
 mod firewall_bypass;
 mod global_blocked_set;
 mod graph_render;

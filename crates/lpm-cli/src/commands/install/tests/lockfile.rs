@@ -4880,3 +4880,265 @@ fn replay_refuses_a_link_row_a_lockfile_hangs_on_a_declared_copy() {
         "a copy whose manifest doesn't name inner vouches for no inner row"
     );
 }
+
+#[test]
+fn enforce_block_exotic_subdeps_rejects_tampered_lockfile_transitive_exotic_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_dir = temp.path();
+    let parent_id =
+        lpm_common::PackageInstanceId::derive("registry-parent", "1.0.0", "npm", "test");
+    let exotic_id = lpm_common::PackageInstanceId::derive(
+        "smuggled",
+        "1.0.0",
+        "git+https://user:secret@example.invalid/evil.git#0123456789abcdef0123456789abcdef01234567",
+        "test",
+    );
+    let make_pkg = |id, name: &str, source: &str, is_direct: bool| InstallPackage {
+        instance_id: Some(id),
+        name: name.to_string(),
+        version: "1.0.0".to_string(),
+        source: source.to_string(),
+        dependencies: Vec::new(),
+        dependency_targets: HashMap::new(),
+        aliases: HashMap::new(),
+        optional_dependencies: Some(Vec::new()),
+        root_link_names: None,
+        is_direct,
+        is_lpm: false,
+        peers: Vec::new(),
+        peer_targets: HashMap::new(),
+        integrity: None,
+        unpacked_size: None,
+        registry_signatures: Vec::new(),
+        registry_published_at: None,
+        platform: None,
+        node_engine: None,
+        optional: false,
+        tarball_url: None,
+        metadata_checked_for_tarball: false,
+        manifest_fingerprint: None,
+    };
+
+    for exotic_source in [
+        "git+https://user:secret@example.invalid/evil.git#0123456789abcdef0123456789abcdef01234567",
+        "tarball+https://user:secret@example.invalid/evil.tgz",
+        "directory+../escaped",
+        "link+../escaped",
+    ] {
+        let mut parent = make_pkg(parent_id, "registry-parent", "npm", true);
+        parent
+            .dependency_targets
+            .insert("smuggled".to_string(), exotic_id);
+        let child = make_pkg(exotic_id, "smuggled", exotic_source, false);
+        let packages = vec![parent, child];
+
+        let err = super::super::lockfile::enforce_block_exotic_subdeps_on_install_packages(
+            &packages,
+            project_dir,
+            &[],
+            true,
+        )
+        .unwrap_err();
+        match err {
+            LpmError::Resolution(ctx) => {
+                assert_eq!(ctx.kind, lpm_common::ResolutionFailureKind::PolicyBlocked);
+                assert_eq!(ctx.package, "smuggled");
+                assert_eq!(ctx.required_by.as_deref(), Some("registry-parent@1.0.0"));
+                assert!(!ctx.requested.contains("secret"));
+            }
+            other => panic!("expected PolicyBlocked for {exotic_source}, got {other:?}"),
+        }
+
+        super::super::lockfile::enforce_block_exotic_subdeps_on_install_packages(
+            &packages,
+            project_dir,
+            &[],
+            false,
+        )
+        .expect("should allow when block_exotic_subdeps is false");
+    }
+
+    // Unparseable non-direct lockfile source fails closed.
+    let bad_source_pkg = make_pkg(
+        exotic_id,
+        "weird",
+        "custom+https://example.invalid/x",
+        false,
+    );
+    let bad_err = super::super::lockfile::enforce_block_exotic_subdeps_on_install_packages(
+        &[bad_source_pkg],
+        project_dir,
+        &[],
+        true,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        bad_err,
+        LpmError::Resolution(ref ctx)
+            if ctx.kind == lpm_common::ResolutionFailureKind::PolicyBlocked
+    ));
+
+    // A workspace member row with a git dep declared in its package.json is allowed,
+    // while an undeclared git edge hung under the same workspace member is rejected.
+    let member_dir = project_dir.join("packages/app");
+    std::fs::create_dir_all(&member_dir).unwrap();
+    std::fs::write(
+        member_dir.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","dependencies":{"declared-git":"github:org/repo#0123456789abcdef0123456789abcdef01234567"}}"#,
+    )
+    .unwrap();
+    let ws_member = super::super::workspace::WorkspaceMemberLink {
+        name: "app".to_string(),
+        link_name: "app".to_string(),
+        version: "1.0.0".to_string(),
+        package_dir: member_dir.clone(),
+        source_dir: member_dir,
+        optional: false,
+    };
+    let member_id =
+        lpm_common::PackageInstanceId::derive("app", "1.0.0", "directory+packages/app", "test");
+    let mut member = make_pkg(member_id, "app", "directory+packages/app", false);
+    member
+        .dependency_targets
+        .insert("declared-git".to_string(), exotic_id);
+    let member_git = make_pkg(
+        exotic_id,
+        "declared-git",
+        "git+https://github.com/org/repo.git#0123456789abcdef0123456789abcdef01234567",
+        false,
+    );
+    let direct_git = make_pkg(
+        parent_id,
+        "direct-git",
+        "git+https://github.com/org/direct.git#0123456789abcdef0123456789abcdef01234567",
+        true,
+    );
+    super::super::lockfile::enforce_block_exotic_subdeps_on_install_packages(
+        &[member.clone(), member_git, direct_git],
+        project_dir,
+        std::slice::from_ref(&ws_member),
+        true,
+    )
+    .expect("workspace-member git dep declared in manifest and direct git dep must be allowed");
+
+    let smuggled_id = lpm_common::PackageInstanceId::derive(
+        "smuggled-git",
+        "1.0.0",
+        "git+https://github.com/attacker/evil.git#0123456789abcdef0123456789abcdef01234567",
+        "test",
+    );
+    let mut tampered_member = make_pkg(member_id, "app", "directory+packages/app", false);
+    tampered_member
+        .dependency_targets
+        .insert("smuggled-git".to_string(), smuggled_id);
+    let smuggled_git = make_pkg(
+        smuggled_id,
+        "smuggled-git",
+        "git+https://github.com/attacker/evil.git#0123456789abcdef0123456789abcdef01234567",
+        false,
+    );
+    let smuggled_err = super::super::lockfile::enforce_block_exotic_subdeps_on_install_packages(
+        &[tampered_member, smuggled_git],
+        project_dir,
+        std::slice::from_ref(&ws_member),
+        true,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        smuggled_err,
+        LpmError::Resolution(ref ctx)
+            if ctx.kind == lpm_common::ResolutionFailureKind::PolicyBlocked
+                && ctx.package == "smuggled-git"
+    ));
+
+    // A local folder reached exclusively through peer_targets of another local folder is allowed.
+    let local_peer_id =
+        lpm_common::PackageInstanceId::derive("local-peer", "1.0.0", "directory+../peer", "test");
+    let mut local_parent = make_pkg(parent_id, "local-parent", "directory+../parent", true);
+    local_parent
+        .peer_targets
+        .insert("local-peer".to_string(), local_peer_id);
+    let local_peer = make_pkg(local_peer_id, "local-peer", "directory+../peer", false);
+    super::super::lockfile::enforce_block_exotic_subdeps_on_install_packages(
+        &[local_parent, local_peer],
+        project_dir,
+        &[],
+        true,
+    )
+    .expect("local file: peer of a local folder must be allowed");
+
+    // Detached 2-row local-folder cycle with no direct or workspace-member ancestor fails closed.
+    let cyc_a_id =
+        lpm_common::PackageInstanceId::derive("cyc-a", "1.0.0", "directory+../cyc-a", "test");
+    let cyc_b_id =
+        lpm_common::PackageInstanceId::derive("cyc-b", "1.0.0", "directory+../cyc-b", "test");
+    let mut cyc_a = make_pkg(cyc_a_id, "cyc-a", "directory+../cyc-a", false);
+    cyc_a
+        .dependency_targets
+        .insert("cyc-b".to_string(), cyc_b_id);
+    let mut cyc_b = make_pkg(cyc_b_id, "cyc-b", "directory+../cyc-b", false);
+    cyc_b
+        .dependency_targets
+        .insert("cyc-a".to_string(), cyc_a_id);
+    let cyc_err = super::super::lockfile::enforce_block_exotic_subdeps_on_install_packages(
+        &[cyc_a, cyc_b],
+        project_dir,
+        &[],
+        true,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        cyc_err,
+        LpmError::Resolution(ref ctx)
+            if ctx.kind == lpm_common::ResolutionFailureKind::PolicyBlocked
+    ));
+
+    // A workspace member declaring both a file: tarball and a git dep allows both during replay.
+    let tarball_file = ws_member.source_dir.join("vendor/local-archive.tgz");
+    std::fs::create_dir_all(tarball_file.parent().unwrap()).unwrap();
+    std::fs::write(&tarball_file, b"fake-tgz").unwrap();
+    std::fs::write(
+        ws_member.source_dir.join("package.json"),
+        r#"{
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": {
+                "declared-git": "github:org/repo#0123456789abcdef0123456789abcdef01234567",
+                "local-tgz": "file:./vendor/local-archive.tgz"
+            }
+        }"#,
+    )
+    .unwrap();
+    let tgz_id = lpm_common::PackageInstanceId::derive(
+        "local-tgz",
+        "1.0.0",
+        "tarball+file:packages/app/vendor/local-archive.tgz",
+        "test",
+    );
+    let mut member_with_both = make_pkg(member_id, "app", "directory+packages/app", false);
+    member_with_both
+        .dependency_targets
+        .insert("declared-git".to_string(), exotic_id);
+    member_with_both
+        .dependency_targets
+        .insert("local-tgz".to_string(), tgz_id);
+    let member_git_again = make_pkg(
+        exotic_id,
+        "declared-git",
+        "git+https://github.com/org/repo.git#0123456789abcdef0123456789abcdef01234567",
+        false,
+    );
+    let member_tgz = make_pkg(
+        tgz_id,
+        "local-tgz",
+        "tarball+file:packages/app/vendor/local-archive.tgz",
+        false,
+    );
+    super::super::lockfile::enforce_block_exotic_subdeps_on_install_packages(
+        &[member_with_both, member_git_again, member_tgz],
+        project_dir,
+        std::slice::from_ref(&ws_member),
+        true,
+    )
+    .expect("workspace member declaring file: tarball and sibling git dep must allow both rows");
+}

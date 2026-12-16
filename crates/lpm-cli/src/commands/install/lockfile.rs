@@ -285,7 +285,376 @@ pub(super) struct LockfileSelectionInput<'a> {
     pub(super) members_copies_reach: Option<&'a [WorkspaceMemberLink]>,
     pub(super) is_add_invocation: bool,
     pub(super) auto_install_peers: bool,
+    pub(super) block_exotic_subdeps: bool,
+    pub(super) workspace_members: &'a [WorkspaceMemberLink],
     pub(super) json_output: bool,
+}
+
+fn workspace_member_source_map<'a>(
+    project_dir: &Path,
+    members: &'a [WorkspaceMemberLink],
+) -> HashMap<String, &'a WorkspaceMemberLink> {
+    let mut sources = HashMap::with_capacity(members.len() * 2);
+    for member in members {
+        let dir_source = workspace_member_source(project_dir, member.resolution_dir());
+        if let Some(rel) = dir_source.strip_prefix("directory+") {
+            sources.insert(format!("link+{rel}"), member);
+        }
+        sources.insert(dir_source, member);
+    }
+    sources
+}
+
+fn classify_lockfile_exotic_kind(source: &str) -> Result<Option<&'static str>, ()> {
+    if source == "npm" || source == "lpm" {
+        return Ok(None);
+    }
+    if let Some(rest) = source.strip_prefix("registry+") {
+        return if rest.is_empty() { Err(()) } else { Ok(None) };
+    }
+    if let Some(rest) = source.strip_prefix("git+") {
+        return if rest.is_empty() {
+            Err(())
+        } else {
+            Ok(Some("git"))
+        };
+    }
+    if let Some(rest) = source.strip_prefix("tarball+") {
+        return if rest.is_empty() {
+            Err(())
+        } else {
+            Ok(Some("tarball"))
+        };
+    }
+    if let Some(rest) = source.strip_prefix("directory+") {
+        return if rest.is_empty() {
+            Err(())
+        } else {
+            Ok(Some("file:"))
+        };
+    }
+    if let Some(rest) = source.strip_prefix("link+") {
+        return if rest.is_empty() {
+            Err(())
+        } else {
+            Ok(Some("link:"))
+        };
+    }
+    Err(())
+}
+
+#[inline]
+fn is_local_dir_or_link_source(source: &str) -> bool {
+    source
+        .strip_prefix("directory+")
+        .is_some_and(|rest| !rest.is_empty())
+        || source
+            .strip_prefix("link+")
+            .is_some_and(|rest| !rest.is_empty())
+}
+
+fn read_member_raw_dependency_specs(member_dir: &Path) -> Option<Vec<(String, String)>> {
+    let manifest_path = member_dir.join("package.json");
+    let content =
+        lpm_common::read_text_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            .ok()?;
+    let stripped = lpm_common::strip_utf8_bom_str(&content);
+    let package: lpm_workspace::PackageJson = serde_json::from_str(stripped).ok()?;
+    let mut specs = Vec::with_capacity(
+        package.dependencies.len()
+            + package.dev_dependencies.len()
+            + package.optional_dependencies.len()
+            + package.peer_dependencies.len(),
+    );
+    for (name, raw) in package
+        .dependencies
+        .into_iter()
+        .chain(package.dev_dependencies)
+        .chain(package.optional_dependencies)
+        .chain(package.peer_dependencies)
+    {
+        specs.push((name, raw));
+    }
+    Some(specs)
+}
+
+fn member_manifest_declares_matching_exotic_source<'a>(
+    member: &'a WorkspaceMemberLink,
+    project_dir: &Path,
+    local_name: &str,
+    locked_source: &lpm_lockfile::Source,
+    cache: &mut HashMap<&'a Path, Option<Vec<(String, String)>>>,
+) -> bool {
+    let member_dir = member.resolution_dir();
+    let specs = match cache.entry(member_dir) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(read_member_raw_dependency_specs(member_dir))
+        }
+    };
+    let Some(specs) = specs.as_deref() else {
+        return false;
+    };
+    specs.iter().any(|(spec_name, raw_spec)| {
+        if spec_name != local_name {
+            return false;
+        }
+        let Ok(requested) = lpm_resolver::Specifier::parse(raw_spec) else {
+            return false;
+        };
+        match (locked_source, requested) {
+            (
+                lpm_lockfile::Source::Git { url: locked_url },
+                lpm_resolver::Specifier::Git { url, refspec },
+            ) => locked_github_source_matches_request(locked_url, &url, refspec.as_deref()),
+            (
+                lpm_lockfile::Source::Tarball { url: locked_url },
+                lpm_resolver::Specifier::Tarball { url, .. },
+            ) => locked_url == &url,
+            (
+                lpm_lockfile::Source::Tarball { url: locked_url },
+                lpm_resolver::Specifier::File { path },
+            ) => locked_url.strip_prefix("file:").is_some_and(|locked| {
+                matches!(
+                    (
+                        member_dir.join(&path).canonicalize(),
+                        project_dir.join(locked).canonicalize(),
+                    ),
+                    (Ok(declared), Ok(resolved)) if declared == resolved
+                )
+            }),
+            _ => false,
+        }
+    })
+}
+
+pub(super) fn packages_have_non_direct_exotic_candidate(
+    packages: &[InstallPackage],
+) -> Result<bool, LpmError> {
+    let mut has_candidate = false;
+    for pkg in packages {
+        if pkg.is_direct {
+            continue;
+        }
+        match classify_lockfile_exotic_kind(&pkg.source) {
+            Ok(None) => {}
+            Ok(Some(_)) => has_candidate = true,
+            Err(()) => {
+                let shown = lpm_resolver::source_without_url_secrets(&pkg.source);
+                return Err(LpmError::Resolution(Box::new(
+                    lpm_common::ResolutionErrorContext {
+                        package: pkg.name.clone(),
+                        requested: shown.into_owned(),
+                        dependency: pkg.name.clone(),
+                        required_by: None,
+                        kind: lpm_common::ResolutionFailureKind::PolicyBlocked,
+                        reason: "unrecognized non-registry subdependency source in lockfile \
+                                 blocked by block-exotic-subdeps"
+                            .to_string(),
+                        available_versions: None,
+                        newest_version: None,
+                        derivation: None,
+                    },
+                )));
+            }
+        }
+    }
+    Ok(has_candidate)
+}
+
+pub(super) fn enforce_block_exotic_subdeps_on_install_packages(
+    packages: &[InstallPackage],
+    project_dir: &Path,
+    workspace_members: &[WorkspaceMemberLink],
+    block_exotic_subdeps: bool,
+) -> Result<(), LpmError> {
+    if !block_exotic_subdeps || !packages_have_non_direct_exotic_candidate(packages)? {
+        return Ok(());
+    }
+    enforce_block_exotic_subdeps_after_prescan(packages, project_dir, workspace_members)
+}
+
+pub(super) fn enforce_block_exotic_subdeps_after_prescan(
+    packages: &[InstallPackage],
+    project_dir: &Path,
+    workspace_members: &[WorkspaceMemberLink],
+) -> Result<(), LpmError> {
+    let workspace_member_by_source = workspace_member_source_map(project_dir, workspace_members);
+    let mut candidates: Vec<(usize, &'static str)> = Vec::new();
+    for (idx, pkg) in packages.iter().enumerate() {
+        if pkg.is_direct || workspace_member_by_source.contains_key(&pkg.source) {
+            continue;
+        }
+        if let Ok(Some(kind)) = classify_lockfile_exotic_kind(&pkg.source) {
+            candidates.push((idx, kind));
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    let mut candidate_slot: Vec<Option<usize>> = vec![None; packages.len()];
+    for (slot, &(pkg_idx, _)) in candidates.iter().enumerate() {
+        candidate_slot[pkg_idx] = Some(slot);
+    }
+
+    let traversal = PackageTraversalIndex::new(packages);
+    let mut candidate_parents: Vec<Vec<(usize, &str)>> = vec![Vec::new(); candidates.len()];
+    for (parent_idx, parent) in packages.iter().enumerate() {
+        for (local_name, target_id) in &parent.dependency_targets {
+            if let Some(&child_idx) = traversal.by_instance.get(target_id)
+                && let Some(slot) = candidate_slot[child_idx]
+            {
+                candidate_parents[slot].push((parent_idx, local_name.as_str()));
+            }
+        }
+        for (local_name, version) in &parent.dependencies {
+            if parent.dependency_targets.contains_key(local_name) {
+                continue;
+            }
+            if let Some(child_idx) = traversal.dependency(parent, local_name, version)
+                && let Some(slot) = candidate_slot[child_idx]
+            {
+                candidate_parents[slot].push((parent_idx, local_name.as_str()));
+            }
+        }
+        for (local_name, target_id) in &parent.peer_targets {
+            if let Some(&child_idx) = traversal.by_instance.get(target_id)
+                && let Some(slot) = candidate_slot[child_idx]
+            {
+                candidate_parents[slot].push((parent_idx, local_name.as_str()));
+            }
+        }
+        for peer in &parent.peers {
+            if parent.peer_targets.contains_key(&peer.local_name) {
+                continue;
+            }
+            if let Some(child_idx) = traversal.peer(parent, peer)
+                && let Some(slot) = candidate_slot[child_idx]
+            {
+                candidate_parents[slot].push((parent_idx, peer.local_name.as_str()));
+            }
+        }
+    }
+
+    // Walk forward from direct and workspace-member rows through local Directory/Link edges
+    // so detached local-folder cycles cannot vouch for themselves.
+    let mut reachable_local = vec![false; packages.len()];
+    let mut queue = std::collections::VecDeque::new();
+    for (idx, pkg) in packages.iter().enumerate() {
+        if is_local_dir_or_link_source(&pkg.source)
+            && (pkg.is_direct || workspace_member_by_source.contains_key(&pkg.source))
+        {
+            reachable_local[idx] = true;
+            queue.push_back(idx);
+        }
+    }
+    while let Some(curr) = queue.pop_front() {
+        let parent = &packages[curr];
+        let mut visit_child = |child_idx: usize| {
+            if !reachable_local[child_idx]
+                && is_local_dir_or_link_source(&packages[child_idx].source)
+            {
+                reachable_local[child_idx] = true;
+                queue.push_back(child_idx);
+            }
+        };
+        for target_id in parent.dependency_targets.values() {
+            if let Some(&child_idx) = traversal.by_instance.get(target_id) {
+                visit_child(child_idx);
+            }
+        }
+        for (local_name, version) in &parent.dependencies {
+            if !parent.dependency_targets.contains_key(local_name)
+                && let Some(child_idx) = traversal.dependency(parent, local_name, version)
+            {
+                visit_child(child_idx);
+            }
+        }
+        for target_id in parent.peer_targets.values() {
+            if let Some(&child_idx) = traversal.by_instance.get(target_id) {
+                visit_child(child_idx);
+            }
+        }
+        for peer in &parent.peers {
+            if !parent.peer_targets.contains_key(&peer.local_name)
+                && let Some(child_idx) = traversal.peer(parent, peer)
+            {
+                visit_child(child_idx);
+            }
+        }
+    }
+
+    let mut member_specs_cache: HashMap<&Path, Option<Vec<(String, String)>>> = HashMap::new();
+
+    for (slot, &(idx, kind)) in candidates.iter().enumerate() {
+        let pkg = &packages[idx];
+        let parent_list = &candidate_parents[slot];
+        let allowed = match kind {
+            "git" | "tarball" => {
+                if let Ok(parsed_source) = lpm_lockfile::Source::parse(&pkg.source)
+                    && !parent_list.is_empty()
+                {
+                    let mut has_declaring_member = false;
+                    let mut all_parents_local_or_member = true;
+                    for &(parent_idx, local_name) in parent_list {
+                        if let Some(member) =
+                            workspace_member_by_source.get(&packages[parent_idx].source)
+                            && member_manifest_declares_matching_exotic_source(
+                                member,
+                                project_dir,
+                                local_name,
+                                &parsed_source,
+                                &mut member_specs_cache,
+                            )
+                        {
+                            has_declaring_member = true;
+                        } else if !reachable_local[parent_idx] {
+                            all_parents_local_or_member = false;
+                            break;
+                        }
+                    }
+                    has_declaring_member && all_parents_local_or_member
+                } else {
+                    false
+                }
+            }
+            "file:" | "link:" => {
+                !parent_list.is_empty()
+                    && parent_list
+                        .iter()
+                        .all(|&(parent_idx, _)| reachable_local[parent_idx])
+            }
+            _ => false,
+        };
+        if !allowed {
+            let offending_parent = parent_list
+                .iter()
+                .copied()
+                .find(|&(parent_idx, _)| !reachable_local[parent_idx])
+                .or_else(|| parent_list.first().copied())
+                .map(|(p, _)| format!("{}@{}", packages[p].name, packages[p].version));
+            let shown = lpm_resolver::source_without_url_secrets(&pkg.source);
+            return Err(LpmError::Resolution(Box::new(
+                lpm_common::ResolutionErrorContext {
+                    package: pkg.name.clone(),
+                    requested: shown.into_owned(),
+                    dependency: pkg.name.clone(),
+                    required_by: offending_parent,
+                    kind: lpm_common::ResolutionFailureKind::PolicyBlocked,
+                    reason: format!(
+                        "exotic {kind} subdependency in lockfile blocked by block-exotic-subdeps; \
+                         declare it directly at the project root, override it via lpm.overrides, \
+                         or disable via `lpm config exotic-subdeps`"
+                    ),
+                    available_versions: None,
+                    newest_version: None,
+                    derivation: None,
+                },
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn select_lockfile_install_plan(
@@ -366,6 +735,12 @@ pub(super) fn select_lockfile_install_plan(
                 },
             )));
         }
+        enforce_block_exotic_subdeps_on_install_packages(
+            &candidate.packages,
+            input.lockfile_path.parent().unwrap_or(Path::new(".")),
+            input.workspace_members,
+            input.block_exotic_subdeps,
+        )?;
         return Ok(Some(candidate));
     }
 
@@ -457,7 +832,16 @@ pub(super) fn select_lockfile_install_plan(
             }
             Ok(None)
         }
-        other => Ok(other),
+        Some(fast) => {
+            enforce_block_exotic_subdeps_on_install_packages(
+                &fast.packages,
+                input.lockfile_path.parent().unwrap_or(Path::new(".")),
+                input.workspace_members,
+                input.block_exotic_subdeps,
+            )?;
+            Ok(Some(fast))
+        }
+        None => Ok(None),
     }
 }
 
@@ -1502,6 +1886,8 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) current_lockfile_patches: &'a lpm_lockfile::LockfilePatches,
     pub(super) auto_install_peers: bool,
     pub(super) strict_peer_dependencies: bool,
+    pub(super) block_exotic_subdeps: bool,
+    pub(super) all_workspace_members: &'a [WorkspaceMemberLink],
     pub(super) omit_policy: InstallOmitPolicy,
     pub(super) root_optional_dependency_names: &'a HashSet<String>,
     pub(super) production_dependency_names: &'a HashSet<String>,
@@ -1561,6 +1947,8 @@ pub(super) async fn run_offline_install_phase(
         current_lockfile_patches,
         auto_install_peers,
         strict_peer_dependencies,
+        block_exotic_subdeps,
+        all_workspace_members,
         omit_policy,
         root_optional_dependency_names,
         production_dependency_names,
@@ -1686,6 +2074,12 @@ pub(super) async fn run_offline_install_phase(
     {
         return Err(stale_member_optionality_error(member));
     }
+    enforce_block_exotic_subdeps_on_install_packages(
+        &fast.packages,
+        project_dir,
+        all_workspace_members,
+        block_exotic_subdeps,
+    )?;
     let withheld_record = (!fast.linked_member_copies.is_empty()).then(|| {
         super::workspace::report_linked_member_copies(&fast.linked_member_copies, json_output);
         super::workspace::WithheldInstallRecord::new(project_dir)
@@ -1895,6 +2289,7 @@ pub(super) async fn run_offline_install_phase(
             &locked,
             members.members(),
             auto_install_peers,
+            block_exotic_subdeps,
         )?
     };
     merge_workspace_member_links(

@@ -1649,6 +1649,7 @@ fn local_source_expansion_respects_auto_install_peers_false() {
         true,
         WorkspaceTransitiveMode::RootSymlinkOnly,
         false,
+        true,
     )
     .expect("local source expansion");
 
@@ -1890,6 +1891,7 @@ fn v2_direct_workspace_pre_resolve_promotes_workspace_child_to_source_graph() {
         &HashSet::new(),
         true,
         true,
+        true,
     )
     .expect("virtual-store direct workspace pre-resolve should promote workspace child");
 
@@ -1979,6 +1981,7 @@ fn the_virtual_stores_walk_links_a_member_a_copied_folder_reaches_without_walkin
             true,
             WorkspaceTransitiveMode::LinkedMember,
             true,
+            true,
         )
         .expect("walk the copied folder");
 
@@ -2055,6 +2058,7 @@ fn a_copy_reaching_an_injected_member_with_a_git_dependency_walks_it_in_the_sour
             true,
             WorkspaceTransitiveMode::LinkedMember,
             true,
+            true,
         )
         .unwrap_or_else(|error| panic!("{edge}: the injected member is walked as a copy: {error}"));
 
@@ -2083,6 +2087,7 @@ fn store_v1s_walk_links_a_member_a_copied_folder_reaches_at_the_projects_root() 
         std::slice::from_ref(&lib),
         true,
         WorkspaceTransitiveMode::RootSymlinkOnly,
+        true,
         true,
     )
     .expect("walk the copied folder");
@@ -4865,6 +4870,7 @@ async fn pre_resolve_tarball_url_extracts_directly_into_v2_store_without_populat
         &HashSet::new(),
         &HashSet::new(),
         true,
+        true,
         None,
         &super::super::source_resolution::TarballFirewalls::OFF,
     )
@@ -4950,6 +4956,7 @@ async fn pre_resolve_github_coalesces_duplicate_refs_and_commits_into_single_fet
         &HashSet::new(),
         &HashSet::new(),
         true,
+        true,
         None,
         &super::super::source_resolution::TarballFirewalls::OFF,
     )
@@ -4994,6 +5001,7 @@ async fn pre_resolve_local_tarball_streams_into_v2_store_and_reuses_cached_objec
             &[],
             &HashSet::new(),
             &HashSet::new(),
+            true,
             true,
             None,
             &super::super::source_resolution::TarballFirewalls::OFF,
@@ -5057,4 +5065,319 @@ fn a_link_folders_optional_dependency_counts_as_missing_only_without_any_node_mo
         super::super::source_resolution::dependencies_node_cannot_find(&linked, &folder).is_empty(),
         "the folder's own install may leave an optional dependency out"
     );
+}
+
+#[test]
+fn non_workspace_local_folder_git_subdep_is_blocked_by_default_and_allowed_when_disabled() {
+    let project = tempfile::tempdir().unwrap();
+    let vendor_dir = project.path().join("vendor/third-party");
+    std::fs::create_dir_all(&vendor_dir).unwrap();
+    std::fs::write(
+        vendor_dir.join("package.json"),
+        r#"{"name":"third-party","version":"1.0.0","dependencies":{"nested-git":"github:example/nested#main"}}"#,
+    )
+    .unwrap();
+
+    let make_pkg = || InstallPackage {
+        instance_id: None,
+        dependency_targets: HashMap::new(),
+        peer_targets: HashMap::new(),
+        name: "third-party".to_string(),
+        version: "1.0.0".to_string(),
+        source: "directory+vendor/third-party".to_string(),
+        dependencies: Vec::new(),
+        aliases: HashMap::new(),
+        root_link_names: Some(vec!["third-party".to_string()]),
+        is_direct: true,
+        is_lpm: false,
+        optional_dependencies: Some(Vec::new()),
+        peers: Vec::new(),
+        integrity: None,
+        unpacked_size: None,
+        registry_signatures: Vec::new(),
+        registry_published_at: None,
+        platform: None,
+        node_engine: None,
+        optional: false,
+        tarball_url: None,
+        metadata_checked_for_tarball: false,
+        manifest_fingerprint: None,
+    };
+
+    let mut blocked_pkgs = vec![make_pkg()];
+    let mut blocked_deps = HashMap::new();
+    let err = match expand_local_source_install_packages(
+        project.path(),
+        &mut blocked_deps,
+        &mut blocked_pkgs,
+        &[],
+        true,
+        WorkspaceTransitiveMode::SourceGraph,
+        true,
+        true,
+    ) {
+        Ok(_) => panic!(
+            "third-party local folder git subdep must be blocked when block_exotic_subdeps is true"
+        ),
+        Err(err) => err,
+    };
+    match err {
+        LpmError::Resolution(ctx) => {
+            assert_eq!(ctx.kind, lpm_common::ResolutionFailureKind::PolicyBlocked);
+            assert_eq!(ctx.package, "nested-git");
+        }
+        other => panic!("expected PolicyBlocked, got {other:?}"),
+    }
+
+    let mut allowed_pkgs = vec![make_pkg()];
+    let mut allowed_deps = HashMap::new();
+    let expansion = expand_local_source_install_packages(
+        project.path(),
+        &mut allowed_deps,
+        &mut allowed_pkgs,
+        &[],
+        true,
+        WorkspaceTransitiveMode::SourceGraph,
+        true,
+        false,
+    )
+    .expect(
+        "third-party local folder git subdep should promote when block_exotic_subdeps is false",
+    );
+    assert!(expansion.promoted_git_root_names.contains("nested-git"));
+    assert_eq!(
+        allowed_deps.get("nested-git").map(String::as_str),
+        Some("github:example/nested#main")
+    );
+
+    // Declaring the git dep directly at the project root allows the local folder to bind to it.
+    let mut root_declared_pkgs = vec![make_pkg()];
+    let mut root_declared_deps = HashMap::from([(
+        "nested-git".to_string(),
+        "github:example/nested#main".to_string(),
+    )]);
+    expand_local_source_install_packages(
+        project.path(),
+        &mut root_declared_deps,
+        &mut root_declared_pkgs,
+        &[],
+        true,
+        WorkspaceTransitiveMode::SourceGraph,
+        true,
+        true,
+    )
+    .expect("root-declared git dep must allow local folder to reuse it under block_exotic_subdeps");
+
+    // Optional git subdep inside a third-party local folder is skipped cleanly instead of failing.
+    std::fs::write(
+        vendor_dir.join("package.json"),
+        r#"{
+            "name": "third-party-local",
+            "version": "1.0.0",
+            "optionalDependencies": {
+                "opt-nested-git": "github:example/optional#main"
+            }
+        }"#,
+    )
+    .unwrap();
+    let mut opt_pkgs = vec![make_pkg()];
+    let mut opt_deps = HashMap::new();
+    let opt_expansion = expand_local_source_install_packages(
+        project.path(),
+        &mut opt_deps,
+        &mut opt_pkgs,
+        &[],
+        true,
+        WorkspaceTransitiveMode::SourceGraph,
+        true,
+        true,
+    )
+    .expect("optional git subdep in local folder must be skipped under block_exotic_subdeps");
+    assert!(!opt_deps.contains_key("opt-nested-git"));
+    assert!(
+        opt_expansion
+            .source_deps
+            .values()
+            .all(|specs| specs.iter().all(|s| s.local_name != "opt-nested-git"))
+    );
+}
+
+#[test]
+fn local_folder_git_subdep_requires_matching_git_spec_and_works_in_linked_member_mode() {
+    let project = tempfile::tempdir().unwrap();
+    let vendor_dir = project.path().join("vendor/third-party");
+    std::fs::create_dir_all(&vendor_dir).unwrap();
+    std::fs::write(
+        vendor_dir.join("package.json"),
+        r#"{
+            "name": "third-party-local",
+            "version": "1.0.0",
+            "dependencies": {
+                "nested-git": "git+https://github.com/example/nested.git#main"
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let make_pkg = || InstallPackage {
+        instance_id: None,
+        dependency_targets: HashMap::new(),
+        peer_targets: HashMap::new(),
+        name: "third-party-local".to_string(),
+        version: "1.0.0".to_string(),
+        source: "directory+vendor/third-party".to_string(),
+        dependencies: Vec::new(),
+        aliases: HashMap::new(),
+        root_link_names: Some(vec!["third-party-local".to_string()]),
+        is_direct: true,
+        is_lpm: false,
+        optional_dependencies: None,
+        peers: Vec::new(),
+        integrity: None,
+        unpacked_size: None,
+        registry_signatures: Vec::new(),
+        registry_published_at: None,
+        platform: None,
+        node_engine: None,
+        optional: false,
+        tarball_url: None,
+        metadata_checked_for_tarball: false,
+        manifest_fingerprint: None,
+    };
+
+    // A same-named registry dependency at root must NOT bypass PolicyBlocked for a git subdep.
+    let mut reg_pkgs = vec![make_pkg()];
+    let mut reg_deps = HashMap::from([("nested-git".to_string(), "^1.0.0".to_string())]);
+    let reg_err = expand_local_source_install_packages(
+        project.path(),
+        &mut reg_deps,
+        &mut reg_pkgs,
+        &[],
+        true,
+        WorkspaceTransitiveMode::LinkedMember,
+        true,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            reg_err,
+            LpmError::Resolution(ref ctx)
+                if ctx.kind == lpm_common::ResolutionFailureKind::PolicyBlocked
+                    && ctx.package == "nested-git"
+        ),
+        "same-named registry dep must not allow undeclared git subdep: {reg_err}"
+    );
+
+    // Post-partition root-declared git specs allow matching local-folder git dep even in LinkedMember mode.
+    let mut linked_pkgs = vec![make_pkg()];
+    let mut linked_deps = HashMap::new();
+    let root_git_specs = HashMap::from([(
+        "nested-git".to_string(),
+        vec!["github:example/nested#main".to_string()],
+    )]);
+    let linked_expansion = expand_local_source_install_packages_with_root_git(
+        project.path(),
+        &mut linked_deps,
+        &mut linked_pkgs,
+        &[],
+        true,
+        WorkspaceTransitiveMode::LinkedMember,
+        true,
+        true,
+        &root_git_specs,
+    )
+    .expect("root-declared git dep must work in LinkedMember mode with canonical GitHub matching");
+    let normalized_raw = linked_expansion
+        .source_deps
+        .get("directory+vendor/third-party")
+        .and_then(|specs| specs.iter().find(|s| s.local_name == "nested-git"))
+        .map(|s| s.raw_spec.as_str());
+    assert_eq!(normalized_raw, Some("github:example/nested#main"));
+}
+
+#[test]
+fn shared_local_folder_reached_optional_then_required_still_blocks_git_subdep() {
+    let project = tempfile::tempdir().unwrap();
+    let opt_dir = project.path().join("vendor/opt-parent");
+    let req_dir = project.path().join("vendor/req-parent");
+    let shared_dir = project.path().join("vendor/shared");
+    std::fs::create_dir_all(&opt_dir).unwrap();
+    std::fs::create_dir_all(&req_dir).unwrap();
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    std::fs::write(
+        opt_dir.join("package.json"),
+        r#"{ "name": "opt-parent", "version": "1.0.0", "dependencies": { "shared": "file:../shared" } }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        req_dir.join("package.json"),
+        r#"{ "name": "req-parent", "version": "1.0.0", "dependencies": { "shared": "file:../shared" } }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        shared_dir.join("package.json"),
+        r#"{ "name": "shared", "version": "1.0.0", "dependencies": { "nested-git": "github:example/nested#main" } }"#,
+    )
+    .unwrap();
+
+    let make_pkg = |name: &str, path: &str, optional: bool| InstallPackage {
+        instance_id: None,
+        dependency_targets: HashMap::new(),
+        peer_targets: HashMap::new(),
+        name: name.to_string(),
+        version: "1.0.0".to_string(),
+        source: format!("directory+{path}"),
+        dependencies: Vec::new(),
+        aliases: HashMap::new(),
+        root_link_names: Some(vec![name.to_string()]),
+        is_direct: true,
+        is_lpm: false,
+        optional_dependencies: None,
+        peers: Vec::new(),
+        integrity: None,
+        unpacked_size: None,
+        registry_signatures: Vec::new(),
+        registry_published_at: None,
+        platform: None,
+        node_engine: None,
+        optional,
+        tarball_url: None,
+        metadata_checked_for_tarball: false,
+        manifest_fingerprint: None,
+    };
+
+    for order in [
+        vec![
+            make_pkg("opt-parent", "vendor/opt-parent", true),
+            make_pkg("req-parent", "vendor/req-parent", false),
+        ],
+        vec![
+            make_pkg("req-parent", "vendor/req-parent", false),
+            make_pkg("opt-parent", "vendor/opt-parent", true),
+        ],
+    ] {
+        let mut pkgs = order;
+        let mut deps = HashMap::new();
+        let err = expand_local_source_install_packages(
+            project.path(),
+            &mut deps,
+            &mut pkgs,
+            &[],
+            true,
+            WorkspaceTransitiveMode::LinkedMember,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LpmError::Resolution(ref ctx)
+                    if ctx.kind == lpm_common::ResolutionFailureKind::PolicyBlocked
+                        && ctx.package == "nested-git"
+            ),
+            "shared folder reachable from required path must block git subdep in both orders: {err}"
+        );
+    }
 }

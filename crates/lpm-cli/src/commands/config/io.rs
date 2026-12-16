@@ -664,6 +664,11 @@ pub(super) fn guard_generic_set_against_force_floor(
                 )?;
             }
         }
+        crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY => {
+            if let Ok(requested) = parse_config_bool(value) {
+                crate::security_floor::reject_looser_block_exotic_subdeps_write(global, requested)?;
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -722,6 +727,12 @@ pub(super) fn guard_generic_delete_against_force_floor(
                     post_delete,
                 )?;
             }
+        }
+        crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY => {
+            crate::security_floor::reject_looser_block_exotic_subdeps_write(
+                global,
+                crate::exotic_subdeps_config::DEFAULT_BLOCK_EXOTIC_SUBDEPS,
+            )?
         }
         "force-security-floor" if crate::security_floor::force_security_floor_enabled(global) => {
             authorize_force_floor_removal()?;

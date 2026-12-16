@@ -490,6 +490,7 @@ pub(super) struct InstallFreshnessInput<'a> {
     pub(super) omit_policy: InstallOmitPolicy,
     pub(super) strict_integrity: bool,
     pub(super) strict_peer_dependencies: bool,
+    pub(super) block_exotic_subdeps: bool,
     pub(super) linker_mode: lpm_linker::LinkerMode,
     pub(super) object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
     pub(super) security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
@@ -733,6 +734,20 @@ pub(super) async fn run_install_freshness_phase(
                 );
                 if input.strict_integrity {
                     enforce_registry_integrity_policy(&packages, true, input.json_output)?;
+                }
+                if input.block_exotic_subdeps
+                    && super::lockfile::packages_have_non_direct_exotic_candidate(&packages)?
+                {
+                    let freshness_ws =
+                        crate::workspace_discovery_cache::discover_workspace(input.project_dir)
+                            .map_err(|error| LpmError::Workspace(error.to_string()))?;
+                    let freshness_members =
+                        super::workspace::workspace_member_index(freshness_ws.as_ref())?;
+                    super::lockfile::enforce_block_exotic_subdeps_after_prescan(
+                        &packages,
+                        input.project_dir,
+                        freshness_members.members(),
+                    )?;
                 }
                 filter_platform_packages_for_install(&mut packages, ambient_peer_installs)?;
                 filter_dependency_engine_packages_for_install(

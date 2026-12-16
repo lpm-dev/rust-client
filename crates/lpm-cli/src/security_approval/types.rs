@@ -20,10 +20,11 @@ pub enum ApprovalScope {
     SourceAnalysisDisable,
     SocketFirewallDisable,
     TrustPolicyDisable,
+    ExoticSubdepsDisable,
     FloorEdit,
 }
 
-const ALL_APPROVAL_SCOPES: [ApprovalScope; 18] = [
+const ALL_APPROVAL_SCOPES: [ApprovalScope; 19] = [
     ApprovalScope::CooldownBypass,
     ApprovalScope::CooldownWindow,
     ApprovalScope::ProvenanceIgnoreDrift,
@@ -41,10 +42,11 @@ const ALL_APPROVAL_SCOPES: [ApprovalScope; 18] = [
     ApprovalScope::SourceAnalysisDisable,
     ApprovalScope::SocketFirewallDisable,
     ApprovalScope::TrustPolicyDisable,
+    ApprovalScope::ExoticSubdepsDisable,
     ApprovalScope::FloorEdit,
 ];
 
-const DEFAULT_UNLOCK_SCOPES: [ApprovalScope; 14] = [
+const DEFAULT_UNLOCK_SCOPES: [ApprovalScope; 15] = [
     ApprovalScope::CooldownBypass,
     ApprovalScope::CooldownWindow,
     ApprovalScope::ProvenanceIgnoreDrift,
@@ -59,6 +61,7 @@ const DEFAULT_UNLOCK_SCOPES: [ApprovalScope; 14] = [
     ApprovalScope::SourceAnalysisDisable,
     ApprovalScope::SocketFirewallDisable,
     ApprovalScope::TrustPolicyDisable,
+    ApprovalScope::ExoticSubdepsDisable,
 ];
 
 impl ApprovalScope {
@@ -89,6 +92,7 @@ impl ApprovalScope {
             Self::SourceAnalysisDisable => "source-analysis-disable",
             Self::SocketFirewallDisable => "socket-firewall-disable",
             Self::TrustPolicyDisable => "trust-policy-disable",
+            Self::ExoticSubdepsDisable => "exotic-subdeps-disable",
             Self::FloorEdit => "floor-edit",
         }
     }
@@ -153,6 +157,8 @@ pub struct AuthorizedPosture {
     pub trust_policy_exclude: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_policy_ignore_after_secs: Option<u64>,
+    #[serde(default = "default_block_exotic_subdeps")]
+    pub block_exotic_subdeps: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -172,6 +178,7 @@ pub struct AuthorizedPostureView {
     pub trust_policy_ignore_after_secs: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trust_policy_exclude: Vec<String>,
+    pub block_exotic_subdeps: bool,
 }
 
 fn default_release_age_policy_string() -> String {
@@ -200,6 +207,10 @@ fn default_trust_policy_string() -> String {
         .to_string()
 }
 
+fn default_block_exotic_subdeps() -> bool {
+    crate::exotic_subdeps_config::DEFAULT_BLOCK_EXOTIC_SUBDEPS
+}
+
 impl Default for AuthorizedPosture {
     fn default() -> Self {
         Self {
@@ -220,6 +231,7 @@ impl Default for AuthorizedPosture {
             trust_policy: default_trust_policy_string(),
             trust_policy_exclude: Vec::new(),
             trust_policy_ignore_after_secs: None,
+            block_exotic_subdeps: default_block_exotic_subdeps(),
         }
     }
 }
@@ -285,6 +297,10 @@ impl AuthorizedPosture {
         self.trust_policy_ignore_after_secs.filter(|&v| v > 0)
     }
 
+    pub fn block_exotic_subdeps(&self) -> bool {
+        self.block_exotic_subdeps
+    }
+
     pub fn to_view(&self) -> AuthorizedPostureView {
         AuthorizedPostureView {
             script_policy: self.script_policy.clone(),
@@ -303,6 +319,7 @@ impl AuthorizedPosture {
             trust_policy: self.trust_policy().as_str().to_string(),
             trust_policy_ignore_after_secs: self.trust_policy_ignore_after_secs().unwrap_or(0),
             trust_policy_exclude: self.trust_policy_exclude.clone(),
+            block_exotic_subdeps: self.block_exotic_subdeps,
         }
     }
 }
@@ -330,6 +347,7 @@ pub struct EffectivePostureSources {
     pub socket_firewall: PostureSourceKind,
     pub trust_policy: PostureSourceKind,
     pub trust_policy_ignore_after_secs: PostureSourceKind,
+    pub block_exotic_subdeps: PostureSourceKind,
 }
 
 impl EffectivePostureSources {
@@ -348,6 +366,7 @@ impl EffectivePostureSources {
             socket_firewall: base,
             trust_policy: base,
             trust_policy_ignore_after_secs: base,
+            block_exotic_subdeps: base,
         }
     }
 }
@@ -512,6 +531,7 @@ pub(super) struct ManagedPolicy {
     pub(super) trust_policy: Option<lpm_resolver::TrustPolicyMode>,
     /// `Some(None)` means the managed policy explicitly sets `0` (enforce on all ages).
     pub(super) trust_policy_ignore_after_secs: Option<Option<u64>>,
+    pub(super) block_exotic_subdeps: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]

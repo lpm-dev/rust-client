@@ -100,6 +100,9 @@ pub(crate) enum SkippedDependencyReason {
     InvalidRange {
         detail: String,
     },
+    ExoticSubdepBlocked {
+        detail: String,
+    },
     NoMatchingVersion {
         detail: String,
     },
@@ -110,6 +113,7 @@ impl SkippedDependencyReason {
         match self {
             Self::Fetch { detail, .. }
             | Self::InvalidRange { detail }
+            | Self::ExoticSubdepBlocked { detail }
             | Self::NoMatchingVersion { detail } => detail,
         }
     }
@@ -142,7 +146,10 @@ impl SkippedDependencyReason {
     /// A range that doesn't parse is part of the published manifest, so every
     /// resolution that needs this parent version fails the same way.
     pub(crate) fn makes_parent_version_unusable(&self) -> bool {
-        matches!(self, Self::InvalidRange { .. })
+        matches!(
+            self,
+            Self::InvalidRange { .. } | Self::ExoticSubdepBlocked { .. }
+        )
     }
 }
 

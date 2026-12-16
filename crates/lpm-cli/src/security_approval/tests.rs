@@ -865,6 +865,99 @@ fn quote_shell_arg_quotes_shell_metacharacters_and_preserves_plain_names() {
 }
 
 #[test]
+fn block_exotic_subdeps_defaults_enabled_requires_approval_to_disable_and_respects_managed_policy()
+{
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    with_test_env(temp.path(), || {
+        assert!(AuthorizedPosture::default().block_exotic_subdeps());
+
+        let disable_err = without_test_native_auth(|| {
+            authorize_persistent_block_exotic_subdeps(
+                false,
+                true,
+                "lpm config exotic-subdeps --set false",
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(
+            disable_err,
+            LpmError::SecurityApprovalRequired(ref approval)
+                if approval.requested_scopes == ["exotic-subdeps-disable"]
+        ));
+
+        authorize_persistent_block_exotic_subdeps(
+            false,
+            false,
+            "lpm config exotic-subdeps --set false",
+        )
+        .unwrap();
+        assert!(!load_authorized_posture().unwrap().block_exotic_subdeps());
+
+        without_test_native_auth(|| {
+            authorize_persistent_block_exotic_subdeps(
+                true,
+                true,
+                "lpm config exotic-subdeps --set true",
+            )
+        })
+        .unwrap();
+        assert!(load_authorized_posture().unwrap().block_exotic_subdeps());
+
+        let runtime_err = without_test_native_auth(|| {
+            resolve_runtime_block_exotic_subdeps(
+                &project,
+                true,
+                crate::exotic_subdeps_config::ExoticSubdepsRequest {
+                    enabled: false,
+                    source: crate::exotic_subdeps_config::ExoticSubdepsRequestSource::Config,
+                },
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(
+            runtime_err,
+            LpmError::SecurityApprovalRequired(ref approval)
+                if approval.requested_scopes == ["exotic-subdeps-disable"]
+        ));
+
+        write_managed_policy(temp.path(), "block-exotic-subdeps = true\n");
+        let managed_err = authorize_persistent_block_exotic_subdeps(
+            false,
+            false,
+            "lpm config exotic-subdeps --set false",
+        )
+        .unwrap_err();
+        assert_eq!(managed_err.error_code(), "security_floor");
+    });
+}
+
+#[test]
+fn looser_managed_block_exotic_subdeps_still_guards_local_signed_true_posture() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        persist_authorized_posture(&AuthorizedPosture {
+            block_exotic_subdeps: true,
+            ..AuthorizedPosture::default()
+        })
+        .unwrap();
+        write_managed_policy(temp.path(), "block-exotic-subdeps = false\n");
+
+        let err = without_test_native_auth(|| {
+            authorize_persistent_block_exotic_subdeps(
+                false,
+                true,
+                "lpm config exotic-subdeps --set false",
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(err, LpmError::SecurityApprovalRequired(_)));
+        assert!(load_authorized_posture().unwrap().block_exotic_subdeps());
+    });
+}
+
+#[test]
 fn runtime_source_analysis_disable_requires_project_unlock_when_posture_is_enabled() {
     let temp = tempdir().unwrap();
     let project = temp.path().join("project");

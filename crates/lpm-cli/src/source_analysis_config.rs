@@ -19,6 +19,22 @@ pub(crate) fn read_install_time_source_analysis(config: &GlobalConfig) -> Result
     })
 }
 
+pub(crate) fn resolve_install_time_source_analysis_with_effective(
+    effective: &crate::security_approval::EffectiveAuthorizedPosture,
+    config: &GlobalConfig,
+    project_dir: &std::path::Path,
+    json_output: bool,
+) -> Result<bool, LpmError> {
+    let enabled = read_install_time_source_analysis(config)?;
+    crate::security_approval::ensure_runtime_install_time_source_analysis_authorized_with_effective(
+        effective,
+        project_dir,
+        json_output,
+        enabled,
+    )?;
+    Ok(enabled)
+}
+
 pub(crate) fn resolve_install_time_source_analysis(
     config: &GlobalConfig,
     project_dir: &std::path::Path,

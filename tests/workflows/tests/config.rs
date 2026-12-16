@@ -762,6 +762,58 @@ fn install_requires_approval_for_unapproved_trust_policy_exclude_only_when_no_do
 }
 
 #[test]
+fn config_exotic_subdeps_wizard_approval_and_managed_policy_match_contract() {
+    let project = TempProject::empty(r#"{"name":"config-exotic-subdeps","version":"1.0.0"}"#);
+
+    let enable_out = lpm(&project)
+        .args(["--json", "config", "exotic-subdeps", "--set", "true"])
+        .output()
+        .expect("failed to run lpm config exotic-subdeps --set true");
+    assert!(enable_out.status.success());
+    let enable_env: serde_json::Value = serde_json::from_slice(&enable_out.stdout).unwrap();
+    insta::assert_json_snapshot!(enable_env, @r###"
+    {
+      "success": true,
+      "block-exotic-subdeps": true
+    }
+    "###);
+
+    let set_on = lpm(&project)
+        .args(["--json", "config", "set", "block-exotic-subdeps", "on"])
+        .output()
+        .expect("failed to run lpm config set block-exotic-subdeps on");
+    assert!(set_on.status.success());
+    let set_on_env: serde_json::Value = serde_json::from_slice(&set_on.stdout).unwrap();
+    assert_eq!(set_on_env["value"], serde_json::json!(true));
+
+    let disable_out = lpm(&project)
+        .args(["--json", "config", "exotic-subdeps", "--set", "false"])
+        .output()
+        .expect("failed to run lpm config exotic-subdeps --set false");
+    let disable_env = assertions::assert_security_approval_required(&disable_out);
+    assert_eq!(
+        disable_env["error"]["requested_scopes"],
+        serde_json::json!(["exotic-subdeps-disable"])
+    );
+
+    seed_config(&project, "block-exotic-subdeps = false\n");
+    let install_out = lpm(&project).args(["--json", "install"]).output().unwrap();
+    let install_env = assertions::assert_security_approval_required(&install_out);
+    assert_eq!(
+        install_env["error"]["requested_scopes"],
+        serde_json::json!(["exotic-subdeps-disable"])
+    );
+
+    let policy_path = project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::fs::write(&policy_path, "block-exotic-subdeps = true\n").unwrap();
+    let managed_out = lpm(&project).args(["--json", "install"]).output().unwrap();
+    assert!(!managed_out.status.success());
+    let managed_env: serde_json::Value = serde_json::from_slice(&managed_out.stdout).unwrap();
+    assert_eq!(managed_env["error_code"], "security_floor");
+}
+
+#[test]
 fn config_socket_section_and_editor_point_scripts_at_the_setting() {
     let project = TempProject::empty(r#"{"name":"config-socket-editor","version":"1.0.0"}"#);
 
@@ -1728,6 +1780,7 @@ fn config_list_json_reports_every_known_effective_key() {
             "trust-policy",
             "trust-policy-ignore-after-secs",
             "trust-policy-exclude",
+            "block-exotic-subdeps",
             "typosquat-guard",
             "firewall.mode",
             "firewall.npm.policies.trusted_public_malicious_advisories",
@@ -1763,6 +1816,7 @@ fn config_list_json_reports_every_known_effective_key() {
         ("typosquat-guard", serde_json::json!("default")),
         ("install-time-source-analysis", serde_json::json!(false)),
         ("socket.firewall", serde_json::json!(false)),
+        ("block-exotic-subdeps", serde_json::json!(true)),
     ] {
         let entry = entries.iter().find(|entry| entry["key"] == key).unwrap();
         assert_eq!(entry["value"], expected, "unexpected default for {key}");
@@ -3709,6 +3763,13 @@ fn a_save_a_managed_policy_holds_names_the_policy_before_the_forced_floor() {
             knob: "install-time-source-analysis",
             also_configured: "",
             scope: "source-analysis-disable",
+        },
+        Case {
+            held: "block-exotic-subdeps = true\n",
+            args: &["config", "exotic-subdeps", "--set", "false"],
+            knob: "block-exotic-subdeps",
+            also_configured: "",
+            scope: "exotic-subdeps-disable",
         },
     ];
 

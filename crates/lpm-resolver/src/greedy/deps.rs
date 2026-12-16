@@ -82,20 +82,77 @@ pub(super) fn enqueue_child_deps(
             let range = match NpmRange::parse_registry_spec(range_str) {
                 Ok(r) => r,
                 Err(e) => {
-                    let shown = crate::spec_without_url_secrets(range_str);
-                    let detail = format!("invalid range for {local_name}@{shown}: {e}");
-                    if optional {
-                        tracing::warn!(
-                            "optional dependency {local_name}@{shown} from \
-                             {parent_canonical}@{ver_str} is invalid: {e}"
-                        );
-                        continue;
+                    let parent_name = parent_canonical.to_string();
+                    let child_name = canonical.to_string();
+                    let exotic_kind = (!selected_from_workspace)
+                        .then(|| crate::specifier::exotic_subdep_kind(range_str))
+                        .flatten();
+                    if exotic_kind.is_some()
+                        && let Some(entry) = state
+                            .overrides
+                            .find_match_optional(&child_name, None, Some(&parent_name))
+                            .cloned()
+                        && let Ok(override_range) =
+                            NpmRange::parse_registry_spec(entry.target.raw())
+                    {
+                        state
+                            .rescued_exotic_overrides
+                            .entry(parent_id)
+                            .or_default()
+                            .push((local_name.to_owned(), entry));
+                        override_range
+                    } else if let Some(exotic_kind) =
+                        exotic_kind.filter(|_| state.policy.block_exotic_subdeps())
+                    {
+                        let shown = crate::spec_without_url_secrets(range_str);
+                        if optional {
+                            tracing::warn!(
+                                "optional exotic {exotic_kind} dependency {local_name}@{shown} \
+                                 from {parent_canonical}@{ver_str} skipped"
+                            );
+                        }
+                        let error = ResolveError::Resolution(Box::new(ResolutionErrorContext {
+                            package: child_name,
+                            requested: shown.into_owned(),
+                            dependency: local_name.to_owned(),
+                            required_by: Some(format!("{parent_canonical}@{ver_str}")),
+                            kind: ResolutionFailureKind::PolicyBlocked,
+                            reason: format!(
+                                "exotic {exotic_kind} subdependency blocked by \
+                                 block-exotic-subdeps; override it to a registry version via \
+                                 lpm.overrides"
+                            ),
+                            available_versions: None,
+                            newest_version: None,
+                            derivation: None,
+                        }));
+                        if optional {
+                            if !dependency.optional {
+                                state.defer_optional_failure(
+                                    parent_id,
+                                    local_name.to_string(),
+                                    error,
+                                );
+                            }
+                            continue;
+                        }
+                        return Err(error);
+                    } else {
+                        let shown = crate::spec_without_url_secrets(range_str);
+                        let detail = format!("invalid range for {local_name}@{shown}: {e}");
+                        if optional {
+                            tracing::warn!(
+                                "optional dependency {local_name}@{shown} from \
+                                 {parent_canonical}@{ver_str} is invalid: {e}"
+                            );
+                            continue;
+                        }
+                        return Err(ResolveError::DependencyFetch {
+                            package: parent_canonical.to_string(),
+                            version: ver_str,
+                            detail,
+                        });
                     }
-                    return Err(ResolveError::DependencyFetch {
-                        package: parent_canonical.to_string(),
-                        version: ver_str,
-                        detail,
-                    });
                 }
             };
 
@@ -166,23 +223,43 @@ pub(super) fn enqueue_child_deps(
             let range = match NpmRange::parse_registry_spec(peer_range_str) {
                 Ok(r) => r,
                 Err(e) => {
-                    if !peer.optional {
-                        return Err(ResolveError::DependencyFetch {
-                            package: parent_canonical.to_string(),
-                            version: ver_str,
-                            detail: format!(
-                                "invalid peer range for {peer_name}@{peer_range_str}: {e}"
-                            ),
-                        });
+                    if peer.optional {
+                        tracing::warn!(
+                            "invalid peer range '{}' on {}@{} → {}: {e}",
+                            crate::spec_without_url_secrets(peer_range_str),
+                            parent_canonical,
+                            ver_str,
+                            peer_name,
+                        );
+                        continue;
                     }
-                    tracing::warn!(
-                        "invalid peer range '{}' on {}@{} → {}: {e}",
-                        peer_range_str,
-                        parent_canonical,
-                        ver_str,
-                        peer_name,
-                    );
-                    continue;
+                    if state.policy.block_exotic_subdeps()
+                        && !selected_from_workspace
+                        && let Some(exotic_kind) =
+                            crate::specifier::exotic_subdep_kind(peer_range_str)
+                    {
+                        let shown = crate::spec_without_url_secrets(peer_range_str);
+                        return Err(ResolveError::Resolution(Box::new(ResolutionErrorContext {
+                            package: canonical.to_string(),
+                            requested: shown.into_owned(),
+                            dependency: peer_name.to_owned(),
+                            required_by: Some(format!("{parent_canonical}@{ver_str}")),
+                            kind: ResolutionFailureKind::PolicyBlocked,
+                            reason: format!(
+                                "exotic {exotic_kind} peer subdependency blocked by \
+                                 block-exotic-subdeps; update or replace the requiring package"
+                            ),
+                            available_versions: None,
+                            newest_version: None,
+                            derivation: None,
+                        })));
+                    }
+                    let shown = crate::spec_without_url_secrets(peer_range_str);
+                    return Err(ResolveError::DependencyFetch {
+                        package: parent_canonical.to_string(),
+                        version: ver_str,
+                        detail: format!("invalid peer range for {peer_name}@{shown}: {e}"),
+                    });
                 }
             };
 
