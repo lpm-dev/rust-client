@@ -24,9 +24,9 @@ use lpm_pg_broker::checks::{EndCheckOutcome, SessionAlert, run_simple_query};
 use lpm_pg_broker::relay::{PgBrokerSession, PgSessionConfig};
 use lpm_pg_broker::scram::{ChannelBinding, MECH_SCRAM_SHA_256, ScramClient};
 use lpm_pg_broker::wire::{
-    AuthMessage, ErrorFields, MAX_STARTUP_MESSAGE_BYTES, PROTOCOL_V3_0, decode_auth_message,
-    decode_backend_key_data, encode_sasl_initial_response, encode_startup_message,
-    read_typed_message, write_typed_message,
+    AuthMessage, ErrorFields, MAX_STARTUP_MESSAGE_BYTES, PROTOCOL_V3_0, PROTOCOL_V3_2,
+    decode_auth_message, decode_backend_key_data, encode_cancel_request,
+    encode_sasl_initial_response, encode_startup_message, read_typed_message, write_typed_message,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -54,7 +54,7 @@ async fn live_postgres_opening_inspection_query_and_end_check_detects_new_login_
             PgUpstreamTrust::CustomCa { ca_pem: pem },
             false,
             PgUpstreamAuth::ScramPlus,
-            false,
+            true,
         ),
         None => (
             PgUpstreamTrust::BundledRoots {},
@@ -148,7 +148,14 @@ async fn live_postgres_opening_inspection_query_and_end_check_detects_new_login_
             _ => {}
         }
     }
-    assert!(key_data.is_some());
+    let (local_pid, local_secret) = key_data.expect("BackendKeyData");
+    assert_eq!(local_secret.len(), 4);
+    if require_cb {
+        assert!(
+            session.seen_scram_plus(),
+            "TLS live test must negotiate SCRAM-SHA-256-PLUS"
+        );
+    }
 
     // Verify opening inspection captured privilege report & snapshot.
     let report = session
@@ -162,6 +169,107 @@ async fn live_postgres_opening_inspection_query_and_end_check_detects_new_login_
         .await
         .unwrap();
     assert_eq!(rows, vec![vec!["2".to_owned()]]);
+
+    // Verify live CancelRequest terminates a running pg_sleep query with SQLSTATE 57014.
+    write_typed_message(&mut stream, b'Q', b"SELECT pg_sleep(10);\0")
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let mut cancel_conn = TcpStream::connect((Ipv4Addr::LOCALHOST, session.port()))
+        .await
+        .expect("connect cancel socket");
+    let cancel_wire = encode_cancel_request(local_pid, &local_secret).unwrap();
+    cancel_conn.write_all(&cancel_wire).await.unwrap();
+    cancel_conn.flush().await.unwrap();
+    drop(cancel_conn);
+    let mut saw_57014 = false;
+    loop {
+        let (tag, body) = read_typed_message(&mut stream, MAX_STARTUP_MESSAGE_BYTES)
+            .await
+            .unwrap();
+        if tag == b'E' {
+            let fields = ErrorFields::parse(&body).unwrap();
+            if fields.code.as_deref() == Some("57014") {
+                saw_57014 = true;
+            }
+        } else if tag == b'Z' {
+            break;
+        }
+    }
+    assert!(
+        saw_57014,
+        "live CancelRequest should cancel pg_sleep with 57014"
+    );
+
+    // Verify a local protocol 3.2 client receives a 32-byte cancel key and can query live PG.
+    let mut v32_stream = TcpStream::connect((Ipv4Addr::LOCALHOST, session.port()))
+        .await
+        .expect("connect v3.2 client");
+    let v32_startup = encode_startup_message(
+        PROTOCOL_V3_2,
+        &[
+            ("user".to_owned(), user.clone()),
+            ("database".to_owned(), database.clone()),
+        ],
+    )
+    .unwrap();
+    v32_stream.write_all(&v32_startup).await.unwrap();
+    v32_stream.flush().await.unwrap();
+    let mut v32_scram: Option<ScramClient> = None;
+    let mut v32_key_len = 0usize;
+    loop {
+        let (tag, body) = read_typed_message(&mut v32_stream, MAX_STARTUP_MESSAGE_BYTES)
+            .await
+            .unwrap();
+        match tag {
+            b'E' => panic!(
+                "unexpected v3.2 login error: {:?}",
+                ErrorFields::parse(&body)
+            ),
+            b'R' => match decode_auth_message(&body).unwrap() {
+                AuthMessage::Sasl { .. } => {
+                    let (client, cf) = ScramClient::start(
+                        Zeroizing::new(session.session_token().as_bytes().to_vec()),
+                        ChannelBinding::None,
+                    );
+                    let init = encode_sasl_initial_response(client.mechanism(), cf.as_bytes());
+                    v32_scram = Some(client);
+                    write_typed_message(&mut v32_stream, b'p', &init)
+                        .await
+                        .unwrap();
+                }
+                AuthMessage::SaslContinue(data) => {
+                    let cf = v32_scram
+                        .as_mut()
+                        .unwrap()
+                        .handle_server_first(&data)
+                        .unwrap();
+                    write_typed_message(&mut v32_stream, b'p', cf.as_bytes())
+                        .await
+                        .unwrap();
+                }
+                AuthMessage::SaslFinal(data) => {
+                    v32_scram
+                        .as_ref()
+                        .unwrap()
+                        .verify_server_final(&data)
+                        .unwrap();
+                }
+                AuthMessage::Ok => {}
+                other => panic!("unexpected v3.2 auth {other:?}"),
+            },
+            b'K' => v32_key_len = decode_backend_key_data(&body).unwrap().1.len(),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert_eq!(v32_key_len, 32);
+    let v32_rows = run_simple_query(&mut v32_stream, "SELECT 2 + 2;")
+        .await
+        .unwrap();
+    assert_eq!(v32_rows, vec![vec!["4".to_owned()]]);
+    let _ = write_typed_message(&mut v32_stream, b'X', &[]).await;
+    drop(v32_stream);
 
     // End check on clean session reports Clean.
     let clean_outcomes = session.run_end_check().await;

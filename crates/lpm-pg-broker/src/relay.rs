@@ -8,15 +8,17 @@
 //!   and 3.2 negotiated independently per leg, variable-length cancel mapping
 //!   over upstream TLS, and per-session connection / handshake / auth limits.
 //! - Post-startup relay using 8 KiB initial buffers (grown up to 64 KiB on
-//!   demand and shrunk back to 8 KiB after spikes to stay within §14's
-//!   <= 64 KiB idle connection budget), with backend message-boundary tracking
-//!   for 6543 transaction-pooler hint injection and clean mid-stream revocation.
+//!   demand and shrunk back to 8 KiB after spikes or idle silence to stay
+//!   within §14's <= 64 KiB idle connection budget), with coalesced backend
+//!   message-boundary tracking for 6543 transaction-pooler hint injection and
+//!   clean mid-stream revocation within <= 100 ms.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use lpm_broker_protocol::{PORT_BLOCK_END, PORT_BLOCK_START};
 use lpm_env_companion::brokered::{
@@ -28,17 +30,19 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
 use subtle::ConstantTimeEq as _;
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, OnceCell, Semaphore, watch};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use zeroize::Zeroizing;
 
 use crate::checks::{
-    EndCheckCircuitBreaker, EndCheckOutcome, RolePrivilegeReport, SessionSnapshot,
-    TouchedDatabases, capture_opening_inspection, capture_snapshot, evaluate_end_check_result,
+    CatalogReadability, EndCheckCircuitBreaker, EndCheckOutcome, RolePrivilegeReport,
+    SessionSnapshot, TouchedDatabases, capture_opening_inspection, capture_snapshot,
+    end_check_delay, end_check_startup_options, evaluate_end_check_result,
 };
 use crate::connect::{
     CancelTarget, DEFAULT_CONNECT_TIMEOUT, UpstreamTransport, dial_cancel_target, dial_upstream,
@@ -49,32 +53,61 @@ use crate::scram::{
 };
 use crate::standin::{PgStandInEnv, build_standin_env, generate_session_token};
 use crate::tls::{
-    build_ephemeral_local_tls_config, build_upstream_tls_config, tls_server_end_point_hash,
+    build_ephemeral_local_tls_config, build_upstream_tls_config, classify_upstream_tls_error,
+    tls_server_end_point_hash,
 };
 use crate::wire::{
-    AuthMessage, ErrorFields, InitialPacket, MAX_STARTUP_MESSAGE_BYTES, PROTOCOL_V3_0,
-    PROTOCOL_V3_2, WireError, decode_auth_message, decode_backend_key_data,
-    decode_sasl_initial_response, encode_auth_ok, encode_auth_sasl, encode_auth_sasl_continue,
-    encode_auth_sasl_final, encode_backend_key_data, encode_cancel_request, encode_error_response,
-    encode_negotiate_protocol_version, encode_sasl_initial_response, encode_ssl_request,
-    encode_startup_message, filter_startup_params, maybe_inject_tx_pooler_hint, preserved_sqlstate,
-    read_initial_packet, read_typed_message, send_fatal, write_typed_message,
+    AuthMessage, ErrorFields, InitialPacket, MAX_BACKEND_MESSAGE_BYTES, MAX_STARTUP_MESSAGE_BYTES,
+    PROTOCOL_V3_0, PROTOCOL_V3_2, WireError, decode_auth_message, decode_backend_key_data,
+    decode_negotiate_protocol_minor, decode_sasl_initial_response, encode_auth_ok,
+    encode_auth_sasl, encode_auth_sasl_continue, encode_auth_sasl_final, encode_backend_key_data,
+    encode_cancel_request, encode_error_response, encode_negotiate_protocol_version,
+    encode_sasl_initial_response, encode_ssl_request, encode_startup_message,
+    filter_startup_params, maybe_inject_tx_pooler_hint, preserved_sqlstate, push_typed_message,
+    read_initial_packet_counted, read_typed_message, send_fatal, write_typed_message,
 };
 
 /// Initial per-direction relay buffer size (Appendix D: 8 KiB to meet <= 64 KiB idle budget).
 pub const INITIAL_RELAY_BUF_BYTES: usize = 8 * 1024;
 /// Peak per-direction relay buffer size during large bursts; shrunk back afterward.
 pub const MAX_RELAY_BUF_BYTES: usize = 64 * 1024;
+/// Idle silence duration after which grown relay buffers shrink back to 8 KiB.
+const IDLE_SHRINK_DELAY: Duration = Duration::from_secs(2);
 /// Maximum handshake duration from TCP accept to ReadyForQuery (v1 §6: 10 s).
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Wait time for a per-session connection slot before returning 53300 (v1 §6: 5 s).
 pub const CONNECTION_SLOT_WAIT: Duration = Duration::from_secs(5);
-/// Maximum cancel requests accepted per second per session.
+/// Maximum time `s2c` waits for an in-flight backend frame to finish once revoked.
+const REVOKE_FRAME_DRAIN_TIMEOUT: Duration = Duration::from_millis(40);
+/// Maximum time `s2c` spends writing FATAL 57P01 and shutting down on revoke.
+const REVOKE_FATAL_WRITE_TIMEOUT: Duration = Duration::from_millis(30);
+/// Maximum time `revoke()` waits for local connection teardown and fast cancels.
+const REVOKE_TOTAL_WAIT_BUDGET: Duration = Duration::from_millis(85);
+/// Maximum time `s2c` drains after `c2s` half-closes cleanly.
+const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum cancel requests accepted per second per session (per bucket).
 const MAX_CANCELS_PER_SECOND: u32 = 32;
 /// Maximum failed local SCRAM attempts before short backoff throttle engages.
 const AUTH_THROTTLE_THRESHOLD: u32 = 3;
-/// Maximum simultaneous accepted sockets waiting in handshake (accept cap).
+/// Maximum simultaneous accepted sockets in unauthenticated local handshake.
 const MAX_PENDING_HANDSHAKES: usize = 64;
+/// Maximum authenticated local sockets concurrently waiting for a connection slot.
+const MAX_SLOT_WAITERS: usize = 128;
+/// Maximum concurrent upstream cancel forwarding dials.
+const MAX_CONCURRENT_CANCEL_DIALS: usize = 16;
+/// Maximum concurrent bounded FATAL rejection writers when handshake cap is full.
+const MAX_CONCURRENT_REJECTIONS: usize = 16;
+/// Maximum buffered upstream startup messages before ReadyForQuery.
+const MAX_UPSTREAM_STARTUP_MESSAGES: usize = 128;
+/// Maximum cumulative payload bytes buffered during upstream startup.
+const MAX_UPSTREAM_STARTUP_BYTES: usize = 128 * 1024;
+/// Process-wide bound on concurrent blocking PBKDF2 derivations.
+const MAX_CONCURRENT_PBKDF2: usize = 8;
+
+fn pbkdf2_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PBKDF2)))
+}
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -111,6 +144,14 @@ pub struct PgSessionConfig {
     /// When true, captures opening privilege report + catalog snapshot on the
     /// first upstream connection for each touched database.
     pub capture_opening_inspection: bool,
+    /// Persisted SCRAM-SHA-256-PLUS pin from earlier sessions on this binding.
+    pub initial_scram_plus_pin: bool,
+    /// Shared per-credential-group circuit breaker so at most ONE `28P01` ever
+    /// reaches an upstream server across sessions and end checks.
+    pub circuit_breaker: Option<Arc<Mutex<EndCheckCircuitBreaker>>>,
+    /// When true (default), `run_end_check` waits `end_check_delay(...)` before
+    /// probing Supavisor custom-role bindings.
+    pub apply_supavisor_delay: bool,
 }
 
 impl std::fmt::Debug for PgSessionConfig {
@@ -142,6 +183,9 @@ impl PgSessionConfig {
             local_scram_iterations: DEFAULT_LOCAL_SCRAM_ITERATIONS,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             capture_opening_inspection: true,
+            initial_scram_plus_pin: false,
+            circuit_breaker: None,
+            apply_supavisor_delay: true,
         }
     }
 }
@@ -150,9 +194,9 @@ impl PgSessionConfig {
 struct ActiveCancelEntry {
     conn_id: u64,
     local_pid: i32,
-    local_secret: Vec<u8>,
+    local_secret: Zeroizing<Vec<u8>>,
     upstream_pid: i32,
-    upstream_secret: Vec<u8>,
+    upstream_secret: Zeroizing<Vec<u8>>,
     target: CancelTarget,
 }
 
@@ -161,51 +205,119 @@ struct CancelRateLimiter {
     count: u32,
 }
 
+impl CancelRateLimiter {
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            count: 0,
+        }
+    }
+
+    fn allow(&mut self) -> bool {
+        if self.window_start.elapsed() >= Duration::from_secs(1) {
+            self.window_start = Instant::now();
+            self.count = 0;
+        }
+        if self.count >= MAX_CANCELS_PER_SECOND {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
+
 struct SessionShared {
     binding_label: String,
     binding: PostgresqlBinding,
     upstream_password: Zeroizing<Vec<u8>>,
     verifier: ScramVerifier,
     upstream_tls: Option<Arc<ClientConfig>>,
-    local_tls: Mutex<Option<Arc<ServerConfig>>>,
+    local_tls: OnceCell<Arc<ServerConfig>>,
     max_connections: u32,
     conn_semaphore: Arc<Semaphore>,
     handshake_semaphore: Arc<Semaphore>,
+    slot_wait_semaphore: Arc<Semaphore>,
+    cancel_forward_semaphore: Arc<Semaphore>,
+    rejection_semaphore: Arc<Semaphore>,
     connect_timeout: Duration,
     capture_opening_inspection: bool,
-    /// Set once the upstream has authenticated with SCRAM-SHA-256-PLUS; refuses
-    /// any subsequent downgrade to plain SCRAM (Appendix D).
+    apply_supavisor_delay: bool,
+    /// Set once the upstream has authenticated with SCRAM-SHA-256-PLUS (or
+    /// seeded from a persisted pin / `PgUpstreamAuth::ScramPlus`); refuses any
+    /// subsequent downgrade to plain SCRAM or cleartext.
     seen_scram_plus: AtomicBool,
-    /// Set once upstream advertises `server_version` >= 18 so future connections
-    /// negotiate protocol 3.2 upstream (Appendix D).
+    /// Set once upstream advertises `server_version` >= 18 and has not downgraded
+    /// protocol 3.2 via `NegotiateProtocolVersion`.
     upstream_supports_v3_2: AtomicBool,
+    observed_server_version_major: AtomicU32,
     revoked: AtomicBool,
     revoke_tx: watch::Sender<bool>,
+    active_connections: AtomicUsize,
+    connections_drained: Notify,
     failed_auth_count: AtomicU32,
     next_conn_id: AtomicU64,
     active_cancels: Mutex<Vec<ActiveCancelEntry>>,
-    cancel_rate: Mutex<CancelRateLimiter>,
+    valid_cancel_rate: Mutex<CancelRateLimiter>,
+    unknown_cancel_rate: Mutex<CancelRateLimiter>,
     touched_databases: Mutex<TouchedDatabases>,
+    inspection_in_flight: Mutex<BTreeSet<String>>,
     privilege_report: Mutex<Option<RolePrivilegeReport>>,
     opening_snapshots: Mutex<BTreeMap<String, SessionSnapshot>>,
-    circuit_breaker: Mutex<EndCheckCircuitBreaker>,
+    circuit_breaker: Arc<Mutex<EndCheckCircuitBreaker>>,
+}
+
+struct ActiveConnectionGuard {
+    shared: Arc<SessionShared>,
+}
+
+impl ActiveConnectionGuard {
+    fn enter(shared: &Arc<SessionShared>) -> Self {
+        shared.active_connections.fetch_add(1, Ordering::AcqRel);
+        Self {
+            shared: Arc::clone(shared),
+        }
+    }
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        if self
+            .shared
+            .active_connections
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.shared.connections_drained.notify_waiters();
+        }
+    }
 }
 
 impl SessionShared {
-    fn local_tls_config(&self) -> Result<Arc<ServerConfig>, crate::tls::TlsConfigError> {
-        let mut guard = self.local_tls.lock();
-        if let Some(cfg) = guard.as_ref() {
-            return Ok(Arc::clone(cfg));
-        }
-        let cfg = build_ephemeral_local_tls_config()?;
-        *guard = Some(Arc::clone(&cfg));
-        Ok(cfg)
+    async fn local_tls_config(&self) -> Result<Arc<ServerConfig>, crate::tls::TlsConfigError> {
+        let cfg = self
+            .local_tls
+            .get_or_try_init(|| async {
+                tokio::task::spawn_blocking(build_ephemeral_local_tls_config)
+                    .await
+                    .map_err(|e| crate::tls::TlsConfigError::EphemeralCert(e.to_string()))?
+            })
+            .await?;
+        Ok(Arc::clone(cfg))
     }
 
     fn uses_upstream_tls(&self) -> bool {
         !self.binding.plaintext_loopback
             && !self.binding.allow_local_vm_bridge_plaintext
             && self.binding.unix_socket_path.is_none()
+    }
+
+    fn observed_major_version(&self) -> Option<u16> {
+        let v = self.observed_server_version_major.load(Ordering::Relaxed);
+        if v == 0 {
+            self.binding.server_version_major
+        } else {
+            u16::try_from(v).ok()
+        }
     }
 
     fn register_cancel(&self, entry: ActiveCancelEntry) {
@@ -216,32 +328,51 @@ impl SessionShared {
         self.active_cancels.lock().retain(|e| e.conn_id != conn_id);
     }
 
+    /// Constant-time lookup across active cancel entries with separate rate
+    /// limits for matched vs. unknown keys so forged cancel floods cannot
+    /// starve legitimate cancels.
     fn lookup_cancel_constant_time(&self, pid: i32, secret: &[u8]) -> Option<ActiveCancelEntry> {
-        {
-            let mut limiter = self.cancel_rate.lock();
-            if limiter.window_start.elapsed() >= Duration::from_secs(1) {
-                limiter.window_start = Instant::now();
-                limiter.count = 0;
+        let matched = {
+            let entries = self.active_cancels.lock();
+            let mut found: Option<ActiveCancelEntry> = None;
+            for entry in entries.iter() {
+                let pid_eq = entry.local_pid.to_be_bytes().ct_eq(&pid.to_be_bytes());
+                let secret_eq = if entry.local_secret.len() == secret.len() {
+                    entry.local_secret.as_slice().ct_eq(secret)
+                } else {
+                    subtle::Choice::from(0)
+                };
+                if (pid_eq & secret_eq).unwrap_u8() == 1 {
+                    found = Some(entry.clone());
+                }
             }
-            if limiter.count >= MAX_CANCELS_PER_SECOND {
-                return None;
-            }
-            limiter.count += 1;
-        }
-        let entries = self.active_cancels.lock();
-        let mut matched: Option<ActiveCancelEntry> = None;
-        for entry in entries.iter() {
-            let pid_eq = entry.local_pid.to_be_bytes().ct_eq(&pid.to_be_bytes());
-            let secret_eq = if entry.local_secret.len() == secret.len() {
-                entry.local_secret.as_slice().ct_eq(secret)
+            found
+        };
+
+        if let Some(entry) = matched {
+            if self.valid_cancel_rate.lock().allow() {
+                Some(entry)
             } else {
-                subtle::Choice::from(0)
-            };
-            if (pid_eq & secret_eq).unwrap_u8() == 1 {
-                matched = Some(entry.clone());
+                None
             }
+        } else {
+            let _ = self.unknown_cancel_rate.lock().allow();
+            None
         }
-        matched
+    }
+
+    fn try_claim_opening_inspection(&self, database: &str) -> bool {
+        if !self.capture_opening_inspection {
+            return false;
+        }
+        if self.opening_snapshots.lock().contains_key(database) {
+            return false;
+        }
+        self.inspection_in_flight.lock().insert(database.to_owned())
+    }
+
+    fn release_opening_inspection(&self, database: &str) {
+        self.inspection_in_flight.lock().remove(database);
     }
 }
 
@@ -258,18 +389,41 @@ impl PgBrokerSession {
     /// Starts a new brokered PostgreSQL session listening on `127.0.0.1:<port>`
     /// inside the frozen broker port block (`23552..=23615`).
     pub async fn start(config: PgSessionConfig) -> Result<Self, RelayError> {
+        config
+            .binding
+            .validate(&config.binding_label)
+            .map_err(|e| RelayError::InvalidBinding(e.to_string()))?;
+
         let listener = bind_in_port_block(config.listen_port).await?;
         let port = listener.local_addr()?.port();
 
         let session_token = generate_session_token();
-        let verifier = ScramVerifier::from_token(&session_token, config.local_scram_iterations)?;
+        let token_for_hash = session_token.clone();
+        let scram_iters = config.local_scram_iterations;
+        let verifier = tokio::task::spawn_blocking(move || {
+            ScramVerifier::from_token(&token_for_hash, scram_iters)
+        })
+        .await
+        .map_err(|e| RelayError::InvalidBinding(format!("SCRAM verifier task failed: {e}")))??;
+
         let standin = build_standin_env(&config.binding, port, &session_token);
 
         let uses_tls = !config.binding.plaintext_loopback
             && !config.binding.allow_local_vm_bridge_plaintext
             && config.binding.unix_socket_path.is_none();
         let upstream_tls = if uses_tls {
-            Some(build_upstream_tls_config(&config.binding.trust)?)
+            let trust = config.binding.trust.clone();
+            let cfg = match trust {
+                PgUpstreamTrust::CustomCa { .. } => {
+                    tokio::task::spawn_blocking(move || build_upstream_tls_config(&trust))
+                        .await
+                        .map_err(|e| {
+                            RelayError::InvalidBinding(format!("TLS config task failed: {e}"))
+                        })??
+                }
+                _ => build_upstream_tls_config(&trust)?,
+            };
+            Some(cfg)
         } else {
             None
         };
@@ -278,8 +432,13 @@ impl PgBrokerSession {
             .binding
             .server_version_major
             .is_some_and(|major| major >= 18);
+        let initial_plus_pin = config.initial_scram_plus_pin
+            || config.binding.upstream_auth == PgUpstreamAuth::ScramPlus;
         let max_conns = config.max_connections.clamp(1, 256);
         let (revoke_tx, _revoke_rx) = watch::channel(false);
+        let circuit_breaker = config
+            .circuit_breaker
+            .unwrap_or_else(|| Arc::new(Mutex::new(EndCheckCircuitBreaker::new())));
 
         let shared = Arc::new(SessionShared {
             binding_label: config.binding_label,
@@ -287,27 +446,33 @@ impl PgBrokerSession {
             upstream_password: config.upstream_password,
             verifier,
             upstream_tls,
-            local_tls: Mutex::new(None),
+            local_tls: OnceCell::new(),
             max_connections: max_conns,
             conn_semaphore: Arc::new(Semaphore::new(max_conns as usize)),
             handshake_semaphore: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
+            slot_wait_semaphore: Arc::new(Semaphore::new(MAX_SLOT_WAITERS)),
+            cancel_forward_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CANCEL_DIALS)),
+            rejection_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECTIONS)),
             connect_timeout: config.connect_timeout,
             capture_opening_inspection: config.capture_opening_inspection,
-            seen_scram_plus: AtomicBool::new(false),
+            apply_supavisor_delay: config.apply_supavisor_delay,
+            seen_scram_plus: AtomicBool::new(initial_plus_pin),
             upstream_supports_v3_2: AtomicBool::new(upstream_v3_2),
+            observed_server_version_major: AtomicU32::new(0),
             revoked: AtomicBool::new(false),
             revoke_tx,
+            active_connections: AtomicUsize::new(0),
+            connections_drained: Notify::new(),
             failed_auth_count: AtomicU32::new(0),
             next_conn_id: AtomicU64::new(1),
             active_cancels: Mutex::new(Vec::new()),
-            cancel_rate: Mutex::new(CancelRateLimiter {
-                window_start: Instant::now(),
-                count: 0,
-            }),
+            valid_cancel_rate: Mutex::new(CancelRateLimiter::new()),
+            unknown_cancel_rate: Mutex::new(CancelRateLimiter::new()),
             touched_databases: Mutex::new(TouchedDatabases::default()),
+            inspection_in_flight: Mutex::new(BTreeSet::new()),
             privilege_report: Mutex::new(None),
             opening_snapshots: Mutex::new(BTreeMap::new()),
-            circuit_breaker: Mutex::new(EndCheckCircuitBreaker::new()),
+            circuit_breaker,
         });
 
         let accept_shared = Arc::clone(&shared);
@@ -336,6 +501,10 @@ impl PgBrokerSession {
         &self.session_token
     }
 
+    pub fn seen_scram_plus(&self) -> bool {
+        self.shared.seen_scram_plus.load(Ordering::Acquire)
+    }
+
     pub fn touched_databases(&self) -> Vec<String> {
         self.shared.touched_databases.lock().list()
     }
@@ -353,53 +522,125 @@ impl PgBrokerSession {
     }
 
     /// Revokes the session immediately:
-    /// 1. Marks the session revoked and wakes all active relays to send FATAL
-    ///    `57P01` at the next message boundary and close.
-    /// 2. Sends upstream `CancelRequest` for every active connection so running
-    ///    queries terminate promptly (within §14's <= 100 ms revoke budget).
-    /// 3. Stops accepting new connections.
+    /// 1. Marks the session revoked and wakes all active handshakes and relays
+    ///    to send FATAL `57P01` at the next message boundary and close.
+    /// 2. Stops accepting new connections and waits for the listener task to exit.
+    /// 3. Dispatches bounded-concurrency upstream `CancelRequest`s for every
+    ///    active connection and waits within the <= 100 ms revoke budget.
     pub async fn revoke(&mut self) -> usize {
         self.shared.revoked.store(true, Ordering::Release);
+        // Snapshot active cancels BEFORE waking relays so fast local teardown
+        // cannot unregister an entry before we dispatch its upstream cancel.
+        let entries: Vec<ActiveCancelEntry> = self.shared.active_cancels.lock().clone();
+        let entry_count = entries.len();
         let _ = self.shared.revoke_tx.send(true);
         if let Some(handle) = self.accept_task.take() {
             handle.abort();
+            let _ = handle.await;
         }
-        let entries: Vec<ActiveCancelEntry> = self.shared.active_cancels.lock().clone();
-        let mut cancel_tasks = tokio::task::JoinSet::new();
-        for entry in entries {
-            let shared = Arc::clone(&self.shared);
-            cancel_tasks.spawn(async move {
-                let _ = forward_upstream_cancel(&shared, &entry).await;
-            });
-        }
-        let mut sent = 0usize;
-        while cancel_tasks.join_next().await.is_some() {
-            sent += 1;
-        }
-        sent
+        let deadline = Instant::now() + REVOKE_TOTAL_WAIT_BUDGET;
+
+        let shared_for_cancels = Arc::clone(&self.shared);
+        let cancel_driver = tokio::spawn(async move {
+            let mut join_set = tokio::task::JoinSet::new();
+            for entry in entries {
+                let shared = Arc::clone(&shared_for_cancels);
+                let sem = Arc::clone(&shared_for_cancels.cancel_forward_semaphore);
+                join_set.spawn(async move {
+                    if let Ok(_permit) = sem.acquire_owned().await {
+                        let _ = forward_upstream_cancel(&shared, &entry).await;
+                    }
+                });
+            }
+            while join_set.join_next().await.is_some() {}
+        });
+
+        let drain_fut = async {
+            loop {
+                let notified = self.shared.connections_drained.notified();
+                if self.shared.active_connections.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        };
+
+        let _ = timeout_at(deadline, async {
+            let _ = tokio::join!(drain_fut, cancel_driver);
+        })
+        .await;
+
+        entry_count
     }
 
     /// Runs the hardened end-of-session check off the CLI exit path against every
     /// database touched during this session (using the opening snapshot), honoring
-    /// the per-credential-group single-failure circuit breaker.
+    /// the Supavisor credential-cache delay and the per-credential-group
+    /// single-failure circuit breaker.
     pub async fn run_end_check(&self) -> BTreeMap<String, EndCheckOutcome> {
+        let touched = self.touched_databases();
         let snapshots = self.opening_snapshots();
         let mut outcomes = BTreeMap::new();
-        for (db, before) in snapshots {
+
+        if touched.is_empty() {
+            return outcomes;
+        }
+
+        let already_tripped_before_check = self.shared.circuit_breaker.lock().is_tripped();
+        let mut emitted_prior_rejection = false;
+
+        if self.shared.apply_supavisor_delay && !already_tripped_before_check {
+            let delay = end_check_delay(
+                self.shared.binding.provider,
+                self.shared.binding.mode,
+                &self.shared.binding.user,
+            );
+            if !delay.is_zero() {
+                sleep(delay).await;
+            }
+        }
+
+        for db in touched {
             if self.shared.circuit_breaker.lock().is_tripped() {
+                if already_tripped_before_check && !emitted_prior_rejection {
+                    emitted_prior_rejection = true;
+                    outcomes.insert(
+                        db,
+                        EndCheckOutcome::PasswordRejected {
+                            sqlstate: "28P01".to_owned(),
+                        },
+                    );
+                } else {
+                    outcomes.insert(
+                        db,
+                        EndCheckOutcome::Unverified {
+                            reason: "end-check circuit breaker tripped after prior 28P01 rejection"
+                                .to_owned(),
+                        },
+                    );
+                }
+                continue;
+            }
+            let Some(before) = snapshots.get(&db) else {
                 outcomes.insert(
                     db,
                     EndCheckOutcome::Unverified {
-                        reason: "end-check circuit breaker tripped after prior 28P01 rejection"
+                        reason: "opening session inspection did not complete for this database"
                             .to_owned(),
                     },
                 );
                 continue;
-            }
-            let (rejected_28p01, after_res) =
+            };
+            let (rejected_28p01, removed_3d000, after_res) =
                 connect_and_capture_end_snapshot(&self.shared, &db, before.readability).await;
             let mut cb = self.shared.circuit_breaker.lock();
-            let outcome = evaluate_end_check_result(&mut cb, rejected_28p01, &before, after_res);
+            let outcome = evaluate_end_check_result(
+                &mut cb,
+                rejected_28p01,
+                removed_3d000,
+                before,
+                after_res,
+            );
             outcomes.insert(db, outcome);
         }
         outcomes
@@ -433,36 +674,93 @@ async fn bind_in_port_block(explicit_port: Option<u16>) -> Result<TcpListener, R
     Err(RelayError::NoFreePort)
 }
 
+async fn wait_revoked(revoke_rx: &mut watch::Receiver<bool>) {
+    if *revoke_rx.borrow_and_update() {
+        return;
+    }
+    loop {
+        if revoke_rx.changed().await.is_err() || *revoke_rx.borrow_and_update() {
+            return;
+        }
+    }
+}
+
+async fn race_with_revoke<F, T>(revoke_rx: &mut watch::Receiver<bool>, fut: F) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    if *revoke_rx.borrow_and_update() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_revoked(revoke_rx) => None,
+        out = fut => Some(out),
+    }
+}
+
 async fn accept_loop(listener: TcpListener, shared: Arc<SessionShared>) {
     let mut revoke_rx = shared.revoke_tx.subscribe();
     loop {
+        if *revoke_rx.borrow_and_update() || shared.revoked.load(Ordering::Acquire) {
+            break;
+        }
         tokio::select! {
-            _ = revoke_rx.changed() => {
-                if *revoke_rx.borrow() {
-                    break;
-                }
+            biased;
+            _ = wait_revoked(&mut revoke_rx) => {
+                break;
             }
             accepted = listener.accept() => {
-                let Ok((stream, _peer)) = accepted else {
-                    break;
+                let (stream, _peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        match err.kind() {
+                            std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::Interrupted => continue,
+                            _ => {
+                                sleep(Duration::from_millis(20)).await;
+                                continue;
+                            }
+                        }
+                    }
                 };
                 if shared.revoked.load(Ordering::Acquire) {
-                    let mut s = stream;
-                    let _ = send_fatal(&mut s, "57P01", "LPM Vault: session ended", None).await;
+                    if let Ok(permit) = Arc::clone(&shared.rejection_semaphore).try_acquire_owned() {
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let mut s = stream;
+                            let _ = timeout(
+                                REVOKE_FATAL_WRITE_TIMEOUT,
+                                send_fatal(&mut s, "57P01", "LPM Vault: session ended", None),
+                            )
+                            .await;
+                        });
+                    }
                     continue;
                 }
                 let Ok(hs_permit) = Arc::clone(&shared.handshake_semaphore).try_acquire_owned() else {
-                    let mut s = stream;
-                    let _ = send_fatal(
-                        &mut s,
-                        "53300",
-                        "LPM Vault: too many concurrent PostgreSQL handshakes",
-                        None,
-                    ).await;
+                    if let Ok(permit) = Arc::clone(&shared.rejection_semaphore).try_acquire_owned() {
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let mut s = stream;
+                            let _ = timeout(
+                                Duration::from_millis(200),
+                                send_fatal(
+                                    &mut s,
+                                    "53300",
+                                    "LPM Vault: too many concurrent PostgreSQL handshakes",
+                                    None,
+                                ),
+                            )
+                            .await;
+                        });
+                    }
                     continue;
                 };
                 let conn_shared = Arc::clone(&shared);
                 tokio::spawn(async move {
+                    let _active_guard = ActiveConnectionGuard::enter(&conn_shared);
                     let _ = stream.set_nodelay(true);
                     handle_local_connection(stream, conn_shared, hs_permit).await;
                 });
@@ -481,10 +779,14 @@ impl LocalStream {
         matches!(self, Self::Tls(_))
     }
 
-    async fn read_initial(&mut self, first_byte: Option<u8>) -> Result<InitialPacket, WireError> {
+    async fn read_initial_counted(
+        &mut self,
+        first_byte: Option<u8>,
+        max_len: usize,
+    ) -> Result<(InitialPacket, usize), WireError> {
         match self {
-            Self::Plain(s) => read_initial_packet(s, first_byte).await,
-            Self::Tls(s) => read_initial_packet(s, first_byte).await,
+            Self::Plain(s) => read_initial_packet_counted(s, first_byte, max_len).await,
+            Self::Tls(s) => read_initial_packet_counted(s, first_byte, max_len).await,
         }
     }
 }
@@ -540,6 +842,68 @@ enum LocalStreamAny {
     DirectTls(Box<tokio_rustls::server::TlsStream<PrefixedStream>>),
 }
 
+enum LocalReadHalf {
+    Plain(OwnedReadHalf),
+    Tls(ReadHalf<tokio_rustls::server::TlsStream<TcpStream>>),
+    DirectTls(ReadHalf<tokio_rustls::server::TlsStream<PrefixedStream>>),
+}
+
+enum LocalWriteHalf {
+    Plain(OwnedWriteHalf),
+    Tls(WriteHalf<tokio_rustls::server::TlsStream<TcpStream>>),
+    DirectTls(WriteHalf<tokio_rustls::server::TlsStream<PrefixedStream>>),
+}
+
+impl AsyncRead for LocalReadHalf {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::DirectTls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for LocalWriteHalf {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::DirectTls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::DirectTls(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::DirectTls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
 impl LocalStreamAny {
     fn from_local(s: LocalStream) -> Self {
         match s {
@@ -552,11 +916,32 @@ impl LocalStreamAny {
         !matches!(self, Self::Plain(_))
     }
 
-    async fn read_initial(&mut self, first_byte: Option<u8>) -> Result<InitialPacket, WireError> {
+    fn into_split(self) -> (LocalReadHalf, LocalWriteHalf) {
         match self {
-            Self::Plain(s) => read_initial_packet(s, first_byte).await,
-            Self::Tls(s) => read_initial_packet(s, first_byte).await,
-            Self::DirectTls(s) => read_initial_packet(s, first_byte).await,
+            Self::Plain(s) => {
+                let (r, w) = s.into_split();
+                (LocalReadHalf::Plain(r), LocalWriteHalf::Plain(w))
+            }
+            Self::Tls(s) => {
+                let (r, w) = tokio::io::split(*s);
+                (LocalReadHalf::Tls(r), LocalWriteHalf::Tls(w))
+            }
+            Self::DirectTls(s) => {
+                let (r, w) = tokio::io::split(*s);
+                (LocalReadHalf::DirectTls(r), LocalWriteHalf::DirectTls(w))
+            }
+        }
+    }
+
+    async fn read_initial_counted(
+        &mut self,
+        first_byte: Option<u8>,
+        max_len: usize,
+    ) -> Result<(InitialPacket, usize), WireError> {
+        match self {
+            Self::Plain(s) => read_initial_packet_counted(s, first_byte, max_len).await,
+            Self::Tls(s) => read_initial_packet_counted(s, first_byte, max_len).await,
+            Self::DirectTls(s) => read_initial_packet_counted(s, first_byte, max_len).await,
         }
     }
 
@@ -573,6 +958,23 @@ impl LocalStreamAny {
             Self::Plain(s) => write_typed_message(s, tag, body).await,
             Self::Tls(s) => write_typed_message(s, tag, body).await,
             Self::DirectTls(s) => write_typed_message(s, tag, body).await,
+        }
+    }
+
+    async fn write_all_and_flush(&mut self, bytes: &[u8]) -> Result<(), std::io::Error> {
+        match self {
+            Self::Plain(s) => {
+                s.write_all(bytes).await?;
+                s.flush().await
+            }
+            Self::Tls(s) => {
+                s.write_all(bytes).await?;
+                s.flush().await
+            }
+            Self::DirectTls(s) => {
+                s.write_all(bytes).await?;
+                s.flush().await
+            }
         }
     }
 
@@ -609,6 +1011,97 @@ enum UpstreamStream {
     TlsTcp(Box<tokio_rustls::client::TlsStream<TcpStream>>),
     #[cfg(unix)]
     Unix(tokio::net::UnixStream),
+}
+
+enum UpstreamReadHalf {
+    PlainTcp(OwnedReadHalf),
+    TlsTcp(ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>),
+    #[cfg(unix)]
+    Unix(tokio::net::unix::OwnedReadHalf),
+}
+
+enum UpstreamWriteHalf {
+    PlainTcp(OwnedWriteHalf),
+    TlsTcp(WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>),
+    #[cfg(unix)]
+    Unix(tokio::net::unix::OwnedWriteHalf),
+}
+
+impl UpstreamStream {
+    fn into_split(self) -> (UpstreamReadHalf, UpstreamWriteHalf) {
+        match self {
+            Self::PlainTcp(s) => {
+                let (r, w) = s.into_split();
+                (
+                    UpstreamReadHalf::PlainTcp(r),
+                    UpstreamWriteHalf::PlainTcp(w),
+                )
+            }
+            Self::TlsTcp(s) => {
+                let (r, w) = tokio::io::split(*s);
+                (UpstreamReadHalf::TlsTcp(r), UpstreamWriteHalf::TlsTcp(w))
+            }
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let (r, w) = s.into_split();
+                (UpstreamReadHalf::Unix(r), UpstreamWriteHalf::Unix(w))
+            }
+        }
+    }
+}
+
+impl AsyncRead for UpstreamReadHalf {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::PlainTcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::TlsTcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for UpstreamWriteHalf {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::PlainTcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::TlsTcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::PlainTcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::TlsTcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::PlainTcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::TlsTcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Unix(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
 }
 
 impl AsyncRead for UpstreamStream {
@@ -665,69 +1158,25 @@ impl AsyncWrite for UpstreamStream {
     }
 }
 
-impl AsyncRead for LocalStreamAny {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-            Self::DirectTls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for LocalStreamAny {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-            Self::DirectTls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
-            Self::DirectTls(s) => std::pin::Pin::new(s).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-            Self::DirectTls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-        }
-    }
-}
-
 async fn handle_local_connection(
     mut tcp: TcpStream,
     shared: Arc<SessionShared>,
     handshake_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
+    let mut revoke_rx = shared.revoke_tx.subscribe();
+    let hs_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut unauth_budget = MAX_STARTUP_MESSAGE_BYTES;
+
     // 1. Read first byte to distinguish direct TLS (0x16) from PostgreSQL startup packet.
-    let first_byte = match timeout(HANDSHAKE_TIMEOUT, tcp.read_u8()).await {
-        Ok(Ok(b)) => b,
-        _ => return,
+    let Some(Ok(Ok(first_byte))) =
+        race_with_revoke(&mut revoke_rx, timeout_at(hs_deadline, tcp.read_u8())).await
+    else {
+        return;
     };
 
     let mut local = if first_byte == 0x16 {
-        let Ok(cfg) = shared.local_tls_config() else {
+        let Some(Ok(cfg)) = race_with_revoke(&mut revoke_rx, shared.local_tls_config()).await
+        else {
             return;
         };
         let acceptor = TlsAcceptor::from(cfg);
@@ -735,8 +1184,18 @@ async fn handle_local_connection(
             prefix: Some(first_byte),
             inner: tcp,
         };
-        match timeout(HANDSHAKE_TIMEOUT, acceptor.accept(prefixed)).await {
-            Ok(Ok(tls)) => {
+        match race_with_revoke(
+            &mut revoke_rx,
+            timeout_at(
+                hs_deadline,
+                acceptor.accept_with(prefixed, |conn| {
+                    conn.set_buffer_limit(Some(INITIAL_RELAY_BUF_BYTES));
+                }),
+            ),
+        )
+        .await
+        {
+            Some(Ok(Ok(tls))) => {
                 // Direct TLS requires ALPN `postgresql` per PostgreSQL 17+ spec.
                 if tls.get_ref().1.alpn_protocol() != Some(crate::tls::PG_ALPN) {
                     return;
@@ -746,9 +1205,19 @@ async fn handle_local_connection(
             _ => return,
         }
     } else {
-        match negotiate_local_initial_loop(tcp, first_byte, &shared).await {
+        match negotiate_local_initial_loop(
+            tcp,
+            first_byte,
+            &shared,
+            &mut revoke_rx,
+            hs_deadline,
+            &mut unauth_budget,
+        )
+        .await
+        {
             Ok((stream, packet)) => {
                 if let InitialPacket::CancelRequest { pid, secret } = packet {
+                    drop(handshake_permit);
                     handle_local_cancel(stream, &shared, pid, &secret).await;
                     return;
                 }
@@ -759,8 +1228,17 @@ async fn handle_local_connection(
                 else {
                     return;
                 };
-                finish_local_startup(stream, shared, handshake_permit, protocol_version, params)
-                    .await;
+                finish_local_startup(
+                    stream,
+                    shared,
+                    handshake_permit,
+                    revoke_rx,
+                    hs_deadline,
+                    unauth_budget,
+                    protocol_version,
+                    params,
+                )
+                .await;
                 return;
             }
             Err(()) => return,
@@ -768,28 +1246,50 @@ async fn handle_local_connection(
     };
 
     // Direct TLS path: read the StartupMessage or CancelRequest inside TLS.
-    let packet = match timeout(HANDSHAKE_TIMEOUT, local.read_initial(None)).await {
-        Ok(Ok(pkt)) => pkt,
-        _ => return,
+    let Some(Ok(Ok((packet, consumed)))) = race_with_revoke(
+        &mut revoke_rx,
+        timeout_at(hs_deadline, local.read_initial_counted(None, unauth_budget)),
+    )
+    .await
+    else {
+        return;
     };
+    if consumed > unauth_budget {
+        return;
+    }
+    unauth_budget -= consumed;
+
     match packet {
         InitialPacket::CancelRequest { pid, secret } => {
+            drop(handshake_permit);
             handle_local_cancel(local, &shared, pid, &secret).await;
         }
         InitialPacket::Startup {
             protocol_version,
             params,
         } => {
-            finish_local_startup(local, shared, handshake_permit, protocol_version, params).await;
+            finish_local_startup(
+                local,
+                shared,
+                handshake_permit,
+                revoke_rx,
+                hs_deadline,
+                unauth_budget,
+                protocol_version,
+                params,
+            )
+            .await;
         }
         InitialPacket::SslRequest | InitialPacket::GssEncRequest => {
-            let _ = local
-                .send_fatal(
+            let _ = timeout(
+                REVOKE_FATAL_WRITE_TIMEOUT,
+                local.send_fatal(
                     "08P01",
                     "LPM Vault: unexpected TLS/GSS negotiation inside TLS stream",
                     None,
-                )
-                .await;
+                ),
+            )
+            .await;
         }
     }
 }
@@ -798,24 +1298,47 @@ async fn negotiate_local_initial_loop(
     tcp: TcpStream,
     first_byte: u8,
     shared: &SessionShared,
+    revoke_rx: &mut watch::Receiver<bool>,
+    hs_deadline: Instant,
+    unauth_budget: &mut usize,
 ) -> Result<(LocalStreamAny, InitialPacket), ()> {
     let mut pending_first = Some(first_byte);
     let mut local = LocalStream::Plain(tcp);
     // Allow at most 2 preamble probes (e.g., GSSENCRequest then SSLRequest).
     for _ in 0..3 {
-        let pkt = match timeout(HANDSHAKE_TIMEOUT, local.read_initial(pending_first.take())).await {
-            Ok(Ok(pkt)) => pkt,
-            _ => return Err(()),
+        let Some(Ok(Ok((pkt, consumed)))) = race_with_revoke(
+            revoke_rx,
+            timeout_at(
+                hs_deadline,
+                local.read_initial_counted(pending_first.take(), *unauth_budget),
+            ),
+        )
+        .await
+        else {
+            return Err(());
         };
+        if consumed > *unauth_budget {
+            return Err(());
+        }
+        *unauth_budget -= consumed;
+
         match pkt {
             InitialPacket::GssEncRequest => {
                 if local.is_tls() {
                     return Err(());
                 }
-                if let LocalStream::Plain(ref mut s) = local
-                    && (s.write_all(b"N").await.is_err() || s.flush().await.is_err())
-                {
-                    return Err(());
+                if let LocalStream::Plain(ref mut s) = local {
+                    let res = race_with_revoke(
+                        revoke_rx,
+                        timeout_at(hs_deadline, async {
+                            s.write_all(b"N").await?;
+                            s.flush().await
+                        }),
+                    )
+                    .await;
+                    if !matches!(res, Some(Ok(Ok(())))) {
+                        return Err(());
+                    }
                 }
             }
             InitialPacket::SslRequest => {
@@ -825,17 +1348,35 @@ async fn negotiate_local_initial_loop(
                 let LocalStream::Plain(mut s) = local else {
                     return Err(());
                 };
-                let Ok(cfg) = shared.local_tls_config() else {
+                let Some(Ok(cfg)) = race_with_revoke(revoke_rx, shared.local_tls_config()).await
+                else {
                     let _ = s.write_all(b"N").await;
                     return Err(());
                 };
-                if s.write_all(b"S").await.is_err() || s.flush().await.is_err() {
+                let write_res = race_with_revoke(
+                    revoke_rx,
+                    timeout_at(hs_deadline, async {
+                        s.write_all(b"S").await?;
+                        s.flush().await
+                    }),
+                )
+                .await;
+                if !matches!(write_res, Some(Ok(Ok(())))) {
                     return Err(());
                 }
                 let acceptor = TlsAcceptor::from(cfg);
-                let tls = match timeout(HANDSHAKE_TIMEOUT, acceptor.accept(s)).await {
-                    Ok(Ok(tls)) => tls,
-                    _ => return Err(()),
+                let Some(Ok(Ok(tls))) = race_with_revoke(
+                    revoke_rx,
+                    timeout_at(
+                        hs_deadline,
+                        acceptor.accept_with(s, |conn| {
+                            conn.set_buffer_limit(Some(INITIAL_RELAY_BUF_BYTES));
+                        }),
+                    ),
+                )
+                .await
+                else {
+                    return Err(());
                 };
                 local = LocalStream::Tls(Box::new(tls));
             }
@@ -851,31 +1392,91 @@ async fn handle_local_cancel(
     pid: i32,
     secret: &[u8],
 ) {
-    if let Some(entry) = shared.lookup_cancel_constant_time(pid, secret) {
+    if let Some(entry) = shared.lookup_cancel_constant_time(pid, secret)
+        && let Ok(_permit) = Arc::clone(&shared.cancel_forward_semaphore)
+            .acquire_owned()
+            .await
+    {
         let _ = forward_upstream_cancel(shared, &entry).await;
     }
     // Appendix D: when a cancel arrives inside local TLS (libpq 17+ PQcancelCreate),
     // forward upstream first, then close cleanly with TLS `close_notify`.
     if local.is_tls() {
-        local.shutdown_cleanly().await;
+        let _ = timeout(Duration::from_millis(200), local.shutdown_cleanly()).await;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_local_startup(
     mut local: LocalStreamAny,
     shared: Arc<SessionShared>,
     handshake_permit: tokio::sync::OwnedSemaphorePermit,
+    mut revoke_rx: watch::Receiver<bool>,
+    hs_deadline: Instant,
+    mut unauth_budget: usize,
     local_protocol_version: u32,
     client_params: Vec<(String, String)>,
 ) {
-    if shared.revoked.load(Ordering::Acquire) {
-        let _ = local
-            .send_fatal("57P01", "LPM Vault: session ended", None)
-            .await;
+    if shared.revoked.load(Ordering::Acquire) || *revoke_rx.borrow_and_update() {
+        let _ = timeout(
+            REVOKE_FATAL_WRITE_TIMEOUT,
+            local.send_fatal("57P01", "LPM Vault: session ended", None),
+        )
+        .await;
         return;
     }
 
-    // 1. Validate startup parameters (reject replication, enforce user, filter params).
+    // 1. Authenticate client locally via SCRAM-SHA-256 BEFORE validating user/params
+    // so unauthenticated local probes cannot enumerate `binding.user`.
+    let auth_res = race_with_revoke(
+        &mut revoke_rx,
+        timeout_at(
+            hs_deadline,
+            authenticate_local_scram(&mut local, &shared, &mut unauth_budget),
+        ),
+    )
+    .await;
+    match auth_res {
+        None => {
+            let _ = timeout(
+                REVOKE_FATAL_WRITE_TIMEOUT,
+                local.send_fatal("57P01", "LPM Vault: session ended", None),
+            )
+            .await;
+            return;
+        }
+        Some(Ok(Ok(()))) => {
+            shared.failed_auth_count.store(0, Ordering::Relaxed);
+        }
+        Some(Ok(Err(msg))) => {
+            let fails = shared.failed_auth_count.fetch_add(1, Ordering::Relaxed) + 1;
+            if fails >= AUTH_THROTTLE_THRESHOLD {
+                let backoff_ms =
+                    50u64.saturating_mul(1u64 << (fails - AUTH_THROTTLE_THRESHOLD).min(5));
+                let _ = race_with_revoke(&mut revoke_rx, sleep(Duration::from_millis(backoff_ms)))
+                    .await;
+            }
+            let _ = timeout(
+                Duration::from_millis(200),
+                local.send_fatal("28P01", &msg, None),
+            )
+            .await;
+            return;
+        }
+        Some(Err(_)) => {
+            let _ = timeout(
+                Duration::from_millis(200),
+                local.send_fatal("08P01", "LPM Vault: local authentication timed out", None),
+            )
+            .await;
+            return;
+        }
+    }
+
+    // Unauthenticated local handshake complete; release handshake permit immediately.
+    drop(handshake_permit);
+
+    // 2. Validate startup parameters (reject replication, enforce user, filter params).
     let filtered = match filter_startup_params(
         &client_params,
         &shared.binding.user,
@@ -884,76 +1485,93 @@ async fn finish_local_startup(
     ) {
         Ok(f) => f,
         Err((sqlstate, message)) => {
-            let _ = local.send_fatal(&sqlstate, &message, None).await;
+            let _ = timeout(
+                Duration::from_millis(200),
+                local.send_fatal(&sqlstate, &message, None),
+            )
+            .await;
             return;
         }
     };
-
-    // 2. Authenticate client locally via SCRAM-SHA-256 (4096 iter) against session verifier.
-    let auth_res = timeout(
-        HANDSHAKE_TIMEOUT,
-        authenticate_local_scram(&mut local, &shared),
-    )
-    .await;
-    match auth_res {
-        Ok(Ok(())) => {
-            shared.failed_auth_count.store(0, Ordering::Relaxed);
-        }
-        Ok(Err(msg)) => {
-            let fails = shared.failed_auth_count.fetch_add(1, Ordering::Relaxed) + 1;
-            if fails >= AUTH_THROTTLE_THRESHOLD {
-                let backoff_ms =
-                    50u64.saturating_mul(1u64 << (fails - AUTH_THROTTLE_THRESHOLD).min(5));
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-            }
-            let _ = local.send_fatal("28P01", &msg, None).await;
-            return;
-        }
-        Err(_) => {
-            let _ = local
-                .send_fatal("08P01", "LPM Vault: local authentication timed out", None)
-                .await;
-            return;
-        }
-    }
+    drop(client_params);
 
     // 3. Acquire per-session connection slot (wait up to 5 s, then 53300 naming the limit).
-    let conn_permit = match timeout(
-        CONNECTION_SLOT_WAIT,
-        Arc::clone(&shared.conn_semaphore).acquire_owned(),
+    let Ok(slot_wait_permit) = Arc::clone(&shared.slot_wait_semaphore).try_acquire_owned() else {
+        let _ = timeout(
+            Duration::from_millis(200),
+            local.send_fatal(
+                "53300",
+                &format!(
+                    "LPM Vault ({}): too many connections queued waiting for a session slot",
+                    shared.binding_label
+                ),
+                None,
+            ),
+        )
+        .await;
+        return;
+    };
+    let conn_permit = match race_with_revoke(
+        &mut revoke_rx,
+        timeout(
+            CONNECTION_SLOT_WAIT,
+            Arc::clone(&shared.conn_semaphore).acquire_owned(),
+        ),
     )
     .await
     {
-        Ok(Ok(permit)) => permit,
-        _ => {
-            let _ = local
-                .send_fatal(
+        None => {
+            let _ = timeout(
+                REVOKE_FATAL_WRITE_TIMEOUT,
+                local.send_fatal("57P01", "LPM Vault: session ended", None),
+            )
+            .await;
+            return;
+        }
+        Some(Ok(Ok(permit))) => permit,
+        Some(_) => {
+            let _ = timeout(
+                Duration::from_millis(200),
+                local.send_fatal(
                     "53300",
                     &format!(
                         "LPM Vault ({}): session reached its maxConnections limit ({})",
                         shared.binding_label, shared.max_connections
                     ),
                     None,
-                )
-                .await;
+                ),
+            )
+            .await;
             return;
         }
     };
+    drop(slot_wait_permit);
 
-    // Handshake limit is only for unauthenticated/in-progress handshakes; drop now.
-    drop(handshake_permit);
-
-    // 4. Connect and authenticate upstream.
-    let upstream_conn =
-        match connect_and_auth_upstream(&shared, &filtered.database, &filtered.upstream_params)
-            .await
-        {
-            Ok(conn) => conn,
-            Err((sqlstate, message)) => {
-                let _ = local.send_fatal(&sqlstate, &message, None).await;
-                return;
-            }
-        };
+    // 4. Connect and authenticate upstream (abortable on revoke).
+    let upstream_conn = match race_with_revoke(
+        &mut revoke_rx,
+        connect_and_auth_upstream(&shared, &filtered.database, &filtered.upstream_params),
+    )
+    .await
+    {
+        None => {
+            let _ = timeout(
+                REVOKE_FATAL_WRITE_TIMEOUT,
+                local.send_fatal("57P01", "LPM Vault: session ended", None),
+            )
+            .await;
+            return;
+        }
+        Some(Ok(conn)) => conn,
+        Some(Err(err)) => {
+            let _ = timeout(
+                Duration::from_millis(200),
+                local.send_fatal(&err.sqlstate, &err.message, None),
+            )
+            .await;
+            return;
+        }
+    };
 
     let (
         mut upstream,
@@ -963,11 +1581,35 @@ async fn finish_local_startup(
         ready_for_query_body,
     ) = upstream_conn;
 
-    // 5. Record touched database and run opening privilege report + snapshot on first connection.
-    let first_for_db = shared.touched_databases.lock().record(&filtered.database);
-    if first_for_db && shared.capture_opening_inspection {
-        match capture_opening_inspection(&mut upstream, &filtered.database).await {
-            Ok((report, snapshot)) => {
+    // 5. Record touched database and run opening privilege report + snapshot on first connection
+    // (retrying on subsequent connections if an earlier inspection failed).
+    shared.touched_databases.lock().record(&filtered.database);
+    if shared.try_claim_opening_inspection(&filtered.database) {
+        let cached_readability = shared.binding.readability.as_ref().and_then(|probe| {
+            let live_major = shared.observed_major_version();
+            let version_compatible = shared.binding.server_version_major.is_none()
+                || live_major.is_none()
+                || shared.binding.server_version_major == live_major;
+            version_compatible.then(|| CatalogReadability::from_probe(probe, live_major))
+        });
+
+        let inspection_res = race_with_revoke(
+            &mut revoke_rx,
+            capture_opening_inspection(&mut upstream, &filtered.database, cached_readability),
+        )
+        .await;
+        shared.release_opening_inspection(&filtered.database);
+
+        match inspection_res {
+            None => {
+                let _ = timeout(
+                    REVOKE_FATAL_WRITE_TIMEOUT,
+                    local.send_fatal("57P01", "LPM Vault: session ended", None),
+                )
+                .await;
+                return;
+            }
+            Some(Ok((report, snapshot))) => {
                 let mut priv_guard = shared.privilege_report.lock();
                 if priv_guard.is_none() {
                     *priv_guard = Some(report);
@@ -978,80 +1620,134 @@ async fn finish_local_startup(
                     .lock()
                     .insert(filtered.database.clone(), snapshot);
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 tracing::warn!(
                     binding = %shared.binding_label,
                     database = %filtered.database,
-                    error = %err,
+                    error = %err.message,
+                    connection_dirty = err.connection_dirty,
                     "opening PostgreSQL session inspection failed"
                 );
+                if err.connection_dirty {
+                    let _ = timeout(
+                        Duration::from_millis(200),
+                        local.send_fatal(
+                            "08006",
+                            &format!(
+                                "LPM Vault ({}): opening inspection left upstream connection in an unrecoverable state",
+                                shared.binding_label
+                            ),
+                            None,
+                        ),
+                    )
+                    .await;
+                    return;
+                }
             }
         }
     }
 
-    // 6. Send local AuthenticationOk, negotiated startup parameters, rewritten BackendKeyData,
-    // and ReadyForQuery.
-    if local.write_msg(b'R', &encode_auth_ok()).await.is_err() {
+    // 6. Coalesce local AuthenticationOk, optional local NegotiateProtocolVersion,
+    // startup parameters, rewritten BackendKeyData, and ReadyForQuery into ONE write.
+    let conn_id = shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let mut registered_cancel = false;
+    let mut startup_reply = Vec::with_capacity(512);
+    if push_typed_message(&mut startup_reply, b'R', &encode_auth_ok()).is_err() {
         return;
     }
 
-    let conn_id = shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
-    let mut registered_cancel = false;
+    if local_protocol_version > PROTOCOL_V3_2 || !filtered.stripped_pq_options.is_empty() {
+        let neg = encode_negotiate_protocol_version(2, &filtered.stripped_pq_options);
+        if push_typed_message(&mut startup_reply, b'v', &neg).is_err() {
+            return;
+        }
+    }
 
     for (tag, body) in buffered_startup_msgs {
         if tag == b'K' {
             if let Some((up_pid, up_secret)) = upstream_key_data.as_ref() {
-                // Fresh random local cancel key: 4 bytes for 3.0 clients, 32 bytes for 3.2 clients.
                 let local_key_len = if local_protocol_version >= PROTOCOL_V3_2 {
                     32
                 } else {
                     4
                 };
-                let mut local_secret = vec![0u8; local_key_len];
+                let mut local_secret = Zeroizing::new(vec![0u8; local_key_len]);
                 rand::rng().fill_bytes(&mut local_secret);
                 shared.register_cancel(ActiveCancelEntry {
                     conn_id,
                     local_pid: *up_pid,
                     local_secret: local_secret.clone(),
                     upstream_pid: *up_pid,
-                    upstream_secret: up_secret.clone(),
+                    upstream_secret: Zeroizing::new(up_secret.clone()),
                     target: cancel_target.clone(),
                 });
                 registered_cancel = true;
                 let rewritten = encode_backend_key_data(*up_pid, &local_secret);
-                if local.write_msg(b'K', &rewritten).await.is_err() {
+                if push_typed_message(&mut startup_reply, b'K', &rewritten).is_err() {
                     shared.unregister_cancel(conn_id);
                     return;
                 }
                 continue;
             }
         } else if tag == b'v' {
-            // Only forward NegotiateProtocolVersion if client actually asked > 3.0.
-            if local_protocol_version == PROTOCOL_V3_0 {
-                continue;
-            }
+            // Upstream NegotiateProtocolVersion is handled per-leg, never forwarded verbatim.
+            continue;
         }
-        if local.write_msg(tag, &body).await.is_err() {
+        if push_typed_message(&mut startup_reply, tag, &body).is_err() {
             if registered_cancel {
                 shared.unregister_cancel(conn_id);
             }
             return;
         }
     }
-
-    // If local client requested 3.2 and we chose 3.0 on a path where backend did
-    // not send NegotiateProtocolVersion (or we already negotiated 3.0), note that
-    // our rewritten BackendKeyData already matched `local_protocol_version`.
-    let _ = encode_negotiate_protocol_version;
-
-    if local.write_msg(b'Z', &ready_for_query_body).await.is_err() {
+    if push_typed_message(&mut startup_reply, b'Z', &ready_for_query_body).is_err() {
         if registered_cancel {
             shared.unregister_cancel(conn_id);
         }
         return;
     }
 
-    // 7. Post-startup bidirectional relay with 8 KiB initial buffers & boundary tracking.
+    // Free all startup allocations before entering the relay loop.
+    drop(filtered);
+    drop(upstream_key_data);
+    drop(cancel_target);
+    drop(ready_for_query_body);
+
+    // Close the race window between `register_cancel` and `revoke()`: if the
+    // session was revoked before we flushed `ReadyForQuery`, abort immediately.
+    if shared.revoked.load(Ordering::Acquire) || *revoke_rx.borrow_and_update() {
+        if registered_cancel {
+            shared.unregister_cancel(conn_id);
+        }
+        let _ = timeout(
+            REVOKE_FATAL_WRITE_TIMEOUT,
+            local.send_fatal("57P01", "LPM Vault: session ended", None),
+        )
+        .await;
+        return;
+    }
+
+    let write_res = race_with_revoke(
+        &mut revoke_rx,
+        timeout(HANDSHAKE_TIMEOUT, local.write_all_and_flush(&startup_reply)),
+    )
+    .await;
+    drop(startup_reply);
+    if !matches!(write_res, Some(Ok(Ok(())))) {
+        if registered_cancel {
+            shared.unregister_cancel(conn_id);
+        }
+        if shared.revoked.load(Ordering::Acquire) {
+            let _ = timeout(
+                REVOKE_FATAL_WRITE_TIMEOUT,
+                local.send_fatal("57P01", "LPM Vault: session ended", None),
+            )
+            .await;
+        }
+        return;
+    }
+
+    // 7. Post-startup bidirectional relay with 8 KiB initial buffers & coalesced boundary tracking.
     relay_bidirectional(local, upstream, &shared).await;
 
     if registered_cancel {
@@ -1063,16 +1759,27 @@ async fn finish_local_startup(
 async fn authenticate_local_scram(
     local: &mut LocalStreamAny,
     shared: &SessionShared,
+    unauth_budget: &mut usize,
 ) -> Result<(), String> {
     local
         .write_msg(b'R', &encode_auth_sasl(&[MECH_SCRAM_SHA_256]))
         .await
         .map_err(|_| "LPM Vault: client disconnected during authentication".to_owned())?;
 
+    let max1 = (*unauth_budget).saturating_sub(5);
+    if max1 < 4 {
+        return Err("LPM Vault: startup byte budget exceeded".to_owned());
+    }
     let (tag, body) = local
-        .read_msg(MAX_STARTUP_MESSAGE_BYTES)
+        .read_msg(max1)
         .await
         .map_err(|_| "LPM Vault: malformed SCRAM initial response".to_owned())?;
+    let consumed1 = 5 + body.len();
+    if consumed1 > *unauth_budget {
+        return Err("LPM Vault: startup byte budget exceeded".to_owned());
+    }
+    *unauth_budget -= consumed1;
+
     if tag != b'p' {
         return Err("LPM Vault: expected SASLInitialResponse from client".to_owned());
     }
@@ -1093,10 +1800,20 @@ async fn authenticate_local_scram(
         .await
         .map_err(|_| "LPM Vault: client disconnected during SCRAM challenge".to_owned())?;
 
+    let max2 = (*unauth_budget).saturating_sub(5);
+    if max2 < 4 {
+        return Err("LPM Vault: startup byte budget exceeded".to_owned());
+    }
     let (tag2, client_final) = local
-        .read_msg(MAX_STARTUP_MESSAGE_BYTES)
+        .read_msg(max2)
         .await
         .map_err(|_| "LPM Vault: malformed SCRAM client-final message".to_owned())?;
+    let consumed2 = 5 + client_final.len();
+    if consumed2 > *unauth_budget {
+        return Err("LPM Vault: startup byte budget exceeded".to_owned());
+    }
+    *unauth_budget -= consumed2;
+
     if tag2 != b'p' {
         return Err("LPM Vault: expected SASLResponse from client".to_owned());
     }
@@ -1119,20 +1836,48 @@ type UpstreamAuthOutput = (
     Vec<u8>,
 );
 
+struct UpstreamAuthError {
+    sqlstate: String,
+    message: String,
+    /// True ONLY when upstream returned SQLSTATE `28P01` BEFORE `AuthenticationOk`
+    /// over verified TLS (distinguishing real password rejection from post-auth
+    /// PG 17+ login event triggers).
+    password_rejected_before_auth_ok: bool,
+}
+
+impl UpstreamAuthError {
+    fn new(sqlstate: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            sqlstate: sqlstate.into(),
+            message: message.into(),
+            password_rejected_before_auth_ok: false,
+        }
+    }
+}
+
 async fn connect_and_auth_upstream(
     shared: &SessionShared,
     database: &str,
     upstream_params: &[(String, String)],
-) -> Result<UpstreamAuthOutput, (String, String)> {
+) -> Result<UpstreamAuthOutput, UpstreamAuthError> {
     let label = &shared.binding_label;
+    if shared.circuit_breaker.lock().is_tripped() {
+        return Err(UpstreamAuthError::new(
+            "28P01",
+            format!(
+                "LPM Vault ({label}): binding held after prior upstream authentication failure; update the stored password to resume"
+            ),
+        ));
+    }
+
     let transport = dial_upstream(&shared.binding, shared.connect_timeout)
         .await
-        .map_err(|e| ("08006".to_owned(), e.to_string()))?;
+        .map_err(|e| UpstreamAuthError::new("08006", e.to_string()))?;
     let cancel_target = transport.cancel_target();
 
     let (mut upstream, tls_cb_hash) = upgrade_upstream_transport(transport, shared)
         .await
-        .map_err(|e| ("08006".to_owned(), format!("LPM Vault ({label}): {e}")))?;
+        .map_err(|e| UpstreamAuthError::new("08006", format!("LPM Vault ({label}): {e}")))?;
 
     let upstream_proto = if shared.upstream_supports_v3_2.load(Ordering::Relaxed) {
         PROTOCOL_V3_2
@@ -1140,47 +1885,50 @@ async fn connect_and_auth_upstream(
         PROTOCOL_V3_0
     };
     let startup_bytes = encode_startup_message(upstream_proto, upstream_params).map_err(|e| {
-        (
-            "08P01".to_owned(),
+        UpstreamAuthError::new(
+            "08P01",
             format!("LPM Vault ({label}): failed to encode upstream startup: {e}"),
         )
     })?;
     upstream.write_all(&startup_bytes).await.map_err(|e| {
-        (
-            "08006".to_owned(),
+        UpstreamAuthError::new(
+            "08006",
             format!("LPM Vault ({label}): failed sending upstream startup: {e}"),
         )
     })?;
     upstream.flush().await.map_err(|e| {
-        (
-            "08006".to_owned(),
+        UpstreamAuthError::new(
+            "08006",
             format!("LPM Vault ({label}): failed flushing upstream startup: {e}"),
         )
     })?;
 
-    // Drive upstream authentication phase.
+    // Drive upstream authentication phase under one cumulative deadline.
+    let auth_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut challenged = false;
+    let mut authenticated_ok = false;
     let mut buffered_msgs: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut buffered_bytes = 0usize;
     let mut key_data: Option<(i32, Vec<u8>)> = None;
     let mut scram_client: Option<ScramClient> = None;
     let mut scram_server_verified = false;
     let mut used_scram_plus = false;
 
     loop {
-        let (tag, body) = timeout(
-            HANDSHAKE_TIMEOUT,
+        let (tag, body) = timeout_at(
+            auth_deadline,
             read_typed_message(&mut upstream, MAX_STARTUP_MESSAGE_BYTES),
         )
         .await
         .map_err(|_| {
-            (
-                "08006".to_owned(),
+            UpstreamAuthError::new(
+                "08006",
                 format!("LPM Vault ({label}): upstream authentication timed out"),
             )
         })?
         .map_err(|e| {
-            (
-                "08006".to_owned(),
+            UpstreamAuthError::new(
+                "08006",
                 format!("LPM Vault ({label}): upstream closed during startup: {e}"),
             )
         })?;
@@ -1188,24 +1936,24 @@ async fn connect_and_auth_upstream(
         match tag {
             b'R' => {
                 let auth = decode_auth_message(&body).map_err(|e| {
-                    (
-                        "08P01".to_owned(),
+                    UpstreamAuthError::new(
+                        "08P01",
                         format!("LPM Vault ({label}): malformed upstream auth message: {e}"),
                     )
                 })?;
                 match auth {
                     AuthMessage::Ok => {
                         if !challenged {
-                            return Err((
-                                "28000".to_owned(),
+                            return Err(UpstreamAuthError::new(
+                                "28000",
                                 format!(
                                     "LPM Vault ({label}): upstream server never asked for a password (trust auth); nothing to hide"
                                 ),
                             ));
                         }
                         if scram_client.is_some() && !scram_server_verified {
-                            return Err((
-                                "28000".to_owned(),
+                            return Err(UpstreamAuthError::new(
+                                "28000",
                                 format!(
                                     "LPM Vault ({label}): upstream sent AuthenticationOk without verifying SCRAM server signature"
                                 ),
@@ -1214,10 +1962,11 @@ async fn connect_and_auth_upstream(
                         if used_scram_plus {
                             shared.seen_scram_plus.store(true, Ordering::Release);
                         }
+                        authenticated_ok = true;
                     }
                     AuthMessage::Md5Password(_) => {
-                        return Err((
-                            "28000".to_owned(),
+                        return Err(UpstreamAuthError::new(
+                            "28000",
                             format!(
                                 "LPM Vault ({label}): upstream requested MD5 authentication, which the broker refuses"
                             ),
@@ -1229,14 +1978,17 @@ async fn connect_and_auth_upstream(
                             PgUpstreamTrust::ProviderPreset { .. }
                                 | PgUpstreamTrust::CustomCa { .. }
                         );
-                        if !shared.uses_upstream_tls()
+                        let must_use_plus = shared.binding.require_channel_binding
+                            || shared.seen_scram_plus.load(Ordering::Acquire);
+                        if must_use_plus
+                            || !shared.uses_upstream_tls()
                             || shared.binding.upstream_auth != PgUpstreamAuth::CleartextOverTls
                             || !allowed_trust
                         {
-                            return Err((
-                                "28000".to_owned(),
+                            return Err(UpstreamAuthError::new(
+                                "28000",
                                 format!(
-                                    "LPM Vault ({label}): upstream requested cleartext password, which is only permitted over verify-full TLS with a provider preset or custom CA"
+                                    "LPM Vault ({label}): upstream requested cleartext password, which is only permitted over verify-full TLS with a provider preset or custom CA when SCRAM-PLUS is not pinned"
                                 ),
                             ));
                         }
@@ -1248,8 +2000,8 @@ async fn connect_and_auth_upstream(
                         write_typed_message(&mut upstream, b'p', &pw_body)
                             .await
                             .map_err(|e| {
-                                (
-                                    "08006".to_owned(),
+                                UpstreamAuthError::new(
+                                    "08006",
                                     format!(
                                         "LPM Vault ({label}): failed sending upstream auth: {e}"
                                     ),
@@ -1267,8 +2019,8 @@ async fn connect_and_auth_upstream(
                                 used_scram_plus = true;
                                 ChannelBinding::TlsServerEndPoint(cb_hash.clone())
                             } else if must_use_plus {
-                                return Err((
-                                    "28000".to_owned(),
+                                return Err(UpstreamAuthError::new(
+                                    "28000",
                                     format!(
                                         "LPM Vault ({label}): upstream did not offer SCRAM-SHA-256-PLUS required by channel binding / downgrade pin"
                                     ),
@@ -1276,23 +2028,23 @@ async fn connect_and_auth_upstream(
                             } else if has_plain {
                                 ChannelBinding::SupportedNotUsed
                             } else {
-                                return Err((
-                                    "28000".to_owned(),
+                                return Err(UpstreamAuthError::new(
+                                    "28000",
                                     format!(
                                         "LPM Vault ({label}): upstream offered no supported SCRAM-SHA-256 mechanism"
                                     ),
                                 ));
                             }
                         } else if must_use_plus {
-                            return Err((
-                                "28000".to_owned(),
+                            return Err(UpstreamAuthError::new(
+                                "28000",
                                 format!("LPM Vault ({label}): SCRAM-SHA-256-PLUS requires TLS"),
                             ));
                         } else if has_plain {
                             ChannelBinding::None
                         } else {
-                            return Err((
-                                "28000".to_owned(),
+                            return Err(UpstreamAuthError::new(
+                                "28000",
                                 format!(
                                     "LPM Vault ({label}): upstream offered no supported SCRAM-SHA-256 mechanism"
                                 ),
@@ -1310,44 +2062,73 @@ async fn connect_and_auth_upstream(
                         write_typed_message(&mut upstream, b'p', &init_body)
                             .await
                             .map_err(|e| {
-                                (
-                                    "08006".to_owned(),
+                                UpstreamAuthError::new(
+                                    "08006",
                                     format!("LPM Vault ({label}): failed sending SASL init: {e}"),
                                 )
                             })?;
                     }
                     AuthMessage::SaslContinue(data) => {
-                        let Some(client) = scram_client.as_mut() else {
-                            return Err((
-                                "08P01".to_owned(),
+                        let Some(mut client) = scram_client.take() else {
+                            return Err(UpstreamAuthError::new(
+                                "08P01",
                                 format!("LPM Vault ({label}): unexpected SASLContinue"),
                             ));
                         };
-                        let client_final = client.handle_server_first(&data).map_err(|e| {
-                            (
-                                "28000".to_owned(),
+                        let _pbkdf2_permit = timeout_at(
+                            auth_deadline,
+                            Arc::clone(pbkdf2_semaphore()).acquire_owned(),
+                        )
+                        .await
+                        .map_err(|_| {
+                            UpstreamAuthError::new(
+                                "08006",
+                                format!("LPM Vault ({label}): upstream authentication timed out"),
+                            )
+                        })?
+                        .map_err(|_| {
+                            UpstreamAuthError::new(
+                                "08006",
+                                format!("LPM Vault ({label}): SCRAM worker pool closed"),
+                            )
+                        })?;
+                        let (client, client_final) = tokio::task::spawn_blocking(move || {
+                            let res = client.handle_server_first(&data);
+                            (client, res)
+                        })
+                        .await
+                        .map_err(|_| {
+                            UpstreamAuthError::new(
+                                "28000",
+                                format!("LPM Vault ({label}): SCRAM calculation task panicked"),
+                            )
+                        })?;
+                        let client_final = client_final.map_err(|e| {
+                            UpstreamAuthError::new(
+                                "28000",
                                 format!("LPM Vault ({label}): SCRAM challenge failed: {e}"),
                             )
                         })?;
+                        scram_client = Some(client);
                         write_typed_message(&mut upstream, b'p', client_final.as_bytes())
                             .await
                             .map_err(|e| {
-                                (
-                                    "08006".to_owned(),
+                                UpstreamAuthError::new(
+                                    "08006",
                                     format!("LPM Vault ({label}): failed sending SCRAM final: {e}"),
                                 )
                             })?;
                     }
                     AuthMessage::SaslFinal(data) => {
                         let Some(client) = scram_client.as_ref() else {
-                            return Err((
-                                "08P01".to_owned(),
+                            return Err(UpstreamAuthError::new(
+                                "08P01",
                                 format!("LPM Vault ({label}): unexpected SASLFinal"),
                             ));
                         };
                         client.verify_server_final(&data).map_err(|e| {
-                            (
-                                "28000".to_owned(),
+                            UpstreamAuthError::new(
+                                "28000",
                                 format!(
                                     "LPM Vault ({label}): upstream SCRAM verification failed: {e}"
                                 ),
@@ -1356,8 +2137,8 @@ async fn connect_and_auth_upstream(
                         scram_server_verified = true;
                     }
                     AuthMessage::Unsupported(code) => {
-                        return Err((
-                            "28000".to_owned(),
+                        return Err(UpstreamAuthError::new(
+                            "28000",
                             format!(
                                 "LPM Vault ({label}): upstream requested unsupported authentication method ({code})"
                             ),
@@ -1368,38 +2149,115 @@ async fn connect_and_auth_upstream(
             b'E' => {
                 let fields = ErrorFields::parse(&body).unwrap_or_default();
                 let sqlstate = preserved_sqlstate(&fields, "08006").to_owned();
+                let password_rejected_before_auth_ok =
+                    !authenticated_ok && sqlstate == "28P01" && shared.uses_upstream_tls();
+                if password_rejected_before_auth_ok {
+                    shared.circuit_breaker.lock().record_auth_rejected();
+                }
                 let safe_msg = format!(
                     "LPM Vault ({label}): upstream `{}:{}/{database}` rejected startup (SQLSTATE {sqlstate})",
                     shared.binding.host, shared.binding.port
                 );
-                return Err((sqlstate, safe_msg));
+                return Err(UpstreamAuthError {
+                    sqlstate,
+                    message: safe_msg,
+                    password_rejected_before_auth_ok,
+                });
+            }
+            b'v' => {
+                if let Some(minor) = decode_negotiate_protocol_minor(&body)
+                    && minor < 2
+                {
+                    shared
+                        .upstream_supports_v3_2
+                        .store(false, Ordering::Relaxed);
+                }
             }
             b'K' => {
+                if key_data.is_some() {
+                    return Err(UpstreamAuthError::new(
+                        "08P01",
+                        format!("LPM Vault ({label}): upstream sent duplicate BackendKeyData"),
+                    ));
+                }
                 let parsed = decode_backend_key_data(&body).map_err(|e| {
-                    (
-                        "08P01".to_owned(),
+                    UpstreamAuthError::new(
+                        "08P01",
                         format!("LPM Vault ({label}): invalid upstream BackendKeyData: {e}"),
                     )
                 })?;
                 key_data = Some(parsed);
-                buffered_msgs.push((tag, body));
+                push_bounded_startup_msg(
+                    &mut buffered_msgs,
+                    &mut buffered_bytes,
+                    tag,
+                    body,
+                    label,
+                )?;
             }
             b'S' => {
-                if let Some(ver) = parse_server_version_major(&body)
-                    && ver >= 18
-                {
-                    shared.upstream_supports_v3_2.store(true, Ordering::Relaxed);
+                if let Some(ver) = parse_server_version_major(&body) {
+                    shared
+                        .observed_server_version_major
+                        .store(u32::from(ver), Ordering::Relaxed);
+                    if ver >= 18 {
+                        shared.upstream_supports_v3_2.store(true, Ordering::Relaxed);
+                    }
                 }
-                buffered_msgs.push((tag, body));
+                push_bounded_startup_msg(
+                    &mut buffered_msgs,
+                    &mut buffered_bytes,
+                    tag,
+                    body,
+                    label,
+                )?;
             }
             b'Z' => {
+                if !authenticated_ok {
+                    return Err(UpstreamAuthError::new(
+                        "28000",
+                        format!(
+                            "LPM Vault ({label}): upstream sent ReadyForQuery without AuthenticationOk"
+                        ),
+                    ));
+                }
                 return Ok((upstream, cancel_target, key_data, buffered_msgs, body));
             }
             _ => {
-                buffered_msgs.push((tag, body));
+                push_bounded_startup_msg(
+                    &mut buffered_msgs,
+                    &mut buffered_bytes,
+                    tag,
+                    body,
+                    label,
+                )?;
             }
         }
     }
+}
+
+fn push_bounded_startup_msg(
+    buffered: &mut Vec<(u8, Vec<u8>)>,
+    total_bytes: &mut usize,
+    tag: u8,
+    body: Vec<u8>,
+    label: &str,
+) -> Result<(), UpstreamAuthError> {
+    if buffered.len() >= MAX_UPSTREAM_STARTUP_MESSAGES {
+        return Err(UpstreamAuthError::new(
+            "08P01",
+            format!("LPM Vault ({label}): upstream sent too many startup messages"),
+        ));
+    }
+    *total_bytes = total_bytes.saturating_add(body.len());
+    if *total_bytes > MAX_UPSTREAM_STARTUP_BYTES {
+        return Err(UpstreamAuthError::new(
+            "08P01",
+            format!("LPM Vault ({label}): upstream startup messages exceeded byte limit"),
+        ));
+    }
+    buffered.push((tag, body));
+    Ok(())
 }
 
 async fn upgrade_upstream_transport(
@@ -1411,19 +2269,20 @@ async fn upgrade_upstream_transport(
             let Some(tls_cfg) = shared.upstream_tls.as_ref() else {
                 return Ok((UpstreamStream::PlainTcp(stream), None));
             };
+            let tls_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
             let ssl_req = encode_ssl_request();
-            stream
-                .write_all(&ssl_req)
-                .await
-                .map_err(|e| format!("failed sending upstream SSLRequest: {e}"))?;
-            stream
-                .flush()
-                .await
-                .map_err(|e| format!("failed flushing upstream SSLRequest: {e}"))?;
-            let reply = timeout(HANDSHAKE_TIMEOUT, stream.read_u8())
+            timeout_at(tls_deadline, async {
+                stream.write_all(&ssl_req).await?;
+                stream.flush().await
+            })
+            .await
+            .map_err(|_| "upstream SSLRequest write timed out".to_owned())?
+            .map_err(|_| "failed sending upstream SSLRequest".to_owned())?;
+
+            let reply = timeout_at(tls_deadline, stream.read_u8())
                 .await
                 .map_err(|_| "upstream timed out answering SSLRequest".to_owned())?
-                .map_err(|e| format!("upstream closed after SSLRequest: {e}"))?;
+                .map_err(|_| "upstream closed after SSLRequest".to_owned())?;
             if reply != b'S' {
                 return Err(
                     "upstream server refused TLS (answered 'N' to SSLRequest); plaintext is disabled for this binding"
@@ -1433,10 +2292,15 @@ async fn upgrade_upstream_transport(
             let server_name = ServerName::try_from(shared.binding.host.clone())
                 .map_err(|_| format!("invalid TLS server name `{}`", shared.binding.host))?;
             let connector = TlsConnector::from(Arc::clone(tls_cfg));
-            let tls_stream = timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, stream))
-                .await
-                .map_err(|_| "upstream TLS handshake timed out".to_owned())?
-                .map_err(|e| format!("upstream TLS verification failed: {e}"))?;
+            let tls_stream = timeout_at(
+                tls_deadline,
+                connector.connect_with(server_name, stream, |conn| {
+                    conn.set_buffer_limit(Some(INITIAL_RELAY_BUF_BYTES));
+                }),
+            )
+            .await
+            .map_err(|_| "upstream TLS handshake timed out".to_owned())?
+            .map_err(|e| classify_upstream_tls_error(&e).to_owned())?;
 
             let cb_hash = tls_stream
                 .get_ref()
@@ -1457,7 +2321,7 @@ async fn forward_upstream_cancel(
     shared: &SessionShared,
     entry: &ActiveCancelEntry,
 ) -> Result<(), String> {
-    let transport = dial_cancel_target(&entry.target, shared.connect_timeout)
+    let transport = dial_cancel_target(&shared.binding, &entry.target, shared.connect_timeout)
         .await
         .map_err(|e| e.to_string())?;
     let (mut upstream, _) = upgrade_upstream_transport(transport, shared).await?;
@@ -1472,30 +2336,31 @@ async fn forward_upstream_cancel(
 async fn connect_and_capture_end_snapshot(
     shared: &SessionShared,
     database: &str,
-    readability: crate::checks::CatalogReadability,
-) -> (bool, Result<SessionSnapshot, String>) {
+    readability: CatalogReadability,
+) -> (bool, bool, Result<SessionSnapshot, String>) {
+    let startup_opts = end_check_startup_options(
+        shared.binding.routing_options.as_deref(),
+        shared.observed_major_version(),
+    );
     let params = vec![
         ("user".to_owned(), shared.binding.user.clone()),
         ("database".to_owned(), database.to_owned()),
+        ("options".to_owned(), startup_opts),
     ];
-    let params = match shared.binding.routing_options.as_deref() {
-        Some(routing) if !routing.trim().is_empty() => {
-            let mut p = params;
-            p.push(("options".to_owned(), routing.trim().to_owned()));
-            p
-        }
-        _ => params,
-    };
     match connect_and_auth_upstream(shared, database, &params).await {
         Ok((mut upstream, _, _, _, _)) => {
             let snap = capture_snapshot(&mut upstream, database, readability).await;
             let _ = write_typed_message(&mut upstream, b'X', &[]).await;
             let _ = upstream.shutdown().await;
-            (false, snap)
+            (false, false, snap)
         }
-        Err((sqlstate, msg)) => {
-            let rejected = sqlstate == "28P01" && shared.uses_upstream_tls();
-            (rejected, Err(msg))
+        Err(err) => {
+            let removed_3d000 = err.sqlstate == "3D000";
+            (
+                err.password_rejected_before_auth_ok,
+                removed_3d000,
+                Err(err.message),
+            )
         }
     }
 }
@@ -1517,30 +2382,48 @@ fn parse_server_version_major(param_status_body: &[u8]) -> Option<u16> {
 }
 
 /// Post-startup bidirectional relay with 8 KiB initial buffers (grown up to
-/// 64 KiB under load and shrunk back to 8 KiB after spikes), backend
-/// message-boundary tracking for 6543 transaction-pooler hint injection, and
-/// clean mid-stream revocation (`FATAL 57P01`).
+/// 64 KiB under load and shrunk back to 8 KiB after spikes or idle silence),
+/// coalesced backend message-boundary tracking for 6543 transaction-pooler hint
+/// injection, clean half-close teardown, and bounded mid-stream revocation.
 async fn relay_bidirectional(
     local: LocalStreamAny,
     upstream: UpstreamStream,
     shared: &SessionShared,
 ) {
-    let (mut local_r, mut local_w) = tokio::io::split(local);
-    let (mut up_r, mut up_w) = tokio::io::split(upstream);
+    let (mut local_r, mut local_w) = local.into_split();
+    let (mut up_r, mut up_w) = upstream.into_split();
 
     let mut revoke_rx_c2s = shared.revoke_tx.subscribe();
     let mut revoke_rx_s2c = shared.revoke_tx.subscribe();
     let is_tx_pooler = shared.binding.mode == PgConnectionMode::TransactionPooler;
     let label = shared.binding_label.clone();
 
+    if *revoke_rx_s2c.borrow_and_update() || shared.revoked.load(Ordering::Acquire) {
+        let _ = timeout(
+            REVOKE_FATAL_WRITE_TIMEOUT,
+            send_revoked_fatal(&mut local_w, &label),
+        )
+        .await;
+        let _ = timeout(REVOKE_FATAL_WRITE_TIMEOUT, local_w.shutdown()).await;
+        let _ = timeout(REVOKE_FATAL_WRITE_TIMEOUT, up_w.shutdown()).await;
+        return;
+    }
+
     let c2s = async {
         let mut buf = vec![0u8; INITIAL_RELAY_BUF_BYTES];
         loop {
+            let buf_grown = buf.len() > INITIAL_RELAY_BUF_BYTES;
+            let idle_shrink = async move {
+                if buf_grown {
+                    sleep(IDLE_SHRINK_DELAY).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
-                _ = revoke_rx_c2s.changed() => {
-                    if *revoke_rx_c2s.borrow() {
-                        break;
-                    }
+                biased;
+                _ = wait_revoked(&mut revoke_rx_c2s) => {
+                    break;
                 }
                 read = local_r.read(&mut buf) => {
                     match read {
@@ -1553,9 +2436,12 @@ async fn relay_bidirectional(
                         }
                     }
                 }
+                _ = idle_shrink => {
+                    shrink_relay_buffer(&mut buf);
+                }
             }
         }
-        let _ = up_w.shutdown().await;
+        let _ = timeout(REVOKE_FATAL_WRITE_TIMEOUT, up_w.shutdown()).await;
     };
 
     let s2c = async {
@@ -1564,51 +2450,127 @@ async fn relay_bidirectional(
             hdr: [0u8; 5],
             filled: 0,
         };
-        let mut revoked = false;
+        let mut revoked =
+            *revoke_rx_s2c.borrow_and_update() || shared.revoked.load(Ordering::Acquire);
+        let mut revoke_deadline: Option<Instant> = None;
+
+        if revoked {
+            let _ = timeout(
+                REVOKE_FATAL_WRITE_TIMEOUT,
+                send_revoked_fatal(&mut local_w, &label),
+            )
+            .await;
+            let _ = timeout(REVOKE_FATAL_WRITE_TIMEOUT, local_w.shutdown()).await;
+            return;
+        }
+
         loop {
+            let drain_timeout = async {
+                match revoke_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let buf_grown = !revoked && read_buf.len() > INITIAL_RELAY_BUF_BYTES;
+            let idle_shrink = async move {
+                if buf_grown {
+                    sleep(IDLE_SHRINK_DELAY).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
             tokio::select! {
-                _ = revoke_rx_s2c.changed(), if !revoked => {
-                    if *revoke_rx_s2c.borrow() {
-                        revoked = true;
-                        if state.is_at_boundary() {
-                            let _ = send_revoked_fatal(&mut local_w, &label).await;
-                            break;
-                        }
+                biased;
+                _ = wait_revoked(&mut revoke_rx_s2c), if !revoked => {
+                    revoked = true;
+                    if state.is_at_boundary() {
+                        let _ = timeout(
+                            REVOKE_FATAL_WRITE_TIMEOUT,
+                            send_revoked_fatal(&mut local_w, &label),
+                        )
+                        .await;
+                        break;
                     }
+                    revoke_deadline = Some(Instant::now() + REVOKE_FRAME_DRAIN_TIMEOUT);
+                }
+                _ = drain_timeout => {
+                    break;
                 }
                 read = up_r.read(&mut read_buf) => {
                     match read {
                         Ok(0) | Err(_) => {
                             if revoked && state.is_at_boundary() {
-                                let _ = send_revoked_fatal(&mut local_w, &label).await;
+                                let _ = timeout(
+                                    REVOKE_FATAL_WRITE_TIMEOUT,
+                                    send_revoked_fatal(&mut local_w, &label),
+                                )
+                                .await;
                             }
                             break;
                         }
                         Ok(n) => {
-                            if forward_backend_chunk(
-                                &read_buf[..n],
-                                &mut state,
-                                &mut local_w,
-                                is_tx_pooler,
-                                &label,
-                                revoked,
-                            ).await.is_err() {
+                            let write_res = if revoked {
+                                timeout(
+                                    REVOKE_FATAL_WRITE_TIMEOUT,
+                                    forward_backend_chunk(
+                                        &read_buf[..n],
+                                        &mut state,
+                                        &mut local_w,
+                                        is_tx_pooler,
+                                        &label,
+                                        true,
+                                    ),
+                                )
+                                .await
+                                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "revoke flush timed out"))
+                                .and_then(|r| r)
+                            } else {
+                                forward_backend_chunk(
+                                    &read_buf[..n],
+                                    &mut state,
+                                    &mut local_w,
+                                    is_tx_pooler,
+                                    &label,
+                                    false,
+                                )
+                                .await
+                            };
+                            if write_res.is_err() {
                                 break;
                             }
                             if revoked && state.is_at_boundary() {
-                                let _ = send_revoked_fatal(&mut local_w, &label).await;
+                                let _ = timeout(
+                                    REVOKE_FATAL_WRITE_TIMEOUT,
+                                    send_revoked_fatal(&mut local_w, &label),
+                                )
+                                .await;
                                 break;
                             }
                             adjust_relay_buffer(&mut read_buf, n);
                         }
                     }
                 }
+                _ = idle_shrink => {
+                    shrink_relay_buffer(&mut read_buf);
+                }
             }
         }
-        let _ = local_w.shutdown().await;
+        let _ = timeout(REVOKE_FATAL_WRITE_TIMEOUT, local_w.shutdown()).await;
     };
 
-    tokio::join!(c2s, s2c);
+    tokio::pin!(c2s);
+    tokio::pin!(s2c);
+
+    tokio::select! {
+        _ = &mut s2c => {
+            // Backend closed or revoked: abort c2s immediately on return.
+        }
+        _ = &mut c2s => {
+            // Client closed cleanly (half-closed upstream): allow up to 2 s for final server frames.
+            let _ = timeout(HALF_CLOSE_DRAIN_TIMEOUT, &mut s2c).await;
+        }
+    }
 }
 
 fn adjust_relay_buffer(buf: &mut Vec<u8>, last_read: usize) {
@@ -1616,6 +2578,12 @@ fn adjust_relay_buffer(buf: &mut Vec<u8>, last_read: usize) {
         let next = (buf.len() * 2).min(MAX_RELAY_BUF_BYTES);
         buf.resize(next, 0);
     } else if last_read < INITIAL_RELAY_BUF_BYTES / 2 && buf.len() > INITIAL_RELAY_BUF_BYTES {
+        shrink_relay_buffer(buf);
+    }
+}
+
+fn shrink_relay_buffer(buf: &mut Vec<u8>) {
+    if buf.len() > INITIAL_RELAY_BUF_BYTES {
         buf.truncate(INITIAL_RELAY_BUF_BYTES);
         buf.shrink_to(INITIAL_RELAY_BUF_BYTES);
     }
@@ -1646,31 +2614,108 @@ impl BackendBoundaryState {
     }
 }
 
+/// Scans `data` on PostgreSQL backend message boundaries and coalesces all
+/// contiguous pass-through frames into single `write_all` calls.
 async fn forward_backend_chunk<W: AsyncWrite + Unpin>(
-    mut data: &[u8],
+    data: &[u8],
     state: &mut BackendBoundaryState,
     writer: &mut W,
     is_tx_pooler: bool,
     label: &str,
     stop_at_boundary: bool,
 ) -> Result<(), std::io::Error> {
-    while !data.is_empty() {
+    let mut pos = 0usize;
+    let mut passthrough_span_start: Option<usize> = None;
+
+    while pos < data.len() {
         match state {
             BackendBoundaryState::Header { hdr, filled } => {
+                // Fast path: full 5-byte header available directly inside `data[pos..]`.
+                if *filled == 0 && data.len() - pos >= 5 {
+                    let tag = data[pos];
+                    let len = u32::from_be_bytes([
+                        data[pos + 1],
+                        data[pos + 2],
+                        data[pos + 3],
+                        data[pos + 4],
+                    ]) as usize;
+                    if !(4..=MAX_BACKEND_MESSAGE_BYTES).contains(&len) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "malformed backend message length",
+                        ));
+                    }
+                    let payload_len = len - 4;
+                    if is_tx_pooler && tag == b'E' && payload_len <= 16 * 1024 {
+                        if let Some(start) = passthrough_span_start.take() {
+                            writer.write_all(&data[start..pos]).await?;
+                        }
+                        pos += 5;
+                        if payload_len == 0 {
+                            flush_rewritten_error(writer, &[], label).await?;
+                            if stop_at_boundary {
+                                return Ok(());
+                            }
+                        } else {
+                            *state = BackendBoundaryState::BufferError {
+                                body: Vec::with_capacity(payload_len),
+                                remaining: payload_len,
+                            };
+                        }
+                    } else {
+                        passthrough_span_start.get_or_insert(pos);
+                        pos += 5;
+                        if payload_len == 0 {
+                            if stop_at_boundary {
+                                if let Some(start) = passthrough_span_start.take() {
+                                    writer.write_all(&data[start..pos]).await?;
+                                }
+                                return Ok(());
+                            }
+                        } else {
+                            *state = BackendBoundaryState::PassThrough {
+                                remaining: payload_len,
+                            };
+                        }
+                    }
+                    continue;
+                }
+
+                // Slow path: header straddles chunk boundary.
+                if let Some(start) = passthrough_span_start.take() {
+                    writer.write_all(&data[start..pos]).await?;
+                }
                 let need = 5 - *filled;
-                let take = need.min(data.len());
-                hdr[*filled..*filled + take].copy_from_slice(&data[..take]);
+                let take = need.min(data.len() - pos);
+                hdr[*filled..*filled + take].copy_from_slice(&data[pos..pos + take]);
                 *filled += take;
-                data = &data[take..];
+                pos += take;
                 if *filled == 5 {
                     let tag = hdr[0];
                     let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-                    let payload_len = len.saturating_sub(4);
+                    if !(4..=MAX_BACKEND_MESSAGE_BYTES).contains(&len) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "malformed backend message length",
+                        ));
+                    }
+                    let payload_len = len - 4;
                     if is_tx_pooler && tag == b'E' && payload_len <= 16 * 1024 {
-                        *state = BackendBoundaryState::BufferError {
-                            body: Vec::with_capacity(payload_len),
-                            remaining: payload_len,
-                        };
+                        if payload_len == 0 {
+                            flush_rewritten_error(writer, &[], label).await?;
+                            *state = BackendBoundaryState::Header {
+                                hdr: [0u8; 5],
+                                filled: 0,
+                            };
+                            if stop_at_boundary {
+                                return Ok(());
+                            }
+                        } else {
+                            *state = BackendBoundaryState::BufferError {
+                                body: Vec::with_capacity(payload_len),
+                                remaining: payload_len,
+                            };
+                        }
                     } else {
                         writer.write_all(hdr).await?;
                         if payload_len == 0 {
@@ -1690,9 +2735,9 @@ async fn forward_backend_chunk<W: AsyncWrite + Unpin>(
                 }
             }
             BackendBoundaryState::PassThrough { remaining } => {
-                let take = (*remaining).min(data.len());
-                writer.write_all(&data[..take]).await?;
-                data = &data[take..];
+                passthrough_span_start.get_or_insert(pos);
+                let take = (*remaining).min(data.len() - pos);
+                pos += take;
                 *remaining -= take;
                 if *remaining == 0 {
                     *state = BackendBoundaryState::Header {
@@ -1700,24 +2745,20 @@ async fn forward_backend_chunk<W: AsyncWrite + Unpin>(
                         filled: 0,
                     };
                     if stop_at_boundary {
+                        if let Some(start) = passthrough_span_start.take() {
+                            writer.write_all(&data[start..pos]).await?;
+                        }
                         return Ok(());
                     }
                 }
             }
             BackendBoundaryState::BufferError { body, remaining } => {
-                let take = (*remaining).min(data.len());
-                body.extend_from_slice(&data[..take]);
-                data = &data[take..];
+                let take = (*remaining).min(data.len() - pos);
+                body.extend_from_slice(&data[pos..pos + take]);
+                pos += take;
                 *remaining -= take;
                 if *remaining == 0 {
-                    let final_body = maybe_inject_tx_pooler_hint(body, label);
-                    let to_send = final_body.as_deref().unwrap_or(body.as_slice());
-                    let new_len = (to_send.len() + 4) as u32;
-                    let mut out_hdr = [0u8; 5];
-                    out_hdr[0] = b'E';
-                    out_hdr[1..5].copy_from_slice(&new_len.to_be_bytes());
-                    writer.write_all(&out_hdr).await?;
-                    writer.write_all(to_send).await?;
+                    flush_rewritten_error(writer, body, label).await?;
                     *state = BackendBoundaryState::Header {
                         hdr: [0u8; 5],
                         filled: 0,
@@ -1729,5 +2770,28 @@ async fn forward_backend_chunk<W: AsyncWrite + Unpin>(
             }
         }
     }
+
+    if let Some(start) = passthrough_span_start.take()
+        && start < pos
+    {
+        writer.write_all(&data[start..pos]).await?;
+    }
     Ok(())
+}
+
+async fn flush_rewritten_error<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    body: &[u8],
+    label: &str,
+) -> Result<(), std::io::Error> {
+    let final_body = maybe_inject_tx_pooler_hint(body, label);
+    let to_send = final_body.as_deref().unwrap_or(body);
+    let mut frame = Vec::with_capacity(5 + to_send.len());
+    push_typed_message(&mut frame, b'E', to_send).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "rewritten error frame exceeded PostgreSQL wire limit",
+        )
+    })?;
+    writer.write_all(&frame).await
 }

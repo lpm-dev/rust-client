@@ -11,6 +11,7 @@ if [ "${#IMAGES[@]}" -eq 0 ]; then
     "postgres:16-alpine"
     "postgres:17-alpine"
     "postgres:18-alpine"
+    "public.ecr.aws/supabase/postgres:17.6.1.143"
   )
 fi
 
@@ -50,18 +51,20 @@ for image in "${IMAGES[@]}"; do
   echo "==> Testing lpm-pg-broker against ${image} (TLS + SCRAM-SHA-256-PLUS) on 127.0.0.1:${PORT}"
 
   docker run -d --name "$CID" \
+    --entrypoint sh \
     -e POSTGRES_PASSWORD=lpm_ci_test_pw \
     -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
     -e POSTGRES_INITDB_ARGS="--auth-host=scram-sha-256" \
     -v "$TMPDIR:/certs:ro" \
     -p "127.0.0.1:${PORT}:5432" \
     "$image" \
-    sh -c 'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres:postgres /tmp/server.key && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key' >/dev/null
+    -c 'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres:postgres /tmp/server.key && chmod 600 /tmp/server.key && if [ -f /etc/postgresql/postgresql.conf ]; then exec docker-entrypoint.sh postgres -D /etc/postgresql -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key; else exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key; fi' >/dev/null
 
   ready=0
-  for _ in $(seq 1 60); do
-    if docker exec "$CID" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
-      sleep 1
+  for _ in $(seq 1 90); do
+    if docker logs "$CID" 2>&1 | grep -q "PostgreSQL init process complete" \
+      && docker exec "$CID" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
+      sleep 0.5
       ready=1
       break
     fi

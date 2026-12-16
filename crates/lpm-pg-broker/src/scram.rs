@@ -1,7 +1,7 @@
 //! Hand-written RFC 5802 / RFC 7677 SCRAM-SHA-256 and SCRAM-SHA-256-PLUS
 //! server (local stand-in side) and client (upstream PostgreSQL side) built
-//! directly on `aws-lc-rs` with constant-time proof checks and `Zeroizing`
-//! secret buffers.
+//! directly on `aws-lc-rs`, with RFC 4013 `pg_saslprep` normalization,
+//! constant-time proof checks, and `Zeroizing` secret buffers.
 
 use std::num::NonZeroU32;
 
@@ -13,6 +13,7 @@ use base64::engine::general_purpose::STANDARD;
 use rand::Rng as _;
 use subtle::ConstantTimeEq as _;
 use thiserror::Error;
+use unicode_normalization::UnicodeNormalization as _;
 use zeroize::Zeroizing;
 
 /// RFC 7677 / Appendix D default local SCRAM iteration count (<= 1.1 ms native).
@@ -36,6 +37,157 @@ pub enum ScramError {
     Unsupported(String),
     #[error("SCRAM iteration count {0} is out of allowed range")]
     InvalidIterations(u32),
+}
+
+/// RFC 4013 SASLprep matching PostgreSQL / libpq `pg_saslprep`:
+/// - Printable ASCII (`0x20..=0x7e`) is returned verbatim.
+/// - Valid UTF-8 with non-ASCII maps non-ASCII spaces (C.1.2) to ASCII space,
+///   strips RFC 3454 B.1 commonly-mapped-to-nothing code points, applies NFKC,
+///   and checks prohibited characters & bidi rules.
+/// - On invalid UTF-8 or SASLprep failure (prohibited characters / bidi error),
+///   falls back to the raw password bytes verbatim, matching `libpq` & PostgreSQL.
+pub fn pg_saslprep(raw: &[u8]) -> Zeroizing<Vec<u8>> {
+    if raw.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+        return Zeroizing::new(raw.to_vec());
+    }
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return Zeroizing::new(raw.to_vec());
+    };
+    let mut mapped = Zeroizing::new(String::with_capacity(text.len()));
+    for ch in text.chars() {
+        if is_rfc3454_b1_mapped_to_nothing(ch) {
+            continue;
+        }
+        if is_rfc3454_c12_non_ascii_space(ch) {
+            mapped.push(' ');
+        } else {
+            mapped.push(ch);
+        }
+    }
+    let normalized = Zeroizing::new(mapped.nfkc().collect::<String>());
+    if normalized.chars().any(is_saslprep_prohibited) || !check_rfc3454_bidi(&normalized) {
+        return Zeroizing::new(raw.to_vec());
+    }
+    Zeroizing::new(normalized.as_bytes().to_vec())
+}
+
+fn is_rfc3454_b1_mapped_to_nothing(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00AD
+            | 0x034F
+            | 0x1806
+            | 0x180B..=0x180D
+            | 0x200B..=0x200D
+            | 0x2060
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+    )
+}
+
+fn is_rfc3454_c12_non_ascii_space(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00A0 | 0x1680 | 0x2000..=0x200B | 0x202F | 0x205F | 0x3000
+    )
+}
+
+fn is_saslprep_prohibited(ch: char) -> bool {
+    let cp = ch as u32;
+    // C.1.2 (any remaining non-ASCII space after NFKC)
+    if is_rfc3454_c12_non_ascii_space(ch) {
+        return true;
+    }
+    // C.2.1 ASCII control characters
+    if cp <= 0x001F || cp == 0x007F {
+        return true;
+    }
+    // C.2.2 Non-ASCII control characters
+    if matches!(
+        cp,
+        0x0080..=0x009F
+            | 0x06DD
+            | 0x070F
+            | 0x180E
+            | 0x200C..=0x200D
+            | 0x2028..=0x2029
+            | 0x2060..=0x2063
+            | 0x206A..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFC
+            | 0x1D173..=0x1D17A
+    ) {
+        return true;
+    }
+    // C.3 Private use
+    if matches!(cp, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD) {
+        return true;
+    }
+    // C.4 Non-character code points
+    if matches!(
+        cp,
+        0xFDD0..=0xFDEF
+            | 0xFFFE..=0xFFFF
+            | 0x1FFFE..=0x1FFFF
+            | 0x2FFFE..=0x2FFFF
+            | 0x3FFFE..=0x3FFFF
+            | 0x4FFFE..=0x4FFFF
+            | 0x5FFFE..=0x5FFFF
+            | 0x6FFFE..=0x6FFFF
+            | 0x7FFFE..=0x7FFFF
+            | 0x8FFFE..=0x8FFFF
+            | 0x9FFFE..=0x9FFFF
+            | 0xAFFFE..=0xAFFFF
+            | 0xBFFFE..=0xBFFFF
+            | 0xCFFFE..=0xCFFFF
+            | 0xDFFFE..=0xDFFFF
+            | 0xEFFFE..=0xEFFFF
+            | 0xFFFFE..=0xFFFFF
+            | 0x10FFFE..=0x10FFFF
+    ) {
+        return true;
+    }
+    // C.6 Inappropriate for plain text, C.7 canonical representation, C.8 display, C.9 tagging
+    matches!(
+        cp,
+        0xFFF9..=0xFFFD
+            | 0x2FF0..=0x2FFB
+            | 0x0340..=0x0341
+            | 0x200E..=0x200F
+            | 0x202A..=0x202E
+            | 0x206A..=0x206F
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+fn check_rfc3454_bidi(s: &str) -> bool {
+    let mut has_randalcat = false;
+    let mut has_lcat = false;
+    let mut first_randalcat = false;
+    let mut last_randalcat = false;
+    for (idx, ch) in s.chars().enumerate() {
+        let cp = ch as u32;
+        let is_r = matches!(cp, 0x05BE..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC);
+        let is_l = ch.is_ascii_alphabetic()
+            || matches!(cp, 0x00C0..=0x02AF | 0x0370..=0x058F | 0x0900..=0x1FFF);
+        if is_r {
+            has_randalcat = true;
+            if idx == 0 {
+                first_randalcat = true;
+            }
+            last_randalcat = true;
+        } else {
+            last_randalcat = false;
+            if is_l {
+                has_lcat = true;
+            }
+        }
+    }
+    if has_randalcat && (has_lcat || !first_randalcat || !last_randalcat) {
+        return false;
+    }
+    true
 }
 
 /// Precomputed SCRAM-SHA-256 verifier for a session's local stand-in token.
@@ -72,7 +224,8 @@ impl ScramVerifier {
         let iters = NonZeroU32::new(iterations)
             .filter(|&n| n.get() >= 1 && n.get() <= MAX_UPSTREAM_SCRAM_ITERATIONS)
             .ok_or(ScramError::InvalidIterations(iterations))?;
-        let salted = hi_sha256(token.as_bytes(), salt, iters);
+        let prepped = pg_saslprep(token.as_bytes());
+        let salted = hi_sha256(&prepped, salt, iters);
         let client_key = hmac_sha256(&*salted, b"Client Key");
         let stored_key = sha256_bytes(&*client_key);
         let server_key = hmac_sha256(&*salted, b"Server Key");
@@ -87,16 +240,17 @@ impl ScramVerifier {
 
 /// Local-side SCRAM-SHA-256 server state machine.
 ///
-/// Offers `SCRAM-SHA-256` only (never `-PLUS` locally, per v1 §6).
+/// Offers `SCRAM-SHA-256` only (never `-PLUS` locally, per v1 §6) and verifies
+/// exact GS2 header parity between `client-first` and `client-final`.
 pub struct ScramServer {
     verifier: ScramVerifier,
+    gs2_header: &'static [u8],
     combined_nonce: String,
     client_first_bare: String,
     server_first: String,
 }
 
 impl ScramServer {
-    /// Processes `client-first-message` and returns `(ScramServer, server-first-message)`.
     pub fn accept_client_first(
         verifier: ScramVerifier,
         client_first: &[u8],
@@ -114,15 +268,18 @@ impl ScramServer {
     ) -> Result<(Self, String), ScramError> {
         let text = std::str::from_utf8(client_first)
             .map_err(|_| ScramError::Malformed("non-UTF-8 client-first-message".to_owned()))?;
-        // GS2 header: `n,,` or `y,,` (channel binding not offered locally; refuse `p=`).
         let (gs2_flag, rest) = text
             .split_once(',')
             .ok_or_else(|| ScramError::Malformed("missing GS2 header".to_owned()))?;
-        if gs2_flag != "n" && gs2_flag != "y" {
-            return Err(ScramError::Unsupported(format!(
-                "local SCRAM does not support GS2 flag `{gs2_flag}`"
-            )));
-        }
+        let gs2_header: &'static [u8] = match gs2_flag {
+            "n" => b"n,,",
+            "y" => b"y,,",
+            _ => {
+                return Err(ScramError::Unsupported(format!(
+                    "local SCRAM does not support GS2 flag `{gs2_flag}`"
+                )));
+            }
+        };
         let (authzid, client_first_bare) = rest
             .split_once(',')
             .ok_or_else(|| ScramError::Malformed("missing GS2 authzid separator".to_owned()))?;
@@ -137,7 +294,7 @@ impl ScramServer {
             if let Some(r) = attr.strip_prefix("r=") {
                 client_nonce = Some(r);
             } else if attr.starts_with("n=") {
-                // Username is already validated in StartupMessage; SCRAM n= is ignored by PG.
+                // Username is validated separately against the binding.
             } else if attr.starts_with("m=") {
                 return Err(ScramError::Unsupported(
                     "mandatory SCRAM extension not supported".to_owned(),
@@ -159,6 +316,7 @@ impl ScramServer {
         Ok((
             Self {
                 verifier,
+                gs2_header,
                 combined_nonce,
                 client_first_bare: client_first_bare.to_owned(),
                 server_first: server_first.clone(),
@@ -190,7 +348,7 @@ impl ScramServer {
         let gs2_bytes = STANDARD
             .decode(c_b64)
             .map_err(|_| ScramError::Malformed("invalid base64 in `c=`".to_owned()))?;
-        if gs2_bytes != b"n,," && gs2_bytes != b"y,," {
+        if gs2_bytes.as_slice() != self.gs2_header {
             return Err(ScramError::AuthFailed);
         }
         if r_attr != Some(self.combined_nonce.as_str()) {
@@ -251,7 +409,6 @@ pub struct ScramClient {
 }
 
 impl ScramClient {
-    /// Starts a new SCRAM client exchange and returns `(ScramClient, client-first-message)`.
     pub fn start(password: Zeroizing<Vec<u8>>, channel_binding: ChannelBinding) -> (Self, String) {
         let mut nonce_raw = [0u8; 18];
         rand::rng().fill_bytes(&mut nonce_raw);
@@ -290,7 +447,9 @@ impl ScramClient {
         }
     }
 
-    /// Processes `server-first-message` and returns `client-final-message`.
+    /// Processes `server-first-message` (applying RFC 4013 `pg_saslprep` and
+    /// PBKDF2-HMAC-SHA256) and returns `client-final-message`.
+    /// Callers on an async runtime should execute this inside `spawn_blocking`.
     pub fn handle_server_first(&mut self, server_first: &[u8]) -> Result<String, ScramError> {
         let text = std::str::from_utf8(server_first)
             .map_err(|_| ScramError::Malformed("non-UTF-8 server-first-message".to_owned()))?;
@@ -357,7 +516,8 @@ impl ScramClient {
             self.client_first_bare, text, client_final_without_proof
         );
 
-        let salted = hi_sha256(&self.password, &salt, iters_nz);
+        let prepped = pg_saslprep(&self.password);
+        let salted = hi_sha256(&prepped, &salt, iters_nz);
         let client_key = hmac_sha256(&*salted, b"Client Key");
         let stored_key = sha256_bytes(&*client_key);
         let client_sig = hmac_sha256(&*stored_key, auth_message.as_bytes());
@@ -439,6 +599,25 @@ fn sha256_bytes(data: &[u8]) -> Zeroizing<[u8; 32]> {
 mod tests {
     use super::*;
 
+    /// RFC 4013 Section 3 SASLprep test vectors + libpq raw-bytes fallback.
+    #[test]
+    fn pg_saslprep_normalizes_rfc4013_vectors_and_falls_back_on_prohibited_or_non_utf8() {
+        // Soft hyphen mapped to nothing: "I\u{00AD}X" -> "IX"
+        assert_eq!(pg_saslprep("I\u{00AD}X".as_bytes()).as_slice(), b"IX");
+        // Non-breaking space mapped to ASCII space
+        assert_eq!(pg_saslprep("a\u{00A0}b".as_bytes()).as_slice(), b"a b");
+        // NFKC ligature and decomposed accent
+        assert_eq!(pg_saslprep("\u{FB01}".as_bytes()).as_slice(), b"fi");
+        assert_eq!(
+            pg_saslprep("e\u{0301}".as_bytes()).as_slice(),
+            "é".as_bytes()
+        );
+        // Prohibited ASCII control character -> falls back to raw bytes like libpq
+        assert_eq!(pg_saslprep(b"abc\x07def").as_slice(), b"abc\x07def");
+        // Invalid UTF-8 -> falls back to raw bytes like libpq
+        assert_eq!(pg_saslprep(b"\xff\xfe").as_slice(), b"\xff\xfe");
+    }
+
     /// RFC 7677 Section 3 official SCRAM-SHA-256 test vector.
     #[test]
     fn scram_client_and_server_match_rfc_7677_test_vector() {
@@ -446,10 +625,8 @@ mod tests {
         let client_nonce = "rOprNGfwEbeRWgbNEkqO".to_owned();
         let (mut client, c_first) =
             ScramClient::start_with_nonce(password, ChannelBinding::None, client_nonce);
-        // RFC 7677 uses `n=user`, here we test both our `n=` and exact RFC vector math via server.
         assert_eq!(c_first, "n,,n=,r=rOprNGfwEbeRWgbNEkqO");
 
-        // Exact RFC 7677 Section 3 verifier check using `n=user`.
         let salt = STANDARD.decode("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
         let verifier = ScramVerifier::from_token_and_salt("pencil", &salt, 4096).unwrap();
         let (server, s_first) = ScramServer::accept_client_first_with_nonce(
@@ -466,7 +643,6 @@ mod tests {
         let s_final = server.finish(rfc_client_final).expect("RFC proof verifies");
         assert_eq!(s_final, "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
 
-        // Full client <-> server round trip with our client.
         let verifier2 = ScramVerifier::from_token("pencil", 4096).unwrap();
         let (server2, s_first2) =
             ScramServer::accept_client_first(verifier2, c_first.as_bytes()).unwrap();
@@ -476,13 +652,29 @@ mod tests {
     }
 
     #[test]
-    fn scram_server_rejects_wrong_token_and_plus_gs2_header() {
+    fn scram_server_enforces_exact_gs2_header_match_and_rejects_wrong_token() {
         let verifier = ScramVerifier::from_token("lpms_real_token", 4096).unwrap();
         assert!(
             ScramServer::accept_client_first(verifier.clone(), b"p=tls-server-end-point,,n=,r=abc")
                 .is_err()
         );
+        // Client sent `n,,` in client-first; sending `y,,` (eSws) in client-final must fail.
         let (server, s_first) =
+            ScramServer::accept_client_first(verifier.clone(), b"n,,n=,r=clientnonce").unwrap();
+        let (mut mismatched_gs2_client, _) = ScramClient::start_with_nonce(
+            Zeroizing::new(b"lpms_real_token".to_vec()),
+            ChannelBinding::SupportedNotUsed,
+            "clientnonce".to_owned(),
+        );
+        let mismatched_final = mismatched_gs2_client
+            .handle_server_first(s_first.as_bytes())
+            .unwrap();
+        assert!(matches!(
+            server.finish(mismatched_final.as_bytes()),
+            Err(ScramError::AuthFailed)
+        ));
+
+        let (server2, s_first2) =
             ScramServer::accept_client_first(verifier, b"n,,n=,r=clientnonce").unwrap();
         let (mut wrong_client, _) = ScramClient::start_with_nonce(
             Zeroizing::new(b"lpms_wrong_token".to_vec()),
@@ -490,10 +682,10 @@ mod tests {
             "clientnonce".to_owned(),
         );
         let bad_final = wrong_client
-            .handle_server_first(s_first.as_bytes())
+            .handle_server_first(s_first2.as_bytes())
             .unwrap();
         assert!(matches!(
-            server.finish(bad_final.as_bytes()),
+            server2.finish(bad_final.as_bytes()),
             Err(ScramError::AuthFailed)
         ));
     }
@@ -506,7 +698,6 @@ mod tests {
             "cnonce".to_owned(),
         );
         assert_eq!(client.mechanism(), MECH_SCRAM_SHA_256_PLUS);
-        // Iterations below 4096 refused.
         assert!(matches!(
             client.handle_server_first(b"r=cnoncesnonce,s=AAAA,i=100"),
             Err(ScramError::InvalidIterations(100))

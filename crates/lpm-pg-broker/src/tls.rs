@@ -1,8 +1,10 @@
 //! Upstream verify-full TLS configuration (custom CA, Supabase Root 2021,
 //! AWS RDS global bundle, bundled Mozilla roots, and first-contact SPKI pin
 //! verifier), RFC 5929 `tls-server-end-point` channel-binding hash extraction,
-//! and lazy ephemeral P-256 local TLS server configuration.
+//! safe fixed-label TLS error classification, and lazy ephemeral P-256 local
+//! TLS server configuration.
 
+use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use aws_lc_rs::digest::{self, SHA256, SHA384, SHA512};
@@ -10,7 +12,9 @@ use lpm_env_companion::brokered::{PgTrustPreset, PgUpstreamTrust};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, OtherError, RootCertStore, ServerConfig, SignatureScheme,
+};
 use subtle::ConstantTimeEq as _;
 use thiserror::Error;
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -32,6 +36,49 @@ pub enum TlsConfigError {
     EphemeralCert(String),
     #[error("failed to parse peer X.509 certificate: {0}")]
     PeerCert(String),
+}
+
+/// Marker error emitted by `SpkiPinVerifier` when the presented certificate's
+/// SPKI SHA-256 differs from the pinned value (distinct from expiry or CA errors).
+#[derive(Debug)]
+pub struct SpkiPinMismatchError;
+
+impl fmt::Display for SpkiPinMismatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("upstream server public key no longer matches the pinned SPKI fingerprint")
+    }
+}
+
+impl std::error::Error for SpkiPinMismatchError {}
+
+/// Safe, fixed-label classification of upstream TLS handshake errors so raw
+/// peer certificate names or pre-TLS upstream text are never echoed to clients.
+pub fn classify_upstream_tls_error(err: &std::io::Error) -> &'static str {
+    if let Some(inner) = err.get_ref()
+        && let Some(rustls_err) = inner.downcast_ref::<rustls::Error>()
+    {
+        return match rustls_err {
+            rustls::Error::Other(other) if other.0.is::<SpkiPinMismatchError>() => {
+                "upstream certificate public key changed (SPKI pin mismatch); inspect and re-pin in LPM Vault"
+            }
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Expired) => {
+                "upstream TLS certificate has expired"
+            }
+            rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYet) => {
+                "upstream TLS certificate is not yet valid"
+            }
+            rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName)
+            | rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForNameContext { .. },
+            ) => "upstream TLS certificate hostname mismatch",
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer) => {
+                "upstream TLS certificate was signed by an untrusted CA"
+            }
+            rustls::Error::InvalidCertificate(_) => "upstream TLS certificate verification failed",
+            _ => "upstream TLS handshake failed",
+        };
+    }
+    "upstream TLS handshake failed"
 }
 
 /// Ensures the aws-lc-rs crypto provider is returned cleanly without relying on
@@ -94,65 +141,85 @@ fn root_store_from_pem(pem: &str) -> Result<RootCertStore, TlsConfigError> {
     Ok(store)
 }
 
-fn bundled_mozilla_roots() -> RootCertStore {
-    let mut store = RootCertStore::empty();
-    store.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    store
+fn build_client_config_from_roots(
+    roots: RootCertStore,
+) -> Result<Arc<ClientConfig>, TlsConfigError> {
+    let mut config = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TlsConfigError::Rustls(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![PG_ALPN.to_vec()];
+    config.enable_sni = true;
+    Ok(Arc::new(config))
 }
 
-/// Builds a cached verify-full upstream `ClientConfig` matching `trust`.
+fn cached_supabase_config() -> Result<Arc<ClientConfig>, TlsConfigError> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    if let Some(cfg) = CONFIG.get() {
+        return Ok(Arc::clone(cfg));
+    }
+    let cfg = build_client_config_from_roots(root_store_from_pem(SUPABASE_ROOT_2021_PEM)?)?;
+    Ok(Arc::clone(CONFIG.get_or_init(|| cfg)))
+}
+
+fn cached_rds_config() -> Result<Arc<ClientConfig>, TlsConfigError> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    if let Some(cfg) = CONFIG.get() {
+        return Ok(Arc::clone(cfg));
+    }
+    let cfg = build_client_config_from_roots(root_store_from_pem(AWS_RDS_GLOBAL_BUNDLE_PEM)?)?;
+    Ok(Arc::clone(CONFIG.get_or_init(|| cfg)))
+}
+
+fn cached_bundled_roots_config() -> Result<Arc<ClientConfig>, TlsConfigError> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    if let Some(cfg) = CONFIG.get() {
+        return Ok(Arc::clone(cfg));
+    }
+    let mut store = RootCertStore::empty();
+    store.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    let cfg = build_client_config_from_roots(store)?;
+    Ok(Arc::clone(CONFIG.get_or_init(|| cfg)))
+}
+
+/// Builds a verify-full upstream `ClientConfig` matching `trust`.
 ///
-/// An explicit setting never falls through to a wider trust store on failure.
+/// Immutable presets (`SupabaseRoot2021`, `RdsGlobalBundle`, `BundledRoots`)
+/// are cached process-wide in `OnceLock`s so session startup incurs zero
+/// repeated PEM/X.509 parsing. Explicit settings never fall through to a wider
+/// trust store.
 pub fn build_upstream_tls_config(
     trust: &PgUpstreamTrust,
 ) -> Result<Arc<ClientConfig>, TlsConfigError> {
-    let provider = crypto_provider();
-    let mut config = match trust {
+    match trust {
         PgUpstreamTrust::CustomCa { ca_pem } => {
             let roots = root_store_from_pem(ca_pem)?;
-            ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| TlsConfigError::Rustls(e.to_string()))?
-                .with_root_certificates(roots)
-                .with_no_client_auth()
+            build_client_config_from_roots(roots)
         }
-        PgUpstreamTrust::ProviderPreset { preset } => {
-            let pem = match preset {
-                PgTrustPreset::SupabaseRoot2021 => SUPABASE_ROOT_2021_PEM,
-                PgTrustPreset::RdsGlobalBundle => AWS_RDS_GLOBAL_BUNDLE_PEM,
-            };
-            let roots = root_store_from_pem(pem)?;
-            ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| TlsConfigError::Rustls(e.to_string()))?
-                .with_root_certificates(roots)
-                .with_no_client_auth()
-        }
-        PgUpstreamTrust::BundledRoots {} => {
-            let roots = bundled_mozilla_roots();
-            ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| TlsConfigError::Rustls(e.to_string()))?
-                .with_root_certificates(roots)
-                .with_no_client_auth()
-        }
+        PgUpstreamTrust::ProviderPreset { preset } => match preset {
+            PgTrustPreset::SupabaseRoot2021 => cached_supabase_config(),
+            PgTrustPreset::RdsGlobalBundle => cached_rds_config(),
+        },
+        PgUpstreamTrust::BundledRoots {} => cached_bundled_roots_config(),
         PgUpstreamTrust::FirstContactPin { spki_sha256, .. } => {
             let expected = decode_sha256_hex(spki_sha256)?;
+            let provider = crypto_provider();
             let verifier = Arc::new(SpkiPinVerifier {
                 expected_spki_sha256: expected,
                 provider: Arc::clone(&provider),
             });
-            ClientConfig::builder_with_provider(provider)
+            let mut config = ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .map_err(|e| TlsConfigError::Rustls(e.to_string()))?
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth()
+                .with_no_client_auth();
+            config.alpn_protocols = vec![PG_ALPN.to_vec()];
+            config.enable_sni = true;
+            Ok(Arc::new(config))
         }
-    };
-    config.alpn_protocols = vec![PG_ALPN.to_vec()];
-    config.enable_sni = true;
-    Ok(Arc::new(config))
+    }
 }
 
 fn decode_sha256_hex(hex_str: &str) -> Result<[u8; 32], TlsConfigError> {
@@ -174,7 +241,8 @@ pub fn certificate_spki_sha256(cert_der: &[u8]) -> Result<[u8; 32], TlsConfigErr
 }
 
 /// Dedicated verifier for `PgUpstreamTrust::FirstContactPin`:
-/// - Checks exact SPKI SHA-256 equality (constant time).
+/// - Checks exact SPKI SHA-256 equality (constant time), returning
+///   `SpkiPinMismatchError` when changed.
 /// - Checks leaf certificate validity window (`notBefore <= now <= notAfter`).
 /// - Accepts non-CA self-signed leaf certificates.
 /// - Verifies TLS 1.2 / 1.3 handshake signatures against the pinned key.
@@ -216,9 +284,9 @@ impl ServerCertVerifier for SpkiPinVerifier {
             .unwrap_u8()
             != 1
         {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::ApplicationVerificationFailure,
-            ));
+            return Err(rustls::Error::Other(OtherError(Arc::new(
+                SpkiPinMismatchError,
+            ))));
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -259,11 +327,7 @@ impl ServerCertVerifier for SpkiPinVerifier {
 }
 
 /// Computes the RFC 5929 `tls-server-end-point` channel-binding hash for `cert_der`
-/// based on the certificate's signature algorithm OID:
-/// - MD5 / SHA-1 / SHA-256 -> SHA-256
-/// - SHA-384 -> SHA-384
-/// - SHA-512 -> SHA-512
-/// - Ed25519 / Ed448 -> SHA-512 (per RFC 5929 / libpq)
+/// based on the certificate's signature algorithm OID.
 pub fn tls_server_end_point_hash(cert_der: &[u8]) -> Result<Vec<u8>, TlsConfigError> {
     let (_, cert) =
         X509Certificate::from_der(cert_der).map_err(|e| TlsConfigError::PeerCert(e.to_string()))?;
@@ -280,7 +344,6 @@ pub fn tls_server_end_point_hash(cert_der: &[u8]) -> Result<Vec<u8>, TlsConfigEr
                 .parameters
                 .as_ref()
                 .map_or(&[][..], |a| a.data);
-            // DER OID bytes for SHA-384 (2.16.840.1.101.3.4.2.2) and SHA-512 (...2.3)
             const SHA384_OID_DER: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
             const SHA512_OID_DER: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
             if params_bytes
@@ -297,15 +360,13 @@ pub fn tls_server_end_point_hash(cert_der: &[u8]) -> Result<Vec<u8>, TlsConfigEr
                 &SHA256
             }
         }
-        // MD5, SHA-1, SHA-256, or any other signature algorithm -> SHA-256 per RFC 5929.
         _ => &SHA256,
     };
     Ok(digest::digest(algo, cert_der).as_ref().to_vec())
 }
 
 /// Lazily creates an ephemeral self-signed P-256 TLS `ServerConfig` for local
-/// clients that insist on `sslmode=require` or `sslnegotiation=direct`
-/// (e.g., `postgres.js`, `psycopg`, `pgJDBC`, `psql`).
+/// clients that insist on `sslmode=require` or `sslnegotiation=direct`.
 pub fn build_ephemeral_local_tls_config() -> Result<Arc<ServerConfig>, TlsConfigError> {
     let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(|e| TlsConfigError::EphemeralCert(e.to_string()))?;
@@ -337,18 +398,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn provider_presets_and_bundled_roots_build_cleanly() {
-        let supa = build_upstream_tls_config(&PgUpstreamTrust::ProviderPreset {
+    fn provider_presets_and_bundled_roots_build_and_cache_cleanly() {
+        let supa1 = build_upstream_tls_config(&PgUpstreamTrust::ProviderPreset {
             preset: PgTrustPreset::SupabaseRoot2021,
         })
         .expect("Supabase Root 2021 preset");
-        assert_eq!(supa.alpn_protocols, vec![PG_ALPN.to_vec()]);
+        let supa2 = build_upstream_tls_config(&PgUpstreamTrust::ProviderPreset {
+            preset: PgTrustPreset::SupabaseRoot2021,
+        })
+        .expect("cached Supabase Root 2021 preset");
+        assert!(Arc::ptr_eq(&supa1, &supa2));
 
-        let rds = build_upstream_tls_config(&PgUpstreamTrust::ProviderPreset {
+        let rds1 = build_upstream_tls_config(&PgUpstreamTrust::ProviderPreset {
             preset: PgTrustPreset::RdsGlobalBundle,
         })
         .expect("AWS RDS Global preset");
-        assert_eq!(rds.alpn_protocols, vec![PG_ALPN.to_vec()]);
+        let rds2 = build_upstream_tls_config(&PgUpstreamTrust::ProviderPreset {
+            preset: PgTrustPreset::RdsGlobalBundle,
+        })
+        .expect("cached AWS RDS Global preset");
+        assert!(Arc::ptr_eq(&rds1, &rds2));
 
         let bundled = build_upstream_tls_config(&PgUpstreamTrust::BundledRoots {})
             .expect("bundled Mozilla roots");
@@ -367,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn first_contact_spki_pin_verifier_accepts_matching_leaf_and_rejects_mismatch() {
+    fn first_contact_spki_pin_verifier_distinguishes_pin_mismatch_and_computes_cb_hashes() {
         let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let params = rcgen::CertificateParams::new(vec!["db.example.internal".to_owned()]).unwrap();
         let cert = params.self_signed(&key_pair).unwrap();
@@ -389,13 +458,12 @@ mod tests {
             expected_spki_sha256: [0xaa; 32],
             provider: crypto_provider(),
         };
-        assert!(
-            wrong_verifier
-                .verify_server_cert(&cert_der, &[], &name, &[], UnixTime::now())
-                .is_err()
-        );
+        let err = wrong_verifier
+            .verify_server_cert(&cert_der, &[], &name, &[], UnixTime::now())
+            .expect_err("pin mismatch");
+        let io_err = std::io::Error::new(std::io::ErrorKind::InvalidData, err);
+        assert!(classify_upstream_tls_error(&io_err).contains("SPKI pin mismatch"));
 
-        // Channel binding hash for ECDSA-P256-SHA256 is 32 bytes; for ECDSA-P384-SHA384 is 48 bytes.
         let cb256 = tls_server_end_point_hash(cert_der.as_ref()).unwrap();
         assert_eq!(cb256.len(), 32);
 

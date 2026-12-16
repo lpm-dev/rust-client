@@ -29,12 +29,24 @@ pub fn generate_session_token() -> Zeroizing<String> {
 }
 
 /// Rendered stand-in environment variable assignments for one PostgreSQL binding.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PgStandInEnv {
     /// Primary variable value (URL / conninfo / JDBC / password for discrete-vars).
     pub primary_value: Zeroizing<String>,
     /// Additional companion variables populated only for `PgUrlSyntax::DiscreteVars`.
     pub companion_values: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for PgStandInEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgStandInEnv")
+            .field("primary_value", &"[redacted]")
+            .field(
+                "companion_keys",
+                &self.companion_values.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 /// Renders the local stand-in connection value(s) for `binding` listening on

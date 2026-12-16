@@ -14,17 +14,16 @@ hex = { workspace = true }
 lpm-broker-protocol = { workspace = true }
 lpm-env-companion = { workspace = true }
 parking_lot = { workspace = true }
-pem-rfc7468 = "1"
 rand = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
-rustls-pki-types = "1"
 socket2 = "0.6"
 subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = "0.26"
 tracing = { workspace = true }
+unicode-normalization = "0.1"
 webpki-root-certs = { workspace = true }
 x509-parser = "0.18"
 zeroize = "1"

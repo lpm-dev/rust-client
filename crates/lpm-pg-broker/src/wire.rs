@@ -1,6 +1,6 @@
 //! PostgreSQL wire protocol v3.0 and v3.2 startup-phase codec, startup
-//! parameter filtering, ErrorResponse parsing, and transaction-pooler hint
-//! injection.
+//! parameter filtering, ErrorResponse parsing, and lossless raw-byte
+//! transaction-pooler hint injection.
 
 use std::collections::BTreeMap;
 
@@ -13,10 +13,12 @@ pub const SSL_REQUEST_CODE: u32 = 80_877_103;
 pub const GSSENC_REQUEST_CODE: u32 = 80_877_104;
 pub const CANCEL_REQUEST_CODE: u32 = 80_877_102;
 
-/// Maximum startup packet or handshake frame size (v1 §6: <= 10 KiB).
+/// Maximum cumulative startup / local handshake bytes (v1 §6: <= 10 KiB).
 pub const MAX_STARTUP_PACKET_BYTES: usize = 10 * 1024;
-/// Maximum single backend/frontend message during the startup phase.
+/// Maximum single upstream message during the startup phase.
 pub const MAX_STARTUP_MESSAGE_BYTES: usize = 64 * 1024;
+/// Maximum backend message length accepted during post-startup relay (`i32::MAX`).
+pub const MAX_BACKEND_MESSAGE_BYTES: usize = i32::MAX as usize;
 /// Maximum variable-length cancel key (PostgreSQL protocol 3.2 allows up to 256 bytes).
 pub const MAX_CANCEL_KEY_BYTES: usize = 256;
 pub const MIN_CANCEL_KEY_BYTES: usize = 4;
@@ -112,7 +114,6 @@ pub struct ErrorFields {
     pub message: Option<String>,
     pub detail: Option<String>,
     pub hint: Option<String>,
-    /// Preserves unknown fields verbatim so re-encoding is lossless.
     pub raw: Vec<(u8, String)>,
 }
 
@@ -154,14 +155,13 @@ impl ErrorFields {
     }
 }
 
-/// Reads an initial PostgreSQL startup/SSL/GSS/cancel packet from `reader`.
-///
-/// The caller may optionally pass 1 already-peeked byte (used when distinguishing
-/// direct TLS `0x16` from a length-prefixed PostgreSQL startup packet).
-pub async fn read_initial_packet<R: AsyncRead + Unpin>(
+/// Reads an initial PostgreSQL startup/SSL/GSS/cancel packet from `reader`,
+/// enforcing `max_len` and returning `(packet, bytes_read)`.
+pub async fn read_initial_packet_counted<R: AsyncRead + Unpin>(
     reader: &mut R,
     first_byte: Option<u8>,
-) -> Result<InitialPacket, WireError> {
+    max_len: usize,
+) -> Result<(InitialPacket, usize), WireError> {
     let mut len_buf = [0u8; 4];
     match first_byte {
         Some(b) => {
@@ -173,16 +173,29 @@ pub async fn read_initial_packet<R: AsyncRead + Unpin>(
         }
     }
     let total_len = u32::from_be_bytes(len_buf);
-    if total_len < 8 || (total_len as usize) > MAX_STARTUP_PACKET_BYTES {
+    if total_len < 8 || (total_len as usize) > max_len {
         return Err(WireError::InvalidLength(total_len));
     }
     let body_len = (total_len as usize) - 4;
     let mut body = vec![0u8; body_len];
     read_exact_or_eof(reader, &mut body).await?;
-    decode_initial_packet_body(&body)
+    let packet = decode_initial_packet_body(&body)?;
+    Ok((packet, total_len as usize))
+}
+
+/// Reads an initial PostgreSQL startup/SSL/GSS/cancel packet bounded by `MAX_STARTUP_PACKET_BYTES`.
+pub async fn read_initial_packet<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    first_byte: Option<u8>,
+) -> Result<InitialPacket, WireError> {
+    read_initial_packet_counted(reader, first_byte, MAX_STARTUP_PACKET_BYTES)
+        .await
+        .map(|(pkt, _)| pkt)
 }
 
 /// Pure decoder for initial packet body (everything after the 4-byte length).
+/// Accepts any PostgreSQL 3.x startup version so the relay can answer with
+/// `NegotiateProtocolVersion` when the minor version exceeds 3.2.
 pub fn decode_initial_packet_body(body: &[u8]) -> Result<InitialPacket, WireError> {
     if body.len() < 4 {
         return Err(WireError::Malformed(
@@ -219,10 +232,10 @@ pub fn decode_initial_packet_body(body: &[u8]) -> Result<InitialPacket, WireErro
             let secret = rest[4..].to_vec();
             Ok(InitialPacket::CancelRequest { pid, secret })
         }
-        PROTOCOL_V3_0 | PROTOCOL_V3_2 => {
+        version if (version >> 16) == 3 => {
             let params = decode_cstr_pairs(&body[4..])?;
             Ok(InitialPacket::Startup {
-                protocol_version: code,
+                protocol_version: version,
                 params,
             })
         }
@@ -340,20 +353,26 @@ pub async fn read_typed_message<R: AsyncRead + Unpin>(
     Ok((tag, body))
 }
 
-/// Writes one typed PostgreSQL message (`tag: u8, len: u32, payload`).
+/// Appends one typed PostgreSQL message (`tag || u32be(body.len()+4) || body`) into `out`.
+pub fn push_typed_message(out: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), WireError> {
+    let len = u32::try_from(body.len() + 4).map_err(|_| WireError::InvalidLength(u32::MAX))?;
+    out.reserve(5 + body.len());
+    out.push(tag);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(body);
+    Ok(())
+}
+
+/// Writes one typed PostgreSQL message (`tag: u8, len: u32, payload`) in a single
+/// contiguous write and flushes.
 pub async fn write_typed_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
     tag: u8,
     body: &[u8],
 ) -> Result<(), WireError> {
-    let len = u32::try_from(body.len() + 4).map_err(|_| WireError::InvalidLength(u32::MAX))?;
-    let mut hdr = [0u8; 5];
-    hdr[0] = tag;
-    hdr[1..5].copy_from_slice(&len.to_be_bytes());
-    writer.write_all(&hdr).await?;
-    if !body.is_empty() {
-        writer.write_all(body).await?;
-    }
+    let mut frame = Vec::with_capacity(5 + body.len());
+    push_typed_message(&mut frame, tag, body)?;
+    writer.write_all(&frame).await?;
     writer.flush().await?;
     Ok(())
 }
@@ -495,9 +514,10 @@ pub fn encode_backend_key_data(pid: i32, secret: &[u8]) -> Vec<u8> {
     body
 }
 
-/// Encodes `NegotiateProtocolVersion` (`v` body) downgrading a 3.2 client to 3.0.
-pub fn encode_negotiate_protocol_version(minor: u32, unrecognized: &[&str]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(16);
+/// Encodes `NegotiateProtocolVersion` (`v` body) specifying the highest
+/// supported minor version and any unrecognized `_pq_.*` protocol options.
+pub fn encode_negotiate_protocol_version(minor: u32, unrecognized: &[String]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(16 + unrecognized.len() * 16);
     body.extend_from_slice(&minor.to_be_bytes());
     body.extend_from_slice(&(unrecognized.len() as u32).to_be_bytes());
     for opt in unrecognized {
@@ -505,6 +525,15 @@ pub fn encode_negotiate_protocol_version(minor: u32, unrecognized: &[&str]) -> V
         body.push(0);
     }
     body
+}
+
+/// Decodes the newest minor protocol version from an upstream
+/// `NegotiateProtocolVersion` (`v`) body.
+pub fn decode_negotiate_protocol_minor(body: &[u8]) -> Option<u32> {
+    if body.len() < 4 {
+        return None;
+    }
+    Some(u32::from_be_bytes([body[0], body[1], body[2], body[3]]))
 }
 
 /// Builds a safe FATAL `ErrorResponse` (`E`) message body carrying the binding label
@@ -516,20 +545,20 @@ pub fn encode_error_response(
     hint: Option<&str>,
 ) -> Vec<u8> {
     let mut body = Vec::with_capacity(severity.len() * 2 + sqlstate.len() + message.len() + 32);
-    push_error_field(&mut body, b'S', severity);
-    push_error_field(&mut body, b'V', severity);
-    push_error_field(&mut body, b'C', sqlstate);
-    push_error_field(&mut body, b'M', message);
+    push_error_field(&mut body, b'S', severity.as_bytes());
+    push_error_field(&mut body, b'V', severity.as_bytes());
+    push_error_field(&mut body, b'C', sqlstate.as_bytes());
+    push_error_field(&mut body, b'M', message.as_bytes());
     if let Some(h) = hint {
-        push_error_field(&mut body, b'H', h);
+        push_error_field(&mut body, b'H', h.as_bytes());
     }
     body.push(0);
     body
 }
 
-fn push_error_field(buf: &mut Vec<u8>, tag: u8, value: &str) {
+fn push_error_field(buf: &mut Vec<u8>, tag: u8, value: &[u8]) {
     buf.push(tag);
-    for &b in value.as_bytes() {
+    for &b in value {
         buf.push(if b == 0 { b' ' } else { b });
     }
     buf.push(0);
@@ -559,20 +588,34 @@ pub fn preserved_sqlstate<'a>(fields: &'a ErrorFields, default: &'a str) -> &'a 
     }
 }
 
+/// PostgreSQL `parse_bool` false values accepted for `replication` without
+/// activating replication mode.
+fn is_pg_false_bool(val: &str) -> bool {
+    let lower = val.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "0" | "f" | "fa" | "fal" | "fals" | "false" | "n" | "no" | "of" | "off"
+    )
+}
+
+/// Filtered startup parameters ready to send upstream, plus any stripped
+/// `_pq_.*` option names for `NegotiateProtocolVersion`.
+pub struct FilteredStartup {
+    pub database: String,
+    pub upstream_params: Vec<(String, String)>,
+    pub stripped_pq_options: Vec<String>,
+}
+
 /// Filters client startup parameters per §7:
-/// - Rejects `replication` (hard stop).
+/// - Rejects `replication` (hard stop; recognizes PostgreSQL false bools).
 /// - Validates `user` matches `binding_user`.
 /// - Passes `database` through (falling back to `binding_database` when omitted).
 /// - Strips relay-owned (`user`, `database`, `replication`, `_pq_.*`) and
 ///   driver-only URL parameters.
-/// - Strips routing tokens (`endpoint=`, `reference=`) from client `options`,
-///   keeping only `-c <k>=<v>` pairs and prepending the binding's `routing_options`.
+/// - Strips routing tokens (`endpoint=`, `reference=`, `project=`) from client
+///   `options`, keeping only `-c <k>=<v>` / `--<k>=<v>` GUC pairs and prepending
+///   the binding's `routing_options`.
 /// - Forwards every other parameter (`search_path`, `statement_timeout`, `TimeZone`, etc.).
-pub struct FilteredStartup {
-    pub database: String,
-    pub upstream_params: Vec<(String, String)>,
-}
-
 pub fn filter_startup_params(
     client_params: &[(String, String)],
     binding_user: &str,
@@ -585,10 +628,7 @@ pub fn filter_startup_params(
     }
 
     if let Some(&repl) = map.get("replication")
-        && !repl.is_empty()
-        && !repl.eq_ignore_ascii_case("false")
-        && !repl.eq_ignore_ascii_case("off")
-        && repl != "0"
+        && !is_pg_false_bool(repl)
     {
         return Err((
             "0A000".to_owned(),
@@ -618,11 +658,15 @@ pub fn filter_startup_params(
     upstream_params.push(("user".to_owned(), binding_user.to_owned()));
     upstream_params.push(("database".to_owned(), database.clone()));
 
+    let mut stripped_pq_options = Vec::new();
     let mut client_c_options = Vec::new();
     for (k, v) in client_params {
         let lower = k.to_ascii_lowercase();
+        if lower.starts_with("_pq_.") {
+            stripped_pq_options.push(k.clone());
+            continue;
+        }
         if matches!(lower.as_str(), "user" | "database" | "replication")
-            || lower.starts_with("_pq_.")
             || lower.starts_with("oauth_")
             || DRIVER_ONLY_STARTUP_PARAMS.contains(&lower.as_str())
         {
@@ -649,12 +693,14 @@ pub fn filter_startup_params(
     Ok(FilteredStartup {
         database,
         upstream_params,
+        stripped_pq_options,
     })
 }
 
 /// Extracts only `-c <name>=<value>` and `--<name>=<value>` GUC pairs from a
 /// PostgreSQL `options` string, dropping routing directives (`endpoint=`,
-/// `reference=`) and arbitrary flags.
+/// `reference=`, `project=`), control characters (including vertical tab),
+/// and non-ASCII whitespace.
 pub fn extract_dash_c_options(options: &str) -> Vec<String> {
     let tokens = split_pg_options(options);
     let mut kept = Vec::new();
@@ -681,7 +727,6 @@ pub fn extract_dash_c_options(options: &str) -> Vec<String> {
             }
             idx += 1;
         } else {
-            // Drop routing tokens (`endpoint=...`, `reference=...`) and unknown flags.
             idx += 1;
         }
     }
@@ -689,17 +734,27 @@ pub fn extract_dash_c_options(options: &str) -> Vec<String> {
 }
 
 fn is_safe_guc_assignment(pair: &str) -> bool {
-    let Some((name, _val)) = pair.split_once('=') else {
+    let Some((name, val)) = pair.split_once('=') else {
         return false;
     };
-    !name.is_empty()
-        && !name.eq_ignore_ascii_case("endpoint")
-        && !name.eq_ignore_ascii_case("reference")
-        && name
+    if name.is_empty()
+        || name.eq_ignore_ascii_case("endpoint")
+        || name.eq_ignore_ascii_case("reference")
+        || name.eq_ignore_ascii_case("project")
+        || !name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return false;
+    }
+    // Reject ASCII control chars (including \x0b vertical tab) and non-ASCII whitespace
+    // so PostgreSQL's `pg_split_opts` never sees a different token boundary than ours.
+    !val.chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
 }
 
+/// Splits a PostgreSQL `options` string matching `pg_split_opts` (including
+/// vertical tab `\x0b` and form feed `\x0c`).
 fn split_pg_options(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -709,7 +764,7 @@ fn split_pg_options(input: &str) -> Vec<String> {
             if let Some(escaped) = chars.next() {
                 current.push(escaped);
             }
-        } else if ch.is_ascii_whitespace() {
+        } else if ch.is_ascii_whitespace() || ch == '\x0b' {
             if !current.is_empty() {
                 tokens.push(std::mem::take(&mut current));
             }
@@ -726,7 +781,7 @@ fn split_pg_options(input: &str) -> Vec<String> {
 fn escape_pg_option_token(token: &str) -> String {
     let mut out = String::with_capacity(token.len());
     for ch in token.chars() {
-        if ch == '\\' || ch.is_ascii_whitespace() {
+        if ch == '\\' || ch.is_ascii_whitespace() || ch == '\x0b' {
             out.push('\\');
         }
         out.push(ch);
@@ -734,41 +789,73 @@ fn escape_pg_option_token(token: &str) -> String {
     out
 }
 
-/// Transaction-mode (port 6543) SQLSTATE codes that trigger the `DIRECT_URL`
-/// migration hint per §7 and Appendix D.
+/// Transaction-mode (port 6543) SQLSTATE codes for prepared-statement and lock
+/// failures that trigger the `DIRECT_URL` migration hint per §7.
 pub fn should_inject_tx_pooler_hint(sqlstate: &str) -> bool {
-    matches!(sqlstate, "42P05" | "26000" | "55P03" | "25P02")
+    matches!(sqlstate, "42P05" | "26000" | "55P03")
 }
 
-/// Rewrites an upstream `ErrorResponse` body to append a labelled hint when the
-/// binding targets a transaction pooler (6543) and hits a prepared-statement or
-/// lock failure. Returns `None` if no rewrite is needed.
+/// Rewrites an upstream `ErrorResponse` body at the raw byte level (preserving
+/// non-UTF-8 `client_encoding` bytes verbatim) to append a labelled `DIRECT_URL`
+/// hint when a 6543 transaction-pooler binding hits `42P05`, `26000`, or `55P03`.
 pub fn maybe_inject_tx_pooler_hint(error_body: &[u8], binding_label: &str) -> Option<Vec<u8>> {
-    let fields = ErrorFields::parse(error_body).ok()?;
-    let code = fields.code.as_deref()?;
-    if !should_inject_tx_pooler_hint(code) {
+    // Pass 1: find SQLSTATE (`C`) without decoding or copying non-ASCII bytes.
+    let mut pos = 0;
+    let mut matched = false;
+    while pos < error_body.len() {
+        let tag = error_body[pos];
+        pos += 1;
+        if tag == 0 {
+            break;
+        }
+        let rel_end = error_body[pos..].iter().position(|&b| b == 0)?;
+        let raw_val = &error_body[pos..pos + rel_end];
+        pos += rel_end + 1;
+        if tag == b'C'
+            && let Ok(code) = std::str::from_utf8(raw_val)
+            && should_inject_tx_pooler_hint(code)
+        {
+            matched = true;
+            break;
+        }
+    }
+    if !matched {
         return None;
     }
+
+    // Pass 2: copy every field verbatim as raw bytes, appending our ASCII hint to `H`.
     let lpm_hint = format!(
         "LPM Vault ({binding_label}): this binding uses transaction pooler mode (port 6543); use DIRECT_URL for migrations."
     );
     let mut out = Vec::with_capacity(error_body.len() + lpm_hint.len() + 8);
     let mut wrote_hint = false;
-    for (tag, val) in &fields.raw {
-        if *tag == b'H' {
-            let merged = if val.is_empty() {
-                lpm_hint.clone()
-            } else {
-                format!("{val} {lpm_hint}")
-            };
-            push_error_field(&mut out, b'H', &merged);
+    let mut cursor = 0;
+    while cursor < error_body.len() {
+        let tag = error_body[cursor];
+        cursor += 1;
+        if tag == 0 {
+            break;
+        }
+        let rel_end = error_body[cursor..].iter().position(|&b| b == 0)?;
+        let raw_val = &error_body[cursor..cursor + rel_end];
+        cursor += rel_end + 1;
+        if tag == b'H' {
+            out.push(b'H');
+            out.extend_from_slice(raw_val);
+            if !raw_val.is_empty() {
+                out.push(b' ');
+            }
+            out.extend_from_slice(lpm_hint.as_bytes());
+            out.push(0);
             wrote_hint = true;
         } else {
-            push_error_field(&mut out, *tag, val);
+            out.push(tag);
+            out.extend_from_slice(raw_val);
+            out.push(0);
         }
     }
     if !wrote_hint {
-        push_error_field(&mut out, b'H', &lpm_hint);
+        push_error_field(&mut out, b'H', lpm_hint.as_bytes());
     }
     out.push(0);
     Some(out)
@@ -805,7 +892,7 @@ mod tests {
             ("_pq_.internal".to_owned(), "1".to_owned()),
             (
                 "options".to_owned(),
-                "endpoint=attacker-ep -c work_mem=7MB --statement_timeout=5000 reference=evil"
+                "endpoint=attacker-ep project=evil -c work_mem=7MB --statement-timeout=5000\x0breference=evil"
                     .to_owned(),
             ),
         ];
@@ -814,6 +901,7 @@ mod tests {
             filter_startup_params(&client_params, "app", "appdb", Some("endpoint=real-ep"))
                 .expect("filter succeeds");
         assert_eq!(filtered.database, "prisma_shadow_123");
+        assert_eq!(filtered.stripped_pq_options, vec!["_pq_.internal"]);
         let map: BTreeMap<&str, &str> = filtered
             .upstream_params
             .iter()
@@ -830,17 +918,26 @@ mod tests {
         assert!(!map.contains_key("_pq_.internal"));
         assert_eq!(
             map.get("options"),
-            Some(&"endpoint=real-ep -c work_mem=7MB -c statement_timeout=5000")
+            Some(&"endpoint=real-ep -c work_mem=7MB -c statement-timeout=5000")
         );
     }
 
     #[test]
-    fn startup_parameter_filter_rejects_replication_and_mismatched_user() {
-        let repl = vec![
-            ("user".to_owned(), "app".to_owned()),
-            ("replication".to_owned(), "database".to_owned()),
-        ];
-        assert!(filter_startup_params(&repl, "app", "appdb", None).is_err());
+    fn startup_parameter_filter_rejects_replication_and_accepts_pg_false_bools() {
+        for truthy in ["true", "database", "on", "1"] {
+            let repl = vec![
+                ("user".to_owned(), "app".to_owned()),
+                ("replication".to_owned(), truthy.to_owned()),
+            ];
+            assert!(filter_startup_params(&repl, "app", "appdb", None).is_err());
+        }
+        for falsy in ["false", "f", "off", "of", "no", "n", "0", ""] {
+            let repl = vec![
+                ("user".to_owned(), "app".to_owned()),
+                ("replication".to_owned(), falsy.to_owned()),
+            ];
+            assert!(filter_startup_params(&repl, "app", "appdb", None).is_ok());
+        }
 
         let wrong_user = vec![("user".to_owned(), "other".to_owned())];
         assert!(filter_startup_params(&wrong_user, "app", "appdb", None).is_err());
@@ -859,11 +956,17 @@ mod tests {
     }
 
     #[test]
-    fn tx_pooler_hint_is_injected_on_prepared_statement_and_lock_sqlstates() {
-        let body =
-            encode_error_response("ERROR", "42P05", "prepared statement already exists", None);
+    fn tx_pooler_hint_rewrites_losslessly_and_skips_25p02() {
+        // Non-UTF-8 Latin-1 byte (0xe9) in M field must survive hint injection verbatim.
+        let mut raw = Vec::new();
+        push_error_field(&mut raw, b'S', b"ERROR");
+        push_error_field(&mut raw, b'C', b"42P05");
+        push_error_field(&mut raw, b'M', b"caf\xe9 prepared statement");
+        raw.push(0);
+
         let rewritten =
-            maybe_inject_tx_pooler_hint(&body, "Supabase 6543").expect("42P05 triggers hint");
+            maybe_inject_tx_pooler_hint(&raw, "Supabase 6543").expect("42P05 triggers hint");
+        assert!(rewritten.windows(4).any(|w| w == b"caf\xe9"));
         let parsed = ErrorFields::parse(&rewritten).expect("parse rewritten");
         assert!(
             parsed
@@ -872,7 +975,8 @@ mod tests {
                 .is_some_and(|h| h.contains("DIRECT_URL") && h.contains("Supabase 6543"))
         );
 
-        let unrelated = encode_error_response("ERROR", "42P01", "relation does not exist", None);
-        assert!(maybe_inject_tx_pooler_hint(&unrelated, "Supabase 6543").is_none());
+        let aborted =
+            encode_error_response("ERROR", "25P02", "current transaction is aborted", None);
+        assert!(maybe_inject_tx_pooler_hint(&aborted, "Supabase 6543").is_none());
     }
 }

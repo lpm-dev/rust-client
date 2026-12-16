@@ -5,14 +5,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use lpm_env_companion::brokered::PgConnectionMode;
+use lpm_env_companion::brokered::{PgConnectionMode, PgProvider, PgReadabilityProbe};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::{Instant, timeout_at};
 
 use crate::wire::{ErrorFields, WireError, read_typed_message, write_typed_message};
 
 /// Supavisor caches credentials for ~15 s; wait 20 s before running the end
 /// check on Supavisor bindings with custom roles per §7 & Appendix D.
 pub const SUPAVISOR_END_CHECK_DELAY: Duration = Duration::from_secs(20);
+
+/// Overall hard timeout for one opening-inspection or end-check query batch.
+pub const INSPECTION_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_INSPECTION_ROWS: usize = 16_384;
+const MAX_INSPECTION_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INSPECTION_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// Hardened transaction preamble executed before every probe/snapshot/end-check
 /// query so a client's `options=-c role=...`, `search_path`, `TimeZone`,
@@ -23,6 +30,7 @@ SET LOCAL ROLE NONE; \
 SET LOCAL search_path = pg_catalog, pg_temp; \
 SET LOCAL statement_timeout = '5000'; \
 SET LOCAL lock_timeout = '2000'; \
+SET LOCAL idle_in_transaction_session_timeout = '0'; \
 SET LOCAL TimeZone = 'UTC'; \
 SET LOCAL DateStyle = 'ISO, MDY'; \
 SET LOCAL IntervalStyle = 'postgres'; \
@@ -36,6 +44,16 @@ pub struct CatalogReadability {
     pub pg_authid_readable: bool,
     pub cron_job_readable: bool,
     pub server_version_num: u32,
+}
+
+impl CatalogReadability {
+    pub fn from_probe(probe: &PgReadabilityProbe, server_version_major: Option<u16>) -> Self {
+        Self {
+            pg_authid_readable: probe.pg_authid_readable,
+            cron_job_readable: probe.cron_job_readable,
+            server_version_num: server_version_major.map_or(0, |m| u32::from(m) * 10_000),
+        }
+    }
 }
 
 /// Role privilege report collected at conversion and on a session's first
@@ -110,7 +128,7 @@ pub enum SessionAlert {
     AuthidCatalogMutated,
 }
 
-/// Result of the end-of-session check for one credential group.
+/// Result of the end-of-session check for one database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndCheckOutcome {
     /// Check completed cleanly with zero alerts.
@@ -121,13 +139,28 @@ pub enum EndCheckOutcome {
         alerts: Vec<SessionAlert>,
         hold_binding: bool,
     },
-    /// Binding's own password was rejected (`28P01` after verified TLS).
-    /// Always holds the binding because new sessions would fail anyway.
+    /// Binding's own password was rejected (`28P01` after verified TLS before
+    /// `AuthenticationOk`). Always holds the binding because new sessions would
+    /// fail anyway.
     PasswordRejected { sqlstate: String },
-    /// Network failure, timeout, circuit breaker open, or PG 17+ login event
-    /// trigger raising on the end-check connection -> reported as "unverified",
-    /// NEVER as a pass!
+    /// The database touched during the session was dropped before the end check
+    /// (SQLSTATE `3D000`, e.g., Prisma shadow databases). Cluster-wide catalogs
+    /// are still checked via any remaining touched database.
+    DatabaseRemoved,
+    /// Network failure, timeout, circuit breaker open, missing opening snapshot,
+    /// or PG 17+ login event trigger raising on the end-check connection ->
+    /// reported as "unverified", NEVER as a pass.
     Unverified { reason: String },
+}
+
+/// Failure detail from [`capture_opening_inspection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectionError {
+    pub message: String,
+    /// True when the upstream connection was not proven to be back in idle (`I`)
+    /// transaction state after cleanup and must be closed rather than handed to
+    /// the local client.
+    pub connection_dirty: bool,
 }
 
 /// Per-credential-group circuit breaker ensuring at most ONE failed login
@@ -155,12 +188,17 @@ impl EndCheckCircuitBreaker {
     }
 }
 
-/// Returns the delay before running the end-check for `mode` and `role`.
-pub fn end_check_delay(mode: PgConnectionMode, role: &str) -> Duration {
-    if matches!(
-        mode,
-        PgConnectionMode::SessionPooler | PgConnectionMode::TransactionPooler
-    ) && !role.starts_with("postgres")
+/// Returns the delay before running the end-check for `provider`, `mode`, and `role`.
+/// Only Supavisor pooler bindings with custom (non-`postgres`) roles need the 20 s
+/// credential-cache delay.
+pub fn end_check_delay(provider: PgProvider, mode: PgConnectionMode, role: &str) -> Duration {
+    let is_default_supabase_postgres = role == "postgres" || role.starts_with("postgres.");
+    if provider == PgProvider::Supabase
+        && matches!(
+            mode,
+            PgConnectionMode::SessionPooler | PgConnectionMode::TransactionPooler
+        )
+        && !is_default_supabase_postgres
     {
         SUPAVISOR_END_CHECK_DELAY
     } else {
@@ -168,12 +206,43 @@ pub fn end_check_delay(mode: PgConnectionMode, role: &str) -> Duration {
     }
 }
 
+/// Builds the startup `options` parameter for end-check connections so a hostile
+/// role default (`ALTER ROLE ... SET statement_timeout = '1ms'`,
+/// `idle_in_transaction_session_timeout`, or PG 17+ `transaction_timeout`) cannot
+/// kill the end-check transaction before `HARDENED_TX_PREAMBLE` runs.
+pub fn end_check_startup_options(
+    routing_options: Option<&str>,
+    server_version_major: Option<u16>,
+) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(routing) = routing_options
+        && !routing.trim().is_empty()
+    {
+        parts.push(routing.trim());
+    }
+    parts.push("-c idle_in_transaction_session_timeout=0");
+    parts.push("-c statement_timeout=0");
+    if server_version_major.is_some_and(|major| major >= 17) {
+        parts.push("-c transaction_timeout=0");
+    }
+    parts.join(" ")
+}
+
 /// Builds the hardened readability probe SQL (runs inside `HARDENED_TX_PREAMBLE`).
+/// Accepts `cron.job` only when owned by the `pg_cron` extension so a user-created
+/// look-alike table or view cannot blind checks.
 pub fn build_readability_probe_sql() -> &'static str {
     "SELECT \
         pg_catalog.has_table_privilege('pg_catalog.pg_authid'::pg_catalog.regclass, 'SELECT')::pg_catalog.text, \
         CASE WHEN pg_catalog.to_regclass('cron.job') IS NOT NULL \
              AND pg_catalog.has_table_privilege(pg_catalog.to_regclass('cron.job'), 'SELECT') \
+             AND EXISTS (\
+                 SELECT 1 FROM pg_catalog.pg_depend d \
+                 JOIN pg_catalog.pg_extension e ON e.oid OPERATOR(pg_catalog.=) d.refobjid \
+                 WHERE d.objid OPERATOR(pg_catalog.=) pg_catalog.to_regclass('cron.job') \
+                   AND d.deptype OPERATOR(pg_catalog.=) 'e' \
+                   AND e.extname OPERATOR(pg_catalog.=) 'pg_cron'\
+             ) \
              THEN 't' ELSE 'f' END, \
         pg_catalog.current_setting('server_version_num')::pg_catalog.text;"
 }
@@ -193,12 +262,16 @@ pub fn build_role_privilege_sql() -> &'static str {
 }
 
 /// Builds the hardened session snapshot SQL tailored to `readability` so no
-/// statement fails on missing privileges or absent `pg_cron`.
+/// statement fails on missing privileges or absent `pg_cron`. All operators are
+/// schema-qualified against `pg_catalog` and nullable columns are wrapped in
+/// `COALESCE`.
 pub fn build_snapshot_sql(readability: CatalogReadability) -> String {
     let authid_digest_expr = if readability.pg_authid_readable {
         "pg_catalog.md5(COALESCE((\
             SELECT pg_catalog.string_agg(\
-                a.rolname || ':' || COALESCE(a.rolpassword, '') || ':' || COALESCE(a.rolvaliduntil::pg_catalog.text, ''), \
+                a.rolname OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                COALESCE(a.rolpassword, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                COALESCE(a.rolvaliduntil::pg_catalog.text, ''), \
                 '|' ORDER BY a.rolname\
             ) FROM pg_catalog.pg_authid a\
         ), ''))"
@@ -207,14 +280,15 @@ pub fn build_snapshot_sql(readability: CatalogReadability) -> String {
     };
     let own_pw_expr = if readability.pg_authid_readable {
         "pg_catalog.md5(COALESCE((\
-            SELECT a.rolpassword FROM pg_catalog.pg_authid a WHERE a.rolname OPERATOR(pg_catalog.=) CURRENT_USER\
+            SELECT a.rolpassword FROM pg_catalog.pg_authid a \
+            WHERE a.rolname OPERATOR(pg_catalog.=) CURRENT_USER\
         ), ''))"
     } else {
         "''"
     };
     let authid_writes_expr = if readability.pg_authid_readable {
         "COALESCE((\
-            SELECT (s.n_tup_ins + s.n_tup_upd + s.n_tup_del)::pg_catalog.text \
+            SELECT (s.n_tup_ins OPERATOR(pg_catalog.+) s.n_tup_upd OPERATOR(pg_catalog.+) s.n_tup_del)::pg_catalog.text \
             FROM pg_catalog.pg_stat_all_tables s \
             WHERE s.relid OPERATOR(pg_catalog.=) 'pg_catalog.pg_authid'::pg_catalog.regclass\
         ), '0')"
@@ -224,7 +298,14 @@ pub fn build_snapshot_sql(readability: CatalogReadability) -> String {
     let cron_digest_expr = if readability.cron_job_readable {
         "pg_catalog.md5(COALESCE((\
             SELECT pg_catalog.string_agg(\
-                j.jobid::pg_catalog.text || ':' || j.schedule || ':' || j.command || ':' || j.username, \
+                COALESCE(j.jobid::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                COALESCE(j.schedule::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                COALESCE(j.command::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                COALESCE(j.nodename::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                COALESCE(j.database::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                COALESCE(j.username::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                COALESCE(j.active::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                COALESCE(j.jobname::pg_catalog.text, ''), \
                 '|' ORDER BY j.jobid\
             ) FROM cron.job j\
         ), ''))"
@@ -235,21 +316,31 @@ pub fn build_snapshot_sql(readability: CatalogReadability) -> String {
         "SELECT \
             pg_catalog.md5(COALESCE((\
                 SELECT pg_catalog.string_agg(\
-                    r.rolname || ':' || r.rolcanlogin::pg_catalog.text || ':' || r.rolsuper::pg_catalog.text || ':' || \
-                    r.rolcreaterole::pg_catalog.text || ':' || r.rolbypassrls::pg_catalog.text || ':' || \
-                    r.rolreplication::pg_catalog.text || ':' || COALESCE(r.rolvaliduntil::pg_catalog.text, ''), \
+                    r.rolname OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                    r.rolcanlogin::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                    r.rolsuper::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                    r.rolcreaterole::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                    r.rolbypassrls::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                    r.rolreplication::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                    COALESCE(r.rolvaliduntil::pg_catalog.text, ''), \
                     '|' ORDER BY r.rolname\
                 ) FROM pg_catalog.pg_roles r\
             ), '')), \
             pg_catalog.md5(COALESCE((\
                 SELECT pg_catalog.string_agg(\
-                    m.roleid::pg_catalog.text || ':' || m.member::pg_catalog.text || ':' || m.admin_option::pg_catalog.text, \
-                    '|' ORDER BY m.roleid, m.member\
+                    m.roleid::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                    m.member::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                    m.grantor::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                    m.admin_option::pg_catalog.text, \
+                    '|' ORDER BY m.roleid, m.member, m.grantor\
                 ) FROM pg_catalog.pg_auth_members m\
             ), '')), \
             pg_catalog.md5(COALESCE((\
                 SELECT pg_catalog.string_agg(\
-                    e.evtname || ':' || e.evtevent || ':' || e.evtenabled::pg_catalog.text || ':' || e.evtfoid::pg_catalog.text, \
+                    COALESCE(e.evtname::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                    COALESCE(e.evtevent::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                    COALESCE(e.evtenabled::pg_catalog.text, '') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) \
+                    COALESCE(e.evtfoid::pg_catalog.text, ''), \
                     '|' ORDER BY e.evtname\
                 ) FROM pg_catalog.pg_event_trigger e\
             ), '')), \
@@ -324,19 +415,28 @@ pub fn diff_snapshots(before: &SessionSnapshot, after: &SessionSnapshot) -> Vec<
 
     for (name, after_role) in &after.roles {
         match before.roles.get(name) {
-            None if after_role.can_login => {
-                let attribution =
-                    if name.starts_with("cli_login_") && after_role.granted_by_supabase_admin {
-                        NewLoginAttribution::SupabaseCliTemporaryLogin
-                    } else if after_role.binding_role_has_admin {
-                        NewLoginAttribution::LikelyCreatedThroughLpm
-                    } else {
-                        NewLoginAttribution::ChangedOnServerDuringRun
-                    };
-                alerts.push(SessionAlert::NewLoginRole {
-                    role: name.clone(),
-                    attribution,
-                });
+            None => {
+                if after_role.can_login {
+                    let attribution =
+                        if name.starts_with("cli_login_") && after_role.granted_by_supabase_admin {
+                            NewLoginAttribution::SupabaseCliTemporaryLogin
+                        } else if after_role.binding_role_has_admin {
+                            NewLoginAttribution::LikelyCreatedThroughLpm
+                        } else {
+                            NewLoginAttribution::ChangedOnServerDuringRun
+                        };
+                    alerts.push(SessionAlert::NewLoginRole {
+                        role: name.clone(),
+                        attribution,
+                    });
+                }
+                let gained = collect_role_privileges(after_role);
+                if !gained.is_empty() {
+                    alerts.push(SessionAlert::RolePrivilegeEscalated {
+                        role: name.clone(),
+                        gained,
+                    });
+                }
             }
             Some(before_role) => {
                 if !before_role.can_login && after_role.can_login {
@@ -370,7 +470,6 @@ pub fn diff_snapshots(before: &SessionSnapshot, after: &SessionSnapshot) -> Vec<
                     });
                 }
             }
-            None => {}
         }
     }
 
@@ -393,48 +492,124 @@ pub fn diff_snapshots(before: &SessionSnapshot, after: &SessionSnapshot) -> Vec<
     alerts
 }
 
-/// Executes a Simple Query (`Q`) over an authenticated PostgreSQL stream and
-/// collects all `DataRow` (`D`) text columns until `ReadyForQuery` (`Z`).
-pub async fn run_simple_query<S: AsyncRead + AsyncWrite + Unpin>(
+fn collect_role_privileges(role: &RoleSnapshotEntry) -> Vec<&'static str> {
+    let mut gained = Vec::new();
+    if role.is_superuser {
+        gained.push("SUPERUSER");
+    }
+    if role.can_createrole {
+        gained.push("CREATEROLE");
+    }
+    if role.can_bypassrls {
+        gained.push("BYPASSRLS");
+    }
+    if role.can_replication {
+        gained.push("REPLICATION");
+    }
+    gained
+}
+
+struct BatchedQueryOutcome {
+    /// Non-empty result sets (only statements that emitted a `RowDescription` `T`).
+    result_sets: Vec<Vec<Vec<String>>>,
+    /// `ReadyForQuery` transaction status byte (`b'I'`, `b'T'`, or `b'E'`).
+    tx_status: u8,
+}
+
+/// Executes a Simple Query (`Q`) that may contain multiple semicolon-separated
+/// statements in a single network round-trip, splitting result sets on
+/// `RowDescription` (`T`) / `CommandComplete` (`C`) boundaries, bounded by
+/// `deadline`, row count, and total byte size.
+async fn run_batched_queries<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     sql: &str,
-) -> Result<Vec<Vec<String>>, String> {
+    deadline: Instant,
+) -> Result<BatchedQueryOutcome, (String, Option<u8>)> {
     let mut body = Vec::with_capacity(sql.len() + 1);
     body.extend_from_slice(sql.as_bytes());
     body.push(0);
-    write_typed_message(stream, b'Q', &body)
+    timeout_at(deadline, write_typed_message(stream, b'Q', &body))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| ("inspection query write timed out".to_owned(), None))?
+        .map_err(|e| (e.to_string(), None))?;
 
-    let mut rows = Vec::new();
+    let mut result_sets: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut current_rows: Option<Vec<Vec<String>>> = None;
+    let mut total_rows = 0usize;
+    let mut total_bytes = 0usize;
     let mut query_error: Option<String> = None;
+
     loop {
-        let (tag, payload) = read_typed_message(stream, 4 * 1024 * 1024)
-            .await
-            .map_err(|e: WireError| e.to_string())?;
+        let (tag, payload) = timeout_at(
+            deadline,
+            read_typed_message(stream, MAX_INSPECTION_MESSAGE_BYTES),
+        )
+        .await
+        .map_err(|_| ("inspection query timed out".to_owned(), None))?
+        .map_err(|e: WireError| (e.to_string(), None))?;
+
         match tag {
+            b'T' => {
+                current_rows = Some(Vec::new());
+            }
             b'D' => {
-                rows.push(decode_data_row(&payload)?);
+                total_rows += 1;
+                if total_rows > MAX_INSPECTION_ROWS {
+                    return Err(("inspection exceeded maximum row count".to_owned(), None));
+                }
+                total_bytes = total_bytes.saturating_add(payload.len());
+                if total_bytes > MAX_INSPECTION_BYTES {
+                    return Err(("inspection exceeded maximum response size".to_owned(), None));
+                }
+                let row = decode_data_row(&payload).map_err(|e| (e, None))?;
+                current_rows.get_or_insert_with(Vec::new).push(row);
+            }
+            b'C' => {
+                if let Some(rows) = current_rows.take() {
+                    result_sets.push(rows);
+                }
             }
             b'E' => {
-                let fields = ErrorFields::parse(&payload).map_err(|e| e.to_string())?;
+                current_rows = None;
+                let fields = ErrorFields::parse(&payload).map_err(|e| (e.to_string(), None))?;
                 query_error = Some(format!(
                     "{}: {}",
                     fields.code.as_deref().unwrap_or("unknown"),
                     fields.message.as_deref().unwrap_or("query error")
                 ));
                 if fields.is_fatal() {
-                    return Err(query_error.unwrap_or_else(|| "FATAL query error".to_owned()));
+                    return Err((
+                        query_error.unwrap_or_else(|| "FATAL query error".to_owned()),
+                        None,
+                    ));
                 }
             }
-            b'Z' => break,
+            b'Z' => {
+                let tx_status = payload.first().copied().unwrap_or(b'?');
+                if let Some(err) = query_error {
+                    return Err((err, Some(tx_status)));
+                }
+                return Ok(BatchedQueryOutcome {
+                    result_sets,
+                    tx_status,
+                });
+            }
             _ => {}
         }
     }
-    if let Some(err) = query_error {
-        return Err(err);
-    }
-    Ok(rows)
+}
+
+/// Executes a single Simple Query (`Q`) over an authenticated PostgreSQL stream
+/// and collects all `DataRow` (`D`) text columns until `ReadyForQuery` (`Z`).
+pub async fn run_simple_query<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    sql: &str,
+) -> Result<Vec<Vec<String>>, String> {
+    let deadline = Instant::now() + INSPECTION_QUERY_TIMEOUT;
+    let outcome = run_batched_queries(stream, sql, deadline)
+        .await
+        .map_err(|(err, _)| err)?;
+    Ok(outcome.result_sets.into_iter().flatten().collect())
 }
 
 fn decode_data_row(payload: &[u8]) -> Result<Vec<String>, String> {
@@ -473,84 +648,38 @@ fn pg_bool(val: &str) -> bool {
     matches!(val, "t" | "true" | "1")
 }
 
-/// Runs the hardened readability probe + role privilege report + opening
-/// snapshot inside a single `BEGIN READ ONLY` transaction on an already
-/// authenticated upstream connection, always finishing with `ROLLBACK`.
-pub async fn capture_opening_inspection<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    database: &str,
-) -> Result<(RolePrivilegeReport, SessionSnapshot), String> {
-    run_simple_query(stream, HARDENED_TX_PREAMBLE).await?;
-
-    let result = async {
-        let probe_rows = run_simple_query(stream, build_readability_probe_sql()).await?;
-        let probe = probe_rows
-            .first()
-            .ok_or_else(|| "readability probe returned zero rows".to_owned())?;
-        if probe.len() < 3 {
-            return Err("readability probe returned fewer than 3 columns".to_owned());
-        }
-        let readability = CatalogReadability {
-            pg_authid_readable: pg_bool(&probe[0]),
-            cron_job_readable: pg_bool(&probe[1]),
-            server_version_num: probe[2].parse::<u32>().unwrap_or(0),
-        };
-
-        let priv_rows = run_simple_query(stream, build_role_privilege_sql()).await?;
-        let priv_row = priv_rows
-            .first()
-            .ok_or_else(|| "role privilege query returned zero rows".to_owned())?;
-        if priv_row.len() < 6 {
-            return Err("role privilege query returned fewer than 6 columns".to_owned());
-        }
-        let mut report = RolePrivilegeReport {
-            role_name: priv_row[0].clone(),
-            is_superuser: pg_bool(&priv_row[1]),
-            can_createrole: pg_bool(&priv_row[2]),
-            can_bypassrls: pg_bool(&priv_row[3]),
-            can_replication: pg_bool(&priv_row[4]),
-            is_supabase_postgres: pg_bool(&priv_row[5]),
-            warnings: Vec::new(),
-        };
-        populate_privilege_warnings(&mut report);
-
-        let snapshot = capture_snapshot_in_tx(stream, database, readability).await?;
-        Ok((report, snapshot))
+fn parse_role_privilege_rows(rows: &[Vec<String>]) -> Result<RolePrivilegeReport, String> {
+    let priv_row = rows
+        .first()
+        .ok_or_else(|| "role privilege query returned zero rows".to_owned())?;
+    if priv_row.len() < 6 {
+        return Err("role privilege query returned fewer than 6 columns".to_owned());
     }
-    .await;
-
-    let _ = run_simple_query(stream, "ROLLBACK;").await;
-    result
+    let mut report = RolePrivilegeReport {
+        role_name: priv_row[0].clone(),
+        is_superuser: pg_bool(&priv_row[1]),
+        can_createrole: pg_bool(&priv_row[2]),
+        can_bypassrls: pg_bool(&priv_row[3]),
+        can_replication: pg_bool(&priv_row[4]),
+        is_supabase_postgres: pg_bool(&priv_row[5]),
+        warnings: Vec::new(),
+    };
+    populate_privilege_warnings(&mut report);
+    Ok(report)
 }
 
-/// Captures a snapshot on an authenticated upstream connection (used by the
-/// end-of-session check).
-pub async fn capture_snapshot<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
+fn parse_snapshot_rows(
     database: &str,
     readability: CatalogReadability,
+    digest_rows: &[Vec<String>],
+    role_rows: Vec<Vec<String>>,
 ) -> Result<SessionSnapshot, String> {
-    run_simple_query(stream, HARDENED_TX_PREAMBLE).await?;
-    let res = capture_snapshot_in_tx(stream, database, readability).await;
-    let _ = run_simple_query(stream, "ROLLBACK;").await;
-    res
-}
-
-async fn capture_snapshot_in_tx<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    database: &str,
-    readability: CatalogReadability,
-) -> Result<SessionSnapshot, String> {
-    let digest_sql = build_snapshot_sql(readability);
-    let digest_rows = run_simple_query(stream, &digest_sql).await?;
     let row = digest_rows
         .first()
         .ok_or_else(|| "snapshot digest query returned zero rows".to_owned())?;
     if row.len() < 7 {
         return Err("snapshot digest query returned fewer than 7 columns".to_owned());
     }
-
-    let role_rows = run_simple_query(stream, build_roles_listing_sql()).await?;
     let mut roles = BTreeMap::new();
     for r in role_rows {
         if r.len() < 9 {
@@ -588,11 +717,206 @@ async fn capture_snapshot_in_tx<S: AsyncRead + AsyncWrite + Unpin>(
     })
 }
 
+async fn ensure_idle_tx<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    last_tx_status: Option<u8>,
+) -> bool {
+    if last_tx_status == Some(b'I') {
+        return true;
+    }
+    let rollback_deadline = Instant::now() + Duration::from_secs(2);
+    matches!(
+        run_batched_queries(stream, "ROLLBACK;", rollback_deadline).await,
+        Ok(outcome) if outcome.tx_status == b'I'
+    )
+}
+
+/// Runs the hardened readability probe + role privilege report + opening
+/// snapshot inside a single `BEGIN READ ONLY` transaction on an already
+/// authenticated upstream connection, always finishing with `ROLLBACK`.
+///
+/// When `cached_readability` is `Some`, executes in 1 network round-trip;
+/// otherwise executes in 2 round-trips (probe + role privilege, then snapshot +
+/// roles + `ROLLBACK`).
+pub async fn capture_opening_inspection<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    database: &str,
+    cached_readability: Option<CatalogReadability>,
+) -> Result<(RolePrivilegeReport, SessionSnapshot), InspectionError> {
+    let deadline = Instant::now() + INSPECTION_QUERY_TIMEOUT;
+
+    if let Some(readability) = cached_readability {
+        let batch_sql = format!(
+            "{HARDENED_TX_PREAMBLE} {} {} {} ROLLBACK;",
+            build_role_privilege_sql(),
+            build_snapshot_sql(readability),
+            build_roles_listing_sql(),
+        );
+        match run_batched_queries(stream, &batch_sql, deadline).await {
+            Ok(outcome) if outcome.tx_status == b'I' && outcome.result_sets.len() == 3 => {
+                let mut sets = outcome.result_sets.into_iter();
+                let priv_rows = sets.next().unwrap_or_default();
+                let digest_rows = sets.next().unwrap_or_default();
+                let role_rows = sets.next().unwrap_or_default();
+                if let (Ok(report), Ok(snapshot)) = (
+                    parse_role_privilege_rows(&priv_rows),
+                    parse_snapshot_rows(database, readability, &digest_rows, role_rows),
+                ) {
+                    return Ok((report, snapshot));
+                }
+            }
+            Ok(outcome) => {
+                if !ensure_idle_tx(stream, Some(outcome.tx_status)).await {
+                    return Err(InspectionError {
+                        message: "cached opening inspection left transaction non-idle".to_owned(),
+                        connection_dirty: true,
+                    });
+                }
+            }
+            Err((_err, tx_status)) => {
+                // Cached readability may be stale (e.g. privileges revoked); clean up
+                // the aborted transaction and fall through to live probing.
+                if !ensure_idle_tx(stream, tx_status).await {
+                    return Err(InspectionError {
+                        message: "failed to roll back after stale readability probe".to_owned(),
+                        connection_dirty: true,
+                    });
+                }
+            }
+        }
+    }
+
+    let rt1_sql = format!(
+        "{HARDENED_TX_PREAMBLE} {} {}",
+        build_readability_probe_sql(),
+        build_role_privilege_sql()
+    );
+    let rt1 = match run_batched_queries(stream, &rt1_sql, deadline).await {
+        Ok(outcome) => outcome,
+        Err((err, tx_status)) => {
+            let clean = ensure_idle_tx(stream, tx_status).await;
+            return Err(InspectionError {
+                message: err,
+                connection_dirty: !clean,
+            });
+        }
+    };
+    if rt1.result_sets.len() < 2 {
+        let clean = ensure_idle_tx(stream, Some(rt1.tx_status)).await;
+        return Err(InspectionError {
+            message: "opening probe returned unexpected number of result sets".to_owned(),
+            connection_dirty: !clean,
+        });
+    }
+    let mut rt1_sets = rt1.result_sets.into_iter();
+    let probe_rows = rt1_sets.next().unwrap_or_default();
+    let priv_rows = rt1_sets.next().unwrap_or_default();
+
+    let readability = match probe_rows.first() {
+        Some(probe) if probe.len() >= 3 => CatalogReadability {
+            pg_authid_readable: pg_bool(&probe[0]),
+            cron_job_readable: pg_bool(&probe[1]),
+            server_version_num: probe[2].parse::<u32>().unwrap_or(0),
+        },
+        _ => {
+            let clean = ensure_idle_tx(stream, Some(rt1.tx_status)).await;
+            return Err(InspectionError {
+                message: "readability probe returned malformed columns".to_owned(),
+                connection_dirty: !clean,
+            });
+        }
+    };
+    let report = match parse_role_privilege_rows(&priv_rows) {
+        Ok(r) => r,
+        Err(err) => {
+            let clean = ensure_idle_tx(stream, Some(rt1.tx_status)).await;
+            return Err(InspectionError {
+                message: err,
+                connection_dirty: !clean,
+            });
+        }
+    };
+
+    let rt2_sql = format!(
+        "{} {} ROLLBACK;",
+        build_snapshot_sql(readability),
+        build_roles_listing_sql()
+    );
+    let rt2 = match run_batched_queries(stream, &rt2_sql, deadline).await {
+        Ok(outcome) => outcome,
+        Err((err, tx_status)) => {
+            let clean = ensure_idle_tx(stream, tx_status).await;
+            return Err(InspectionError {
+                message: err,
+                connection_dirty: !clean,
+            });
+        }
+    };
+    let clean = ensure_idle_tx(stream, Some(rt2.tx_status)).await;
+    if !clean {
+        return Err(InspectionError {
+            message: "opening inspection failed to return connection to idle state".to_owned(),
+            connection_dirty: true,
+        });
+    }
+    if rt2.result_sets.len() < 2 {
+        return Err(InspectionError {
+            message: "opening snapshot returned unexpected number of result sets".to_owned(),
+            connection_dirty: false,
+        });
+    }
+    let mut rt2_sets = rt2.result_sets.into_iter();
+    let digest_rows = rt2_sets.next().unwrap_or_default();
+    let role_rows = rt2_sets.next().unwrap_or_default();
+    let snapshot =
+        parse_snapshot_rows(database, readability, &digest_rows, role_rows).map_err(|message| {
+            InspectionError {
+                message,
+                connection_dirty: false,
+            }
+        })?;
+
+    Ok((report, snapshot))
+}
+
+/// Captures a snapshot on an authenticated upstream connection in a single
+/// round-trip (used by the end-of-session check).
+pub async fn capture_snapshot<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    database: &str,
+    readability: CatalogReadability,
+) -> Result<SessionSnapshot, String> {
+    let deadline = Instant::now() + INSPECTION_QUERY_TIMEOUT;
+    let batch_sql = format!(
+        "{HARDENED_TX_PREAMBLE} {} {} ROLLBACK;",
+        build_snapshot_sql(readability),
+        build_roles_listing_sql(),
+    );
+    let outcome = match run_batched_queries(stream, &batch_sql, deadline).await {
+        Ok(o) => o,
+        Err((err, tx_status)) => {
+            let _ = ensure_idle_tx(stream, tx_status).await;
+            return Err(err);
+        }
+    };
+    if outcome.tx_status != b'I' {
+        let _ = ensure_idle_tx(stream, Some(outcome.tx_status)).await;
+    }
+    if outcome.result_sets.len() < 2 {
+        return Err("end-check snapshot returned unexpected number of result sets".to_owned());
+    }
+    let mut sets = outcome.result_sets.into_iter();
+    let digest_rows = sets.next().unwrap_or_default();
+    let role_rows = sets.next().unwrap_or_default();
+    parse_snapshot_rows(database, readability, &digest_rows, role_rows)
+}
+
 /// Evaluates an end-of-session check result while updating the per-credential-group
 /// circuit breaker.
 pub fn evaluate_end_check_result(
     circuit_breaker: &mut EndCheckCircuitBreaker,
     auth_rejected_28p01: bool,
+    database_removed_3d000: bool,
     before: &SessionSnapshot,
     after: Result<SessionSnapshot, String>,
 ) -> EndCheckOutcome {
@@ -601,6 +925,9 @@ pub fn evaluate_end_check_result(
         return EndCheckOutcome::PasswordRejected {
             sqlstate: "28P01".to_owned(),
         };
+    }
+    if database_removed_3d000 {
+        return EndCheckOutcome::DatabaseRemoved;
     }
     match after {
         Ok(after_snap) => {
@@ -638,9 +965,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hardened_preamble_pins_role_search_path_and_formatting_gucs() {
+    fn hardened_preamble_pins_role_search_path_timeouts_and_formatting_gucs() {
         assert!(HARDENED_TX_PREAMBLE.contains("SET LOCAL ROLE NONE"));
         assert!(HARDENED_TX_PREAMBLE.contains("SET LOCAL search_path = pg_catalog, pg_temp"));
+        assert!(
+            HARDENED_TX_PREAMBLE.contains("SET LOCAL idle_in_transaction_session_timeout = '0'")
+        );
         assert!(HARDENED_TX_PREAMBLE.contains("SET LOCAL TimeZone = 'UTC'"));
         assert!(HARDENED_TX_PREAMBLE.contains("SET LOCAL DateStyle = 'ISO, MDY'"));
         assert!(HARDENED_TX_PREAMBLE.contains("SET LOCAL IntervalStyle = 'postgres'"));
@@ -649,7 +979,89 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_diff_attributes_new_logins_escalations_and_own_password_changes() {
+    fn end_check_delay_applies_only_to_supabase_pooler_custom_roles() {
+        assert_eq!(
+            end_check_delay(
+                PgProvider::Supabase,
+                PgConnectionMode::TransactionPooler,
+                "app_user"
+            ),
+            SUPAVISOR_END_CHECK_DELAY
+        );
+        assert_eq!(
+            end_check_delay(
+                PgProvider::Supabase,
+                PgConnectionMode::SessionPooler,
+                "postgres_reader"
+            ),
+            SUPAVISOR_END_CHECK_DELAY
+        );
+        assert_eq!(
+            end_check_delay(
+                PgProvider::Supabase,
+                PgConnectionMode::TransactionPooler,
+                "postgres"
+            ),
+            Duration::ZERO
+        );
+        assert_eq!(
+            end_check_delay(
+                PgProvider::Supabase,
+                PgConnectionMode::TransactionPooler,
+                "postgres.abc123"
+            ),
+            Duration::ZERO
+        );
+        assert_eq!(
+            end_check_delay(PgProvider::Supabase, PgConnectionMode::Direct, "app_user"),
+            Duration::ZERO
+        );
+        assert_eq!(
+            end_check_delay(
+                PgProvider::Neon,
+                PgConnectionMode::TransactionPooler,
+                "app_user"
+            ),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn end_check_startup_options_disable_hostile_timeouts_and_gate_pg17_transaction_timeout() {
+        let pg16 = end_check_startup_options(Some("endpoint=ep-foo"), Some(16));
+        assert!(pg16.contains("endpoint=ep-foo"));
+        assert!(pg16.contains("-c idle_in_transaction_session_timeout=0"));
+        assert!(pg16.contains("-c statement_timeout=0"));
+        assert!(!pg16.contains("transaction_timeout"));
+
+        let pg17 = end_check_startup_options(None, Some(17));
+        assert!(pg17.contains("-c transaction_timeout=0"));
+    }
+
+    #[test]
+    fn readability_probe_verifies_pg_cron_extension_ownership_and_snapshot_qualifies_operators() {
+        let probe = build_readability_probe_sql();
+        assert!(probe.contains("pg_catalog.pg_extension"));
+        assert!(probe.contains("pg_catalog.pg_depend"));
+        assert!(probe.contains("pg_cron"));
+
+        let sql = build_snapshot_sql(CatalogReadability {
+            pg_authid_readable: true,
+            cron_job_readable: true,
+            server_version_num: 170000,
+        });
+        assert!(!sql.contains(" || "));
+        assert!(!sql.contains(" + "));
+        assert!(sql.contains("OPERATOR(pg_catalog.||)"));
+        assert!(sql.contains("OPERATOR(pg_catalog.+)"));
+        assert!(sql.contains("m.grantor"));
+        assert!(sql.contains("j.active"));
+        assert!(sql.contains("j.database"));
+        assert!(sql.contains("j.jobname"));
+    }
+
+    #[test]
+    fn snapshot_diff_attributes_new_logins_nologin_privileged_roles_and_own_password_changes() {
         let mut before = SessionSnapshot {
             database: "postgres".to_owned(),
             roles_digest: "d1".to_owned(),
@@ -693,6 +1105,20 @@ mod tests {
             },
         );
         after.roles.insert(
+            "shadow_group".to_owned(),
+            RoleSnapshotEntry {
+                name: "shadow_group".to_owned(),
+                can_login: false,
+                is_superuser: false,
+                can_createrole: false,
+                can_bypassrls: true,
+                can_replication: false,
+                valid_until: String::new(),
+                binding_role_has_admin: true,
+                granted_by_supabase_admin: false,
+            },
+        );
+        after.roles.insert(
             "cli_login_12345".to_owned(),
             RoleSnapshotEntry {
                 name: "cli_login_12345".to_owned(),
@@ -722,19 +1148,32 @@ mod tests {
             role: "app".to_owned(),
             gained: vec!["SUPERUSER"],
         }));
+        assert!(alerts.contains(&SessionAlert::RolePrivilegeEscalated {
+            role: "shadow_group".to_owned(),
+            gained: vec!["BYPASSRLS"],
+        }));
     }
 
     #[test]
-    fn circuit_breaker_trips_on_first_28p01_and_failed_query_returns_unverified() {
+    fn circuit_breaker_trips_on_first_28p01_and_distinguishes_database_removed_and_unverified() {
         let mut cb = EndCheckCircuitBreaker::new();
         let snap = SessionSnapshot::default();
 
-        let unverified =
-            evaluate_end_check_result(&mut cb, false, &snap, Err("login trigger raised".into()));
+        let removed = evaluate_end_check_result(&mut cb, false, true, &snap, Err("3D000".into()));
+        assert_eq!(removed, EndCheckOutcome::DatabaseRemoved);
+        assert!(!cb.is_tripped());
+
+        let unverified = evaluate_end_check_result(
+            &mut cb,
+            false,
+            false,
+            &snap,
+            Err("login trigger raised".into()),
+        );
         assert!(matches!(unverified, EndCheckOutcome::Unverified { .. }));
         assert!(!cb.is_tripped());
 
-        let rejected = evaluate_end_check_result(&mut cb, true, &snap, Err("28P01".into()));
+        let rejected = evaluate_end_check_result(&mut cb, true, false, &snap, Err("28P01".into()));
         assert!(matches!(rejected, EndCheckOutcome::PasswordRejected { .. }));
         assert!(cb.is_tripped());
     }
