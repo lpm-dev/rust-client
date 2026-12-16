@@ -29,7 +29,7 @@ pub struct ProjectIdentity {
     pub volume_serial: Option<u64>,
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_id: Option<u128>,
+    pub file_id: Option<String>,
     #[cfg(not(unix))]
     pub canonical_path: String,
 }
@@ -61,8 +61,7 @@ impl ProjectIdentity {
         #[cfg(windows)]
         {
             let (volume_serial, file_id) = capture_windows_dir_id(&canonical)
-                .map(|(v, id)| (Some(v), Some(id)))
-                .unwrap_or((None, None));
+                .map_or((None, None), |(v, id)| (Some(v), Some(id)));
             Ok(Self {
                 volume_serial,
                 file_id,
@@ -96,9 +95,9 @@ impl ProjectIdentity {
         {
             if let (Some(sv), Some(sf), Some(cv), Some(cf)) = (
                 self.volume_serial,
-                self.file_id,
+                self.file_id.as_deref(),
                 current.volume_serial,
-                current.file_id,
+                current.file_id.as_deref(),
             ) {
                 return sv == cv && sf == cf;
             }
@@ -143,7 +142,7 @@ fn capture_unix_fsid(path: &Path) -> Option<[u8; 8]> {
 }
 
 #[cfg(windows)]
-fn capture_windows_dir_id(path: &Path) -> std::io::Result<(u64, u128)> {
+fn capture_windows_dir_id(path: &Path) -> std::io::Result<(u64, String)> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Foundation::{
@@ -173,7 +172,7 @@ fn capture_windows_dir_id(path: &Path) -> std::io::Result<(u64, u128)> {
     if ok != 0 {
         return Ok((
             info.VolumeSerialNumber,
-            u128::from_le_bytes(info.FileId.Identifier),
+            hex::encode(info.FileId.Identifier),
         ));
     }
     let error = std::io::Error::last_os_error();
@@ -190,7 +189,7 @@ fn capture_windows_dir_id(path: &Path) -> std::io::Result<(u64, u128)> {
         return Err(std::io::Error::last_os_error());
     }
     let index = (u64::from(legacy.nFileIndexHigh) << 32) | u64::from(legacy.nFileIndexLow);
-    Ok((u64::from(legacy.dwVolumeSerialNumber), u128::from(index)))
+    Ok((u64::from(legacy.dwVolumeSerialNumber), format!("{index:016x}")))
 }
 
 /// Whether a job belongs to a specific project checkout or is machine-global.
@@ -659,5 +658,21 @@ mod tests {
         assert!(job.vault_keys_approved(&["API_KEY".to_string()]));
         // Newly added key not in approved set fails closed.
         assert!(!job.vault_keys_approved(&["API_KEY".to_string(), "DB_PASS".to_string()]));
+    }
+
+    #[test]
+    fn job_scope_with_captured_project_identity_round_trips_through_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = ProjectIdentity::capture(dir.path()).unwrap();
+        assert!(identity.matches(dir.path()));
+
+        let scope = JobScope::Project {
+            root: dir.path().to_path_buf(),
+            identity: Some(identity),
+            filter: None,
+        };
+        let encoded = serde_json::to_string(&scope).unwrap();
+        let decoded: JobScope = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, scope);
     }
 }
