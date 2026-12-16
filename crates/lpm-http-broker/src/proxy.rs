@@ -609,6 +609,12 @@ impl HttpBrokerServer {
             let mut guard = self.shared.sessions.write();
             guard.drain().map(|(_, s)| s).collect()
         };
+        // Signal revocation synchronously before spawning drain tasks so live
+        // tunnels observe cancellation immediately even under runtime load.
+        for s in &all {
+            s.revoked.store(true, Ordering::Release);
+            let _ = s.revoke_tx.send(true);
+        }
         let mut join = tokio::task::JoinSet::new();
         for s in all {
             join.spawn(async move {

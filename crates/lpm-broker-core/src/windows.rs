@@ -471,7 +471,7 @@ impl WindowManager {
         window_id: &str,
         account: &str,
         mdat_fingerprint: String,
-        payload: Zeroizing<Vec<u8>>,
+        payload: &[u8],
         now_ms: u64,
     ) -> (bool, WindowRemoval) {
         let removal = self.reap_expired(now_ms);
@@ -511,7 +511,7 @@ impl WindowManager {
             }
         }
         self.access_seq = self.access_seq.wrapping_add(1);
-        let locked = LockedBytes::from_slice(&payload);
+        let locked = LockedBytes::from_slice(payload);
         self.window_copies.insert(
             map_key,
             WindowCopyEntry {
@@ -772,7 +772,7 @@ mod tests {
             &summary.window_id,
             "acct-1",
             "mdat-v1".to_owned(),
-            Zeroizing::new(b"secret-blob".to_vec()),
+            b"secret-blob",
             66_000,
         );
         assert!(stored);

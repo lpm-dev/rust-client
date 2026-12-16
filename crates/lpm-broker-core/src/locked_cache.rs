@@ -15,7 +15,8 @@ pub const MAX_CACHED_PROJECTS: usize = 8;
 pub const MAX_CACHE_TOTAL_BYTES: usize = 1024 * 1024;
 /// Maximum distinct entries retained globally across all cached projects.
 pub const MAX_CACHE_ENTRIES: usize = 256;
-/// Maximum time approval-off entries stay usable after the screen locks (12 h).
+/// Maximum lifetime of approval-off entries (12 h from creation and at most
+/// 12 h after screen lock).
 pub const APPROVAL_OFF_POST_LOCK_MAX_MS: u64 = 12 * 60 * 60 * 1_000;
 
 /// Composite lookup key enforcing strict project + environment-class isolation.
@@ -49,8 +50,9 @@ pub enum CacheApprovalMode {
         window_id: String,
         expires_at_ms: u64,
     },
-    /// Project has approval-off caching enabled; expires 12 h after screen lock
-    /// or immediately on sleep/logout/FUS/End/policy-change.
+    /// Project has approval-off caching enabled; expires at most 12 h from
+    /// creation (and at most 12 h after screen lock), or immediately on
+    /// sleep/logout/FUS/End/policy-change.
     ApprovalOff,
 }
 

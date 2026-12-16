@@ -73,6 +73,7 @@ pub type LPMRelayUnixDialFn = Option<
     ) -> i32,
 >;
 
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 struct UnixDialCallback {
     func: LPMRelayUnixDialFn,
@@ -112,6 +113,7 @@ struct RelayState {
     /// Per-session chained proxy settings live inside each `HttpSessionSpec`.
     http_servers: BTreeMap<u16, SharedHttpEntry>,
     circuit_breakers: BTreeMap<String, Arc<Mutex<EndCheckCircuitBreaker>>>,
+    #[cfg(unix)]
     unix_dial: UnixDialCallback,
     last_reported_throttled: Option<bool>,
 }
@@ -122,6 +124,7 @@ impl RelayState {
             sessions: BTreeMap::new(),
             http_servers: BTreeMap::new(),
             circuit_breakers: BTreeMap::new(),
+            #[cfg(unix)]
             unix_dial: UnixDialCallback {
                 func: None,
                 user_data: 0,
@@ -402,7 +405,8 @@ fn dup_listener_fd(raw_fd: i32) -> Result<(std::net::TcpListener, u16), String> 
         }
     } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOPROTOOPT) {
         // macOS does not implement `getsockopt(SO_ACCEPTCONN)`; confirm the
-        // stream socket is not already connected (`getpeername` -> `ENOTCONN`).
+        // stream socket is unconnected (`getpeername` -> `ENOTCONN`). Actual
+        // listening state on macOS is verified when Tokio starts accepting.
         // SAFETY: `sockaddr_storage` is plain POD safe to zero-initialize.
         let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let mut peer_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
@@ -589,8 +593,7 @@ pub unsafe extern "C" fn lpm_relay_release(result: LPMRelayResult) {
 
 /// # Safety
 /// `handle` must be valid. When `callback` is non-null, `user_data` must remain
-/// valid until cleared or `lpm_relay_destroy` returns, and `callback` must be
-/// thread-safe.
+/// valid until `lpm_relay_destroy` returns, and `callback` must be thread-safe.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpm_relay_set_unix_dial_callback(
     handle: *mut LPMRelayHandle,
@@ -603,10 +606,15 @@ pub unsafe extern "C" fn lpm_relay_set_unix_dial_callback(
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Non-null handle created by `lpm_relay_create`.
         let h = unsafe { &*handle };
-        h.shared.state.lock().unix_dial = UnixDialCallback {
-            func: callback,
-            user_data: user_data as usize,
-        };
+        #[cfg(unix)]
+        {
+            h.shared.state.lock().unix_dial = UnixDialCallback {
+                func: callback,
+                user_data: user_data as usize,
+            };
+        }
+        #[cfg(not(unix))]
+        let _ = (h, callback, user_data);
         ok_json(&serde_json::json!({ "abiVersion": ABI_VERSION, "ok": true }))
     }))
     .unwrap_or_else(|_| failure(STATUS_INTERNAL, "panic"))
@@ -1219,6 +1227,9 @@ pub unsafe extern "C" fn lpm_relay_apply_grant(
 
                         // Spawn wall-clock-aware hard-lifetime backstop timer so
                         // macOS sleep cannot extend a session past wall-clock expiry.
+                        // Spawn the revoke on a detached task (with `abort_timer = false`)
+                        // so `detach_session` can NEVER self-abort the revoke before
+                        // final telemetry and PG end-checks run.
                         let timer_shared = Arc::clone(&h.shared);
                         let timer_sid = input.session_id.clone();
                         let deadline_unix_ms =
@@ -1233,7 +1244,10 @@ pub unsafe extern "C" fn lpm_relay_apply_grant(
                                 let step_ms = rem_ms.clamp(1, 30_000);
                                 tokio::time::sleep(Duration::from_millis(step_ms)).await;
                             }
-                            revoke_session_async(timer_shared, timer_sid, true, true).await;
+                            tokio::spawn(async move {
+                                revoke_session_async(timer_shared, timer_sid, true, true, false)
+                                    .await;
+                            });
                         });
 
                         st.sessions.insert(
@@ -1340,7 +1354,11 @@ struct DetachedSession {
     http_cursor: SessionLogCursor,
 }
 
-fn detach_session(shared: &RelayShared, session_id: &SessionId) -> Option<DetachedSession> {
+fn detach_session(
+    shared: &RelayShared,
+    session_id: &SessionId,
+    abort_expiry_timer: bool,
+) -> Option<DetachedSession> {
     let mut st = shared.state.lock();
     let slot = st.sessions.remove(session_id)?;
     match slot {
@@ -1349,8 +1367,10 @@ fn detach_session(shared: &RelayShared, session_id: &SessionId) -> Option<Detach
             None
         }
         SessionSlot::Active(mut sess) => {
-            if let Some(abort) = sess.expiry_abort.take() {
+            if abort_expiry_timer && let Some(abort) = sess.expiry_abort.take() {
                 abort.abort();
+            } else {
+                let _ = sess.expiry_abort.take();
             }
             let (http_server, shutdown_http_server) = match sess.http_port {
                 None => (None, false),
@@ -1383,9 +1403,10 @@ async fn revoke_session_async(
     session_id: SessionId,
     run_end_checks: bool,
     cancel_queries: bool,
+    abort_expiry_timer: bool,
 ) -> (bool, u64) {
     let started = Instant::now();
-    let Some(detached) = detach_session(&shared, &session_id) else {
+    let Some(detached) = detach_session(&shared, &session_id, abort_expiry_timer) else {
         return (false, 0);
     };
 
@@ -1416,26 +1437,29 @@ async fn revoke_session_async(
     }
 
     let http_cursor = detached.http_cursor;
+    let captured_http_delta: Mutex<Option<SessionLogDelta>> = Mutex::new(None);
     let http_fut = async {
-        let srv = detached.http_server?;
+        let Some(srv) = detached.http_server else {
+            return;
+        };
         let delta = srv
             .revoke_session_since(session_id.as_str(), http_cursor)
             .await;
+        // Record the final HTTP log delta immediately before awaiting
+        // `srv.shutdown()` so a slow shutdown or slow PG drain can never drop it.
+        *captured_http_delta.lock() = delta;
         if detached.shutdown_http_server {
             srv.shutdown().await;
         }
-        delta
     };
 
-    let mut http_delta: Option<SessionLogDelta> = None;
     let _ = timeout(CONCURRENT_REVOKE_BUDGET, async {
         let pg_all = async { while pg_join.join_next().await.is_some() {} };
-        let ((), delta) = tokio::join!(pg_all, http_fut);
-        http_delta = delta;
+        tokio::join!(pg_all, http_fut);
     })
     .await;
 
-    if let Some(delta) = http_delta {
+    if let Some(delta) = captured_http_delta.into_inner() {
         emit_http_delta_events(&shared.events, &session_id, &delta);
     }
 
@@ -1495,6 +1519,7 @@ pub unsafe extern "C" fn lpm_relay_revoke_session(
             req.session_id,
             req.run_end_checks,
             req.cancel_queries,
+            true,
         ));
         ok_json(&RelayRevokeResponse {
             ok: true,
@@ -1927,7 +1952,7 @@ pub unsafe extern "C" fn lpm_relay_poll_events(
         }
 
         // Collect incremental HTTP log deltas outside `state.lock()`.
-        let mut http_updates: Vec<(SessionId, SessionLogDelta)> = Vec::new();
+        let mut http_updates: Vec<(SessionId, SessionLogCursor, SessionLogDelta)> = Vec::new();
         for item in http_items {
             if let Some(delta) = item
                 .server
@@ -1936,7 +1961,7 @@ pub unsafe extern "C" fn lpm_relay_poll_events(
                     || !delta.observed_hosts.is_empty()
                     || !delta.passthrough_failures.is_empty())
             {
-                http_updates.push((item.session_id, delta));
+                http_updates.push((item.session_id, item.cursor, delta));
             }
         }
 
@@ -1954,48 +1979,55 @@ pub unsafe extern "C" fn lpm_relay_poll_events(
             }
         }
 
-        // Commit advanced cursors & deduplicated PG telemetry under brief lock.
+        // Commit advanced cursors & deduplicated PG telemetry under brief lock
+        // (only advancing when `sess.http_cursor == base_cursor` so overlapping
+        // polls never duplicate events or regress counters), then enqueue events
+        // AFTER dropping `state.lock()`.
+        let mut accepted_http_deltas: Vec<(SessionId, SessionLogDelta)> = Vec::new();
+        let mut pending_pg_events: Vec<RelayEvent> = Vec::new();
         if !http_updates.is_empty() || !pg_snapshots.is_empty() {
+            let ts = now_unix_ms();
             let mut st = h.shared.state.lock();
-            for (sid, delta) in http_updates {
-                if let Some(SessionSlot::Active(sess)) = st.sessions.get_mut(&sid) {
-                    if delta.next_cursor.entry_seq >= sess.http_cursor.entry_seq {
-                        sess.http_cursor = delta.next_cursor;
-                    }
-                    emit_http_delta_events(&h.shared.events, &sid, &delta);
+            for (sid, base_cursor, delta) in http_updates {
+                if let Some(SessionSlot::Active(sess)) = st.sessions.get_mut(&sid)
+                    && sess.http_cursor == base_cursor
+                    && delta.next_cursor != base_cursor
+                {
+                    sess.http_cursor = delta.next_cursor;
+                    accepted_http_deltas.push((sid, delta));
                 }
             }
-            let ts = now_unix_ms();
             for (sid, bid, dbs, warnings) in pg_snapshots {
                 if let Some(SessionSlot::Active(sess)) = st.sessions.get_mut(&sid)
                     && let Some(pg) = sess.pg_bindings.iter_mut().find(|b| b.binding_id == bid)
                 {
                     for db in dbs {
                         if pg.reported_dbs.insert(db.clone()) {
-                            push_event(
-                                &h.shared.events,
-                                RelayEvent::PgDatabaseTouched {
-                                    timestamp_ms: ts,
-                                    session_id: sid.clone(),
-                                    binding_id: bid.clone(),
-                                    database: db,
-                                },
-                            );
+                            pending_pg_events.push(RelayEvent::PgDatabaseTouched {
+                                timestamp_ms: ts,
+                                session_id: sid.clone(),
+                                binding_id: bid.clone(),
+                                database: db,
+                            });
                         }
                     }
                     if !pg.reported_privilege && !warnings.is_empty() {
                         pg.reported_privilege = true;
-                        push_event(
-                            &h.shared.events,
-                            RelayEvent::PgPrivilegeReport {
-                                session_id: sid.clone(),
-                                binding_id: bid.clone(),
-                                warnings,
-                            },
-                        );
+                        pending_pg_events.push(RelayEvent::PgPrivilegeReport {
+                            session_id: sid.clone(),
+                            binding_id: bid.clone(),
+                            warnings,
+                        });
                     }
                 }
             }
+        }
+
+        for (sid, delta) in accepted_http_deltas {
+            emit_http_delta_events(&h.shared.events, &sid, &delta);
+        }
+        for ev in pending_pg_events {
+            push_event(&h.shared.events, ev);
         }
 
         let cap = (max_events as usize).min(MAX_QUEUED_EVENTS);
@@ -2453,5 +2485,97 @@ mod tests {
             lpm_http_broker::SessionCa::from_material(http_mat)
                 .expect("lpm-http-broker must accept every generated pure-Rust session CA");
         }
+    }
+
+    #[test]
+    fn expiry_timer_revokes_session_without_self_abort_and_schedules_end_checks() {
+        let relay = lpm_relay_create();
+        assert!(!relay.is_null());
+
+        let free_pg_port = (lpm_broker_protocol::PORT_BLOCK_START
+            ..=lpm_broker_protocol::PORT_BLOCK_END)
+            .rev()
+            .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
+            .expect("free port in broker block");
+
+        let pg_binding = lpm_env_companion::brokered::PostgresqlBinding {
+            host: "127.0.0.1".to_owned(),
+            port: 1,
+            unix_socket_path: None,
+            database: "app".to_owned(),
+            user: "app_user".to_owned(),
+            provider: lpm_env_companion::brokered::PgProvider::Generic,
+            mode: lpm_env_companion::brokered::PgConnectionMode::Direct,
+            url_syntax: lpm_env_companion::brokered::PgUrlSyntax::Uri,
+            kept_params: BTreeMap::new(),
+            upstream_auth: lpm_env_companion::brokered::PgUpstreamAuth::Scram,
+            require_channel_binding: false,
+            require_auth: None,
+            plaintext_loopback: true,
+            allow_local_vm_bridge_plaintext: false,
+            trust: lpm_env_companion::brokered::PgUpstreamTrust::BundledRoots {},
+            server_version_major: None,
+            readability: None,
+            credential_mode: lpm_env_companion::brokered::PgCredentialMode::Static,
+            routing_options: None,
+            discrete_keys: None,
+        };
+        let header = serde_json::json!({
+            "sessionId": "s_timer_exp_0001",
+            "vaultId": "v-timer-test",
+            "environment": "development",
+            "lifetimeSecs": 1,
+            "pgBindings": [{
+                "bindingId": "pg-timer-1",
+                "envKey": "DATABASE_URL",
+                "binding": pg_binding,
+                "upstreamPasswordBlob": 1,
+                "localPort": free_pg_port,
+                "sessionTokenBlob": 2,
+                "maxConnections": 4,
+                "initialScramPlusPin": false,
+                "credentialGroupKey": "grp-timer"
+            }]
+        });
+        let frame = encode_test_lpmf(
+            &header,
+            &[b"real-pg-pw", b"lpm_pg_timer_session_token_0001"],
+        );
+        let grant_res =
+            unsafe { lpm_relay_apply_grant(relay, frame.as_ptr(), frame.len(), ptr::null(), 0) };
+        assert_eq!(grant_res.status, STATUS_OK);
+        unsafe { lpm_relay_release(grant_res) };
+
+        // Wait for the 1 s wall-clock backstop timer to fire and complete
+        // revocation + detached end-check without self-aborting.
+        let mut drained = false;
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(100));
+            let lease_json = serde_json::to_vec(&RelayLeaseRequest {
+                lease_id: "lease-timer".to_owned(),
+            })
+            .unwrap();
+            let lease_res =
+                unsafe { lpm_relay_check_drained(relay, lease_json.as_ptr(), lease_json.len()) };
+            assert_eq!(lease_res.status, STATUS_OK);
+            let lease: RelayLeaseResponse = serde_json::from_slice(unsafe {
+                slice::from_raw_parts(lease_res.data, lease_res.data_len)
+            })
+            .unwrap();
+            unsafe { lpm_relay_release(lease_res) };
+            if lease.drained && lease.active_sessions == 0 {
+                drained = true;
+                break;
+            }
+        }
+        assert!(
+            drained,
+            "1 s session must expire and drain via backstop timer"
+        );
+
+        // Confirm the PG listener port was closed and is bindable again.
+        assert!(std::net::TcpListener::bind(("127.0.0.1", free_pg_port)).is_ok());
+
+        unsafe { lpm_relay_destroy(relay) };
     }
 }

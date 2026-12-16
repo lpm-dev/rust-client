@@ -52,7 +52,7 @@ void lpm_relay_release(LPMRelayResult result);
  * Registers or clears the optional Unix-socket upstream dial callback used by
  * sandboxed Relays for local Unix-socket PostgreSQL bindings. The callback is
  * read dynamically on each upstream dial; `user_data` must remain valid until
- * cleared (with no concurrent dials in flight) or until `lpm_relay_destroy`.
+ * `lpm_relay_destroy` returns, and `callback` must be thread-safe.
  */
 LPMRelayResult lpm_relay_set_unix_dial_callback(
     LPMRelayHandle *handle,

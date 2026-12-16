@@ -119,7 +119,6 @@ mod unix_pages {
         let mut refs = LOCKED_PAGE_REFS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut newly_locked = Vec::new();
         let mut page = first_page;
         loop {
             let count = refs.entry(page).or_insert(0);
@@ -128,19 +127,22 @@ mod unix_pages {
                 let rc = unsafe { libc::mlock(page as *const libc::c_void, ps) };
                 if rc != 0 {
                     refs.remove(&page);
-                    for prev in newly_locked {
+                    // Roll back EVERY page in `first_page..page` that this call
+                    // incremented (both newly-locked and previously-locked pages).
+                    let mut prev = first_page;
+                    while prev < page {
                         if let Some(c) = refs.get_mut(&prev) {
-                            *c -= 1;
+                            *c = c.saturating_sub(1);
                             if *c == 0 {
                                 refs.remove(&prev);
-                                // SAFETY: Roll back page we just locked in this call.
+                                // SAFETY: Last reference on `prev` dropped during rollback.
                                 let _ = unsafe { libc::munlock(prev as *const libc::c_void, ps) };
                             }
                         }
+                        prev += ps;
                     }
                     return false;
                 }
-                newly_locked.push(page);
             }
             *count += 1;
             if page == last_page {

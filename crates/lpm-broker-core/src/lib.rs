@@ -90,22 +90,30 @@ impl BrokerCore {
         Self::default()
     }
 
-    /// Resets volatile in-memory state (windows, locked-screen cache, sessions,
-    /// port slots) after recovering a poisoned mutex while preserving persistent
-    /// held bindings, alerts, tombstones, and session deadlines.
+    /// Recovers safely after a poisoned mutex by:
+    /// - ending all approval windows and queueing their dismissed prompts
+    /// - clearing the locked-screen secret cache
+    /// - revoking and tombstoning all live sessions, queuing their Relay
+    ///   revokes for the next `tick`, and placing their ports into a 60 s hold
+    /// - preserving `pending_relay_revokes`, `pending_dismissed_prompts`,
+    ///   `update_draining`, held bindings, alerts, and tombstones.
     pub fn reset_volatile_state_after_panic(&mut self) {
-        let persistent = self.sessions.export_persistent_state();
-        self.windows = WindowManager::new();
-        self.locked_cache = LockedScreenCache::new();
-        self.sessions = SessionManager::new();
-        self.sessions.import_persistent_state(persistent);
-        self.pending_dismissed_prompts.clear();
+        let removal = self.windows.end_all();
+        for pid in removal.dismissed_prompt_ids {
+            self.pending_dismissed_prompts.insert(pid);
+        }
+        self.locked_cache.clear_all();
+        self.sessions.recover_after_panic();
     }
 
-    fn apply_window_removal(&mut self, removal: &WindowRemoval) {
+    fn clear_ended_windows(&mut self, removal: &WindowRemoval) {
         for wid in &removal.ended_window_ids {
             self.locked_cache.clear_window(wid);
         }
+    }
+
+    fn apply_window_removal(&mut self, removal: &WindowRemoval) {
+        self.clear_ended_windows(removal);
         for pid in &removal.dismissed_prompt_ids {
             self.pending_dismissed_prompts.insert(pid.clone());
         }
@@ -337,10 +345,70 @@ impl BrokerCore {
         effects
     }
 
-    /// Handles a Relay crash/restart notification by re-synthesizing exact
-    /// grants for all still-live sessions.
+    /// Stores a window-copy payload only after verifying `window_id` is live
+    /// and matches `scope` (`home`, `vault_id`, `desktop_session_id`,
+    /// `environment_class`, `app_label`, `agent_qualifier`, `generation`).
+    pub fn window_copy_put(
+        &mut self,
+        scope: &LockedCacheCallerScope<'_>,
+        window_id: &str,
+        account: &str,
+        mdat_fingerprint: String,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> bool {
+        let expected_key = scope.to_window_key();
+        let (expiry, removal) = self.windows.verify_window_for_scope(
+            window_id,
+            &expected_key,
+            scope.generation,
+            now_ms,
+        );
+        self.apply_window_removal(&removal);
+        if expiry.is_none() {
+            return false;
+        }
+        let (stored, rem2) =
+            self.windows
+                .put_window_copy(window_id, account, mdat_fingerprint, payload, now_ms);
+        self.apply_window_removal(&rem2);
+        stored
+    }
+
+    /// Reads a window-copy payload only after verifying `window_id` is live,
+    /// matches `scope`, and matches `current_mdat_fingerprint`.
+    pub fn window_copy_get(
+        &mut self,
+        scope: &LockedCacheCallerScope<'_>,
+        window_id: &str,
+        account: &str,
+        current_mdat_fingerprint: &str,
+        now_ms: u64,
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        let expected_key = scope.to_window_key();
+        let (expiry, removal) = self.windows.verify_window_for_scope(
+            window_id,
+            &expected_key,
+            scope.generation,
+            now_ms,
+        );
+        self.apply_window_removal(&removal);
+        expiry?;
+        let (found, rem2) =
+            self.windows
+                .get_window_copy(window_id, account, current_mdat_fingerprint, now_ms);
+        self.apply_window_removal(&rem2);
+        found
+    }
+
+    /// Handles a Relay crash/restart notification by reaping expired state
+    /// (preserving pending dismissed prompts for `tick`) and re-synthesizing
+    /// exact grants for all still-live sessions.
     pub fn handle_relay_restarted(&mut self, now_ms: u64) -> Vec<RelayGrantRequest> {
-        let _ = self.tick(now_ms);
+        let removal = self.windows.reap_expired(now_ms);
+        self.apply_window_removal(&removal);
+        self.locked_cache.reap_expired(now_ms);
+        self.replay_cache.reap_expired(now_ms);
         self.sessions.synthesize_relay_regrants(now_ms)
     }
 
@@ -405,7 +473,7 @@ impl BrokerCore {
                 match vault_id.as_deref() {
                     Some(vid) => {
                         let removal = self.windows.end_vault(vid);
-                        self.apply_window_removal(&removal);
+                        self.clear_ended_windows(&removal);
                         effects.dismissed_prompt_ids = removal.dismissed_prompt_ids;
                         self.locked_cache.clear_vault(vid);
                         effects.relay_revokes =
@@ -510,7 +578,7 @@ impl BrokerCore {
                 let (summary, resolved, removal) =
                     self.windows
                         .pre_approve(key, generation, duration_secs, now_ms);
-                self.apply_window_removal(&removal);
+                self.clear_ended_windows(&removal);
                 effects.dismissed_prompt_ids = removal.dismissed_prompt_ids;
                 if let Some(r) = resolved {
                     effects.woke_waiter_ids = r.waiter_ids;
@@ -550,7 +618,7 @@ impl BrokerCore {
                 let removal = self
                     .windows
                     .invalidate_vault_generation(&vault_id, new_generation);
-                self.apply_window_removal(&removal);
+                self.clear_ended_windows(&removal);
                 effects.dismissed_prompt_ids = removal.dismissed_prompt_ids;
                 self.locked_cache.clear_vault(&vault_id);
                 self.replay_cache.clear_vault(&vault_id);

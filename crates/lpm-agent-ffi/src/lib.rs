@@ -123,14 +123,16 @@ where
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Non-null handle created by `lpm_agent_create` and not yet destroyed.
         let h = unsafe { &*handle };
-        // Recover from poison by resetting volatile in-memory state (preserving
-        // persistent held bindings, alerts, tombstones, and deadlines) so a
-        // half-mutated port/session map can never be used after a panic.
+        // Recover from poison by revoking/tombstoning live sessions for the
+        // next tick, clearing windows/locked cache, preserving update_draining
+        // & pending revokes/dismissals, and clearing the mutex poison flag so
+        // subsequent calls operate normally.
         let mut guard = match h.core.lock() {
             Ok(g) => g,
             Err(poisoned) => {
                 let mut g = poisoned.into_inner();
                 g.reset_volatile_state_after_panic();
+                h.core.clear_poison();
                 g
             }
         };
@@ -1245,6 +1247,17 @@ pub unsafe extern "C" fn lpm_agent_locked_cache_get(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WindowCopyPutInput {
+    home: HomeScope,
+    vault_id: String,
+    #[serde(default)]
+    desktop_session_id: String,
+    environment_class: EnvironmentClass,
+    #[serde(default)]
+    app_label: String,
+    #[serde(default)]
+    agent_qualifier: Option<String>,
+    #[serde(default)]
+    generation: u64,
     window_id: String,
     account: String,
     mdat_fingerprint: String,
@@ -1271,19 +1284,29 @@ pub unsafe extern "C" fn lpm_agent_window_copy_put(
         let Ok(input) = serde_json::from_slice::<WindowCopyPutInput>(decoded.json) else {
             return failure(STATUS_INVALID_INPUT, "invalid_json");
         };
+        if input.home.validate().is_err() {
+            return failure(STATUS_INVALID_INPUT, "invalid_home_scope");
+        }
         let Some(payload) = get_blob(&decoded.blobs, input.payload_blob) else {
             return failure(STATUS_INVALID_INPUT, "missing_blob");
         };
-        let (stored, removal) = core.windows.put_window_copy(
+        let scope = LockedCacheCallerScope {
+            home: &input.home,
+            vault_id: &input.vault_id,
+            desktop_session_id: &input.desktop_session_id,
+            environment_class: input.environment_class,
+            app_label: &input.app_label,
+            agent_qualifier: input.agent_qualifier.as_deref(),
+            generation: input.generation,
+        };
+        let stored = core.window_copy_put(
+            &scope,
             &input.window_id,
             &input.account,
             input.mdat_fingerprint,
-            Zeroizing::new(payload.to_vec()),
+            payload,
             now_ms,
         );
-        for wid in removal.ended_window_ids {
-            core.locked_cache.clear_window(&wid);
-        }
         ok_json(&serde_json::json!({
             "abiVersion": ABI_VERSION,
             "stored": stored,
@@ -1294,6 +1317,17 @@ pub unsafe extern "C" fn lpm_agent_window_copy_put(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WindowCopyGetInput {
+    home: HomeScope,
+    vault_id: String,
+    #[serde(default)]
+    desktop_session_id: String,
+    environment_class: EnvironmentClass,
+    #[serde(default)]
+    app_label: String,
+    #[serde(default)]
+    agent_qualifier: Option<String>,
+    #[serde(default)]
+    generation: u64,
     window_id: String,
     account: String,
     mdat_fingerprint: String,
@@ -1316,15 +1350,25 @@ pub unsafe extern "C" fn lpm_agent_window_copy_get(
         let Ok(input) = serde_json::from_slice::<WindowCopyGetInput>(raw) else {
             return failure(STATUS_INVALID_INPUT, "invalid_json");
         };
-        let (found, removal) = core.windows.get_window_copy(
+        if input.home.validate().is_err() {
+            return failure(STATUS_INVALID_INPUT, "invalid_home_scope");
+        }
+        let scope = LockedCacheCallerScope {
+            home: &input.home,
+            vault_id: &input.vault_id,
+            desktop_session_id: &input.desktop_session_id,
+            environment_class: input.environment_class,
+            app_label: &input.app_label,
+            agent_qualifier: input.agent_qualifier.as_deref(),
+            generation: input.generation,
+        };
+        let found = core.window_copy_get(
+            &scope,
             &input.window_id,
             &input.account,
             &input.mdat_fingerprint,
             now_ms,
         );
-        for wid in removal.ended_window_ids {
-            core.locked_cache.clear_window(&wid);
-        }
         let mut out = OutputFrame::new();
         let payload_blob = found.map(|bytes| out.push_zeroizing_bytes(bytes));
         match out.encode(&serde_json::json!({
@@ -1482,6 +1526,38 @@ mod tests {
         .unwrap();
         assert_eq!(cache_val["stored"], serde_json::json!(false));
         unsafe { lpm_agent_release(cache_res) };
+
+        // Poison the mutex while a session is live & update_draining is active:
+        // recovery MUST clear_poison, queue the live session's Relay revoke for
+        // tick, preserve update_draining, and allow normal subsequent calls.
+        let opened_sid = json_val["opened"]["sessionId"].as_str().unwrap().to_owned();
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let h = unsafe { &*handle };
+            let mut g = h.core.lock().unwrap();
+            g.sessions.begin_update_drain();
+            panic!("simulated internal panic");
+        }));
+        let tick_res = unsafe { lpm_agent_tick(handle, now_ms + 10_000) };
+        assert_eq!(tick_res.status, STATUS_OK);
+        let tick_val: serde_json::Value = serde_json::from_slice(unsafe {
+            slice::from_raw_parts(tick_res.data, tick_res.data_len)
+        })
+        .unwrap();
+        let revokes = tick_val["relayRevokes"].as_array().unwrap();
+        assert_eq!(revokes.len(), 1);
+        assert_eq!(revokes[0]["sessionId"].as_str(), Some(opened_sid.as_str()));
+        unsafe { lpm_agent_release(tick_res) };
+
+        // Mutex is no longer poisoned and update_draining was preserved.
+        let snap_res = unsafe { lpm_agent_state_snapshot(handle, now_ms + 11_000) };
+        assert_eq!(snap_res.status, STATUS_OK);
+        let snap_val: serde_json::Value = serde_json::from_slice(unsafe {
+            slice::from_raw_parts(snap_res.data, snap_res.data_len)
+        })
+        .unwrap();
+        assert_eq!(snap_val["updateDraining"], serde_json::json!(true));
+        assert!(unsafe { !(&*handle).core.is_poisoned() });
+        unsafe { lpm_agent_release(snap_res) };
 
         unsafe { lpm_agent_destroy(handle) };
     }

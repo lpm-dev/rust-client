@@ -132,6 +132,11 @@ pub struct PersistedEndedSession {
     pub reason: SessionEndReason,
     pub ended_at_ms: u64,
     pub hard_expires_at_ms: u64,
+    /// Non-secret PG binding IDs owned by the ended session so asynchronous
+    /// post-revoke end-check alerts arriving after an Agent restart can still
+    /// verify ownership and apply `hold_binding`.
+    #[serde(default)]
+    pub pg_binding_ids: Vec<String>,
 }
 
 /// Persisted non-secret hard deadline for an active session so repeated
@@ -557,6 +562,7 @@ impl SessionManager {
                     reason: info.reason,
                     ended_at_ms: info.ended_at_ms,
                     hard_expires_at_ms: info.hard_expires_at_ms,
+                    pg_binding_ids: info.pg_binding_ids.iter().cloned().collect(),
                 })
                 .collect(),
             active_session_deadlines,
@@ -621,7 +627,12 @@ impl SessionManager {
                     reason: ended.reason,
                     ended_at_ms: ended.ended_at_ms,
                     hard_expires_at_ms: ended.hard_expires_at_ms,
-                    pg_binding_ids: BTreeSet::new(),
+                    pg_binding_ids: ended
+                        .pg_binding_ids
+                        .into_iter()
+                        .map(|b| sanitize_text(&b, &[]))
+                        .filter(|b| !b.is_empty())
+                        .collect(),
                     scrub_secrets: Vec::new(),
                 },
             );
@@ -686,6 +697,33 @@ impl SessionManager {
         std::mem::take(&mut self.pending_relay_revokes)
             .into_values()
             .collect()
+    }
+
+    /// Recovers safely after a mutex poison by revoking and tombstoning every
+    /// previously live session, queuing their Relay revokes into
+    /// `pending_relay_revokes` (preserving any already queued revokes,
+    /// `update_draining`, held bindings, alerts, and tombstones), and moving
+    /// their ports into a 60-second hold so no new session immediately collides
+    /// with a port Relay is still tearing down.
+    pub fn recover_after_panic(&mut self) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let live_ids: Vec<SessionId> = self.sessions.keys().cloned().collect();
+        for sid in live_ids {
+            if let Some(session) = self.sessions.remove(&sid) {
+                self.ports.release_session(now_ms, &sid);
+                self.record_ended_session(&sid, session, SessionEndReason::Revoked, now_ms);
+                self.pending_relay_revokes.insert(
+                    sid.clone(),
+                    RelayRevokeRequest {
+                        session_id: sid,
+                        run_end_checks: true,
+                        cancel_queries: true,
+                    },
+                );
+            }
+        }
     }
 
     /// Opens a new Level-3 session (or resumes PostgreSQL bindings after an
@@ -1100,6 +1138,24 @@ impl SessionManager {
         self.known_session_deadlines
             .insert(session_id.clone(), hard_expires_at_ms);
         self.sessions.insert(session_id, live);
+
+        // Retire a resumed predecessor ID so it cannot be replayed repeatedly
+        // to mint multiple live sessions.
+        if is_pg_resume && let Some(prev_id) = &request.resume_session_id {
+            self.known_session_deadlines.remove(prev_id);
+            self.ended_sessions.insert(
+                prev_id.clone(),
+                EndedSessionInfo {
+                    home_digest: request.home.home_digest.clone(),
+                    vault_id: request.vault_id.clone(),
+                    reason: SessionEndReason::Closed,
+                    ended_at_ms: now_ms,
+                    hard_expires_at_ms,
+                    pg_binding_ids: BTreeSet::new(),
+                    scrub_secrets: Vec::new(),
+                },
+            );
+        }
 
         Ok(PreparedSessionOpen {
             opened,
@@ -1600,13 +1656,20 @@ impl SessionManager {
                         }
                         if ended.scrub_secrets.is_empty() {
                             // Past the 120 s scrubber retention window: still
-                            // honor `hold_binding`, but never persist arbitrary
-                            // unscrubbed Relay summary text.
+                            // honor `hold_binding`, allowlist `kind`, and never
+                            // persist arbitrary unscrubbed Relay summary text.
+                            let safe_kind = match kind.as_str() {
+                                "pg_own_password_rejected"
+                                | "pg_session_diff_alert"
+                                | "pg_database_removed"
+                                | "pg_end_check_unverified" => kind,
+                                _ => "pg_end_check_alert".to_owned(),
+                            };
                             (
                                 ended.home_digest.clone(),
                                 ended.vault_id.clone(),
                                 sanitize_text(&binding_id, &[]),
-                                sanitize_text(&kind, &[]),
+                                safe_kind,
                                 POST_SCRUB_WINDOW_ALERT_SUMMARY.to_owned(),
                             )
                         } else {
@@ -2331,13 +2394,14 @@ mod tests {
         mgr.revoke_sessions_for_vault(None, now_ms + 1_000);
 
         // Late alert arriving AFTER the 120 s scrub window still records under
-        // the real home_digest, holds the binding, and replaces unscrubbable text.
+        // the real home_digest, holds the binding, allowlists kind, and
+        // replaces unscrubbable summary text.
         assert!(mgr.record_relay_event(
             RelayEvent::PgEndCheckAlert {
                 timestamp_ms: now_ms + 1_000 + ENDED_SESSION_SCRUB_WINDOW_MS + 5_000,
                 session_id: sid.clone(),
                 binding_id: "pg-main".to_owned(),
-                kind: "pg_own_password_rejected".to_owned(),
+                kind: "untrusted-secret-pg-real-upstream-secret-9999".to_owned(),
                 summary: "late secret pg-real-upstream-secret-9999".to_owned(),
                 hold_binding: true,
             },
@@ -2353,9 +2417,48 @@ mod tests {
             },
         );
         assert_eq!(home_logs.len(), 1);
+        assert_eq!(home_logs[0].outcome, "pg_end_check_alert");
         let alert = mgr.list_alerts().pop().unwrap();
         assert!(alert.holds_binding);
         assert!(!alert.summary.contains("pg-real-upstream-secret"));
+        assert!(!alert.kind.contains("pg-real-upstream-secret"));
+        assert_eq!(alert.kind, "pg_end_check_alert");
         assert_eq!(alert.summary, POST_SCRUB_WINDOW_ALERT_SUMMARY);
+
+        // Persisted tombstones retain `pg_binding_ids` across Agent restart so
+        // post-revoke holding alerts arriving after restart still hold the binding.
+        let mut mgr2 = SessionManager::new();
+        let prep2 = mgr2
+            .open_session(
+                &sample_open_req(),
+                &sample_meta(),
+                &[sample_pg()],
+                &[],
+                None,
+                now_ms,
+            )
+            .unwrap();
+        let sid2 = prep2.opened.session_id;
+        mgr2.revoke_sessions_for_vault(None, now_ms + 1_000);
+        let exported = mgr2.export_persistent_state();
+        let mut restarted = SessionManager::new();
+        restarted.import_persistent_state(exported);
+        assert!(restarted.record_relay_event(
+            RelayEvent::PgEndCheckAlert {
+                timestamp_ms: now_ms + 5_000,
+                session_id: sid2,
+                binding_id: "pg-main".to_owned(),
+                kind: "pg_own_password_rejected".to_owned(),
+                summary: "password rejected after restart".to_owned(),
+                hold_binding: true,
+            },
+            now_ms + 5_000,
+        ));
+        assert!(
+            restarted
+                .held_bindings_snapshot()
+                .get("0123456789abcdef0123456789abcdef")
+                .is_some_and(|b| b.contains(&"pg-main".to_owned()))
+        );
     }
 }
