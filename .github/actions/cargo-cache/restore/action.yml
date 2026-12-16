@@ -51,9 +51,23 @@ runs:
         if [ "$SAVES" != true ]; then
           restore_keys+=$'\n'"$family"
         fi
-        paths=$'~/.cargo/registry\n~/.cargo/git'
-        if [ "$TARGET" = true ]; then paths+=$'\ntarget'; fi
+        registry_family="cargo-$RUNNER_OS-$RUNNER_ARCH-registry-registry-"
+        registry_week="$registry_family$(date -u +%G-W%V)-"
+        registry_restore_keys="$registry_week"
+        if [ "$SAVES" != true ]; then
+          registry_restore_keys+=$'\n'"$registry_family"
+        fi
+        registry_paths=$'~/.cargo/registry/index\n~/.cargo/registry/cache\n~/.cargo/git/db'
+        paths="$registry_paths"
+        if [ "$TARGET" = true ]; then paths=target; fi
         {
+          echo "registry-key=$registry_week$SOURCES"
+          echo "registry-restore-keys<<LPM_REGISTRY_KEYS"
+          echo "$registry_restore_keys"
+          echo "LPM_REGISTRY_KEYS"
+          echo "registry-paths<<LPM_REGISTRY_PATHS"
+          echo "$registry_paths"
+          echo "LPM_REGISTRY_PATHS"
           echo "target=$TARGET"
           echo "key=$week$SOURCES"
           echo "restore-keys<<LPM_CARGO_CACHE_KEYS"
@@ -69,6 +83,30 @@ runs:
           echo "LPM_CARGO_CACHE_PATHS<<LPM_CARGO_CACHE_PATHS"
           echo "$paths"
           echo "LPM_CARGO_CACHE_PATHS"
+        } >> "$GITHUB_ENV"
+
+    - name: Restore shared registry
+      if: steps.key.outputs.target == 'true'
+      id: registry
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.key.outputs.registry-paths }}
+        key: ${{ steps.key.outputs.registry-key }}
+        restore-keys: ${{ steps.key.outputs.registry-restore-keys }}
+
+    # Both macOS jobs in CI cache targets. Neither would otherwise fill the registry.
+    - name: Let macOS checks refill the registry
+      if: inputs.name == 'macos-build-checks' && steps.registry.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        KEY: ${{ steps.key.outputs.registry-key }}
+        PATHS: ${{ steps.key.outputs.registry-paths }}
+      run: |
+        {
+          echo "LPM_CARGO_REGISTRY_KEY=$KEY"
+          echo "LPM_CARGO_REGISTRY_PATHS<<LPM_REGISTRY_PATHS"
+          echo "$PATHS"
+          echo "LPM_REGISTRY_PATHS"
         } >> "$GITHUB_ENV"
 
     - name: Restore
