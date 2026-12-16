@@ -2,8 +2,7 @@
 # Two-pass Profile-Guided Optimization (PGO) build for `lpm-rs`, with optional
 # macOS temporal `-order_file` (default on macOS) and Linux LLVM BOLT (`ENABLE_BOLT=1`).
 #
-#   1. Instrumented build (`-Cprofile-generate` + `-Clto=thin` in RUSTFLAGS so
-#      Cargo's `-C metadata` crate hashes stay identical to Pass 2).
+#   1. Instrumented build with thin LTO on the CLI executable.
 #   2. Offline hermetic training via `scripts/release/pgo-train.mjs` (startup, cold,
 #      fresh-warm, ci-warm, ci-cold, up-to-date, workspace monorepo + catalogs, run).
 #   3. Merge `.profraw` -> `.profdata` using the active toolchain's `llvm-profdata`.
@@ -67,7 +66,7 @@ command -v node >/dev/null || {
 rm -rf "$PROFRAW_DIR" "$PROFDATA_DIR"
 mkdir -p "$PROFRAW_DIR" "$PROFDATA_DIR"
 
-CARGO_ARGS=(build --locked --release -p lpm-cli --bin lpm-rs)
+CARGO_ARGS=(--locked --release -p lpm-cli --bin lpm-rs)
 if [[ -n "$TARGET" ]]; then
 	CARGO_ARGS+=(--target "$TARGET")
 	BIN_REL="$TARGET/release/lpm-rs"
@@ -96,9 +95,9 @@ if [[ "$ENABLE_BOLT" == "1" && "$EFFECTIVE_TARGET" == *-unknown-linux-gnu ]]; th
 	USE_LINUX_BOLT=1
 fi
 
-# Override LTO via RUSTFLAGS rather than CARGO_PROFILE_RELEASE_* so Cargo does
-# not alter `-C metadata` crate hashes between Pass 1 and Pass 2.
-PASS1_RUSTFLAGS="${EXTRA_RUSTFLAGS:+$EXTRA_RUSTFLAGS }-Cprofile-generate=$PROFRAW_DIR -Clto=$PASS1_LTO"
+# A Cargo profile override changes crate hashes between passes. A global rustc
+# LTO flag breaks dependencies that emit both a Rust library and a cdylib.
+PASS1_RUSTFLAGS="${EXTRA_RUSTFLAGS:+$EXTRA_RUSTFLAGS }-Cprofile-generate=$PROFRAW_DIR"
 if [[ "$USE_MACOS_ORDER" -eq 1 ]]; then
 	PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -Cllvm-args=-pgo-temporal-instrumentation"
 fi
@@ -108,13 +107,13 @@ if [[ "$EFFECTIVE_TARGET" == aarch64-*linux* ]]; then
 	PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -C link-arg=-Wl,--stub-group-size=67108864"
 fi
 
-echo "▶ pass 1: instrumented build (lto=$PASS1_LTO via RUSTFLAGS)"
+echo "▶ pass 1: instrumented build (lto=$PASS1_LTO on the CLI)"
 # Direct proc-macro and build.rs profile writes away from $PROFRAW_DIR so
 # build-time helpers neither pollute the training profile nor collide.
 CARGO_TARGET_DIR="$PASS1_TARGET_DIR" \
 	LLVM_PROFILE_FILE="$BUILD_PROFRAW_DIR/build-%p-%m.profraw" \
 	RUSTFLAGS="$PASS1_RUSTFLAGS" \
-	cargo "${CARGO_ARGS[@]}"
+	cargo rustc "${CARGO_ARGS[@]}" -- -Clto="$PASS1_LTO"
 rm -rf "$BUILD_PROFRAW_DIR"
 
 INSTRUMENTED_BIN="$PASS1_TARGET_DIR/$BIN_REL"
@@ -160,7 +159,7 @@ if [[ "$USE_LINUX_BOLT" -eq 1 ]]; then
 	# so Cargo's -C metadata hashes still match Pass 1.
 	PASS2_RUSTFLAGS="$PASS2_RUSTFLAGS -Cstrip=none -C link-arg=-Wl,--emit-relocs"
 fi
-env ${PASS2_ENV[@]+"${PASS2_ENV[@]}"} RUSTFLAGS="$PASS2_RUSTFLAGS" cargo "${CARGO_ARGS[@]}"
+env ${PASS2_ENV[@]+"${PASS2_ENV[@]}"} RUSTFLAGS="$PASS2_RUSTFLAGS" cargo build "${CARGO_ARGS[@]}"
 
 FINAL_BIN="$PASS2_TARGET_DIR/$BIN_REL"
 if [[ ! -x "$FINAL_BIN" && -x "${FINAL_BIN}.exe" ]]; then

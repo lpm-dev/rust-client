@@ -628,9 +628,9 @@ jobs:
           LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
           test -x "$LLVM_PROFDATA"
 
-          # Keep [profile.release] unchanged and override LTO in RUSTFLAGS so
-          # Cargo preserves identical `-C metadata` crate hashes across passes.
-          PASS1_RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw -Clto=thin"
+          # Keep Cargo's profile hashes stable. A global LTO flag also reaches
+          # dependencies that emit both a Rust library and a cdylib, which rustc rejects.
+          PASS1_RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw"
           if [[ "$MATRIX_TARGET" == *-apple-darwin ]]; then
             PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -Cllvm-args=-pgo-temporal-instrumentation"
           fi
@@ -638,7 +638,7 @@ jobs:
           CARGO_TARGET_DIR="$PGO_DIR/pass1-target" \
             LLVM_PROFILE_FILE="$PGO_DIR/build-profraw/build-%p-%m.profraw" \
             RUSTFLAGS="$PASS1_RUSTFLAGS" \
-            cargo build --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs
+            cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -Clto=thin
 
           node scripts/release/pgo-train.mjs \
             --lpm-bin "$PGO_DIR/pass1-target/${MATRIX_TARGET}/release/lpm-rs" \
@@ -697,7 +697,7 @@ jobs:
           test -x "$LLVM_PROFDATA"
 
           ORIG_RUSTFLAGS="$RUSTFLAGS"
-          PASS1_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-generate=/pgo/profraw -Clto=thin"
+          PASS1_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-generate=/pgo/profraw"
           if [[ "$MATRIX_TARGET" == aarch64-* ]]; then
             # Instrumented pass-1 .text can exceed AArch64's 128 MiB BL range under GNU ld.bfd.
             PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -C link-arg=-Wl,--stub-group-size=67108864"
@@ -723,13 +723,14 @@ jobs:
             "${MATRIX_BUILD_IMAGE}" \
             bash -ceu '
               export PATH="/cargo/bin:$PATH"
-              cargo "+${RUST_TOOLCHAIN}" build \
+              cargo "+${RUST_TOOLCHAIN}" rustc \
                 --locked \
                 --release \
                 --target "${MATRIX_TARGET}" \
                 -p lpm-cli \
                 --bin lpm-rs \
-                --features portable-linux
+                --features portable-linux \
+                -- -Clto=thin
             '
 
           docker run --rm --network none \
@@ -807,8 +808,8 @@ jobs:
 
           CARGO_TARGET_DIR="$PGO_DIR/pass1-target" \
             LLVM_PROFILE_FILE="$PGO_DIR/build-profraw/build-%p-%m.profraw" \
-            RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw -Clto=thin" \
-            cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -C link-arg=-static
+            RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw" \
+            cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -Clto=thin -C link-arg=-static
 
           docker run --rm --network none \
             --user "$(id -u):$(id -g)" \
@@ -1486,8 +1487,8 @@ jobs:
             try {
               $env:CARGO_TARGET_DIR = $pass1TargetDir
               $env:LLVM_PROFILE_FILE = Join-Path $buildProfrawDir 'build-%p-%m.profraw'
-              $env:RUSTFLAGS = "$origRustflags -Cprofile-generate=$profrawDir -Clto=thin"
-              cargo build --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs
+              $env:RUSTFLAGS = "$origRustflags -Cprofile-generate=$profrawDir"
+              cargo rustc --locked --release --target "$env:MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -Clto=thin
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             } finally {
               Remove-Item Env:CARGO_TARGET_DIR, Env:LLVM_PROFILE_FILE -ErrorAction SilentlyContinue
