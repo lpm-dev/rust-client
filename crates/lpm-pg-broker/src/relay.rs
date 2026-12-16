@@ -1964,7 +1964,7 @@ async fn finish_local_startup(
     // Free all startup allocations before entering the relay loop.
     drop(filtered);
     drop(upstream_key_data);
-    drop(cancel_target);
+    let _ = cancel_target;
     drop(ready_for_query_body);
 
     // Close the race window between `register_cancel` and `revoke()`: if the
