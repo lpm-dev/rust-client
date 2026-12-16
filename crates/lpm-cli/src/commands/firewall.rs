@@ -341,8 +341,18 @@ fn check_previews(
             )));
         }
         if class == Some(BlockClass::Malware) && !allow_malware {
+            let blocked_as = match preview {
+                Some(Preview::Blocked(decision)) => decision
+                    .policy
+                    .as_ref()
+                    .and_then(|policy| {
+                        crate::npm_firewall_config::policy_block_description(&policy.group)
+                    })
+                    .unwrap_or_else(|| "malware".to_string()),
+                _ => "malware".to_string(),
+            };
             return Err(LpmError::SecurityFloor(format!(
-                "LPM Firewall blocks {coordinate} as malware; a rule covers that only when added with `--allow-malware`"
+                "LPM Firewall blocks {coordinate} as {blocked_as}; a rule covers that only when added with `--allow-malware`"
             )));
         }
         if allow_malware && class != Some(BlockClass::Malware) {
@@ -1382,6 +1392,25 @@ mod tests {
             check_previews(&refs(&specs(&["foldrun@32.8.2"])), &previews, false).unwrap_err();
 
         assert!(error.to_string().contains("--allow-malware"), "{error}");
+        assert!(check_previews(&refs(&specs(&["foldrun@32.8.2"])), &previews, true).is_ok());
+    }
+
+    #[test]
+    fn previews_name_a_policy_block_without_calling_it_malware() {
+        let previews = HashMap::from([(
+            "foldrun@32.8.2".to_string(),
+            blocked("lpm_policy_unreviewed_code", "malicious"),
+        )]);
+
+        let error =
+            check_previews(&refs(&specs(&["foldrun@32.8.2"])), &previews, false).unwrap_err();
+
+        assert!(
+            error.to_string().contains(
+                "LPM Firewall blocks foldrun@32.8.2 as a policy block (Policy · Unreviewed code); a rule covers that only when added with `--allow-malware`"
+            ),
+            "{error}"
+        );
         assert!(check_previews(&refs(&specs(&["foldrun@32.8.2"])), &previews, true).is_ok());
     }
 

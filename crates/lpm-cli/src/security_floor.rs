@@ -491,16 +491,65 @@ pub fn reject_firewall_policy_save(
     global: &GlobalConfig,
     requested: &lpm_registry::client::NpmFirewallPolicyProfile,
 ) -> Result<(), LpmError> {
-    crate::security_approval::reject_firewall_policies_a_managed_policy_holds(requested)?;
+    let enforce = crate::npm_firewall_config::NpmFirewallMode::Enforce;
+    crate::security_approval::reject_firewall_policies_a_managed_policy_holds(requested, enforce)?;
     reject_looser_firewall_policy_write(global, requested)
 }
 
+/// Refuses the profiles `lpm config set` or `lpm config delete` leaves once it
+/// writes or removes a `[firewall.npm.policies]` key, as
+/// [`reject_firewall_policy_save`] refuses an editor save, but at the mode
+/// installs run now, which the key leaves alone. `requested` is the profile
+/// installs run and `local_requested` the same table over the local posture,
+/// which is what gets signed: each is measured against what it replaces, so
+/// a managed action in `requested` never counts against the local posture.
+pub fn reject_firewall_policy_set(
+    global: &GlobalConfig,
+    requested: &lpm_registry::client::NpmFirewallPolicyProfile,
+    local_requested: &lpm_registry::client::NpmFirewallPolicyProfile,
+) -> Result<(), LpmError> {
+    let effective = crate::security_approval::load_effective_authorized_posture()?;
+    let installs_mode = installs_firewall_mode(global, &effective)?;
+    crate::security_approval::reject_firewall_policies_a_managed_policy_holds(
+        requested,
+        installs_mode,
+    )?;
+    if !force_security_floor_enabled(global) {
+        return Ok(());
+    }
+    let enforced = crate::npm_firewall_config::enforced_policy_profile(global, &effective)?;
+    reject_policy_below_floors(
+        installs_mode,
+        requested,
+        &[PolicyFloor {
+            mode: installs_mode,
+            profile: &enforced,
+            source: PolicyFloorSource::Enforced,
+        }],
+        |_| true,
+    )?;
+    let local = crate::security_approval::load_authorized_posture()?;
+    let local_mode = local.firewall_mode();
+    reject_policy_below_floors(
+        local_mode,
+        local_requested,
+        &[PolicyFloor {
+            mode: local_mode,
+            profile: &local.firewall_policy_profile(),
+            source: PolicyFloorSource::ApprovedPosture,
+        }],
+        |_| true,
+    )
+}
+
 /// Refuses a `[firewall.npm.policies]` profile the firewall editor saves, and
-/// signs into the approved posture, when it handles any policy group more
+/// signs into the approved posture, when it handles any policy key more
 /// leniently than installs enforce now, or than the local posture it rewrites,
-/// while `force-security-floor = true` is active. Every group counts, a group
-/// left loose by hand included, since the save signs them all; the local
-/// posture counts because it binds again once a managed policy goes away.
+/// while `force-security-floor = true` is active. Every key counts, a key left
+/// loose by hand included, since the save signs them all; the local posture
+/// counts because it binds again once a managed policy goes away. An editor
+/// save also sets `enforce`, so its profile takes effect at once and is
+/// measured at `enforce` against what installs do now, at the mode they run.
 pub fn reject_looser_firewall_policy_write(
     global: &GlobalConfig,
     requested: &lpm_registry::client::NpmFirewallPolicyProfile,
@@ -510,8 +559,6 @@ pub fn reject_looser_firewall_policy_write(
     }
     let effective = crate::security_approval::load_effective_authorized_posture()?;
     let enforced = crate::npm_firewall_config::enforced_policy_profile(global, &effective)?;
-    // An editor save also sets `enforce`, so its profile takes effect at once
-    // and is measured against what installs do now, at the mode they run.
     let installs_mode = installs_firewall_mode(global, &effective)?;
     let local = crate::security_approval::load_authorized_posture()?;
     let local_profile = local.firewall_policy_profile();
@@ -530,6 +577,7 @@ pub fn reject_looser_firewall_policy_write(
                 source: PolicyFloorSource::ApprovedPosture,
             },
         ],
+        |_| true,
     )
 }
 
@@ -552,26 +600,15 @@ pub fn reject_looser_firewall_policy_delete(
     );
     let floor = crate::npm_firewall_config::enforced_policy_profile(global, &effective)?;
     let installs_mode = installs_firewall_mode(global, &effective)?;
-    let mut changed = floor;
-    for key in crate::npm_firewall_config::POLICY_KEYS {
-        let after_action = crate::npm_firewall_config::policy_action(after, key);
-        if after_action != crate::npm_firewall_config::policy_action(&current, key)
-            && let (Some(slot), Some(action)) = (
-                crate::npm_firewall_config::policy_action_mut(&mut changed, key),
-                after_action,
-            )
-        {
-            *slot = action;
-        }
-    }
     reject_policy_below_floors(
         installs_mode,
-        &changed,
+        after,
         &[PolicyFloor {
             mode: installs_mode,
             profile: &floor,
             source: PolicyFloorSource::Enforced,
         }],
+        |key| after.effective_action(key) != current.effective_action(key),
     )
 }
 
@@ -615,33 +652,34 @@ struct PolicyFloor<'a> {
     source: PolicyFloorSource,
 }
 
-/// Refuses `requested`, run at `requested_mode`, when it handles a group more
-/// leniently than any of `floors`. A floor is a signed or enforced action
-/// rather than a `config.toml` value, so the advice is the weakest action that
-/// passes every floor, named with the floor that needs it, or to lift the
-/// forced floor.
+/// Refuses `requested`, run at `requested_mode`, when it handles a key that
+/// `considered` admits more leniently than any of `floors`, by the action each
+/// applies once unset keys follow their parents. A floor is a signed or
+/// enforced action rather than a `config.toml` value, so the advice is the
+/// weakest action that passes every floor, named with the floor that needs
+/// it, or to lift the forced floor.
 fn reject_policy_below_floors(
     requested_mode: crate::npm_firewall_config::NpmFirewallMode,
     requested: &lpm_registry::client::NpmFirewallPolicyProfile,
     floors: &[PolicyFloor<'_>],
+    considered: impl Fn(lpm_registry::client::NpmFirewallPolicyKey) -> bool,
 ) -> Result<(), LpmError> {
     use crate::npm_firewall_config::{
-        action_strictness, loosest_action_meeting, policy_action, policy_action_loosens,
+        action_strictness, loosest_action_meeting, policy_action_loosens,
     };
     use lpm_registry::client::NpmFirewallPolicyAction;
     for key in crate::npm_firewall_config::POLICY_KEYS {
-        let Some(requested_action) = policy_action(requested, key) else {
+        if !considered(key) {
             continue;
-        };
+        }
+        let requested_action = requested.effective_action(key);
         let mut binding: Option<(
             &PolicyFloor<'_>,
             NpmFirewallPolicyAction,
             NpmFirewallPolicyAction,
         )> = None;
         for floor in floors {
-            let Some(floor_action) = policy_action(floor.profile, key) else {
-                continue;
-            };
+            let floor_action = floor.profile.effective_action(key);
             let passing = loosest_action_meeting(requested_mode, floor.mode, floor_action);
             if binding.is_none_or(|(_, _, strictest)| {
                 action_strictness(passing) > action_strictness(strictest)
@@ -660,7 +698,7 @@ fn reject_policy_below_floors(
              `force-security-floor = true` is active. Keep it at `{}` or stricter, or remove \
              `force-security-floor` first.",
             crate::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
-            key,
+            key.as_str(),
             requested_action.as_str(),
             floor_action.as_str(),
             floor.source.describe(),
@@ -859,6 +897,7 @@ mod tests {
                 profile: &malware_floor(lpm_registry::client::NpmFirewallPolicyAction::Block),
                 source: PolicyFloorSource::Enforced,
             }],
+            |_| true,
         )
         .unwrap_err();
 
@@ -884,6 +923,7 @@ mod tests {
                 profile: &malware_floor(lpm_registry::client::NpmFirewallPolicyAction::Block),
                 source: PolicyFloorSource::ApprovedPosture,
             }],
+            |_| true,
         )
         .unwrap_err();
 
@@ -908,6 +948,7 @@ mod tests {
                     profile: &malware_floor(lpm_registry::client::NpmFirewallPolicyAction::Warn),
                     source: PolicyFloorSource::Enforced,
                 }],
+                |_| true,
             )
             .is_ok()
         );

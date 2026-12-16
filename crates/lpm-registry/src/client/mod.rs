@@ -31,6 +31,7 @@ mod config;
 mod error_body;
 pub use self::error_body::{registry_error_message, registry_text_without_secrets};
 mod firewall;
+mod firewall_policy;
 mod history_cache;
 mod http;
 mod install_accounting;
@@ -62,7 +63,10 @@ pub use self::firewall::{
     NpmFirewallCacheDirective, NpmFirewallClientTiming, NpmFirewallDecision,
     NpmFirewallDecisionAuthority, NpmFirewallDecisionDisplay, NpmFirewallDecisionPolicy,
     NpmFirewallDiagnostics, NpmFirewallFlaggedPackageIndexDiagnostics, NpmFirewallLookupDuration,
-    NpmFirewallMatchSources, NpmFirewallPolicyAction, NpmFirewallPolicyProfile, NpmFirewallSummary,
+    NpmFirewallMatchSources, NpmFirewallSummary,
+};
+pub use self::firewall_policy::{
+    NpmFirewallPolicyAction, NpmFirewallPolicyKey, NpmFirewallPolicyProfile,
 };
 pub use self::install_accounting::{
     InstallCheckError, MANAGED_INSTALL_ACCOUNTING_HEADER, MANAGED_INSTALL_ACCOUNTING_VERSION,

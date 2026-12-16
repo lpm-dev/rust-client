@@ -226,3 +226,134 @@ async fn telemetry_follows_suspicious_down_to_an_approved_looser_telemetry_actio
     )
     .await;
 }
+
+/// The `policies` object the install sent with its verdict request.
+async fn policies_sent_by_install(
+    name: &str,
+    approved: &[(&str, &str)],
+    config: &[(&str, &str)],
+) -> serde_json::Map<String, serde_json::Value> {
+    let mock = registry_with_package(name).await;
+    Mock::given(method("POST"))
+        .and(path(VERDICTS_PATH))
+        .respond_with(allow_response(name))
+        .expect(1)
+        .mount(mock.server())
+        .await;
+    let project = TempProject::empty(r#"{"name":"consumer","version":"1.0.0"}"#);
+    write_signed_firewall_posture(&project, "enforce", approved);
+    write_npm_firewall_global_config_with_policies(&project, "enforce", config);
+
+    let output = install(&project, &mock, name);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let requests = mock.server().received_requests().await.unwrap();
+    let verdicts = requests
+        .iter()
+        .find(|request| request.url.path() == VERDICTS_PATH)
+        .expect("the install asks for verdicts");
+    let body: serde_json::Value = serde_json::from_slice(&verdicts.body).unwrap();
+    body["policyProfile"]["policies"]
+        .as_object()
+        .cloned()
+        .expect("the request carries the policy profile")
+}
+
+fn category_keys(policies: &serde_json::Map<String, serde_json::Value>) -> Vec<&str> {
+    policies
+        .keys()
+        .map(String::as_str)
+        .filter(|key| key.starts_with("lpmPolicy") || key.starts_with("lpmAiMalware"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_profile_that_sets_no_category_sends_none_so_its_malware_action_decides_them() {
+    let policies = policies_sent_by_install(
+        "upgraded-profile",
+        &[("lpm_ai_confirmed_malware", "allow")],
+        &[("lpm_ai_confirmed_malware", "allow")],
+    )
+    .await;
+
+    assert_eq!(policies["lpmAiConfirmedMalware"], "allow");
+    assert!(category_keys(&policies).is_empty(), "{policies:?}");
+}
+
+#[tokio::test]
+async fn install_sends_only_the_categories_the_config_sets() {
+    let categories = [
+        ("lpm_policy_blocks", "warn"),
+        ("lpm_policy_review_rule", "block"),
+        ("lpm_ai_malware_typosquat", "warn"),
+    ];
+
+    let policies = policies_sent_by_install("categorized-profile", &categories, &categories).await;
+
+    let mut sent = category_keys(&policies);
+    sent.sort_unstable();
+    assert_eq!(
+        sent,
+        [
+            "lpmAiMalwareTyposquat",
+            "lpmPolicyBlocks",
+            "lpmPolicyReviewRule"
+        ]
+    );
+    assert_eq!(policies["lpmPolicyBlocks"], "warn");
+    assert_eq!(policies["lpmPolicyReviewRule"], "block");
+    assert_eq!(policies["lpmAiMalwareTyposquat"], "warn");
+}
+
+#[tokio::test]
+async fn install_keeps_an_approved_category_a_table_naming_only_its_parent_leaves_out() {
+    let policies = policies_sent_by_install(
+        "pinned-category",
+        &[
+            ("lpm_ai_confirmed_malware", "allow"),
+            ("lpm_ai_malware_typosquat", "block"),
+        ],
+        &[("lpm_ai_confirmed_malware", "allow")],
+    )
+    .await;
+
+    assert_eq!(policies["lpmAiConfirmedMalware"], "allow");
+    assert_eq!(policies["lpmAiMalwareTyposquat"], "block");
+    assert_eq!(category_keys(&policies), ["lpmAiMalwareTyposquat"]);
+}
+
+#[tokio::test]
+async fn install_refuses_a_category_looser_than_the_approved_policy() {
+    let mock = registry_with_package("loose-category").await;
+    Mock::given(method("POST"))
+        .and(path(VERDICTS_PATH))
+        .respond_with(allow_response("loose-category"))
+        .expect(0)
+        .mount(mock.server())
+        .await;
+    let project = TempProject::empty(r#"{"name":"consumer","version":"1.0.0"}"#);
+    write_signed_firewall_posture(&project, "enforce", &[]);
+    write_npm_firewall_global_config_with_policies(
+        &project,
+        "enforce",
+        &[("lpm_policy_sends_user_data", "allow")],
+    );
+
+    let output = install(&project, &mock, "loose-category");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{stdout}");
+    let envelope: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(envelope["error_code"], "security_approval_required");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("lpm_policy_sends_user_data = allow (approved: block)"),
+        "{envelope}"
+    );
+}

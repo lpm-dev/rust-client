@@ -1,6 +1,8 @@
 use crate::commands::config::GlobalConfig;
 use lpm_common::LpmError;
-use lpm_registry::client::{NpmFirewallPolicyAction, NpmFirewallPolicyProfile};
+use lpm_registry::client::{
+    NpmFirewallPolicyAction, NpmFirewallPolicyKey, NpmFirewallPolicyProfile,
+};
 use std::path::Path;
 
 pub(crate) const FIREWALL_CONFIG_SECTION: &str = "firewall";
@@ -10,14 +12,24 @@ pub(crate) const FIREWALL_NPM_CONFIG_SECTION: &str = "npm";
 pub(crate) const FIREWALL_NPM_POLICIES_CONFIG_SECTION: &str = "policies";
 pub(crate) const FIREWALL_NPM_POLICIES_CONFIG_PATH: &str = "[firewall.npm.policies]";
 
+#[cfg(test)]
 pub(crate) const TRUSTED_PUBLIC_MALICIOUS_ADVISORIES_POLICY_KEY: &str =
-    "trusted_public_malicious_advisories";
-pub(crate) const LPM_AI_CONFIRMED_MALWARE_POLICY_KEY: &str = "lpm_ai_confirmed_malware";
-pub(crate) const LPM_AI_DEPENDENCY_SCRIPT_POLICY_KEY: &str = "lpm_ai_dependency_script_policy";
-pub(crate) const LPM_AI_AGENT_CONTROL_SURFACE_POLICY_KEY: &str = "lpm_ai_agent_control_surface";
-pub(crate) const LPM_AI_TELEMETRY_POLICY_KEY: &str = "lpm_ai_telemetry";
-pub(crate) const LPM_AI_SUSPICIOUS_POLICY_KEY: &str = "lpm_ai_suspicious";
-pub(crate) const CRITICAL_VULNERABILITY_POLICY_KEY: &str = "critical_vulnerability";
+    NpmFirewallPolicyKey::TrustedPublicMaliciousAdvisories.as_str();
+#[cfg(test)]
+pub(crate) const LPM_AI_CONFIRMED_MALWARE_POLICY_KEY: &str =
+    NpmFirewallPolicyKey::LpmAiConfirmedMalware.as_str();
+#[cfg(test)]
+pub(crate) const LPM_AI_DEPENDENCY_SCRIPT_POLICY_KEY: &str =
+    NpmFirewallPolicyKey::LpmAiDependencyScriptPolicy.as_str();
+#[cfg(test)]
+pub(crate) const LPM_AI_AGENT_CONTROL_SURFACE_POLICY_KEY: &str =
+    NpmFirewallPolicyKey::LpmAiAgentControlSurface.as_str();
+pub(crate) const LPM_AI_TELEMETRY_POLICY_KEY: &str = NpmFirewallPolicyKey::LpmAiTelemetry.as_str();
+pub(crate) const LPM_AI_SUSPICIOUS_POLICY_KEY: &str =
+    NpmFirewallPolicyKey::LpmAiSuspicious.as_str();
+#[cfg(test)]
+pub(crate) const CRITICAL_VULNERABILITY_POLICY_KEY: &str =
+    NpmFirewallPolicyKey::CriticalVulnerability.as_str();
 pub(crate) const LEGACY_STATIC_ONLY_SUSPICIOUS_POLICY_KEY: &str = "static_only_suspicious";
 
 const ENV_NPM_FIREWALL: &str = "LPM_NPM_FIREWALL";
@@ -354,12 +366,12 @@ fn parse_policy_table_over(
         } else {
             key.as_str()
         };
-        let Some(slot) = policy_action_mut(&mut profile, canonical_key) else {
+        let Some(policy_key) = NpmFirewallPolicyKey::parse(canonical_key) else {
             return Err(format!(
                 "unknown `{FIREWALL_NPM_POLICIES_CONFIG_PATH}` key `{key}`"
             ));
         };
-        *slot = action;
+        profile.set_action(policy_key, action);
     }
     if telemetry_policy_origin(Some(policies)) == TelemetryPolicyOrigin::InheritedFromAiSuspicious {
         // Leaving the telemetry key out never asks for less than the approved
@@ -378,55 +390,92 @@ fn parse_policy_table_over(
     Ok(profile)
 }
 
-/// Every policy group the profile decides, in the order LPM shows them.
-pub(crate) const POLICY_KEYS: [&str; 7] = [
-    TRUSTED_PUBLIC_MALICIOUS_ADVISORIES_POLICY_KEY,
-    LPM_AI_CONFIRMED_MALWARE_POLICY_KEY,
-    LPM_AI_DEPENDENCY_SCRIPT_POLICY_KEY,
-    LPM_AI_AGENT_CONTROL_SURFACE_POLICY_KEY,
-    LPM_AI_TELEMETRY_POLICY_KEY,
-    LPM_AI_SUSPICIOUS_POLICY_KEY,
-    CRITICAL_VULNERABILITY_POLICY_KEY,
-];
+/// Every key of the profile, each after the key it follows when unset.
+pub(crate) const POLICY_KEYS: [NpmFirewallPolicyKey; 25] = NpmFirewallPolicyKey::ALL;
 
-pub(crate) fn policy_action(
-    profile: &NpmFirewallPolicyProfile,
-    key: &str,
-) -> Option<NpmFirewallPolicyAction> {
-    Some(match key {
-        TRUSTED_PUBLIC_MALICIOUS_ADVISORIES_POLICY_KEY => {
-            profile.trusted_public_malicious_advisories
-        }
-        LPM_AI_CONFIRMED_MALWARE_POLICY_KEY => profile.lpm_ai_confirmed_malware,
-        LPM_AI_DEPENDENCY_SCRIPT_POLICY_KEY => profile.lpm_ai_dependency_script_policy,
-        LPM_AI_AGENT_CONTROL_SURFACE_POLICY_KEY => profile.lpm_ai_agent_control_surface,
-        LPM_AI_TELEMETRY_POLICY_KEY => profile.lpm_ai_telemetry,
-        LPM_AI_SUSPICIOUS_POLICY_KEY => profile.lpm_ai_suspicious,
-        CRITICAL_VULNERABILITY_POLICY_KEY => profile.critical_vulnerability,
-        _ => return None,
-    })
+/// Every key in the order `lpm config` shows them: each section's parent,
+/// then the keys that follow it.
+pub(crate) const POLICY_DISPLAY_ORDER: [NpmFirewallPolicyKey; 25] = {
+    use NpmFirewallPolicyKey as Key;
+    let malware = Key::AI_MALWARE_TYPES;
+    let policy = Key::POLICY_BLOCK_CATEGORIES;
+    [
+        Key::TrustedPublicMaliciousAdvisories,
+        Key::LpmAiConfirmedMalware,
+        malware[0],
+        malware[1],
+        malware[2],
+        malware[3],
+        malware[4],
+        malware[5],
+        malware[6],
+        malware[7],
+        malware[8],
+        malware[9],
+        malware[10],
+        malware[11],
+        Key::LpmPolicyBlocks,
+        policy[0],
+        policy[1],
+        policy[2],
+        policy[3],
+        policy[4],
+        Key::LpmAiDependencyScriptPolicy,
+        Key::LpmAiAgentControlSurface,
+        Key::LpmAiTelemetry,
+        Key::CriticalVulnerability,
+        Key::LpmAiSuspicious,
+    ]
+};
+
+/// A policy key's title in `lpm config` and in firewall messages. Policy-block
+/// categories and malware types carry firewall.lpm.dev's labels for them.
+pub(crate) fn policy_key_title(key: NpmFirewallPolicyKey) -> &'static str {
+    use NpmFirewallPolicyKey as Key;
+    match key {
+        Key::TrustedPublicMaliciousAdvisories => "Trusted public malicious advisories",
+        Key::LpmAiConfirmedMalware => "AI-confirmed malware",
+        Key::LpmAiMalwareRemoteCodeExecution => "Remote code execution",
+        Key::LpmAiMalwareRemotePayloadExecution => "Remote payload execution",
+        Key::LpmAiMalwareCredentialExfiltration => "Credential exfiltration",
+        Key::LpmAiMalwareDataExfiltration => "Data exfiltration",
+        Key::LpmAiMalwareInstallHookAbuse => "Install hook abuse",
+        Key::LpmAiMalwareProtestware => "Protestware",
+        Key::LpmAiMalwareCryptoMiner => "Crypto miner",
+        Key::LpmAiMalwareTyposquat => "Typosquat",
+        Key::LpmAiMalwarePersistence => "Persistence",
+        Key::LpmAiMalwareDestructiveAction => "Destructive action",
+        Key::LpmAiMalwareDependencyConfusion => "Dependency confusion",
+        Key::LpmAiMalwareOther => "Other malware",
+        Key::LpmPolicyBlocks => "Policy blocks",
+        Key::LpmPolicyCredentialToPublisher => "Policy · Credential sent to publisher",
+        Key::LpmPolicyUnreviewedCode => "Policy · Unreviewed code",
+        Key::LpmPolicyActsForPublisher => "Policy · Acts for publisher",
+        Key::LpmPolicySendsUserData => "Policy · Sends user data",
+        Key::LpmPolicyReviewRule => "Policy · Review rule",
+        Key::LpmAiDependencyScriptPolicy => "LPM Firewall dependency script approval policy",
+        Key::LpmAiAgentControlSurface => "LPM Firewall AI-agent control-surface policy",
+        Key::LpmAiTelemetry => "Telemetry",
+        Key::CriticalVulnerability => "Critical vulnerabilities",
+        Key::LpmAiSuspicious => "LPM Firewall AI-suspicious findings",
+    }
 }
 
-pub(crate) fn policy_action_mut<'a>(
-    profile: &'a mut NpmFirewallPolicyProfile,
-    key: &str,
-) -> Option<&'a mut NpmFirewallPolicyAction> {
-    Some(match key {
-        TRUSTED_PUBLIC_MALICIOUS_ADVISORIES_POLICY_KEY => {
-            &mut profile.trusted_public_malicious_advisories
-        }
-        LPM_AI_CONFIRMED_MALWARE_POLICY_KEY => &mut profile.lpm_ai_confirmed_malware,
-        LPM_AI_DEPENDENCY_SCRIPT_POLICY_KEY => &mut profile.lpm_ai_dependency_script_policy,
-        LPM_AI_AGENT_CONTROL_SURFACE_POLICY_KEY => &mut profile.lpm_ai_agent_control_surface,
-        LPM_AI_TELEMETRY_POLICY_KEY => &mut profile.lpm_ai_telemetry,
-        LPM_AI_SUSPICIOUS_POLICY_KEY => &mut profile.lpm_ai_suspicious,
-        CRITICAL_VULNERABILITY_POLICY_KEY => &mut profile.critical_vulnerability,
-        _ => return None,
-    })
+/// How a block in policy group `group` reads when that group is a policy
+/// block, which a review rule requires although the AI review found no
+/// malware intent: `a policy block (Policy · Credential sent to publisher)`.
+/// `None` for any other group, including malware.
+pub(crate) fn policy_block_description(group: &str) -> Option<String> {
+    let key = NpmFirewallPolicyKey::parse(group)?;
+    NpmFirewallPolicyKey::POLICY_BLOCK_CATEGORIES
+        .contains(&key)
+        .then(|| format!("a policy block ({})", policy_key_title(key)))
 }
 
-/// The policy groups whose action differs from the default profile, as the
-/// signed posture and the managed policy store them.
+/// The policy keys a profile sets apart from the default profile, as the
+/// signed posture and the managed policy store them. A policy-block category
+/// or malware type is stored only while it is set, so one left to its parent
+/// keeps following it once the profile is read back.
 pub(crate) fn policy_profile_overrides(
     profile: &NpmFirewallPolicyProfile,
 ) -> std::collections::BTreeMap<String, String> {
@@ -434,9 +483,9 @@ pub(crate) fn policy_profile_overrides(
     POLICY_KEYS
         .iter()
         .filter_map(|key| {
-            let action = policy_action(profile, key)?;
-            (Some(action) != policy_action(&default, key))
-                .then(|| ((*key).to_string(), action.as_str().to_string()))
+            let action = profile.action(*key)?;
+            (Some(action) != default.action(*key))
+                .then(|| (key.as_str().to_string(), action.as_str().to_string()))
         })
         .collect()
 }
@@ -449,42 +498,46 @@ pub(crate) fn policy_profile_from_overrides(
 ) -> NpmFirewallPolicyProfile {
     let mut profile = NpmFirewallPolicyProfile::default();
     for (key, raw) in overrides {
-        if let (Some(slot), Some(action)) = (
-            policy_action_mut(&mut profile, key),
+        if let (Some(key), Some(action)) = (
+            NpmFirewallPolicyKey::parse(key),
             NpmFirewallPolicyAction::parse(raw),
         ) {
-            *slot = action;
+            profile.set_action(key, action);
         }
     }
     profile
 }
 
-/// Every policy group with its action, for status views.
+/// Every policy group with its action, and each category or malware type the
+/// profile sets, for status views.
 pub(crate) fn policy_profile_entries(
     profile: &NpmFirewallPolicyProfile,
 ) -> std::collections::BTreeMap<String, String> {
     POLICY_KEYS
         .iter()
         .filter_map(|key| {
-            policy_action(profile, key)
-                .map(|action| ((*key).to_string(), action.as_str().to_string()))
+            profile
+                .action(*key)
+                .map(|action| (key.as_str().to_string(), action.as_str().to_string()))
         })
         .collect()
 }
 
-/// A policy group the requested firewall settings handle more leniently than
-/// the approved ones do.
+/// A policy key the requested firewall settings handle more leniently than
+/// the approved ones do, by the action each applies once unset keys follow
+/// their parents.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LoosenedFirewallPolicy {
-    pub(crate) key: &'static str,
+    pub(crate) key: NpmFirewallPolicyKey,
     pub(crate) requested: NpmFirewallPolicyAction,
     pub(crate) approved: NpmFirewallPolicyAction,
 }
 
-/// The policy groups where the requested mode and profile stop or report
-/// less than the approved mode and profile. With the firewall off nothing is
-/// checked, and monitor mode reports a block without stopping the command,
-/// so a profile only weakens what the approved mode actually enforced.
+/// The policy keys where the requested mode and profile stop or report less
+/// than the approved mode and profile, each after its parent. With the
+/// firewall off nothing is checked, and monitor mode reports a block without
+/// stopping the command, so a profile only weakens what the approved mode
+/// actually enforced.
 pub(crate) fn loosened_firewall_policies(
     requested_mode: NpmFirewallMode,
     requested: &NpmFirewallPolicyProfile,
@@ -494,8 +547,8 @@ pub(crate) fn loosened_firewall_policies(
     POLICY_KEYS
         .iter()
         .filter_map(|key| {
-            let requested_action = policy_action(requested, key)?;
-            let approved_action = policy_action(approved, key)?;
+            let requested_action = requested.effective_action(*key);
+            let approved_action = approved.effective_action(*key);
             policy_action_loosens(
                 requested_mode,
                 requested_action,
@@ -503,7 +556,7 @@ pub(crate) fn loosened_firewall_policies(
                 approved_action,
             )
             .then_some(LoosenedFirewallPolicy {
-                key,
+                key: *key,
                 requested: requested_action,
                 approved: approved_action,
             })
@@ -588,6 +641,10 @@ pub(crate) fn runtime_policy_profile(
     request.unwrap_or_else(|| PolicyTableBase::of_posture(effective).tableless)
 }
 
+/// The approved profile, raised to the default wherever that is stricter. A
+/// category the approved profile sets stays set, so a table that names only
+/// its parent leaves it where it was approved; one it leaves unset follows
+/// the parent the table asks for.
 fn tableless_policy_profile(
     approved: NpmFirewallPolicyProfile,
     managed: bool,
@@ -595,28 +652,26 @@ fn tableless_policy_profile(
     if managed {
         approved
     } else {
-        stricter_policy_profile(&NpmFirewallPolicyProfile::default(), &approved)
+        stricter_policy_profile(&approved, &NpmFirewallPolicyProfile::default())
     }
 }
 
-/// The profile that is at least as strict as both `current` and `proposed` in
-/// every group, so adopting it never loosens anything.
+/// The profile whose every key applies the stricter of the actions `current`
+/// and `proposed` apply to it, so adopting it never loosens anything. It
+/// keeps what `current` sets wherever that already applies that action.
 pub(crate) fn stricter_policy_profile(
     current: &NpmFirewallPolicyProfile,
     proposed: &NpmFirewallPolicyProfile,
 ) -> NpmFirewallPolicyProfile {
-    let mut stricter = *current;
-    for key in POLICY_KEYS {
-        if let (Some(slot), Some(proposed_action)) = (
-            policy_action_mut(&mut stricter, key),
-            policy_action(proposed, key),
-        ) && enforced_rank(NpmFirewallMode::Enforce, proposed_action)
-            > enforced_rank(NpmFirewallMode::Enforce, *slot)
-        {
-            *slot = proposed_action;
+    current.with_effective_actions(|key| {
+        let current_action = current.effective_action(key);
+        let proposed_action = proposed.effective_action(key);
+        if action_strictness(proposed_action) > action_strictness(current_action) {
+            proposed_action
+        } else {
+            current_action
         }
-    }
-    stricter
+    })
 }
 
 /// The profile installs enforce: what they run, with each group they would
@@ -638,21 +693,41 @@ pub(crate) fn enforced_policy_profile(
             crate::security_approval::PostureSourceKind::ManagedPolicy
         ),
     );
-    for loosened in loosened_firewall_policies(requested_mode, &profile, approved_mode, &approved) {
-        if let Some(slot) = policy_action_mut(&mut profile, loosened.key) {
-            *slot = loosened.approved;
-        }
+    let loosened = loosened_firewall_policies(requested_mode, &profile, approved_mode, &approved);
+    if loosened.is_empty() {
+        return Ok(profile);
     }
+    let requested = profile;
+    profile = profile.with_effective_actions(|key| {
+        loosened
+            .iter()
+            .find(|entry| entry.key == key)
+            .map_or_else(|| requested.effective_action(key), |entry| entry.approved)
+    });
     Ok(profile)
 }
 
+/// `key = requested (approved: approved)` for each loosened key, leaving out a
+/// category that loosens exactly as its listed parent does.
 pub(crate) fn describe_loosened_policies(loosened: &[LoosenedFirewallPolicy]) -> String {
     let mut text = String::with_capacity(loosened.len() * 48);
-    for (index, entry) in loosened.iter().enumerate() {
-        if index > 0 {
+    let follows_listed_parent = |entry: &LoosenedFirewallPolicy| {
+        entry.key.parent().is_some_and(|parent| {
+            loosened.iter().any(|listed| {
+                listed.key == parent
+                    && listed.requested == entry.requested
+                    && listed.approved == entry.approved
+            })
+        })
+    };
+    for entry in loosened
+        .iter()
+        .filter(|entry| !follows_listed_parent(entry))
+    {
+        if !text.is_empty() {
             text.push_str(", ");
         }
-        text.push_str(entry.key);
+        text.push_str(entry.key.as_str());
         text.push_str(" = ");
         text.push_str(entry.requested.as_str());
         text.push_str(" (approved: ");
@@ -1154,7 +1229,7 @@ mod tests {
 
     fn profile_with(key: &str, action: NpmFirewallPolicyAction) -> NpmFirewallPolicyProfile {
         let mut profile = NpmFirewallPolicyProfile::default();
-        *policy_action_mut(&mut profile, key).unwrap() = action;
+        profile.set_action(NpmFirewallPolicyKey::parse(key).unwrap(), action);
         profile
     }
 
@@ -1173,12 +1248,148 @@ mod tests {
         );
 
         assert_eq!(
-            loosened,
-            vec![LoosenedFirewallPolicy {
-                key: LPM_AI_CONFIRMED_MALWARE_POLICY_KEY,
+            loosened[0],
+            LoosenedFirewallPolicy {
+                key: NpmFirewallPolicyKey::LpmAiConfirmedMalware,
                 requested: NpmFirewallPolicyAction::Allow,
                 approved: NpmFirewallPolicyAction::Block,
-            }]
+            }
+        );
+        let following: Vec<NpmFirewallPolicyKey> = POLICY_KEYS
+            .into_iter()
+            .filter(|key| key.is_optional())
+            .collect();
+        assert_eq!(
+            loosened[1..]
+                .iter()
+                .map(|entry| entry.key)
+                .collect::<Vec<_>>(),
+            following,
+            "every category follows the loosened parent"
+        );
+        assert_eq!(
+            describe_loosened_policies(&loosened),
+            "lpm_ai_confirmed_malware = allow (approved: block)"
+        );
+    }
+
+    #[test]
+    fn loosened_policies_name_a_category_set_looser_than_its_approved_parent() {
+        let requested = NpmFirewallPolicyProfile {
+            lpm_policy_blocks: Some(NpmFirewallPolicyAction::Warn),
+            lpm_ai_malware_typosquat: Some(NpmFirewallPolicyAction::Allow),
+            ..NpmFirewallPolicyProfile::default()
+        };
+
+        let loosened = loosened_firewall_policies(
+            NpmFirewallMode::Enforce,
+            &requested,
+            NpmFirewallMode::Enforce,
+            &NpmFirewallPolicyProfile::default(),
+        );
+
+        assert_eq!(
+            describe_loosened_policies(&loosened),
+            "lpm_ai_malware_typosquat = allow (approved: block), \
+             lpm_policy_blocks = warn (approved: block)"
+        );
+        assert_eq!(
+            loosened.len(),
+            2 + NpmFirewallPolicyKey::POLICY_BLOCK_CATEGORIES.len()
+        );
+    }
+
+    #[test]
+    fn a_category_approved_apart_from_its_parent_is_named_when_the_parent_loosens() {
+        let approved = NpmFirewallPolicyProfile {
+            lpm_ai_malware_typosquat: Some(NpmFirewallPolicyAction::Warn),
+            ..NpmFirewallPolicyProfile::default()
+        };
+        let requested = profile_with(
+            LPM_AI_CONFIRMED_MALWARE_POLICY_KEY,
+            NpmFirewallPolicyAction::Allow,
+        );
+
+        let loosened = loosened_firewall_policies(
+            NpmFirewallMode::Enforce,
+            &requested,
+            NpmFirewallMode::Enforce,
+            &approved,
+        );
+
+        assert_eq!(
+            describe_loosened_policies(&loosened),
+            "lpm_ai_confirmed_malware = allow (approved: block), \
+             lpm_ai_malware_typosquat = allow (approved: warn)"
+        );
+    }
+
+    #[test]
+    fn overrides_store_only_the_categories_a_profile_sets() {
+        let profile = NpmFirewallPolicyProfile {
+            lpm_ai_confirmed_malware: NpmFirewallPolicyAction::Warn,
+            lpm_policy_review_rule: Some(NpmFirewallPolicyAction::Block),
+            ..NpmFirewallPolicyProfile::default()
+        };
+
+        let overrides = policy_profile_overrides(&profile);
+
+        assert_eq!(
+            overrides,
+            std::collections::BTreeMap::from([
+                (
+                    LPM_AI_CONFIRMED_MALWARE_POLICY_KEY.to_string(),
+                    "warn".to_string()
+                ),
+                ("lpm_policy_review_rule".to_string(), "block".to_string()),
+            ])
+        );
+        assert_eq!(policy_profile_from_overrides(&overrides), profile);
+    }
+
+    #[test]
+    fn the_stricter_profile_keeps_a_category_where_its_set_action_already_holds() {
+        let current = NpmFirewallPolicyProfile {
+            lpm_ai_confirmed_malware: NpmFirewallPolicyAction::Allow,
+            lpm_ai_malware_typosquat: Some(NpmFirewallPolicyAction::Block),
+            ..NpmFirewallPolicyProfile::default()
+        };
+
+        let stricter = stricter_policy_profile(&current, &NpmFirewallPolicyProfile::default());
+
+        assert_eq!(
+            stricter.lpm_ai_confirmed_malware,
+            NpmFirewallPolicyAction::Block
+        );
+        assert_eq!(
+            stricter.lpm_ai_malware_typosquat,
+            Some(NpmFirewallPolicyAction::Block)
+        );
+        assert_eq!(stricter.lpm_ai_malware_protestware, None);
+        assert_eq!(stricter_policy_profile(&stricter, &current), stricter);
+    }
+
+    #[test]
+    fn the_stricter_profile_holds_a_category_set_looser_than_both_parents_at_its_own_action() {
+        let current = NpmFirewallPolicyProfile {
+            lpm_ai_confirmed_malware: NpmFirewallPolicyAction::Warn,
+            ..NpmFirewallPolicyProfile::default()
+        };
+        let proposed = NpmFirewallPolicyProfile {
+            lpm_ai_confirmed_malware: NpmFirewallPolicyAction::Block,
+            lpm_ai_malware_typosquat: Some(NpmFirewallPolicyAction::Allow),
+            ..NpmFirewallPolicyProfile::default()
+        };
+
+        let stricter = stricter_policy_profile(&current, &proposed);
+
+        assert_eq!(
+            stricter.effective_action(NpmFirewallPolicyKey::LpmAiMalwareTyposquat),
+            NpmFirewallPolicyAction::Warn
+        );
+        assert_eq!(
+            stricter.effective_action(NpmFirewallPolicyKey::LpmAiMalwareProtestware),
+            NpmFirewallPolicyAction::Block
         );
     }
 
@@ -1229,8 +1440,12 @@ mod tests {
             &NpmFirewallPolicyProfile::default(),
         );
 
-        assert_eq!(loosened.len(), 1);
-        assert_eq!(loosened[0].key, LPM_AI_CONFIRMED_MALWARE_POLICY_KEY);
+        assert_eq!(loosened[0].key, NpmFirewallPolicyKey::LpmAiConfirmedMalware);
+        assert!(
+            loosened[1..].iter().all(|entry| entry.key.is_optional()
+                && entry.requested == NpmFirewallPolicyAction::Allow),
+            "{loosened:?}"
+        );
     }
 
     #[test]

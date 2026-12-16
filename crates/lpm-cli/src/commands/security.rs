@@ -812,6 +812,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_status_floor_lists_a_policy_category_only_while_it_is_set() {
+        let following = lpm_registry::client::NpmFirewallPolicyProfile {
+            lpm_ai_confirmed_malware: lpm_registry::client::NpmFirewallPolicyAction::Allow,
+            ..Default::default()
+        };
+        let set = lpm_registry::client::NpmFirewallPolicyProfile {
+            lpm_ai_malware_typosquat: Some(lpm_registry::client::NpmFirewallPolicyAction::Block),
+            ..following
+        };
+
+        assert_eq!(
+            describe_firewall_policies(&crate::npm_firewall_config::policy_profile_entries(
+                &following
+            )),
+            "lpm_ai_confirmed_malware=allow"
+        );
+        assert_eq!(
+            describe_firewall_policies(&crate::npm_firewall_config::policy_profile_entries(&set)),
+            "lpm_ai_confirmed_malware=allow, lpm_ai_malware_typosquat=block"
+        );
+    }
+
+    #[test]
     fn unlock_target_defaults_to_global_without_flags() {
         let target = resolve_unlock_target(None, false);
         assert_eq!(target.kind, UnlockTargetKind::Global);
