@@ -483,7 +483,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             };
             Some(commands::sessions::run(request, cli.json))
         }
-        Commands::Cron(args) => Some(commands::cron::run(args.clone(), cli.json)),
+        Commands::Cron(args) => Some(commands::cron::run((**args).clone(), cli.json)),
         Commands::Env(args) => {
             let json = cli.json;
             commands::env::try_run_local_sync(

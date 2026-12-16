@@ -575,7 +575,7 @@ pub(crate) enum Commands {
     Sessions(network::SessionsArgs),
 
     /// Manage persistent, project-aware scheduled cron jobs.
-    Cron(cron::CronArgs),
+    Cron(Box<cron::CronArgs>),
 
     /// Manage LPM hosts-file entries.
     Hosts(network::HostsArgs),
