@@ -197,8 +197,7 @@ pub(crate) fn windows_plain_path(path: &Path, action: &str) -> Result<PathBuf, U
     let path = match text.strip_prefix(r"\\?\") {
         Some(rest)
             if rest.as_bytes().get(1) == Some(&b':')
-                && std::path::absolute(rest)
-                    .is_ok_and(|absolute| absolute == Path::new(rest)) =>
+                && std::path::absolute(rest).is_ok_and(|absolute| absolute == Path::new(rest)) =>
         {
             PathBuf::from(rest)
         }
@@ -481,7 +480,10 @@ mod tests {
     fn systemd_command_escapes_percent_and_dollar_in_exec_start() {
         let rendered = systemd_command(
             Path::new("/opt/100%/$bin/lpm"),
-            &["internal-cron-tick".to_string(), "/tmp/%i/$HOME".to_string()],
+            &[
+                "internal-cron-tick".to_string(),
+                "/tmp/%i/$HOME".to_string(),
+            ],
         );
         assert_eq!(
             rendered,
