@@ -42,7 +42,7 @@ impl SurfaceBaseline {
     }
 }
 
-pub const EXPECTED_SURFACE_COUNT: usize = 185;
+pub const EXPECTED_SURFACE_COUNT: usize = 186;
 
 pub const EXPECTED_COMMAND_VARIANTS: &[&str] = &[
     "Info",
@@ -118,6 +118,7 @@ pub const EXPECTED_COMMAND_VARIANTS: &[&str] = &[
     "Why",
     "Ports",
     "Sessions",
+    "Cron",
     "Hosts",
     "Proxy",
     "Tunnel",
@@ -134,6 +135,8 @@ pub const EXPECTED_COMMAND_VARIANTS: &[&str] = &[
     "InternalTsTransform",
     "InternalNestedPm",
     "InternalSessionsMenu",
+    "InternalCronTick",
+    "InternalCronRun",
     "InternalVerifyRelease",
     "InternalUpdateCheck",
     "Completions",
@@ -2351,6 +2354,20 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         references: &[
             "crates/lpm-sessions/src/control.rs",
             "tests/workflows/tests/sessions.rs",
+        ],
+    },
+    SurfaceBaseline {
+        id: 186,
+        name: "`lpm cron add / list / show / update / pause / resume / remove / run / logs / next / repair`",
+        unit: true,
+        integration: false,
+        workflow: false,
+        cli_binary: true,
+        json_contract: JsonContractStatus::Covered,
+        references: &[
+            "crates/lpm-cli/src/commands/cron/mod.rs",
+            "crates/lpm-cli/tests/cron_contract.rs",
+            "crates/lpm-cron/src/lib.rs",
         ],
     },
 ];
