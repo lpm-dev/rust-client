@@ -88,6 +88,13 @@ impl ExecutionSignals {
     /// into its own session via `setsid()`), also intercepts `SIGHUP` and
     /// `SIGQUIT` so closing the terminal or pressing `^\` terminates the
     /// detached child tree instead of orphaning it.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "Unix signal registration is fallible"
+        )
+    )]
     pub(crate) fn new_for_detached(detached: bool) -> Result<Self, LpmError> {
         #[cfg(unix)]
         let (handle_hup, handle_quit) = if detached {

@@ -2632,9 +2632,13 @@ fn stop_self_with_signal(sig: libc::c_int) {
         };
         libc::sigemptyset(unblock.as_mut_ptr());
         libc::sigaddset(unblock.as_mut_ptr(), target_sig);
-        libc::sigprocmask(libc::SIG_UNBLOCK, unblock.as_ptr(), std::ptr::null_mut());
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, unblock.as_ptr(), std::ptr::null_mut());
 
-        libc::kill(libc::getpid(), target_sig);
+        // `raise` targets the calling thread (`tgkill` on Linux), so the kernel
+        // stops the process before `raise` returns and before `sigaction`
+        // restores the prior handler. `kill(getpid(), ..)` can deliver to
+        // another thread on multi-threaded Linux and race with handler restore.
+        libc::raise(target_sig);
 
         if swapped {
             libc::sigaction(target_sig, prev.as_ptr(), std::ptr::null_mut());
