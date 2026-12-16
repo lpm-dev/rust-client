@@ -64,10 +64,13 @@ pub fn pg_saslprep(raw: &[u8]) -> Zeroizing<Vec<u8>> {
             mapped.push(ch);
         }
     }
-    let normalized = Zeroizing::new(mapped.nfkc().collect::<String>());
-    if normalized.chars().any(is_saslprep_prohibited) || !check_rfc3454_bidi(&normalized) {
+    if mapped.is_empty()
+        || mapped.chars().any(is_saslprep_prohibited)
+        || !check_rfc3454_bidi(&mapped)
+    {
         return Zeroizing::new(raw.to_vec());
     }
+    let normalized = Zeroizing::new(mapped.nfkc().collect::<String>());
     Zeroizing::new(normalized.as_bytes().to_vec())
 }
 
@@ -1037,6 +1040,19 @@ mod tests {
         assert_eq!(pg_saslprep("ｆ😀".as_bytes()).as_slice(), "ｆ😀".as_bytes());
         assert_eq!(pg_saslprep("ｆ✅".as_bytes()).as_slice(), "ｆ✅".as_bytes());
         assert_eq!(pg_saslprep("™ẞ".as_bytes()).as_slice(), "™ẞ".as_bytes());
+        // Pre-NFKC prohibited/unassigned and empty-after-mapping match PostgreSQL saslprep.c
+        assert_eq!(
+            pg_saslprep("\u{1F130}bc".as_bytes()).as_slice(),
+            "\u{1F130}bc".as_bytes()
+        );
+        assert_eq!(
+            pg_saslprep("a\u{0340}".as_bytes()).as_slice(),
+            "a\u{0340}".as_bytes()
+        );
+        assert_eq!(
+            pg_saslprep("\u{00AD}".as_bytes()).as_slice(),
+            "\u{00AD}".as_bytes()
+        );
         // Invalid UTF-8 -> falls back to raw bytes like libpq
         assert_eq!(pg_saslprep(b"\xff\xfe").as_slice(), b"\xff\xfe");
     }

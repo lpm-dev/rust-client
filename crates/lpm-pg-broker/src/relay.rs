@@ -907,22 +907,36 @@ async fn accept_loop(listener: TcpListener, shared: Arc<SessionShared>) {
                     }
                     continue;
                 };
-                let task_id = shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
-                // Hold `active_conn_tasks` across the revoked check, spawn, and insert
-                // so a short-lived task cannot drop its guard before insertion and `Drop`
-                // cannot race past a newly spawned task.
-                let mut tasks = shared.active_conn_tasks.lock();
                 if shared.revoked.load(Ordering::Acquire) {
                     continue;
                 }
-                let active_guard = ActiveConnectionGuard::enter(&shared, task_id);
+                let task_id = shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
+                // Spawn outside `active_conn_tasks` and hand off `ActiveConnectionGuard`
+                // via oneshot so an inline future drop during runtime shutdown cannot
+                // re-enter `active_conn_tasks.lock()` on the same thread, and `Drop`
+                // cannot race ahead of task registration.
+                let (guard_tx, guard_rx) = tokio::sync::oneshot::channel::<ActiveConnectionGuard>();
                 let conn_shared = Arc::clone(&shared);
                 let handle = tokio::spawn(async move {
-                    let _active_guard = active_guard;
+                    let Ok(_active_guard) = guard_rx.await else {
+                        return;
+                    };
                     let _ = stream.set_nodelay(true);
                     handle_local_connection(stream, conn_shared, hs_permit).await;
                 });
-                tasks.insert(task_id, handle.abort_handle());
+                let active_guard = {
+                    let mut tasks = shared.active_conn_tasks.lock();
+                    if shared.revoked.load(Ordering::Acquire) {
+                        handle.abort();
+                        continue;
+                    }
+                    if handle.is_finished() {
+                        continue;
+                    }
+                    tasks.insert(task_id, handle.abort_handle());
+                    ActiveConnectionGuard::enter(&shared, task_id)
+                };
+                let _ = guard_tx.send(active_guard);
             }
         }
     }
