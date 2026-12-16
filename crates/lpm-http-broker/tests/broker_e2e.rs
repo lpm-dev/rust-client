@@ -2579,7 +2579,8 @@ async fn streaming_body_standin_past_256kib_returns_403_and_strips_range_and_for
     );
     assert_eq!(hits.load(Ordering::SeqCst), hits_before_form);
 
-    // 2b. Duplicate Content-Type headers on authenticated request are refused with 400.
+    // 2b. Duplicate, comma-joined, or non-ASCII Content-Type headers on authenticated
+    //     requests are refused with 400.
     let dup_ct_req = Request::builder()
         .method(Method::POST)
         .uri("https://api.openai.com/v1/upload")
@@ -2591,6 +2592,39 @@ async fn streaming_body_standin_past_256kib_returns_403_and_strips_range_and_for
     let dup_ct_resp = sender.send_request(dup_ct_req).await.unwrap();
     assert_eq!(dup_ct_resp.status(), StatusCode::BAD_REQUEST);
     let _ = dup_ct_resp.into_body().collect().await.unwrap();
+
+    let obs_ct_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.openai.com/v1/upload")
+        .header(AUTHORIZATION, format!("Bearer {standin}"))
+        .header(
+            CONTENT_TYPE,
+            http::header::HeaderValue::from_bytes(b"multipart/form-data; boundary=abc; x=\xff")
+                .unwrap(),
+        )
+        .body(make_box_body(
+            "--abc\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nDELETE\r\n--abc--",
+        ))
+        .unwrap();
+    let obs_ct_resp = sender.send_request(obs_ct_req).await.unwrap();
+    assert_eq!(obs_ct_resp.status(), StatusCode::BAD_REQUEST);
+    let _ = obs_ct_resp.into_body().collect().await.unwrap();
+
+    let comma_ct_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://api.openai.com/v1/upload")
+        .header(AUTHORIZATION, format!("Bearer {standin}"))
+        .header(
+            CONTENT_TYPE,
+            "text/plain, multipart/form-data; boundary=abc",
+        )
+        .body(make_box_body(
+            "--abc\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nDELETE\r\n--abc--",
+        ))
+        .unwrap();
+    let comma_ct_resp = sender.send_request(comma_ct_req).await.unwrap();
+    assert_eq!(comma_ct_resp.status(), StatusCode::BAD_REQUEST);
+    let _ = comma_ct_resp.into_body().collect().await.unwrap();
 
     // 2c. Streamed authenticated form body > 256 KiB with `_method=DELETE` past 256 KiB
     //     is refused with 400 credential_method_override_refused.

@@ -615,11 +615,13 @@ pub fn body_has_form_method_override(content_type: Option<&str>, body: &[u8]) ->
         return false;
     }
     let media_type = extract_media_type(content_type);
+    if media_type.is_empty() {
+        return form_bytes_have_method_override(body) || multipart_bytes_have_method_override(body);
+    }
     if is_multipart_media_type(media_type) {
         return multipart_bytes_have_method_override(body);
     }
-    if media_type.is_empty() || media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded")
-    {
+    if media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
         return form_bytes_have_method_override(body);
     }
     false
@@ -685,6 +687,10 @@ fn decoded_form_key_is_method_override(raw_key: &[u8]) -> bool {
             i += 1;
             v
         };
+        if b == 0 {
+            // Stop at NUL because PHP and C-backed form parsers truncate keys at `\0`.
+            break;
+        }
         if b.is_ascii_whitespace() {
             if started {
                 trailing_ws = true;
@@ -705,47 +711,53 @@ fn decoded_form_key_is_method_override(raw_key: &[u8]) -> bool {
     len == 7 && (&buf[..7] == b"_method" || &buf[..7] == b".method")
 }
 
+/// Strict O(N) scan for multipart `_method` part names: each `name` / `name*`
+/// candidate inspects a bounded local window (at most 128 bytes / never past
+/// end-of-line or `;`) so adversarial repeated `name=x` / `name*=` payloads
+/// remain strictly linear-time.
 fn multipart_bytes_have_method_override(bytes: &[u8]) -> bool {
-    // Match `name="_method"`, `name='_method'`, `name=_method`, escaped
-    // `name="_meth\od"`, and RFC 2231 `name*=utf-8''_method` case-insensitively
-    // across raw multipart headers without requiring whole-body UTF-8 validity.
+    const MAX_CANDIDATE_SCAN: usize = 128;
+
     let mut i = 0;
     while i + 5 < bytes.len() {
         if bytes[i..i + 4].eq_ignore_ascii_case(b"name") {
+            let limit = (i + MAX_CANDIDATE_SCAN).min(bytes.len());
             let mut j = i + 4;
-            let is_ext = if j < bytes.len() && bytes[j] == b'*' {
+            let is_ext = if j < limit && bytes[j] == b'*' {
                 j += 1;
                 true
             } else {
                 false
             };
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            while j < limit && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if j < bytes.len() && bytes[j] == b'=' {
+            if j < limit && bytes[j] == b'=' {
                 j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                while j < limit && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
                 if is_ext {
-                    // RFC 2231 `charset'lang'value`
-                    if let Some(first_sq) = bytes[j..].iter().position(|&b| b == b'\'') {
-                        let after_first = j + first_sq + 1;
+                    // RFC 2231 `charset'lang'value` bounded strictly to the current
+                    // parameter/header line (`limit`, stopping at `\r`/`\n`/`;`).
+                    let param_end = bytes[j..limit]
+                        .iter()
+                        .position(|&b| matches!(b, b';' | b'\r' | b'\n'))
+                        .map_or(limit, |off| j + off);
+                    let slice = &bytes[j..param_end];
+                    if let Some(first_sq) = slice.iter().position(|&b| b == b'\'') {
+                        let after_first = first_sq + 1;
                         if let Some(second_sq) =
-                            bytes[after_first..].iter().position(|&b| b == b'\'')
+                            slice[after_first..].iter().position(|&b| b == b'\'')
                         {
-                            let val_start = after_first + second_sq + 1;
-                            let val_end = bytes[val_start..]
-                                .iter()
-                                .position(|&b| matches!(b, b';' | b'\r' | b'\n' | b' ' | b'\t'))
-                                .map_or(bytes.len(), |off| val_start + off);
-                            if decoded_form_key_is_method_override(&bytes[val_start..val_end]) {
+                            let val = &slice[after_first + second_sq + 1..];
+                            if decoded_form_key_is_method_override(val) {
                                 return true;
                             }
                         }
                     }
                 } else {
-                    let quote = if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let quote = if j < limit && (bytes[j] == b'"' || bytes[j] == b'\'') {
                         let q = bytes[j];
                         j += 1;
                         Some(q)
@@ -754,45 +766,69 @@ fn multipart_bytes_have_method_override(bytes: &[u8]) -> bool {
                     };
                     let mut unescaped = [0u8; 8];
                     let mut ulen = 0usize;
-                    let mut too_long = false;
-                    let mut k = j;
+                    let mut started = false;
+                    let mut trailing_ws = false;
+                    let mut mismatch = false;
                     let mut valid_end = false;
-                    while k < bytes.len() {
+                    let mut k = j;
+                    while k < limit {
                         let b = bytes[k];
                         if let Some(q) = quote {
                             if b == q {
                                 valid_end = true;
                                 break;
                             }
-                            if b == b'\\' && k + 1 < bytes.len() {
+                            if b == b'\r' || b == b'\n' {
+                                break;
+                            }
+                            let ch = if b == b'\\' && k + 1 < limit {
                                 k += 1;
-                                let esc = bytes[k];
-                                if ulen < 7 {
-                                    unescaped[ulen] = esc.to_ascii_lowercase();
-                                    ulen += 1;
-                                } else {
-                                    too_long = true;
+                                bytes[k]
+                            } else {
+                                b
+                            };
+                            k += 1;
+                            if ch == 0 {
+                                // Truncate at NUL (PHP behavior).
+                                valid_end = true;
+                                break;
+                            }
+                            if ch.is_ascii_whitespace() {
+                                if started {
+                                    trailing_ws = true;
                                 }
-                                k += 1;
                                 continue;
                             }
-                        } else if matches!(b, b';' | b'\r' | b'\n' | b' ' | b'\t') {
-                            valid_end = true;
-                            break;
-                        }
-                        if ulen < 7 {
-                            unescaped[ulen] = b.to_ascii_lowercase();
+                            if trailing_ws || ulen >= 7 {
+                                mismatch = true;
+                                break;
+                            }
+                            started = true;
+                            unescaped[ulen] = ch.to_ascii_lowercase();
                             ulen += 1;
                         } else {
-                            too_long = true;
+                            if matches!(b, b';' | b'\r' | b'\n' | b' ' | b'\t') {
+                                valid_end = true;
+                                break;
+                            }
+                            if b == 0 {
+                                valid_end = true;
+                                break;
+                            }
+                            if ulen >= 7 {
+                                mismatch = true;
+                                break;
+                            }
+                            unescaped[ulen] = b.to_ascii_lowercase();
+                            ulen += 1;
+                            k += 1;
                         }
-                        k += 1;
                     }
                     if quote.is_none() && k == bytes.len() {
                         valid_end = true;
                     }
                     if valid_end
-                        && !too_long
+                        && !mismatch
                         && ulen == 7
                         && (&unescaped[..7] == b"_method" || &unescaped[..7] == b".method")
                     {
@@ -1862,9 +1898,50 @@ mod tests {
             Some("application/x-www-form-urlencoded"),
             b"a=1&.method=DELETE"
         ));
+        assert!(body_has_form_method_override(
+            Some("application/x-www-form-urlencoded"),
+            b"a=1&_method%00x=DELETE"
+        ));
+        assert!(body_has_form_method_override(
+            Some("multipart/form-data; boundary=abc"),
+            b"--abc\r\nContent-Disposition: form-data; name=\" _method \"\r\n\r\nDELETE\r\n--abc--"
+        ));
+        assert!(body_has_form_method_override(
+            Some("multipart/form-data; boundary=abc"),
+            b"--abc\r\nContent-Disposition: form-data; name=\"_method\0x\"\r\n\r\nDELETE\r\n--abc--"
+        ));
+        assert!(body_has_form_method_override(
+            None,
+            b"--abc\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nDELETE\r\n--abc--"
+        ));
         assert!(!body_has_form_method_override(
             Some("application/json"),
             b"_method=DELETE"
         ));
+
+        // Linear-time guard: adversarial repeated `name=x` and `name*=` 256 KiB
+        // multipart bodies must complete in linear time (never quadratic).
+        let repeated_name = b"name=x".repeat((256 * 1024) / 6);
+        let t0 = std::time::Instant::now();
+        assert!(!body_has_form_method_override(
+            Some("multipart/form-data; boundary=abc"),
+            &repeated_name
+        ));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(250),
+            "multipart scan on repeated name=x took {:?} (expected linear time)",
+            t0.elapsed()
+        );
+        let repeated_ext = b"name*=".repeat((256 * 1024) / 6);
+        let t1 = std::time::Instant::now();
+        assert!(!body_has_form_method_override(
+            Some("multipart/form-data; boundary=abc"),
+            &repeated_ext
+        ));
+        assert!(
+            t1.elapsed() < std::time::Duration::from_millis(250),
+            "multipart scan on repeated name*= took {:?} (expected linear time)",
+            t1.elapsed()
+        );
     }
 }

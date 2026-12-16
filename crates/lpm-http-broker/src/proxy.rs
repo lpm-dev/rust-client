@@ -1393,6 +1393,7 @@ enum StreamMethodOverrideMode {
     None,
     FormUrlEncoded,
     Multipart,
+    Untyped,
 }
 
 /// Request body forwarded to upstream after pre-checking the first 256 KiB for
@@ -1457,7 +1458,8 @@ impl Body for UpstreamReqBody {
                             let min_override_overlap = match *method_override_mode {
                                 StreamMethodOverrideMode::None => 0,
                                 StreamMethodOverrideMode::FormUrlEncoded
-                                | StreamMethodOverrideMode::Multipart => 32,
+                                | StreamMethodOverrideMode::Multipart
+                                | StreamMethodOverrideMode::Untyped => 32,
                             };
                             let overlap = scanner
                                 .max_standin_len()
@@ -1472,6 +1474,7 @@ impl Body for UpstreamReqBody {
                                     StreamMethodOverrideMode::Multipart => {
                                         Some("multipart/form-data")
                                     }
+                                    StreamMethodOverrideMode::Untyped => None,
                                 };
                                 body_has_form_method_override(ct, buf).then(|| {
                                     RequestRejection::new(
@@ -1960,13 +1963,19 @@ impl StreamLineRedactor {
                     };
                 }
                 // Strict SSE grammar: only known EventSource metadata fields
-                // (`event:`, `id:`, `retry:`, or bare field names) are allowed;
-                // arbitrary lines (e.g. pretty-printed JSON labeled `text/event-stream`)
-                // fail closed.
-                let is_sse_meta = content.starts_with(b"event:")
-                    || content.starts_with(b"id:")
-                    || content.starts_with(b"retry:")
-                    || matches!(content, b"data" | b"event" | b"id" | b"retry");
+                // are allowed; `retry:` must be digits only and `event:` / `id:`
+                // values must not embed JSON tokens (`{`, `[`, `"`).
+                let is_sse_meta = if let Some(val) = content.strip_prefix(b"retry:") {
+                    let t = trim_ws(val);
+                    !t.is_empty() && t.iter().all(|b| b.is_ascii_digit())
+                } else if let Some(val) = content
+                    .strip_prefix(b"event:")
+                    .or_else(|| content.strip_prefix(b"id:"))
+                {
+                    !val.iter().any(|&b| matches!(b, b'{' | b'[' | b'"'))
+                } else {
+                    matches!(content, b"data" | b"event" | b"id" | b"retry")
+                };
                 if is_sse_meta {
                     out.extend_from_slice(content);
                     out.extend_from_slice(ending);
@@ -2416,26 +2425,34 @@ async fn handle_bound_http_request(
         .await);
     }
 
-    // Refuse duplicate `Content-Type` headers on authenticated requests so a
-    // second form-urlencoded header cannot evade `_method` override detection.
-    if !sub_outcome.substituted_keys.is_empty()
-        && parts.headers.get_all(CONTENT_TYPE).iter().count() > 1
-    {
-        ctx.session.log.record_request(
-            primary_binding_key,
-            &ctx.connect_host,
-            method.as_str(),
-            &sub_outcome.canonical_path,
-            Some(400),
-            0,
-            started.elapsed().as_millis() as u64,
-            SessionOutcome::MethodOverrideRefused,
-        );
-        return Ok(json_error_response(
-            StatusCode::BAD_REQUEST,
-            "credential_method_override_refused",
-            "duplicate Content-Type header is refused on authenticated requests",
-        ));
+    // Refuse duplicate, non-ASCII/obs-text, or comma-joined `Content-Type` headers
+    // on authenticated requests so a malformed header cannot hide form/multipart
+    // `_method` overrides from body inspection.
+    if !sub_outcome.substituted_keys.is_empty() {
+        let ct_values: Vec<&HeaderValue> = parts.headers.get_all(CONTENT_TYPE).iter().collect();
+        let bad_ct = ct_values.len() > 1
+            || ct_values.first().is_some_and(|hv| {
+                hv.as_bytes()
+                    .iter()
+                    .any(|&b| !(0x20..0x7f).contains(&b) || b == b',')
+            });
+        if bad_ct {
+            ctx.session.log.record_request(
+                primary_binding_key,
+                &ctx.connect_host,
+                method.as_str(),
+                &sub_outcome.canonical_path,
+                Some(400),
+                0,
+                started.elapsed().as_millis() as u64,
+                SessionOutcome::MethodOverrideRefused,
+            );
+            return Ok(json_error_response(
+                StatusCode::BAD_REQUEST,
+                "credential_method_override_refused",
+                "ambiguous or non-ASCII Content-Type header is refused on authenticated requests",
+            ));
+        }
     }
 
     // Inspect request body BEFORE registering dynamic Basic scrub forms or
@@ -3411,7 +3428,9 @@ async fn prepare_inspected_request_body(
         let method_override_mode =
             if has_substituted_keys && content_type_may_carry_method_override(content_type) {
                 let mt = extract_media_type(content_type);
-                if is_multipart_media_type(mt) {
+                if mt.is_empty() {
+                    StreamMethodOverrideMode::Untyped
+                } else if is_multipart_media_type(mt) {
                     StreamMethodOverrideMode::Multipart
                 } else {
                     StreamMethodOverrideMode::FormUrlEncoded
@@ -3421,7 +3440,9 @@ async fn prepare_inspected_request_body(
             };
         let min_override_overlap = match method_override_mode {
             StreamMethodOverrideMode::None => 0,
-            StreamMethodOverrideMode::FormUrlEncoded | StreamMethodOverrideMode::Multipart => 32,
+            StreamMethodOverrideMode::FormUrlEncoded
+            | StreamMethodOverrideMode::Multipart
+            | StreamMethodOverrideMode::Untyped => 32,
         };
         let max_standin_len = ctx.session.standin_scanner.max_standin_len();
         let keep = max_standin_len
