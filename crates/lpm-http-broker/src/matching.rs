@@ -1031,21 +1031,31 @@ impl MultipartOverrideScanner {
             self.state = MpState::Idle;
             return true;
         }
-        // Before the first `'`, this may be an unprefixed `name*=_method` or
-        // `name*="_method"` value or the start of `charset'lang'value`. After
-        // the first `'` (`quotes_seen == 1`), only the second `'`, a nested
-        // `name[*]=`, or the 128-byte cap ends the language tag, because
-        // Go/Django keep scanning past `;`, `"`, CR, LF, and NUL.
+        // Before the first `'`, this may be an unprefixed `name*=_method` /
+        // `name*="_method"` value or the start of `charset'lang'value`. On a
+        // delimiter, check `plain.finish()` immediately; only `;` (unquoted)
+        // and NUL end the prefix scan, while any other delimiter (space, tab,
+        // CR, LF, `/`, `=`, `"`, etc.) marks `plain` dead and stays in
+        // `ExtPrefix` so any subsequent `'` hits the charset allowlist and
+        // fails closed. After the first `'` (`quotes_seen == 1`), only the
+        // second `'`, a nested `name[*]=`, or the 128-byte cap ends the tag.
         if quotes_seen == 0 {
-            let ends_unprefixed = if quoted {
-                b == b'"' || b == 0 || ((b == b'\r' || b == b'\n') && plain.started)
-            } else {
-                is_unquoted_multipart_delim(b)
-            };
-            if ends_unprefixed {
+            if b == 0 || (!quoted && b == b';') {
                 let matched = plain.finish();
                 self.state = MpState::Idle;
                 return matched;
+            }
+            let delim_for_plain = if quoted {
+                b == b'"' || ((b == b'\r' || b == b'\n') && plain.started)
+            } else {
+                is_unquoted_multipart_delim(b)
+            };
+            if delim_for_plain {
+                if plain.finish() {
+                    self.state = MpState::Idle;
+                    return true;
+                }
+                plain.mismatch = true;
             }
         }
         let next_prev_ident = is_mp_ident(b);
@@ -2753,6 +2763,52 @@ mod tests {
             (
                 "non-ascii charset utf-16",
                 b"name*=utf-16''%00%5f%00m".to_vec(),
+                true,
+            ),
+            (
+                "charset with trailing space",
+                b"name*=utf-8 ''_method".to_vec(),
+                true,
+            ),
+            (
+                "charset with slash",
+                b"name*=utf-8/''_method".to_vec(),
+                true,
+            ),
+            (
+                "charset with equals",
+                b"name*=utf-8=''_method".to_vec(),
+                true,
+            ),
+            ("charset with tab", b"name*=utf-\t8''_method".to_vec(), true),
+            (
+                "charset with space and pct value",
+                b"name*=utf-8 ''%5Fmethod".to_vec(),
+                true,
+            ),
+            (
+                "charset with space and lang",
+                b"name*=utf-8 'en'_method".to_vec(),
+                true,
+            ),
+            (
+                "charset with bare LF",
+                b"name*=utf-8\n''_method".to_vec(),
+                true,
+            ),
+            (
+                "charset with bare CR",
+                b"name*=utf-\r8''_method".to_vec(),
+                true,
+            ),
+            (
+                "quoted charset with inner quote",
+                b"name*=\"utf-8\"''_method\"".to_vec(),
+                true,
+            ),
+            (
+                "quoted charset with semicolon",
+                b"name*=\"utf-8;''_method\"".to_vec(),
                 true,
             ),
             (
