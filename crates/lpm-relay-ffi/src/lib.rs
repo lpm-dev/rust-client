@@ -2120,20 +2120,24 @@ mod tests {
     }
 
     fn allocate_disjoint_test_port() -> (std::net::TcpListener, u16) {
-        use std::sync::atomic::AtomicU16;
-        static NEXT_PORT: AtomicU16 = AtomicU16::new(lpm_broker_protocol::PORT_BLOCK_END);
-        loop {
-            let candidate = NEXT_PORT.fetch_sub(1, Ordering::Relaxed);
-            assert!(
-                candidate >= lpm_broker_protocol::PORT_BLOCK_START,
-                "exhausted broker test port block"
-            );
+        use std::sync::atomic::AtomicUsize;
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        let span = usize::from(
+            lpm_broker_protocol::PORT_BLOCK_END - lpm_broker_protocol::PORT_BLOCK_START + 1,
+        );
+        // Spread starting offsets across parallel nextest processes by PID.
+        let pid_offset = (std::process::id() as usize).wrapping_mul(17) % span;
+        for _ in 0..span {
+            let step = STEP.fetch_add(1, Ordering::Relaxed);
+            let idx = (pid_offset + step) % span;
+            let candidate = lpm_broker_protocol::PORT_BLOCK_START + idx as u16;
             if let Ok(listener) =
                 std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, candidate))
             {
                 return (listener, candidate);
             }
         }
+        panic!("exhausted broker test port block");
     }
 
     fn encode_base64_for_test(input: &[u8]) -> String {
@@ -2540,8 +2544,18 @@ mod tests {
 
         let (pg_probe, free_pg_port) = allocate_disjoint_test_port();
         let (http_probe, free_http_port) = allocate_disjoint_test_port();
-        drop(pg_probe);
-        drop(http_probe);
+        #[cfg(unix)]
+        let passed_fds = {
+            use std::os::fd::AsRawFd as _;
+            vec![pg_probe.as_raw_fd(), http_probe.as_raw_fd()]
+        };
+        #[cfg(not(unix))]
+        let passed_fds: Vec<i32> = Vec::new();
+        #[cfg(not(unix))]
+        {
+            drop(pg_probe);
+            drop(http_probe);
+        }
 
         let now_ms = now_unix_ms();
         let hosts = vec!["api.example.com".to_owned()];
@@ -2612,10 +2626,22 @@ mod tests {
                 b"real-http-secret",
             ],
         );
-        let grant_res =
-            unsafe { lpm_relay_apply_grant(relay, frame.as_ptr(), frame.len(), ptr::null(), 0) };
+        let grant_res = unsafe {
+            lpm_relay_apply_grant(
+                relay,
+                frame.as_ptr(),
+                frame.len(),
+                passed_fds.as_ptr(),
+                passed_fds.len(),
+            )
+        };
         assert_eq!(grant_res.status, STATUS_OK);
         unsafe { lpm_relay_release(grant_res) };
+        #[cfg(unix)]
+        {
+            drop(pg_probe);
+            drop(http_probe);
+        }
 
         // Record an authenticated HTTP CONNECT on the session without calling
         // `lpm_relay_poll_events` beforehand; its final delta event is ONLY
@@ -2699,6 +2725,14 @@ mod tests {
         assert!(!relay.is_null());
 
         let (http_probe, free_http_port) = allocate_disjoint_test_port();
+        #[cfg(unix)]
+        let passed_fds = {
+            use std::os::fd::AsRawFd as _;
+            vec![http_probe.as_raw_fd()]
+        };
+        #[cfg(not(unix))]
+        let passed_fds: Vec<i32> = Vec::new();
+        #[cfg(not(unix))]
         drop(http_probe);
 
         let now_ms = now_unix_ms();
@@ -2735,10 +2769,19 @@ mod tests {
                 b"real-drain-secret",
             ],
         );
-        let grant_res =
-            unsafe { lpm_relay_apply_grant(relay, frame.as_ptr(), frame.len(), ptr::null(), 0) };
+        let grant_res = unsafe {
+            lpm_relay_apply_grant(
+                relay,
+                frame.as_ptr(),
+                frame.len(),
+                passed_fds.as_ptr(),
+                passed_fds.len(),
+            )
+        };
         assert_eq!(grant_res.status, STATUS_OK);
         unsafe { lpm_relay_release(grant_res) };
+        #[cfg(unix)]
+        drop(http_probe);
 
         let sid = SessionId::new("s_drain_race_0001").unwrap();
         let shared = Arc::clone(unsafe { &(&*relay).shared });
