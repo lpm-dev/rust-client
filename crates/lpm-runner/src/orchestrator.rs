@@ -1106,6 +1106,7 @@ fn spawn_service_command_with_hooks(
     };
     before_retain()?;
     command.env("PATH", &service_path.value);
+    isolate_service_process_tree(command);
 
     #[cfg(unix)]
     {
@@ -1677,7 +1678,6 @@ pub fn run_services_with_config(
                 // Spawn the service process
                 let mut cmd = crate::shell::shell_process(&service_command)?;
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-                isolate_service_process_tree(&mut cmd);
                 crate::shell::strip_inherited_env_hooks(&mut cmd);
                 crate::shell::strip_command_env_keys(&mut cmd, env.stripped_vault_keys());
                 cmd.envs(env.vars());
@@ -2834,12 +2834,7 @@ fn stopped_note(status: std::process::ExitStatus) -> String {
 /// terminal to raw mode for key shortcuts would be stopped by `SIGTTOU`, so
 /// services get no terminal input.
 fn isolate_service_process_tree(command: &mut Command) {
-    command.stdin(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    let _ = crate::child_io::configure_null_stdin_child_hardening(command, true);
 }
 
 #[cfg(unix)]

@@ -8,7 +8,7 @@ use lpm_common::{LpmError, LpmRoot, as_extended_path};
 use lpm_workspace::read_package_json;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Default cache TTL in seconds (24 hours).
 pub const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
@@ -472,10 +472,7 @@ pub fn build_dlx_command(
     command
         .args(extra_args)
         .current_dir(project_dir)
-        .env("PATH", &path)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .env("PATH", &path);
 
     Ok(command)
 }

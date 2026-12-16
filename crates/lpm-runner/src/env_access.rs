@@ -215,7 +215,7 @@ impl EnvAccessScope {
         })
     }
 
-    fn spawn(&self, command: &mut Command) -> std::io::Result<Child> {
+    fn check_spawn_allowed(&self) -> std::io::Result<()> {
         let failure = self.failure.lock().map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -228,6 +228,11 @@ impl EnvAccessScope {
                 error.clone(),
             ));
         }
+        Ok(())
+    }
+
+    fn spawn(&self, command: &mut Command) -> std::io::Result<Child> {
+        self.check_spawn_allowed()?;
         command.spawn()
     }
 }
@@ -340,6 +345,15 @@ pub(crate) fn cached_classification(
             },
         );
     classification
+}
+
+#[cfg(unix)]
+pub(crate) fn check_spawn_allowed() -> std::io::Result<()> {
+    let scope = CURRENT.with_borrow(Clone::clone);
+    match scope {
+        Some(scope) => scope.check_spawn_allowed(),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn spawn(command: &mut Command) -> std::io::Result<Child> {

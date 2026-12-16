@@ -320,6 +320,134 @@ impl CaptureSession {
     }
 }
 
+/// Returns `true` when the current process is attached to a controlling terminal.
+#[cfg(unix)]
+pub fn has_controlling_tty() -> bool {
+    // SAFETY: Opening and immediately closing `/dev/tty` with `O_NOCTTY`.
+    let fd = unsafe {
+        libc::open(
+            c"/dev/tty".as_ptr(),
+            libc::O_RDONLY | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        // SAFETY: Valid fd just opened.
+        unsafe {
+            libc::close(fd);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Lists all open non-`CLOEXEC` file descriptors `>= 3` not in `keep_open`.
+///
+/// Uses `/dev/fd` only on Apple platforms (where `devfs` always mirrors the
+/// live descriptor table) and `/proc/self/fd` on Linux/Android, falling back
+/// to an `fcntl(F_GETFD)` scan on FreeBSD/OpenBSD/NetBSD/DragonFly so static
+/// devfs `/dev/fd` mounts without `fdescfs` cannot silently hide inherited fds.
+#[cfg(unix)]
+pub fn collect_inherited_extra_fds(keep_open: &[std::os::fd::RawFd]) -> Vec<std::os::fd::RawFd> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let fd_dir: Option<&str> = Some("/dev/fd");
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let fd_dir: Option<&str> = Some("/proc/self/fd");
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    let fd_dir: Option<&str> = None;
+
+    let mut extras = Vec::new();
+    if let Some(dir) = fd_dir
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let Some(fd) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<std::os::fd::RawFd>().ok())
+            else {
+                continue;
+            };
+            if fd < 3 || keep_open.contains(&fd) {
+                continue;
+            }
+            // SAFETY: `F_GETFD` is safe on any integer fd.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                extras.push(fd);
+            }
+        }
+        return extras;
+    }
+
+    // SAFETY: `sysconf(_SC_OPEN_MAX)` is always safe.
+    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let limit = if open_max > 3 {
+        (open_max as std::os::fd::RawFd).min(1024)
+    } else {
+        1024
+    };
+    for fd in 3..limit {
+        if keep_open.contains(&fd) {
+            continue;
+        }
+        // SAFETY: `F_GETFD` is safe on any integer fd.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+            extras.push(fd);
+        }
+    }
+    extras
+}
+
+/// Detaches `/dev/tty` via `setsid()` (when attached to a controlling terminal)
+/// and closes inherited non-`CLOEXEC` descriptors `>= 3` in `pre_exec` when
+/// secret masking is active.
+///
+/// Returns `true` if `setsid()` will detach the child into a new session.
+/// When `own_process_group` is `true` and `setsid()` is not used, configures
+/// `CommandExt::process_group(0)` instead so `setsid()` never conflicts with
+/// stdlib's pre-`pre_exec` `setpgid(0, 0)`.
+#[cfg(unix)]
+pub fn harden_piped_command_for_masking(command: &mut Command, own_process_group: bool) -> bool {
+    use std::os::unix::process::CommandExt;
+
+    if !crate::secret_mask::has_active_patterns() {
+        if own_process_group {
+            command.process_group(0);
+        }
+        return false;
+    }
+
+    let detach_ctty = has_controlling_tty();
+    let extra_fds = collect_inherited_extra_fds(&[]);
+    if !detach_ctty && own_process_group {
+        command.process_group(0);
+    }
+    if detach_ctty || !extra_fds.is_empty() {
+        // SAFETY: Only async-signal-safe `setsid` and `close` run in `pre_exec`.
+        unsafe {
+            command.pre_exec(move || {
+                if detach_ctty && libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                for &fd in &extra_fds {
+                    if fd >= 3 {
+                        libc::close(fd);
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    detach_ctty
+}
+
 struct Probe {
     child: Child,
     reaped: bool,
@@ -338,8 +466,7 @@ impl Probe {
     ) -> io::Result<Self> {
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
+            let _ = harden_piped_command_for_masking(command, true);
         }
         #[cfg(windows)]
         {

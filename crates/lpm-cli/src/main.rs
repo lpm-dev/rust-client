@@ -318,10 +318,13 @@ fn format_masked_panic_parts(
             );
         }
     }
-    let Some(sets) = lpm_common::secret_mask::try_active_pattern_snapshot() else {
+    let Some(merged) = lpm_common::secret_mask::try_active_merged_pattern_set() else {
         return format!("{}\n", lpm_common::secret_mask::LOCKED_MASKER_FALLBACK);
     };
-    lpm_common::secret_mask::apply_pattern_sets_str(&sets, &raw).into_owned()
+    if merged.is_empty() {
+        return raw;
+    }
+    lpm_common::secret_mask::mask_str(&merged, &raw).into_owned()
 }
 
 fn format_masked_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: Option<&str>) -> String {
@@ -343,6 +346,9 @@ fn format_masked_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: Option<&
 fn install_masking_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // Restore raw outer terminal mode and halt stdin forwarding before any
+        // panic report prints to stderr.
+        lpm_runner::child_io::restore_terminal_on_panic();
         if !lpm_common::secret_mask::has_active_patterns() {
             default_hook(info);
             return;

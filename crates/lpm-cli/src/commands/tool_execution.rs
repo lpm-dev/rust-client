@@ -191,9 +191,9 @@ impl PreparationFailure {
 fn apply_stdio(cmd: &mut Command, stdio: StdioMode) {
     match stdio {
         StdioMode::Inherit => {
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit());
+            // Inherited stdio is configured by `lpm_runner::child_io` inside
+            // `ExecutionSignals::run` (fast path when masking is inactive,
+            // PTY/pipe interposer when active).
         }
         StdioMode::Capture => {
             cmd.stdin(Stdio::null())

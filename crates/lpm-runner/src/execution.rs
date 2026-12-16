@@ -81,23 +81,67 @@ pub struct ExecutionSignals {
 
 impl ExecutionSignals {
     pub fn new() -> Result<Self, LpmError> {
+        Self::new_for_detached(false)
+    }
+
+    /// Like [`Self::new`], and when `detached` is `true` (a child was detached
+    /// into its own session via `setsid()`), also intercepts `SIGHUP` and
+    /// `SIGQUIT` so closing the terminal or pressing `^\` terminates the
+    /// detached child tree instead of orphaning it.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "Unix signal registration is fallible"
+        )
+    )]
+    pub(crate) fn new_for_detached(detached: bool) -> Result<Self, LpmError> {
+        #[cfg(unix)]
+        let (handle_hup, handle_quit) = if detached {
+            (
+                !crate::child_io::signal_is_ignored(signal_hook::consts::SIGHUP),
+                !crate::child_io::signal_is_ignored(signal_hook::consts::SIGQUIT),
+            )
+        } else {
+            (false, false)
+        };
+        #[cfg(not(unix))]
+        let (handle_hup, handle_quit) = (detached, detached);
+
+        let mut handled_list = Vec::with_capacity(4);
+        handled_list.push(lpm_common::termination::Signal::Interrupt);
+        handled_list.push(lpm_common::termination::Signal::Terminate);
+        if handle_hup {
+            handled_list.push(lpm_common::termination::Signal::HangUp);
+        }
+        if handle_quit {
+            handled_list.push(lpm_common::termination::Signal::Quit);
+        }
+        let handled = lpm_common::termination::HandledSignals::enter(&handled_list);
+
         let signals = Self {
             signal: Arc::new(AtomicUsize::new(0)),
             #[cfg(unix)]
-            registrations: Vec::with_capacity(2),
+            registrations: Vec::with_capacity(4),
             #[cfg(windows)]
             presses: Arc::new(AtomicUsize::new(0)),
             #[cfg(windows)]
             listener: 0,
-            _handled: lpm_common::termination::HandledSignals::enter(&[
-                lpm_common::termination::Signal::Interrupt,
-                lpm_common::termination::Signal::Terminate,
-            ]),
+            _handled: handled,
         };
         #[cfg(unix)]
         let signals = {
             let mut signals = signals;
-            for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+            let mut list = Vec::with_capacity(4);
+            list.push(signal_hook::consts::SIGINT);
+            list.push(signal_hook::consts::SIGTERM);
+            if handle_hup {
+                list.push(signal_hook::consts::SIGHUP);
+            }
+            if handle_quit {
+                list.push(signal_hook::consts::SIGQUIT);
+            }
+            for signal in list {
                 signals
                     .registrations
                     .push(signal_hook::flag::register_usize(
@@ -138,6 +182,13 @@ impl ExecutionSignals {
         self.signal.load(Ordering::Acquire) != 0
     }
 
+    #[cfg(unix)]
+    #[inline]
+    pub(crate) fn stop_signal(&self) -> Option<libc::c_int> {
+        let signal = self.signal.load(Ordering::Acquire);
+        (signal != 0).then_some(signal as libc::c_int)
+    }
+
     pub fn check(&self) -> Result<(), LpmError> {
         let signal = self.signal.load(Ordering::Acquire);
         if signal == 0 {
@@ -163,6 +214,18 @@ impl ExecutionSignals {
         let _directory = crate::shell::reach_directory_through_drive(command)?;
         #[cfg(unix)]
         let mut stopped_descendants = None;
+        // When secret masking is active with a controlling terminal,
+        // `CaptureSession` detaches the child via `setsid()`, so register
+        // `SIGHUP` and `SIGQUIT` here too so closing the terminal or `^\`
+        // terminates the detached child instead of orphaning it.
+        #[cfg(unix)]
+        let detached_extra_signals = if lpm_common::secret_mask::has_active_patterns()
+            && lpm_common::process_output::has_controlling_tty()
+        {
+            Some(DetachedExtraSignals::enter(Arc::clone(&self.signal))?)
+        } else {
+            None
+        };
 
         let result = session.capture_output_with_spawn(
             command,
@@ -186,6 +249,8 @@ impl ExecutionSignals {
             },
             crate::env_access::spawn,
         );
+        #[cfg(unix)]
+        drop(detached_extra_signals);
         #[cfg(unix)]
         if let Some((pid, snapshot)) = stopped_descendants {
             snapshot.signal_surviving_descendants(pid, libc::SIGKILL);
@@ -238,29 +303,50 @@ impl ExecutionSignals {
     }
 
     /// Preserve the foreground group so interactive children can read stdin.
+    /// Routes through [`crate::child_io`] so active secret-masking runs mirror
+    /// PTY and pipe stdio while unprotected runs take the zero-overhead fast path.
     pub fn run(&self, command: &mut Command) -> Result<ExitStatus, LpmError> {
-        let wait = self.prepare_wait()?;
-        let _directory = crate::shell::reach_directory_through_drive(command)?;
-        let mut child = crate::env_access::spawn(command)?;
-        wait.wait(&mut child)
+        self.run_with_arg0(command, None)
+    }
+
+    /// Like [`Self::run`], preserving an explicit `argv[0]` when the PTY
+    /// interposer forks via `execve`.
+    pub fn run_with_arg0(
+        &self,
+        command: &mut Command,
+        arg0: Option<&std::ffi::OsStr>,
+    ) -> Result<ExitStatus, LpmError> {
+        crate::child_io::run_with_signals(command, self, arg0)
     }
 
     /// Prepares to wait on a child that the caller spawns next. Created
     /// before the spawn, so an exit that happens first still wakes the wait.
     pub fn prepare_wait(&self) -> Result<ChildWait<'_>, LpmError> {
+        self.prepare_wait_detached(false)
+    }
+
+    /// Like [`Self::prepare_wait`], forwarding `SIGHUP`, `SIGQUIT`, and
+    /// `SIGTSTP` (`SIGSTOP`/`SIGCONT`) when `detached` is `true`.
+    pub(crate) fn prepare_wait_detached(&self, detached: bool) -> Result<ChildWait<'_>, LpmError> {
+        #[cfg(not(unix))]
+        let _ = detached;
         self.check()?;
         Ok(ChildWait {
             signals: self,
             #[cfg(unix)]
-            wake: ChildOrStopWake::new()?,
+            detached,
+            #[cfg(unix)]
+            wake: ChildOrStopWake::new(detached)?,
         })
     }
 }
 
-/// A wait on one child that forwards SIGINT and SIGTERM to it and its
-/// descendants, then reports the interruption as exit code 128 + signal.
+/// A wait on one child that forwards stop signals to it and its descendants,
+/// then reports the interruption as exit code 128 + signal.
 pub struct ChildWait<'a> {
     signals: &'a ExecutionSignals,
+    #[cfg(unix)]
+    detached: bool,
     #[cfg(unix)]
     wake: ChildOrStopWake,
 }
@@ -270,10 +356,23 @@ impl ChildWait<'_> {
     /// what lpm reports, so what it couldn't stop is only said.
     fn stop_tree(&self, child: &mut std::process::Child) {
         #[cfg(unix)]
-        let stopped = crate::ports::stop_child_process_tree(
-            child,
-            self.signals.signal.load(Ordering::Acquire) as i32,
-        );
+        let stopped = {
+            let sig = self.signals.signal.load(Ordering::Acquire) as i32;
+            if self.detached
+                && let Ok(pgid) = libc::pid_t::try_from(child.id())
+            {
+                // Signal the detached `setsid` process group directly (and
+                // resume if stopped) so grandchildren in the session also die.
+                // SAFETY: Valid process group id of our direct `setsid` child.
+                unsafe {
+                    libc::kill(-pgid, sig);
+                    if sig != libc::SIGKILL {
+                        libc::kill(-pgid, libc::SIGCONT);
+                    }
+                }
+            }
+            crate::ports::stop_child_process_tree(child, sig)
+        };
         #[cfg(not(unix))]
         let stopped = crate::ports::terminate_child_process_tree(child).map(drop);
         #[cfg(test)]
@@ -298,6 +397,11 @@ impl ChildWait<'_> {
             if self.signals.is_stopped() {
                 self.stop_tree(child);
                 self.signals.check()?;
+            }
+            #[cfg(unix)]
+            if self.detached && self.wake.take_tstp() {
+                self.wake.suspend_detached_child(child.id());
+                continue;
             }
             // The child shares the console, so it got the interrupt too and
             // ends as it sees fit; a second one stops it.
@@ -341,41 +445,134 @@ impl ChildWait<'_> {
 #[cfg(unix)]
 const WAKE_BACKSTOP_MS: libc::c_int = 1_000;
 
+/// Temporary `SIGHUP` + `SIGQUIT` registrations for `capture_in_session` when
+/// secret masking detaches the child via `setsid()`.
+#[cfg(unix)]
+struct DetachedExtraSignals {
+    registrations: Vec<signal_hook::SigId>,
+    _handled: lpm_common::termination::HandledSignals,
+}
+
+#[cfg(unix)]
+impl DetachedExtraSignals {
+    fn enter(signal_slot: Arc<AtomicUsize>) -> std::io::Result<Self> {
+        let handle_hup = !crate::child_io::signal_is_ignored(signal_hook::consts::SIGHUP);
+        let handle_quit = !crate::child_io::signal_is_ignored(signal_hook::consts::SIGQUIT);
+        let mut handled_list = Vec::with_capacity(2);
+        let mut sigs = Vec::with_capacity(2);
+        if handle_hup {
+            handled_list.push(lpm_common::termination::Signal::HangUp);
+            sigs.push(signal_hook::consts::SIGHUP);
+        }
+        if handle_quit {
+            handled_list.push(lpm_common::termination::Signal::Quit);
+            sigs.push(signal_hook::consts::SIGQUIT);
+        }
+        let handled = lpm_common::termination::HandledSignals::enter(&handled_list);
+        let mut registrations = Vec::with_capacity(sigs.len());
+        for sig in sigs {
+            registrations.push(signal_hook::flag::register_usize(
+                sig,
+                Arc::clone(&signal_slot),
+                sig as usize,
+            )?);
+        }
+        Ok(Self {
+            registrations,
+            _handled: handled,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DetachedExtraSignals {
+    fn drop(&mut self) {
+        for reg in self.registrations.drain(..) {
+            signal_hook::low_level::unregister(reg);
+        }
+    }
+}
+
 /// Wakes a waiting thread when any child process exits or a stop signal
 /// arrives, through a self-pipe the signal handlers write to.
 #[cfg(unix)]
 struct ChildOrStopWake {
     read: std::os::unix::net::UnixStream,
+    /// Dropped before `_write_keepalive` so raw `SIGTSTP` handlers stop
+    /// writing to the wake pipe before it closes.
+    job_stop: Option<crate::child_io::DetachedJobStopGuard>,
     registrations: Vec<signal_hook::SigId>,
+    _write_keepalive: std::os::unix::net::UnixStream,
     /// Last, so it outlives the handlers `Drop` removes.
     _handled: lpm_common::termination::HandledSignals,
 }
 
 #[cfg(unix)]
 impl ChildOrStopWake {
-    fn new() -> std::io::Result<Self> {
+    fn new(detached: bool) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+
         let (read, write) = std::os::unix::net::UnixStream::pair()?;
         read.set_nonblocking(true)?;
-        let mut wake = Self {
-            read,
-            registrations: Vec::with_capacity(3),
-            _handled: lpm_common::termination::HandledSignals::enter(&[
-                lpm_common::termination::Signal::Interrupt,
-                lpm_common::termination::Signal::Terminate,
-            ]),
-        };
-        for signal in [
-            signal_hook::consts::SIGCHLD,
-            signal_hook::consts::SIGINT,
-            signal_hook::consts::SIGTERM,
-        ] {
-            wake.registrations
-                .push(signal_hook::low_level::pipe::register(
-                    signal,
-                    write.try_clone()?,
-                )?);
+        write.set_nonblocking(true)?;
+        let write_fd = write.as_raw_fd();
+        let handle_hup =
+            detached && !crate::child_io::signal_is_ignored(signal_hook::consts::SIGHUP);
+        let handle_quit =
+            detached && !crate::child_io::signal_is_ignored(signal_hook::consts::SIGQUIT);
+        let mut handled_list = Vec::with_capacity(4);
+        handled_list.push(lpm_common::termination::Signal::Interrupt);
+        handled_list.push(lpm_common::termination::Signal::Terminate);
+        if handle_hup {
+            handled_list.push(lpm_common::termination::Signal::HangUp);
         }
-        Ok(wake)
+        if handle_quit {
+            handled_list.push(lpm_common::termination::Signal::Quit);
+        }
+        let handled = lpm_common::termination::HandledSignals::enter(&handled_list);
+
+        let mut list = Vec::with_capacity(5);
+        list.push(signal_hook::consts::SIGCHLD);
+        list.push(signal_hook::consts::SIGINT);
+        list.push(signal_hook::consts::SIGTERM);
+        if handle_hup {
+            list.push(signal_hook::consts::SIGHUP);
+        }
+        if handle_quit {
+            list.push(signal_hook::consts::SIGQUIT);
+        }
+        let mut registrations = Vec::with_capacity(list.len());
+        for signal in list {
+            registrations.push(signal_hook::low_level::pipe::register(
+                signal,
+                write.try_clone()?,
+            )?);
+        }
+        let job_stop = if detached {
+            crate::child_io::DetachedJobStopGuard::try_install(write_fd)
+        } else {
+            None
+        };
+        Ok(Self {
+            read,
+            job_stop,
+            registrations,
+            _write_keepalive: write,
+            _handled: handled,
+        })
+    }
+
+    #[inline]
+    fn take_tstp(&self) -> bool {
+        self.job_stop
+            .as_ref()
+            .is_some_and(crate::child_io::DetachedJobStopGuard::take_tstp)
+    }
+
+    fn suspend_detached_child(&self, child_pid: u32) {
+        if let Some(guard) = &self.job_stop {
+            guard.suspend_detached_child(child_pid);
+        }
     }
 
     /// Consume pending wakeups. Callers clear before checking state, so a
@@ -406,6 +603,7 @@ impl ChildOrStopWake {
 #[cfg(unix)]
 impl Drop for ChildOrStopWake {
     fn drop(&mut self) {
+        self.job_stop = None;
         for registration in self.registrations.drain(..) {
             signal_hook::low_level::unregister(registration);
         }

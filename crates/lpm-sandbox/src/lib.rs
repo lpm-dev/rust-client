@@ -674,9 +674,11 @@ pub struct SandboxedCommand {
 }
 
 impl SandboxedCommand {
-    /// Build a minimal command — program + args only. All other fields
-    /// default to "inherit / no override" so callers can set only what
-    /// they care about.
+    /// Build a minimal command — program + args only.
+    ///
+    /// Output streams default to [`SandboxStdio::Null`] so callers cannot
+    /// accidentally inherit raw terminal stdout/stderr; callers that want to
+    /// observe output must opt into [`SandboxStdio::Piped`] explicitly.
     pub fn new(program: impl Into<OsString>) -> Self {
         Self {
             program: program.into(),
@@ -686,8 +688,8 @@ impl SandboxedCommand {
             current_dir: None,
             #[cfg(unix)]
             current_dir_file: None,
-            stdout: SandboxStdio::Inherit,
-            stderr: SandboxStdio::Inherit,
+            stdout: SandboxStdio::Null,
+            stderr: SandboxStdio::Null,
             stdin: SandboxStdio::Inherit,
         }
     }

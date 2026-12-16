@@ -79,18 +79,18 @@ fn mask_dashboard_webhook(
     if !lpm_common::secret_mask::has_active_patterns() {
         return webhook;
     }
-    let sets = lpm_common::secret_mask::active_pattern_snapshot();
-    if sets.is_empty() {
+    let merged = lpm_common::secret_mask::active_merged_pattern_set();
+    if merged.is_empty() {
         return webhook;
     }
 
     let mut changed = false;
-    let path = lpm_common::secret_mask::apply_pattern_sets_str(&sets, &webhook.path);
+    let path = lpm_common::secret_mask::mask_str(&merged, &webhook.path);
     changed |= matches!(path, std::borrow::Cow::Owned(_));
-    let summary = lpm_common::secret_mask::apply_pattern_sets_str(&sets, &webhook.summary);
+    let summary = lpm_common::secret_mask::mask_str(&merged, &webhook.summary);
     changed |= matches!(summary, std::borrow::Cow::Owned(_));
     let signature_diagnostic = webhook.signature_diagnostic.as_deref().map(|diag| {
-        let masked = lpm_common::secret_mask::apply_pattern_sets_str(&sets, diag);
+        let masked = lpm_common::secret_mask::mask_str(&merged, diag);
         if matches!(masked, std::borrow::Cow::Owned(_)) {
             changed = true;
         }
@@ -98,19 +98,16 @@ fn mask_dashboard_webhook(
     });
     let mask_headers_if_changed = |headers: &std::collections::HashMap<String, String>| {
         let any = headers.iter().any(|(k, v)| {
-            sets.iter()
-                .any(|s| lpm_common::secret_mask::matches_any(s, k.as_bytes()))
-                || sets
-                    .iter()
-                    .any(|s| lpm_common::secret_mask::matches_any(s, v.as_bytes()))
+            lpm_common::secret_mask::matches_any(&merged, k.as_bytes())
+                || lpm_common::secret_mask::matches_any(&merged, v.as_bytes())
         });
         if !any {
             return None;
         }
         let mut out = std::collections::HashMap::with_capacity(headers.len());
         for (k, v) in headers {
-            let mk = lpm_common::secret_mask::apply_pattern_sets_str(&sets, k).into_owned();
-            let mv = lpm_common::secret_mask::apply_pattern_sets_str(&sets, v).into_owned();
+            let mk = lpm_common::secret_mask::mask_str(&merged, k).into_owned();
+            let mv = lpm_common::secret_mask::mask_str(&merged, v).into_owned();
             out.insert(mk, mv);
         }
         Some(out)
@@ -119,10 +116,9 @@ fn mask_dashboard_webhook(
     changed |= req_headers.is_some();
     let resp_headers = mask_headers_if_changed(&webhook.response_headers);
     changed |= resp_headers.is_some();
-    let req_body = lpm_common::secret_mask::apply_pattern_sets_bytes(&sets, &webhook.request_body);
+    let req_body = lpm_common::secret_mask::mask_bytes_cow(&merged, &webhook.request_body);
     changed |= matches!(req_body, std::borrow::Cow::Owned(_));
-    let resp_body =
-        lpm_common::secret_mask::apply_pattern_sets_bytes(&sets, &webhook.response_body);
+    let resp_body = lpm_common::secret_mask::mask_bytes_cow(&merged, &webhook.response_body);
     changed |= matches!(resp_body, std::borrow::Cow::Owned(_));
 
     if !changed {

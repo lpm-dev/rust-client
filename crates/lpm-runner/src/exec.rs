@@ -13,7 +13,7 @@ use lpm_runtime::effective::{PathNodeVersionCache, RecordedNodeVersions};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 
 const SUPPORTED_FILE_TYPES: &str = ".js, .mjs, .cjs, .ts, .tsx, .mts, .cts";
 const LPM_TS_RUNTIME_LOADER_VERSION: &str = "3";
@@ -251,12 +251,21 @@ pub fn execute_exec_plan_with_config_and_signals(
     signals: &crate::execution::ExecutionSignals,
 ) -> Result<(), LpmError> {
     let resolved = dotenv::resolve_project_environment(plan.env_mode.as_deref(), config)?;
-    let mut env_vars = dotenv::load_project_env_unvalidated_with_config(
+    let load_mode = dotenv::resolved_load_mode(&resolved);
+    let mut layers = dotenv::load_project_env_layers_for_resolved(
         project_dir,
-        plan.env_mode.as_deref(),
+        &resolved,
         config,
         dotenv::OverridePolicy::Apply,
     )?;
+    let classification = layers.classify_hidden_values(
+        load_mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),
+        config.and_then(|config| config.env_schema.as_ref()),
+    );
+    let _mask_guard = classification
+        .pattern_set
+        .map(lpm_common::secret_mask::activate_for_session);
+    let mut env_vars = layers.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, &resolved.canonical);
     let validator = config
         .filter(|_| !plan.no_env_check)
@@ -276,12 +285,7 @@ pub fn execute_exec_plan_with_config_and_signals(
     let env_vars = env_vars.into_vars();
 
     let mut command = Command::new(&plan.command.program);
-    command
-        .args(&plan.command.args)
-        .current_dir(project_dir)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+    command.args(&plan.command.args).current_dir(project_dir);
 
     shell::strip_inherited_env_hooks(&mut command);
     if !env_vars.is_empty() {
