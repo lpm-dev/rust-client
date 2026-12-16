@@ -349,23 +349,43 @@ struct LoadedAnalysis {
 }
 
 impl PackageInventory {
-    /// Build a package inventory from a project directory.
-    ///
-    /// Cheap pre-discovery: read the project's lockfile and return the
-    /// resulting [`DiscoveryResult`] without loading any behavioral
-    /// analyses. Does NOT touch the LPM store.
-    ///
-    /// Callers that need to take the store lock around the
-    /// store-touching part of inventory load should call this first to
-    /// learn `discovery.manager`, then conditionally lock and call
-    /// [`PackageInventory::from_discovery_with_options`].
-    pub fn discover(
+    /// Discover packages for `lpm query`, deferring LPM scope derivation,
+    /// workspace-root projection, and dependency-edge population unless needed.
+    pub(crate) fn discover_for_query(
         project_dir: &Path,
+        include_workspace_root: bool,
+        populate_lpm_dependencies: bool,
     ) -> Result<discovery::DiscoveryResult, lpm_common::LpmError> {
-        discovery::discover_packages_retaining_parsed_lpm_lockfile(project_dir)
+        discovery::discover_packages_for_query(
+            project_dir,
+            include_workspace_root,
+            populate_lpm_dependencies,
+        )
     }
 
-    /// [`Self::discover`] with the lockfile search stopped at `boundary`.
+    /// Discover packages strictly from the project's lockfile without touching
+    /// `node_modules` or the package store.
+    pub(crate) fn discover_from_lockfile_only(
+        project_dir: &Path,
+        include_workspace_root: bool,
+    ) -> Result<discovery::DiscoveryResult, lpm_common::LpmError> {
+        discovery::discover_packages_from_lockfile_only(project_dir, include_workspace_root)
+    }
+
+    /// Build a lockfile-only inventory with no store baseline index, no
+    /// behavioral analyses, and no directory probes.
+    pub(crate) fn from_lockfile_only(discovery: discovery::DiscoveryResult) -> Self {
+        let count = discovery.packages.len();
+        Self {
+            discovery,
+            analyses: vec![None; count],
+            source_paths: vec![None; count],
+            not_installed: vec![false; count],
+            baseline_index: None,
+        }
+    }
+
+    /// Discover packages with the lockfile search stopped at `boundary`.
     pub(crate) fn discover_within(
         project_dir: &Path,
         boundary: &Path,
@@ -1009,6 +1029,24 @@ pub(crate) fn open_package_source_directory(
         .map(|source| source.directory)
 }
 
+/// Open a package source using component-by-component no-follow checks and
+/// return both its handle and its resolved filesystem path. Fails closed if
+/// the source cannot be safely opened.
+pub(crate) fn open_verified_package_source_path(
+    project_root: Option<&cap_std::fs::Dir>,
+    project_root_path: &Path,
+    package: &DiscoveredPackage,
+    lpm_root: Option<&lpm_common::LpmRoot>,
+    baseline_index: Option<&ProjectV2BaselineIndex>,
+) -> io::Result<(cap_std::fs::Dir, PathBuf)> {
+    let opened = open_package_source(project_root, package, lpm_root, baseline_index)?;
+    let abs_path = match opened.origin {
+        SourceOrigin::Project => project_root_path.join(&opened.path),
+        SourceOrigin::Store | SourceOrigin::LocalDirectory => opened.path,
+    };
+    Ok((opened.directory, abs_path))
+}
+
 /// Opens the bytes a package was published with, for consumers that must
 /// never read what an install script or patch changed: a `file:` or `link:`
 /// dependency's own directory, else the store's pristine copy of the
@@ -1254,6 +1292,8 @@ mod tests {
             packages: vec![first, second],
             lpm_lockfile: None,
             workspace_root: None,
+            dev_optional_paths: std::collections::HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
         };
 
         let analyses = load_behavioral_analyses(&discovery, lpm_store::StoreVersion::V1).analyses;
@@ -1304,6 +1344,8 @@ mod tests {
             ],
             lpm_lockfile: None,
             workspace_root: None,
+            dev_optional_paths: std::collections::HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
         };
 
         let loaded = load_behavioral_analyses_with_index(&discovery, None, None);
@@ -1332,6 +1374,8 @@ mod tests {
             }],
             lpm_lockfile: None,
             workspace_root: None,
+            dev_optional_paths: std::collections::HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
         };
 
         let loaded = load_behavioral_analyses_with_index(&discovery, None, None);
@@ -1412,6 +1456,8 @@ mod tests {
             ],
             lpm_lockfile: None,
             workspace_root: None,
+            dev_optional_paths: std::collections::HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
         };
 
         let analyses = load_behavioral_analyses_with_index(&discovery, None, None).analyses;
@@ -1461,6 +1507,8 @@ mod tests {
             packages: vec![present, skipped],
             lpm_lockfile: None,
             workspace_root: None,
+            dev_optional_paths: std::collections::HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
         };
 
         let mut inv = PackageInventory::from_discovery_with_options(
@@ -1524,6 +1572,8 @@ mod tests {
             packages,
             lpm_lockfile: None,
             workspace_root: None,
+            dev_optional_paths: std::collections::HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
         };
         let baseline_index = build_project_v2_baseline_index(
             &project_root,

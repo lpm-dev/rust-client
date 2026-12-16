@@ -168,15 +168,82 @@ impl<'de> serde::Deserialize<'de> for ScriptHashManifest {
     }
 }
 
+enum PackageDirSource<'a> {
+    Path(&'a Path),
+    CapDir {
+        dir: &'a cap_std::fs::Dir,
+        display_path: &'a Path,
+    },
+}
+
 /// Read and hash lifecycle scripts, distinguishing invalid bytes from absent scripts.
 pub fn try_compute_script_hash_with_phase_bodies(
     store_pkg_dir: &Path,
 ) -> Result<Option<ScriptHashWithPhaseBodies>, lpm_common::LpmError> {
-    let pkg_json_path = store_pkg_dir.join("package.json");
-    let (content, _) = lpm_common::read_text_regular_file_capped_with_metadata(
-        &pkg_json_path,
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    )?;
+    try_compute_script_hash_inner(PackageDirSource::Path(store_pkg_dir))
+}
+
+/// Read and hash lifecycle scripts strictly through a verified `cap_std::fs::Dir`
+/// handle without following symlinks for `package.json`, `binding.gyp`, or
+/// delegated script files.
+pub fn try_compute_script_hash_with_phase_bodies_in_dir(
+    dir: &cap_std::fs::Dir,
+    display_path: &Path,
+) -> Result<Option<ScriptHashWithPhaseBodies>, lpm_common::LpmError> {
+    try_compute_script_hash_inner(PackageDirSource::CapDir { dir, display_path })
+}
+
+fn read_manifest_from_source(
+    source: &PackageDirSource<'_>,
+) -> Result<(String, PathBuf), lpm_common::LpmError> {
+    match source {
+        PackageDirSource::Path(store_pkg_dir) => {
+            let pkg_json_path = store_pkg_dir.join("package.json");
+            let (content, _) = lpm_common::read_text_regular_file_capped_with_metadata(
+                &pkg_json_path,
+                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+            )?;
+            Ok((content, pkg_json_path))
+        }
+        PackageDirSource::CapDir { dir, display_path } => {
+            use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
+            let pkg_json_path = display_path.join("package.json");
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.read(true).follow(FollowSymlinks::No).nonblock(true);
+            let file = dir.open_with("package.json", &options)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(lpm_common::LpmError::Store(format!(
+                    "installed manifest {} is not a regular file",
+                    pkg_json_path.display()
+                )));
+            }
+            let content = lpm_common::read_text_file_capped_from_open_file_with_known_size(
+                file.into_std(),
+                &pkg_json_path,
+                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                metadata.len(),
+            )?;
+            Ok((content, pkg_json_path))
+        }
+    }
+}
+
+fn has_binding_gyp_in_source(source: &PackageDirSource<'_>) -> bool {
+    match source {
+        PackageDirSource::Path(store_pkg_dir) => {
+            crate::native_build::has_binding_gyp(store_pkg_dir)
+        }
+        PackageDirSource::CapDir { dir, .. } => dir
+            .symlink_metadata(crate::native_build::BINDING_GYP)
+            .is_ok_and(|meta| meta.is_file() && !meta.is_symlink()),
+    }
+}
+
+fn try_compute_script_hash_inner(
+    source: PackageDirSource<'_>,
+) -> Result<Option<ScriptHashWithPhaseBodies>, lpm_common::LpmError> {
+    let (content, pkg_json_path) = read_manifest_from_source(&source)?;
     let invalid = |detail: &str| {
         lpm_common::LpmError::Store(format!(
             "installed manifest {} {detail}",
@@ -204,7 +271,7 @@ pub fn try_compute_script_hash_with_phase_bodies(
             .get("preinstall")
             .and_then(serde_json::Value::as_str),
         manifest.gypfile,
-    ) && crate::native_build::has_binding_gyp(store_pkg_dir))
+    ) && has_binding_gyp_in_source(&source))
     .then_some(crate::native_build::IMPLIED_INSTALL_SCRIPT);
 
     let mut hasher = Sha256::new();
@@ -252,7 +319,7 @@ pub fn try_compute_script_hash_with_phase_bodies(
         // the sentinel as a stable marker. Either way, the hash is
         // deterministic.
         if let Some(rel_path) = extract_delegate_path(body) {
-            hash_delegate_graph(&mut hasher, store_pkg_dir, &rel_path);
+            hash_delegate_graph(&mut hasher, &source, &rel_path);
         }
     }
 
@@ -284,7 +351,7 @@ struct Queued {
 /// them only as many as the walk can still read matter, and whether any are
 /// left when it stops, which decides the limit marker. Queueing every
 /// import cost a path per candidate and a sort, for files of any size.
-fn hash_delegate_graph(hasher: &mut Sha256, store_pkg_dir: &Path, rel_path: &str) {
+fn hash_delegate_graph(hasher: &mut Sha256, source: &PackageDirSource<'_>, rel_path: &str) {
     let Some(entry_rel) = normalize_relative_path(rel_path) else {
         hasher.update([DELEGATE_SEP]);
         hasher.update(rel_path.as_bytes());
@@ -293,9 +360,14 @@ fn hash_delegate_graph(hasher: &mut Sha256, store_pkg_dir: &Path, rel_path: &str
         return;
     };
 
-    let root = store_pkg_dir
-        .canonicalize()
-        .unwrap_or_else(|_| store_pkg_dir.to_path_buf());
+    let root = match source {
+        PackageDirSource::Path(store_pkg_dir) => Some(
+            store_pkg_dir
+                .canonicalize()
+                .unwrap_or_else(|_| store_pkg_dir.to_path_buf()),
+        ),
+        PackageDirSource::CapDir { .. } => None,
+    };
     let mut queued_paths = HashSet::from([entry_rel.clone()]);
     let mut queue = VecDeque::from([Queued {
         rel: entry_rel,
@@ -314,7 +386,7 @@ fn hash_delegate_graph(hasher: &mut Sha256, store_pkg_dir: &Path, rel_path: &str
         batches += 1;
         let batch = batches;
 
-        hash_delegate_file(hasher, store_pkg_dir, &root, &file, |bytes, base| {
+        hash_delegate_file(hasher, source, root.as_deref(), &file, |bytes, base| {
             let remaining = MAX_DELEGATE_GRAPH_FILES - visited;
             let next = select_candidates(bytes, base, remaining, &seen, &queued_paths);
             if next.any {
@@ -342,12 +414,49 @@ fn hash_delegate_graph(hasher: &mut Sha256, store_pkg_dir: &Path, rel_path: &str
     }
 }
 
+/// Read a delegate file strictly inside `dir`. `cap_std::fs::Dir` enforces
+/// capability containment so symlinks staying inside the package resolve to
+/// their in-package target (matching the path-based approval hash) while any
+/// symlink escaping the package is rejected.
+fn read_delegate_in_cap_dir(dir: &cap_std::fs::Dir, rel: &Path) -> Result<Vec<u8>, &'static [u8]> {
+    use cap_fs_ext::OpenOptionsSyncExt as _;
+
+    for component in rel.components() {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(b"<delegate-outside-package>");
+        }
+    }
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).nonblock(true);
+    let file = dir.open_with(rel, &options).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            b"<delegate-outside-package>".as_slice()
+        } else {
+            b"<delegate-unreadable>".as_slice()
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|_| b"<delegate-unreadable>".as_slice())?;
+    if !meta.is_file() || meta.len() > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
+        return Err(b"<delegate-unreadable>");
+    }
+    let mut std_file = file.into_std();
+    lpm_common::read_opened_file_capped(
+        &mut std_file,
+        rel,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        meta.len(),
+    )
+    .map_err(|_| b"<delegate-unreadable>".as_slice())
+}
+
 /// Hashes one file of the graph and, unless it is at the depth limit, hands
 /// its bytes and directory to `queue_imports`.
 fn hash_delegate_file(
     hasher: &mut Sha256,
-    store_pkg_dir: &Path,
-    root: &Path,
+    source: &PackageDirSource<'_>,
+    root: Option<&Path>,
     file: &Queued,
     queue_imports: impl FnOnce(&[u8], &Path),
 ) {
@@ -356,18 +465,32 @@ fn hash_delegate_file(
     hasher.update(rel_display.as_bytes());
     hasher.update([FIELD_SEP]);
 
-    let abs = store_pkg_dir.join(&file.rel);
-    let Ok(canonical) = abs.canonicalize() else {
-        hasher.update(b"<delegate-unreadable>");
-        return;
-    };
-    if !canonical.starts_with(root) {
-        hasher.update(b"<delegate-outside-package>");
-        return;
-    }
-    let Ok(bytes) = std::fs::read(&canonical) else {
-        hasher.update(b"<delegate-unreadable>");
-        return;
+    let bytes = match source {
+        PackageDirSource::Path(store_pkg_dir) => {
+            let abs = store_pkg_dir.join(&file.rel);
+            let Ok(canonical) = abs.canonicalize() else {
+                hasher.update(b"<delegate-unreadable>");
+                return;
+            };
+            if let Some(root) = root
+                && !canonical.starts_with(root)
+            {
+                hasher.update(b"<delegate-outside-package>");
+                return;
+            }
+            let Ok(bytes) = std::fs::read(&canonical) else {
+                hasher.update(b"<delegate-unreadable>");
+                return;
+            };
+            bytes
+        }
+        PackageDirSource::CapDir { dir, .. } => match read_delegate_in_cap_dir(dir, &file.rel) {
+            Ok(bytes) => bytes,
+            Err(sentinel) => {
+                hasher.update(sentinel);
+                return;
+            }
+        },
     };
     let mut inner = Sha256::new();
     inner.update(&bytes);
@@ -1435,7 +1558,7 @@ mod tests {
             let mut old = Sha256::new();
             old_hash_delegate_graph(&mut old, dir, entry);
             let mut new = Sha256::new();
-            hash_delegate_graph(&mut new, dir, entry);
+            hash_delegate_graph(&mut new, &PackageDirSource::Path(dir), entry);
             assert_eq!(
                 hex_lower(&new.finalize()),
                 hex_lower(&old.finalize()),

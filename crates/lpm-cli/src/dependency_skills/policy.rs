@@ -336,7 +336,20 @@ fn malware_before_child(selector: &Selector) -> bool {
             parts.iter().any(malware_before_child)
         }
         Selector::Not(inner) => malware_before_child(inner),
-        Selector::PseudoClass(_) | Selector::Id(_) | Selector::Skill(_) => false,
+        Selector::PseudoClass(_)
+        | Selector::Id(_)
+        | Selector::Attr(_)
+        | Selector::Semver(_)
+        | Selector::SourceType(_)
+        | Selector::Script(_)
+        | Selector::Provenance(_)
+        | Selector::Age(_)
+        | Selector::Size(_)
+        | Selector::Platform(_)
+        | Selector::Engine { .. }
+        | Selector::Domain(_)
+        | Selector::TestOnly(_)
+        | Selector::Skill(_) => false,
     }
 }
 
@@ -348,7 +361,20 @@ fn standalone_root(selector: &Selector) -> Option<PseudoClass> {
         Selector::PseudoClass(class @ (PseudoClass::Root | PseudoClass::WorkspaceRoot)) => {
             Some(*class)
         }
-        Selector::PseudoClass(_) | Selector::Id(_) | Selector::Skill(_) => None,
+        Selector::PseudoClass(_)
+        | Selector::Id(_)
+        | Selector::Attr(_)
+        | Selector::Semver(_)
+        | Selector::SourceType(_)
+        | Selector::Script(_)
+        | Selector::Provenance(_)
+        | Selector::Age(_)
+        | Selector::Size(_)
+        | Selector::Platform(_)
+        | Selector::Engine { .. }
+        | Selector::Domain(_)
+        | Selector::TestOnly(_)
+        | Selector::Skill(_) => None,
         Selector::And(parts) | Selector::Or(parts) | Selector::Is(parts) => {
             parts.iter().find_map(standalone_root)
         }

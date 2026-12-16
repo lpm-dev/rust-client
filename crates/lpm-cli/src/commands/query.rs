@@ -24,14 +24,15 @@ use lpm_common::color::Painted;
 use lpm_registry::RegistryClient;
 use lpm_security::behavioral::PackageAnalysis;
 use lpm_security::query::{
-    self, DepGraph, DepGraphEntry, EvalCache, ExpectConstraint, PackageContext, PseudoClass,
-    QueryCapabilities, Selector, Severity, Truth, UnsupportedSelector, count_all_tags,
-    evaluate_with_cache, evaluate_with_key, parse_selector,
+    self, DepGraph, DepGraphEntry, EvalCache, ExpectConstraint, PackageContext,
+    PackageLockfileFacts, PackageManifestFacts, PackagePlatformFacts, PackageProvenanceFact,
+    PackageScopeFacts, PseudoClass, QueryCapabilities, Selector, Severity, SourceKind, Truth,
+    UnsupportedSelector, count_all_tags, evaluate_with_cache, evaluate_with_key, parse_selector,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// Lifecycle script phases to check for `has_scripts`.
 const LIFECYCLE_SCRIPTS: &[&str] = &["preinstall", "install", "postinstall", "prepare"];
@@ -46,6 +47,20 @@ const QUERY_CLI_CAPABILITIES: QueryCapabilities = QueryCapabilities::IDENTITY
     .union(QueryCapabilities::VULNERABILITIES)
     .union(QueryCapabilities::DEPRECATIONS)
     .union(QueryCapabilities::SKILLS)
+    .union(QueryCapabilities::DEPENDENCY_GRAPH)
+    .union(QueryCapabilities::ROOT)
+    .union(QueryCapabilities::WORKSPACE_ROOT)
+    .union(QueryCapabilities::SCOPE)
+    .union(QueryCapabilities::ATTRIBUTES)
+    .union(QueryCapabilities::LOCKFILE_METADATA)
+    .union(QueryCapabilities::MANIFEST_METADATA)
+    .union(QueryCapabilities::TRUST);
+
+const FROM_LOCKFILE_CAPABILITIES: QueryCapabilities = QueryCapabilities::IDENTITY
+    .union(QueryCapabilities::ATTRIBUTES)
+    .union(QueryCapabilities::SCOPE)
+    .union(QueryCapabilities::LOCKFILE_METADATA)
+    .union(QueryCapabilities::TRUST)
     .union(QueryCapabilities::DEPENDENCY_GRAPH)
     .union(QueryCapabilities::ROOT)
     .union(QueryCapabilities::WORKSPACE_ROOT);
@@ -68,6 +83,218 @@ impl fmt::Display for QueryFormat {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct LockfileFieldRequirements {
+    source_kind: bool,
+    patched: bool,
+    provenance: bool,
+    signed: bool,
+    integrity: bool,
+    age: bool,
+    size: bool,
+    platform: bool,
+    engine: bool,
+    multi_version: bool,
+    multi_instance: bool,
+    multi_source: bool,
+}
+
+impl LockfileFieldRequirements {
+    fn from_selector(selector: &Selector) -> Self {
+        let mut req = Self::default();
+        req.collect(selector);
+        req
+    }
+
+    fn collect(&mut self, selector: &Selector) {
+        match selector {
+            Selector::PseudoClass(class) => match class {
+                PseudoClass::Patched => self.patched = true,
+                PseudoClass::Provenance => self.provenance = true,
+                PseudoClass::Signed => self.signed = true,
+                PseudoClass::Integrity => self.integrity = true,
+                PseudoClass::Platform => self.platform = true,
+                PseudoClass::MultiVersion => self.multi_version = true,
+                PseudoClass::MultiInstance => self.multi_instance = true,
+                PseudoClass::MultiSource => self.multi_source = true,
+                _ => {}
+            },
+            Selector::SourceType(_) => self.source_kind = true,
+            Selector::Provenance(_) => self.provenance = true,
+            Selector::Age(_) => self.age = true,
+            Selector::Size(_) => self.size = true,
+            Selector::Platform(_) => self.platform = true,
+            Selector::Engine { .. } => self.engine = true,
+            Selector::And(parts) | Selector::Or(parts) | Selector::Is(parts) => {
+                for part in parts {
+                    self.collect(part);
+                }
+            }
+            Selector::Not(inner) => self.collect(inner),
+            Selector::DirectChild { parent, child } => {
+                self.collect(parent);
+                self.collect(child);
+            }
+            Selector::Id(_)
+            | Selector::Attr(_)
+            | Selector::Semver(_)
+            | Selector::Script(_)
+            | Selector::Domain(_)
+            | Selector::TestOnly(_)
+            | Selector::Skill(_) => {}
+        }
+    }
+
+    fn any(self) -> bool {
+        self.source_kind
+            || self.patched
+            || self.provenance
+            || self.signed
+            || self.integrity
+            || self.age
+            || self.size
+            || self.platform
+            || self.engine
+            || self.multi_version
+            || self.multi_instance
+            || self.multi_source
+    }
+
+    fn without(self, already: Self) -> Self {
+        Self {
+            source_kind: self.source_kind && !already.source_kind,
+            patched: self.patched && !already.patched,
+            provenance: self.provenance && !already.provenance,
+            signed: self.signed && !already.signed,
+            integrity: self.integrity && !already.integrity,
+            age: self.age && !already.age,
+            size: self.size && !already.size,
+            platform: self.platform && !already.platform,
+            engine: self.engine && !already.engine,
+            multi_version: self.multi_version && !already.multi_version,
+            multi_instance: self.multi_instance && !already.multi_instance,
+            multi_source: self.multi_source && !already.multi_source,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ScopeFieldRequirements {
+    prod_dev: bool,
+    optional: bool,
+    peer: bool,
+    direct: bool,
+}
+
+impl ScopeFieldRequirements {
+    fn from_selector(selector: &Selector) -> Self {
+        let mut req = Self::default();
+        req.collect(selector);
+        req
+    }
+
+    fn collect(&mut self, selector: &Selector) {
+        match selector {
+            Selector::PseudoClass(PseudoClass::Prod | PseudoClass::Dev) => self.prod_dev = true,
+            Selector::PseudoClass(PseudoClass::Optional) => self.optional = true,
+            Selector::PseudoClass(PseudoClass::Peer) => self.peer = true,
+            Selector::PseudoClass(PseudoClass::Direct | PseudoClass::Transitive) => {
+                self.direct = true;
+            }
+            Selector::And(parts) | Selector::Or(parts) | Selector::Is(parts) => {
+                for part in parts {
+                    self.collect(part);
+                }
+            }
+            Selector::Not(inner) => self.collect(inner),
+            Selector::DirectChild { parent, child } => {
+                self.collect(parent);
+                self.collect(child);
+            }
+            _ => {}
+        }
+    }
+
+    fn any(self) -> bool {
+        self.prod_dev || self.optional || self.peer || self.direct
+    }
+
+    fn without(self, already: Self) -> Self {
+        Self {
+            prod_dev: self.prod_dev && !already.prod_dev,
+            optional: self.optional && !already.optional,
+            peer: self.peer && !already.peer,
+            direct: self.direct && !already.direct,
+        }
+    }
+
+    fn into_lpm_scope_fields(self) -> crate::commands::manifest_metadata::graph::LpmScopeFields {
+        crate::commands::manifest_metadata::graph::LpmScopeFields {
+            prod_dev: self.prod_dev,
+            optional: self.optional,
+            peer: self.peer,
+            direct: self.direct,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ManifestFieldRequirements {
+    license: bool,
+    private: bool,
+    script_phases: bool,
+    script_phases_includes_install: bool,
+}
+
+impl ManifestFieldRequirements {
+    fn from_selector(selector: &Selector) -> Self {
+        let mut req = Self::default();
+        req.collect(selector);
+        req
+    }
+
+    fn collect(&mut self, selector: &Selector) {
+        match selector {
+            Selector::Attr(attr) => match attr.name {
+                lpm_security::query::AttrName::License => self.license = true,
+                lpm_security::query::AttrName::Private => self.private = true,
+                _ => {}
+            },
+            Selector::Script(phases) => {
+                self.script_phases = true;
+                if phases.iter().any(|phase| phase == "install") {
+                    self.script_phases_includes_install = true;
+                }
+            }
+            Selector::And(parts) | Selector::Or(parts) | Selector::Is(parts) => {
+                for part in parts {
+                    self.collect(part);
+                }
+            }
+            Selector::Not(inner) => self.collect(inner),
+            Selector::DirectChild { parent, child } => {
+                self.collect(parent);
+                self.collect(child);
+            }
+            _ => {}
+        }
+    }
+
+    fn any(self) -> bool {
+        self.license || self.private || self.script_phases
+    }
+
+    fn without(self, already: Self) -> Self {
+        Self {
+            license: self.license && !already.license,
+            private: self.private && !already.private,
+            script_phases: self.script_phases && !already.script_phases,
+            script_phases_includes_install: self.script_phases_includes_install
+                && !already.script_phases_includes_install,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct QueryDataRequirements {
     analysis: bool,
     scripts: bool,
@@ -75,6 +302,10 @@ struct QueryDataRequirements {
     vulnerabilities: bool,
     deprecations: bool,
     skills: bool,
+    scope_fields: ScopeFieldRequirements,
+    lockfile_fields: LockfileFieldRequirements,
+    manifest_fields: ManifestFieldRequirements,
+    trust: bool,
 }
 
 impl QueryDataRequirements {
@@ -88,6 +319,10 @@ impl QueryDataRequirements {
                 vulnerabilities: true,
                 deprecations: false,
                 skills: false,
+                scope_fields: ScopeFieldRequirements::default(),
+                lockfile_fields: LockfileFieldRequirements::default(),
+                manifest_fields: ManifestFieldRequirements::default(),
+                trust: false,
             };
         }
         let Some(selector) = selector else {
@@ -101,6 +336,22 @@ impl QueryDataRequirements {
             vulnerabilities: caps.contains(QueryCapabilities::VULNERABILITIES),
             deprecations: caps.contains(QueryCapabilities::DEPRECATIONS),
             skills: caps.contains(QueryCapabilities::SKILLS),
+            scope_fields: if caps.contains(QueryCapabilities::SCOPE) {
+                ScopeFieldRequirements::from_selector(selector)
+            } else {
+                ScopeFieldRequirements::default()
+            },
+            lockfile_fields: if caps.contains(QueryCapabilities::LOCKFILE_METADATA) {
+                LockfileFieldRequirements::from_selector(selector)
+            } else {
+                LockfileFieldRequirements::default()
+            },
+            manifest_fields: if caps.contains(QueryCapabilities::MANIFEST_METADATA) {
+                ManifestFieldRequirements::from_selector(selector)
+            } else {
+                ManifestFieldRequirements::default()
+            },
+            trust: caps.contains(QueryCapabilities::TRUST),
         }
     }
 
@@ -121,6 +372,10 @@ impl QueryDataRequirements {
             vulnerabilities: verbose_json,
             deprecations: false,
             skills: false,
+            scope_fields: ScopeFieldRequirements::default(),
+            lockfile_fields: LockfileFieldRequirements::default(),
+            manifest_fields: ManifestFieldRequirements::default(),
+            trust: false,
         }
     }
 
@@ -133,11 +388,15 @@ impl QueryDataRequirements {
             vulnerabilities: self.vulnerabilities && !already.vulnerabilities,
             deprecations: self.deprecations && !already.deprecations,
             skills: self.skills && !already.skills,
+            scope_fields: self.scope_fields.without(already.scope_fields),
+            lockfile_fields: self.lockfile_fields.without(already.lockfile_fields),
+            manifest_fields: self.manifest_fields.without(already.manifest_fields),
+            trust: self.trust && !already.trust,
         }
     }
 
     fn needs_disk_state(self) -> bool {
-        self.scripts || self.built || self.skills
+        self.scripts || self.built || self.skills || self.manifest_fields.any()
     }
 }
 
@@ -190,6 +449,7 @@ pub(crate) async fn run(
     verbose: bool,
     expectation: Option<ExpectConstraint>,
     format: QueryFormat,
+    from_lockfile: bool,
 ) -> Result<(), LpmError> {
     debug_assert_ne!(
         count_mode,
@@ -199,15 +459,40 @@ pub(crate) async fn run(
     let store_version = lpm_store::StoreVersion::from_env();
     let (selector_raw, selector) = selector.map(QuerySelector::into_parts).unzip();
     let selector_str = selector_raw.as_deref();
-    let filter_requirements = QueryDataRequirements::for_filter(selector.as_ref(), count_mode);
-    let display_requirements =
-        QueryDataRequirements::for_display(count_mode, json_output, verbose, format);
-    let mut pre_discovery = PackageInventory::discover(project_dir)?;
-    if selector
-        .as_ref()
-        .is_some_and(|selector| selector.uses_workspace_root())
+    if from_lockfile
+        && let Some(selector) = selector.as_ref()
+        && let Some(unsupported) = selector.first_unsupported_capability(FROM_LOCKFILE_CAPABILITIES)
     {
-        pre_discovery.include_workspace_root_graph();
+        return Err(LpmError::Query(format!(
+            "`{}` cannot be evaluated with `--from-lockfile` because it requires reading installed files or querying remote registries",
+            unsupported.display_name()
+        )));
+    }
+    let filter_requirements = QueryDataRequirements::for_filter(selector.as_ref(), count_mode);
+    let display_requirements = if from_lockfile {
+        QueryDataRequirements::default()
+    } else {
+        QueryDataRequirements::for_display(count_mode, json_output, verbose, format)
+    };
+    let include_workspace_root = selector
+        .as_ref()
+        .is_some_and(|selector| selector.uses_workspace_root());
+    let populate_lpm_dependencies =
+        filter_requirements.vulnerabilities || display_requirements.vulnerabilities;
+    let mut pre_discovery = if from_lockfile {
+        PackageInventory::discover_from_lockfile_only(project_dir, include_workspace_root)?
+    } else {
+        PackageInventory::discover_for_query(
+            project_dir,
+            include_workspace_root,
+            populate_lpm_dependencies,
+        )?
+    };
+    if include_workspace_root {
+        pre_discovery.include_workspace_root_graph_with_options(
+            from_lockfile,
+            !from_lockfile && populate_lpm_dependencies,
+        );
     }
     let is_lpm_project =
         pre_discovery.manager == crate::commands::audit::discovery::ManagerKind::Lpm;
@@ -218,7 +503,7 @@ pub(crate) async fn run(
         ));
     }
 
-    let lpm_root = if is_lpm_project {
+    let lpm_root = if is_lpm_project && !from_lockfile {
         Some(lpm_common::LpmRoot::from_env()?)
     } else {
         None
@@ -241,10 +526,52 @@ pub(crate) async fn run(
     let run_single_lock_local = !count_mode && !needs_network_filter;
 
     let mut disk_state = PackageDiskState::default();
+    let mut metadata_state = QueryMetadataState::default();
     let mut external_state = ExternalPackageState::default();
     let mut precomputed_eval: Option<(Vec<usize>, usize)> = None;
 
-    let mut inv: PackageInventory = if run_single_lock_local {
+    let mut inv: PackageInventory = if from_lockfile {
+        let selector_ref = selector
+            .as_ref()
+            .expect("clap requires a selector unless --count");
+        let mut inv = PackageInventory::from_lockfile_only(pre_discovery);
+        if !inv.discovery.packages.is_empty() {
+            metadata_state = QueryMetadataState::load(
+                &mut inv,
+                is_lpm_project,
+                filter_requirements,
+                None,
+                true,
+            )?;
+            let root_dep_names = if needs_dependency_graph && uses_root_anchor && !is_lpm_project {
+                read_root_dependencies(&inv.discovery.project_root)?
+            } else {
+                HashSet::new()
+            };
+            let workspace_root_dep_names = if needs_dependency_graph
+                && selector_ref.uses_workspace_root()
+                && let Some(workspace) = inv.discovery.workspace_root.as_ref()
+            {
+                read_root_dependencies(&workspace.project_root)?
+            } else {
+                HashSet::new()
+            };
+            precomputed_eval = Some(evaluate_selector_matches(
+                &inv,
+                is_lpm_project,
+                selector_ref,
+                needs_dependency_graph,
+                filter_requirements,
+                &disk_state,
+                &metadata_state,
+                &external_state,
+                &root_dep_names,
+                &workspace_root_dep_names,
+                true,
+            ));
+        }
+        inv
+    } else if run_single_lock_local {
         let selector_ref = selector
             .as_ref()
             .expect("clap requires a selector unless --count");
@@ -271,6 +598,13 @@ pub(crate) async fn run(
                 if filter_requirements.analysis {
                     require_complete_analysis(&inv)?;
                 }
+                metadata_state = QueryMetadataState::load(
+                    &mut inv,
+                    is_lpm_project,
+                    filter_requirements,
+                    root,
+                    false,
+                )?;
                 let root_dep_names =
                     if needs_dependency_graph && uses_root_anchor && !is_lpm_project {
                         read_root_dependencies(&inv.discovery.project_root)?
@@ -292,9 +626,11 @@ pub(crate) async fn run(
                     needs_dependency_graph,
                     filter_requirements,
                     &disk_state,
+                    &metadata_state,
                     &external_state,
                     &root_dep_names,
                     &workspace_root_dep_names,
+                    false,
                 );
                 if format == QueryFormat::List && !matched.is_empty() {
                     if extra_display.analysis || extra_display.needs_disk_state() {
@@ -336,6 +672,15 @@ pub(crate) async fn run(
                     filter_requirements,
                 )?;
             }
+            if !count_mode {
+                metadata_state = QueryMetadataState::load(
+                    &mut inv,
+                    is_lpm_project,
+                    filter_requirements,
+                    Some(root),
+                    false,
+                )?;
+            }
             Ok(inv)
         })?
     } else {
@@ -348,6 +693,15 @@ pub(crate) async fn run(
         inv.retain_installed();
         if filter_requirements.needs_disk_state() {
             disk_state = load_package_disk_state(&inv, None, None, filter_requirements)?;
+        }
+        if !count_mode {
+            metadata_state = QueryMetadataState::load(
+                &mut inv,
+                is_lpm_project,
+                filter_requirements,
+                None,
+                false,
+            )?;
         }
         inv
     };
@@ -426,6 +780,7 @@ pub(crate) async fn run(
                 skills: None,
                 skill: None,
                 malware: None,
+                ..Default::default()
             })
             .collect::<Vec<_>>();
         run_count_mode(&contexts, json_output);
@@ -460,9 +815,11 @@ pub(crate) async fn run(
             needs_dependency_graph,
             filter_requirements,
             &disk_state,
+            &metadata_state,
             &external_state,
             &root_dep_names,
             &workspace_root_dep_names,
+            false,
         )
     };
 
@@ -623,11 +980,13 @@ pub(crate) async fn run(
                     if let Some(is_built) = disk_state.is_built(index) {
                         obj["is_built"] = serde_json::json!(is_built);
                     }
-                    obj["is_vulnerable"] = serde_json::json!(external_state.is_vulnerable(
-                        index,
-                        &pkg.name,
-                        &pkg.version
-                    ));
+                    if filter_requirements.vulnerabilities || display_requirements.vulnerabilities {
+                        obj["is_vulnerable"] = serde_json::json!(external_state.is_vulnerable(
+                            index,
+                            &pkg.name,
+                            &pkg.version
+                        ));
+                    }
                 }
                 obj
             })
@@ -751,10 +1110,28 @@ fn evaluate_selector_matches(
     needs_dependency_graph: bool,
     filter_requirements: QueryDataRequirements,
     disk_state: &PackageDiskState,
+    metadata_state: &QueryMetadataState,
     external_state: &ExternalPackageState,
     root_dep_names: &HashSet<String>,
     workspace_root_dep_names: &HashSet<String>,
+    from_lockfile: bool,
 ) -> (Vec<usize>, usize) {
+    let lockfile_facts = if filter_requirements.lockfile_fields.any() {
+        build_lockfile_facts(
+            inv,
+            is_lpm_project,
+            filter_requirements.lockfile_fields,
+            from_lockfile,
+        )
+    } else {
+        Vec::new()
+    };
+    let manifest_facts = if filter_requirements.manifest_fields.any() {
+        disk_state.manifest_fact_refs()
+    } else {
+        Vec::new()
+    };
+
     let make_context = |index: usize| {
         let pkg = &inv.discovery.packages[index];
         PackageContext {
@@ -778,6 +1155,11 @@ fn evaluate_selector_matches(
             skills: disk_state.skills(index),
             skill: None,
             malware: None,
+            scope: metadata_state.scope(index),
+            lockfile: lockfile_facts.get(index),
+            manifest: manifest_facts.get(index).and_then(Option::as_ref),
+            is_trusted: metadata_state.is_trusted(index),
+            now_unix_secs: metadata_state.now_unix_secs,
         }
     };
 
@@ -786,16 +1168,39 @@ fn evaluate_selector_matches(
         let empty_all = HashMap::new();
         let mut matched_indices = Vec::new();
         let mut undecided = 0usize;
-        for index in 0..inv.discovery.packages.len() {
-            let pkg = make_context(index);
-            match evaluate_with_key(selector, &pkg, "", &empty_graph, &empty_all) {
-                Truth::True => matched_indices.push(index),
-                Truth::Unknown => undecided += 1,
-                Truth::False => {}
+        if filter_requirements.lockfile_fields.engine {
+            let mut cache = EvalCache::new();
+            for index in 0..inv.discovery.packages.len() {
+                let pkg = make_context(index);
+                match evaluate_with_cache(selector, &pkg, "", &empty_graph, &empty_all, &mut cache)
+                {
+                    Truth::True => matched_indices.push(index),
+                    Truth::Unknown => undecided += 1,
+                    Truth::False => {}
+                }
+            }
+        } else {
+            for index in 0..inv.discovery.packages.len() {
+                let pkg = make_context(index);
+                match evaluate_with_key(selector, &pkg, "", &empty_graph, &empty_all) {
+                    Truth::True => matched_indices.push(index),
+                    Truth::Unknown => undecided += 1,
+                    Truth::False => {}
+                }
             }
         }
         return (matched_indices, undecided);
     }
+
+    let mut path_counts: HashMap<&str, usize> = HashMap::new();
+    let has_duplicate_paths = if !is_lpm_project {
+        for pkg in &inv.discovery.packages {
+            *path_counts.entry(pkg.path.as_str()).or_insert(0) += 1;
+        }
+        path_counts.values().any(|&count| count > 1)
+    } else {
+        false
+    };
 
     let owned_graph_keys: Vec<String> = if is_lpm_project {
         inv.discovery
@@ -803,10 +1208,23 @@ fn evaluate_selector_matches(
             .iter()
             .map(|package| package.analysis_key())
             .collect()
+    } else if has_duplicate_paths {
+        inv.discovery
+            .packages
+            .iter()
+            .enumerate()
+            .map(|(index, package)| {
+                if path_counts.get(package.path.as_str()).copied().unwrap_or(0) > 1 {
+                    format!("{}#{index}", package.path)
+                } else {
+                    package.path.clone()
+                }
+            })
+            .collect()
     } else {
         Vec::new()
     };
-    let graph_keys: Vec<&str> = if is_lpm_project {
+    let graph_keys: Vec<&str> = if is_lpm_project || has_duplicate_paths {
         owned_graph_keys.iter().map(String::as_str).collect()
     } else {
         inv.discovery
@@ -820,6 +1238,7 @@ fn evaluate_selector_matches(
         .then(|| inv.discovery.retained_lpm_lockfile())
         .flatten();
     let dep_graph_entries: Vec<DepGraphEntry<'_>>;
+    let snapshot_key_refs: Vec<Option<&str>>;
     let mut dep_graph = if let Some(lf) = lockfile {
         DepGraph::from_lpm_instances(&lf.packages, &graph_keys, &lf.root_resolutions)
     } else {
@@ -827,14 +1246,32 @@ fn evaluate_selector_matches(
             .discovery
             .packages
             .iter()
-            .map(|pkg| DepGraphEntry {
+            .zip(graph_keys.iter().copied())
+            .map(|(pkg, key)| DepGraphEntry {
                 name: &pkg.name,
                 version: &pkg.version,
-                path: &pkg.path,
+                path: key,
                 dependencies: &pkg.dependencies,
             })
             .collect();
-        DepGraph::from_instances(&dep_graph_entries, root_dep_names)
+        snapshot_key_refs = inv
+            .discovery
+            .pnpm_snapshot_keys
+            .iter()
+            .map(Option::as_deref)
+            .collect();
+        let mut graph = DepGraph::from_instances_with_snapshot_keys(
+            &dep_graph_entries,
+            &snapshot_key_refs,
+            root_dep_names,
+        );
+        if !root_dep_names.is_empty() {
+            let (definite_roots, uncertain_roots) =
+                classify_foreign_root_membership(inv, root_dep_names, &graph_keys);
+            graph.set_root_deps(definite_roots);
+            graph.set_uncertain_root_deps(uncertain_roots);
+        }
+        graph
     };
 
     let is_workspace = inv.discovery.workspace_root.is_some();
@@ -850,38 +1287,41 @@ fn evaluate_selector_matches(
     if is_workspace
         && (!workspace_root_dep_names.is_empty() || !workspace_root_instances.is_empty())
     {
-        let ws_deps: HashSet<&str> = match dep_graph.key_mode {
-            query::GraphKeyMode::Name => workspace_root_dep_names
-                .iter()
-                .map(|s| s.as_str())
-                .collect(),
-            query::GraphKeyMode::Path => inv
-                .discovery
-                .packages
-                .iter()
-                .filter(|p| {
-                    workspace_root_dep_names.contains(&p.name)
-                        && p.path == format!("node_modules/{}", p.name)
-                })
-                .map(|p| p.path.as_str())
-                .collect(),
-            query::GraphKeyMode::Instance => inv
-                .discovery
-                .packages
-                .iter()
-                .zip(graph_keys.iter().copied())
-                .filter(|(package, _)| {
-                    package.instance_id.map_or_else(
-                        || workspace_root_dep_names.contains(&package.name),
-                        |instance_id| workspace_root_instances.contains(&instance_id),
-                    )
-                })
-                .map(|(_, key)| key)
-                .collect(),
-        };
-        dep_graph.set_workspace_root_deps(ws_deps);
+        match dep_graph.key_mode {
+            query::GraphKeyMode::Name => {
+                dep_graph.set_workspace_root_deps(
+                    workspace_root_dep_names
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect(),
+                );
+            }
+            query::GraphKeyMode::Path => {
+                let (definite_ws, uncertain_ws) =
+                    classify_foreign_root_membership(inv, workspace_root_dep_names, &graph_keys);
+                dep_graph.set_workspace_root_deps(definite_ws);
+                dep_graph.set_uncertain_workspace_root_deps(uncertain_ws);
+            }
+            query::GraphKeyMode::Instance => {
+                let ws_deps: HashSet<&str> = inv
+                    .discovery
+                    .packages
+                    .iter()
+                    .zip(graph_keys.iter().copied())
+                    .filter(|(package, _)| {
+                        package.instance_id.map_or_else(
+                            || workspace_root_dep_names.contains(&package.name),
+                            |instance_id| workspace_root_instances.contains(&instance_id),
+                        )
+                    })
+                    .map(|(_, key)| key)
+                    .collect();
+                dep_graph.set_workspace_root_deps(ws_deps);
+            }
+        }
     } else if !is_workspace {
         dep_graph.set_workspace_root_deps(dep_graph.root_deps.clone());
+        dep_graph.set_uncertain_workspace_root_deps(dep_graph.uncertain_root_deps.clone());
     }
 
     let all_packages: HashMap<&str, PackageContext<'_>> = graph_keys
@@ -1626,6 +2066,1060 @@ fn read_root_dependencies(project_dir: &Path) -> Result<HashSet<String>, LpmErro
     Ok(dependencies)
 }
 
+/// Scope, trust, and clock metadata loaded lazily for query selectors.
+#[derive(Default)]
+struct QueryMetadataState {
+    scopes: Vec<PackageScopeFacts>,
+    trusted: Vec<Option<bool>>,
+    now_unix_secs: Option<i64>,
+}
+
+impl QueryMetadataState {
+    fn load(
+        inv: &mut PackageInventory,
+        is_lpm_project: bool,
+        requirements: QueryDataRequirements,
+        lpm_root: Option<&lpm_common::LpmRoot>,
+        from_lockfile: bool,
+    ) -> Result<Self, LpmError> {
+        let scopes = if requirements.scope_fields.any() {
+            build_scope_facts(inv, is_lpm_project, requirements.scope_fields)
+        } else {
+            Vec::new()
+        };
+        let trusted = if requirements.trust {
+            load_trust_state(inv, lpm_root, from_lockfile)?
+        } else {
+            Vec::new()
+        };
+        let now_unix_secs = requirements
+            .lockfile_fields
+            .age
+            .then(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| i64::try_from(d.as_secs()).ok())
+            })
+            .flatten();
+        Ok(Self {
+            scopes,
+            trusted,
+            now_unix_secs,
+        })
+    }
+
+    fn scope(&self, index: usize) -> Option<&PackageScopeFacts> {
+        self.scopes.get(index)
+    }
+
+    fn is_trusted(&self, index: usize) -> Option<bool> {
+        self.trusted.get(index).copied().flatten()
+    }
+}
+
+fn top_level_install_name(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("node_modules/")?;
+    (!name.contains("node_modules/")).then_some(name)
+}
+
+fn foreign_direct_root_status(
+    pkg: &crate::commands::audit::discovery::DiscoveredPackage,
+    root_names: &HashSet<String>,
+    has_hoisted_paths: bool,
+    name_counts: &HashMap<&str, usize>,
+    path_counts: &HashMap<&str, usize>,
+) -> Option<bool> {
+    if has_hoisted_paths {
+        let Some(install_name) = top_level_install_name(&pkg.path) else {
+            return Some(false);
+        };
+        if !root_names.contains(install_name) {
+            return Some(false);
+        }
+        return if path_counts.get(pkg.path.as_str()).copied().unwrap_or(0) == 1 {
+            Some(true)
+        } else {
+            None
+        };
+    }
+    if !root_names.contains(&pkg.name) {
+        return Some(false);
+    }
+    if name_counts.get(pkg.name.as_str()).copied().unwrap_or(0) == 1 {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Partition foreign packages into definite vs. uncertain direct dependencies
+/// of `root_names`, keeping `:root >` and `:direct` consistent when a foreign
+/// lockfile has multiple instances of a root-declared package name.
+fn classify_foreign_root_membership<'a>(
+    inv: &PackageInventory,
+    root_names: &HashSet<String>,
+    graph_keys: &[&'a str],
+) -> (HashSet<&'a str>, HashSet<&'a str>) {
+    use crate::commands::audit::discovery::ManagerKind;
+
+    let has_hoisted_paths = matches!(
+        inv.discovery.manager,
+        ManagerKind::Npm | ManagerKind::FallbackNodeModules
+    ) && !inv.discovery.is_yarn_pnp;
+
+    let mut name_counts: HashMap<&str, usize> = if has_hoisted_paths {
+        HashMap::new()
+    } else {
+        HashMap::with_capacity(inv.discovery.packages.len())
+    };
+    let mut path_counts: HashMap<&str, usize> = if has_hoisted_paths {
+        HashMap::with_capacity(inv.discovery.packages.len())
+    } else {
+        HashMap::new()
+    };
+    for pkg in &inv.discovery.packages {
+        if has_hoisted_paths {
+            *path_counts.entry(pkg.path.as_str()).or_insert(0) += 1;
+        } else {
+            *name_counts.entry(pkg.name.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    let mut definite = HashSet::new();
+    let mut uncertain = HashSet::new();
+    for (pkg, &key) in inv.discovery.packages.iter().zip(graph_keys) {
+        match foreign_direct_root_status(
+            pkg,
+            root_names,
+            has_hoisted_paths,
+            &name_counts,
+            &path_counts,
+        ) {
+            Some(true) => {
+                definite.insert(key);
+            }
+            Some(false) => {}
+            None => {
+                uncertain.insert(key);
+            }
+        }
+    }
+    (definite, uncertain)
+}
+
+fn build_scope_facts(
+    inv: &PackageInventory,
+    is_lpm_project: bool,
+    fields: ScopeFieldRequirements,
+) -> Vec<PackageScopeFacts> {
+    use crate::commands::audit::discovery::ManagerKind;
+
+    if is_lpm_project && let Some(lockfile) = inv.discovery.retained_lpm_lockfile() {
+        let lpm_fields = fields.into_lpm_scope_fields();
+        let mut scopes = crate::commands::manifest_metadata::graph::lpm_package_scopes_for(
+            lockfile,
+            lpm_fields,
+            || {
+                crate::commands::manifest_metadata::read_json_file(
+                    &inv.discovery.project_root.join("package.json"),
+                )
+                .ok()
+            },
+        );
+        if let Some(workspace) = inv.discovery.workspace_root.as_ref()
+            && !workspace.added_keys.is_empty()
+        {
+            let ws_scopes = crate::commands::manifest_metadata::graph::lpm_package_scopes_for(
+                &workspace.lockfile,
+                lpm_fields,
+                || {
+                    crate::commands::manifest_metadata::read_json_file(
+                        &workspace.project_root.join("package.json"),
+                    )
+                    .ok()
+                },
+            );
+            let ws_scope_by_row: HashMap<_, _> = workspace
+                .lockfile
+                .packages
+                .iter()
+                .zip(ws_scopes)
+                .map(|(lp, scope)| {
+                    (
+                        (
+                            lp.instance_id,
+                            lp.name.as_str(),
+                            lp.version.as_str(),
+                            lp.source.as_deref(),
+                        ),
+                        scope,
+                    )
+                })
+                .collect();
+            for (index, (pkg, lp)) in inv
+                .discovery
+                .packages
+                .iter()
+                .zip(&lockfile.packages)
+                .enumerate()
+            {
+                if workspace.added_keys.contains(&pkg.analysis_key())
+                    && let Some(&ws_scope) = ws_scope_by_row.get(&(
+                        lp.instance_id,
+                        lp.name.as_str(),
+                        lp.version.as_str(),
+                        lp.source.as_deref(),
+                    ))
+                {
+                    scopes[index] = ws_scope;
+                }
+            }
+        }
+        return scopes
+            .into_iter()
+            .map(|scope| PackageScopeFacts {
+                is_prod: scope.is_prod,
+                is_dev: scope.is_dev,
+                is_optional: scope.is_optional,
+                is_peer: scope.is_peer,
+                is_direct: scope.is_direct,
+                is_transitive: scope.is_direct.map(|direct| !direct),
+            })
+            .collect();
+    }
+
+    // Only npm's package-lock.json populates authoritative dev/optional flags
+    // during discovery; Yarn omits them and pnpm v9 snapshots omit them.
+    let has_authoritative_scope = inv.discovery.manager == ManagerKind::Npm;
+    let has_hoisted_paths = matches!(
+        inv.discovery.manager,
+        ManagerKind::Npm | ManagerKind::FallbackNodeModules
+    ) && !inv.discovery.is_yarn_pnp;
+
+    let root_deps = fields
+        .direct
+        .then(|| read_root_dependencies(&inv.discovery.project_root).ok())
+        .flatten();
+    let mut name_counts: HashMap<&str, usize> = if root_deps.is_some() && !has_hoisted_paths {
+        HashMap::with_capacity(inv.discovery.packages.len())
+    } else {
+        HashMap::new()
+    };
+    let mut path_counts: HashMap<&str, usize> = if root_deps.is_some() && has_hoisted_paths {
+        HashMap::with_capacity(inv.discovery.packages.len())
+    } else {
+        HashMap::new()
+    };
+    if root_deps.is_some() {
+        for pkg in &inv.discovery.packages {
+            if has_hoisted_paths {
+                *path_counts.entry(pkg.path.as_str()).or_insert(0) += 1;
+            } else {
+                *name_counts.entry(pkg.name.as_str()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    inv.discovery
+        .packages
+        .iter()
+        .map(|pkg| {
+            let is_direct = root_deps.as_ref().and_then(|roots| {
+                foreign_direct_root_status(
+                    pkg,
+                    roots,
+                    has_hoisted_paths,
+                    &name_counts,
+                    &path_counts,
+                )
+            });
+            let is_dev_optional =
+                has_authoritative_scope && inv.discovery.dev_optional_paths.contains(&pkg.path);
+            let (is_prod, is_dev, is_optional) = if has_authoritative_scope {
+                if is_dev_optional {
+                    (Some(true), Some(true), Some(true))
+                } else {
+                    (Some(!pkg.is_dev), Some(pkg.is_dev), Some(pkg.is_optional))
+                }
+            } else {
+                (None, None, None)
+            };
+            PackageScopeFacts {
+                is_prod,
+                is_dev,
+                is_optional,
+                is_peer: None,
+                is_direct,
+                is_transitive: is_direct.map(|direct| !direct),
+            }
+        })
+        .collect()
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn source_identity_from_resolved_url(url: &str) -> Cow<'_, str> {
+    if let Ok(parsed) = url::Url::parse(url)
+        && matches!(parsed.scheme(), "http" | "https")
+    {
+        return Cow::Owned(parsed.origin().ascii_serialization());
+    }
+    Cow::Borrowed(url)
+}
+
+fn classify_foreign_source_kind(resolved_url: &str) -> Option<SourceKind> {
+    if resolved_url.starts_with("git+")
+        || resolved_url.starts_with("git://")
+        || resolved_url.starts_with("github:")
+    {
+        Some(SourceKind::Git)
+    } else if resolved_url.starts_with("file:") {
+        Some(SourceKind::File)
+    } else if resolved_url.starts_with("link:") {
+        Some(SourceKind::Link)
+    } else if resolved_url.starts_with("workspace:") {
+        Some(SourceKind::Workspace)
+    } else {
+        None
+    }
+}
+
+enum SeenValue<T> {
+    One(T),
+    Many,
+}
+
+impl<T: PartialEq> SeenValue<T> {
+    fn observe(slot: &mut Option<Self>, value: T) {
+        match slot {
+            None => *slot = Some(Self::One(value)),
+            Some(Self::One(existing)) if *existing != value => *slot = Some(Self::Many),
+            Some(Self::One(_)) | Some(Self::Many) => {}
+        }
+    }
+
+    fn is_many(&self) -> bool {
+        matches!(self, Self::Many)
+    }
+}
+
+#[derive(Default)]
+struct SourceTracker<T> {
+    seen: Option<SeenValue<T>>,
+    has_unknown: bool,
+}
+
+impl<T: PartialEq> SourceTracker<T> {
+    fn observe(&mut self, value: Option<T>) {
+        match value {
+            Some(v) => SeenValue::observe(&mut self.seen, v),
+            None => self.has_unknown = true,
+        }
+    }
+
+    fn is_multi_source(&self) -> Option<bool> {
+        if self.seen.as_ref().is_some_and(SeenValue::is_many) {
+            Some(true)
+        } else if self.has_unknown {
+            None
+        } else {
+            self.seen.as_ref().map(|_| false)
+        }
+    }
+}
+
+enum ForeignSeenSource<'a> {
+    SingleRaw(&'a str),
+    SingleOrigin(Cow<'a, str>),
+    Many,
+}
+
+#[derive(Default)]
+struct ForeignSourceTracker<'a> {
+    seen: Option<ForeignSeenSource<'a>>,
+    has_unknown: bool,
+}
+
+impl<'a> ForeignSourceTracker<'a> {
+    fn observe(&mut self, value: Option<&'a str>) {
+        let Some(raw) = value else {
+            self.has_unknown = true;
+            return;
+        };
+        match &mut self.seen {
+            None => self.seen = Some(ForeignSeenSource::SingleRaw(raw)),
+            Some(ForeignSeenSource::SingleRaw(prev)) => {
+                if *prev != raw {
+                    let prev_origin = source_identity_from_resolved_url(prev);
+                    let next_origin = source_identity_from_resolved_url(raw);
+                    if prev_origin == next_origin {
+                        self.seen = Some(ForeignSeenSource::SingleOrigin(prev_origin));
+                    } else {
+                        self.seen = Some(ForeignSeenSource::Many);
+                    }
+                }
+            }
+            Some(ForeignSeenSource::SingleOrigin(origin)) => {
+                if source_identity_from_resolved_url(raw) != *origin {
+                    self.seen = Some(ForeignSeenSource::Many);
+                }
+            }
+            Some(ForeignSeenSource::Many) => {}
+        }
+    }
+
+    fn is_multi_source(&self) -> Option<bool> {
+        if matches!(self.seen, Some(ForeignSeenSource::Many)) {
+            Some(true)
+        } else if self.has_unknown {
+            None
+        } else {
+            self.seen.as_ref().map(|_| false)
+        }
+    }
+}
+
+struct WorkspaceSourceContext<'a> {
+    lockfile_base_dir: &'a Path,
+    importers: &'a std::collections::BTreeMap<String, lpm_lockfile::ImporterSnapshot>,
+    workspace_importers:
+        Option<&'a std::collections::BTreeMap<String, lpm_lockfile::ImporterSnapshot>>,
+    workspace_matcher: Option<Option<lpm_workspace::WorkspaceMemberMatcher>>,
+    from_lockfile: bool,
+}
+
+impl WorkspaceSourceContext<'_> {
+    fn classify_lpm_source_kind<'b>(
+        &mut self,
+        raw: &str,
+        row_base_dir: impl FnOnce() -> &'b Path,
+        init_matcher: impl FnOnce() -> Option<lpm_workspace::WorkspaceMemberMatcher>,
+    ) -> Option<SourceKind> {
+        if raw.starts_with("registry+") {
+            return Some(SourceKind::Registry);
+        }
+        if raw.starts_with("git+") {
+            return Some(SourceKind::Git);
+        }
+        if raw.starts_with("tarball+") {
+            return Some(SourceKind::Tarball);
+        }
+        match lpm_lockfile::Source::parse(raw) {
+            Ok(lpm_lockfile::Source::Registry { .. }) => Some(SourceKind::Registry),
+            Ok(lpm_lockfile::Source::Git { .. }) => Some(SourceKind::Git),
+            Ok(lpm_lockfile::Source::Tarball { .. }) => Some(SourceKind::Tarball),
+            Ok(lpm_lockfile::Source::Directory { path }) => {
+                let is_ws = self.is_workspace_source_path(&path, row_base_dir(), init_matcher);
+                Some(if is_ws {
+                    SourceKind::Workspace
+                } else {
+                    SourceKind::File
+                })
+            }
+            Ok(lpm_lockfile::Source::Link { path }) => {
+                let is_ws = self.is_workspace_source_path(&path, row_base_dir(), init_matcher);
+                Some(if is_ws {
+                    SourceKind::Workspace
+                } else {
+                    SourceKind::Link
+                })
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn is_workspace_source_path(
+        &mut self,
+        raw_path: &str,
+        row_base_dir: &Path,
+        init_matcher: impl FnOnce() -> Option<lpm_workspace::WorkspaceMemberMatcher>,
+    ) -> bool {
+        let candidate = normalize_lexical_path(&row_base_dir.join(raw_path));
+        let normalized_base = normalize_lexical_path(self.lockfile_base_dir);
+        let check_importers =
+            |map: &std::collections::BTreeMap<String, lpm_lockfile::ImporterSnapshot>| {
+                if let Ok(rel) = candidate.strip_prefix(&normalized_base)
+                    && let Some(rel_str) = rel.to_str()
+                {
+                    let key = if rel_str.is_empty() {
+                        ".".to_string()
+                    } else {
+                        rel_str.replace('\\', "/")
+                    };
+                    if map.contains_key(&key) {
+                        return true;
+                    }
+                }
+                false
+            };
+        if check_importers(self.importers) || self.workspace_importers.is_some_and(check_importers)
+        {
+            return true;
+        }
+        let Some(matcher) = self
+            .workspace_matcher
+            .get_or_insert_with(init_matcher)
+            .as_ref()
+        else {
+            return false;
+        };
+        if self.from_lockfile {
+            matcher.matches_lexical_path(&candidate)
+        } else {
+            matcher.declares_member(&candidate).unwrap_or(false)
+        }
+    }
+}
+
+fn build_lockfile_facts<'a>(
+    inv: &'a PackageInventory,
+    is_lpm_project: bool,
+    fields: LockfileFieldRequirements,
+    from_lockfile: bool,
+) -> Vec<PackageLockfileFacts<'a>> {
+    use crate::commands::audit::discovery::ManagerKind;
+
+    let packages = &inv.discovery.packages;
+    let count = packages.len();
+    let lpm_lockfile = is_lpm_project
+        .then(|| inv.discovery.retained_lpm_lockfile())
+        .flatten();
+
+    let mut versions_by_name: HashMap<&str, Option<SeenValue<&str>>> = if fields.multi_version {
+        HashMap::with_capacity(count)
+    } else {
+        HashMap::new()
+    };
+    let mut counts_by_nv: HashMap<(&str, &str), usize> = if fields.multi_instance {
+        HashMap::with_capacity(count)
+    } else {
+        HashMap::new()
+    };
+    let mut lpm_sources_by_name: HashMap<&str, SourceTracker<&str>> =
+        if fields.multi_source && lpm_lockfile.is_some() {
+            HashMap::with_capacity(count)
+        } else {
+            HashMap::new()
+        };
+    let mut foreign_sources_by_name: HashMap<&str, ForeignSourceTracker<'_>> =
+        if fields.multi_source && lpm_lockfile.is_none() {
+            HashMap::with_capacity(count)
+        } else {
+            HashMap::new()
+        };
+
+    if fields.multi_version || fields.multi_instance || fields.multi_source {
+        for (index, pkg) in packages.iter().enumerate() {
+            if fields.multi_version {
+                SeenValue::observe(
+                    versions_by_name.entry(pkg.name.as_str()).or_insert(None),
+                    pkg.version.as_str(),
+                );
+            }
+            if fields.multi_instance {
+                *counts_by_nv
+                    .entry((pkg.name.as_str(), pkg.version.as_str()))
+                    .or_insert(0) += 1;
+            }
+            if fields.multi_source {
+                if let Some(lf) = lpm_lockfile {
+                    let source_key = lf.packages.get(index).and_then(|lp| lp.source.as_deref());
+                    lpm_sources_by_name
+                        .entry(pkg.name.as_str())
+                        .or_default()
+                        .observe(source_key);
+                } else {
+                    foreign_sources_by_name
+                        .entry(pkg.name.as_str())
+                        .or_default()
+                        .observe(pkg.resolved_url.as_deref());
+                }
+            }
+        }
+    }
+
+    if let Some(lf) = lpm_lockfile {
+        let lockfile_base_dir = inv
+            .discovery
+            .lockfile_path
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(&inv.discovery.project_root);
+        let mut source_ctx = WorkspaceSourceContext {
+            lockfile_base_dir,
+            importers: &lf.importers,
+            workspace_importers: inv
+                .discovery
+                .workspace_root
+                .as_ref()
+                .map(|ws| &ws.lockfile.importers),
+            workspace_matcher: None,
+            from_lockfile,
+        };
+        let version = lf.metadata.lockfile_version;
+
+        // Build a borrowed (name, version) -> [(source_id, &LockedProvenance)]
+        // index once so packages without provenance incur zero hashing or
+        // String allocations.
+        let provenance_by_nv: HashMap<(&str, &str), Vec<(&str, &lpm_lockfile::LockedProvenance)>> =
+            if fields.provenance
+                && version >= lpm_lockfile::LOCKFILE_VERSION_WITH_PROVENANCE
+                && !lf.provenance.is_empty()
+            {
+                let mut index: HashMap<(&str, &str), Vec<(&str, &lpm_lockfile::LockedProvenance)>> =
+                    HashMap::with_capacity(lf.provenance.len());
+                for (key, evidence) in &lf.provenance {
+                    if let Some((coord, source_id)) = key.rsplit_once('#')
+                        && let Some((name, ver)) = coord.rsplit_once('@')
+                    {
+                        index
+                            .entry((name, ver))
+                            .or_default()
+                            .push((source_id, evidence));
+                    }
+                }
+                index
+            } else {
+                HashMap::new()
+            };
+        let mut source_id_cache: HashMap<Option<&str>, String> = HashMap::new();
+
+        return packages
+            .iter()
+            .zip(&lf.packages)
+            .map(|(pkg, lp)| {
+                let source_kind = if fields.source_kind {
+                    lp.source.as_deref().and_then(|raw| {
+                        source_ctx.classify_lpm_source_kind(
+                            raw,
+                            || {
+                                inv.discovery
+                                    .workspace_root
+                                    .as_ref()
+                                    .filter(|ws| {
+                                        !ws.added_keys.is_empty()
+                                            && ws.added_keys.contains(&pkg.analysis_key())
+                                    })
+                                    .map_or(inv.discovery.project_root.as_path(), |ws| {
+                                        ws.project_root.as_path()
+                                    })
+                            },
+                            || {
+                                let ws_root = inv
+                                    .discovery
+                                    .workspace_root
+                                    .as_ref()
+                                    .map(|ws| ws.project_root.clone())
+                                    .or_else(|| {
+                                        lpm_workspace::find_workspace_root(
+                                            &inv.discovery.project_root,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                    });
+                                ws_root.and_then(|root| {
+                                    lpm_workspace::WorkspaceMemberMatcher::from_root(&root)
+                                        .ok()
+                                        .flatten()
+                                })
+                            },
+                        )
+                    })
+                } else {
+                    None
+                };
+
+                let provenance = if fields.provenance {
+                    if version >= lpm_lockfile::LOCKFILE_VERSION_WITH_PROVENANCE {
+                        let valid = provenance_by_nv
+                            .get(&(lp.name.as_str(), lp.version.as_str()))
+                            .and_then(|candidates| {
+                                let expected_source_id = source_id_cache
+                                    .entry(lp.source.as_deref())
+                                    .or_insert_with(|| lp.package_key().source_id);
+                                candidates
+                                    .iter()
+                                    .find(|(sid, _)| *sid == expected_source_id.as_str())
+                                    .map(|(_, evidence)| *evidence)
+                            })
+                            .filter(|evidence| {
+                                crate::provenance_bundle::validate_locked_provenance_with_digest(
+                                    &lp.name,
+                                    &lp.version,
+                                    lp.integrity.as_deref(),
+                                    evidence,
+                                )
+                                .is_ok()
+                            });
+                        Some(match valid {
+                            Some(evidence) => PackageProvenanceFact {
+                                present: true,
+                                publisher: evidence.snapshot.publisher.as_deref(),
+                            },
+                            None => PackageProvenanceFact {
+                                present: false,
+                                publisher: None,
+                            },
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let is_signed = (fields.signed && version >= 4).then(|| {
+                    lp.integrity.as_deref().is_some_and(|i| !i.is_empty())
+                        && lp.registry_signatures.iter().any(|sig| {
+                            sig.keyid.as_deref().is_some_and(|k| !k.is_empty())
+                                && sig.sig.as_deref().is_some_and(|s| !s.is_empty())
+                        })
+                });
+                let platform = (fields.platform && version >= 3).then(|| PackagePlatformFacts {
+                    os: &lp.os,
+                    cpu: &lp.cpu,
+                    libc: &lp.libc,
+                    libc_uncertain: lf.libc_may_be_missing(lp),
+                });
+                let node_engine = (fields.engine
+                    && version >= lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES)
+                    .then_some(lp.node_engine.as_deref());
+                let is_multi_source = if fields.multi_source {
+                    lpm_sources_by_name
+                        .get(pkg.name.as_str())
+                        .and_then(SourceTracker::is_multi_source)
+                } else {
+                    None
+                };
+
+                PackageLockfileFacts {
+                    source_kind,
+                    is_patched: fields.patched.then_some(pkg.patch_sha256.is_some()),
+                    provenance,
+                    is_signed,
+                    has_integrity: fields.integrity.then(|| {
+                        lp.integrity
+                            .as_deref()
+                            .is_some_and(|integrity| !integrity.is_empty())
+                    }),
+                    published_at_secs: fields
+                        .age
+                        .then(|| {
+                            lp.registry_published_at
+                                .as_deref()
+                                .and_then(query::parse_rfc3339_unix_secs)
+                        })
+                        .flatten(),
+                    unpacked_size: fields
+                        .size
+                        .then(|| lp.unpacked_size.map(std::num::NonZeroU64::get))
+                        .flatten(),
+                    platform,
+                    node_engine,
+                    is_multi_version: fields.multi_version.then(|| {
+                        versions_by_name
+                            .get(pkg.name.as_str())
+                            .and_then(Option::as_ref)
+                            .is_some_and(SeenValue::is_many)
+                    }),
+                    is_multi_instance: fields.multi_instance.then(|| {
+                        counts_by_nv
+                            .get(&(pkg.name.as_str(), pkg.version.as_str()))
+                            .is_some_and(|&n| n > 1)
+                    }),
+                    is_multi_source,
+                }
+            })
+            .collect();
+    }
+
+    let is_fallback = inv.discovery.manager == ManagerKind::FallbackNodeModules;
+    packages
+        .iter()
+        .map(|pkg| {
+            let source_kind = fields
+                .source_kind
+                .then(|| {
+                    pkg.resolved_url
+                        .as_deref()
+                        .and_then(classify_foreign_source_kind)
+                })
+                .flatten();
+            let is_multi_source = if fields.multi_source {
+                foreign_sources_by_name
+                    .get(pkg.name.as_str())
+                    .and_then(ForeignSourceTracker::is_multi_source)
+            } else {
+                None
+            };
+            PackageLockfileFacts {
+                source_kind,
+                is_patched: None,
+                provenance: None,
+                is_signed: None,
+                has_integrity: (fields.integrity && !is_fallback).then(|| {
+                    pkg.integrity
+                        .as_deref()
+                        .is_some_and(|integrity| !integrity.is_empty())
+                }),
+                published_at_secs: None,
+                unpacked_size: None,
+                platform: None,
+                node_engine: None,
+                is_multi_version: fields.multi_version.then(|| {
+                    versions_by_name
+                        .get(pkg.name.as_str())
+                        .and_then(Option::as_ref)
+                        .is_some_and(SeenValue::is_many)
+                }),
+                is_multi_instance: fields.multi_instance.then(|| {
+                    counts_by_nv
+                        .get(&(pkg.name.as_str(), pkg.version.as_str()))
+                        .is_some_and(|&n| n > 1)
+                }),
+                is_multi_source,
+            }
+        })
+        .collect()
+}
+
+fn read_project_trusted_dependencies(
+    project_dir: &Path,
+) -> Result<Option<lpm_workspace::TrustedDependencies>, LpmError> {
+    let path = project_dir.join("package.json");
+    let (content, _) = match lpm_common::read_text_regular_file_capped_with_metadata(
+        &path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok(read) => read,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
+        Err(lpm_common::BoundedReadError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let manifest: serde_json::Value =
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(&content)).map_err(|error| {
+            LpmError::PackageJson(format!(
+                "cannot read trustedDependencies from {}: {error}",
+                path.display()
+            ))
+        })?;
+    let raw = manifest
+        .get("lpm")
+        .and_then(|lpm| lpm.get("trustedDependencies"));
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let parsed: lpm_workspace::TrustedDependencies =
+        serde_json::from_value(raw.clone()).map_err(|error| {
+            LpmError::PackageJson(format!(
+                "package.json trustedDependencies has invalid shape: {error}"
+            ))
+        })?;
+    Ok(Some(parsed))
+}
+
+fn load_trust_state(
+    inv: &mut PackageInventory,
+    lpm_root: Option<&lpm_common::LpmRoot>,
+    from_lockfile: bool,
+) -> Result<Vec<Option<bool>>, LpmError> {
+    let count = inv.discovery.packages.len();
+    // Honor the active project's own explicit `lpm.trustedDependencies` (even
+    // if empty) first, falling back to the workspace root's policy only when
+    // the member declares none.
+    let trusted = match read_project_trusted_dependencies(&inv.discovery.project_root)? {
+        Some(project_trusted) => Some(project_trusted),
+        None => {
+            let workspace_root_dir = inv
+                .discovery
+                .workspace_root
+                .as_ref()
+                .map(|ws| ws.project_root.clone())
+                .or_else(|| {
+                    lpm_workspace::find_workspace_root(&inv.discovery.project_root)
+                        .ok()
+                        .flatten()
+                })
+                .filter(|ws_root| ws_root != &inv.discovery.project_root);
+            match workspace_root_dir.as_deref() {
+                Some(ws_root) => read_project_trusted_dependencies(ws_root)?,
+                None => None,
+            }
+        }
+    };
+    let Some(trusted) = trusted else {
+        return Ok(vec![Some(false); count]);
+    };
+
+    match trusted {
+        lpm_workspace::TrustedDependencies::Legacy(names) => {
+            let name_set: HashSet<&str> = names.iter().map(String::as_str).collect();
+            Ok(inv
+                .discovery
+                .packages
+                .iter()
+                .map(|pkg| Some(name_set.contains(pkg.name.as_str())))
+                .collect())
+        }
+        lpm_workspace::TrustedDependencies::Rich(map) => {
+            let mut candidates_by_coord: HashMap<
+                (&str, &str),
+                Vec<&lpm_workspace::TrustedDependencyBinding>,
+            > = HashMap::new();
+            for (key, binding) in &map {
+                let coord = key.split_once('#').map_or(key.as_str(), |(c, _)| c);
+                if let Some((name, version)) = coord.rsplit_once('@') {
+                    candidates_by_coord
+                        .entry((name, version))
+                        .or_default()
+                        .push(binding);
+                }
+            }
+
+            let truth_to_opt = |truth: Truth| match truth {
+                Truth::True => Some(true),
+                Truth::False => Some(false),
+                Truth::Unknown => None,
+            };
+            let integrity_truth = |binding: &lpm_workspace::TrustedDependencyBinding,
+                                   actual: Option<&str>| match (
+                binding.integrity.as_deref(),
+                actual,
+            ) {
+                (Some(stored), Some(actual)) => {
+                    if stored == actual {
+                        Truth::True
+                    } else {
+                        Truth::False
+                    }
+                }
+                (Some(_), None) => Truth::Unknown,
+                (None, _) => Truth::True,
+            };
+
+            let mut needs_script_hash = Vec::new();
+            let mut results: Vec<Option<bool>> = vec![Some(false); count];
+
+            for (index, pkg) in inv.discovery.packages.iter().enumerate() {
+                let Some(bindings) =
+                    candidates_by_coord.get(&(pkg.name.as_str(), pkg.version.as_str()))
+                else {
+                    continue;
+                };
+                let mut combined = Truth::False;
+                let mut has_script_candidate = false;
+                for &binding in bindings {
+                    let i_truth = integrity_truth(binding, pkg.integrity.as_deref());
+                    if i_truth == Truth::False {
+                        continue;
+                    }
+                    if binding.script_hash.is_none() {
+                        combined = combined.max(i_truth);
+                    } else if from_lockfile {
+                        combined = combined.max(i_truth.min(Truth::Unknown));
+                    } else {
+                        has_script_candidate = true;
+                    }
+                }
+                if combined == Truth::True || !has_script_candidate {
+                    results[index] = truth_to_opt(combined);
+                } else {
+                    needs_script_hash.push(index);
+                }
+            }
+
+            if !needs_script_hash.is_empty() {
+                let project_root = crate::commands::audit::inventory::open_project_root(
+                    &inv.discovery.project_root,
+                )
+                .ok();
+                for index in needs_script_hash {
+                    let pkg = &inv.discovery.packages[index];
+                    let script_hash_outcome: Result<Option<String>, ()> =
+                        crate::commands::audit::inventory::open_verified_package_source_path(
+                            project_root.as_ref(),
+                            &inv.discovery.project_root,
+                            pkg,
+                            lpm_root,
+                            inv.baseline_index.as_ref(),
+                        )
+                        .ok()
+                        .and_then(|(verified_dir_handle, verified_path)| {
+                            lpm_security::script_hash::try_compute_script_hash_with_phase_bodies_in_dir(
+                                &verified_dir_handle,
+                                &verified_path,
+                            )
+                            .ok()
+                        })
+                        .map(|opt| opt.map(|computed| computed.hash))
+                        .ok_or(());
+
+                    let bindings = &candidates_by_coord[&(pkg.name.as_str(), pkg.version.as_str())];
+                    let mut combined = Truth::False;
+                    for &binding in bindings {
+                        let i_truth = integrity_truth(binding, pkg.integrity.as_deref());
+                        if i_truth == Truth::False {
+                            continue;
+                        }
+                        let s_truth = match binding.script_hash.as_deref() {
+                            None => Truth::True,
+                            Some(stored) => match &script_hash_outcome {
+                                Err(()) => Truth::Unknown,
+                                Ok(Some(actual)) => {
+                                    if stored == actual.as_str() {
+                                        Truth::True
+                                    } else {
+                                        Truth::False
+                                    }
+                                }
+                                // Matches `lpm_workspace::trust::binding_matches_query`:
+                                // a clean package with no lifecycle scripts does not
+                                // violate a recorded script_hash constraint.
+                                Ok(None) => Truth::True,
+                            },
+                        };
+                        combined = combined.max(i_truth.min(s_truth));
+                        if combined == Truth::True {
+                            break;
+                        }
+                    }
+                    results[index] = truth_to_opt(combined);
+                }
+            }
+
+            Ok(results)
+        }
+    }
+}
+
+/// Owned manifest metadata read from a package's `package.json`.
+#[derive(Clone, Debug, Default)]
+struct OwnedManifestFact {
+    license_expression: Option<String>,
+    licenses: Vec<String>,
+    is_private: Option<bool>,
+    script_phases: Option<Vec<String>>,
+}
+
 /// What a query read from each package's files, indexed like the
 /// inventory's packages; empty when the query didn't ask for that fact.
 #[derive(Default)]
@@ -1633,6 +3127,7 @@ struct PackageDiskState {
     has_scripts: Vec<Option<bool>>,
     is_built: Vec<Option<bool>>,
     skill_names: Vec<Vec<String>>,
+    manifests: Vec<Option<OwnedManifestFact>>,
 }
 
 impl PackageDiskState {
@@ -1647,6 +3142,20 @@ impl PackageDiskState {
     fn skills(&self, index: usize) -> Option<&[String]> {
         self.skill_names.get(index).map(Vec::as_slice)
     }
+
+    fn manifest_fact_refs(&self) -> Vec<Option<PackageManifestFacts<'_>>> {
+        self.manifests
+            .iter()
+            .map(|entry| {
+                entry.as_ref().map(|m| PackageManifestFacts {
+                    license_expression: m.license_expression.as_deref(),
+                    licenses: m.licenses.as_slice(),
+                    is_private: m.is_private,
+                    script_phases: m.script_phases.as_deref(),
+                })
+            })
+            .collect()
+    }
 }
 
 /// The facts one package's files gave.
@@ -1654,6 +3163,7 @@ struct PackageDiskFacts {
     has_scripts: Option<bool>,
     is_built: Option<bool>,
     skill_names: Vec<String>,
+    manifest: Option<OwnedManifestFact>,
 }
 
 fn load_package_disk_state(
@@ -1675,6 +3185,9 @@ fn load_package_disk_state(
     if requirements.skills {
         state.skill_names.resize(count, Vec::new());
     }
+    if requirements.manifest_fields.any() {
+        state.manifests.resize(count, None);
+    }
     let project_root =
         crate::commands::audit::inventory::open_project_root(&inventory.discovery.project_root)
             .ok();
@@ -1691,17 +3204,23 @@ fn load_package_disk_state(
                 package.name, package.version
             ))
         })?;
-        let has_scripts = if requirements.scripts {
-            Some(check_has_lifecycle_scripts(&directory).map_err(|error| {
+        let (has_scripts, manifest) = if requirements.scripts || requirements.manifest_fields.any()
+        {
+            read_package_manifest_facts(
+                &directory,
+                requirements.scripts,
+                requirements.manifest_fields,
+            )
+            .map_err(|error| {
                 LpmError::Query(format!(
-                    "cannot read scripts for {}@{}: {}",
+                    "cannot read package.json for {}@{}: {}",
                     package.name,
                     package.version,
                     query_error_detail(&error)
                 ))
-            })?)
+            })?
         } else {
-            None
+            (None, None)
         };
         let is_built = if requirements.built {
             Some(has_regular_build_marker(&directory)?)
@@ -1722,6 +3241,7 @@ fn load_package_disk_state(
             has_scripts,
             is_built,
             skill_names,
+            manifest,
         })
     };
     let mut record = |index: usize, facts: PackageDiskFacts| {
@@ -1733,6 +3253,9 @@ fn load_package_disk_state(
         }
         if requirements.skills {
             state.skill_names[index] = facts.skill_names;
+        }
+        if requirements.manifest_fields.any() {
+            state.manifests[index] = facts.manifest;
         }
     };
 
@@ -1831,19 +3354,36 @@ fn enrich_disk_state_for_display(
     }
 }
 
-struct LifecycleScriptManifest {
+struct QueryPackageManifest {
     scripts: Option<serde_json::Value>,
     gypfile: Option<serde_json::Value>,
+    license: Option<serde_json::Value>,
+    licenses: Option<serde_json::Value>,
+    private: Option<serde_json::Value>,
 }
 
-impl<'de> serde::Deserialize<'de> for LifecycleScriptManifest {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+struct QueryPackageManifestSeed {
+    want_scripts: bool,
+    want_gypfile: bool,
+    want_license: bool,
+    want_private: bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for QueryPackageManifestSeed {
+    type Value = QueryPackageManifest;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        struct Visitor;
+        struct Visitor {
+            want_scripts: bool,
+            want_gypfile: bool,
+            want_license: bool,
+            want_private: bool,
+        }
         impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = LifecycleScriptManifest;
+            type Value = QueryPackageManifest;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a JSON object")
@@ -1855,19 +3395,36 @@ impl<'de> serde::Deserialize<'de> for LifecycleScriptManifest {
             {
                 let mut scripts = None;
                 let mut gypfile = None;
+                let mut license = None;
+                let mut licenses = None;
+                let mut private = None;
                 while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
                     match key.as_ref() {
-                        "scripts" => scripts = Some(map.next_value()?),
-                        "gypfile" => gypfile = Some(map.next_value()?),
+                        "scripts" if self.want_scripts => scripts = Some(map.next_value()?),
+                        "gypfile" if self.want_gypfile => gypfile = Some(map.next_value()?),
+                        "license" if self.want_license => license = Some(map.next_value()?),
+                        "licenses" if self.want_license => licenses = Some(map.next_value()?),
+                        "private" if self.want_private => private = Some(map.next_value()?),
                         _ => {
                             let _: serde::de::IgnoredAny = map.next_value()?;
                         }
                     }
                 }
-                Ok(LifecycleScriptManifest { scripts, gypfile })
+                Ok(QueryPackageManifest {
+                    scripts,
+                    gypfile,
+                    license,
+                    licenses,
+                    private,
+                })
             }
         }
-        deserializer.deserialize_map(Visitor)
+        deserializer.deserialize_map(Visitor {
+            want_scripts: self.want_scripts,
+            want_gypfile: self.want_gypfile,
+            want_license: self.want_license,
+            want_private: self.want_private,
+        })
     }
 }
 
@@ -1880,8 +3437,14 @@ fn query_error_detail(error: &LpmError) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn check_has_lifecycle_scripts(package_dir: &cap_std::fs::Dir) -> Result<bool, LpmError> {
+fn read_package_manifest_facts(
+    package_dir: &cap_std::fs::Dir,
+    need_scripts_flag: bool,
+    manifest_fields: ManifestFieldRequirements,
+) -> Result<(Option<bool>, Option<OwnedManifestFact>), LpmError> {
     use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
+    use serde::de::DeserializeSeed as _;
+
     let mut options = cap_std::fs::OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No).nonblock(true);
     let file = package_dir.open_with("package.json", &options)?;
@@ -1895,32 +3458,125 @@ fn check_has_lifecycle_scripts(package_dir: &cap_std::fs::Dir) -> Result<bool, L
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
         metadata.len(),
     )?;
-    let parsed: LifecycleScriptManifest =
-        serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
-            .map_err(|error| LpmError::Query(format!("invalid package.json: {error}")))?;
+    let want_scripts = need_scripts_flag || manifest_fields.script_phases;
+    let want_gypfile = need_scripts_flag || manifest_fields.script_phases_includes_install;
+    let seed = QueryPackageManifestSeed {
+        want_scripts,
+        want_gypfile,
+        want_license: manifest_fields.license,
+        want_private: manifest_fields.private,
+    };
+    let mut deserializer =
+        serde_json::Deserializer::from_str(lpm_common::strip_utf8_bom_str(&content));
+    let parsed = seed
+        .deserialize(&mut deserializer)
+        .and_then(|value| deserializer.end().map(|()| value))
+        .map_err(|error| LpmError::Query(format!("invalid package.json: {error}")))?;
+
     let scripts = parsed
         .scripts
         .as_ref()
         .and_then(serde_json::Value::as_object);
-    let names_one = scripts.is_some_and(|scripts| {
-        LIFECYCLE_SCRIPTS
-            .iter()
-            .any(|phase| scripts.contains_key(*phase))
-    });
-    if names_one {
-        return Ok(true);
-    }
-    let install = scripts
-        .and_then(|s| s.get("install"))
-        .and_then(serde_json::Value::as_str);
-    let preinstall = scripts
-        .and_then(|s| s.get("preinstall"))
-        .and_then(serde_json::Value::as_str);
-    let gypfile = parsed.gypfile.as_ref().and_then(serde_json::Value::as_bool);
-    Ok(
+    // Align with script_hash: any non-empty string body (including whitespace)
+    // or non-null non-string value counts as declaring a script.
+    let phase_declared = |value: &serde_json::Value| match value {
+        serde_json::Value::String(body) => !body.is_empty(),
+        serde_json::Value::Null => false,
+        _ => true,
+    };
+    let names_lifecycle = need_scripts_flag
+        && scripts.is_some_and(|map| {
+            LIFECYCLE_SCRIPTS
+                .iter()
+                .any(|phase| map.get(*phase).is_some_and(phase_declared))
+        });
+    let has_explicit_install = scripts
+        .and_then(|map| map.get("install"))
+        .is_some_and(phase_declared);
+
+    let need_gyp_probe = (need_scripts_flag && !names_lifecycle)
+        || (manifest_fields.script_phases_includes_install && !has_explicit_install);
+    let implicit_gyp_install = if need_gyp_probe {
+        let install = scripts
+            .and_then(|s| s.get("install"))
+            .and_then(serde_json::Value::as_str);
+        let preinstall = scripts
+            .and_then(|s| s.get("preinstall"))
+            .and_then(serde_json::Value::as_str);
+        let gypfile = parsed.gypfile.as_ref().and_then(serde_json::Value::as_bool);
         lpm_security::native_build::scripts_leave_install_to_binding_gyp(
             install, preinstall, gypfile,
-        ) && has_regular_file(package_dir, lpm_security::native_build::BINDING_GYP)?,
+        ) && has_regular_file(package_dir, lpm_security::native_build::BINDING_GYP)?
+    } else {
+        false
+    };
+
+    let has_scripts = need_scripts_flag.then_some(names_lifecycle || implicit_gyp_install);
+
+    let manifest = if manifest_fields.any() {
+        let (license_expression, licenses) = if manifest_fields.license {
+            let mut license_obj = serde_json::Map::new();
+            if let Some(license) = parsed.license {
+                license_obj.insert("license".into(), license);
+            }
+            if let Some(licenses) = parsed.licenses {
+                license_obj.insert("licenses".into(), licenses);
+            }
+            let meta = crate::commands::manifest_metadata::extract_manifest_metadata(
+                &serde_json::Value::Object(license_obj),
+            );
+            let expr = if meta.licenses.is_empty() {
+                String::new()
+            } else {
+                crate::commands::manifest_metadata::license_expression_from_list(&meta.licenses)
+            };
+            (Some(expr), meta.licenses)
+        } else {
+            (None, Vec::new())
+        };
+        let is_private = if manifest_fields.private {
+            match parsed.private.as_ref() {
+                Some(serde_json::Value::Bool(flag)) => Some(*flag),
+                Some(serde_json::Value::String(s)) if s == "true" => Some(true),
+                Some(serde_json::Value::String(s)) if s == "false" => Some(false),
+                None => Some(false),
+                Some(_) => None,
+            }
+        } else {
+            None
+        };
+        let script_phases = if manifest_fields.script_phases {
+            let mut phases: Vec<String> = scripts
+                .into_iter()
+                .flat_map(|map| map.iter())
+                .filter(|(_, body)| phase_declared(body))
+                .map(|(phase, _)| phase.clone())
+                .collect();
+            if implicit_gyp_install && !phases.iter().any(|phase| phase == "install") {
+                phases.push("install".into());
+            }
+            Some(phases)
+        } else {
+            None
+        };
+        Some(OwnedManifestFact {
+            license_expression,
+            licenses,
+            is_private,
+            script_phases,
+        })
+    } else {
+        None
+    };
+
+    Ok((has_scripts, manifest))
+}
+
+fn check_has_lifecycle_scripts(package_dir: &cap_std::fs::Dir) -> Result<bool, LpmError> {
+    Ok(
+        read_package_manifest_facts(package_dir, true, ManifestFieldRequirements::default())?
+            .0
+            .unwrap_or(false),
     )
 }
 
@@ -2359,6 +4015,7 @@ mod tests {
             discovery,
         };
         let disk_state = PackageDiskState::default();
+        let metadata_state = QueryMetadataState::default();
         let external_state = ExternalPackageState::default();
         let empty = HashSet::new();
 
@@ -2370,9 +4027,11 @@ mod tests {
             true,
             QueryDataRequirements::default(),
             &disk_state,
+            &metadata_state,
             &external_state,
             &empty,
             &empty,
+            false,
         );
         assert_eq!(matched_v1, vec![1]);
 
@@ -2384,9 +4043,11 @@ mod tests {
             true,
             QueryDataRequirements::default(),
             &disk_state,
+            &metadata_state,
             &external_state,
             &empty,
             &empty,
+            false,
         );
         assert_eq!(matched_v2, vec![2]);
     }
@@ -2504,5 +4165,1070 @@ mod tests {
             pairs.osv,
             vec![("installed-dep".to_string(), "1.0.0".to_string())]
         );
+    }
+
+    #[test]
+    fn from_lockfile_capability_gate_accepts_metadata_and_rejects_disk_or_network_selectors() {
+        for allowed in [
+            ":prod:direct",
+            ":dev:transitive",
+            r#"[name^="@scope/"]:semver("^1.0.0")"#,
+            ":type(registry, git):patched:signed:integrity",
+            r#":provenance("github:org/*"):age(<7d):size(>1KB)"#,
+            r#":platform(linux):engine(node, "20"):multi-version:trusted"#,
+        ] {
+            let parsed = parse_selector(allowed).unwrap();
+            assert!(
+                parsed
+                    .first_unsupported_capability(FROM_LOCKFILE_CAPABILITIES)
+                    .is_none(),
+                "`{allowed}` should be allowed under --from-lockfile"
+            );
+        }
+        for rejected in [
+            ":eval",
+            ":scripts",
+            ":built",
+            ":vulnerable",
+            ":deprecated",
+            ":skills",
+            r#"[license="MIT"]"#,
+            "[private=true]",
+            ":script(postinstall)",
+            r#":domain("*.example.com")"#,
+            ":test-only(eval)",
+        ] {
+            let parsed = parse_selector(rejected).unwrap();
+            assert!(
+                parsed
+                    .first_unsupported_capability(FROM_LOCKFILE_CAPABILITIES)
+                    .is_some(),
+                "`{rejected}` must be rejected under --from-lockfile"
+            );
+        }
+    }
+
+    #[test]
+    fn build_lockfile_facts_rejects_tampered_provenance_integrity_binding() {
+        use lpm_lockfile::{LockedPackage, LockedProvenance, Lockfile, LockfileMetadata};
+
+        let valid_integrity = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let expected_sha512_hex = hex::encode(
+            base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+            )
+            .unwrap(),
+        );
+
+        let good_pkg = LockedPackage {
+            instance_id: Some(lpm_common::PackageInstanceId::derive(
+                "good-pkg",
+                "1.0.0",
+                "registry+https://registry.npmjs.org",
+                "root/good-pkg",
+            )),
+            name: "good-pkg".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            integrity: Some(valid_integrity.into()),
+            ..Default::default()
+        };
+        let tampered_pkg = LockedPackage {
+            instance_id: Some(lpm_common::PackageInstanceId::derive(
+                "tampered-pkg",
+                "1.0.0",
+                "registry+https://registry.npmjs.org",
+                "root/tampered-pkg",
+            )),
+            name: "tampered-pkg".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            integrity: Some(valid_integrity.into()),
+            ..Default::default()
+        };
+
+        let mut lockfile = Lockfile {
+            metadata: LockfileMetadata {
+                lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
+                resolved_with: None,
+                auto_isolated_peer_conflicts: false,
+            },
+            packages: vec![good_pkg.clone(), tampered_pkg.clone()],
+            ..Default::default()
+        };
+        for pkg in [&good_pkg, &tampered_pkg] {
+            lockfile.root_resolutions.insert(
+                pkg.name.clone(),
+                lpm_lockfile::LockedRootResolution {
+                    instance_id: pkg.instance_id,
+                    package: pkg.name.clone(),
+                    version: pkg.version.clone(),
+                    source: pkg.source.clone(),
+                },
+            );
+        }
+        let good_snapshot = lpm_common::ProvenanceSnapshot {
+            present: true,
+            publisher: Some("github:acme/good".into()),
+            ..Default::default()
+        };
+        let good_subject = lpm_common::npm_package_purl("good-pkg", "1.0.0");
+        let good_digest = crate::provenance_bundle::verified_provenance_digest(
+            &good_snapshot,
+            &good_subject,
+            &expected_sha512_hex,
+            1_700_000_000,
+            "log",
+            1,
+        );
+        lockfile.provenance.insert(
+            good_pkg.package_key().lockfile_id(),
+            LockedProvenance {
+                snapshot: good_snapshot,
+                subject_name: good_subject,
+                subject_sha512: expected_sha512_hex.clone(),
+                integrated_time_secs: 1_700_000_000,
+                log_id: "log".into(),
+                log_index: 1,
+                bundle_sha256: good_digest,
+            },
+        );
+        // Tampered publisher with stale digest (even with matching integrity!).
+        let tampered_original_snapshot = lpm_common::ProvenanceSnapshot {
+            present: true,
+            publisher: Some("github:untrusted/evil".into()),
+            ..Default::default()
+        };
+        let tampered_subject = lpm_common::npm_package_purl("tampered-pkg", "1.0.0");
+        let stale_digest = crate::provenance_bundle::verified_provenance_digest(
+            &tampered_original_snapshot,
+            &tampered_subject,
+            &expected_sha512_hex,
+            1_700_000_000,
+            "log",
+            2,
+        );
+        lockfile.provenance.insert(
+            tampered_pkg.package_key().lockfile_id(),
+            LockedProvenance {
+                snapshot: lpm_common::ProvenanceSnapshot {
+                    present: true,
+                    publisher: Some("github:acme/spoofed".into()),
+                    ..Default::default()
+                },
+                subject_name: tampered_subject,
+                subject_sha512: expected_sha512_hex,
+                integrated_time_secs: 1_700_000_000,
+                log_id: "log".into(),
+                log_index: 2,
+                bundle_sha256: stale_digest,
+            },
+        );
+
+        let mut discovery = crate::commands::audit::discovery::DiscoveryResult::nothing_installed(
+            PathBuf::from("/tmp/project"),
+        );
+        discovery.packages = vec![
+            crate::commands::audit::discovery::DiscoveredPackage {
+                name: "good-pkg".into(),
+                version: "1.0.0".into(),
+                instance_id: good_pkg.instance_id,
+                path: "node_modules/good-pkg".into(),
+                integrity: Some(valid_integrity.into()),
+                patch_sha256: None,
+                resolved_url: None,
+                local_source_dir: None,
+                scan_mode: crate::commands::audit::discovery::ScanMode::RegistryAndStore,
+                is_dev: false,
+                is_optional: false,
+                platform_skipped: false,
+                installed: None,
+                dependencies: vec![],
+            },
+            crate::commands::audit::discovery::DiscoveredPackage {
+                name: "tampered-pkg".into(),
+                version: "1.0.0".into(),
+                instance_id: tampered_pkg.instance_id,
+                path: "node_modules/tampered-pkg".into(),
+                integrity: Some(valid_integrity.into()),
+                patch_sha256: None,
+                resolved_url: None,
+                local_source_dir: None,
+                scan_mode: crate::commands::audit::discovery::ScanMode::RegistryAndStore,
+                is_dev: false,
+                is_optional: false,
+                platform_skipped: false,
+                installed: None,
+                dependencies: vec![],
+            },
+        ];
+        discovery.set_lpm_lockfile_for_test(std::sync::Arc::new(lockfile));
+        let inv = PackageInventory::from_lockfile_only(discovery);
+        let facts = build_lockfile_facts(
+            &inv,
+            true,
+            LockfileFieldRequirements {
+                provenance: true,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(facts[0].provenance.map(|p| p.present), Some(true));
+        assert_eq!(
+            facts[0].provenance.and_then(|p| p.publisher),
+            Some("github:acme/good")
+        );
+        assert_eq!(facts[1].provenance.map(|p| p.present), Some(false));
+    }
+
+    #[test]
+    fn duplicate_foreign_parent_paths_distinguish_parent_versions_for_child_combinator() {
+        use crate::commands::audit::discovery::{DiscoveredPackage, DiscoveryResult, ScanMode};
+
+        let mut discovery = DiscoveryResult::nothing_installed(PathBuf::from("/tmp/project"));
+        discovery.is_yarn_pnp = true;
+        discovery.packages = vec![
+            DiscoveredPackage {
+                name: "foo".into(),
+                version: "1.0.0".into(),
+                instance_id: None,
+                path: "node_modules/foo".into(),
+                integrity: None,
+                patch_sha256: None,
+                resolved_url: None,
+                local_source_dir: None,
+                scan_mode: ScanMode::OsvOnly,
+                is_dev: false,
+                is_optional: false,
+                platform_skipped: false,
+                installed: None,
+                dependencies: vec![("bar".into(), "1.0.0".into())],
+            },
+            DiscoveredPackage {
+                name: "foo".into(),
+                version: "2.0.0".into(),
+                instance_id: None,
+                path: "node_modules/foo".into(),
+                integrity: None,
+                patch_sha256: None,
+                resolved_url: None,
+                local_source_dir: None,
+                scan_mode: ScanMode::OsvOnly,
+                is_dev: false,
+                is_optional: false,
+                platform_skipped: false,
+                installed: None,
+                dependencies: vec![],
+            },
+            DiscoveredPackage {
+                name: "bar".into(),
+                version: "1.0.0".into(),
+                instance_id: None,
+                path: "node_modules/bar".into(),
+                integrity: None,
+                patch_sha256: None,
+                resolved_url: None,
+                local_source_dir: None,
+                scan_mode: ScanMode::OsvOnly,
+                is_dev: false,
+                is_optional: false,
+                platform_skipped: false,
+                installed: None,
+                dependencies: vec![],
+            },
+        ];
+        let inv = PackageInventory::from_lockfile_only(discovery);
+        let disk_state = PackageDiskState::default();
+        let metadata_state = QueryMetadataState::default();
+        let external_state = ExternalPackageState::default();
+        let root_deps: HashSet<String> = ["foo".into()].into_iter().collect();
+        let empty = HashSet::new();
+
+        let sel_v1_bar = parse_selector("#foo@1.0.0 > #bar").unwrap();
+        let (matched, undecided) = evaluate_selector_matches(
+            &inv,
+            false,
+            &sel_v1_bar,
+            true,
+            QueryDataRequirements::default(),
+            &disk_state,
+            &metadata_state,
+            &external_state,
+            &root_deps,
+            &empty,
+            false,
+        );
+        assert_eq!(matched, vec![2]);
+        assert_eq!(undecided, 0);
+
+        let sel_v2_bar = parse_selector("#foo@2.0.0 > #bar").unwrap();
+        let (matched, undecided) = evaluate_selector_matches(
+            &inv,
+            false,
+            &sel_v2_bar,
+            true,
+            QueryDataRequirements::default(),
+            &disk_state,
+            &metadata_state,
+            &external_state,
+            &root_deps,
+            &empty,
+            false,
+        );
+        assert!(matched.is_empty());
+        assert_eq!(undecided, 0);
+
+        let sel_root_foo = parse_selector(":root > #foo").unwrap();
+        let (matched, undecided) = evaluate_selector_matches(
+            &inv,
+            false,
+            &sel_root_foo,
+            true,
+            QueryDataRequirements::default(),
+            &disk_state,
+            &metadata_state,
+            &external_state,
+            &root_deps,
+            &empty,
+            false,
+        );
+        // Multiple Yarn PnP instances of root-declared `foo` are ambiguous, so
+        // `:root > #foo` must stay undecided rather than matching both versions.
+        assert!(matched.is_empty());
+        assert_eq!(undecided, 2);
+    }
+
+    #[test]
+    fn foreign_yarn_and_pnpm_scope_facts_stay_unknown_while_npm_is_definite() {
+        use crate::commands::audit::discovery::{
+            DiscoveredPackage, DiscoveryResult, ManagerKind, ScanMode,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"app","dependencies":{"debug":"^4.0.0"}}"#,
+        )
+        .unwrap();
+
+        let make_pkg =
+            |version: &str, path: &str, is_dev: bool, is_optional: bool| DiscoveredPackage {
+                name: "debug".into(),
+                version: version.into(),
+                instance_id: None,
+                path: path.into(),
+                integrity: None,
+                patch_sha256: None,
+                resolved_url: None,
+                local_source_dir: None,
+                scan_mode: ScanMode::OsvOnly,
+                is_dev,
+                is_optional,
+                platform_skipped: false,
+                installed: None,
+                dependencies: vec![],
+            };
+
+        let all_scope = ScopeFieldRequirements {
+            prod_dev: true,
+            optional: true,
+            peer: true,
+            direct: true,
+        };
+        for manager in [ManagerKind::Yarn, ManagerKind::Pnpm] {
+            let mut discovery = DiscoveryResult::nothing_installed(dir.path().to_path_buf());
+            discovery.manager = manager;
+            discovery.packages = vec![
+                make_pkg("4.0.0", "node_modules/debug", false, false),
+                make_pkg("2.0.0", "node_modules/debug", false, false),
+            ];
+            let inv = PackageInventory::from_lockfile_only(discovery);
+            let scopes = build_scope_facts(&inv, false, all_scope);
+            for scope in &scopes {
+                assert_eq!(
+                    scope.is_prod, None,
+                    "manager {manager:?} must leave :prod unknown"
+                );
+                assert_eq!(
+                    scope.is_dev, None,
+                    "manager {manager:?} must leave :dev unknown"
+                );
+                assert_eq!(
+                    scope.is_optional, None,
+                    "manager {manager:?} must leave :optional unknown"
+                );
+                assert_eq!(
+                    scope.is_direct, None,
+                    "manager {manager:?} with duplicate instances must leave :direct unknown"
+                );
+            }
+        }
+
+        let mut npm_discovery = DiscoveryResult::nothing_installed(dir.path().to_path_buf());
+        npm_discovery.manager = ManagerKind::Npm;
+        npm_discovery.packages = vec![
+            make_pkg("4.0.0", "node_modules/debug", false, false),
+            make_pkg("2.0.0", "node_modules/a/node_modules/debug", true, true),
+        ];
+        let npm_inv = PackageInventory::from_lockfile_only(npm_discovery);
+        let npm_scopes = build_scope_facts(&npm_inv, false, all_scope);
+        assert_eq!(npm_scopes[0].is_prod, Some(true));
+        assert_eq!(npm_scopes[0].is_dev, Some(false));
+        assert_eq!(npm_scopes[0].is_direct, Some(true));
+        assert_eq!(npm_scopes[1].is_prod, Some(false));
+        assert_eq!(npm_scopes[1].is_dev, Some(true));
+        assert_eq!(npm_scopes[1].is_optional, Some(true));
+        assert_eq!(npm_scopes[1].is_direct, Some(false));
+    }
+
+    #[test]
+    fn multi_source_returns_unknown_when_sibling_lacks_source_and_true_when_two_known_exist() {
+        use crate::commands::audit::discovery::{DiscoveredPackage, DiscoveryResult, ScanMode};
+
+        let make_pkg = |version: &str, resolved: Option<&str>| DiscoveredPackage {
+            name: "foo".into(),
+            version: version.into(),
+            instance_id: None,
+            path: format!("node_modules/foo-{version}"),
+            integrity: None,
+            patch_sha256: None,
+            resolved_url: resolved.map(str::to_owned),
+            local_source_dir: None,
+            scan_mode: ScanMode::OsvOnly,
+            is_dev: false,
+            is_optional: false,
+            platform_skipped: false,
+            installed: None,
+            dependencies: vec![],
+        };
+
+        let fields = LockfileFieldRequirements {
+            multi_source: true,
+            ..Default::default()
+        };
+
+        let mut one_known_one_missing = DiscoveryResult::nothing_installed(PathBuf::from("/tmp/p"));
+        one_known_one_missing.packages = vec![
+            make_pkg("1.0.0", Some("git+https://github.com/org/foo.git")),
+            make_pkg("2.0.0", None),
+        ];
+        let inv = PackageInventory::from_lockfile_only(one_known_one_missing);
+        let facts = build_lockfile_facts(&inv, false, fields, true);
+        assert_eq!(facts[0].is_multi_source, None);
+        assert_eq!(facts[1].is_multi_source, None);
+
+        let mut two_known_one_missing = DiscoveryResult::nothing_installed(PathBuf::from("/tmp/p"));
+        two_known_one_missing.packages = vec![
+            make_pkg("1.0.0", Some("git+https://github.com/org/foo.git")),
+            make_pkg(
+                "2.0.0",
+                Some("https://registry.npmjs.org/foo/-/foo-2.0.0.tgz"),
+            ),
+            make_pkg("3.0.0", None),
+        ];
+        let inv = PackageInventory::from_lockfile_only(two_known_one_missing);
+        let facts = build_lockfile_facts(&inv, false, fields, true);
+        assert_eq!(facts[0].is_multi_source, Some(true));
+        assert_eq!(facts[1].is_multi_source, Some(true));
+        assert_eq!(facts[2].is_multi_source, Some(true));
+    }
+
+    #[test]
+    fn pre_v3_and_pre_v14_lockfiles_leave_negative_optional_peer_and_libc_unknown() {
+        use lpm_lockfile::{LockedPackage, Lockfile, LockfileMetadata};
+
+        let pkg = LockedPackage {
+            name: "native-linux".into(),
+            version: "1.0.0".into(),
+            os: vec!["linux".into()],
+            ..Default::default()
+        };
+        let lockfile_v1 = Lockfile {
+            metadata: LockfileMetadata {
+                lockfile_version: 1,
+                resolved_with: None,
+                auto_isolated_peer_conflicts: false,
+            },
+            packages: vec![pkg.clone()],
+            ..Default::default()
+        };
+        let scopes =
+            crate::commands::manifest_metadata::graph::lpm_package_scopes(&lockfile_v1, || None);
+        assert_eq!(scopes[0].is_optional, None);
+        assert_eq!(scopes[0].is_peer, None);
+
+        let lockfile_v13 = Lockfile {
+            metadata: LockfileMetadata {
+                lockfile_version: 13,
+                resolved_with: None,
+                auto_isolated_peer_conflicts: false,
+            },
+            packages: vec![pkg],
+            ..Default::default()
+        };
+        let mut discovery = crate::commands::audit::discovery::DiscoveryResult::nothing_installed(
+            PathBuf::from("/tmp/p"),
+        );
+        discovery.packages = vec![crate::commands::audit::discovery::DiscoveredPackage {
+            name: "native-linux".into(),
+            version: "1.0.0".into(),
+            instance_id: None,
+            path: "node_modules/native-linux".into(),
+            integrity: None,
+            patch_sha256: None,
+            resolved_url: None,
+            local_source_dir: None,
+            scan_mode: crate::commands::audit::discovery::ScanMode::RegistryAndStore,
+            is_dev: false,
+            is_optional: false,
+            platform_skipped: false,
+            installed: None,
+            dependencies: vec![],
+        }];
+        discovery.set_lpm_lockfile_for_test(std::sync::Arc::new(lockfile_v13));
+        let inv = PackageInventory::from_lockfile_only(discovery);
+        let facts = build_lockfile_facts(
+            &inv,
+            true,
+            LockfileFieldRequirements {
+                platform: true,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(facts[0].platform.unwrap().libc_uncertain);
+    }
+
+    #[test]
+    fn trusted_ignores_top_level_list_and_stays_unknown_on_or_combine_malformed_or_symlink() {
+        use crate::commands::audit::discovery::{DiscoveredPackage, DiscoveryResult, ScanMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("node_modules/alpha");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"alpha","version":"1.0.0","scripts":{"postinstall":"echo hi"}}"#,
+        )
+        .unwrap();
+
+        let make_inv = |integrity: Option<&str>| {
+            let mut discovery = DiscoveryResult::nothing_installed(dir.path().to_path_buf());
+            discovery.packages = vec![DiscoveredPackage {
+                name: "alpha".into(),
+                version: "1.0.0".into(),
+                instance_id: None,
+                path: "node_modules/alpha".into(),
+                integrity: integrity.map(str::to_owned),
+                patch_sha256: None,
+                resolved_url: None,
+                local_source_dir: None,
+                scan_mode: ScanMode::RegistryAndStore,
+                is_dev: false,
+                is_optional: false,
+                platform_skipped: false,
+                installed: None,
+                dependencies: vec![],
+            }];
+            PackageInventory::from_lockfile_only(discovery)
+        };
+
+        // 1. Top-level Bun-style trustedDependencies is ignored.
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"app","trustedDependencies":["alpha"]}"#,
+        )
+        .unwrap();
+        let mut inv = make_inv(None);
+        assert_eq!(
+            load_trust_state(&mut inv, None, false).unwrap(),
+            vec![Some(false)]
+        );
+
+        // 2. Rich OR combine: binding A has unverifiable integrity (Unknown),
+        //    binding B has mismatched scriptHash (False) -> Unknown || False == Unknown.
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{
+  "name": "app",
+  "lpm": {
+    "trustedDependencies": {
+      "alpha@1.0.0#a": { "integrity": "sha512-missing" },
+      "alpha@1.0.0#b": { "scriptHash": "sha256-deadbeef" }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let mut inv = make_inv(None);
+        assert_eq!(load_trust_state(&mut inv, None, false).unwrap(), vec![None]);
+
+        // 3. Malformed installed package.json -> Unknown (not False).
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{
+  "name": "app",
+  "lpm": {
+    "trustedDependencies": {
+      "alpha@1.0.0": { "scriptHash": "sha256-deadbeef" }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(pkg_dir.join("package.json"), "{ invalid json").unwrap();
+        let mut inv = make_inv(None);
+        assert_eq!(load_trust_state(&mut inv, None, false).unwrap(), vec![None]);
+
+        // 4. Symlinked package.json inside a real package directory -> Unknown (not followed).
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(
+                outside.path().join("package.json"),
+                r#"{"name":"alpha","version":"1.0.0","scripts":{"postinstall":"echo hi"}}"#,
+            )
+            .unwrap();
+            let hash = lpm_security::script_hash::compute_script_hash(outside.path()).unwrap();
+            std::fs::write(
+                dir.path().join("package.json"),
+                format!(
+                    r#"{{"name":"app","lpm":{{"trustedDependencies":{{"alpha@1.0.0":{{"scriptHash":"{hash}"}}}}}}}}"#
+                ),
+            )
+            .unwrap();
+            std::fs::remove_file(pkg_dir.join("package.json")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("package.json"),
+                pkg_dir.join("package.json"),
+            )
+            .unwrap();
+            let mut inv = make_inv(None);
+            assert_eq!(load_trust_state(&mut inv, None, false).unwrap(), vec![None]);
+
+            // 5. Symlinked package directory escaping project root -> Unknown (not followed).
+            std::fs::remove_dir_all(&pkg_dir).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &pkg_dir).unwrap();
+            let mut inv = make_inv(None);
+            assert_eq!(load_trust_state(&mut inv, None, false).unwrap(), vec![None]);
+        }
+
+        // 6. Missing project package.json returns Some(false) without error.
+        let empty_dir = tempfile::tempdir().unwrap();
+        assert!(
+            read_project_trusted_dependencies(empty_dir.path())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn workspace_root_graph_uses_workspace_root_scopes_for_added_packages() {
+        use crate::commands::audit::discovery::{
+            DiscoveredPackage, DiscoveryResult, ScanMode, WorkspaceRootDiscovery,
+        };
+        use lpm_lockfile::{
+            ImporterSnapshot, LockedPackage, LockedRootResolution, Lockfile, LockfileMetadata,
+        };
+
+        let member_pkg = LockedPackage {
+            instance_id: Some(lpm_common::PackageInstanceId::derive(
+                "member-prod",
+                "1.0.0",
+                "registry+https://registry.npmjs.org",
+                "root/member-prod",
+            )),
+            name: "member-prod".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            ..Default::default()
+        };
+        let ws_dev_pkg = LockedPackage {
+            instance_id: Some(lpm_common::PackageInstanceId::derive(
+                "ws-dev-tool",
+                "1.0.0",
+                "registry+https://registry.npmjs.org",
+                "root/ws-dev-tool",
+            )),
+            name: "ws-dev-tool".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            ..Default::default()
+        };
+
+        let mut member_lf = Lockfile {
+            metadata: LockfileMetadata {
+                lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
+                resolved_with: None,
+                auto_isolated_peer_conflicts: false,
+            },
+            packages: vec![member_pkg.clone()],
+            ..Default::default()
+        };
+        member_lf.root_resolutions.insert(
+            "member-prod".into(),
+            LockedRootResolution {
+                instance_id: member_pkg.instance_id,
+                package: "member-prod".into(),
+                version: "1.0.0".into(),
+                source: member_pkg.source.clone(),
+            },
+        );
+        let mut member_imp = ImporterSnapshot::default();
+        member_imp
+            .dependencies
+            .insert("member-prod".into(), "1.0.0".into());
+        member_lf.importers.insert(".".into(), member_imp);
+
+        let mut ws_lf = Lockfile {
+            metadata: LockfileMetadata {
+                lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
+                resolved_with: None,
+                auto_isolated_peer_conflicts: false,
+            },
+            packages: vec![ws_dev_pkg.clone()],
+            ..Default::default()
+        };
+        ws_lf.root_resolutions.insert(
+            "ws-dev-tool".into(),
+            LockedRootResolution {
+                instance_id: ws_dev_pkg.instance_id,
+                package: "ws-dev-tool".into(),
+                version: "1.0.0".into(),
+                source: ws_dev_pkg.source,
+            },
+        );
+        let mut ws_imp = ImporterSnapshot::default();
+        ws_imp
+            .dev_dependencies
+            .insert("ws-dev-tool".into(), "1.0.0".into());
+        ws_lf.importers.insert(".".into(), ws_imp);
+
+        let mut discovery = DiscoveryResult::nothing_installed(PathBuf::from("/tmp/ws/packages/a"));
+        discovery.packages = vec![DiscoveredPackage {
+            name: "member-prod".into(),
+            version: "1.0.0".into(),
+            instance_id: member_pkg.instance_id,
+            path: "node_modules/member-prod".into(),
+            integrity: None,
+            patch_sha256: None,
+            resolved_url: None,
+            local_source_dir: None,
+            scan_mode: ScanMode::RegistryAndStore,
+            is_dev: false,
+            is_optional: false,
+            platform_skipped: false,
+            installed: None,
+            dependencies: vec![],
+        }];
+        discovery.set_lpm_lockfile_for_test(std::sync::Arc::new(member_lf));
+        discovery.workspace_root = Some(WorkspaceRootDiscovery {
+            project_root: PathBuf::from("/tmp/ws"),
+            lockfile: std::sync::Arc::new(ws_lf),
+            added_keys: HashSet::new(),
+        });
+        discovery.include_workspace_root_graph_with_options(true, false);
+
+        let inv = PackageInventory::from_lockfile_only(discovery);
+        let scopes = build_scope_facts(
+            &inv,
+            true,
+            ScopeFieldRequirements {
+                prod_dev: true,
+                optional: true,
+                peer: true,
+                direct: true,
+            },
+        );
+        assert_eq!(scopes.len(), 2);
+        assert_eq!(scopes[0].is_prod, Some(true));
+        assert_eq!(scopes[0].is_dev, Some(false));
+        assert_eq!(scopes[1].is_prod, Some(false));
+        assert_eq!(scopes[1].is_dev, Some(true));
+        assert_eq!(scopes[1].is_direct, Some(true));
+    }
+
+    #[test]
+    fn manifest_facts_align_empty_script_bodies_and_parse_string_or_invalid_private_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let all_fields = ManifestFieldRequirements {
+            license: false,
+            private: true,
+            script_phases: true,
+            script_phases_includes_install: false,
+        };
+
+        // Empty string postinstall -> has_scripts = false, script_phases = [].
+        // String "private": "true" -> is_private = Some(true).
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"p","private":"true","scripts":{"postinstall":""}}"#,
+        )
+        .unwrap();
+        let cap_dir =
+            cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
+        let (has_scripts, manifest) =
+            read_package_manifest_facts(&cap_dir, true, all_fields).unwrap();
+        assert_eq!(has_scripts, Some(false));
+        let manifest = manifest.unwrap();
+        assert_eq!(manifest.is_private, Some(true));
+        assert!(manifest.script_phases.unwrap().is_empty());
+
+        // Whitespace-only or non-string lifecycle script counts as declaring a script.
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"p","scripts":{"postinstall":"   "}}"#,
+        )
+        .unwrap();
+        let (has_scripts, manifest) =
+            read_package_manifest_facts(&cap_dir, true, all_fields).unwrap();
+        assert_eq!(has_scripts, Some(true));
+        assert_eq!(
+            manifest.unwrap().script_phases.unwrap(),
+            vec!["postinstall"]
+        );
+
+        // Non-boolean/non-string "private": 123 -> is_private = None (Unknown).
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"p","private":123}"#,
+        )
+        .unwrap();
+        let (_, manifest) = read_package_manifest_facts(&cap_dir, false, all_fields).unwrap();
+        assert_eq!(manifest.unwrap().is_private, None);
+    }
+
+    #[test]
+    fn workspace_member_projection_resolves_local_workspace_source_relative_to_member() {
+        use crate::commands::audit::discovery::{DiscoveredPackage, DiscoveryResult, ScanMode};
+        use lpm_lockfile::{LockedPackage, Lockfile, LockfileMetadata};
+
+        let ws = tempfile::tempdir().unwrap();
+        let docs_dir = ws.path().join("docs");
+        let lib_dir = ws.path().join("packages/workspace-lib");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["docs","packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            docs_dir.join("package.json"),
+            r#"{"name":"docs","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            lib_dir.join("package.json"),
+            r#"{"name":"workspace-lib","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let lockfile = Lockfile {
+            metadata: LockfileMetadata {
+                lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
+                resolved_with: None,
+                auto_isolated_peer_conflicts: false,
+            },
+            packages: vec![LockedPackage {
+                name: "workspace-lib".into(),
+                version: "1.0.0".into(),
+                source: Some("directory+../packages/workspace-lib".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut discovery = DiscoveryResult::nothing_installed(docs_dir);
+        discovery.lockfile_path = Some(ws.path().join("lpm.lock"));
+        discovery.packages = vec![DiscoveredPackage {
+            name: "workspace-lib".into(),
+            version: "1.0.0".into(),
+            instance_id: None,
+            path: "node_modules/workspace-lib".into(),
+            integrity: None,
+            patch_sha256: None,
+            resolved_url: None,
+            local_source_dir: None,
+            scan_mode: ScanMode::RegistryAndStore,
+            is_dev: false,
+            is_optional: false,
+            platform_skipped: false,
+            installed: None,
+            dependencies: vec![],
+        }];
+        discovery.set_lpm_lockfile_for_test(std::sync::Arc::new(lockfile));
+
+        let inv = PackageInventory::from_lockfile_only(discovery);
+        let facts = build_lockfile_facts(
+            &inv,
+            true,
+            LockfileFieldRequirements {
+                source_kind: true,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(facts[0].source_kind, Some(SourceKind::Workspace));
+    }
+
+    #[test]
+    fn trusted_inherits_workspace_root_policy_and_matches_scriptless_packages_with_matching_integrity()
+     {
+        use crate::commands::audit::discovery::{DiscoveredPackage, DiscoveryResult, ScanMode};
+
+        let ws = tempfile::tempdir().unwrap();
+        let member = ws.path().join("packages/app");
+        let pkg_dir = member.join("node_modules/scriptless");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            ws.path().join("package.json"),
+            r#"{
+  "name": "ws",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "lpm": {
+    "trustedDependencies": {
+      "scriptless@1.0.0": { "integrity": "sha512-ok", "scriptHash": "sha256-stale" }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"scriptless","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let mut discovery = DiscoveryResult::nothing_installed(member);
+        discovery.packages = vec![DiscoveredPackage {
+            name: "scriptless".into(),
+            version: "1.0.0".into(),
+            instance_id: None,
+            path: "node_modules/scriptless".into(),
+            integrity: Some("sha512-ok".into()),
+            patch_sha256: None,
+            resolved_url: None,
+            local_source_dir: None,
+            scan_mode: ScanMode::RegistryAndStore,
+            is_dev: false,
+            is_optional: false,
+            platform_skipped: false,
+            installed: None,
+            dependencies: vec![],
+        }];
+        let mut inv = PackageInventory::from_lockfile_only(discovery);
+        assert_eq!(
+            load_trust_state(&mut inv, None, false).unwrap(),
+            vec![Some(true)]
+        );
+
+        // Explicit empty member `lpm.trustedDependencies: []` overrides workspace root trust.
+        std::fs::write(
+            ws.path().join("packages/app/package.json"),
+            r#"{"name":"app","version":"1.0.0","lpm":{"trustedDependencies":[]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_trust_state(&mut inv, None, false).unwrap(),
+            vec![Some(false)]
+        );
+
+        // In-package symlinked delegate script matches approval hash via cap_std::fs::Dir.
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(pkg_dir.join("lib")).unwrap();
+            std::fs::write(pkg_dir.join("lib/install.js"), "console.log('ok');\n").unwrap();
+            std::os::unix::fs::symlink("lib/install.js", pkg_dir.join("install.js")).unwrap();
+            std::fs::write(
+                pkg_dir.join("package.json"),
+                r#"{"name":"scriptless","version":"1.0.0","scripts":{"install":"node install.js"}}"#,
+            )
+            .unwrap();
+            let hash = lpm_security::script_hash::compute_script_hash(&pkg_dir).unwrap();
+            std::fs::write(
+                ws.path().join("packages/app/package.json"),
+                format!(
+                    r#"{{"name":"app","version":"1.0.0","lpm":{{"trustedDependencies":{{"scriptless@1.0.0":{{"scriptHash":"{hash}"}}}}}}}}"#
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                load_trust_state(&mut inv, None, false).unwrap(),
+                vec![Some(true)]
+            );
+        }
+    }
+
+    #[test]
+    fn npm_lockfile_without_resolved_and_with_dev_optional_preserves_rows_and_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"npm-app","dependencies":{"no-resolved":"1.0.0"},"devDependencies":{"dual-opt":"1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("package-lock.json"),
+            r#"{
+  "name": "npm-app",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "npm-app", "version": "1.0.0" },
+    "node_modules/no-resolved": {
+      "version": "1.0.0",
+      "integrity": "sha512-abc"
+    },
+    "node_modules/dual-opt": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/dual-opt/-/dual-opt-1.0.0.tgz",
+      "integrity": "sha512-def",
+      "devOptional": true
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let lockfile_only_discovery =
+            PackageInventory::discover_from_lockfile_only(dir.path(), false).unwrap();
+        let normal_discovery =
+            PackageInventory::discover_for_query(dir.path(), false, false).unwrap();
+        assert_eq!(lockfile_only_discovery.packages.len(), 2);
+        assert_eq!(normal_discovery.packages.len(), 2);
+        let inv = PackageInventory::from_lockfile_only(lockfile_only_discovery);
+        let scopes = build_scope_facts(
+            &inv,
+            false,
+            ScopeFieldRequirements {
+                prod_dev: true,
+                optional: true,
+                peer: true,
+                direct: true,
+            },
+        );
+        let dual_idx = inv
+            .discovery
+            .packages
+            .iter()
+            .position(|p| p.name == "dual-opt")
+            .unwrap();
+        let no_res_idx = inv
+            .discovery
+            .packages
+            .iter()
+            .position(|p| p.name == "no-resolved")
+            .unwrap();
+        assert_eq!(scopes[no_res_idx].is_prod, Some(true));
+        assert_eq!(scopes[no_res_idx].is_optional, Some(false));
+        assert_eq!(scopes[dual_idx].is_prod, Some(true));
+        assert_eq!(scopes[dual_idx].is_dev, Some(true));
+        assert_eq!(scopes[dual_idx].is_optional, Some(true));
     }
 }

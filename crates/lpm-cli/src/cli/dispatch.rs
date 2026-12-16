@@ -2217,6 +2217,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 assert_none,
                 expect,
                 format,
+                from_lockfile,
             } = args;
             let expectation = expect.or_else(|| {
                 assert_none.then_some(lpm_security::query::ExpectConstraint::Eq(0))
@@ -2231,6 +2232,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 query_verbose || cli.verbose,
                 expectation,
                 format,
+                from_lockfile,
             )
             .await
         }

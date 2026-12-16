@@ -146,6 +146,11 @@ pub struct DiscoveryResult {
     pub packages: Vec<DiscoveredPackage>,
     pub(super) lpm_lockfile: Option<Arc<lpm_lockfile::Lockfile>>,
     pub(crate) workspace_root: Option<WorkspaceRootDiscovery>,
+    /// Installed paths marked `"devOptional": true` in npm `package-lock.json`.
+    pub(crate) dev_optional_paths: HashSet<String>,
+    /// Exact pnpm lockfile snapshot keys aligned with [`Self::packages`] (empty
+    /// for non-pnpm projects), used to resolve peer-qualified dependency edges.
+    pub(crate) pnpm_snapshot_keys: Vec<Option<String>>,
 }
 
 /// An LPM-managed project's `lpm.lock` as discovery read it.
@@ -170,6 +175,9 @@ pub(super) enum SnapshotDiscovery {
 pub(crate) struct WorkspaceRootDiscovery {
     pub(crate) project_root: PathBuf,
     pub(crate) lockfile: Arc<lpm_lockfile::Lockfile>,
+    /// `DiscoveredPackage::analysis_key` values for rows merged from the
+    /// workspace root that were not already in the active member's graph.
+    pub(crate) added_keys: HashSet<String>,
 }
 
 /// Whether an importer's install tree holds an `lpm.lock` instance.
@@ -199,11 +207,18 @@ impl DiscoveryResult {
             packages: Vec::new(),
             lpm_lockfile: None,
             workspace_root: None,
+            dev_optional_paths: HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
         }
     }
 
     pub(crate) fn retained_lpm_lockfile(&self) -> Option<&lpm_lockfile::Lockfile> {
         self.lpm_lockfile.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_lpm_lockfile_for_test(&mut self, lockfile: Arc<lpm_lockfile::Lockfile>) {
+        self.lpm_lockfile = Some(lockfile);
     }
 
     /// Remove the packages `remove` marks, aligned with [`Self::packages`].
@@ -218,6 +233,12 @@ impl DiscoveryResult {
                 .packages
                 .retain(|_| !removed.next().is_some_and(|&flag| flag));
         }
+        if !self.pnpm_snapshot_keys.is_empty() {
+            debug_assert_eq!(self.pnpm_snapshot_keys.len(), remove.len());
+            let mut removed = remove.iter();
+            self.pnpm_snapshot_keys
+                .retain(|_| !removed.next().is_some_and(|&flag| flag));
+        }
         let mut removed = remove.iter();
         self.packages
             .retain(|_| !removed.next().is_some_and(|&flag| flag));
@@ -227,7 +248,16 @@ impl DiscoveryResult {
     /// needs. A root row joins only when neither its package nor its
     /// `lpm.lock` row is already present, so the packages and the retained
     /// rows stay aligned for [`Self::remove_packages`] and the query graph.
+    #[cfg(test)]
     pub(crate) fn include_workspace_root_graph(&mut self) {
+        self.include_workspace_root_graph_with_options(false, true);
+    }
+
+    pub(crate) fn include_workspace_root_graph_with_options(
+        &mut self,
+        lockfile_only: bool,
+        populate_lpm_dependencies: bool,
+    ) {
         let Some(workspace) = self.workspace_root.as_ref() else {
             return;
         };
@@ -251,10 +281,14 @@ impl DiscoveryResult {
             .flat_map(|lockfile| lockfile.packages.iter().map(row_key))
             .collect();
         let mut added_rows = Vec::new();
-        let discovered = lpm_discovered_packages(
+        let mut newly_added_keys = HashSet::new();
+        let discovered = lpm_discovered_packages_with_options(
             &workspace.project_root,
             &workspace.lockfile,
             Reachability::Skip,
+            lockfile_only,
+            false,
+            populate_lpm_dependencies,
         );
         for (package, row) in discovered.into_iter().zip(&workspace.lockfile.packages) {
             let package_key = package.analysis_key();
@@ -262,13 +296,24 @@ impl DiscoveryResult {
             if package_keys.contains(&package_key) || row_keys.contains(&key) {
                 continue;
             }
-            package_keys.insert(package_key);
+            package_keys.insert(package_key.clone());
+            newly_added_keys.insert(package_key);
             row_keys.insert(key);
             self.packages.push(package);
             added_rows.push(row.clone());
         }
         if let Some(lockfile) = self.lpm_lockfile.as_mut() {
-            Arc::make_mut(lockfile).packages.extend(added_rows);
+            let lockfile = Arc::make_mut(lockfile);
+            lockfile.packages.extend(added_rows);
+            for (key, value) in &workspace.lockfile.provenance {
+                lockfile
+                    .provenance
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        if let Some(workspace) = self.workspace_root.as_mut() {
+            workspace.added_keys.extend(newly_added_keys);
         }
     }
 }
@@ -297,7 +342,7 @@ pub fn discover_packages(start_dir: &Path) -> Result<DiscoveryResult, LpmError> 
 pub(super) fn discover_packages_retaining_lpm_lockfile(
     start_dir: &Path,
 ) -> Result<SnapshotDiscovery, LpmError> {
-    match locate_inventory(start_dir, None)? {
+    match locate_inventory(start_dir, None, false)? {
         InventorySource::LpmLock { .. } => {
             let (discovery, snapshot) = discover_lpm_snapshot(start_dir)?;
             Ok(SnapshotDiscovery::Lpm {
@@ -317,6 +362,45 @@ pub(super) fn discover_packages_retaining_parsed_lpm_lockfile(
         start_dir,
         DiscoveryOptions {
             retain_lockfile: true,
+            ..DiscoveryOptions::default()
+        },
+    )
+}
+
+/// Discover packages for `lpm query`, retaining the parsed `lpm.lock` while
+/// skipping eager LPM scope derivation, workspace-root projection, and
+/// dependency-edge population unless the selector/output requires them.
+pub(super) fn discover_packages_for_query(
+    start_dir: &Path,
+    include_workspace_root: bool,
+    populate_lpm_dependencies: bool,
+) -> Result<DiscoveryResult, LpmError> {
+    discover_packages_with_options(
+        start_dir,
+        DiscoveryOptions {
+            retain_lockfile: true,
+            include_workspace_root,
+            populate_lpm_dependencies,
+            ..DiscoveryOptions::default()
+        },
+    )
+}
+
+/// Discover packages strictly from the project's lockfile without touching
+/// `node_modules` or the package store. Returns `NotFound` when no lockfile
+/// exists.
+pub(super) fn discover_packages_from_lockfile_only(
+    start_dir: &Path,
+    include_workspace_root: bool,
+) -> Result<DiscoveryResult, LpmError> {
+    discover_packages_with_options(
+        start_dir,
+        DiscoveryOptions {
+            retain_lockfile: true,
+            reachability: Reachability::Skip,
+            lockfile_only: true,
+            include_workspace_root,
+            populate_lpm_dependencies: false,
             ..DiscoveryOptions::default()
         },
     )
@@ -343,16 +427,47 @@ pub(super) fn discover_packages_within(
             boundary: Some(boundary),
             retain_lockfile: true,
             reachability: Reachability::Track,
+            lockfile_only: false,
+            compute_lpm_scopes: false,
+            include_workspace_root: true,
+            populate_lpm_dependencies: true,
         },
     )
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct DiscoveryOptions<'a> {
     /// The directory the lockfile search stops at.
     boundary: Option<&'a Path>,
     retain_lockfile: bool,
     reachability: Reachability,
+    lockfile_only: bool,
+    /// Whether to eagerly derive `DiscoveredPackage.is_dev` for `lpm.lock`
+    /// rows. Off by default; `lpm query` computes scopes lazily.
+    compute_lpm_scopes: bool,
+    /// Whether to project the owning workspace root lockfile when invoked from
+    /// a workspace member. Only needed when `:workspace-root` is queried or
+    /// audit/skills need the workspace root baseline.
+    include_workspace_root: bool,
+    /// Whether to populate `DiscoveredPackage.dependencies` for `lpm.lock`
+    /// rows. `lpm query` reads LPM graph edges directly from `lpm_lockfile`
+    /// and only needs `DiscoveredPackage.dependencies` for OSV vulnerability
+    /// propagation on `@lpm.dev/*` packages.
+    populate_lpm_dependencies: bool,
+}
+
+impl Default for DiscoveryOptions<'_> {
+    fn default() -> Self {
+        Self {
+            boundary: None,
+            retain_lockfile: false,
+            reachability: Reachability::Skip,
+            lockfile_only: false,
+            compute_lpm_scopes: false,
+            include_workspace_root: true,
+            populate_lpm_dependencies: true,
+        }
+    }
 }
 
 /// Whether discovery works out which `lpm.lock` instances the install tree
@@ -382,6 +497,7 @@ enum InventorySource {
 fn locate_inventory(
     start_dir: &Path,
     boundary: Option<&Path>,
+    lockfile_only: bool,
 ) -> Result<InventorySource, LpmError> {
     let mut current = start_dir.to_path_buf();
     loop {
@@ -408,6 +524,12 @@ fn locate_inventory(
         }
     }
 
+    if lockfile_only {
+        return Err(LpmError::NotFound(
+            "No lockfile found for --from-lockfile.".into(),
+        ));
+    }
+
     if start_dir.join("node_modules").is_dir() {
         return Ok(InventorySource::NodeModules);
     }
@@ -421,7 +543,7 @@ fn discover_packages_with_options(
     start_dir: &Path,
     options: DiscoveryOptions<'_>,
 ) -> Result<DiscoveryResult, LpmError> {
-    let source = locate_inventory(start_dir, options.boundary)?;
+    let source = locate_inventory(start_dir, options.boundary, options.lockfile_only)?;
     discover_from_source(start_dir, source, options)
 }
 
@@ -438,12 +560,20 @@ fn discover_from_source(
             root,
             kind,
             lockfile,
+        } if options.lockfile_only => discover_from_foreign_lockfile_only(&root, kind, &lockfile),
+        InventorySource::Foreign {
+            root,
+            kind,
+            lockfile,
         } => match kind {
             lpm_migrate::SourceKind::Npm => discover_from_npm_lockfile(&root, &lockfile),
             lpm_migrate::SourceKind::Pnpm => discover_from_pnpm_lockfile(&root, &lockfile),
             lpm_migrate::SourceKind::Yarn => discover_from_yarn_lockfile(&root, &lockfile),
             lpm_migrate::SourceKind::Bun => discover_from_bun_lockfile(&root, &lockfile),
         },
+        InventorySource::NodeModules if options.lockfile_only => Err(LpmError::NotFound(
+            "No lockfile found for --from-lockfile.".into(),
+        )),
         InventorySource::NodeModules => discover_from_node_modules(start_dir),
     }
 }
@@ -458,12 +588,25 @@ fn discover_from_lpm_lock(
     let DiscoveryOptions {
         retain_lockfile,
         reachability,
+        lockfile_only,
+        compute_lpm_scopes,
+        include_workspace_root,
+        populate_lpm_dependencies,
         ..
     } = options;
     let target_root = lpm_target_root(start_dir);
-    let (lockfile_path, lockfile, workspace_root) = if retain_lockfile {
+    let (lockfile_path, lockfile, workspace_root) = if retain_lockfile && include_workspace_root {
         let project = read_retained_lpm_project(&target_root)?;
         (project.path, project.lockfile, project.workspace_root)
+    } else if retain_lockfile {
+        let view =
+            lpm_lockfile::Lockfile::read_project_view_with_path(&target_root).map_err(|e| {
+                LpmError::Lockfile(format!(
+                    "failed to read retained lpm.lock view for {}: {e}",
+                    target_root.display()
+                ))
+            })?;
+        (view.path, view.lockfile, None)
     } else {
         (
             project_root.join("lpm.lock"),
@@ -479,7 +622,14 @@ fn discover_from_lpm_lock(
         )
     };
 
-    let packages = lpm_discovered_packages(&target_root, &lockfile, reachability);
+    let packages = lpm_discovered_packages_with_options(
+        &target_root,
+        &lockfile,
+        reachability,
+        lockfile_only,
+        compute_lpm_scopes,
+        populate_lpm_dependencies,
+    );
 
     let lpm_lockfile = retain_lockfile.then(|| Arc::new(lockfile));
     Ok(DiscoveryResult {
@@ -491,6 +641,8 @@ fn discover_from_lpm_lock(
         packages,
         lpm_lockfile,
         workspace_root,
+        dev_optional_paths: HashSet::new(),
+        pnpm_snapshot_keys: Vec::new(),
     })
 }
 
@@ -521,6 +673,7 @@ fn read_retained_lpm_project(target_root: &Path) -> Result<RetainedLpmProject, L
             .map(|workspace| WorkspaceRootDiscovery {
                 project_root: workspace.root,
                 lockfile: Arc::new(workspace.lockfile),
+                added_keys: HashSet::new(),
             }),
     })
 }
@@ -543,6 +696,8 @@ fn discover_lpm_snapshot(
         packages,
         lpm_lockfile: Some(Arc::clone(&lockfile)),
         workspace_root: project.workspace_root,
+        dev_optional_paths: HashSet::new(),
+        pnpm_snapshot_keys: Vec::new(),
     };
     let snapshot = LpmLockfileSnapshot {
         path: project.path,
@@ -552,52 +707,199 @@ fn discover_lpm_snapshot(
     Ok((discovery, snapshot))
 }
 
+fn discover_from_foreign_lockfile_only(
+    project_root: &Path,
+    kind: lpm_migrate::SourceKind,
+    lockfile_path: &Path,
+) -> Result<DiscoveryResult, LpmError> {
+    let (manager, migrated, dev_optional_paths) = match kind {
+        lpm_migrate::SourceKind::Npm => {
+            let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
+            let parsed = lpm_migrate::npm::parse_snapshot_for_inventory(&snapshot)
+                .map_err(foreign_lockfile_parse_error(lockfile_path))?;
+            (ManagerKind::Npm, parsed.packages, parsed.dev_optional_paths)
+        }
+        lpm_migrate::SourceKind::Pnpm => {
+            let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
+            let parsed = lpm_migrate::pnpm::parse_str(&snapshot)
+                .map_err(foreign_lockfile_parse_error(lockfile_path))?;
+            (ManagerKind::Pnpm, parsed, HashSet::new())
+        }
+        lpm_migrate::SourceKind::Yarn => {
+            let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
+            let parsed = lpm_migrate::yarn::parse_str(&snapshot)
+                .map_err(foreign_lockfile_parse_error(lockfile_path))?;
+            (ManagerKind::Yarn, parsed, HashSet::new())
+        }
+        lpm_migrate::SourceKind::Bun => {
+            let parsed = if lockfile_path
+                .extension()
+                .is_some_and(|extension| extension == "lock")
+            {
+                let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
+                lpm_migrate::bun::parse_json_str(&snapshot)
+                    .map_err(foreign_lockfile_parse_error(lockfile_path))?
+            } else {
+                lpm_migrate::bun::parse_selected(lockfile_path)
+                    .map_err(foreign_lockfile_parse_error(lockfile_path))?
+            };
+            (ManagerKind::Bun, parsed, HashSet::new())
+        }
+    };
+
+    let pnpm_snapshot_keys = if manager == ManagerKind::Pnpm {
+        migrated
+            .iter()
+            .map(|package| package.lockfile_key.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let packages = migrated
+        .into_iter()
+        .map(|package| {
+            let path = if manager == ManagerKind::Npm {
+                package
+                    .lockfile_key
+                    .unwrap_or_else(|| format!("node_modules/{}", package.name))
+            } else {
+                package
+                    .lockfile_key
+                    .filter(|key| key.starts_with("node_modules/"))
+                    .unwrap_or_else(|| format!("node_modules/{}", package.name))
+            };
+            DiscoveredPackage {
+                name: package.name,
+                version: package.version,
+                instance_id: None,
+                path,
+                integrity: package.integrity,
+                patch_sha256: None,
+                resolved_url: package.resolved,
+                local_source_dir: None,
+                scan_mode: ScanMode::OsvOnly,
+                is_dev: package.is_dev,
+                is_optional: package.is_optional,
+                platform_skipped: false,
+                installed: None,
+                dependencies: package.dependencies,
+            }
+        })
+        .collect();
+
+    Ok(DiscoveryResult {
+        manager,
+        lockfile_path: Some(lockfile_path.to_path_buf()),
+        project_root: project_root.to_path_buf(),
+        is_degraded: false,
+        is_yarn_pnp: false,
+        packages,
+        lpm_lockfile: None,
+        workspace_root: None,
+        dev_optional_paths,
+        pnpm_snapshot_keys,
+    })
+}
+
 fn lpm_discovered_packages(
     project_root: &Path,
     lockfile: &lpm_lockfile::Lockfile,
     reachability: Reachability,
 ) -> Vec<DiscoveredPackage> {
+    lpm_discovered_packages_with_options(project_root, lockfile, reachability, false, false, true)
+}
+
+fn lpm_discovered_packages_with_options(
+    project_root: &Path,
+    lockfile: &lpm_lockfile::Lockfile,
+    reachability: Reachability,
+    lockfile_only: bool,
+    compute_lpm_scopes: bool,
+    populate_lpm_dependencies: bool,
+) -> Vec<DiscoveredPackage> {
     let ProjectPackagePaths {
         paths: project_paths,
         unverified,
-    } = resolve_lpm_project_paths(project_root, lockfile);
-    let by_instance: HashMap<_, _> = lockfile
-        .packages
-        .iter()
-        .filter_map(|package| package.instance_id.map(|id| (id, package)))
-        .collect();
-    let platform_skipped = lpm_platform_skipped_packages(project_root, lockfile);
+    } = if lockfile_only {
+        ProjectPackagePaths {
+            paths: HashMap::new(),
+            unverified: HashSet::new(),
+        }
+    } else {
+        resolve_lpm_project_paths(project_root, lockfile)
+    };
+    let needs_by_instance = !lockfile_only
+        && (populate_lpm_dependencies || matches!(reachability, Reachability::Track));
+    let by_instance: HashMap<_, _> = if needs_by_instance {
+        lockfile
+            .packages
+            .iter()
+            .filter_map(|package| package.instance_id.map(|id| (id, package)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let platform_skipped = if lockfile_only {
+        vec![false; lockfile.packages.len()]
+    } else {
+        lpm_platform_skipped_packages(project_root, lockfile)
+    };
+    let scopes = if compute_lpm_scopes && !lockfile_only {
+        Some(
+            crate::commands::manifest_metadata::graph::lpm_package_scopes(lockfile, || {
+                crate::commands::manifest_metadata::read_json_file(
+                    &project_root.join("package.json"),
+                )
+                .ok()
+            }),
+        )
+    } else {
+        None
+    };
     let reach = match reachability {
-        Reachability::Track => installed_lpm_instances(project_root, lockfile, &by_instance),
-        Reachability::Skip => None,
+        Reachability::Track if !lockfile_only => {
+            installed_lpm_instances(project_root, lockfile, &by_instance)
+        }
+        _ => None,
     };
     let legacy_local_names = legacy_local_names(lockfile);
+    let has_patches = !lockfile.patches.is_empty();
     lockfile
         .packages
         .iter()
+        .enumerate()
         .zip(platform_skipped)
-        .map(|(p, platform_skipped)| {
-            // All packages in lpm.lock (both @lpm.dev and npm) are in the
-            // LPM store at ~/.lpm/store/v1/<name>@<version>/. The store-backed
-            // scan uses store.package_dir(name, version), not the path field.
-            let dependencies = installed_dependencies(p, &by_instance);
+        .map(|((index, p), platform_skipped)| {
+            let dependencies = if lockfile_only || !populate_lpm_dependencies {
+                Vec::new()
+            } else {
+                installed_dependencies(p, &by_instance)
+            };
 
-            let selector = format!("{}@{}", p.name, p.version);
-            let patch_sha256 = lockfile
-                .patches
-                .get(&selector)
-                .map(|patch| patch.sha256.clone());
-            let local_source_dir = p
-                .source
-                .as_deref()
-                .and_then(|source| lpm_lockfile::Source::parse(source).ok())
-                .and_then(|source| match source {
-                    lpm_lockfile::Source::Directory { path }
-                    | lpm_lockfile::Source::Link { path } => {
-                        project_root.join(path).canonicalize().ok()
-                    }
-                    _ => None,
-                });
+            let patch_sha256 = if has_patches {
+                let selector = format!("{}@{}", p.name, p.version);
+                lockfile
+                    .patches
+                    .get(&selector)
+                    .map(|patch| patch.sha256.clone())
+            } else {
+                None
+            };
+            let local_source_dir = if lockfile_only {
+                None
+            } else {
+                p.source
+                    .as_deref()
+                    .and_then(|source| lpm_lockfile::Source::parse(source).ok())
+                    .and_then(|source| match source {
+                        lpm_lockfile::Source::Directory { path }
+                        | lpm_lockfile::Source::Link { path } => {
+                            project_root.join(path).canonicalize().ok()
+                        }
+                        _ => None,
+                    })
+            };
 
             DiscoveredPackage {
                 name: p.name.clone(),
@@ -621,7 +923,10 @@ fn lpm_discovered_packages(
                 resolved_url: None,
                 local_source_dir,
                 scan_mode: ScanMode::RegistryAndStore,
-                is_dev: false,
+                is_dev: scopes
+                    .as_ref()
+                    .and_then(|all| all[index].is_dev)
+                    .unwrap_or(false),
                 is_optional: p.optional,
                 platform_skipped: platform_skipped
                     && p.instance_id.is_some_and(|id| !unverified.contains(&id)),
@@ -1482,7 +1787,7 @@ fn discover_from_npm_lockfile(
 ) -> Result<DiscoveryResult, LpmError> {
     let parsed = {
         let snapshot = read_foreign_lockfile_snapshot(lockfile_path)?;
-        lpm_migrate::npm::parse_snapshot(&snapshot)
+        lpm_migrate::npm::parse_snapshot_for_inventory(&snapshot)
             .map_err(foreign_lockfile_parse_error(lockfile_path))?
     };
     let packages = migrated_npm_to_discovered(project_root, parsed.packages)?;
@@ -1496,6 +1801,8 @@ fn discover_from_npm_lockfile(
         packages,
         lpm_lockfile: None,
         workspace_root: None,
+        dev_optional_paths: parsed.dev_optional_paths,
+        pnpm_snapshot_keys: Vec::new(),
     })
 }
 
@@ -1510,6 +1817,10 @@ fn discover_from_pnpm_lockfile(
         lpm_migrate::pnpm::parse_str(&snapshot)
             .map_err(foreign_lockfile_parse_error(lockfile_path))?
     };
+    let pnpm_snapshot_keys = migrated
+        .iter()
+        .map(|package| package.lockfile_key.clone())
+        .collect();
     let installed_paths = installed_pnpm_package_paths(project_root, &migrated)?;
     let packages = migrated_to_discovered_pnpm(project_root, migrated, installed_paths)?;
 
@@ -1522,6 +1833,8 @@ fn discover_from_pnpm_lockfile(
         packages,
         lpm_lockfile: None,
         workspace_root: None,
+        dev_optional_paths: HashSet::new(),
+        pnpm_snapshot_keys,
     })
 }
 
@@ -1578,6 +1891,8 @@ fn discover_from_yarn_lockfile(
         packages,
         lpm_lockfile: None,
         workspace_root: None,
+        dev_optional_paths: HashSet::new(),
+        pnpm_snapshot_keys: Vec::new(),
     })
 }
 
@@ -1609,6 +1924,8 @@ fn discover_from_bun_lockfile(
         packages,
         lpm_lockfile: None,
         workspace_root: None,
+        dev_optional_paths: HashSet::new(),
+        pnpm_snapshot_keys: Vec::new(),
     })
 }
 
@@ -1654,6 +1971,8 @@ fn discover_from_node_modules(project_root: &Path) -> Result<DiscoveryResult, Lp
         packages,
         lpm_lockfile: None,
         workspace_root: None,
+        dev_optional_paths: HashSet::new(),
+        pnpm_snapshot_keys: Vec::new(),
     })
 }
 
@@ -3335,6 +3654,8 @@ mod tests {
             packages: lpm_discovered_packages(project.path(), &lockfile, Reachability::Skip),
             lpm_lockfile: Some(Arc::new(lockfile)),
             workspace_root: None,
+            dev_optional_paths: HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
         };
 
         discovery.remove_packages(&[false, true, false]);
@@ -4317,7 +4638,10 @@ packages:
             workspace_root: Some(WorkspaceRootDiscovery {
                 project_root: root.path().to_path_buf(),
                 lockfile: Arc::new(root_lockfile),
+                added_keys: HashSet::new(),
             }),
+            dev_optional_paths: HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
         };
 
         discovery.include_workspace_root_graph();

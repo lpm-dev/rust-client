@@ -160,7 +160,7 @@ fn hash_optional_provenance_field(hasher: &mut Sha256, value: Option<&str>) {
     }
 }
 
-fn verified_provenance_digest(
+pub(crate) fn verified_provenance_digest(
     snapshot: &ProvenanceSnapshot,
     subject_name: &str,
     subject_sha512: &str,
@@ -236,6 +236,35 @@ pub(crate) fn validate_locked_provenance(
     if !expectation.matches(evidence) {
         return Err(LpmError::ProvenanceVerification(format!(
             "lockfile provenance is not bound to {name}@{version} and its package integrity"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate both the package/integrity binding and internal `bundle_sha256`
+/// consistency of a lockfile provenance record.
+///
+/// Offline digest validation catches lockfile fields inconsistent with the
+/// recorded digest (such as an edited publisher), but does not re-verify the
+/// upstream Sigstore transparency log.
+pub(crate) fn validate_locked_provenance_with_digest(
+    name: &str,
+    version: &str,
+    integrity: Option<&str>,
+    evidence: &VerifiedNpmProvenance,
+) -> Result<(), LpmError> {
+    validate_locked_provenance(name, version, integrity, evidence)?;
+    let expected_digest = verified_provenance_digest(
+        &evidence.snapshot,
+        &evidence.subject_name,
+        &evidence.subject_sha512,
+        evidence.integrated_time_secs,
+        &evidence.log_id,
+        evidence.log_index,
+    );
+    if evidence.bundle_sha256 != expected_digest {
+        return Err(LpmError::ProvenanceVerification(format!(
+            "lockfile provenance digest for {name}@{version} does not match its recorded metadata"
         )));
     }
     Ok(())

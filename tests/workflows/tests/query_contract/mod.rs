@@ -873,3 +873,597 @@ async fn query_verbose_json_uses_snake_case_analysis_envelope() {
     }
     "#);
 }
+
+#[test]
+fn query_from_lockfile_evaluates_scope_attributes_and_supply_chain_without_install() {
+    use base64::Engine as _;
+    use lpm_lockfile::{
+        ImporterSnapshot, LockedPackage, LockedProvenance, LockedRegistrySignature,
+        LockedRootResolution, Lockfile, LockfileMetadata, LockfilePatch,
+    };
+    use std::num::NonZeroU64;
+
+    let integrity_for = |byte: u8| {
+        format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode([byte; 64])
+        )
+    };
+    let prod_integrity = integrity_for(0x11);
+    let prod_sha512_hex = hex::encode([0x11u8; 64]);
+    let shared1_integrity = integrity_for(0x22);
+    let shared2_integrity = integrity_for(0x33);
+
+    let project = TempProject::empty(&format!(
+        r#"{{
+  "name": "lockfile-query-app",
+  "version": "1.0.0",
+  "dependencies": {{ "prod-pkg": "^2.0.0" }},
+  "devDependencies": {{ "dev-tool": "1.0.0" }},
+  "lpm": {{
+    "trustedDependencies": {{
+      "prod-pkg@2.1.0": {{ "integrity": "{prod_integrity}" }}
+    }}
+  }}
+}}"#
+    ));
+
+    let prod_id = lpm_common::PackageInstanceId::derive(
+        "prod-pkg",
+        "2.1.0",
+        "registry+https://registry.npmjs.org",
+        "root/prod-pkg",
+    );
+    let dev_id = lpm_common::PackageInstanceId::derive(
+        "dev-tool",
+        "1.0.0",
+        "git+https://github.com/acme/dev-tool.git#0123456789abcdef0123456789abcdef01234567",
+        "root/dev-tool",
+    );
+    let shared_v1_id = lpm_common::PackageInstanceId::derive(
+        "shared-lib",
+        "1.0.0",
+        "registry+https://registry.npmjs.org",
+        "root/shared-lib-1",
+    );
+    let shared_v2_id = lpm_common::PackageInstanceId::derive(
+        "shared-lib",
+        "2.0.0",
+        "registry+https://npm.internal.example",
+        "root/shared-lib-2",
+    );
+
+    let mut prod_pkg = LockedPackage {
+        instance_id: Some(prod_id),
+        name: "prod-pkg".into(),
+        version: "2.1.0".into(),
+        source: Some("registry+https://registry.npmjs.org".into()),
+        integrity: Some(prod_integrity.clone()),
+        unpacked_size: NonZeroU64::new(2 * 1024 * 1024),
+        registry_signatures: vec![LockedRegistrySignature {
+            keyid: Some("SHA256:abc".into()),
+            sig: Some("sig-bytes".into()),
+        }],
+        registry_published_at: Some("2099-01-01T00:00:00Z".into()),
+        node_engine: Some(">=18.0.0".into()),
+        dependencies: vec!["shared-lib@1.0.0".into()],
+        ..Default::default()
+    };
+    prod_pkg
+        .dependency_targets
+        .insert("shared-lib".into(), shared_v1_id);
+    prod_pkg.peer_edges.push(lpm_common::PeerEdge {
+        local_name: "shared-lib-peer".into(),
+        target_name: "shared-lib".into(),
+        target_version: "2.0.0".into(),
+        target_wrapper_id: None,
+        optional: false,
+    });
+    prod_pkg
+        .peer_targets
+        .insert("shared-lib-peer".into(), shared_v2_id);
+
+    let mut dev_pkg = LockedPackage {
+        instance_id: Some(dev_id),
+        name: "dev-tool".into(),
+        version: "1.0.0".into(),
+        source: Some(
+            "git+https://github.com/acme/dev-tool.git#0123456789abcdef0123456789abcdef01234567"
+                .into(),
+        ),
+        integrity: Some(integrity_for(0x44)),
+        os: vec!["darwin".into()],
+        cpu: vec!["arm64".into()],
+        dependencies: vec!["shared-lib@2.0.0".into()],
+        ..Default::default()
+    };
+    dev_pkg
+        .dependency_targets
+        .insert("shared-lib".into(), shared_v2_id);
+
+    let shared_v1 = LockedPackage {
+        instance_id: Some(shared_v1_id),
+        name: "shared-lib".into(),
+        version: "1.0.0".into(),
+        source: Some("registry+https://registry.npmjs.org".into()),
+        integrity: Some(shared1_integrity),
+        ..Default::default()
+    };
+    let shared_v2 = LockedPackage {
+        instance_id: Some(shared_v2_id),
+        name: "shared-lib".into(),
+        version: "2.0.0".into(),
+        source: Some("registry+https://npm.internal.example".into()),
+        integrity: Some(shared2_integrity),
+        ..Default::default()
+    };
+
+    let mut importer = ImporterSnapshot::default();
+    importer
+        .dependencies
+        .insert("prod-pkg".into(), "^2.0.0".into());
+    importer
+        .dev_dependencies
+        .insert("dev-tool".into(), "1.0.0".into());
+
+    let mut lockfile = Lockfile {
+        metadata: LockfileMetadata {
+            lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
+            resolved_with: None,
+            auto_isolated_peer_conflicts: false,
+        },
+        packages: vec![dev_pkg, prod_pkg.clone(), shared_v1, shared_v2],
+        ..Default::default()
+    };
+    lockfile.importers.insert(".".into(), importer);
+    lockfile.root_resolutions.insert(
+        "prod-pkg".into(),
+        LockedRootResolution {
+            instance_id: Some(prod_id),
+            package: "prod-pkg".into(),
+            version: "2.1.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+        },
+    );
+    lockfile.root_resolutions.insert(
+        "dev-tool".into(),
+        LockedRootResolution {
+            instance_id: Some(dev_id),
+            package: "dev-tool".into(),
+            version: "1.0.0".into(),
+            source: Some(
+                "git+https://github.com/acme/dev-tool.git#0123456789abcdef0123456789abcdef01234567"
+                    .into(),
+            ),
+        },
+    );
+    lockfile.patches.insert(
+        "prod-pkg@2.1.0".into(),
+        LockfilePatch {
+            path: "patches/prod-pkg@2.1.0.patch".into(),
+            sha256: format!("sha256-{}", "aa".repeat(32)),
+            original_integrity: prod_integrity,
+        },
+    );
+    let prod_prov_snapshot = lpm_common::ProvenanceSnapshot {
+        present: true,
+        publisher: Some("github:acme/prod".into()),
+        ..Default::default()
+    };
+    let prod_subject_name = lpm_common::npm_package_purl("prod-pkg", "2.1.0");
+    let prod_bundle_sha256 = {
+        use sha2::{Digest as _, Sha256};
+        let mut hasher = Sha256::new();
+        let hash_str = |h: &mut Sha256, v: &str| {
+            h.update((v.len() as u64).to_be_bytes());
+            h.update(v.as_bytes());
+        };
+        let hash_opt = |h: &mut Sha256, v: Option<&str>| match v {
+            Some(s) => {
+                h.update([1]);
+                hash_str(h, s);
+            }
+            None => h.update([0]),
+        };
+        hasher.update(b"lpm-verified-provenance-v1\0");
+        hasher.update([u8::from(prod_prov_snapshot.present)]);
+        hash_opt(&mut hasher, prod_prov_snapshot.publisher.as_deref());
+        hash_opt(&mut hasher, prod_prov_snapshot.workflow_path.as_deref());
+        hash_opt(&mut hasher, prod_prov_snapshot.workflow_ref.as_deref());
+        hash_opt(
+            &mut hasher,
+            prod_prov_snapshot.attestation_cert_sha256.as_deref(),
+        );
+        hash_str(&mut hasher, &prod_subject_name);
+        hash_str(&mut hasher, &prod_sha512_hex);
+        hasher.update(1_700_000_000u64.to_be_bytes());
+        hash_str(&mut hasher, "rekor");
+        hasher.update(42i64.to_be_bytes());
+        format!("sha256-{}", hex::encode(hasher.finalize()))
+    };
+    lockfile.provenance.insert(
+        prod_pkg.package_key().lockfile_id(),
+        LockedProvenance {
+            snapshot: prod_prov_snapshot,
+            subject_name: prod_subject_name,
+            subject_sha512: prod_sha512_hex,
+            integrated_time_secs: 1_700_000_000,
+            log_id: "rekor".into(),
+            log_index: 42,
+            bundle_sha256: prod_bundle_sha256,
+        },
+    );
+    lockfile
+        .write_to_file(&project.path().join("lpm.lock"))
+        .unwrap();
+
+    // No node_modules/ exists at all — --from-lockfile must still succeed.
+    assert!(!project.path().join("node_modules").exists());
+
+    let run_query = |selector: &str| -> (Vec<String>, u64) {
+        let output = lpm(&project)
+            .args(["--json", "query", selector, "--from-lockfile"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "selector `{selector}` failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["success"], true, "{report}");
+        let undecided = report["undecided"].as_u64().unwrap();
+        let mut names: Vec<String> = report["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}@{}",
+                    p["name"].as_str().unwrap(),
+                    p["version"].as_str().unwrap()
+                )
+            })
+            .collect();
+        names.sort();
+        (names, undecided)
+    };
+    let run_names = |selector: &str| -> Vec<String> {
+        let (names, undecided) = run_query(selector);
+        assert_eq!(undecided, 0, "unexpected undecided for `{selector}`");
+        names
+    };
+
+    assert_eq!(
+        run_names(":prod"),
+        vec!["prod-pkg@2.1.0", "shared-lib@1.0.0", "shared-lib@2.0.0"]
+    );
+    assert_eq!(run_names(":dev"), vec!["dev-tool@1.0.0"]);
+    assert_eq!(
+        run_names(":direct"),
+        vec!["dev-tool@1.0.0", "prod-pkg@2.1.0"]
+    );
+    assert_eq!(
+        run_names(":transitive"),
+        vec!["shared-lib@1.0.0", "shared-lib@2.0.0"]
+    );
+    assert_eq!(run_names(":peer"), vec!["shared-lib@2.0.0"]);
+    assert_eq!(
+        run_names(r#"[name^="prod"]:semver("^2.0.0")"#),
+        vec!["prod-pkg@2.1.0"]
+    );
+    assert_eq!(run_names(":type(git)"), vec!["dev-tool@1.0.0"]);
+    assert_eq!(run_names(":patched"), vec!["prod-pkg@2.1.0"]);
+    assert_eq!(
+        run_names(r#":provenance("github:acme/*")"#),
+        vec!["prod-pkg@2.1.0"]
+    );
+    assert_eq!(run_names(":signed"), vec!["prod-pkg@2.1.0"]);
+    assert_eq!(
+        run_names(":integrity"),
+        vec![
+            "dev-tool@1.0.0",
+            "prod-pkg@2.1.0",
+            "shared-lib@1.0.0",
+            "shared-lib@2.0.0",
+        ]
+    );
+    // Packages lacking unpacked-size or registry-published-at stay undecided (fail-closed).
+    assert_eq!(run_query(":size(>1MB)"), (vec!["prod-pkg@2.1.0".into()], 3));
+    assert_eq!(run_query(":age(<30d)"), (vec!["prod-pkg@2.1.0".into()], 3));
+    assert_eq!(
+        run_names(":platform(darwin):platform(arm64)"),
+        vec!["dev-tool@1.0.0"]
+    );
+    assert_eq!(
+        run_names(r#":not(:engine(node, "16"))"#),
+        vec!["prod-pkg@2.1.0"]
+    );
+    assert_eq!(
+        run_names(":multi-version"),
+        vec!["shared-lib@1.0.0", "shared-lib@2.0.0"]
+    );
+    assert_eq!(
+        run_names(":multi-source"),
+        vec!["shared-lib@1.0.0", "shared-lib@2.0.0"]
+    );
+    assert_eq!(run_names(":trusted"), vec!["prod-pkg@2.1.0"]);
+
+    // Human list output also works without installed files.
+    let human = lpm(&project)
+        .args(["query", ":patched", "--from-lockfile"])
+        .output()
+        .unwrap();
+    assert!(
+        human.status.success(),
+        "human --from-lockfile failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&human.stdout),
+        String::from_utf8_lossy(&human.stderr)
+    );
+    assert!(String::from_utf8_lossy(&human.stdout).contains("prod-pkg@2.1.0"));
+
+    // Snapshot the --from-lockfile --json envelope.
+    let snap_out = lpm(&project)
+        .args(["--json", "query", ":patched:provenance", "--from-lockfile"])
+        .output()
+        .unwrap();
+    assert!(snap_out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&snap_out.stdout).unwrap();
+    insta::assert_json_snapshot!(report, {
+        ".packages[].instance_id" => "<instance_id>",
+    }, @r###"
+    {
+      "success": true,
+      "selector": ":patched:provenance",
+      "count": 1,
+      "undecided": 0,
+      "packages": [
+        {
+          "name": "prod-pkg",
+          "version": "2.1.0",
+          "instance_id": "<instance_id>",
+          "path": "node_modules/prod-pkg"
+        }
+      ]
+    }
+    "###);
+}
+
+#[test]
+fn query_from_lockfile_rejects_disk_and_network_selectors() {
+    let project = TempProject::empty(r#"{"name":"q","version":"1.0.0"}"#);
+    for selector in [":eval", ":scripts", r#"[license="MIT"]"#, ":vulnerable"] {
+        let output = lpm(&project)
+            .args(["query", selector, "--from-lockfile"])
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "selector `{selector}` must be rejected with --from-lockfile"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--from-lockfile"),
+            "expected --from-lockfile guidance for `{selector}`, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn query_evaluates_manifest_attributes_script_phases_domain_and_test_only_on_installed_packages() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "manifest-query-app",
+  "version": "1.0.0",
+  "dependencies": {
+    "mit-scripted": "1.0.0",
+    "test-only-eval": "1.0.0"
+  }
+}"#,
+    );
+
+    let mit_dir = project.path().join("node_modules/mit-scripted");
+    std::fs::create_dir_all(&mit_dir).unwrap();
+    std::fs::write(
+        mit_dir.join("package.json"),
+        r#"{
+  "name": "mit-scripted",
+  "version": "1.0.0",
+  "license": "MIT",
+  "private": true,
+  "scripts": { "postinstall": "node install.js" }
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        mit_dir.join("index.js"),
+        "const endpoint = 'https://api.example.test/v1'; module.exports = endpoint;\n",
+    )
+    .unwrap();
+
+    let eval_dir = project.path().join("node_modules/test-only-eval");
+    std::fs::create_dir_all(eval_dir.join("test")).unwrap();
+    std::fs::write(
+        eval_dir.join("package.json"),
+        r#"{"name":"test-only-eval","version":"1.0.0","license":"Apache-2.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(eval_dir.join("index.js"), "module.exports = 42;\n").unwrap();
+    std::fs::write(
+        eval_dir.join("test/unit.test.js"),
+        "module.exports = function () { return eval('1+1'); };\n",
+    )
+    .unwrap();
+
+    // Add a rich trustedDependencies entry with the exact computed script_hash for mit-scripted.
+    let script_hash = lpm_security::script_hash::compute_script_hash(&mit_dir).unwrap();
+    std::fs::write(
+        project.path().join("package.json"),
+        format!(
+            r#"{{
+  "name": "manifest-query-app",
+  "version": "1.0.0",
+  "dependencies": {{
+    "mit-scripted": "1.0.0",
+    "test-only-eval": "1.0.0"
+  }},
+  "lpm": {{
+    "trustedDependencies": {{
+      "mit-scripted@1.0.0": {{ "scriptHash": "{script_hash}" }}
+    }}
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+
+    let run_names = |selector: &str| -> Vec<String> {
+        let output = lpm(&project)
+            .args(["--json", "query", selector])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "selector `{selector}` failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        report["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    assert_eq!(run_names(r#"[license="MIT"]"#), vec!["mit-scripted"]);
+    assert_eq!(run_names("[private=true]"), vec!["mit-scripted"]);
+    assert_eq!(run_names(":script(postinstall)"), vec!["mit-scripted"]);
+    assert_eq!(
+        run_names(r#":domain("*.example.test")"#),
+        vec!["mit-scripted"]
+    );
+    assert_eq!(run_names(":test-only(eval)"), vec!["test-only-eval"]);
+    assert!(run_names(":eval").is_empty());
+    assert_eq!(run_names(":trusted"), vec!["mit-scripted"]);
+
+    // Tamper with the script body so scriptHash no longer matches -> :trusted must become false.
+    std::fs::write(
+        mit_dir.join("package.json"),
+        r#"{
+  "name": "mit-scripted",
+  "version": "1.0.0",
+  "license": "MIT",
+  "private": true,
+  "scripts": { "postinstall": "node tampered.js" }
+}"#,
+    )
+    .unwrap();
+    assert!(run_names(":trusted").is_empty());
+}
+
+#[test]
+fn query_from_lockfile_refuses_node_modules_fallback_and_omits_unloaded_vulnerabilities() {
+    // 1. Directory with node_modules but no lockfile must fail --from-lockfile without probing node_modules.
+    let no_lockfile = TempProject::without_package_json();
+    let nm_pkg = no_lockfile.path().join("node_modules/orphan");
+    std::fs::create_dir_all(&nm_pkg).unwrap();
+    std::fs::write(
+        no_lockfile.path().join("package.json"),
+        r#"{"name":"no-lock","version":"1.0.0","dependencies":{"orphan":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nm_pkg.join("package.json"),
+        r#"{"name":"orphan","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    let output = lpm(&no_lockfile)
+        .args(["query", "--from-lockfile", "#orphan"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "--from-lockfile must fail when no lockfile exists even if node_modules/ is present"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("lockfile"),
+        "expected lockfile-not-found error, got: {stderr}"
+    );
+
+    // 2. --from-lockfile --json --query-verbose must omit `is_vulnerable` rather than falsely claiming `false`.
+    let project = TempProject::without_package_json();
+    let integrity = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let instance_id = lpm_common::PackageInstanceId::derive(
+        "clean-dep",
+        "1.0.0",
+        "registry+https://registry.npmjs.org",
+        "root/clean-dep",
+    );
+    let mut lockfile = lpm_lockfile::Lockfile {
+        metadata: lpm_lockfile::LockfileMetadata {
+            lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
+            resolved_with: None,
+            auto_isolated_peer_conflicts: false,
+        },
+        packages: vec![lpm_lockfile::LockedPackage {
+            instance_id: Some(instance_id),
+            name: "clean-dep".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            integrity: Some(integrity.into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    lockfile.root_resolutions.insert(
+        "clean-dep".into(),
+        lpm_lockfile::LockedRootResolution {
+            instance_id: Some(instance_id),
+            package: "clean-dep".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+        },
+    );
+    let mut imp = lpm_lockfile::ImporterSnapshot::default();
+    imp.dependencies.insert("clean-dep".into(), "1.0.0".into());
+    lockfile.importers.insert(".".into(), imp);
+    lockfile
+        .write_to_file(&project.path().join("lpm.lock"))
+        .unwrap();
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"verbose-lock","version":"1.0.0","dependencies":{"clean-dep":"1.0.0"}}"#,
+    )
+    .unwrap();
+
+    let output = lpm(&project)
+        .args([
+            "--json",
+            "query",
+            "--from-lockfile",
+            "--query-verbose",
+            ":prod",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "verbose --from-lockfile query failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let pkgs = report["packages"].as_array().unwrap();
+    assert_eq!(pkgs.len(), 1);
+    assert_eq!(pkgs[0]["name"], "clean-dep");
+    assert!(
+        pkgs[0].get("is_vulnerable").is_none(),
+        "is_vulnerable must be omitted when OSV lookup did not run, got: {}",
+        pkgs[0]
+    );
+}
