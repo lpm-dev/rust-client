@@ -1923,13 +1923,15 @@ pub fn ensure_cached_base_ca_bundle(cache_root: &Path) -> Result<PathBuf, LpmErr
         return Ok(bundle_path);
     }
 
+    if !snapshot.complete {
+        // Remove any stale stamp before writing a partial bundle so a crash
+        // mid-write can never leave a partial bundle paired with a valid stamp.
+        let _ = fs::remove_file(&stamp_path);
+    }
     let pem = build_base_ca_bundle_pem(&snapshot);
     write_file_atomic_0600(&bundle_path, pem.as_bytes())?;
     if snapshot.complete {
         let _ = write_file_atomic_0600(&stamp_path, expected_stamp.as_bytes());
-    } else {
-        // Never poison the cache stamp when Security.framework enumeration failed transiently.
-        let _ = fs::remove_file(&stamp_path);
     }
     Ok(bundle_path)
 }
@@ -3026,6 +3028,16 @@ mod tests {
                 result: MacosTrustEntryResult::TrustAsRoot,
             }]),
             Some(MacosSslTrustDecision::TrustRoot)
+        );
+
+        // Invalid result value is ignored rather than treated as trusted.
+        assert_eq!(
+            evaluate_macos_ssl_trust_entries(&[MacosTrustEntry {
+                policy_name: Some("sslServer".to_owned()),
+                policy_string: None,
+                result: MacosTrustEntryResult::Invalid,
+            }]),
+            None
         );
 
         // Deny wins over TrustRoot within the same domain.
