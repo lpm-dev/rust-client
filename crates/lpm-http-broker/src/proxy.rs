@@ -51,11 +51,10 @@ use crate::decode::{
 };
 use crate::matching::{
     ActiveHttpBinding, BROKER_PORT_BLOCK_END, BROKER_PORT_BLOCK_START, FormOverrideScanner,
-    MULTIPART_OVERRIDE_WINDOW, RequestRejection, StandinScanner, binding_matches_host,
-    body_has_form_method_override, content_type_may_carry_method_override, extract_media_type,
-    inspect_and_substitute_request, is_multipart_media_type, normalize_host,
-    update_collapsed_tail_horizontal_ws, validate_chained_proxy_target, validate_connect_target,
-    validate_resolved_chained_proxy_addr, validate_resolved_connect_addr,
+    MultipartOverrideScanner, RequestRejection, StandinScanner, binding_matches_host,
+    content_type_may_carry_method_override, extract_media_type, inspect_and_substitute_request,
+    is_multipart_media_type, normalize_host, validate_chained_proxy_target,
+    validate_connect_target, validate_resolved_chained_proxy_addr, validate_resolved_connect_addr,
 };
 use crate::placeholder::{InjectedForms, PlaceholderError, generate_placeholder};
 use crate::scrub::{JsonRedactError, ResponseScrubber, StreamScrubber, redact_json_fields};
@@ -1387,35 +1386,26 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Optional streaming `_method` override check for large authenticated form or
-/// multipart uploads exceeding the 256 KiB pre-buffered prefix.
-#[derive(Clone, Copy)]
-enum StreamMethodOverrideMode {
-    None,
-    FormUrlEncoded,
-    Multipart,
-    Untyped,
+struct StreamingReqBody {
+    prefix: Option<Bytes>,
+    inner: Incoming,
+    tail: Vec<u8>,
+    seam_buf: Vec<u8>,
+    form_scanner: Option<FormOverrideScanner>,
+    mp_scanner: Option<MultipartOverrideScanner>,
+    scanner: Arc<StandinScanner>,
+    bindings: Arc<Vec<ActiveHttpBinding>>,
+    connect_host: String,
+    rejection: Arc<Mutex<Option<RequestRejection>>>,
+    ctx: Arc<BoundConnectionContext>,
 }
 
 /// Request body forwarded to upstream after pre-checking the first 256 KiB for
-/// stand-in leakage and streaming any remaining bytes through a chunk scanner.
+/// stand-in leakage and streaming any remaining bytes through chunk scanners.
 enum UpstreamReqBody {
     Empty,
     Buffered(Option<Bytes>),
-    Streaming {
-        prefix: Option<Bytes>,
-        inner: Incoming,
-        tail: Vec<u8>,
-        seam_buf: Vec<u8>,
-        mp_tail: Vec<u8>,
-        form_scanner: Option<FormOverrideScanner>,
-        scanner: Arc<StandinScanner>,
-        bindings: Arc<Vec<ActiveHttpBinding>>,
-        connect_host: String,
-        method_override_mode: StreamMethodOverrideMode,
-        rejection: Arc<Mutex<Option<RequestRejection>>>,
-        ctx: Arc<BoundConnectionContext>,
-    },
+    Streaming(Box<StreamingReqBody>),
 }
 
 impl Body for UpstreamReqBody {
@@ -1432,20 +1422,20 @@ impl Body for UpstreamReqBody {
                 Some(b) if !b.is_empty() => Poll::Ready(Some(Ok(Frame::data(b)))),
                 _ => Poll::Ready(None),
             },
-            Self::Streaming {
-                prefix,
-                inner,
-                tail,
-                seam_buf,
-                mp_tail,
-                form_scanner,
-                scanner,
-                bindings,
-                connect_host,
-                method_override_mode,
-                rejection,
-                ctx,
-            } => {
+            Self::Streaming(st) => {
+                let StreamingReqBody {
+                    prefix,
+                    inner,
+                    tail,
+                    seam_buf,
+                    form_scanner,
+                    mp_scanner,
+                    scanner,
+                    bindings,
+                    connect_host,
+                    rejection,
+                    ctx,
+                } = st.as_mut();
                 if let Some(p) = prefix.take()
                     && !p.is_empty()
                 {
@@ -1454,9 +1444,9 @@ impl Body for UpstreamReqBody {
                 match Pin::new(inner).poll_frame(cx) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(None) => {
-                        if let Some(fs) = form_scanner.as_mut()
-                            && fs.finish()
-                        {
+                        let override_eof = form_scanner.as_mut().is_some_and(|fs| fs.finish())
+                            || mp_scanner.as_mut().is_some_and(|ms| ms.finish());
+                        if override_eof {
                             let rej = RequestRejection::new(
                                 StatusCode::BAD_REQUEST,
                                 "credential_method_override_refused",
@@ -1517,9 +1507,10 @@ impl Body for UpstreamReqBody {
                                 }
                             }
 
-                            if let Some(fs) = form_scanner.as_mut()
-                                && fs.push(data)
-                            {
+                            let override_hit =
+                                form_scanner.as_mut().is_some_and(|fs| fs.push(data))
+                                    || mp_scanner.as_mut().is_some_and(|ms| ms.push(data));
+                            if override_hit {
                                 let rej = RequestRejection::new(
                                     StatusCode::BAD_REQUEST,
                                     "credential_method_override_refused",
@@ -1532,68 +1523,6 @@ impl Body for UpstreamReqBody {
                                     io::ErrorKind::PermissionDenied,
                                     code,
                                 ))));
-                            }
-
-                            if matches!(
-                                *method_override_mode,
-                                StreamMethodOverrideMode::Multipart
-                                    | StreamMethodOverrideMode::Untyped
-                            ) {
-                                let mp_overlap = MULTIPART_OVERRIDE_WINDOW - 1;
-                                if !mp_tail.is_empty() {
-                                    seam_buf.clear();
-                                    seam_buf.extend_from_slice(mp_tail);
-                                    let max_seam = mp_tail.len() + MULTIPART_OVERRIDE_WINDOW;
-                                    let mut prev_ws =
-                                        seam_buf.last().is_some_and(|&b| matches!(b, b' ' | b'\t'));
-                                    for &b in data.iter() {
-                                        if seam_buf.len() >= max_seam {
-                                            break;
-                                        }
-                                        if matches!(b, b' ' | b'\t') {
-                                            if !prev_ws {
-                                                seam_buf.push(b' ');
-                                                prev_ws = true;
-                                            }
-                                        } else {
-                                            seam_buf.push(b);
-                                            prev_ws = false;
-                                        }
-                                    }
-                                    if body_has_form_method_override(
-                                        Some("multipart/form-data"),
-                                        seam_buf,
-                                    ) {
-                                        let rej = RequestRejection::new(
-                                            StatusCode::BAD_REQUEST,
-                                            "credential_method_override_refused",
-                                            "_method form parameter is refused on authenticated requests",
-                                            None,
-                                        );
-                                        let code = rej.code;
-                                        *rejection.lock() = Some(rej);
-                                        return Poll::Ready(Some(Err(io::Error::new(
-                                            io::ErrorKind::PermissionDenied,
-                                            code,
-                                        ))));
-                                    }
-                                }
-                                if body_has_form_method_override(Some("multipart/form-data"), data)
-                                {
-                                    let rej = RequestRejection::new(
-                                        StatusCode::BAD_REQUEST,
-                                        "credential_method_override_refused",
-                                        "_method form parameter is refused on authenticated requests",
-                                        None,
-                                    );
-                                    let code = rej.code;
-                                    *rejection.lock() = Some(rej);
-                                    return Poll::Ready(Some(Err(io::Error::new(
-                                        io::ErrorKind::PermissionDenied,
-                                        code,
-                                    ))));
-                                }
-                                update_collapsed_tail_horizontal_ws(mp_tail, data, mp_overlap);
                             }
                         }
                         Poll::Ready(Some(Ok(frame)))
@@ -1608,7 +1537,7 @@ impl Body for UpstreamReqBody {
             Self::Empty => SizeHint::with_exact(0),
             Self::Buffered(Some(b)) => SizeHint::with_exact(b.len() as u64),
             Self::Buffered(None) => SizeHint::with_exact(0),
-            Self::Streaming { .. } => SizeHint::default(),
+            Self::Streaming(_) => SizeHint::default(),
         }
     }
 }
@@ -3421,20 +3350,19 @@ async fn prepare_inspected_request_body(
         let max_len = ctx.session.standin_scanner.max_standin_len();
         let rejection = Arc::new(Mutex::new(None));
         return Ok((
-            UpstreamReqBody::Streaming {
+            UpstreamReqBody::Streaming(Box::new(StreamingReqBody {
                 prefix: None,
                 inner: body,
                 tail: Vec::with_capacity(max_len),
                 seam_buf: Vec::with_capacity(max_len.saturating_mul(2)),
-                mp_tail: Vec::new(),
                 form_scanner: None,
+                mp_scanner: None,
                 scanner: Arc::clone(&ctx.session.standin_scanner),
                 bindings: Arc::clone(&ctx.session.bindings),
                 connect_host: ctx.connect_host.clone(),
-                method_override_mode: StreamMethodOverrideMode::None,
                 rejection: Arc::clone(&rejection),
                 ctx: Arc::clone(ctx),
-            },
+            })),
             Some(rejection),
         ));
     }
@@ -3472,13 +3400,36 @@ async fn prepare_inspected_request_body(
         .check_bytes(&prefix, &ctx.connect_host, &ctx.session.bindings)
         .map_err(BodyPrepError::Rejected)?;
 
-    if has_substituted_keys && body_has_form_method_override(content_type, &prefix) {
-        return Err(BodyPrepError::Rejected(RequestRejection::new(
-            StatusCode::BAD_REQUEST,
-            "credential_method_override_refused",
-            "_method form parameter is refused on authenticated requests",
-            None,
-        )));
+    let mut form_scanner = None;
+    let mut mp_scanner = None;
+    if has_substituted_keys && content_type_may_carry_method_override(content_type) {
+        let mt = extract_media_type(content_type);
+        let check_form =
+            mt.is_empty() || mt.eq_ignore_ascii_case("application/x-www-form-urlencoded");
+        let check_mp = mt.is_empty() || is_multipart_media_type(mt);
+        let mut override_hit = false;
+        if check_form {
+            let mut fs = FormOverrideScanner::new();
+            override_hit |= fs.push(&prefix) || (eof && fs.finish());
+            if !eof {
+                form_scanner = Some(fs);
+            }
+        }
+        if !override_hit && check_mp {
+            let mut ms = MultipartOverrideScanner::new();
+            override_hit |= ms.push(&prefix) || (eof && ms.finish());
+            if !eof {
+                mp_scanner = Some(ms);
+            }
+        }
+        if override_hit {
+            return Err(BodyPrepError::Rejected(RequestRejection::new(
+                StatusCode::BAD_REQUEST,
+                "credential_method_override_refused",
+                "_method form parameter is refused on authenticated requests",
+                None,
+            )));
+        }
     }
 
     if eof {
@@ -3488,63 +3439,24 @@ async fn prepare_inspected_request_body(
             Ok((UpstreamReqBody::Buffered(Some(Bytes::from(prefix))), None))
         }
     } else {
-        let method_override_mode =
-            if has_substituted_keys && content_type_may_carry_method_override(content_type) {
-                let mt = extract_media_type(content_type);
-                if mt.is_empty() {
-                    StreamMethodOverrideMode::Untyped
-                } else if is_multipart_media_type(mt) {
-                    StreamMethodOverrideMode::Multipart
-                } else {
-                    StreamMethodOverrideMode::FormUrlEncoded
-                }
-            } else {
-                StreamMethodOverrideMode::None
-            };
         let max_standin_len = ctx.session.standin_scanner.max_standin_len();
         let keep = max_standin_len.saturating_sub(1).min(prefix.len());
         let tail = prefix[prefix.len() - keep..].to_vec();
-        let form_scanner = if matches!(
-            method_override_mode,
-            StreamMethodOverrideMode::FormUrlEncoded | StreamMethodOverrideMode::Untyped
-        ) {
-            let mut fs = FormOverrideScanner::new();
-            let _ = fs.push(&prefix);
-            Some(fs)
-        } else {
-            None
-        };
-        let mp_tail = if matches!(
-            method_override_mode,
-            StreamMethodOverrideMode::Multipart | StreamMethodOverrideMode::Untyped
-        ) {
-            let mp_overlap = MULTIPART_OVERRIDE_WINDOW - 1;
-            let mut collapsed = Vec::with_capacity(mp_overlap);
-            update_collapsed_tail_horizontal_ws(&mut collapsed, &prefix, mp_overlap);
-            collapsed
-        } else {
-            Vec::new()
-        };
         let rejection = Arc::new(Mutex::new(None));
         Ok((
-            UpstreamReqBody::Streaming {
+            UpstreamReqBody::Streaming(Box::new(StreamingReqBody {
                 prefix: Some(Bytes::from(prefix)),
                 inner: body,
                 tail,
-                seam_buf: Vec::with_capacity(
-                    max_standin_len
-                        .max(MULTIPART_OVERRIDE_WINDOW)
-                        .saturating_mul(2),
-                ),
-                mp_tail,
+                seam_buf: Vec::with_capacity(max_standin_len.saturating_mul(2)),
                 form_scanner,
+                mp_scanner,
                 scanner: Arc::clone(&ctx.session.standin_scanner),
                 bindings: Arc::clone(&ctx.session.bindings),
                 connect_host: ctx.connect_host.clone(),
-                method_override_mode,
                 rejection: Arc::clone(&rejection),
                 ctx: Arc::clone(ctx),
-            },
+            })),
             Some(rejection),
         ))
     }

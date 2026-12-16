@@ -2700,37 +2700,105 @@ async fn streaming_body_standin_past_256kib_returns_403_and_strips_range_and_for
     assert_eq!(ok_form_resp.status(), StatusCode::OK);
     let _ = ok_form_resp.into_body().collect().await.unwrap();
 
-    // 2d. Streamed authenticated multipart body > 256 KiB with padded `name=` +
-    //     200 spaces + `"_method"` split across frames is refused with 400.
-    let (mp_tx, mp_rx) = mpsc::channel(8);
-    tokio::spawn(async move {
-        for _ in 0..7 {
-            let _ = mp_tx
-                .send(Ok(Frame::data(Bytes::from(vec![b'x'; 40 * 1024]))))
-                .await;
+    // 2d. Streamed authenticated multipart bodies > 256 KiB with padded spaces,
+    //     form feeds (`\x0c`), folded CRLF lines, or split `name` | `*=utf-8'...'`
+    //     across frames are refused with 400, while splitting `name="_method` | `ology"`
+    //     succeeds with 200 without false positive.
+    for (label, f1_bytes, f2_bytes, expected_status) in [
+        (
+            "spaces split",
+            [
+                b"\r\n--abc\r\nContent-Disposition: form-data; name=".as_slice(),
+                &[b' '; 130],
+            ]
+            .concat(),
+            [
+                &[b' '; 10],
+                b"\"_method\"\r\n\r\nDELETE\r\n--abc--".as_slice(),
+            ]
+            .concat(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "form feed split",
+            [
+                b"\r\n--abc\r\nContent-Disposition: form-data; name=".as_slice(),
+                &[0x0c; 130],
+            ]
+            .concat(),
+            [
+                &[0x0c; 10],
+                b"\"_method\"\r\n\r\nDELETE\r\n--abc--".as_slice(),
+            ]
+            .concat(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "folded CRLF lines split",
+            [
+                b"\r\n--abc\r\nContent-Disposition: form-data; name=".as_slice(),
+                &b"\r\n ".repeat(45),
+            ]
+            .concat(),
+            [
+                &b"\r\n ".repeat(3),
+                b"\"_method\"\r\n\r\nDELETE\r\n--abc--".as_slice(),
+            ]
+            .concat(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "split right after name for rfc2231",
+            b"\r\n--abc\r\nContent-Disposition: form-data; name".to_vec(),
+            [
+                b"*=utf-8'".as_slice(),
+                &[b'a'; 115],
+                b"'%5F%6D%65%74%68%6F%64\r\n\r\nDELETE\r\n--abc--".as_slice(),
+            ]
+            .concat(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "benign split inside _methodology",
+            b"\r\n--abc\r\nContent-Disposition: form-data; name=\"_method".to_vec(),
+            b"ology\"\r\n\r\nbenign\r\n--abc--".to_vec(),
+            StatusCode::OK,
+        ),
+    ] {
+        let (mp_tx, mp_rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            for _ in 0..7 {
+                let _ = mp_tx
+                    .send(Ok(Frame::data(Bytes::from(vec![b'x'; 40 * 1024]))))
+                    .await;
+            }
+            let _ = mp_tx.send(Ok(Frame::data(Bytes::from(f1_bytes)))).await;
+            tokio::task::yield_now().await;
+            let _ = mp_tx.send(Ok(Frame::data(Bytes::from(f2_bytes)))).await;
+        });
+        let big_mp_req = Request::builder()
+            .method(Method::POST)
+            .uri("https://api.openai.com/v1/upload")
+            .header(AUTHORIZATION, format!("Bearer {standin}"))
+            .header(CONTENT_TYPE, "multipart/form-data; boundary=abc")
+            .body(BodyExt::boxed(StreamBody::new(ReceiverStream(mp_rx))))
+            .unwrap();
+        let big_mp_resp = sender.send_request(big_mp_req).await.unwrap();
+        assert_eq!(
+            big_mp_resp.status(),
+            expected_status,
+            "unexpected status for streamed multipart case: {label}"
+        );
+        let big_mp_body = big_mp_resp.into_body().collect().await.unwrap().to_bytes();
+        if expected_status == StatusCode::BAD_REQUEST {
+            assert!(
+                std::str::from_utf8(&big_mp_body)
+                    .unwrap()
+                    .contains("credential_method_override_refused"),
+                "expected credential_method_override_refused for case: {label}"
+            );
         }
-        let mut f1 = b"\r\n--abc\r\nContent-Disposition: form-data; name=".to_vec();
-        f1.extend(std::iter::repeat_n(b' ', 100));
-        let mut f2 = vec![b' '; 100];
-        f2.extend_from_slice(b"\"_method\"\r\n\r\nDELETE\r\n--abc--");
-        let _ = mp_tx.send(Ok(Frame::data(Bytes::from(f1)))).await;
-        let _ = mp_tx.send(Ok(Frame::data(Bytes::from(f2)))).await;
-    });
-    let big_mp_req = Request::builder()
-        .method(Method::POST)
-        .uri("https://api.openai.com/v1/upload")
-        .header(AUTHORIZATION, format!("Bearer {standin}"))
-        .header(CONTENT_TYPE, "multipart/form-data; boundary=abc")
-        .body(BodyExt::boxed(StreamBody::new(ReceiverStream(mp_rx))))
-        .unwrap();
-    let big_mp_resp = sender.send_request(big_mp_req).await.unwrap();
-    assert_eq!(big_mp_resp.status(), StatusCode::BAD_REQUEST);
-    let big_mp_body = big_mp_resp.into_body().collect().await.unwrap().to_bytes();
-    assert!(
-        std::str::from_utf8(&big_mp_body)
-            .unwrap()
-            .contains("credential_method_override_refused")
-    );
+    }
     let (ftx, frx) = mpsc::channel(8);
     tokio::spawn(async move {
         for _ in 0..7 {
