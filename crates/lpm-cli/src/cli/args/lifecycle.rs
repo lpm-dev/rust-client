@@ -22,6 +22,12 @@ pub(crate) struct ResolveArgs {
     /// Packages to resolve (e.g., @lpm.dev/owner.package@^1.0.0)
     #[arg(required = true)]
     pub(crate) packages: Vec<String>,
+    /// Prefer cached registry metadata (up to 24h stale) before revalidating over the network.
+    #[arg(long, conflicts_with = "no_prefer_offline")]
+    pub(crate) prefer_offline: bool,
+    /// Disable `--prefer-offline` for this invocation even if configured via env or config files.
+    #[arg(long, conflicts_with = "prefer_offline")]
+    pub(crate) no_prefer_offline: bool,
 }
 
 #[derive(Args)]
@@ -62,8 +68,16 @@ pub(crate) struct InstallArgs {
 
     /// Install without network (use lockfile + global store only).
     /// Cannot be combined with package specs.
-    #[arg(long, conflicts_with = "packages")]
+    #[arg(long, conflicts_with_all = ["packages", "prefer_offline"])]
     pub(crate) offline: bool,
+
+    /// Prefer cached registry metadata (up to 24h stale) before revalidating over the network.
+    #[arg(long, conflicts_with_all = ["offline", "force", "no_prefer_offline"])]
+    pub(crate) prefer_offline: bool,
+
+    /// Disable `--prefer-offline` for this invocation even if configured via env or config files.
+    #[arg(long, conflicts_with = "prefer_offline")]
+    pub(crate) no_prefer_offline: bool,
 
     /// Refuse to update lpm.lock; fail if package.json and lpm.lock differ.
     #[arg(long, conflicts_with_all = ["no_frozen_lockfile", "packages"])]
@@ -728,6 +742,12 @@ pub(crate) struct UpgradeArgs {
     /// force non-interactive when at a TTY.
     #[arg(long, short = 'y')]
     pub(crate) yes: bool,
+    /// Prefer cached registry metadata (up to 24h stale) before revalidating over the network.
+    #[arg(long, conflicts_with = "no_prefer_offline")]
+    pub(crate) prefer_offline: bool,
+    /// Disable `--prefer-offline` for this invocation even if configured via env or config files.
+    #[arg(long, conflicts_with = "prefer_offline")]
+    pub(crate) no_prefer_offline: bool,
 }
 
 #[derive(Args)]

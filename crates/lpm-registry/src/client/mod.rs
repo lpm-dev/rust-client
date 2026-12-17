@@ -80,9 +80,10 @@ pub use self::public_npm::PublicNpmAccess;
 pub use self::second_factor::SecondFactorProof;
 pub use self::state::{
     AdaptiveDownloadedTarball, BufferedTarball, CompressedTarballSpoolReservation,
-    DownloadedTarball, FanOutStats, HttpClients, MetadataFreshness, PackageMetadataFetchError,
-    PackageMetadataFetchTimings, RegistryClient, TimedDirectResolution, TimedPackageMetadata,
-    TimedPreferredMetadata, TimedPreferredResolution, TimedReleaseTimeMetadata,
+    DEFAULT_PREFER_OFFLINE_MAX_STALENESS, DownloadedTarball, FanOutStats, HttpClients,
+    MetadataFreshness, PackageMetadataFetchError, PackageMetadataFetchTimings, RegistryClient,
+    TimedDirectResolution, TimedPackageMetadata, TimedPreferredMetadata, TimedPreferredResolution,
+    TimedReleaseTimeMetadata,
 };
 pub use self::tarball::{
     MAX_COMPRESSED_TARBALL_SIZE, MAX_COMPRESSED_TARBALL_SPOOL_BYTES, MAX_IN_MEMORY_TARBALL_BYTES,

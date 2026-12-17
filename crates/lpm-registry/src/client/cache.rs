@@ -137,6 +137,18 @@ pub(super) enum StaleReuse {
     Keep,
 }
 
+/// Freshness state of a disk-cached resolution document read under
+/// `MetadataFreshness` and optional `--prefer-offline` staleness bounds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ResolutionCacheFreshness {
+    /// Entry is within its normal HTTP/local freshness lifetime.
+    Fresh,
+    /// Entry is expired, accepted by `MetadataFreshness::ValidatedWithin`.
+    ExpiredReleaseAge,
+    /// Entry is expired, accepted solely by `--prefer-offline`.
+    ExpiredPreferOffline,
+}
+
 pub fn ensure_private_metadata_cache_dir(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
@@ -594,6 +606,40 @@ impl OpenedMetadataCacheEntry {
             .filter(|remaining| *remaining <= self.header.fresh_for)
     }
 
+    /// Remaining freshness for a `UseFresh` read, falling back to the bounded
+    /// `--prefer-offline` staleness window when enabled and the registry did
+    /// not forbid stale reuse (`no-cache` / `must-revalidate`).
+    pub(super) fn effective_remaining_freshness(
+        &self,
+        prefer_offline_max_staleness: Option<std::time::Duration>,
+    ) -> Option<std::time::Duration> {
+        if let Some(remaining) = self.remaining_freshness() {
+            return Some(remaining);
+        }
+        prefer_offline_max_staleness
+            .and_then(|window| self.remaining_staleness_window(window))
+            .map(|remaining| remaining.min(METADATA_CACHE_TTL))
+    }
+
+    /// Remaining duration within `window` since the registry state reflected by
+    /// this entry, or `None` when the entry has no recorded validation time,
+    /// has a future validation time, or has aged past `window`.
+    fn remaining_staleness_window(
+        &self,
+        window: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        let now = std::time::SystemTime::now();
+        let age = self
+            .header
+            .validated_at
+            .filter(|validated_at| *validated_at <= now)
+            .and_then(|validated_at| validated_at.checked_sub(self.header.fresh_for))
+            .and_then(|reflected_at| now.duration_since(reflected_at).ok())?;
+        window
+            .checked_sub(age)
+            .filter(|remaining| !remaining.is_zero())
+    }
+
     /// Whether this entry shows the registry as it stood no longer than
     /// `window` ago: it records when the registry last validated it, and a
     /// shared cache in front of the registry may have held that answer for
@@ -882,19 +928,30 @@ impl RegistryClient {
     }
 
     pub(super) fn read_metadata_memory_cache_arc(&self, key: &str) -> Option<Arc<PackageMetadata>> {
+        self.read_metadata_memory_cache_arc_with_remaining(key)
+            .map(|(value, _)| value)
+    }
+
+    pub(super) fn read_metadata_memory_cache_arc_with_remaining(
+        &self,
+        key: &str,
+    ) -> Option<(Arc<PackageMetadata>, std::time::Duration)> {
         let mut cache = self
             .metadata_memory_cache
             .as_ref()?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache
-            .get(key)
-            .is_some_and(|entry| entry.expires_at <= std::time::Instant::now())
-        {
+        let now = std::time::Instant::now();
+        if cache.get(key).is_some_and(|entry| entry.expires_at <= now) {
             cache.remove(key);
             return None;
         }
-        cache.get(key).map(|entry| Arc::clone(&entry.value))
+        cache.get(key).map(|entry| {
+            (
+                Arc::clone(&entry.value),
+                entry.expires_at.saturating_duration_since(now),
+            )
+        })
     }
 
     /// Returns immutable command-scoped direct-registry metadata without
@@ -1472,6 +1529,110 @@ impl RegistryClient {
         }
     }
 
+    /// Invalidate cached entries for `package_name` (and optional exact `version`)
+    /// that exceed this client's `--prefer-offline` staleness cap or forbid stale
+    /// reuse (`no-cache` / `must-revalidate`), while preserving eligible entries
+    /// within the bounded window.
+    pub fn invalidate_routed_metadata_cache_if_stale_beyond_prefer_offline(
+        &self,
+        route: &crate::UpstreamRoute,
+        package_name: &str,
+        version: Option<&str>,
+    ) {
+        let Some(window) = self.prefer_offline_max_staleness else {
+            self.invalidate_routed_metadata_cache(route, package_name, version);
+            return;
+        };
+        let mut keys = Vec::new();
+        match route {
+            crate::UpstreamRoute::Custom { target, auth } => {
+                if let Some(access) = self.public_npm_access(route) {
+                    keys.push(self.npm_direct_metadata_cache_key(package_name, access));
+                    keys.push(self.npm_preferred_metadata_cache_key(package_name, access));
+                    keys.push(self.npm_latest_metadata_cache_key(package_name, access));
+                    keys.push(self.npm_direct_release_times_cache_key(package_name));
+                    keys.push(self.npm_direct_full_metadata_cache_key(package_name));
+                    if let Some(version) = version {
+                        keys.push(self.npm_direct_version_metadata_cache_key(
+                            package_name,
+                            version,
+                            access,
+                        ));
+                        keys.push(self.npm_selected_history_cache_key(
+                            package_name,
+                            version,
+                            access,
+                        ));
+                    }
+                } else if let Ok(destination) =
+                    RequestDestination::parse(&format!("{}/{package_name}", target.base_url))
+                {
+                    let url = destination.as_str();
+                    keys.push(format!(
+                        "npm:{}:{url}",
+                        principal_fingerprint(
+                            auth.as_deref(),
+                            self.http.identity_fp_for_destination(&destination),
+                        )
+                    ));
+                }
+            }
+            crate::UpstreamRoute::NpmDirect | crate::UpstreamRoute::LpmWorker => {
+                if package_name.starts_with("@lpm.dev/") {
+                    if let Ok(key) = self.lpm_metadata_cache_key(package_name) {
+                        keys.push(key);
+                    }
+                } else {
+                    let access = PublicNpmAccess::ANONYMOUS;
+                    keys.push(self.npm_direct_metadata_cache_key(package_name, access));
+                    keys.push(self.npm_preferred_metadata_cache_key(package_name, access));
+                    keys.push(self.npm_latest_metadata_cache_key(package_name, access));
+                    keys.push(self.npm_direct_release_times_cache_key(package_name));
+                    keys.push(self.npm_direct_full_metadata_cache_key(package_name));
+                    if let Ok(worker_key) = self.npm_worker_metadata_cache_key(package_name) {
+                        keys.push(worker_key);
+                    }
+                    if let Some(version) = version {
+                        keys.push(self.npm_direct_version_metadata_cache_key(
+                            package_name,
+                            version,
+                            access,
+                        ));
+                        keys.push(self.npm_selected_history_cache_key(
+                            package_name,
+                            version,
+                            access,
+                        ));
+                    }
+                }
+            }
+        }
+        let mut invalidated_any = false;
+        for key in keys {
+            let Some(path) = self.cache_path(&key) else {
+                continue;
+            };
+            if !path.exists() {
+                continue;
+            }
+            let eligible = open_metadata_cache_entry(&path)
+                .and_then(|entry| entry.effective_remaining_freshness(Some(window)))
+                .is_some();
+            if !eligible {
+                self.invalidate_metadata_cache_key(&key);
+                invalidated_any = true;
+            }
+        }
+        if invalidated_any {
+            self.history_cache.invalidate();
+            if self.metadata_memory_cache.is_some()
+                && let Some(memory_key) = self.routed_metadata_memory_cache_key(package_name, route)
+            {
+                self.invalidate_metadata_memory_cache(&memory_key);
+            }
+        }
+    }
+
     /// Invalidate a direct-npm exact-version metadata document.
     ///
     /// Exact version documents are cached separately from packuments so they
@@ -1523,11 +1684,13 @@ impl RegistryClient {
         }
     }
 
-    /// Lightweight check: is there a fresh metadata cache entry for this package?
+    /// Lightweight check: is there a usable metadata cache entry for this package?
     ///
-    /// Only does a `stat()` syscall — no file read, no HMAC verification,
-    /// no deserialization. Used by the resolver's batch-prefetch logic to
-    /// skip HTTP requests for packages already on disk from a prior batch.
+    /// Does a `stat()` syscall first. When `--prefer-offline` is enabled and the
+    /// mtime has expired past normal TTL, falls back to reading the small header
+    /// line to check whether the entry is still within the bounded staleness cap.
+    /// Used by the resolver's batch-prefetch logic to skip HTTP requests for
+    /// packages already on disk from a prior batch.
     pub fn is_metadata_fresh(&self, package_name: &str) -> bool {
         let cache_key = match self.batch_metadata_cache_key(package_name) {
             Some(key) => key,
@@ -1539,10 +1702,69 @@ impl RegistryClient {
         let Ok(meta) = path.metadata() else {
             return false;
         };
-        meta.modified()
+        if meta
+            .modified()
             .ok()
             .and_then(remaining_cache_freshness)
             .is_some()
+        {
+            return true;
+        }
+        let Some(window) = self.prefer_offline_max_staleness else {
+            return false;
+        };
+        open_metadata_cache_entry(&path)
+            .and_then(|entry| entry.effective_remaining_freshness(Some(window)))
+            .is_some()
+    }
+
+    /// Async batch variant of [`Self::is_metadata_fresh`] for Worker-routed
+    /// packages: filters `names` down to those that do NOT already have a usable
+    /// cached entry, offloading header reads to `spawn_blocking` under
+    /// `--prefer-offline`.
+    pub async fn filter_uncached_worker_names(&self, names: Vec<String>) -> Vec<String> {
+        if names.is_empty() || !self.prefer_offline() {
+            return names;
+        }
+        let fallback = names.clone();
+        let window = self.prefer_offline_max_staleness;
+        let items: Vec<(String, Option<std::path::PathBuf>)> = names
+            .into_iter()
+            .map(|name| {
+                let path = self
+                    .batch_metadata_cache_key(&name)
+                    .and_then(|key| self.cache_path(&key));
+                (name, path)
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            items
+                .into_iter()
+                .filter_map(|(name, path)| {
+                    let usable = path.as_deref().is_some_and(|p| {
+                        let Ok(meta) = p.metadata() else {
+                            return false;
+                        };
+                        if meta
+                            .modified()
+                            .ok()
+                            .and_then(remaining_cache_freshness)
+                            .is_some()
+                        {
+                            return true;
+                        }
+                        window.is_some_and(|w| {
+                            open_metadata_cache_entry(p)
+                                .and_then(|entry| entry.effective_remaining_freshness(Some(w)))
+                                .is_some()
+                        })
+                    });
+                    (!usable).then_some(name)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or(fallback)
     }
 
     /// Read cached metadata if it exists, is within TTL, and starts with
@@ -1589,6 +1811,31 @@ impl RegistryClient {
         .flatten()
     }
 
+    pub(super) async fn read_fresh_metadata_cache_as_async<
+        T: serde::de::DeserializeOwned + Send + 'static,
+    >(
+        &self,
+        key: &str,
+    ) -> Option<(T, Option<String>)> {
+        let entry = self.read_fresh_metadata_cache_entry_as_async(key).await?;
+        Some((entry.value, entry.etag))
+    }
+
+    pub(super) async fn read_fresh_metadata_cache_entry_as_async<
+        T: serde::de::DeserializeOwned + Send + 'static,
+    >(
+        &self,
+        key: &str,
+    ) -> Option<MetadataCacheEntry<T>> {
+        let path = self.cache_path(key)?;
+        tokio::task::spawn_blocking(move || {
+            Self::read_metadata_cache_path_entry_with_staleness_as::<T>(&path, None)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     pub(super) async fn read_metadata_cache_as_async<
         T: serde::de::DeserializeOwned + Send + 'static,
     >(
@@ -1606,13 +1853,17 @@ impl RegistryClient {
         key: &str,
     ) -> Option<MetadataCacheEntry<T>> {
         let path = self.cache_path(key)?;
+        let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
         let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_read");
         tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
         let worker_span = span.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _entered = worker_span.enter();
             tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
-            let result = Self::read_metadata_cache_path_entry_as::<T>(&path);
+            let result = Self::read_metadata_cache_path_entry_with_staleness_as::<T>(
+                &path,
+                prefer_offline_max_staleness,
+            );
             tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, cached = result.is_some());
             result
         }).await;
@@ -1652,8 +1903,18 @@ impl RegistryClient {
     pub(super) fn read_metadata_cache_path_entry_as<T: serde::de::DeserializeOwned>(
         path: &std::path::Path,
     ) -> Option<MetadataCacheEntry<T>> {
+        Self::read_metadata_cache_path_entry_with_staleness_as(path, None)
+    }
+
+    pub(super) fn read_metadata_cache_path_entry_with_staleness_as<
+        T: serde::de::DeserializeOwned,
+    >(
+        path: &std::path::Path,
+        prefer_offline_max_staleness: Option<std::time::Duration>,
+    ) -> Option<MetadataCacheEntry<T>> {
         let mut entry = open_metadata_cache_entry(path)?;
-        let remaining_freshness = entry.remaining_freshness()?;
+        let remaining_freshness =
+            entry.effective_remaining_freshness(prefer_offline_max_staleness)?;
         let value = decode_metadata_cache_payload(&mut entry.reader)?;
         Some(MetadataCacheEntry {
             value,
@@ -1717,6 +1978,7 @@ impl RegistryClient {
     ) -> Option<MetadataCacheEntry<CachedResolution<T, P>>> {
         let path = self.cache_path(key)?;
         let mutation = self.metadata_cache_mutation(&path);
+        let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
         let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_read");
         tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
         let worker_span = span.clone();
@@ -1727,7 +1989,8 @@ impl RegistryClient {
                 .content_revision
                 .load(std::sync::atomic::Ordering::Acquire);
             let result = open_metadata_cache_entry(&path).and_then(|entry| {
-                let remaining_freshness = entry.remaining_freshness()?;
+                let remaining_freshness =
+                    entry.effective_remaining_freshness(prefer_offline_max_staleness)?;
                 let etag = entry.header.etag.clone();
                 Some(MetadataCacheEntry {
                     value: entry.resolve(&path, Arc::clone(&mutation), content_revision)?,
@@ -1744,9 +2007,14 @@ impl RegistryClient {
     }
 
     /// [`Self::read_metadata_cache_resolution_async`] under `freshness`, in
-    /// one read: a fresh entry, or under
-    /// [`MetadataFreshness::ValidatedWithin`] an expired one that still shows
-    /// the registry within the window. The flag tells which.
+    /// one read: a fresh entry, an expired one accepted under
+    /// [`MetadataFreshness::ValidatedWithin`], or an expired one accepted under
+    /// `--prefer-offline`'s bounded staleness window.
+    ///
+    /// Returns [`ResolutionCacheFreshness`] distinguishing `Fresh`,
+    /// `ExpiredReleaseAge`, and `ExpiredPreferOffline` so callers can defer
+    /// expired disk entries behind newer in-memory entries while keeping
+    /// `expired_within_window` scoped to release-age windows.
     pub(super) async fn read_metadata_cache_resolution_under_async<
         T: serde::de::DeserializeOwned + Send + 'static,
         P: MetadataProjection,
@@ -1754,9 +2022,10 @@ impl RegistryClient {
         &self,
         key: &str,
         freshness: MetadataFreshness,
-    ) -> Option<(CachedResolution<T, P>, bool)> {
+    ) -> Option<(CachedResolution<T, P>, ResolutionCacheFreshness)> {
         let path = self.cache_path(key)?;
         let mutation = self.metadata_cache_mutation(&path);
+        let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
         let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_read");
         tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
         let worker_span = span.clone();
@@ -1767,14 +2036,23 @@ impl RegistryClient {
                 .content_revision
                 .load(std::sync::atomic::Ordering::Acquire);
             let result = open_metadata_cache_entry(&path).and_then(|entry| {
-                let expired = entry.remaining_freshness().is_none();
-                let usable = !expired
-                    || matches!(freshness, MetadataFreshness::ValidatedWithin(window)
-                        if entry.reflects_registry_within(window));
-                if !usable {
+                let state = if entry.remaining_freshness().is_some() {
+                    ResolutionCacheFreshness::Fresh
+                } else if matches!(freshness, MetadataFreshness::ValidatedWithin(window)
+                    if entry.reflects_registry_within(window))
+                {
+                    ResolutionCacheFreshness::ExpiredReleaseAge
+                } else if prefer_offline_max_staleness
+                    .is_some_and(|window| entry.reflects_registry_within(window))
+                {
+                    ResolutionCacheFreshness::ExpiredPreferOffline
+                } else {
                     return None;
-                }
-                Some((entry.resolve(&path, Arc::clone(&mutation), content_revision)?, expired))
+                };
+                Some((
+                    entry.resolve(&path, Arc::clone(&mutation), content_revision)?,
+                    state,
+                ))
             });
             tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, cached = result.is_some());
             result
@@ -1891,9 +2169,9 @@ impl RegistryClient {
 
         for value in headers.get_all(reqwest::header::CACHE_CONTROL) {
             let Ok(value) = value.to_str() else {
-                return MetadataCacheDirective::Store {
-                    fresh_for: std::time::Duration::ZERO,
-                };
+                no_cache = true;
+                max_age = Some(0);
+                continue;
             };
             for directive in value.split(',') {
                 let directive = directive.trim();

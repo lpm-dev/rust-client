@@ -2268,13 +2268,21 @@ pub(super) async fn run_online_fetch_phase(
                     let timings_ref = provenance_timings.as_ref();
                     let enforce_mode = verify_policy.enforce;
                     let total_jobs = jobs.len();
+                    let fresh_drift_client = arc_client_ref.prefer_offline().then(|| {
+                        arc_client_ref
+                            .clone_with_config()
+                            .with_prefer_offline(false)
+                    });
+                    let drift_client = fresh_drift_client.as_ref().unwrap_or(arc_client_ref);
                     let mut indexed_results: Vec<(usize, FreshProvenanceOutcome)> =
                         futures::stream::iter(jobs.into_iter().map(|(job_idx, job)| async move {
+                            // Provenance drift verification must always read fresh metadata
+                            // (never stale `--prefer-offline` cache entries).
                             let attestation_ref = if job.is_lpm {
                                 match lpm_common::PackageName::parse(&job.name) {
                                     Ok(pkg_name) => lpm_registry::timing::with_metadata_purpose(
                                         lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
-                                        arc_client_ref.get_package_metadata(&pkg_name),
+                                        drift_client.get_package_metadata(&pkg_name),
                                     )
                                     .await
                                     .ok()
@@ -2290,7 +2298,7 @@ pub(super) async fn run_online_fetch_phase(
                                 let route = route_table_ref.route_for_package(&job.name);
                                 lpm_registry::timing::with_metadata_purpose(
                                     lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
-                                    arc_client_ref.get_npm_metadata_routed(&job.name, route),
+                                    drift_client.get_npm_metadata_routed(&job.name, route),
                                 )
                                 .await
                                 .ok()
@@ -5610,13 +5618,25 @@ pub(crate) async fn metadata_tarball_url_for_package(
     version: &str,
     is_lpm: bool,
 ) -> Result<(String, lpm_registry::PackageMetadata), LpmError> {
-    let metadata = if is_lpm {
+    let mut metadata = if is_lpm {
         let pkg = lpm_common::PackageName::parse(name)?;
         client.get_package_metadata(&pkg).await?
     } else {
         let route = route_table.route_for_package(name);
         client.get_npm_metadata_routed(name, route).await?
     };
+    if client.prefer_offline() && metadata.version(version).is_none() {
+        metadata = if is_lpm {
+            let pkg = lpm_common::PackageName::parse(name)?;
+            client
+                .revalidate_package_metadata_with_timings(&pkg)
+                .await?
+                .metadata
+        } else {
+            let route = route_table.route_for_package(name);
+            client.revalidate_npm_metadata_routed(name, route).await?
+        };
+    }
     let ver_meta = metadata
         .version(version)
         .ok_or_else(|| LpmError::NotFound(format!("{name}@{version} not found in metadata")))?;

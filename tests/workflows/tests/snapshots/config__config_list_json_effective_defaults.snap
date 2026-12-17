@@ -5,7 +5,7 @@ expression: snapshot
 {
   "success": true,
   "action": "list",
-  "count": 42,
+  "count": 43,
   "entries": [
     {
       "key": "save-prefix",
@@ -237,6 +237,12 @@ expression: snapshot
     },
     {
       "key": "audit-after-install",
+      "value": false,
+      "source": "built-in default",
+      "group": "Installation"
+    },
+    {
+      "key": "prefer-offline",
       "value": false,
       "source": "built-in default",
       "group": "Installation"

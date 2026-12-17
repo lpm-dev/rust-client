@@ -450,6 +450,7 @@ async fn fetch_metadata_for_resolver_inner(
             policy,
             include_speculation,
             capture_timings,
+            false,
         )
         .await?;
         share_manifest_core_with_base(&mut fetched, &base_fact);
@@ -1636,7 +1637,7 @@ async fn revalidate_manifest(
         .map_err(|error| metadata_fetch_error(canonical, error))?;
     let fresh = Arc::new(parse_owned_metadata_to_cache_info(metadata));
     shared_cache.insert(canonical.clone(), fresh.clone());
-    ensure_policy_metadata_for_cached_manifest(
+    ensure_policy_metadata_for_cached_manifest_inner(
         canonical,
         fresh,
         client,
@@ -1644,6 +1645,8 @@ async fn revalidate_manifest(
         shared_cache,
         policy,
         lpm_registry::timing::metadata_fetch_detail_enabled(),
+        None,
+        true,
     )
     .await
 }
@@ -1651,21 +1654,43 @@ async fn revalidate_manifest(
 /// `fetched` as peer requirements on `canonical` can use it: a document the
 /// release-age window kept is fetched again when one of them names a
 /// dist-tag, since tags move without any version aging.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn peer_manifest_with_current_tags(
     canonical: &CanonicalKey,
     fetched: Result<Arc<CachedPackageInfo>, ResolveError>,
     requirements_name_a_tag: bool,
+    required_ranges: &[NpmRange],
+    revalidated_peers: &parking_lot::Mutex<AHashSet<CanonicalKey>>,
     client: &RegistryClient,
     route_table: &RouteTable,
     shared_cache: &SharedCache,
     policy: &ResolverPolicy,
 ) -> Result<Arc<CachedPackageInfo>, ResolveError> {
-    match fetched {
-        Ok(info) if requirements_name_a_tag && info.expired_within_release_age_window => {
-            revalidate_manifest(canonical, client, route_table, shared_cache, policy).await
-        }
-        other => other,
+    let info = match fetched {
+        Ok(info) => info,
+        Err(error) => return Err(error),
+    };
+    if requirements_name_a_tag && info.expired_within_release_age_window {
+        return revalidate_manifest(canonical, client, route_table, shared_cache, policy).await;
     }
+    let missing_required_under_prefer_offline = client.prefer_offline()
+        && info.workspace_versions.is_empty()
+        && required_ranges.iter().any(|range| {
+            super::version::versions_by_npm_preference(&info, range)
+                .next()
+                .is_none()
+        });
+    if missing_required_under_prefer_offline && revalidated_peers.lock().insert(canonical.clone()) {
+        // Best-effort refresh for stale cached peer manifests: if the registry
+        // is unreachable or rejects the refresh, fall back to the cached
+        // document so `--prefer-offline` never fails where default mode succeeds.
+        return match revalidate_manifest(canonical, client, route_table, shared_cache, policy).await
+        {
+            Ok(refreshed) => Ok(refreshed),
+            Err(_) => Ok(info),
+        };
+    }
+    Ok(info)
 }
 
 pub(super) async fn ensure_policy_metadata_for_cached_manifest(
@@ -1701,6 +1726,32 @@ pub(super) async fn hydrate_cached_manifest_for_edge(
     exact_version: Option<&str>,
     include_speculation: bool,
 ) -> FetchResult {
+    hydrate_cached_manifest_for_edge_inner(
+        canonical,
+        info,
+        client,
+        route_table,
+        policy,
+        trace_metadata_fetches,
+        exact_version,
+        include_speculation,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn hydrate_cached_manifest_for_edge_inner(
+    canonical: &CanonicalKey,
+    info: Arc<CachedPackageInfo>,
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    policy: &ResolverPolicy,
+    trace_metadata_fetches: bool,
+    exact_version: Option<&str>,
+    include_speculation: bool,
+    revalidate_full_metadata: bool,
+) -> FetchResult {
     let exact_npm_version = exact_version.and_then(|version| NpmVersion::parse(version).ok());
     let needs_trust =
         info.needs_trust_metadata_for_version(canonical, exact_npm_version.as_ref(), policy);
@@ -1719,7 +1770,7 @@ pub(super) async fn hydrate_cached_manifest_for_edge(
             shared_fact: None,
         });
     }
-    if !needs_trust {
+    if !needs_trust && !(revalidate_full_metadata && client.prefer_offline()) {
         let mut merged = (*info).clone();
         let supplemental_start = trace_metadata_fetches.then(Instant::now);
         let npm_route = match canonical {
@@ -1860,6 +1911,7 @@ pub(super) async fn hydrate_cached_manifest_for_edge(
         policy,
         include_speculation,
         false,
+        revalidate_full_metadata,
     )
     .await?;
     share_manifest_core_with_base(&mut fetched, &info);
@@ -1891,6 +1943,32 @@ pub(super) async fn ensure_policy_metadata_for_cached_manifest_for_edge(
     trace_metadata_fetches: bool,
     exact_version: Option<&str>,
 ) -> Result<Arc<CachedPackageInfo>, ResolveError> {
+    ensure_policy_metadata_for_cached_manifest_inner(
+        canonical,
+        info,
+        client,
+        route_table,
+        shared_cache,
+        policy,
+        trace_metadata_fetches,
+        exact_version,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_policy_metadata_for_cached_manifest_inner(
+    canonical: &CanonicalKey,
+    info: Arc<CachedPackageInfo>,
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    shared_cache: &SharedCache,
+    policy: &ResolverPolicy,
+    trace_metadata_fetches: bool,
+    exact_version: Option<&str>,
+    revalidate_full_metadata: bool,
+) -> Result<Arc<CachedPackageInfo>, ResolveError> {
     let exact_npm_version = exact_version.and_then(|version| NpmVersion::parse(version).ok());
     let needs_trust =
         info.needs_trust_metadata_for_version(canonical, exact_npm_version.as_ref(), policy);
@@ -1904,7 +1982,7 @@ pub(super) async fn ensure_policy_metadata_for_cached_manifest_for_edge(
     {
         return Ok(info);
     }
-    let fetched = hydrate_cached_manifest_for_edge(
+    let fetched = hydrate_cached_manifest_for_edge_inner(
         canonical,
         info,
         client,
@@ -1913,6 +1991,7 @@ pub(super) async fn ensure_policy_metadata_for_cached_manifest_for_edge(
         trace_metadata_fetches,
         exact_version,
         false,
+        revalidate_full_metadata,
     )
     .await?;
     let merged = fetched.info;
@@ -2179,8 +2258,9 @@ async fn fetch_full_metadata_for_policy(
     policy: &ResolverPolicy,
     include_speculation: bool,
     include_latest_version: bool,
+    revalidate: bool,
 ) -> Result<FetchedMetadata, ResolveError> {
-    let full = fetch_full_metadata_raw(client, route_table, canonical).await?;
+    let full = fetch_full_metadata_raw(client, route_table, canonical, revalidate).await?;
     let fetched = parse_full_fetched_metadata(full, include_speculation, include_latest_version);
     if !fetched.info.needs_supplemental_metadata(canonical, policy) {
         return Ok(fetched);
@@ -2540,6 +2620,7 @@ async fn fetch_full_metadata_raw(
     client: &RegistryClient,
     route_table: &RouteTable,
     canonical: &CanonicalKey,
+    revalidate: bool,
 ) -> Result<lpm_registry::PackageMetadata, ResolveError> {
     match canonical {
         CanonicalKey::Root => Err(ResolveError::Internal(
@@ -2548,17 +2629,32 @@ async fn fetch_full_metadata_raw(
         CanonicalKey::Lpm { owner, name } => {
             let pkg_name = lpm_common::PackageName::parse(&format!("@lpm.dev/{owner}.{name}"))
                 .map_err(|e| ResolveError::Internal(e.to_string()))?;
-            client
-                .get_package_metadata(&pkg_name)
-                .await
-                .map_err(|error| metadata_fetch_error(canonical, error))
+            if revalidate {
+                client
+                    .revalidate_package_metadata_with_timings(&pkg_name)
+                    .await
+                    .map(|result| result.metadata)
+                    .map_err(|error| metadata_fetch_error(canonical, error))
+            } else {
+                client
+                    .get_package_metadata(&pkg_name)
+                    .await
+                    .map_err(|error| metadata_fetch_error(canonical, error))
+            }
         }
         CanonicalKey::Npm { name } => {
             let route = route_table.route_for_package(name);
-            client
-                .get_npm_metadata_routed_full(name, route)
-                .await
-                .map_err(|error| metadata_fetch_error(canonical, error))
+            if revalidate {
+                client
+                    .revalidate_npm_metadata_routed_full(name, route)
+                    .await
+                    .map_err(|error| metadata_fetch_error(canonical, error))
+            } else {
+                client
+                    .get_npm_metadata_routed_full(name, route)
+                    .await
+                    .map_err(|error| metadata_fetch_error(canonical, error))
+            }
         }
     }
 }

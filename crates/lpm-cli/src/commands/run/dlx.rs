@@ -235,16 +235,40 @@ async fn install_dlx_target(
     let expected_version = target
         .expected_identity
         .as_ref()
-        .map(|expected| expected.version.as_str());
-    client.invalidate_routed_metadata_cache(
-        &lpm_registry::UpstreamRoute::NpmDirect,
-        &target.package_name,
-        expected_version,
-    );
-    if let route @ lpm_registry::UpstreamRoute::Custom { .. } =
-        caller_routes.route_for_package(&target.package_name)
-    {
-        client.invalidate_routed_metadata_cache(&route, &target.package_name, expected_version);
+        .map(|expected| expected.version.as_str())
+        .or_else(|| {
+            target
+                .install_spec
+                .strip_prefix(&target.package_name)
+                .and_then(|rest| rest.strip_prefix('@'))
+                .filter(|ver| lpm_semver::Version::parse(ver).is_ok())
+        });
+    if options.refresh || !client.prefer_offline() {
+        client.invalidate_routed_metadata_cache(
+            &lpm_registry::UpstreamRoute::NpmDirect,
+            &target.package_name,
+            expected_version,
+        );
+        if let route @ lpm_registry::UpstreamRoute::Custom { .. } =
+            caller_routes.route_for_package(&target.package_name)
+        {
+            client.invalidate_routed_metadata_cache(&route, &target.package_name, expected_version);
+        }
+    } else {
+        client.invalidate_routed_metadata_cache_if_stale_beyond_prefer_offline(
+            &lpm_registry::UpstreamRoute::NpmDirect,
+            &target.package_name,
+            expected_version,
+        );
+        if let route @ lpm_registry::UpstreamRoute::Custom { .. } =
+            caller_routes.route_for_package(&target.package_name)
+        {
+            client.invalidate_routed_metadata_cache_if_stale_beyond_prefer_offline(
+                &route,
+                &target.package_name,
+                expected_version,
+            );
+        }
     }
 
     // With stdout reserved for the tool, the install is quiet, and what

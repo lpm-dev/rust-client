@@ -15,21 +15,11 @@ pub(crate) async fn revalidate_metadata(
                 .refetch_package_metadata_after_missing_version(&name)
                 .await
         }
-        CanonicalKey::Npm { name } => match route_table.route_for_package(name) {
-            UpstreamRoute::NpmDirect => client
-                .revalidate_npm_metadata_direct_with_timings(name)
+        CanonicalKey::Npm { name } => {
+            client
+                .revalidate_npm_metadata_routed(name, route_table.route_for_package(name))
                 .await
-                .map(|result| result.metadata),
-            UpstreamRoute::LpmWorker => {
-                client
-                    .revalidate_npm_package_metadata_proxy_only(name)
-                    .await
-            }
-            UpstreamRoute::Custom { target, auth } => client
-                .revalidate_npm_metadata_from_with_timings(&target.base_url, name, auth.as_deref())
-                .await
-                .map(|result| result.metadata),
-        },
+        }
     }
 }
 

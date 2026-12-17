@@ -365,6 +365,17 @@ pub async fn run(
             let result = async {
                 let mut metadata =
                     fetch_metadata(planning_client_ref, job.route, &job.lookup_name).await?;
+                if planning_client_ref.prefer_offline() {
+                    let unsatisfied = job.dependency_indices.iter().any(|&dependency_index| {
+                        let range = upgradeable_deps_ref[dependency_index].range.as_str();
+                        metadata.resolve_version_spec(range).is_err()
+                    });
+                    if unsatisfied {
+                        metadata =
+                            revalidate_metadata(planning_client_ref, job.route, &job.lookup_name)
+                                .await?;
+                    }
+                }
                 let mut direct_specs: Vec<&str> = Vec::new();
                 let mut need_version_list = false;
                 for &dependency_index in &job.dependency_indices {
@@ -878,6 +889,31 @@ fn seed_selected_metadata_for_install(
 }
 
 async fn fetch_metadata(
+    client: &RegistryClient,
+    route: MetadataRoute,
+    name: &str,
+) -> Result<PackageMetadata, LpmError> {
+    if !client.prefer_offline() {
+        return revalidate_metadata(client, route, name).await;
+    }
+    match route {
+        MetadataRoute::Lpm => {
+            let package = PackageName::parse(name).map_err(|error| {
+                LpmError::InvalidPackageName(format!(
+                    "invalid LPM dependency name `{name}`: {error}"
+                ))
+            })?;
+            client.get_package_metadata(&package).await
+        }
+        MetadataRoute::PublicNpm => client
+            .get_npm_metadata_direct_with_timings(name)
+            .await
+            .map(|result| result.metadata),
+        MetadataRoute::ConfiguredRegistry => client.get_npm_package_metadata_proxy_only(name).await,
+    }
+}
+
+async fn revalidate_metadata(
     client: &RegistryClient,
     route: MetadataRoute,
     name: &str,

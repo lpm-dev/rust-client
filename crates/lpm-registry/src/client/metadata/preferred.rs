@@ -783,22 +783,28 @@ impl RegistryClient {
 
         let cache_read_start = std::time::Instant::now();
         let mut kept_by_window = None;
-        if let Some((hit, expired)) = self
+        if let Some((hit, freshness_state)) = self
             .read_direct_complete_resolution_under::<P>(name, &cache_key, freshness)
             .await
         {
-            if expired {
-                kept_by_window = Some(hit);
-            } else {
-                timings.cache_read_ms = cache_read_start.elapsed().as_millis();
-                timings.cache_hit = true;
-                crate::timing::record_metadata_cache_hit();
-                return Ok(TimedDirectResolution {
-                    metadata: hit.0,
-                    projection_slot: hit.1,
-                    timings,
-                    expired_within_window: false,
-                });
+            match freshness_state {
+                crate::client::cache::ResolutionCacheFreshness::Fresh => {
+                    timings.cache_read_ms = cache_read_start.elapsed().as_millis();
+                    timings.cache_hit = true;
+                    crate::timing::record_metadata_cache_hit();
+                    return Ok(TimedDirectResolution {
+                        metadata: hit.0,
+                        projection_slot: hit.1,
+                        timings,
+                        expired_within_window: false,
+                    });
+                }
+                crate::client::cache::ResolutionCacheFreshness::ExpiredReleaseAge => {
+                    kept_by_window = Some((hit, true));
+                }
+                crate::client::cache::ResolutionCacheFreshness::ExpiredPreferOffline => {
+                    kept_by_window = Some((hit, false));
+                }
             }
         }
         if let Some(cached) = self.read_metadata_memory_cache_arc(&memory_cache_key)
@@ -817,16 +823,18 @@ impl RegistryClient {
                 expired_within_window: false,
             });
         }
-        if let Some(hit) = kept_by_window {
+        if let Some((hit, expired_within_window)) = kept_by_window {
             timings.cache_read_ms = cache_read_start.elapsed().as_millis();
             timings.cache_hit = true;
             crate::timing::record_metadata_cache_hit();
-            crate::timing::record_metadata_expired_within_window_hit();
+            if expired_within_window {
+                crate::timing::record_metadata_expired_within_window_hit();
+            }
             return Ok(TimedDirectResolution {
                 metadata: hit.0,
                 projection_slot: hit.1,
                 timings,
-                expired_within_window: true,
+                expired_within_window,
             });
         }
         timings.cache_read_ms = cache_read_start.elapsed().as_millis();
@@ -1040,20 +1048,22 @@ impl RegistryClient {
         Self::direct_complete_resolution(name, cached.value)
     }
 
-    /// [`Self::read_direct_complete_resolution`] under `freshness`; the flag
-    /// says the entry is expired and was accepted by the window.
+    /// [`Self::read_direct_complete_resolution`] under `freshness`.
     async fn read_direct_complete_resolution_under<P: MetadataProjection>(
         &self,
         name: &str,
         key: &str,
         freshness: MetadataFreshness,
-    ) -> Option<((ResolutionMetadata<P>, Option<ProjectionSlot>), bool)> {
-        let (cached, expired) = self
+    ) -> Option<(
+        (ResolutionMetadata<P>, Option<ProjectionSlot>),
+        crate::client::cache::ResolutionCacheFreshness,
+    )> {
+        let (cached, state) = self
             .read_metadata_cache_resolution_under_async::<resolver_cache::ResolverMetadata, P>(
                 key, freshness,
             )
             .await?;
-        Some((Self::direct_complete_resolution(name, cached)?, expired))
+        Some((Self::direct_complete_resolution(name, cached)?, state))
     }
 
     fn direct_complete_resolution<P: MetadataProjection>(
@@ -1518,6 +1528,559 @@ mod tests {
             requests_for_pkg(&server).await,
             2,
             "a reader without the window asks the registry even after a window hit"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefer_offline_serves_expired_direct_document_within_cap_without_release_age_flag() {
+        let server = wiremock::MockServer::start().await;
+        mount_cacheable_history(&server).await;
+        let cache = tempfile::tempdir().unwrap();
+        let client = cache_direct_document_validated(&server, cache.path(), 2 * 3600)
+            .await
+            .with_prefer_offline(true);
+
+        let resolved = client
+            .get_npm_metadata_direct_resolution_with_timings::<NoProjection>(
+                "pkg",
+                PublicNpmAccess::ANONYMOUS,
+                MetadataFreshness::Registry,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !resolved.expired_within_window,
+            "prefer-offline must not set the release-age expired_within_window flag"
+        );
+        assert!(resolved.timings.cache_hit);
+        assert_eq!(
+            requests_for_pkg(&server).await,
+            1,
+            "expired cache within 24h must answer without a network round trip"
+        );
+
+        // `get_npm_metadata_direct_with_timings` (`UseFresh`) also reuses the entry.
+        let direct = client
+            .get_npm_metadata_direct_with_timings("pkg")
+            .await
+            .unwrap();
+        assert!(direct.timings.cache_hit);
+        assert_eq!(requests_for_pkg(&server).await, 1);
+
+        // Explicit `revalidate_*` must still hit the registry under `--prefer-offline`.
+        client
+            .revalidate_npm_metadata_direct_with_timings("pkg")
+            .await
+            .unwrap();
+        assert_eq!(requests_for_pkg(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn prefer_offline_fetches_when_expired_document_exceeds_staleness_cap() {
+        let server = wiremock::MockServer::start().await;
+        mount_cacheable_history(&server).await;
+        let cache = tempfile::tempdir().unwrap();
+        let client = cache_direct_document_validated(&server, cache.path(), 25 * 3600)
+            .await
+            .with_prefer_offline(true);
+
+        let resolved = client
+            .get_npm_metadata_direct_resolution_with_timings::<NoProjection>(
+                "pkg",
+                PublicNpmAccess::ANONYMOUS,
+                MetadataFreshness::Registry,
+            )
+            .await
+            .unwrap();
+
+        assert!(!resolved.expired_within_window);
+        assert!(!resolved.timings.cache_hit);
+        assert_eq!(
+            requests_for_pkg(&server).await,
+            2,
+            "entries older than the 24h prefer-offline cap must revalidate"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefer_offline_reuses_latest_only_cache_and_skips_stale_resolver_view() {
+        let server = wiremock::MockServer::start().await;
+        let latest_doc = serde_json::json!({
+            "name": "pkg",
+            "version": "1.2.3",
+            "dist": {
+                "tarball": "https://registry.npmjs.org/pkg/-/pkg-1.2.3.tgz",
+                "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+            }
+        });
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/pkg/latest"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(&latest_doc)
+                    .insert_header("cache-control", "public, max-age=300"),
+            )
+            .mount(&server)
+            .await;
+
+        let cache = tempfile::tempdir().unwrap();
+        let seed_client = RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(Some(cache.path().to_path_buf()))
+            .with_synchronous_cache_writes(true);
+        let seeded = seed_client
+            .try_get_npm_latest_resolution_with_timings::<NoProjection, _>(
+                "pkg",
+                PublicNpmAccess::ANONYMOUS,
+                |_| true,
+            )
+            .await
+            .unwrap()
+            .expect("latest resolution must succeed");
+        assert!(!seeded.timings.cache_hit);
+
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        crate::set_metadata_cache_validation_time(cache.path(), two_hours_ago);
+
+        // Fresh client against the same disk cache ensures no in-memory state from seeding.
+        let client = RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(Some(cache.path().to_path_buf()))
+            .with_synchronous_cache_writes(true)
+            .with_prefer_offline(true);
+        assert!(
+            client
+                .npm_stale_resolver_view::<NoProjection>("pkg", PublicNpmAccess::ANONYMOUS)
+                .await
+                .is_none(),
+            "entries usable under prefer-offline must not trigger stale-wave prefetch"
+        );
+
+        let latest_hit = client
+            .try_get_npm_latest_resolution_with_timings::<NoProjection, _>(
+                "pkg",
+                PublicNpmAccess::ANONYMOUS,
+                |_| true,
+            )
+            .await
+            .unwrap()
+            .expect("cached /latest hit");
+        assert!(latest_hit.timings.cache_hit);
+
+        let pref_hit = client
+            .get_npm_preferred_resolution_with_timings::<NoProjection, _>(
+                "pkg",
+                PublicNpmAccess::ANONYMOUS,
+                |_| true,
+            )
+            .await
+            .unwrap();
+        assert!(pref_hit.timings.cache_hit);
+
+        let latest_requests = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|req| req.url.path() == "/pkg/latest")
+            .count();
+        assert_eq!(
+            latest_requests, 1,
+            "expired /latest cache within 24h must answer without extra HTTP GETs"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefer_offline_caches_stale_hits_in_command_memory_and_prefers_revalidated_memory() {
+        let server = wiremock::MockServer::start().await;
+        mount_cacheable_history(&server).await;
+        let cache = tempfile::tempdir().unwrap();
+        let base_client = cache_direct_document_validated(&server, cache.path(), 2 * 3600)
+            .await
+            .with_prefer_offline(true)
+            .clone_with_metadata_memory_cache();
+
+        // First read populates command-scoped memory cache with a non-zero remaining window.
+        let first = base_client
+            .get_npm_metadata_direct_with_timings("pkg")
+            .await
+            .unwrap();
+        assert!(first.timings.cache_hit);
+        assert!(
+            base_client
+                .npm_metadata_memory_cache("pkg", &crate::UpstreamRoute::NpmDirect)
+                .is_some(),
+            "stale-accepted prefer-offline hits must populate the command memory cache"
+        );
+
+        // Detaching via with_prefer_offline(false) must not expose the stale memory entry.
+        let strict_sibling = base_client.clone_with_config().with_prefer_offline(false);
+        assert!(
+            strict_sibling
+                .npm_metadata_memory_cache("pkg", &crate::UpstreamRoute::NpmDirect)
+                .is_none(),
+            "disabling prefer-offline must detach shared command memory caches"
+        );
+
+        // Zero staleness window must disable prefer_offline() cleanly.
+        let zero_client = base_client
+            .clone_with_config()
+            .with_prefer_offline_max_staleness(Some(std::time::Duration::ZERO));
+        assert!(!zero_client.prefer_offline());
+    }
+
+    #[tokio::test]
+    async fn prefer_offline_forbids_no_cache_must_revalidate_and_non_utf8_cache_control() {
+        for (label, header_val) in [
+            (
+                "no-cache",
+                reqwest::header::HeaderValue::from_static("no-cache"),
+            ),
+            (
+                "must-revalidate",
+                reqwest::header::HeaderValue::from_static("public, max-age=300, must-revalidate"),
+            ),
+            (
+                "non-utf8",
+                reqwest::header::HeaderValue::from_bytes(b"public, \xff").unwrap(),
+            ),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            let body = serde_json::json!({
+                "name": "pkg",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "pkg",
+                        "version": "1.0.0",
+                        "dist": {
+                            "tarball": "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
+                            "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                        }
+                    }
+                }
+            });
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/pkg"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(&body)
+                        .insert_header(reqwest::header::CACHE_CONTROL, header_val),
+                )
+                .mount(&server)
+                .await;
+
+            let cache = tempfile::tempdir().unwrap();
+            let client = RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(Some(cache.path().to_path_buf()))
+                .with_synchronous_cache_writes(true)
+                .with_prefer_offline(true);
+
+            client
+                .get_npm_metadata_direct_with_timings("pkg")
+                .await
+                .unwrap();
+
+            // Expire file mtime past TTL while keeping validation within 24h if any existed.
+            let two_hours_ago =
+                std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+            for path in cache_files(cache.path()) {
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(two_hours_ago).unwrap();
+            }
+
+            let second = client
+                .get_npm_metadata_direct_resolution_with_timings::<NoProjection>(
+                    "pkg",
+                    PublicNpmAccess::ANONYMOUS,
+                    MetadataFreshness::Registry,
+                )
+                .await
+                .unwrap();
+            assert!(
+                !second.timings.cache_hit,
+                "{label}: prefer-offline must not reuse cache entry when stale reuse is forbidden"
+            );
+            assert_eq!(requests_for_pkg(&server).await, 2, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prefer_offline_revalidate_direct_full_handles_304_not_modified() {
+        let server = wiremock::MockServer::start().await;
+        let full_doc = serde_json::json!({
+            "name": "pkg",
+            "dist-tags": { "latest": "1.0.0" },
+            "time": { "1.0.0": "2024-01-01T00:00:00.000Z" },
+            "versions": {
+                "1.0.0": {
+                    "name": "pkg",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
+                        "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                    }
+                }
+            }
+        });
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/pkg"))
+            .respond_with(move |req: &wiremock::Request| {
+                if req
+                    .headers
+                    .get("if-none-match")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("\"full-v1\"")
+                {
+                    wiremock::ResponseTemplate::new(304)
+                        .insert_header("etag", "\"full-v1\"")
+                        .insert_header("cache-control", "public, max-age=300")
+                } else {
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(&full_doc)
+                        .insert_header("etag", "\"full-v1\"")
+                        .insert_header("cache-control", "public, max-age=300")
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let cache = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(Some(cache.path().to_path_buf()))
+            .with_synchronous_cache_writes(true)
+            .with_prefer_offline(true);
+
+        let initial = client.get_npm_metadata_direct_full("pkg").await.unwrap();
+        assert_eq!(initial.name, "pkg");
+
+        // Revalidation sends If-None-Match and must handle 304 without failing JSON parse.
+        let revalidated = client
+            .revalidate_npm_metadata_direct_full("pkg")
+            .await
+            .unwrap();
+        assert_eq!(revalidated.name, "pkg");
+        assert!(revalidated.versions.contains_key("1.0.0"));
+    }
+
+    #[tokio::test]
+    async fn prefer_offline_stale_invalidation_drops_entries_past_24h_and_no_cache() {
+        let server = wiremock::MockServer::start().await;
+        let version_doc = serde_json::json!({
+            "name": "pkg",
+            "version": "1.0.0",
+            "dist": {
+                "tarball": "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
+                "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+            }
+        });
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/pkg/1.0.0"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(&version_doc)
+                    .insert_header("cache-control", "public, max-age=300"),
+            )
+            .mount(&server)
+            .await;
+
+        let cache = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(Some(cache.path().to_path_buf()))
+            .with_synchronous_cache_writes(true)
+            .with_prefer_offline(true);
+
+        client
+            .get_npm_selected_version_with_timings(
+                "pkg",
+                "1.0.0",
+                false,
+                PublicNpmAccess::ANONYMOUS,
+            )
+            .await
+            .0
+            .unwrap();
+
+        // Within 24h: selective invalidation preserves the exact-version entry.
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        crate::set_metadata_cache_validation_time(cache.path(), two_hours_ago);
+        client.invalidate_routed_metadata_cache_if_stale_beyond_prefer_offline(
+            &crate::UpstreamRoute::NpmDirect,
+            "pkg",
+            Some("1.0.0"),
+        );
+        let (within_cap, _) = client
+            .get_npm_selected_version_with_timings(
+                "pkg",
+                "1.0.0",
+                false,
+                PublicNpmAccess::ANONYMOUS,
+            )
+            .await;
+        assert!(within_cap.unwrap().timings.cache_hit);
+
+        // Past 24h: selective invalidation clears the exact-version entry so dlx revalidates.
+        let past_cap = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+        crate::set_metadata_cache_validation_time(cache.path(), past_cap);
+        client.invalidate_routed_metadata_cache_if_stale_beyond_prefer_offline(
+            &crate::UpstreamRoute::NpmDirect,
+            "pkg",
+            Some("1.0.0"),
+        );
+        let (after_cap, _) = client
+            .get_npm_selected_version_with_timings(
+                "pkg",
+                "1.0.0",
+                false,
+                PublicNpmAccess::ANONYMOUS,
+            )
+            .await;
+        assert!(!after_cap.unwrap().timings.cache_hit);
+
+        // `no-cache` entry is always invalidated by selective stale invalidation even when recent.
+        let nc_server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/nc-pkg/1.0.0"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "name": "nc-pkg",
+                        "version": "1.0.0",
+                        "dist": {
+                            "tarball": "https://registry.npmjs.org/nc-pkg/-/nc-pkg-1.0.0.tgz",
+                            "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                        }
+                    }))
+                    .insert_header("cache-control", "no-cache"),
+            )
+            .mount(&nc_server)
+            .await;
+        let nc_cache = tempfile::tempdir().unwrap();
+        let nc_client = RegistryClient::new()
+            .with_npm_registry_url(nc_server.uri())
+            .with_cache_dir(Some(nc_cache.path().to_path_buf()))
+            .with_synchronous_cache_writes(true)
+            .with_prefer_offline(true);
+        nc_client
+            .get_npm_selected_version_with_timings(
+                "nc-pkg",
+                "1.0.0",
+                false,
+                PublicNpmAccess::ANONYMOUS,
+            )
+            .await
+            .0
+            .unwrap();
+        nc_client.invalidate_routed_metadata_cache_if_stale_beyond_prefer_offline(
+            &crate::UpstreamRoute::NpmDirect,
+            "nc-pkg",
+            Some("1.0.0"),
+        );
+        let (nc_after, _) = nc_client
+            .get_npm_selected_version_with_timings(
+                "nc-pkg",
+                "1.0.0",
+                false,
+                PublicNpmAccess::ANONYMOUS,
+            )
+            .await;
+        assert!(
+            !nc_after.unwrap().timings.cache_hit,
+            "selective stale invalidation must clear no-cache exact-version entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefer_offline_revalidate_worker_falls_back_to_direct_npm_on_proxy_miss() {
+        let worker = wiremock::MockServer::start().await;
+        let direct = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/registry/pkg"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&worker)
+            .await;
+        mount_cacheable_history(&direct).await;
+
+        let cache = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_base_url(worker.uri())
+            .with_npm_registry_url(direct.uri())
+            .with_cache_dir(Some(cache.path().to_path_buf()))
+            .with_synchronous_cache_writes(true)
+            .with_prefer_offline(true);
+
+        let meta = client
+            .revalidate_npm_metadata_routed("pkg", crate::UpstreamRoute::LpmWorker)
+            .await
+            .expect("Worker 404 must fall back to direct npm on revalidation");
+        assert_eq!(meta.name, "pkg");
+        assert_eq!(requests_for_pkg(&direct).await, 1);
+    }
+
+    #[tokio::test]
+    async fn prefer_offline_filter_uncached_worker_names_skips_entries_within_24h() {
+        let worker = wiremock::MockServer::start().await;
+        let direct = wiremock::MockServer::start().await;
+        let doc = serde_json::json!({
+            "name": "cached-w",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "cached-w",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": "https://registry.npmjs.org/cached-w/-/cached-w-1.0.0.tgz",
+                        "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                    }
+                }
+            }
+        });
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/registry/cached-w"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(&doc)
+                    .insert_header("cache-control", "public, max-age=300"),
+            )
+            .mount(&worker)
+            .await;
+
+        let cache = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_base_url(worker.uri())
+            .with_npm_registry_url(direct.uri())
+            .with_cache_dir(Some(cache.path().to_path_buf()))
+            .with_synchronous_cache_writes(true)
+            .with_prefer_offline(true);
+
+        client.get_npm_package_metadata("cached-w").await.unwrap();
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        crate::set_metadata_cache_validation_time(cache.path(), two_hours_ago);
+
+        let uncached = client
+            .filter_uncached_worker_names(vec!["cached-w".to_string(), "missing-w".to_string()])
+            .await;
+        assert_eq!(uncached, vec!["missing-w".to_string()]);
+    }
+
+    #[test]
+    fn prefer_offline_non_utf8_cache_control_still_honors_no_store_on_sibling_header() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.append(
+            reqwest::header::CACHE_CONTROL,
+            reqwest::header::HeaderValue::from_bytes(b"public, \xff").unwrap(),
+        );
+        headers.append(
+            reqwest::header::CACHE_CONTROL,
+            reqwest::header::HeaderValue::from_static("no-store"),
+        );
+        assert_eq!(
+            RegistryClient::metadata_cache_directive(&headers),
+            crate::client::cache::MetadataCacheDirective::NoStore
         );
     }
 

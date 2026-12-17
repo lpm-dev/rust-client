@@ -2075,11 +2075,30 @@ impl RegistryClient {
     ///
     /// Supports ETag conditional requests for both proxy and direct npm paths.
     pub async fn get_npm_package_metadata(&self, name: &str) -> Result<PackageMetadata, LpmError> {
+        self.get_npm_package_metadata_inner(name, true).await
+    }
+
+    /// Revalidate npm metadata through the Worker route with direct-npm
+    /// fallback, bypassing local cache freshness while preserving conditional
+    /// validators.
+    pub async fn revalidate_npm_package_metadata(
+        &self,
+        name: &str,
+    ) -> Result<PackageMetadata, LpmError> {
+        self.get_npm_package_metadata_inner(name, false).await
+    }
+
+    async fn get_npm_package_metadata_inner(
+        &self,
+        name: &str,
+        use_cache: bool,
+    ) -> Result<PackageMetadata, LpmError> {
         crate::timing::record_metadata_request(name);
         let cache_key = self.npm_worker_metadata_cache_key(name)?;
 
         // Tier 1: TTL-based cache hit
-        if let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
+        if use_cache
+            && let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
             && batch_metadata_entry_matches_name(name, &cached)
         {
             crate::timing::record_metadata_cache_hit();
@@ -2089,7 +2108,8 @@ impl RegistryClient {
         crate::timing::record_metadata_cache_miss();
 
         let _flight = metadata_fetch_flight_guard(&cache_key).await;
-        if let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
+        if use_cache
+            && let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
             && batch_metadata_entry_matches_name(name, &cached)
         {
             tracing::debug!("metadata cache hit (coalesced): npm:{name}");
@@ -2189,7 +2209,8 @@ impl RegistryClient {
         // Tier 3: Fall back to public npm registry (no auth needed)
         // Use abbreviated packument to reduce payload by 50-90%
         let direct_cache_key = self.npm_direct_metadata_cache_key(name, PublicNpmAccess::ANONYMOUS);
-        if let Some((cached, _etag)) = self.read_metadata_cache_async(&direct_cache_key).await
+        if use_cache
+            && let Some((cached, _etag)) = self.read_metadata_cache_async(&direct_cache_key).await
             && batch_metadata_entry_matches_name(name, &cached)
         {
             crate::timing::record_metadata_cache_hit();
@@ -2673,8 +2694,8 @@ impl RegistryClient {
                 let abbreviated_memory_key = self.direct_metadata_memory_cache_key(
                     &self.npm_direct_metadata_cache_key(name, access),
                 );
-                if let Some(abbreviated) =
-                    self.read_metadata_memory_cache_arc(&abbreviated_memory_key)
+                if let Some((abbreviated, remaining_ttl)) =
+                    self.read_metadata_memory_cache_arc_with_remaining(&abbreviated_memory_key)
                     && let Some(manifest) = abbreviated.versions.get(version)
                     && !manifest.libc_restriction_may_be_missing()
                     && let Ok(mut projected) =
@@ -2688,7 +2709,7 @@ impl RegistryClient {
                     self.remember_metadata_for_command(
                         &memory_cache_key,
                         &projected,
-                        super::cache::METADATA_CACHE_TTL,
+                        remaining_ttl,
                     );
                     timings.cache_read_ms = cache_read_start.elapsed().as_millis();
                     timings.cache_hit = true;
@@ -2861,7 +2882,7 @@ impl RegistryClient {
                 });
             }
             if let Some(cached) = self
-                .read_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
+                .read_fresh_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
                 .await
                 && package_metadata_matches_version_doc(name, version, &cached.value)
             {
@@ -2937,16 +2958,24 @@ impl RegistryClient {
                         metadata.time.insert(version.to_owned(), published_at);
                     }
                     let write_start = std::time::Instant::now();
+                    let derived_fresh_for = history
+                        .expires_at
+                        .saturating_duration_since(std::time::Instant::now());
+                    let derived_directive = if history.stale_reuse_allowed {
+                        MetadataCacheDirective::Store {
+                            fresh_for: derived_fresh_for,
+                        }
+                    } else {
+                        MetadataCacheDirective::StoreUntilStale {
+                            fresh_for: derived_fresh_for,
+                        }
+                    };
                     let (metadata, _written) = self
                         .write_metadata_cache_entry_async(
                             &cache_key,
                             metadata,
                             history.etag.as_deref(),
-                            MetadataCacheDirective::Store {
-                                fresh_for: history
-                                    .expires_at
-                                    .saturating_duration_since(std::time::Instant::now()),
-                            },
+                            derived_directive,
                             Some(history_generation),
                         )
                         .await?;
@@ -3152,6 +3181,8 @@ impl RegistryClient {
                                 etag.len() <= super::cache::METADATA_CACHE_ETAG_LINE_CAP as usize
                             })
                             .cloned(),
+                        stale_reuse_allowed: cache_directive.stale_reuse()
+                            != super::cache::StaleReuse::Forbid,
                     },
                 );
             }
@@ -3190,9 +3221,25 @@ impl RegistryClient {
         &self,
         name: &str,
     ) -> Result<PackageMetadata, LpmError> {
+        self.get_npm_package_metadata_full_inner(name, true).await
+    }
+
+    pub async fn revalidate_npm_package_metadata_full(
+        &self,
+        name: &str,
+    ) -> Result<PackageMetadata, LpmError> {
+        self.get_npm_package_metadata_full_inner(name, false).await
+    }
+
+    async fn get_npm_package_metadata_full_inner(
+        &self,
+        name: &str,
+        use_cache: bool,
+    ) -> Result<PackageMetadata, LpmError> {
         crate::timing::record_metadata_request(name);
         let cache_key = self.npm_worker_full_metadata_cache_key(name)?;
-        if let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await {
+        if use_cache && let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
+        {
             crate::timing::record_metadata_cache_hit();
             tracing::debug!("metadata cache hit: npm-full:{name}");
             return Ok(cached);
@@ -3306,7 +3353,8 @@ impl RegistryClient {
         }
 
         let direct_cache_key = self.npm_direct_full_metadata_cache_key(name);
-        if let Some((cached, _etag)) = self.read_metadata_cache_async(&direct_cache_key).await
+        if use_cache
+            && let Some((cached, _etag)) = self.read_metadata_cache_async(&direct_cache_key).await
             && batch_metadata_entry_matches_name(name, &cached)
         {
             crate::timing::record_metadata_cache_hit();
@@ -3384,7 +3432,18 @@ impl RegistryClient {
         &self,
         name: &str,
     ) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_metadata_direct_full_inner(name, true).await
+        self.get_npm_metadata_direct_full_inner(name, true, true)
+            .await
+    }
+
+    /// Revalidate a full npm packument directly from `registry.npmjs.org`,
+    /// bypassing local cache freshness while preserving conditional validators.
+    pub async fn revalidate_npm_metadata_direct_full(
+        &self,
+        name: &str,
+    ) -> Result<PackageMetadata, LpmError> {
+        self.get_npm_metadata_direct_full_inner(name, false, true)
+            .await
     }
 
     /// Fetch a full npm packument directly from `registry.npmjs.org`
@@ -3397,13 +3456,15 @@ impl RegistryClient {
         &self,
         name: &str,
     ) -> Result<PackageMetadata, LpmError> {
-        self.get_npm_metadata_direct_full_inner(name, false).await
+        self.get_npm_metadata_direct_full_inner(name, false, false)
+            .await
     }
 
     async fn get_npm_metadata_direct_full_inner(
         &self,
         name: &str,
         use_cache: bool,
+        use_validator: bool,
     ) -> Result<PackageMetadata, LpmError> {
         crate::timing::record_metadata_request(name);
         let cache_key = self.npm_direct_full_metadata_cache_key(name);
@@ -3426,7 +3487,7 @@ impl RegistryClient {
             }};
         }
 
-        let cache_validator = if use_cache {
+        let cache_validator = if use_validator {
             self.read_cache_validator_async(&cache_key).await
         } else {
             None
@@ -3443,7 +3504,7 @@ impl RegistryClient {
             Ok(r) => r,
             Err(e) => return finish!(Err(e)),
         };
-        if use_cache && response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if use_validator && response.status() == reqwest::StatusCode::NOT_MODIFIED {
             if let Some(cached) = self
                 .cached_metadata_after_304(
                     &cache_key,
@@ -3631,6 +3692,26 @@ impl RegistryClient {
         }
     }
 
+    /// Revalidate abbreviated npm metadata through the route table, bypassing
+    /// local cache freshness while retaining conditional validators.
+    pub async fn revalidate_npm_metadata_routed(
+        &self,
+        name: &str,
+        route: crate::UpstreamRoute,
+    ) -> Result<PackageMetadata, LpmError> {
+        match route {
+            crate::UpstreamRoute::LpmWorker => self.revalidate_npm_package_metadata(name).await,
+            crate::UpstreamRoute::NpmDirect => self
+                .revalidate_npm_metadata_direct_with_timings(name)
+                .await
+                .map(|result| result.metadata),
+            crate::UpstreamRoute::Custom { target, auth } => self
+                .revalidate_npm_metadata_from_with_timings(&target.base_url, name, auth.as_deref())
+                .await
+                .map(|result| result.metadata),
+        }
+    }
+
     /// Fetch full npm metadata honoring the same routing policy as
     /// [`Self::get_npm_metadata_routed`].
     pub async fn get_npm_metadata_routed_full(
@@ -3643,6 +3724,25 @@ impl RegistryClient {
             crate::UpstreamRoute::NpmDirect => self.get_npm_metadata_direct_full(name).await,
             crate::UpstreamRoute::Custom { target, auth } => {
                 self.get_npm_metadata_from_full(&target.base_url, name, auth.as_deref())
+                    .await
+            }
+        }
+    }
+
+    /// Revalidate a full npm packument through the route table, bypassing
+    /// local cache freshness while preserving conditional validators.
+    pub async fn revalidate_npm_metadata_routed_full(
+        &self,
+        name: &str,
+        route: crate::UpstreamRoute,
+    ) -> Result<PackageMetadata, LpmError> {
+        match route {
+            crate::UpstreamRoute::LpmWorker => {
+                self.revalidate_npm_package_metadata_full(name).await
+            }
+            crate::UpstreamRoute::NpmDirect => self.revalidate_npm_metadata_direct_full(name).await,
+            crate::UpstreamRoute::Custom { target, auth } => {
+                self.revalidate_npm_metadata_from_full(&target.base_url, name, auth.as_deref())
                     .await
             }
         }
@@ -5104,7 +5204,9 @@ impl RegistryClient {
         };
         if let Some(cache_key) = cache_key
             && let Some((meta, _)) = self
-                .read_metadata_cache_as_async::<crate::types::BlockedSetPackageMeta>(&cache_key)
+                .read_fresh_metadata_cache_as_async::<crate::types::BlockedSetPackageMeta>(
+                    &cache_key,
+                )
                 .await
         {
             crate::timing::record_metadata_cache_hit();
@@ -5113,9 +5215,18 @@ impl RegistryClient {
         }
         crate::timing::record_metadata_cache_miss();
 
-        // Cache miss or custom route: fetch full metadata (writes cache),
-        // then project to the minimal type without re-deserializing.
-        let full = self.get_npm_metadata_routed(name, route).await.ok()?;
+        // Cache miss or custom route: behavioral tags and dist records stay
+        // fresh-only even under `--prefer-offline`, while still preserving
+        // normal fresh-TTL hits on custom routes and Worker->direct fallback.
+        let full = if self.prefer_offline() {
+            self.clone_with_config()
+                .with_prefer_offline(false)
+                .get_npm_metadata_routed(name, route)
+                .await
+                .ok()?
+        } else {
+            self.get_npm_metadata_routed(name, route).await.ok()?
+        };
         Some(crate::types::BlockedSetPackageMeta {
             time: full.time,
             versions: full
@@ -5456,6 +5567,28 @@ impl RegistryClient {
         name: &str,
         auth: Option<&crate::npmrc::RegistryAuth>,
     ) -> Result<PackageMetadata, LpmError> {
+        self.get_npm_metadata_from_full_inner(base_url, name, auth, true)
+            .await
+    }
+
+    /// Revalidate a full packument from a configured custom registry.
+    pub async fn revalidate_npm_metadata_from_full(
+        &self,
+        base_url: &str,
+        name: &str,
+        auth: Option<&crate::npmrc::RegistryAuth>,
+    ) -> Result<PackageMetadata, LpmError> {
+        self.get_npm_metadata_from_full_inner(base_url, name, auth, false)
+            .await
+    }
+
+    async fn get_npm_metadata_from_full_inner(
+        &self,
+        base_url: &str,
+        name: &str,
+        auth: Option<&crate::npmrc::RegistryAuth>,
+        use_cache: bool,
+    ) -> Result<PackageMetadata, LpmError> {
         crate::timing::record_metadata_request(name);
         let destination = RequestDestination::parse(&format!("{base_url}/{name}"))?;
         let url = destination.as_str();
@@ -5464,7 +5597,8 @@ impl RegistryClient {
             principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination))
         );
 
-        if let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await {
+        if use_cache && let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
+        {
             if batch_metadata_entry_matches_name(name, &cached) {
                 crate::timing::record_metadata_cache_hit();
                 tracing::debug!("metadata cache hit (custom full)");

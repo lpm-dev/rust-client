@@ -897,9 +897,22 @@ async fn async_main(cli: Cli) -> Result<()> {
         Commands::Resolve(args) => {
             let lifecycle_args::ResolveArgs {
                 packages,
+                prefer_offline,
+                no_prefer_offline,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            commands::resolve::run(&client, &cwd, &packages, cli.json).await
+            let config_dir = lpm_workspace::find_project_root(&cwd).unwrap_or_else(|| cwd.clone());
+            let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
+                &config_dir,
+                prefer_offline,
+                no_prefer_offline,
+                false,
+                None,
+            )?;
+            let prefer_offline_client = eff_prefer_offline
+                .then(|| client.clone_with_config().with_prefer_offline(true));
+            let client = prefer_offline_client.as_ref().unwrap_or(&client);
+            commands::resolve::run(client, &cwd, &packages, cli.json).await
         }
         Commands::Install(args) => async {
             let lifecycle_args::InstallArgs {
@@ -911,6 +924,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 omit,
                 prod,
                 offline,
+                prefer_offline,
+                no_prefer_offline,
                 frozen_lockfile,
                 no_frozen_lockfile,
                 force,
@@ -1035,8 +1050,18 @@ async fn async_main(cli: Cli) -> Result<()> {
                 overrides.no_sandbox = no_sandbox;
                 overrides.no_skills = no_skills;
 
+                let eff_prefer_offline = !force
+                    && crate::prefer_offline_config::resolve_prefer_offline_global(
+                        prefer_offline,
+                        no_prefer_offline,
+                        offline,
+                        None,
+                    )?;
+                let prefer_offline_client = eff_prefer_offline
+                    .then(|| client.clone_with_config().with_prefer_offline(true));
+                let client = prefer_offline_client.as_ref().unwrap_or(&client);
                 return crate::trust_snapshot::scope_install(commands::install_global::run(
-                    &client,
+                    client,
                     package,
                     resolution,
                     cli.json,
@@ -1108,6 +1133,17 @@ async fn async_main(cli: Cli) -> Result<()> {
                 ));
             }
             let cfg = commands::config::GlobalConfig::load_checked()?;
+            let eff_prefer_offline = !force
+                && crate::prefer_offline_config::resolve_prefer_offline(
+                    &cwd,
+                    prefer_offline,
+                    no_prefer_offline,
+                    offline,
+                    Some(&cfg),
+                )?;
+            let prefer_offline_client = eff_prefer_offline
+                .then(|| client.clone_with_config().with_prefer_offline(true));
+            let client = prefer_offline_client.as_ref().unwrap_or(&client);
             let eff_allow_new = allow_new || cfg.get_bool("allowNew").unwrap_or(false);
             let lpm_skills_preference =
                 lpm_skills_config::LpmSkillsPreference::from_cli(skills, no_skills);
@@ -1331,7 +1367,7 @@ async fn async_main(cli: Cli) -> Result<()> {
 
                     if recursive_install {
                         Box::pin(commands::install::run_recursive_workspace_install(
-                            &client,
+                            client,
                             &cwd,
                             &filter,
                             &filter_prod,
@@ -1396,7 +1432,7 @@ async fn async_main(cli: Cli) -> Result<()> {
 
                         commands::install::with_deferred_report(async {
                         let completion = commands::install::run_with_options(
-                            &client,
+                            client,
                             &cwd,
                             cli.json,
                             offline,
@@ -1437,7 +1473,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 }
             } else {
                 commands::install::run_install_filtered_add(
-                    &client,
+                    client,
                     &cwd,
                     &packages,
                     save_dev,
@@ -1474,7 +1510,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             };
             installed?;
             // Refreshes listed scripts run inside the install left to it.
-            commands::run::refresh_left_by_installs(&client, &cwd, cli.json).await
+            commands::run::refresh_left_by_installs(client, &cwd, cli.json).await
         }.await,
         Commands::Uninstall(args) => {
             let lifecycle_args::UninstallArgs {
@@ -2056,13 +2092,25 @@ async fn async_main(cli: Cli) -> Result<()> {
                 dry_run,
                 interactive,
                 yes,
+                prefer_offline,
+                no_prefer_offline,
             } = args;
             let cwd = package_root_for(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
                 cli.json,
             );
+            let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
+                &cwd,
+                prefer_offline,
+                no_prefer_offline,
+                false,
+                None,
+            )?;
+            let prefer_offline_client = eff_prefer_offline
+                .then(|| client.clone_with_config().with_prefer_offline(true));
+            let client = prefer_offline_client.as_ref().unwrap_or(&client);
             commands::upgrade::run(
-                &client,
+                client,
                 &cwd,
                 &packages,
                 major,
@@ -2615,18 +2663,32 @@ async fn async_main(cli: Cli) -> Result<()> {
             let network_args::DlxArgs {
                 package,
                 refresh,
+                prefer_offline,
+                no_prefer_offline,
                 allow_new,
                 min_release_age,
                 min_release_age_exclude,
                 args,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let config_dir = lpm_workspace::find_project_root(&cwd).unwrap_or_else(|| cwd.clone());
+            let eff_prefer_offline = !refresh
+                && crate::prefer_offline_config::resolve_prefer_offline(
+                    &config_dir,
+                    prefer_offline,
+                    no_prefer_offline,
+                    false,
+                    None,
+                )?;
+            let prefer_offline_client = eff_prefer_offline
+                .then(|| client.clone_with_config().with_prefer_offline(true));
+            let client = prefer_offline_client.as_ref().unwrap_or(&client);
             let min_release_age_override = match min_release_age.as_deref() {
                 Some(s) => Some(release_age_config::parse_duration(s)?),
                 None => None,
             };
             commands::run::dlx(
-                &client,
+                client,
                 &cwd,
                 &package,
                 commands::run::DlxOptions {
@@ -2645,18 +2707,32 @@ async fn async_main(cli: Cli) -> Result<()> {
             let network_args::CreateArgs {
                 package,
                 refresh,
+                prefer_offline,
+                no_prefer_offline,
                 allow_new,
                 min_release_age,
                 min_release_age_exclude,
                 args,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let config_dir = lpm_workspace::find_project_root(&cwd).unwrap_or_else(|| cwd.clone());
+            let eff_prefer_offline = !refresh
+                && crate::prefer_offline_config::resolve_prefer_offline(
+                    &config_dir,
+                    prefer_offline,
+                    no_prefer_offline,
+                    false,
+                    None,
+                )?;
+            let prefer_offline_client = eff_prefer_offline
+                .then(|| client.clone_with_config().with_prefer_offline(true));
+            let client = prefer_offline_client.as_ref().unwrap_or(&client);
             let min_release_age_override = match min_release_age.as_deref() {
                 Some(s) => Some(release_age_config::parse_duration(s)?),
                 None => None,
             };
             commands::run::dlx(
-                &client,
+                client,
                 &cwd,
                 &package,
                 commands::run::DlxOptions {
@@ -3095,6 +3171,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 omit,
                 prod,
                 offline,
+                prefer_offline,
+                no_prefer_offline,
                 allow_new,
                 strict_integrity,
                 strict_peer_dependencies,
@@ -3138,6 +3216,16 @@ async fn async_main(cli: Cli) -> Result<()> {
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let (cwd, _) = resolve_install_project_dir(&cwd, false, cli.json, |_| Ok(()))?;
             let cfg = commands::config::GlobalConfig::load_checked()?;
+            let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
+                &cwd,
+                prefer_offline,
+                no_prefer_offline,
+                offline,
+                Some(&cfg),
+            )?;
+            let prefer_offline_client = eff_prefer_offline
+                .then(|| client.clone_with_config().with_prefer_offline(true));
+            let client = prefer_offline_client.as_ref().unwrap_or(&client);
             let eff_allow_new = allow_new || cfg.get_bool("allowNew").unwrap_or(false);
             let lpm_skills_preference =
                 lpm_skills_config::LpmSkillsPreference::from_cli(skills, no_skills);
@@ -3237,7 +3325,7 @@ async fn async_main(cli: Cli) -> Result<()> {
 
             let installed = if recursive_install {
                 Box::pin(commands::install::run_recursive_workspace_install(
-                    &client,
+                    client,
                     &cwd,
                     &[],
                     &[],
@@ -3300,7 +3388,7 @@ async fn async_main(cli: Cli) -> Result<()> {
 
                 commands::install::with_deferred_report(async {
                     let completion = commands::install::run_with_options(
-                        &client,
+                        client,
                         &cwd,
                         cli.json,
                         offline,
@@ -3341,7 +3429,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             };
             installed?;
             // Refreshes listed scripts run inside the install left to it.
-            commands::run::refresh_left_by_installs(&client, &cwd, cli.json).await
+            commands::run::refresh_left_by_installs(client, &cwd, cli.json).await
         }.await,
         Commands::Dev(args) => {
             let build_args::DevArgs {

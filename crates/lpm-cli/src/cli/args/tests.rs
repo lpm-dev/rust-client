@@ -3827,3 +3827,62 @@ fn cross_command_query_flag_parses_and_enforces_conflicts() {
         );
     }
 }
+
+#[test]
+fn prefer_offline_flags_parse_and_conflict_with_offline_refresh_and_negation() {
+    for valid in [
+        &["lpm", "install", "--prefer-offline"][..],
+        &["lpm", "install", "--no-prefer-offline"][..],
+        &["lpm", "ci", "--prefer-offline"][..],
+        &["lpm", "ci", "--no-prefer-offline"][..],
+        &["lpm", "upgrade", "--prefer-offline"][..],
+        &["lpm", "upgrade", "--no-prefer-offline"][..],
+        &["lpm", "resolve", "lodash@^4.0.0", "--prefer-offline"][..],
+        &["lpm", "resolve", "lodash@^4.0.0", "--no-prefer-offline"][..],
+        &["lpm", "dlx", "--prefer-offline", "cowsay"][..],
+        &["lpm", "dlx", "--no-prefer-offline", "cowsay"][..],
+        &["lpm", "create", "--prefer-offline", "vite"][..],
+        &["lpm", "create", "--no-prefer-offline", "vite"][..],
+    ] {
+        assert!(
+            Cli::try_parse_from(valid).is_ok(),
+            "{valid:?} must parse cleanly"
+        );
+    }
+
+    for invalid in [
+        &["lpm", "install", "--prefer-offline", "--offline"][..],
+        &["lpm", "install", "--prefer-offline", "--no-prefer-offline"][..],
+        &["lpm", "ci", "--prefer-offline", "--offline"][..],
+        &["lpm", "ci", "--prefer-offline", "--no-prefer-offline"][..],
+        &["lpm", "upgrade", "--prefer-offline", "--no-prefer-offline"][..],
+        &[
+            "lpm",
+            "resolve",
+            "lodash@^4.0.0",
+            "--prefer-offline",
+            "--no-prefer-offline",
+        ][..],
+        &["lpm", "dlx", "--prefer-offline", "--refresh", "cowsay"][..],
+        &[
+            "lpm",
+            "dlx",
+            "--prefer-offline",
+            "--no-prefer-offline",
+            "cowsay",
+        ][..],
+        &["lpm", "create", "--prefer-offline", "--refresh", "vite"][..],
+        &[
+            "lpm",
+            "create",
+            "--prefer-offline",
+            "--no-prefer-offline",
+            "vite",
+        ][..],
+    ] {
+        assert!(
+            Cli::try_parse_from(invalid).is_err(),
+            "{invalid:?} must be rejected"
+        );
+    }
+}

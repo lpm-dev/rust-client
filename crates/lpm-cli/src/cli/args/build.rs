@@ -356,8 +356,24 @@ pub(crate) struct CiArgs {
     pub(crate) prod: bool,
 
     /// Install without network (use lockfile + global store only).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "ci_prefer_offline")]
     pub(crate) offline: bool,
+
+    /// Prefer cached registry metadata (up to 24h stale) before revalidating over the network.
+    #[arg(
+        long,
+        id = "ci_prefer_offline",
+        conflicts_with_all = ["offline", "ci_no_prefer_offline"]
+    )]
+    pub(crate) prefer_offline: bool,
+
+    /// Disable `--prefer-offline` for this invocation even if configured via env or config files.
+    #[arg(
+        long,
+        id = "ci_no_prefer_offline",
+        conflicts_with = "ci_prefer_offline"
+    )]
+    pub(crate) no_prefer_offline: bool,
 
     /// Allow recently published packages (skip minimumReleaseAge check).
     #[arg(long)]

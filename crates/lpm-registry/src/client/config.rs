@@ -516,6 +516,7 @@ impl RegistryClient {
             npm_registry_url_origin,
             worker_metadata_http3_enabled: Self::worker_metadata_http3_enabled_from_env(),
             worker_metadata_http3_client: Arc::new(tokio::sync::Mutex::new(None)),
+            prefer_offline_max_staleness: None,
         }
     }
 
@@ -1172,6 +1173,14 @@ impl RegistryClient {
             u8::from(self.worker_metadata_http3_enabled),
             u8::from(self.synchronous_cache_writes),
         ]);
+        match self.prefer_offline_max_staleness {
+            Some(window) => {
+                hasher.update([1u8]);
+                hasher.update(window.as_secs().to_le_bytes());
+                hasher.update(window.subsec_nanos().to_le_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
         match self.session.as_ref() {
             Some(session) => {
                 hasher.update([1u8]);
@@ -1234,7 +1243,49 @@ impl RegistryClient {
             npm_registry_url_origin: self.npm_registry_url_origin.clone(),
             worker_metadata_http3_enabled: self.worker_metadata_http3_enabled,
             worker_metadata_http3_client: Arc::clone(&self.worker_metadata_http3_client),
+            prefer_offline_max_staleness: self.prefer_offline_max_staleness,
         }
+    }
+
+    /// Enable or disable bounded stale-cache preference for `UseFresh` metadata lookups.
+    pub fn with_prefer_offline(self, enabled: bool) -> Self {
+        self.with_prefer_offline_max_staleness(
+            enabled.then_some(super::state::DEFAULT_PREFER_OFFLINE_MAX_STALENESS),
+        )
+    }
+
+    /// Configure an explicit bounded staleness window for `--prefer-offline`.
+    /// Zero durations disable stale-cache preference. Changing the window
+    /// detaches any shared command-scoped memory caches so sibling clients
+    /// with a stricter policy cannot read stale-seeded entries.
+    pub fn with_prefer_offline_max_staleness(
+        mut self,
+        max_staleness: Option<std::time::Duration>,
+    ) -> Self {
+        let normalized = max_staleness.filter(|window| !window.is_zero());
+        if self.prefer_offline_max_staleness != normalized {
+            if self.metadata_memory_cache.is_some() {
+                self.metadata_memory_cache = Some(Arc::new(std::sync::Mutex::new(HashMap::new())));
+            }
+            if self.release_time_memory_cache.is_some() {
+                self.release_time_memory_cache =
+                    Some(Arc::new(std::sync::Mutex::new(HashMap::new())));
+            }
+        }
+        self.prefer_offline_max_staleness = normalized;
+        self
+    }
+
+    /// Whether this client prefers bounded stale metadata cache entries over
+    /// conditional revalidation when the cache already satisfies the request.
+    pub fn prefer_offline(&self) -> bool {
+        self.prefer_offline_max_staleness
+            .is_some_and(|window| !window.is_zero())
+    }
+
+    /// Active `--prefer-offline` staleness cap, if enabled.
+    pub fn prefer_offline_max_staleness(&self) -> Option<std::time::Duration> {
+        self.prefer_offline_max_staleness
     }
 
     /// Clone this client with a fresh command-scoped immutable metadata cache.

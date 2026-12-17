@@ -26,7 +26,7 @@ const GROUP_NETWORK: &str = "Network";
 const GROUP_EXTENSIONS: &str = "Local policy extensions";
 const GROUP_ADDITIONAL: &str = "Additional saved values";
 
-const STATIC_CONFIG_ENTRY_COUNT: usize = 41;
+const STATIC_CONFIG_ENTRY_COUNT: usize = 42;
 const LEGACY_CONFIG_PATHS: &[&str] = &[
     "firewall.npm.policies.static_only_suspicious",
     "noSkills",
@@ -144,6 +144,10 @@ impl EffectiveConfig {
             &mut entries,
             &package_json,
             root_package,
+            &project_toml,
+            &project_toml_path,
+            workspace_toml,
+            &workspace_toml_path,
             &global,
             &global_path,
             &user_source,
@@ -1166,10 +1170,15 @@ fn add_firewall_policy_entries(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_install_entries(
     entries: &mut Vec<EffectiveConfigEntry>,
     package: &lpm_workspace::PackageJson,
     root_package: &lpm_workspace::PackageJson,
+    project_toml: &toml::map::Map<String, toml::Value>,
+    project_toml_path: &Path,
+    workspace_toml: &toml::map::Map<String, toml::Value>,
+    workspace_toml_path: &Path,
     global: &GlobalConfig,
     global_path: &Path,
     user_source: &str,
@@ -1284,6 +1293,41 @@ fn add_install_entries(
         } else {
             DEFAULT_SOURCE
         },
+        GROUP_INSTALL,
+    ));
+
+    let (prefer_offline, prefer_offline_source) = if let Some(value) =
+        crate::prefer_offline_config::read_prefer_offline_env()?
+    {
+        (value, crate::prefer_offline_config::PREFER_OFFLINE_ENV)
+    } else if let Some(value) = crate::prefer_offline_config::read_prefer_offline_from_table(
+        project_toml,
+        project_toml_path,
+    )? {
+        (value, PROJECT_TOML_SOURCE)
+    } else if project_toml_path
+        .parent()
+        .zip(workspace_toml_path.parent())
+        .is_none_or(|(project_dir, workspace_dir)| {
+            !lpm_workspace::is_same_directory(project_dir, workspace_dir)
+        })
+        && let Some(value) = crate::prefer_offline_config::read_prefer_offline_from_table(
+            workspace_toml,
+            workspace_toml_path,
+        )?
+    {
+        (value, "workspace lpm.toml")
+    } else if let Some(value) =
+        crate::prefer_offline_config::read_prefer_offline_from_table(global.table(), global_path)?
+    {
+        (value, user_source)
+    } else {
+        (false, DEFAULT_SOURCE)
+    };
+    entries.push(EffectiveConfigEntry::new(
+        crate::prefer_offline_config::PREFER_OFFLINE_KEY,
+        prefer_offline,
+        prefer_offline_source,
         GROUP_INSTALL,
     ));
 

@@ -3008,6 +3008,7 @@ fn fast_lane_mode_from_args(args: &[&str]) -> Option<FastLaneMode> {
     let mut json = false;
     let mut timing = false;
     let mut frozen_lockfile = None;
+    let mut prefer_offline: Option<bool> = None;
     let mut no_skills = false;
     let mut min_release_age: Option<String> = None;
     let mut min_release_age_exclude: Vec<String> = Vec::new();
@@ -3146,6 +3147,15 @@ fn fast_lane_mode_from_args(args: &[&str]) -> Option<FastLaneMode> {
                     FrozenLockfileMode::Never
                 };
                 if frozen_lockfile
+                    .replace(mode)
+                    .is_some_and(|earlier| earlier != mode)
+                {
+                    return None;
+                }
+            }
+            "--prefer-offline" | "--no-prefer-offline" if found_install => {
+                let mode = arg == "--prefer-offline";
+                if prefer_offline
                     .replace(mode)
                     .is_some_and(|earlier| earlier != mode)
                 {
