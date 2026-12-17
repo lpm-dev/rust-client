@@ -2917,12 +2917,7 @@ pub(crate) fn release_age_freshness_key(
             hex::encode(&digest[..8])
         ))
     };
-    let mode_part = match resolution_mode {
-        lpm_resolver::ResolutionMode::Highest => None,
-        lpm_resolver::ResolutionMode::LowestDirect => {
-            Some(format!("mode:{}", resolution_mode.as_str()))
-        }
-    };
+    let mode_part = resolution_mode_freshness_key(resolution_mode);
     match (age_part, mode_part) {
         (None, None) => None,
         (Some(age), None) => Some(age),

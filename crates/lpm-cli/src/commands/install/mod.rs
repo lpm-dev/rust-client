@@ -4034,16 +4034,26 @@ fn is_unbounded_lowest_direct_range(spec: &str) -> bool {
             return true;
         }
         // Under lowest-direct, a branch is lower-unbounded when it specifies
-        // only an upper comparator (`<1.5.0`, `<=2.0.0`) with no lower bound.
+        // only an upper comparator (`<1.5.0`, `< 1.5.0`, `<=2.0.0`) with no lower bound.
         let has_upper = branch.contains('<');
+        let mut prev_is_upper_op = false;
+        let has_plain_version_bound = branch.split_whitespace().any(|token| {
+            if token == "<" || token == "<=" {
+                prev_is_upper_op = true;
+                return false;
+            }
+            if prev_is_upper_op {
+                prev_is_upper_op = false;
+                return false;
+            }
+            let token = token.trim_start_matches('=');
+            token.starts_with(|c: char| c.is_ascii_digit())
+        });
         let has_lower = branch.contains('>')
             || branch.contains('^')
             || branch.contains('~')
             || branch.contains(" - ")
-            || branch.split_whitespace().any(|token| {
-                let token = token.trim_start_matches('=');
-                token.starts_with(|c: char| c.is_ascii_digit())
-            });
+            || has_plain_version_bound;
         has_upper && !has_lower
     })
 }
@@ -4081,4 +4091,53 @@ fn warn_lowest_direct_unbounded_ranges(
     output::warn(&format!(
         "resolution-mode=lowest-direct selects the lowest matching version for unbounded direct ranges: {preview}{suffix}"
     ));
+}
+
+#[cfg(test)]
+mod lowest_direct_range_warning_tests {
+    use super::is_unbounded_lowest_direct_range;
+
+    #[test]
+    fn flags_lower_unbounded_and_spaced_upper_ranges_while_skipping_bounded_specs() {
+        for unbounded in [
+            "*",
+            "x",
+            "X",
+            "*.x",
+            "",
+            "<1.5.0",
+            "< 1.5.0",
+            "<=2",
+            "<= 2.0.0",
+            "^1.0.0 || <2.0.0",
+            "^1.0.0 || < 2.0.0",
+            "npm:pkg@< 2.0.0",
+        ] {
+            assert!(
+                is_unbounded_lowest_direct_range(unbounded),
+                "expected `{unbounded}` to be flagged as lower-unbounded"
+            );
+        }
+
+        for bounded in [
+            "^1.0.0",
+            "~1.2.0",
+            ">=1.0.0",
+            ">=1.0.0 <2.0.0",
+            ">= 1.0.0 < 2.0.0",
+            "1.x",
+            "1.0.0",
+            "=1.0.0",
+            "1.0.0 - 2.0.0",
+            "latest",
+            "next",
+            "workspace:*",
+            "file:./local",
+        ] {
+            assert!(
+                !is_unbounded_lowest_direct_range(bounded),
+                "expected `{bounded}` not to be flagged as lower-unbounded"
+            );
+        }
+    }
 }

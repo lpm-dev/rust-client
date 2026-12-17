@@ -210,10 +210,6 @@ impl RawReadAudit {
                 "read_local_tarball_bounded",
                 ".read_to_end"
             ) | (
-                "crates/lpm-cli/src/commands/install/state.rs",
-                "write_post_install_hash",
-                "std::fs::read_to_string"
-            ) | (
                 "crates/lpm-cli/src/release_plan/transaction/fs.rs",
                 "read_private_state_file_capped",
                 ".read_to_end"

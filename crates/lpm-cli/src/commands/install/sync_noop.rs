@@ -1425,7 +1425,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         let resolution_mode_base =
             crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
                 root,
-                Some(&workspace.root_package),
+                None,
                 options.resolution_mode_override,
                 Some(&global),
             )
@@ -1472,13 +1472,6 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             );
         }
 
-        let mut member_packages: std::collections::HashMap<&Path, &lpm_workspace::PackageJson> =
-            std::collections::HashMap::with_capacity(workspace.members.len() + 1);
-        member_packages.insert(root.as_path(), &workspace.root_package);
-        for member in &workspace.members {
-            member_packages.insert(member.path.as_path(), &member.package);
-        }
-
         let mut targets = Vec::with_capacity(target_inputs.len());
         for input in target_inputs {
             let pkg_path = input.path.join("package.json");
@@ -1490,17 +1483,16 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             if manifest_has_local_file_or_link(&pkg_content) {
                 return Err(format!("local file/link dep in {}", pkg_path.display()));
             }
+            let current_pkg = serde_json::from_str::<lpm_workspace::PackageJson>(
+                lpm_common::strip_utf8_bom_str(&pkg_content),
+            )
+            .map_err(|e| format!("parse pkg {}: {e}", pkg_path.display()))?;
             // A copied member's files change without any manifest changing,
             // and a member whose publish directory isn't built yet becomes a
             // copy once it is.
             if store_version.uses_virtual_store()
-                && serde_json::from_str::<lpm_workspace::PackageJson>(
-                    lpm_common::strip_utf8_bom_str(&pkg_content),
-                )
-                .is_ok_and(|package| {
-                    !lpm_workspace::WorkspaceInjection::new(&workspace.root_package, &package)
-                        .is_none()
-                })
+                && !lpm_workspace::WorkspaceInjection::new(&workspace.root_package, &current_pkg)
+                    .is_none()
             {
                 return Err(format!("injected workspace dep in {}", pkg_path.display()));
             }
@@ -1514,9 +1506,8 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                     .to_string_lossy()
                     .into_owned()
             };
-            let target_pkg = member_packages.get(input.path).copied();
             let target_mode = resolution_mode_base
-                .resolve_for_member(input.path, target_pkg)
+                .resolve_for_member(input.path, Some(&current_pkg))
                 .map_err(|e| format!("target resolution mode {}: {e}", input.path.display()))?;
             let expected_mode =
                 crate::resolution_mode_config::lockfile_resolution_mode(target_mode);

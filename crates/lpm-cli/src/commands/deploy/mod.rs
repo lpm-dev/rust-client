@@ -237,6 +237,10 @@ pub async fn run(
         dependency_mode,
         no_optional,
     )?;
+    manifest_rewrite::preserve_deploy_resolution_mode_in_manifest(
+        &plan.output_dir,
+        source_resolution_mode,
+    )?;
 
     let (
         workspace_members_copied,

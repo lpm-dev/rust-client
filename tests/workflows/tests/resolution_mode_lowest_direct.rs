@@ -1220,3 +1220,106 @@ async fn offline_replay_under_strict_release_age_does_not_bypass_online_release_
         String::from_utf8_lossy(&online.stderr),
     );
 }
+
+#[tokio::test]
+async fn workspace_postinstall_changing_member_resolution_mode_blocks_subsequent_frozen_ci() {
+    let mock = MockRegistry::start().await;
+    mount_npm_package(
+        &mock,
+        "hook-pkg",
+        &[
+            ("1.0.0", "2024-01-01T00:00:00.000Z", serde_json::json!({})),
+            ("1.5.0", "2024-06-01T00:00:00.000Z", serde_json::json!({})),
+        ],
+        "1.5.0",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"hook-ws","private":true,"workspaces":["packages/*"],"scripts":{"postinstall":"node -e \"const fs=require('fs');const p='packages/a/package.json';const j=JSON.parse(fs.readFileSync(p,'utf8'));j.lpm={resolutionMode:'lowest-direct'};fs.writeFileSync(p,JSON.stringify(j,null,2));\""}}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@ws/a","version":"1.0.0","dependencies":{"hook-pkg":"^1.0.0"}}"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("workspace install with postinstall mutating member resolutionMode");
+    assert_ok(
+        &install,
+        "workspace install with postinstall mutating member resolutionMode",
+    );
+
+    // The root postinstall mutated packages/a/package.json to lowest-direct AFTER
+    // lpm.lock committed highest. Plain `lpm ci` (not just `--json`) must NOT take
+    // the workspace sync-noop fast lane and must reject the stale lockfile.
+    let ci = lpm_with_registry(&project, &mock.url())
+        .args(["ci", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("lpm ci after postinstall mutated member resolution mode");
+    assert!(
+        !ci.status.success(),
+        "lpm ci must reject member resolutionMode mutated by postinstall, but succeeded:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ci.stdout),
+        String::from_utf8_lossy(&ci.stderr),
+    );
+}
+
+#[tokio::test]
+async fn deploy_inheriting_root_lowest_direct_supports_frozen_lockfile_in_output() {
+    let mock = MockRegistry::start().await;
+    mount_npm_package(
+        &mock,
+        "root-dep",
+        &[
+            ("1.0.0", "2024-01-01T00:00:00.000Z", serde_json::json!({})),
+            ("1.4.0", "2024-06-01T00:00:00.000Z", serde_json::json!({})),
+        ],
+        "1.4.0",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"root-deploy-ws","private":true,"workspaces":["packages/*"],"lpm":{"resolutionMode":"lowest-direct"}}"#,
+    );
+    project.write_file(
+        "packages/web/package.json",
+        r#"{"name":"@ws/web","version":"1.0.0","dependencies":{"root-dep":"^1.0.0"}}"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("initial workspace install");
+    assert_ok(&install, "initial workspace install");
+
+    let deploy_out = tempfile::tempdir().expect("deploy output dir");
+    let deploy_path = deploy_out.path().join("web-out");
+    let deploy = lpm_with_registry(&project, &mock.url())
+        .args([
+            "deploy",
+            "--filter",
+            "@ws/web",
+            deploy_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("lpm deploy --filter @ws/web");
+    assert_ok(&deploy, "lpm deploy @ws/web");
+
+    let frozen = lpm_with_registry(&project, &mock.url())
+        .current_dir(&deploy_path)
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("frozen install inside deployed directory");
+    assert_ok(
+        &frozen,
+        "frozen install inside deployed directory inheriting root lowest-direct",
+    );
+}
