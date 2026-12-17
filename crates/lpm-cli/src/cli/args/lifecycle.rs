@@ -162,7 +162,8 @@ pub(crate) struct InstallArgs {
     #[arg(
         long,
         value_name = "MODE",
-        value_parser = crate::resolution_mode_config::parse_resolution_mode_cli
+        value_parser = crate::resolution_mode_config::parse_resolution_mode_cli,
+        conflicts_with = "global"
     )]
     pub(crate) resolution_mode: Option<lpm_resolver::ResolutionMode>,
 

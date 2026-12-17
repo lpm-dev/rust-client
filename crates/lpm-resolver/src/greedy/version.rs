@@ -65,6 +65,17 @@ pub(super) fn find_best_version_with_policy_unprofiled(
     find_best_version_with_policy_impl(canonical, info, range, policy, false, false)
 }
 
+pub(super) fn find_best_version_with_policy_unprofiled_for_edge(
+    canonical: &CanonicalKey,
+    info: &CachedPackageInfo,
+    range: &NpmRange,
+    policy: &ResolverPolicy,
+    is_direct: bool,
+) -> VersionPick {
+    find_best_version_with_policy_impl(canonical, info, range, policy, is_direct, false)
+}
+
+#[inline]
 fn find_best_version_with_policy_impl(
     canonical: &CanonicalKey,
     info: &CachedPackageInfo,
@@ -73,11 +84,39 @@ fn find_best_version_with_policy_impl(
     is_direct: bool,
     record_policy_profile: bool,
 ) -> VersionPick {
+    let prefer_lowest = is_direct
+        && policy.resolution_mode() == crate::policy::ResolutionMode::LowestDirect
+        && range.dist_tag().is_none();
+    if prefer_lowest {
+        select_version_from_candidates(
+            canonical,
+            info,
+            policy,
+            record_policy_profile,
+            versions_by_lowest_preference(info, range),
+        )
+    } else {
+        select_version_from_candidates(
+            canonical,
+            info,
+            policy,
+            record_policy_profile,
+            versions_by_npm_preference(info, range),
+        )
+    }
+}
+
+#[inline]
+fn select_version_from_candidates<'a>(
+    canonical: &CanonicalKey,
+    info: &CachedPackageInfo,
+    policy: &ResolverPolicy,
+    record_policy_profile: bool,
+    candidates: impl Iterator<Item = &'a NpmVersion>,
+) -> VersionPick {
     let mut first_policy_block: Option<VersionPick> = None;
     let check_trust = !info.trust_is_empty() && policy.trust_policy_applies_to_package(canonical);
-    let prefer_lowest =
-        is_direct && policy.resolution_mode() == crate::policy::ResolutionMode::LowestDirect;
-    for v in versions_by_policy_preference(info, range, prefer_lowest) {
+    for v in candidates {
         let release_age_status = if record_policy_profile {
             release_age_status_for_version(canonical, info, v, policy)
         } else {
@@ -123,54 +162,31 @@ fn find_best_version_with_policy_impl(
     first_policy_block.unwrap_or(VersionPick::NoSatisfying)
 }
 
-enum CandidateOrderIter<'a> {
-    Descending(std::slice::Iter<'a, NpmVersion>),
-    Ascending(std::iter::Rev<std::slice::Iter<'a, NpmVersion>>),
-}
-
-impl<'a> Iterator for CandidateOrderIter<'a> {
-    type Item = &'a NpmVersion;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Descending(iter) => iter.next(),
-            Self::Ascending(iter) => iter.next(),
-        }
-    }
-}
-
+#[inline]
 pub(super) fn versions_by_npm_preference<'a>(
     info: &'a CachedPackageInfo,
     range: &'a NpmRange,
 ) -> impl Iterator<Item = &'a NpmVersion> {
-    versions_by_policy_preference(info, range, false)
-}
-
-pub(super) fn versions_by_policy_preference<'a>(
-    info: &'a CachedPackageInfo,
-    range: &'a NpmRange,
-    prefer_lowest: bool,
-) -> impl Iterator<Item = &'a NpmVersion> {
-    let prefer_lowest = prefer_lowest && range.dist_tag().is_none();
-    let preferred_version = if prefer_lowest {
-        None
-    } else {
-        range.dist_tag().map_or_else(
-            || info.latest_version.as_ref(),
-            |_| info.tagged_version_for_range(range),
-        )
-    };
+    let preferred_version = range.dist_tag().map_or_else(
+        || info.latest_version.as_ref(),
+        |_| info.tagged_version_for_range(range),
+    );
     let preferred_version =
         preferred_version.filter(|version| info.range_satisfies(range, version));
-    let ordered = if prefer_lowest {
-        CandidateOrderIter::Ascending(info.versions.iter().rev())
-    } else {
-        CandidateOrderIter::Descending(info.versions.iter())
-    };
     preferred_version
         .into_iter()
-        .chain(ordered.filter(move |version| {
+        .chain(info.versions.iter().filter(move |version| {
             preferred_version != Some(*version) && info.range_satisfies(range, version)
         }))
+}
+
+#[inline]
+pub(super) fn versions_by_lowest_preference<'a>(
+    info: &'a CachedPackageInfo,
+    range: &'a NpmRange,
+) -> impl Iterator<Item = &'a NpmVersion> {
+    info.versions
+        .iter()
+        .rev()
+        .filter(move |version| info.range_satisfies(range, version))
 }

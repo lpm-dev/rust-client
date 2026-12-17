@@ -265,16 +265,21 @@ pub async fn resolve_greedy_with_root_dependencies_options_and_policy(
                 }
             };
             let info = extension_overlay.apply(&edge.canonical, info);
-            let is_direct = super::edge::is_direct_manifest_edge(&edge, &state);
-            let preferred = preferred_tree_compatible_version_for_edge(
-                &edge,
-                &info,
-                &policy,
-                &tree_provider,
-                &mut tree_status_cache,
-                is_direct,
-            )
-            .await;
+            let preferred =
+                if policy.release_age_checks_all_packages() || policy.requires_trust_history() {
+                    let prefer_lowest = super::edge::edge_prefers_lowest(&edge, &state);
+                    preferred_tree_compatible_version_for_edge(
+                        &edge,
+                        &info,
+                        &policy,
+                        &tree_provider,
+                        &mut tree_status_cache,
+                        prefer_lowest,
+                    )
+                    .await
+                } else {
+                    None
+                };
             process_edge_with_preferred(&edge, &info, preferred, &mut state)?;
             state.flush_selected_packages().await;
         }

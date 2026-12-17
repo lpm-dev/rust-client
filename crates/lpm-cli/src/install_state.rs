@@ -1257,7 +1257,7 @@ pub(crate) fn check_install_state_with_parsed_manifest_and_lazy_lockfile(
     else {
         return invalid_integrity_state(project_dir, pkg_content, linker_mode);
     };
-    check_install_state_with_paths(
+    let mut install_state = check_install_state_with_paths(
         FreshnessPaths {
             project_dir,
             lockfile: None,
@@ -1276,7 +1276,28 @@ pub(crate) fn check_install_state_with_parsed_manifest_and_lazy_lockfile(
         },
         allow_mtime_fast_path,
         lazy_lock_content,
-    )
+    );
+    if install_state.up_to_date
+        && let Some(recorded) = state.as_deref()
+    {
+        let workspace_hint = if workspace_detected {
+            crate::resolution_mode_config::WorkspaceRootHint::Discover
+        } else {
+            crate::resolution_mode_config::WorkspaceRootHint::Known(None)
+        };
+        let recorded_mode = parse_recorded_resolution_mode(recorded);
+        let current_mode = crate::resolution_mode_config::resolve_resolution_mode_with_hint(
+            project_dir,
+            Some(package),
+            workspace_hint,
+            None,
+            Some(cfg),
+        );
+        if current_mode.ok() != Some(recorded_mode) {
+            install_state.up_to_date = false;
+        }
+    }
+    install_state
 }
 
 /// Same semantics as [`check_install_state_with_content`] while reusing a
@@ -1467,9 +1488,32 @@ pub(crate) fn check_install_state_with_linker_integrity_dependency_engine_and_se
     store_version: lpm_store::StoreVersion,
     security_analysis_policy: SecurityAnalysisPolicy,
 ) -> InstallState {
+    check_install_state_with_recorded_state(
+        project_dir,
+        pkg_content,
+        None,
+        linker_mode,
+        object_integrity_policy,
+        dependency_engine_key,
+        store_version,
+        security_analysis_policy,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_install_state_with_recorded_state(
+    project_dir: &Path,
+    pkg_content: &str,
+    recorded_state: Option<&str>,
+    linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: ObjectIntegrityPolicy,
+    dependency_engine_key: &str,
+    store_version: lpm_store::StoreVersion,
+    security_analysis_policy: SecurityAnalysisPolicy,
+) -> InstallState {
     check_install_state_with_paths(
         FreshnessPaths {
-            recorded_state: None,
+            recorded_state,
             project_dir,
             lockfile: None,
             lock_path_override: None,
@@ -2894,6 +2938,20 @@ pub(crate) fn parse_release_age_policy_line(content: &str) -> Option<&str> {
         found = Some(rest);
     }
     found
+}
+
+pub(crate) fn parse_recorded_resolution_mode(content: &str) -> lpm_resolver::ResolutionMode {
+    let Some(policy) = parse_release_age_policy_line(content) else {
+        return lpm_resolver::ResolutionMode::Highest;
+    };
+    for part in policy.split('|') {
+        if let Some(raw) = part.strip_prefix("mode:")
+            && let Ok(mode) = lpm_resolver::ResolutionMode::parse_str(raw)
+        {
+            return mode;
+        }
+    }
+    lpm_resolver::ResolutionMode::Highest
 }
 
 pub(crate) fn write_install_hash_with_integrity_platform_and_dependency_engine(

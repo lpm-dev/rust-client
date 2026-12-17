@@ -133,13 +133,17 @@ fn file_mtime_size_tag(path: &Path) -> String {
 
 fn scope_freshness_stamp(canonical_root: &Path) -> String {
     let nm_exists = u8::from(canonical_root.join("node_modules").is_dir());
+    let env_mode =
+        std::env::var(crate::resolution_mode_config::RESOLUTION_MODE_ENV).unwrap_or_default();
     format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}",
         file_mtime_size_tag(&canonical_root.join("package.json")),
         file_mtime_size_tag(&canonical_root.join(lpm_lockfile::LOCKFILE_NAME)),
         file_mtime_size_tag(&canonical_root.join("pnpm-workspace.yaml")),
+        file_mtime_size_tag(&canonical_root.join("lpm.toml")),
         file_mtime_size_tag(&canonical_root.join(".lpm").join("workspace-sync-noop.json")),
         nm_exists,
+        env_mode,
     )
 }
 

@@ -142,19 +142,38 @@ where
 {
     Box::pin(async move {
         let mut saw_candidate = false;
-        for version in super::version::versions_by_policy_preference(info, range, prefer_lowest) {
-            saw_candidate = true;
-            if !candidate_allowed(canonical, info, version, policy) {
-                continue;
+        let pick_lowest = prefer_lowest && range.dist_tag().is_none();
+        if pick_lowest {
+            for version in super::version::versions_by_lowest_preference(info, range) {
+                saw_candidate = true;
+                if !candidate_allowed(canonical, info, version, policy) {
+                    continue;
+                }
+                match required_dependency_tree_status(
+                    canonical, version, info, policy, provider, visited, cache,
+                )
+                .await
+                {
+                    TreeStatus::Compatible => return TreePick::Picked(version.clone()),
+                    TreeStatus::Incompatible => continue,
+                    TreeStatus::Unknown => return TreePick::Unknown,
+                }
             }
-            match required_dependency_tree_status(
-                canonical, version, info, policy, provider, visited, cache,
-            )
-            .await
-            {
-                TreeStatus::Compatible => return TreePick::Picked(version.clone()),
-                TreeStatus::Incompatible => continue,
-                TreeStatus::Unknown => return TreePick::Unknown,
+        } else {
+            for version in super::version::versions_by_npm_preference(info, range) {
+                saw_candidate = true;
+                if !candidate_allowed(canonical, info, version, policy) {
+                    continue;
+                }
+                match required_dependency_tree_status(
+                    canonical, version, info, policy, provider, visited, cache,
+                )
+                .await
+                {
+                    TreeStatus::Compatible => return TreePick::Picked(version.clone()),
+                    TreeStatus::Incompatible => continue,
+                    TreeStatus::Unknown => return TreePick::Unknown,
+                }
             }
         }
 

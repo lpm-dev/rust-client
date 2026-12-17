@@ -558,25 +558,23 @@ pub(super) async fn run_install_freshness_phase(
             completed: None,
         });
     }
+    let cached_state = lpm_common::read_text_file_capped(
+        &input.project_dir.join(".lpm/install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .ok();
+    let stored_key = cached_state
+        .as_deref()
+        .and_then(crate::install_state::parse_release_age_policy_line);
+    if (input.release_age_policy_key.is_some()
+        || stored_key.is_some_and(|key| key.contains("mode:")))
+        && stored_key != input.release_age_policy_key
     {
-        let cached_state = lpm_common::read_text_file_capped(
-            &input.project_dir.join(".lpm/install-hash"),
-            lpm_common::STATE_FILE_SIZE_CAP_BYTES,
-        )
-        .ok();
-        let stored_key = cached_state
-            .as_deref()
-            .and_then(crate::install_state::parse_release_age_policy_line);
-        if (input.release_age_policy_key.is_some()
-            || stored_key.is_some_and(|key| key.contains("mode:")))
-            && stored_key != input.release_age_policy_key
-        {
-            return Ok(InstallFreshnessResult {
-                setup_install_state_ms: 0,
-                cleanup_catalogs_in_pipeline,
-                completed: None,
-            });
-        }
+        return Ok(InstallFreshnessResult {
+            setup_install_state_ms: 0,
+            cleanup_catalogs_in_pipeline,
+            completed: None,
+        });
     }
     let pkg_content_for_state = lpm_common::read_text_file_capped(
         input.pkg_json_path,
@@ -592,16 +590,16 @@ pub(super) async fn run_install_freshness_phase(
         input.lockfile_path,
         input.dependency_engine_policy,
     );
-    let install_state =
-        crate::install_state::check_install_state_with_linker_integrity_dependency_engine_and_security_analysis(
-            input.project_dir,
-            &pkg_content_for_state,
-            input.linker_mode,
-            input.object_integrity_policy,
-            &dependency_engine_key,
-            input.store_version,
-            input.security_analysis_policy,
-        );
+    let install_state = crate::install_state::check_install_state_with_recorded_state(
+        input.project_dir,
+        &pkg_content_for_state,
+        cached_state.as_deref(),
+        input.linker_mode,
+        input.object_integrity_policy,
+        &dependency_engine_key,
+        input.store_version,
+        input.security_analysis_policy,
+    );
     // The install record's mtime is the cutoff for changes in node_modules.
     // Only the install holding the project lock may advance it, after the check.
     if install_state.up_to_date

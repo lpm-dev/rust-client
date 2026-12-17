@@ -834,6 +834,13 @@ impl WorkspaceLockfileCoordinator {
             return Ok(());
         };
         let lockfile = existing.as_lockfile();
+        let resolution_mode_base =
+            crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
+                workspace_root_dir,
+                Some(workspace_root),
+                resolution_mode_override,
+                global_config,
+            )?;
         for &(importer, package) in targets {
             if non_persisting.contains(importer) {
                 continue;
@@ -848,13 +855,8 @@ impl WorkspaceLockfileCoordinator {
             } else {
                 workspace_root_dir.join(importer)
             };
-            let resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
-                &target_dir,
-                Some(package),
-                Some(workspace_root_dir),
-                resolution_mode_override,
-                global_config,
-            )?;
+            let resolution_mode =
+                resolution_mode_base.resolve_for_member(&target_dir, Some(package))?;
             super::validation::validate_frozen_importer_manifest_preflight(
                 importer,
                 package,

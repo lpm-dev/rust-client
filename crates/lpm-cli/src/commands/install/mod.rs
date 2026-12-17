@@ -2451,10 +2451,6 @@ async fn run_with_options_under_store_lock(
     .with_package_extensions(Arc::clone(&package_extensions))
     .with_resolution_mode(resolution_mode);
 
-    if requested_add_count.is_none() {
-        warn_lowest_direct_unbounded_ranges(&manifest_deps, resolution_mode, json_output);
-    }
-
     if offline {
         return run_offline_install_phase(OfflineInstallInput {
             client,
@@ -2514,6 +2510,7 @@ async fn run_with_options_under_store_lock(
             dependency_engine_policy: dependency_engine_policy.as_ref(),
             emit_install_report,
             current_importer_snapshot: &current_importer_snapshot,
+            release_age_policy_key: release_age_policy_key.as_deref(),
             firewall_bypass_report: expectations.firewall_bypass_report.as_deref(),
         })
         .await
@@ -2648,7 +2645,8 @@ async fn run_with_options_under_store_lock(
 
     let experimental_resolver_requested = experimental_resolver::enabled()
         && policy_project_dir == project_dir
-        && expectations.locked_integrities.is_none();
+        && expectations.locked_integrities.is_none()
+        && resolution_mode == lpm_resolver::ResolutionMode::Highest;
     let experimental_resolver_script_policy_is_default = if experimental_resolver_requested {
         let script_policy_cfg =
             crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(project_dir)?;
@@ -2930,6 +2928,13 @@ async fn run_with_options_under_store_lock(
         linker_mode,
         deferred_engine_check,
     } = online_resolution?;
+    if !used_lockfile && requested_add_count.is_none() {
+        warn_lowest_direct_unbounded_ranges(
+            &direct_dependency_snapshot,
+            resolution_mode,
+            json_output,
+        );
+    }
     if let Some(fingerprint) = workspace_root_peer_providers_fingerprint {
         current_importer_snapshot.workspace_root_peer_providers_fingerprint = Some(fingerprint);
     }
@@ -3994,23 +3999,56 @@ where
     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
 }
 
+fn is_unbounded_lowest_direct_range(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    let range_text = match lpm_resolver::ranges::parse_npm_alias(trimmed) {
+        Some(alias) => alias.range,
+        None => trimmed.to_string(),
+    };
+    let range_trimmed = range_text.trim();
+    if range_trimmed.is_empty() {
+        return true;
+    }
+    if range_trimmed.starts_with("workspace:")
+        || range_trimmed.starts_with("file:")
+        || range_trimmed.starts_with("link:")
+        || range_trimmed.starts_with("http://")
+        || range_trimmed.starts_with("https://")
+        || range_trimmed.starts_with("git+")
+        || range_trimmed.starts_with("github:")
+    {
+        return false;
+    }
+    range_trimmed.split("||").any(|branch| {
+        let branch = branch.trim();
+        if branch.is_empty() {
+            return true;
+        }
+        let all_wild = branch
+            .split('.')
+            .all(|part| part == "*" || part.eq_ignore_ascii_case("x"));
+        if all_wild {
+            return true;
+        }
+        let has_lower_open = branch.contains('>');
+        let has_upper_bound = branch.contains('<');
+        has_lower_open && !has_upper_bound
+    })
+}
+
 fn warn_lowest_direct_unbounded_ranges(
-    manifest_deps: &HashMap<String, String>,
+    direct_deps: &HashMap<String, String>,
     resolution_mode: lpm_resolver::ResolutionMode,
     json_output: bool,
 ) {
     if resolution_mode != lpm_resolver::ResolutionMode::LowestDirect || json_output {
         return;
     }
-    let mut unbounded: Vec<(&str, &str)> = manifest_deps
+    let mut unbounded: Vec<(&str, &str)> = direct_deps
         .iter()
         .filter_map(|(name, spec)| {
             let trimmed = spec.trim();
-            let is_unbounded = trimmed.is_empty()
-                || trimmed == "*"
-                || trimmed.eq_ignore_ascii_case("x")
-                || trimmed.starts_with(">=");
-            is_unbounded.then_some((name.as_str(), trimmed))
+            is_unbounded_lowest_direct_range(trimmed).then_some((name.as_str(), trimmed))
         })
         .collect();
     if unbounded.is_empty() {

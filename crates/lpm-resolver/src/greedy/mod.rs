@@ -316,8 +316,8 @@ mod prelude {
         parse_owned_full_metadata_to_cache_info, parse_owned_metadata_to_cache_info,
         parse_owned_partial_metadata_to_cache_info, parse_partial_metadata_to_cache_info,
         release_age_status_for_version, release_age_status_for_version_unprofiled,
-        select_override_target, trust_downgrade_violation, trust_downgrade_violation_unprofiled,
-        version_allowed_by_policy,
+        select_override_target, select_override_target_for_edge, trust_downgrade_violation,
+        trust_downgrade_violation_unprofiled, version_allowed_by_policy,
     };
     pub(super) use crate::ranges::NpmRange;
     pub(super) use crate::resolve::{

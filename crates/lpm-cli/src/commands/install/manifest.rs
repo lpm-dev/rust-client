@@ -944,10 +944,12 @@ pub(super) async fn resolve_catalog_policy_candidate_version(
     workspace: Option<&lpm_workspace::Workspace>,
     package: &str,
     requested_spec: &str,
+    resolution_mode: lpm_resolver::ResolutionMode,
 ) -> Result<lpm_semver::Version, LpmError> {
     if let Some(version) = matching_workspace_version(workspace, package, requested_spec) {
         return Ok(version);
     }
+    let prefer_lowest = resolution_mode == lpm_resolver::ResolutionMode::LowestDirect;
     let metadata = if lpm_common::package_name::is_lpm_package(package) {
         let pkg_name = lpm_common::PackageName::parse(package)?;
         client.get_package_metadata(&pkg_name).await?
@@ -955,25 +957,26 @@ pub(super) async fn resolve_catalog_policy_candidate_version(
         let route = route_table.route_for_package(package);
         client.get_npm_metadata_routed(package, route).await?
     };
-    let resolved = match metadata.resolve_version_spec(requested_spec) {
-        Ok(version) => version,
-        Err(_) if client.prefer_offline() => {
-            let refreshed = if lpm_common::package_name::is_lpm_package(package) {
-                let pkg_name = lpm_common::PackageName::parse(package)?;
-                client
-                    .revalidate_package_metadata_with_timings(&pkg_name)
-                    .await?
-                    .metadata
-            } else {
-                let route = route_table.route_for_package(package);
-                client
-                    .revalidate_npm_metadata_routed(package, route)
-                    .await?
-            };
-            refreshed.resolve_version_spec(requested_spec)?
-        }
-        Err(error) => return Err(error),
-    };
+    let resolved =
+        match metadata.resolve_version_spec_with_preference(requested_spec, prefer_lowest) {
+            Ok(version) => version,
+            Err(_) if client.prefer_offline() => {
+                let refreshed = if lpm_common::package_name::is_lpm_package(package) {
+                    let pkg_name = lpm_common::PackageName::parse(package)?;
+                    client
+                        .revalidate_package_metadata_with_timings(&pkg_name)
+                        .await?
+                        .metadata
+                } else {
+                    let route = route_table.route_for_package(package);
+                    client
+                        .revalidate_npm_metadata_routed(package, route)
+                        .await?
+                };
+                refreshed.resolve_version_spec_with_preference(requested_spec, prefer_lowest)?
+            }
+            Err(error) => return Err(error),
+        };
 
     lpm_semver::Version::parse(&resolved).map_err(|e| {
         LpmError::Registry(format!(
@@ -987,6 +990,7 @@ pub(super) async fn preflight_catalog_policy_rejection(
     route_table: &RouteTable,
     staged: &StagedManifest,
     catalog_policy: &CatalogSavePolicy,
+    resolution_mode: lpm_resolver::ResolutionMode,
 ) -> Result<(), LpmError> {
     let mut candidate_cache = HashMap::new();
     preflight_catalog_policy_rejection_cached(
@@ -995,6 +999,7 @@ pub(super) async fn preflight_catalog_policy_rejection(
         staged,
         catalog_policy,
         None,
+        resolution_mode,
         &mut candidate_cache,
     )
     .await
@@ -1006,7 +1011,11 @@ async fn preflight_catalog_policy_rejection_cached(
     staged: &StagedManifest,
     catalog_policy: &CatalogSavePolicy,
     preloaded_workspace: Option<&lpm_workspace::Workspace>,
-    candidate_cache: &mut HashMap<(String, String), lpm_semver::Version>,
+    resolution_mode: lpm_resolver::ResolutionMode,
+    candidate_cache: &mut HashMap<
+        (String, String, lpm_resolver::ResolutionMode),
+        lpm_semver::Version,
+    >,
 ) -> Result<(), LpmError> {
     let forced_catalog = catalog_policy.forced_catalog.as_deref();
     let strict_mode = matches!(catalog_policy.mode, lpm_workspace::CatalogMode::Strict);
@@ -1051,7 +1060,7 @@ async fn preflight_catalog_policy_rejection_cached(
 
         if let Some(catalog_name) = forced_catalog {
             let catalog_range = catalog_policy.catalog_entry(catalog_name, &entry.name)?;
-            let cache_key = (entry.name.clone(), effective_spec.clone());
+            let cache_key = (entry.name.clone(), effective_spec.clone(), resolution_mode);
             let resolved = if let Some(cached) = candidate_cache.get(&cache_key) {
                 cached.clone()
             } else {
@@ -1061,6 +1070,7 @@ async fn preflight_catalog_policy_rejection_cached(
                     workspace,
                     &entry.name,
                     &effective_spec,
+                    resolution_mode,
                 )
                 .await?;
                 candidate_cache.insert(cache_key, version.clone());
@@ -1086,7 +1096,7 @@ async fn preflight_catalog_policy_rejection_cached(
             )));
         };
 
-        let cache_key = (entry.name.clone(), effective_spec.clone());
+        let cache_key = (entry.name.clone(), effective_spec.clone(), resolution_mode);
         let resolved = if let Some(cached) = candidate_cache.get(&cache_key) {
             cached.clone()
         } else {
@@ -1096,6 +1106,7 @@ async fn preflight_catalog_policy_rejection_cached(
                 workspace,
                 &entry.name,
                 &effective_spec,
+                resolution_mode,
             )
             .await?;
             candidate_cache.insert(cache_key, version.clone());
@@ -1774,8 +1785,14 @@ pub async fn run_add_packages(
             )?;
             let route_table = load_install_route_table(project_dir, client)?;
             pin_staged_dist_tags_for_resolution(client, &route_table, &staged).await?;
-            preflight_catalog_policy_rejection(client, &route_table, &staged, &catalog_policy)
-                .await?;
+            preflight_catalog_policy_rejection(
+                client,
+                &route_table,
+                &staged,
+                &catalog_policy,
+                effective_resolution_mode,
+            )
+            .await?;
             maybe_test_panic("after-stage");
 
             // 3. Run the full install pipeline, capturing the direct-dep version
@@ -2384,8 +2401,10 @@ pub async fn run_install_filtered_add(
             let mut staged_manifests: Vec<StagedManifest> =
                 Vec::with_capacity(targets.member_manifests.len());
             let mut dist_tag_cache: HashMap<(String, String), String> = HashMap::new();
-            let mut catalog_candidate_cache: HashMap<(String, String), lpm_semver::Version> =
-                HashMap::new();
+            let mut catalog_candidate_cache: HashMap<
+                (String, String, lpm_resolver::ResolutionMode),
+                lpm_semver::Version,
+            > = HashMap::new();
             let needs_catalog_preflight = catalog_policy.forced_catalog.is_some()
                 || matches!(catalog_policy.mode, lpm_workspace::CatalogMode::Strict);
             let preflight_workspace = if needs_catalog_preflight {
@@ -2394,17 +2413,20 @@ pub async fn run_install_filtered_add(
             } else {
                 None
             };
+            let resolution_mode_base =
+                crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
+                    &workspace_root_for_config,
+                    preflight_workspace
+                        .as_deref()
+                        .map(|ws| &ws.root_package),
+                    install_options.resolution_mode_override,
+                    None,
+                )?;
             let mut last_err: Option<LpmError> = None;
             for manifest_path in &targets.member_manifests {
                 let member_dir = manifest_path.parent().unwrap_or(&workspace_root_for_config);
                 let effective_resolution_mode =
-                    match crate::resolution_mode_config::resolve_resolution_mode(
-                        member_dir,
-                        None,
-                        Some(&workspace_root_for_config),
-                        install_options.resolution_mode_override,
-                        None,
-                    ) {
+                    match resolution_mode_base.resolve_for_member(member_dir, None) {
                         Ok(mode) => mode,
                         Err(e) => {
                             last_err = Some(e);
@@ -2450,6 +2472,7 @@ pub async fn run_install_filtered_add(
                     &staged,
                     &catalog_policy,
                     preflight_workspace.as_deref(),
+                    effective_resolution_mode,
                     &mut catalog_candidate_cache,
                 )
                 .await

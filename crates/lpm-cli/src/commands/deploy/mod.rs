@@ -246,6 +246,9 @@ pub async fn run(
     let firewall_bypass_report =
         std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default());
 
+    let source_resolution_mode =
+        crate::resolution_mode_config::resolve_resolution_mode(cwd, None, None, None, None)?;
+
     let completion = crate::commands::install::run_with_options_with_lpm_root(
         client,
         &plan.output_dir,
@@ -307,7 +310,7 @@ pub async fn run(
             firewall_bypass_report: Some(std::sync::Arc::clone(&firewall_bypass_report)),
             manifest_finalizer: None,
             skip_root_lifecycle: false,
-            resolution_mode_override: None,
+            resolution_mode_override: Some(source_resolution_mode),
         }),
         lpm_common::LpmRoot::from_dir(plan.output_dir.join(".lpm")),
     )

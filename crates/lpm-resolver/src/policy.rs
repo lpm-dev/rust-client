@@ -40,16 +40,20 @@ impl ResolutionMode {
     }
 
     pub fn parse_str(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "highest" => Ok(Self::Highest),
-            "lowest-direct" => Ok(Self::LowestDirect),
-            "time-based" => Err(
-                "`resolution-mode = \"time-based\"` is not yet supported; use `highest` or `lowest-direct` (or `--before <ISO-8601>` for time-bounded resolution)"
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("highest") {
+            Ok(Self::Highest)
+        } else if trimmed.eq_ignore_ascii_case("lowest-direct") {
+            Ok(Self::LowestDirect)
+        } else if trimmed.eq_ignore_ascii_case("time-based") {
+            Err(
+                "`resolution-mode = \"time-based\"` is not yet supported; use `highest` or `lowest-direct`"
                     .to_string(),
-            ),
-            other => Err(format!(
-                "invalid resolution-mode `{other}`: expected `highest` or `lowest-direct`"
-            )),
+            )
+        } else {
+            Err(format!(
+                "invalid resolution-mode `{trimmed}`: expected `highest` or `lowest-direct`"
+            ))
         }
     }
 }

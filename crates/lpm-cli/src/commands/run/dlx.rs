@@ -325,7 +325,7 @@ async fn install_dlx_target(
             firewall_bypass_report: firewall_bypass_report.clone(),
             manifest_finalizer: None,
             skip_root_lifecycle: false,
-            resolution_mode_override: None,
+            resolution_mode_override: Some(lpm_resolver::ResolutionMode::Highest),
         }),
         lpm_common::LpmRoot::from_env()?,
     )

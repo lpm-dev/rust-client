@@ -1322,6 +1322,7 @@ impl MetadataFetchScheduler {
         dispatch: &MetadataFetchDispatch<'_>,
         canonical: &CanonicalKey,
         range: &NpmRange,
+        is_direct: bool,
         include_speculation: bool,
         overrides: &OverrideSet,
     ) {
@@ -1338,10 +1339,10 @@ impl MetadataFetchScheduler {
                 views: std::sync::Mutex::default(),
             }));
         }
-        self.spawn_stale_seed(canonical.clone(), range.clone());
+        self.spawn_stale_seed(canonical.clone(), range.clone(), is_direct);
     }
 
-    fn spawn_stale_seed(&mut self, canonical: CanonicalKey, range: NpmRange) {
+    fn spawn_stale_seed(&mut self, canonical: CanonicalKey, range: NpmRange, is_direct: bool) {
         let Some(context) = self.stale_seed_context.as_ref().map(Arc::clone) else {
             return;
         };
@@ -1382,8 +1383,9 @@ impl MetadataFetchScheduler {
                     view
                 }
             };
-            let dependencies = view
-                .map(|view| stale_seed_dependencies(&view, &canonical, &range, &context.policy));
+            let dependencies = view.map(|view| {
+                stale_seed_dependencies(&view, &canonical, &range, &context.policy, is_direct)
+            });
             StaleSeed {
                 canonical,
                 range,
@@ -1427,7 +1429,7 @@ impl MetadataFetchScheduler {
             self.stale_prefetch_pending.push_back((canonical, range));
         }
         for (dependency, dependency_range) in dependencies {
-            self.spawn_stale_seed(dependency, dependency_range);
+            self.spawn_stale_seed(dependency, dependency_range, false);
         }
     }
 
@@ -3739,8 +3741,7 @@ pub(super) async fn resolve_fused_pass(
     crate::profile::reset_all();
     lpm_registry::timing::reset();
     let trace_metadata_fetches = lpm_registry::timing::metadata_fetch_detail_enabled();
-    let range_aware_worker_batch = worker_range_aware_batch_enabled()
-        && policy.resolution_mode() != crate::policy::ResolutionMode::LowestDirect;
+    let range_aware_worker_batch = worker_range_aware_batch_enabled();
 
     let mut state = ResolveState::new_with_root_dependencies_and_policy(
         root_dependencies,
@@ -3909,7 +3910,16 @@ pub(super) async fn resolve_fused_pass(
     let mut worker_root_package_specs = if range_aware_worker_batch {
         worker_package_specs_from_root_deps(&state.root_deps, &route_table)
             .into_iter()
-            .filter(|(name, _)| !shared_cache.contains_key(&CanonicalKey::from_dep_name(name)))
+            .filter(|(name, range)| {
+                !shared_cache.contains_key(&CanonicalKey::from_dep_name(name))
+                    && (policy.resolution_mode() != crate::policy::ResolutionMode::LowestDirect
+                        || state.promoted_non_direct_names.contains(name)
+                        || state.undeclared_root_names.contains(name)
+                        || state.promoted_source_parents.contains_key(name)
+                        || NpmRange::parse_registry_spec(range).is_ok_and(|parsed| {
+                            parsed.exact_version().is_some() || parsed.dist_tag().is_some()
+                        }))
+            })
             .collect()
     } else {
         Vec::new()
@@ -4078,9 +4088,7 @@ pub(super) async fn resolve_fused_pass(
                     && state
                         .overrides
                         .may_match_package(&edge.canonical.to_string());
-                let prefer_lowest_edge = policy.resolution_mode()
-                    == crate::policy::ResolutionMode::LowestDirect
-                    && super::edge::is_direct_manifest_edge(&edge, &state)
+                let prefer_lowest_edge = super::edge::edge_prefers_lowest(&edge, &state)
                     && edge.range.dist_tag().is_none();
                 let override_needs_history = !info_arc.versions_complete && overrides_match;
                 let prefer_lowest_needs_history = !info_arc.versions_complete
@@ -4132,6 +4140,7 @@ pub(super) async fn resolve_fused_pass(
                     let worker_name = match &canonical {
                         CanonicalKey::Npm { name }
                             if range_aware_worker_batch
+                                && !prefer_lowest_needs_history
                                 && !worker_batch_disabled.load(Ordering::Relaxed)
                                 && matches!(
                                     route_table.route_for_package(name),
@@ -4288,20 +4297,28 @@ pub(super) async fn resolve_fused_pass(
                     }
                 };
                 let info_arc = extension_overlay.apply(&edge.canonical, info_arc);
-                let tree_policy_started = trace_metadata_fetches.then(Instant::now);
-                let is_direct = super::edge::is_direct_manifest_edge(&edge, &state);
-                let preferred = preferred_tree_compatible_version_for_edge(
-                    &edge,
-                    &info_arc,
-                    &policy,
-                    &tree_provider,
-                    &mut tree_status_cache,
-                    is_direct,
-                )
-                .await;
-                if let Some(started) = tree_policy_started {
-                    tree_policy_ns = tree_policy_ns.saturating_add(duration_ns(started.elapsed()));
-                }
+                let preferred = if policy.release_age_checks_all_packages()
+                    || policy.requires_trust_history()
+                {
+                    let tree_policy_started = trace_metadata_fetches.then(Instant::now);
+                    let prefer_lowest = super::edge::edge_prefers_lowest(&edge, &state);
+                    let preferred = preferred_tree_compatible_version_for_edge(
+                        &edge,
+                        &info_arc,
+                        &policy,
+                        &tree_provider,
+                        &mut tree_status_cache,
+                        prefer_lowest,
+                    )
+                    .await;
+                    if let Some(started) = tree_policy_started {
+                        tree_policy_ns =
+                            tree_policy_ns.saturating_add(duration_ns(started.elapsed()));
+                    }
+                    preferred
+                } else {
+                    None
+                };
                 process_edge_with_preferred(&edge, &info_arc, preferred, &mut state)?;
                 state.flush_selected_packages().await;
                 pending_root_constraints.complete_root_edge(&edge, &mut state.task_queue);
@@ -4337,10 +4354,8 @@ pub(super) async fn resolve_fused_pass(
                     counted_metadata_edge_misses.insert(request.clone());
                 }
             }
-            let prefer_lowest_edge = policy.resolution_mode()
-                == crate::policy::ResolutionMode::LowestDirect
-                && super::edge::is_direct_manifest_edge(&edge, &state)
-                && edge.range.dist_tag().is_none();
+            let prefer_lowest_edge =
+                super::edge::edge_prefers_lowest(&edge, &state) && edge.range.dist_tag().is_none();
             let preferred_range = (exact_version.is_none()
                 && !overrides_match
                 && !prefer_lowest_edge
@@ -4348,12 +4363,16 @@ pub(super) async fn resolve_fused_pass(
                 && edge.range.dist_tag().is_none_or(|tag| tag == "latest"))
             .then(|| edge.range.clone());
             let seed_range = new_fetch.then(|| edge.range.clone());
+            let seed_is_direct = prefer_lowest_edge;
             parked.entry(request).or_default().push(edge);
             if new_fetch {
                 let include_speculation = spec_tx.is_some();
                 let worker_name = match &canonical {
                     CanonicalKey::Npm { name }
-                        if !worker_batch_disabled.load(Ordering::Relaxed)
+                        if !(range_aware_worker_batch
+                            && prefer_lowest_edge
+                            && exact_version.is_none())
+                            && !worker_batch_disabled.load(Ordering::Relaxed)
                             && matches!(
                                 route_table.route_for_package(name),
                                 UpstreamRoute::LpmWorker
@@ -4376,6 +4395,7 @@ pub(super) async fn resolve_fused_pass(
                             &metadata_dispatch,
                             &canonical,
                             seed_range,
+                            seed_is_direct,
                             include_speculation,
                             &state.overrides,
                         );

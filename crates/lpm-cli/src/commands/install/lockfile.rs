@@ -1950,6 +1950,7 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) dependency_engine_policy: &'a crate::engine_check::DependencyEnginePolicy,
     pub(super) emit_install_report: bool,
     pub(super) current_importer_snapshot: &'a lpm_lockfile::ImporterSnapshot,
+    pub(super) release_age_policy_key: Option<&'a str>,
     pub(super) firewall_bypass_report: Option<&'a super::FirewallBypassReport>,
 }
 
@@ -2011,6 +2012,7 @@ pub(super) async fn run_offline_install_phase(
         dependency_engine_policy,
         emit_install_report,
         current_importer_snapshot,
+        release_age_policy_key,
         firewall_bypass_report,
     } = input;
 
@@ -2193,6 +2195,21 @@ pub(super) async fn run_offline_install_phase(
             )));
         }
         if locked_importer != current_importer_snapshot {
+            if locked_importer.resolution_mode != current_importer_snapshot.resolution_mode {
+                return Err(LpmError::Lockfile(format!(
+                    "{}: effective resolution-mode (`{}`) differs from this importer's lockfile (`{}`). Run `lpm install` online to reconcile{}.",
+                    offline_subject(),
+                    current_importer_snapshot
+                        .resolution_mode
+                        .as_deref()
+                        .unwrap_or("highest"),
+                    locked_importer
+                        .resolution_mode
+                        .as_deref()
+                        .unwrap_or("highest"),
+                    then_retry_offline(),
+                )));
+            }
             return Err(LpmError::Lockfile(format!(
                 "{}: package.json differs from this importer's lockfile. Run `lpm install` online to reconcile the manifest{}.",
                 offline_subject(),
@@ -2456,12 +2473,14 @@ pub(super) async fn run_offline_install_phase(
                     .record_again(project_dir, dependency_engine_policy)
                     .map_err(LpmError::Io)?;
             } else {
-                write_post_install_hash(
+                write_post_install_hash_with_proof(
                     project_dir,
                     linker_mode,
                     object_integrity_policy,
                     security_analysis_policy,
                     dependency_engine_policy,
+                    release_age_policy_key,
+                    None,
                 );
             }
             crate::verify_deps::remove_omit_install_state(project_dir);

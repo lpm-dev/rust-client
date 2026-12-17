@@ -1871,12 +1871,6 @@ fn merge_pnpm_workspace_config(
             lpm.verify_deps_before_run = Some(verify_deps_before_run.clone());
         }
     }
-    if let Some(resolution_mode) = &config.resolution_mode {
-        let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
-        if lpm.resolution_mode.is_none() {
-            lpm.resolution_mode = Some(resolution_mode.clone());
-        }
-    }
 
     for (selector, target) in &config.overrides {
         if root_package.overrides.contains_key(selector) {

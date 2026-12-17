@@ -92,15 +92,23 @@ fn read_resolution_mode_from_toml(path: &Path) -> Result<Option<ResolutionMode>,
     read_resolution_mode_from_table(&table, path)
 }
 
-fn read_resolution_mode_from_global(
+pub(crate) fn read_resolution_mode_from_global(
     global: Option<&GlobalConfig>,
 ) -> Result<Option<ResolutionMode>, LpmError> {
-    let global_path = LpmRoot::from_env()?.root().join("config.toml");
     if let Some(cfg) = global {
-        return read_resolution_mode_from_table(cfg.table(), &global_path);
+        let Some(value) = cfg.table().get(RESOLUTION_MODE_KEY) else {
+            return Ok(None);
+        };
+        let global_path = LpmRoot::from_env()?.root().join("config.toml");
+        return parse_resolution_mode_toml_value(value, &global_path.display().to_string())
+            .map(Some);
     }
     let cfg = GlobalConfig::load_checked()?;
-    read_resolution_mode_from_table(cfg.table(), &global_path)
+    let Some(value) = cfg.table().get(RESOLUTION_MODE_KEY) else {
+        return Ok(None);
+    };
+    let global_path = LpmRoot::from_env()?.root().join("config.toml");
+    parse_resolution_mode_toml_value(value, &global_path.display().to_string()).map(Some)
 }
 
 fn read_package_json_resolution_mode(
@@ -108,17 +116,181 @@ fn read_package_json_resolution_mode(
     source_label: &str,
 ) -> Result<Option<ResolutionMode>, LpmError> {
     let manifest_path = dir.join("package.json");
-    if !manifest_path.exists() {
-        return Ok(None);
-    }
-    let pkg = lpm_workspace::read_package_json(&manifest_path).map_err(|e| {
-        LpmError::Config(format!("failed to read {}: {e}", manifest_path.display()))
-    })?;
+    let raw = match lpm_common::read_text_file_capped(
+        &manifest_path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok(raw) => raw,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
+        Err(error) => {
+            return Err(LpmError::Config(format!(
+                "failed to read {}: {error}",
+                manifest_path.display()
+            )));
+        }
+    };
+    let pkg: PackageJson =
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(&raw)).map_err(|error| {
+            LpmError::Config(format!(
+                "failed to parse {}: {error}",
+                manifest_path.display()
+            ))
+        })?;
+    read_package_resolution_mode(&pkg, source_label)
+}
+
+fn read_package_resolution_mode(
+    pkg: &PackageJson,
+    source_label: &str,
+) -> Result<Option<ResolutionMode>, LpmError> {
     pkg.lpm
         .as_ref()
         .and_then(|lpm| lpm.resolution_mode.as_ref())
         .map(|value| parse_resolution_mode_json_value(value, source_label))
         .transpose()
+}
+
+fn read_pnpm_yaml_resolution_mode(dir: &Path) -> Result<Option<ResolutionMode>, LpmError> {
+    let Some(value) = lpm_workspace::read_pnpm_workspace_resolution_mode(dir)
+        .map_err(|e| LpmError::Config(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    parse_resolution_mode_json_value(
+        &value,
+        &format!(
+            "{} > {RESOLUTION_MODE_JSON_KEY}",
+            dir.join("pnpm-workspace.yaml").display()
+        ),
+    )
+    .map(Some)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WorkspaceRootHint<'a> {
+    /// Discover the owning workspace root (propagating malformed workspace YAML errors).
+    Discover,
+    /// Caller already determined whether an owning workspace root exists (`None` = standalone).
+    Known(Option<&'a Path>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResolutionModeSource {
+    Cli,
+    Env,
+    ProjectPackageJson,
+    WorkspacePackageJson,
+    ProjectPnpmWorkspaceYaml,
+    WorkspacePnpmWorkspaceYaml,
+    ProjectLpmToml,
+    WorkspaceLpmToml,
+    GlobalConfig,
+    Default,
+}
+
+/// Preloaded workspace-root resolution-mode tiers so monorepo loops avoid
+/// re-reading and re-parsing root `package.json`, `pnpm-workspace.yaml`,
+/// `lpm.toml`, and `~/.lpm/config.toml` per member.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkspaceResolutionModeBase {
+    workspace_root: std::path::PathBuf,
+    cli_override: Option<ResolutionMode>,
+    env_override: Option<ResolutionMode>,
+    ws_package_json: Option<ResolutionMode>,
+    ws_pnpm_yaml: Option<ResolutionMode>,
+    ws_lpm_toml: Option<ResolutionMode>,
+    global: Option<ResolutionMode>,
+}
+
+impl WorkspaceResolutionModeBase {
+    pub(crate) fn load(
+        workspace_root: &Path,
+        root_package: Option<&PackageJson>,
+        cli_override: Option<ResolutionMode>,
+        global: Option<&GlobalConfig>,
+    ) -> Result<Self, LpmError> {
+        let env_override = read_resolution_mode_env()?;
+        let ws_pkg_label = format!(
+            "{} > lpm.{RESOLUTION_MODE_JSON_KEY}",
+            workspace_root.join("package.json").display()
+        );
+        let ws_package_json = match root_package {
+            Some(pkg) => read_package_resolution_mode(pkg, &ws_pkg_label)?,
+            None => read_package_json_resolution_mode(workspace_root, &ws_pkg_label)?,
+        };
+        let ws_pnpm_yaml = read_pnpm_yaml_resolution_mode(workspace_root)?;
+        let ws_lpm_toml = read_resolution_mode_from_toml(&workspace_root.join("lpm.toml"))?;
+        let global_mode = read_resolution_mode_from_global(global)?;
+        Ok(Self {
+            workspace_root: workspace_root.to_path_buf(),
+            cli_override,
+            env_override,
+            ws_package_json,
+            ws_pnpm_yaml,
+            ws_lpm_toml,
+            global: global_mode,
+        })
+    }
+
+    pub(crate) fn root_resolution_mode(&self) -> ResolutionMode {
+        self.cli_override
+            .or(self.env_override)
+            .or(self.ws_package_json)
+            .or(self.ws_pnpm_yaml)
+            .or(self.ws_lpm_toml)
+            .or(self.global)
+            .unwrap_or(ResolutionMode::Highest)
+    }
+
+    pub(crate) fn resolve_for_member(
+        &self,
+        member_dir: &Path,
+        member_package: Option<&PackageJson>,
+    ) -> Result<ResolutionMode, LpmError> {
+        if let Some(mode) = self.cli_override {
+            return Ok(mode);
+        }
+        if let Some(mode) = self.env_override {
+            return Ok(mode);
+        }
+        let is_root = lpm_workspace::is_same_directory(member_dir, &self.workspace_root);
+        if is_root {
+            if let Some(mode) = self.ws_package_json {
+                return Ok(mode);
+            }
+            if let Some(mode) = self.ws_pnpm_yaml {
+                return Ok(mode);
+            }
+            if let Some(mode) = self.ws_lpm_toml {
+                return Ok(mode);
+            }
+            return Ok(self.global.unwrap_or(ResolutionMode::Highest));
+        }
+        let pkg_label = format!("package.json > lpm.{RESOLUTION_MODE_JSON_KEY}");
+        if let Some(pkg) = member_package {
+            if let Some(mode) = read_package_resolution_mode(pkg, &pkg_label)? {
+                return Ok(mode);
+            }
+        } else if let Some(mode) = read_package_json_resolution_mode(member_dir, &pkg_label)? {
+            return Ok(mode);
+        }
+        if let Some(mode) = self.ws_package_json {
+            return Ok(mode);
+        }
+        if let Some(mode) = read_pnpm_yaml_resolution_mode(member_dir)? {
+            return Ok(mode);
+        }
+        if let Some(mode) = self.ws_pnpm_yaml {
+            return Ok(mode);
+        }
+        if let Some(mode) = read_resolution_mode_from_toml(&member_dir.join("lpm.toml"))? {
+            return Ok(mode);
+        }
+        if let Some(mode) = self.ws_lpm_toml {
+            return Ok(mode);
+        }
+        Ok(self.global.unwrap_or(ResolutionMode::Highest))
+    }
 }
 
 /// Resolve the effective `resolution-mode` using the precedence chain:
@@ -138,40 +310,66 @@ pub(crate) fn resolve_resolution_mode(
     cli_override: Option<ResolutionMode>,
     global: Option<&GlobalConfig>,
 ) -> Result<ResolutionMode, LpmError> {
+    let hint = match workspace_root {
+        Some(root) => WorkspaceRootHint::Known(Some(root)),
+        None => WorkspaceRootHint::Discover,
+    };
+    resolve_resolution_mode_with_hint(project_dir, project_package, hint, cli_override, global)
+}
+
+pub(crate) fn resolve_resolution_mode_with_hint(
+    project_dir: &Path,
+    project_package: Option<&PackageJson>,
+    workspace_hint: WorkspaceRootHint<'_>,
+    cli_override: Option<ResolutionMode>,
+    global: Option<&GlobalConfig>,
+) -> Result<ResolutionMode, LpmError> {
+    resolve_resolution_mode_with_source(
+        project_dir,
+        project_package,
+        workspace_hint,
+        cli_override,
+        global,
+    )
+    .map(|(mode, _)| mode)
+}
+
+pub(crate) fn resolve_resolution_mode_with_source(
+    project_dir: &Path,
+    project_package: Option<&PackageJson>,
+    workspace_hint: WorkspaceRootHint<'_>,
+    cli_override: Option<ResolutionMode>,
+    global: Option<&GlobalConfig>,
+) -> Result<(ResolutionMode, ResolutionModeSource), LpmError> {
     if let Some(mode) = cli_override {
-        return Ok(mode);
+        return Ok((mode, ResolutionModeSource::Cli));
     }
     if let Some(mode) = read_resolution_mode_env()? {
-        return Ok(mode);
+        return Ok((mode, ResolutionModeSource::Env));
     }
 
+    let pkg_label = format!("package.json > lpm.{RESOLUTION_MODE_JSON_KEY}");
     if let Some(pkg) = project_package {
-        if let Some(value) = pkg
-            .lpm
-            .as_ref()
-            .and_then(|lpm| lpm.resolution_mode.as_ref())
-        {
-            return parse_resolution_mode_json_value(
-                value,
-                &format!("package.json > lpm.{RESOLUTION_MODE_JSON_KEY}"),
-            );
+        if let Some(mode) = read_package_resolution_mode(pkg, &pkg_label)? {
+            return Ok((mode, ResolutionModeSource::ProjectPackageJson));
         }
-    } else if let Some(mode) = read_package_json_resolution_mode(
-        project_dir,
-        &format!("package.json > lpm.{RESOLUTION_MODE_JSON_KEY}"),
-    )? {
-        return Ok(mode);
+    } else if let Some(mode) = read_package_json_resolution_mode(project_dir, &pkg_label)? {
+        return Ok((mode, ResolutionModeSource::ProjectPackageJson));
     }
 
-    let discovered_ws_root = match workspace_root {
-        Some(root) => Some(root.to_path_buf()),
-        None => crate::workspace_discovery_cache::find_workspace_root(project_dir)
-            .ok()
-            .flatten(),
+    let discovered_ws_root = match workspace_hint {
+        WorkspaceRootHint::Known(root) => root.map(Path::to_path_buf),
+        WorkspaceRootHint::Discover => {
+            crate::workspace_discovery_cache::find_workspace_root(project_dir).map_err(|error| {
+                LpmError::Workspace(format!("workspace discovery failed: {error}"))
+            })?
+        }
     };
+    let distinct_ws_root = discovered_ws_root
+        .as_deref()
+        .filter(|ws_root| !lpm_workspace::is_same_directory(project_dir, ws_root));
 
-    if let Some(ws_root) = discovered_ws_root.as_deref()
-        && !lpm_workspace::is_same_directory(project_dir, ws_root)
+    if let Some(ws_root) = distinct_ws_root
         && let Some(mode) = read_package_json_resolution_mode(
             ws_root,
             &format!(
@@ -180,49 +378,32 @@ pub(crate) fn resolve_resolution_mode(
             ),
         )?
     {
-        return Ok(mode);
+        return Ok((mode, ResolutionModeSource::WorkspacePackageJson));
     }
 
-    if let Some(value) = lpm_workspace::read_pnpm_workspace_resolution_mode(project_dir)
-        .map_err(|e| LpmError::Config(e.to_string()))?
-    {
-        return parse_resolution_mode_json_value(
-            &value,
-            &format!(
-                "{} > {RESOLUTION_MODE_JSON_KEY}",
-                project_dir.join("pnpm-workspace.yaml").display()
-            ),
-        );
+    if let Some(mode) = read_pnpm_yaml_resolution_mode(project_dir)? {
+        return Ok((mode, ResolutionModeSource::ProjectPnpmWorkspaceYaml));
     }
-    if let Some(ws_root) = discovered_ws_root.as_deref()
-        && !lpm_workspace::is_same_directory(project_dir, ws_root)
-        && let Some(value) = lpm_workspace::read_pnpm_workspace_resolution_mode(ws_root)
-            .map_err(|e| LpmError::Config(e.to_string()))?
+    if let Some(ws_root) = distinct_ws_root
+        && let Some(mode) = read_pnpm_yaml_resolution_mode(ws_root)?
     {
-        return parse_resolution_mode_json_value(
-            &value,
-            &format!(
-                "{} > {RESOLUTION_MODE_JSON_KEY}",
-                ws_root.join("pnpm-workspace.yaml").display()
-            ),
-        );
+        return Ok((mode, ResolutionModeSource::WorkspacePnpmWorkspaceYaml));
     }
 
     if let Some(mode) = read_resolution_mode_from_toml(&project_dir.join("lpm.toml"))? {
-        return Ok(mode);
+        return Ok((mode, ResolutionModeSource::ProjectLpmToml));
     }
-    if let Some(ws_root) = discovered_ws_root.as_deref()
-        && !lpm_workspace::is_same_directory(project_dir, ws_root)
+    if let Some(ws_root) = distinct_ws_root
         && let Some(mode) = read_resolution_mode_from_toml(&ws_root.join("lpm.toml"))?
     {
-        return Ok(mode);
+        return Ok((mode, ResolutionModeSource::WorkspaceLpmToml));
     }
 
     if let Some(mode) = read_resolution_mode_from_global(global)? {
-        return Ok(mode);
+        return Ok((mode, ResolutionModeSource::GlobalConfig));
     }
 
-    Ok(ResolutionMode::Highest)
+    Ok((ResolutionMode::Highest, ResolutionModeSource::Default))
 }
 
 /// Canonical lockfile representation of `ResolutionMode`: `None` for the

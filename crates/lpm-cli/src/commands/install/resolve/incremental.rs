@@ -456,6 +456,7 @@ pub(super) async fn try_incremental_resolution(
         workspace_resolution::IncrementalDeltaKey {
             route,
             auto_install_peers: input.auto_install_peers,
+            resolution_mode: input.resolver_policy.resolution_mode(),
             deps,
             optional_roots,
         }

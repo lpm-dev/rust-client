@@ -208,10 +208,10 @@ pub(crate) fn is_up_to_date(
         None
     };
 
-    let Ok(resolution_mode) = crate::resolution_mode_config::resolve_resolution_mode(
+    let Ok(resolution_mode) = crate::resolution_mode_config::resolve_resolution_mode_with_hint(
         project_dir,
         Some(&package),
-        None,
+        crate::resolution_mode_config::WorkspaceRootHint::Known(None),
         mode.resolution_mode,
         Some(&global),
     ) else {
@@ -676,7 +676,7 @@ fn requires_install_access(lockfile: &lpm_lockfile::Lockfile) -> bool {
 }
 
 const WORKSPACE_SYNC_NOOP_FILENAME: &str = "workspace-sync-noop.json";
-const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 4;
+const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 5;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct FileStamp {
@@ -701,6 +701,24 @@ impl FileStamp {
             ctime_sec,
             ctime_nsec,
         })
+    }
+
+    fn from_optional_path(path: &Path) -> Option<Option<Self>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                let (mtime_sec, mtime_nsec, ctime_sec, ctime_nsec) = metadata_timestamps(&meta)?;
+                Some(Some(Self {
+                    size: meta.len(),
+                    mtime_sec,
+                    mtime_nsec,
+                    ctime_sec,
+                    ctime_nsec,
+                }))
+            }
+            Ok(_) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+        }
     }
 }
 
@@ -766,6 +784,12 @@ pub(crate) struct WorkspaceSyncNoopTarget {
     /// have built one since.
     #[serde(default)]
     unbuilt_member_bins: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolution_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lpm_toml_stamp: Option<FileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pnpm_yaml_stamp: Option<FileStamp>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -785,11 +809,17 @@ struct WorkspaceSyncNoopState {
     frozen_ok: bool,
     routes_fingerprint: String,
     release_age_policy_key: Option<String>,
+    #[serde(default)]
+    resolution_mode_override_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    global_resolution_mode: Option<String>,
     no_engine_strict: bool,
     has_node_engines: bool,
     dependency_engine_key: String,
     lockfile_stamp: FileStamp,
     pnpm_workspace_yaml: Option<FileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_lpm_toml: Option<FileStamp>,
     glob_parent_dirs: Vec<DirStamp>,
     targets: Vec<WorkspaceSyncNoopTarget>,
 }
@@ -959,22 +989,20 @@ pub(crate) fn check_workspace_fresh_fast(
         return WorkspaceFastFreshness::Stale;
     }
 
-    let pnpm_yaml_path = workspace_root.join("pnpm-workspace.yaml");
-    let current_pnpm_yaml = match std::fs::symlink_metadata(&pnpm_yaml_path) {
-        Ok(meta) if meta.is_file() => {
-            metadata_timestamps(&meta).map(|(ms, mn, cs, cn)| FileStamp {
-                size: meta.len(),
-                mtime_sec: ms,
-                mtime_nsec: mn,
-                ctime_sec: cs,
-                ctime_nsec: cn,
-            })
-        }
-        Ok(_) => return WorkspaceFastFreshness::Stale,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return WorkspaceFastFreshness::Stale,
+    let Some(current_pnpm_yaml) =
+        FileStamp::from_optional_path(&workspace_root.join("pnpm-workspace.yaml"))
+    else {
+        return WorkspaceFastFreshness::Stale;
     };
     if current_pnpm_yaml != state.pnpm_workspace_yaml {
+        return WorkspaceFastFreshness::Stale;
+    }
+    let Some(current_root_lpm_toml) =
+        FileStamp::from_optional_path(&workspace_root.join("lpm.toml"))
+    else {
+        return WorkspaceFastFreshness::Stale;
+    };
+    if current_root_lpm_toml != state.root_lpm_toml {
         return WorkspaceFastFreshness::Stale;
     }
 
@@ -1024,9 +1052,62 @@ pub(crate) fn check_workspace_fresh_fast(
         let Some(pkg_stamp) = FileStamp::from_path(&dir.join("package.json")) else {
             return WorkspaceFastFreshness::Stale;
         };
+        if target.rel_path != "." {
+            let Some(lpm_toml_stamp) = FileStamp::from_optional_path(&dir.join("lpm.toml")) else {
+                return WorkspaceFastFreshness::Stale;
+            };
+            let Some(pnpm_yaml_stamp) =
+                FileStamp::from_optional_path(&dir.join("pnpm-workspace.yaml"))
+            else {
+                return WorkspaceFastFreshness::Stale;
+            };
+            if lpm_toml_stamp != target.lpm_toml_stamp || pnpm_yaml_stamp != target.pnpm_yaml_stamp
+            {
+                return WorkspaceFastFreshness::Stale;
+            }
+        }
         if pkg_stamp != target.pkg_stamp {
             changed_targets.push(dir);
             changed_target_stamps.push((target.rel_path.clone(), pkg_stamp));
+        }
+    }
+
+    let Ok(env_resolution_mode) = crate::resolution_mode_config::read_resolution_mode_env() else {
+        return WorkspaceFastFreshness::Stale;
+    };
+    let Ok(global_resolution_mode) =
+        crate::resolution_mode_config::read_resolution_mode_from_global(Some(global))
+    else {
+        return WorkspaceFastFreshness::Stale;
+    };
+    let global_resolution_mode_str = global_resolution_mode.map(|mode| mode.as_str());
+    if state.resolution_mode_override_active
+        || env_resolution_mode.is_some()
+        || global_resolution_mode_str != state.global_resolution_mode.as_deref()
+    {
+        let Ok(mode_base) = crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
+            workspace_root,
+            Some(root_package),
+            None,
+            Some(global),
+        ) else {
+            return WorkspaceFastFreshness::Stale;
+        };
+        for target in &state.targets {
+            let dir = if target.rel_path == "." {
+                workspace_root.to_path_buf()
+            } else {
+                workspace_root.join(&target.rel_path)
+            };
+            let pkg = (target.rel_path == ".").then_some(root_package);
+            let Ok(effective) = mode_base.resolve_for_member(&dir, pkg) else {
+                return WorkspaceFastFreshness::Stale;
+            };
+            if crate::resolution_mode_config::lockfile_resolution_mode(effective)
+                != target.resolution_mode.as_deref()
+            {
+                return WorkspaceFastFreshness::Stale;
+            }
         }
     }
 
@@ -1341,14 +1422,23 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 options.json_output,
             )
             .map_err(|e| format!("release age: {e}"))?;
-        let resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
-            root,
-            Some(&workspace.root_package),
-            Some(root),
-            options.resolution_mode_override,
-            Some(&global),
-        )
-        .map_err(|e| format!("resolution mode: {e}"))?;
+        let resolution_mode_base =
+            crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
+                root,
+                Some(&workspace.root_package),
+                options.resolution_mode_override,
+                Some(&global),
+            )
+            .map_err(|e| format!("resolution mode: {e}"))?;
+        let env_resolution_mode = crate::resolution_mode_config::read_resolution_mode_env()
+            .map_err(|e| format!("resolution mode env: {e}"))?;
+        let global_resolution_mode =
+            crate::resolution_mode_config::read_resolution_mode_from_global(Some(&global))
+                .map_err(|e| format!("global resolution mode: {e}"))?
+                .map(|mode| mode.as_str().to_string());
+        let resolution_mode_override_active =
+            options.resolution_mode_override.is_some() || env_resolution_mode.is_some();
+        let resolution_mode = resolution_mode_base.root_resolution_mode();
         let release_age_policy_key = crate::install_state::release_age_freshness_key(
             resolved_age.minimum_release_age_secs,
             resolved_age.minimum_release_age_policy,
@@ -1380,6 +1470,13 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 DirStamp::from_path(root, &rel)
                     .ok_or_else(|| format!("dir stamp missing for {}", rel.display()))?,
             );
+        }
+
+        let mut member_packages: std::collections::HashMap<&Path, &lpm_workspace::PackageJson> =
+            std::collections::HashMap::with_capacity(workspace.members.len() + 1);
+        member_packages.insert(root.as_path(), &workspace.root_package);
+        for member in &workspace.members {
+            member_packages.insert(member.path.as_path(), &member.package);
         }
 
         let mut targets = Vec::with_capacity(target_inputs.len());
@@ -1417,6 +1514,25 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                     .to_string_lossy()
                     .into_owned()
             };
+            let target_pkg = member_packages.get(input.path).copied();
+            let target_mode = resolution_mode_base
+                .resolve_for_member(input.path, target_pkg)
+                .map_err(|e| format!("target resolution mode {}: {e}", input.path.display()))?;
+            let (lpm_toml_stamp, pnpm_yaml_stamp) = if rel_path == "." {
+                (None, None)
+            } else {
+                let lpm_toml = FileStamp::from_optional_path(&input.path.join("lpm.toml"))
+                    .ok_or_else(|| format!("lpm.toml stamp error in {}", input.path.display()))?;
+                let pnpm_yaml =
+                    FileStamp::from_optional_path(&input.path.join("pnpm-workspace.yaml"))
+                        .ok_or_else(|| {
+                            format!(
+                                "pnpm-workspace.yaml stamp error in {}",
+                                input.path.display()
+                            )
+                        })?;
+                (lpm_toml, pnpm_yaml)
+            };
             targets.push(WorkspaceSyncNoopTarget {
                 name: input.name.to_string(),
                 rel_path,
@@ -1426,18 +1542,19 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 has_node_modules: input.path.join("node_modules").is_dir(),
                 no_dependencies: input.no_dependencies,
                 unbuilt_member_bins: lpm_linker::v2::workspace_member_bins_recorded(input.path),
+                resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(
+                    target_mode,
+                )
+                .map(str::to_string),
+                lpm_toml_stamp,
+                pnpm_yaml_stamp,
             });
         }
 
-        let pnpm_yaml_path = root.join("pnpm-workspace.yaml");
-        let pnpm_workspace_yaml = if pnpm_yaml_path.exists() {
-            Some(
-                FileStamp::from_path(&pnpm_yaml_path)
-                    .ok_or_else(|| "pnpm-workspace.yaml stamp missing".to_string())?,
-            )
-        } else {
-            None
-        };
+        let pnpm_workspace_yaml = FileStamp::from_optional_path(&root.join("pnpm-workspace.yaml"))
+            .ok_or_else(|| "pnpm-workspace.yaml stamp error".to_string())?;
+        let root_lpm_toml = FileStamp::from_optional_path(&root.join("lpm.toml"))
+            .ok_or_else(|| "lpm.toml stamp error".to_string())?;
 
         Ok(WorkspaceSyncNoopState {
             schema: WORKSPACE_SYNC_NOOP_SCHEMA,
@@ -1455,11 +1572,14 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             frozen_ok: true,
             routes_fingerprint: routes.routing_fingerprint(),
             release_age_policy_key,
+            resolution_mode_override_active,
+            global_resolution_mode,
             no_engine_strict: options.no_engine_strict,
             has_node_engines,
             dependency_engine_key,
             lockfile_stamp,
             pnpm_workspace_yaml,
+            root_lpm_toml,
             glob_parent_dirs,
             targets,
         })
@@ -1527,16 +1647,20 @@ pub(crate) fn try_workspace_up_to_date(
     if FileStamp::from_path(&lock_path) != Some(state.lockfile_stamp) {
         return Ok(None);
     }
-    let pnpm_yaml_path = workspace_root.join("pnpm-workspace.yaml");
-    let current_pnpm_yaml = if pnpm_yaml_path.exists() {
-        let Some(stamp) = FileStamp::from_path(&pnpm_yaml_path) else {
-            return Ok(None);
-        };
-        Some(stamp)
-    } else {
-        None
+    let Some(current_pnpm_yaml) =
+        FileStamp::from_optional_path(&workspace_root.join("pnpm-workspace.yaml"))
+    else {
+        return Ok(None);
     };
     if current_pnpm_yaml != state.pnpm_workspace_yaml {
+        return Ok(None);
+    }
+    let Some(current_root_lpm_toml) =
+        FileStamp::from_optional_path(&workspace_root.join("lpm.toml"))
+    else {
+        return Ok(None);
+    };
+    if current_root_lpm_toml != state.root_lpm_toml {
         return Ok(None);
     }
     for dir_stamp in &state.glob_parent_dirs {
@@ -1578,6 +1702,21 @@ pub(crate) fn try_workspace_up_to_date(
                 && !lpm_linker::v2::workspace_member_bins_ready(&target_dir))
         {
             return Ok(None);
+        }
+        if target.rel_path != "." {
+            let Some(lpm_toml_stamp) = FileStamp::from_optional_path(&target_dir.join("lpm.toml"))
+            else {
+                return Ok(None);
+            };
+            let Some(pnpm_yaml_stamp) =
+                FileStamp::from_optional_path(&target_dir.join("pnpm-workspace.yaml"))
+            else {
+                return Ok(None);
+            };
+            if lpm_toml_stamp != target.lpm_toml_stamp || pnpm_yaml_stamp != target.pnpm_yaml_stamp
+            {
+                return Ok(None);
+            }
         }
     }
 
@@ -1692,14 +1831,53 @@ pub(crate) fn try_workspace_up_to_date(
         &cli_excludes,
         json_output,
     )?;
-    let Ok(resolution_mode) = crate::resolution_mode_config::resolve_resolution_mode(
-        workspace_root,
-        Some(&package),
-        Some(workspace_root),
-        mode.resolution_mode,
-        Some(&global),
-    ) else {
+    let Ok(env_resolution_mode) = crate::resolution_mode_config::read_resolution_mode_env() else {
         return Ok(None);
+    };
+    let Ok(global_resolution_mode) =
+        crate::resolution_mode_config::read_resolution_mode_from_global(Some(&global))
+    else {
+        return Ok(None);
+    };
+    let global_resolution_mode_str = global_resolution_mode.map(|mode| mode.as_str());
+    let resolution_mode = if state.resolution_mode_override_active
+        || mode.resolution_mode.is_some()
+        || env_resolution_mode.is_some()
+        || global_resolution_mode_str != state.global_resolution_mode.as_deref()
+    {
+        let Ok(mode_base) = crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
+            workspace_root,
+            Some(&package),
+            mode.resolution_mode,
+            Some(&global),
+        ) else {
+            return Ok(None);
+        };
+        for target in &state.targets {
+            let target_dir = if target.rel_path == "." {
+                workspace_root.to_path_buf()
+            } else {
+                workspace_root.join(&target.rel_path)
+            };
+            let target_pkg = (target.rel_path == ".").then_some(&package);
+            let Ok(effective) = mode_base.resolve_for_member(&target_dir, target_pkg) else {
+                return Ok(None);
+            };
+            if crate::resolution_mode_config::lockfile_resolution_mode(effective)
+                != target.resolution_mode.as_deref()
+            {
+                return Ok(None);
+            }
+        }
+        mode_base.root_resolution_mode()
+    } else if state
+        .release_age_policy_key
+        .as_deref()
+        .is_some_and(|key| key.contains("mode:lowest-direct"))
+    {
+        lpm_resolver::ResolutionMode::LowestDirect
+    } else {
+        lpm_resolver::ResolutionMode::Highest
     };
     let current_release_age_key = crate::install_state::release_age_freshness_key(
         resolved_age.minimum_release_age_secs,
