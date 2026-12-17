@@ -72,9 +72,9 @@ pub use resolve::{
     ResolveResult, ResolvedPackage, RootDependencies, RootResolution, SelectedPackageEvent,
     StageTiming, WorkspaceSpecs, WorkspaceUnionStageTiming, check_unmet_peers,
     check_unmet_peers_with_removed_peers, resolve_dependencies, resolve_dependencies_routed,
-    resolve_dependencies_routed_with_policy,
-    resolve_dependencies_with_overrides, resolve_with_shared_cache,
-    resolve_with_shared_cache_options, resolve_with_shared_cache_options_and_policy,
+    resolve_dependencies_routed_with_policy, resolve_dependencies_with_overrides,
+    resolve_with_shared_cache, resolve_with_shared_cache_options,
+    resolve_with_shared_cache_options_and_policy,
     resolve_with_shared_cache_options_and_policy_roots, validate_allowed_versions_range,
     validate_allowed_versions_selector,
 };
