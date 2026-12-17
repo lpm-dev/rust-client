@@ -758,11 +758,19 @@ def export_locked(root, target_dir, output, spec=None, verify_provenance=None, a
                 'The engine library names a local path, so another computer could never rebuild it: '
                 + ', '.join(leaked)
             )
+        headers_dir = frozen / spec.crate_dir / 'include'
+        if spec.name != 'LPMEnv':
+            # Namespace static-library headers under <LibraryName>/ so
+            # ProcessXCFramework never collides on include/module.modulemap when
+            # one Xcode project or SwiftPM package builds multiple xcframeworks.
+            namespaced_headers = Path(publication) / 'headers'
+            shutil.copytree(headers_dir, namespaced_headers / spec.name)
+            headers_dir = namespaced_headers
         subprocess.run(
             [
                 'xcodebuild', '-create-xcframework',
                 '-library', str(library),
-                '-headers', str(frozen / spec.crate_dir / 'include'),
+                '-headers', str(headers_dir),
                 '-output', str(artifact),
             ],
             env=env,

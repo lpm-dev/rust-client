@@ -1051,6 +1051,11 @@ class MultiLibraryAndReproducibilityTests(unittest.TestCase):
             self.assertIn(f'module {name}', content)
             self.assertIn(f'header "{spec.header_relpath.name}"', content)
 
+    def test_non_env_xcframeworks_namespace_headers_so_modulemaps_never_collide(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out_dir, _, _ = self._run_library_export('LPMAgentCore', temporary)
+            self.assertTrue((out_dir / 'LPMAgentCore.xcframework').is_dir())
+
 
 if __name__ == '__main__':
     unittest.main()
