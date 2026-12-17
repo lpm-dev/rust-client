@@ -318,6 +318,7 @@ pub async fn run_with_options(
     audit_after_install: bool,
     timing: bool,
     compatibility_bin_names: &[String],
+    before_cutoff_nanos: Option<i128>,
 ) -> Result<InstallCompletion, LpmError> {
     let lpm_root = lpm_common::LpmRoot::from_env()?;
     run_with_options_with_lpm_root(
@@ -353,7 +354,7 @@ pub async fn run_with_options(
         compatibility_bin_names,
         true,
         false,
-        None,
+        before_cutoff_nanos.map(|cutoff| InstallCallerContext::with_before_cutoff(Some(cutoff))),
         lpm_root,
     )
     .await
@@ -445,6 +446,7 @@ pub(crate) struct InstallExpectations {
     /// runs elsewhere on its behalf, as `lpm deploy` does.
     firewall_bypass_root: Option<PathBuf>,
     firewall_bypass_report: Option<Arc<FirewallBypassReport>>,
+    before_cutoff_nanos: Option<i128>,
 }
 
 impl InstallExpectations {
@@ -493,6 +495,8 @@ pub(crate) struct InstallCallerContext<'a> {
     /// Skip linked workspace member lifecycle hooks (`preinstall`, `postinstall`,
     /// `prepare`, `pnpm:devPreinstall`) during automatic installs.
     pub(crate) skip_root_lifecycle: bool,
+    /// Optional `--before` publish-time cutoff (UTC Unix nanoseconds) parsed by the caller.
+    pub(crate) before_cutoff_nanos: Option<i128>,
 }
 
 impl From<RouteTable> for InstallCallerContext<'_> {
@@ -506,6 +510,7 @@ impl From<RouteTable> for InstallCallerContext<'_> {
             firewall_bypass_report: None,
             manifest_finalizer: None,
             skip_root_lifecycle: false,
+            before_cutoff_nanos: None,
         }
     }
 }
@@ -523,7 +528,27 @@ impl<'a> InstallCallerContext<'a> {
             firewall_bypass_report: Some(report),
             manifest_finalizer: None,
             skip_root_lifecycle: false,
+            before_cutoff_nanos: None,
         }
+    }
+
+    pub(crate) fn with_before_cutoff(before_cutoff_nanos: Option<i128>) -> Self {
+        Self {
+            route_table: None,
+            policy_project_dir: None,
+            expected_root: None,
+            integrity_source: IntegritySource::Detect,
+            firewall_bypass_root: None,
+            firewall_bypass_report: None,
+            manifest_finalizer: None,
+            skip_root_lifecycle: false,
+            before_cutoff_nanos,
+        }
+    }
+
+    pub(crate) fn with_before_cutoff_nanos(mut self, before_cutoff_nanos: Option<i128>) -> Self {
+        self.before_cutoff_nanos = before_cutoff_nanos;
+        self
     }
 
     pub(crate) fn with_skip_root_lifecycle(mut self, skip: bool) -> Self {
@@ -961,6 +986,9 @@ pub(crate) async fn run_with_options_with_lpm_root(
         skip_root_lifecycle: caller_context
             .as_ref()
             .is_some_and(|context| context.skip_root_lifecycle),
+        before_cutoff_nanos: caller_context
+            .as_ref()
+            .and_then(|context| context.before_cutoff_nanos),
     };
     member_closure::validate_frozen_member_install(
         project_dir,
@@ -1404,6 +1432,7 @@ async fn run_install_pipeline(
                         locked_integrities: None,
                         firewall_bypass_root: context.firewall_bypass_root.map(Path::to_path_buf),
                         firewall_bypass_report: context.firewall_bypass_report,
+                        before_cutoff_nanos: context.before_cutoff_nanos,
                     },
                 )
             })
@@ -1988,11 +2017,15 @@ async fn run_with_options_under_store_lock(
     let mut slow_package_timings = SlowPackageTimings::default();
     let mut wf_tail_audit_after_install_ms = 0u128;
 
+    let before_cutoff_nanos = crate::before_config::resolve_effective_before_cutoff_nanos(
+        expectations.before_cutoff_nanos,
+    )?;
     let release_age_policy_key = crate::install_state::release_age_freshness_key(
         effective_min_age_secs,
         release_age_policy,
         &minimum_release_age_exclude,
         allow_new,
+        before_cutoff_nanos,
     );
     let InstallFreshnessResult {
         setup_install_state_ms: wf_setup_install_state_ms,
@@ -2405,7 +2438,8 @@ async fn run_with_options_under_store_lock(
     .with_trust_policy_excludes(trust_policy_exclude)
     .with_trust_policy_ignore_after_secs(trust_policy_ignore_after_secs, release_age_reference_unix)
     .with_block_exotic_subdeps(block_exotic_subdeps)
-    .with_package_extensions(Arc::clone(&package_extensions));
+    .with_package_extensions(Arc::clone(&package_extensions))
+    .with_before_cutoff_nanos(before_cutoff_nanos);
 
     if offline {
         return run_offline_install_phase(OfflineInstallInput {
@@ -2467,6 +2501,7 @@ async fn run_with_options_under_store_lock(
             emit_install_report,
             current_importer_snapshot: &current_importer_snapshot,
             firewall_bypass_report: expectations.firewall_bypass_report.as_deref(),
+            before_cutoff_nanos,
         })
         .await
         // An offline install sends no Pool report.
@@ -2497,6 +2532,7 @@ async fn run_with_options_under_store_lock(
         is_add_invocation,
         auto_install_peers,
         block_exotic_subdeps,
+        before_cutoff_nanos,
         workspace_members: all_workspace_members,
         json_output,
     })?;
@@ -2654,6 +2690,7 @@ async fn run_with_options_under_store_lock(
                     .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty()),
                 strict_release_age_replay: release_age_policy.is_strict()
                     && effective_min_age_secs > 0,
+                before_cutoff_active: before_cutoff_nanos.is_some(),
                 allow_new,
                 is_add_invocation,
                 has_direct_versions_out: direct_versions_out.is_some(),

@@ -159,7 +159,9 @@ pub(super) fn process_edge_with_preferred(
                         )
                     }
                     crate::provider::OverrideTargetRejection::MissingReleaseTime
-                    | crate::provider::OverrideTargetRejection::NewerThanKeptDocument => {
+                    | crate::provider::OverrideTargetRejection::NewerThanKeptDocument
+                    | crate::provider::OverrideTargetRejection::BeforeCutoff { .. }
+                    | crate::provider::OverrideTargetRejection::BeforeMissingTime { .. } => {
                         if edge_is_optional_in_context(edge, state) {
                             return Ok(());
                         }
@@ -333,6 +335,29 @@ pub(super) fn process_edge_with_preferred(
             },
             state,
         ),
+        VersionPick::BlockedByBeforeCutoff {
+            version,
+            published_unix,
+        } => {
+            let published_at = published_unix.map(|secs| {
+                info.published_at_unix_and_raw_for(&version)
+                    .1
+                    .and_then(crate::policy::parse_npm_time_nanos)
+                    .map_or_else(
+                        || crate::policy::format_before_cutoff_rfc3339(secs),
+                        crate::policy::format_before_cutoff_nanos_rfc3339,
+                    )
+            });
+            handle_policy_blocked(
+                edge,
+                PolicyBlock::BeforeCutoff {
+                    version,
+                    before_cutoff_nanos: state.policy.before_cutoff_nanos().unwrap_or_default(),
+                    published_at,
+                },
+                state,
+            )
+        }
         VersionPick::BlockedByTrustPolicy { version, reason } => {
             handle_policy_blocked(edge, PolicyBlock::TrustPolicy { version, reason }, state)
         }
@@ -457,6 +482,32 @@ fn process_edge_inner(
                         state,
                     );
                 }
+                VersionPick::BlockedByBeforeCutoff {
+                    version,
+                    published_unix,
+                } => {
+                    let published_at = published_unix.map(|secs| {
+                        info.published_at_unix_and_raw_for(&version)
+                            .1
+                            .and_then(crate::policy::parse_npm_time_nanos)
+                            .map_or_else(
+                                || crate::policy::format_before_cutoff_rfc3339(secs),
+                                crate::policy::format_before_cutoff_nanos_rfc3339,
+                            )
+                    });
+                    return handle_policy_blocked(
+                        edge,
+                        PolicyBlock::BeforeCutoff {
+                            version,
+                            before_cutoff_nanos: state
+                                .policy
+                                .before_cutoff_nanos()
+                                .unwrap_or_default(),
+                            published_at,
+                        },
+                        state,
+                    );
+                }
                 VersionPick::BlockedByTrustPolicy { version, reason } => {
                     return handle_policy_blocked(
                         edge,
@@ -491,6 +542,36 @@ fn process_edge_inner(
                         version: target_version,
                         remaining_secs,
                         minimum_secs: state.policy.minimum_release_age_secs(),
+                    },
+                    state,
+                );
+            }
+            ReleaseTimeStatus::BeforeMissingTime => {
+                return handle_policy_blocked(
+                    edge,
+                    PolicyBlock::BeforeCutoff {
+                        version: target_version,
+                        before_cutoff_nanos: state.policy.before_cutoff_nanos().unwrap_or_default(),
+                        published_at: None,
+                    },
+                    state,
+                );
+            }
+            ReleaseTimeStatus::AfterBefore { published_unix } => {
+                let published_at = info
+                    .published_at_unix_and_raw_for(&target_version)
+                    .1
+                    .and_then(crate::policy::parse_npm_time_nanos)
+                    .map_or_else(
+                        || crate::policy::format_before_cutoff_rfc3339(published_unix),
+                        crate::policy::format_before_cutoff_nanos_rfc3339,
+                    );
+                return handle_policy_blocked(
+                    edge,
+                    PolicyBlock::BeforeCutoff {
+                        version: target_version,
+                        before_cutoff_nanos: state.policy.before_cutoff_nanos().unwrap_or_default(),
+                        published_at: Some(published_at),
                     },
                     state,
                 );

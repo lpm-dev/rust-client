@@ -306,11 +306,19 @@ pub(crate) fn is_up_to_date(
         &cli_excludes,
         json_output,
     )?;
+    let before_cutoff_nanos = match mode.before.as_deref() {
+        Some(raw) => match crate::before_config::resolve_before_cutoff_nanos(Some(raw)) {
+            Ok(cutoff) => cutoff,
+            Err(_) => return Ok(false),
+        },
+        None => crate::before_config::read_before_env()?,
+    };
     let current_release_age_key = crate::install_state::release_age_freshness_key(
         resolved_age.minimum_release_age_secs,
         resolved_age.minimum_release_age_policy,
         &resolved_age.minimum_release_age_exclude,
         false,
+        before_cutoff_nanos,
     );
     if current_release_age_key.is_some()
         && crate::install_state::parse_release_age_policy_line(&cached_state)
@@ -1316,11 +1324,16 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 options.json_output,
             )
             .map_err(|e| format!("release age: {e}"))?;
+        let before_cutoff_nanos = crate::before_config::resolve_effective_before_cutoff_nanos(
+            options.before_cutoff_nanos,
+        )
+        .map_err(|e| format!("before cutoff: {e}"))?;
         let release_age_policy_key = crate::install_state::release_age_freshness_key(
             resolved_age.minimum_release_age_secs,
             resolved_age.minimum_release_age_policy,
             &resolved_age.minimum_release_age_exclude,
             false,
+            before_cutoff_nanos,
         );
         let engine_policy = crate::engine_check::prepare_dependency_policy_for_standalone_root(
             root,
@@ -1658,11 +1671,19 @@ pub(crate) fn try_workspace_up_to_date(
         &cli_excludes,
         json_output,
     )?;
+    let before_cutoff_nanos = match mode.before.as_deref() {
+        Some(raw) => match crate::before_config::resolve_before_cutoff_nanos(Some(raw)) {
+            Ok(cutoff) => cutoff,
+            Err(_) => return Ok(None),
+        },
+        None => crate::before_config::read_before_env()?,
+    };
     let current_release_age_key = crate::install_state::release_age_freshness_key(
         resolved_age.minimum_release_age_secs,
         resolved_age.minimum_release_age_policy,
         &resolved_age.minimum_release_age_exclude,
         false,
+        before_cutoff_nanos,
     );
     if current_release_age_key.is_some() && current_release_age_key != state.release_age_policy_key
     {
@@ -2008,6 +2029,7 @@ mod tests {
             no_skills: true,
             min_release_age: None,
             min_release_age_exclude: Vec::new(),
+            before: None,
             linker: None,
             no_engine_strict: false,
         };
@@ -2186,6 +2208,7 @@ mod tests {
             no_skills: true,
             min_release_age: None,
             min_release_age_exclude: Vec::new(),
+            before: None,
             linker: None,
             no_engine_strict: false,
         };
@@ -2304,6 +2327,7 @@ mod tests {
             no_skills: true,
             min_release_age: None,
             min_release_age_exclude: Vec::new(),
+            before: None,
             linker: Some(lpm_linker::LinkerMode::Hoisted),
             no_engine_strict: false,
         };
@@ -2383,6 +2407,7 @@ mod tests {
             no_skills: true,
             min_release_age: None,
             min_release_age_exclude: Vec::new(),
+            before: None,
             linker: None,
             no_engine_strict: true,
         };
@@ -2570,6 +2595,7 @@ mod tests {
             no_skills: true,
             min_release_age: None,
             min_release_age_exclude: Vec::new(),
+            before: None,
             linker: None,
             no_engine_strict: true,
         };
@@ -2730,6 +2756,7 @@ mod tests {
             no_skills: true,
             min_release_age: None,
             min_release_age_exclude: Vec::new(),
+            before: None,
             linker: None,
             no_engine_strict: false,
         };
@@ -2883,6 +2910,7 @@ mod tests {
             no_skills: true,
             min_release_age: None,
             min_release_age_exclude: Vec::new(),
+            before: None,
             linker: None,
             no_engine_strict: false,
         };

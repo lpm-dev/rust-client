@@ -11,6 +11,13 @@ pub(crate) enum OverrideTargetRejection {
         minimum_secs: u64,
     },
     MissingReleaseTime,
+    BeforeCutoff {
+        before_cutoff_nanos: i128,
+        published_at: Option<String>,
+    },
+    BeforeMissingTime {
+        before_cutoff_nanos: i128,
+    },
     TrustPolicy(String),
     PlatformIncompatible,
 }
@@ -32,6 +39,26 @@ impl std::fmt::Display for OverrideTargetRejection {
             Self::MissingReleaseTime => formatter.write_str(
                 "blocked because strict minimumReleaseAge policy requires publish-time metadata",
             ),
+            Self::BeforeCutoff {
+                before_cutoff_nanos,
+                published_at,
+            } => {
+                let cutoff = crate::policy::format_before_cutoff_nanos_rfc3339(*before_cutoff_nanos);
+                match published_at {
+                    Some(ts) => write!(
+                        formatter,
+                        "blocked by --before {cutoff} (published at {ts})"
+                    ),
+                    None => write!(formatter, "blocked by --before {cutoff}"),
+                }
+            }
+            Self::BeforeMissingTime {
+                before_cutoff_nanos,
+            } => write!(
+                formatter,
+                "blocked by --before {}: registry metadata is missing publish timestamp",
+                crate::policy::format_before_cutoff_nanos_rfc3339(*before_cutoff_nanos)
+            ),
             Self::TrustPolicy(reason) => {
                 write!(formatter, "blocked by trust-policy no-downgrade: {reason}")
             }
@@ -48,7 +75,7 @@ pub(crate) fn release_age_status_for_version(
     version: &NpmVersion,
     policy: &ResolverPolicy,
 ) -> ReleaseTimeStatus {
-    if !policy.release_age_applies_to_package(package) {
+    if !policy.time_cutoff_applies_to_package(package) {
         return ReleaseTimeStatus::Allowed;
     }
     let start = std::time::Instant::now();
@@ -56,7 +83,10 @@ pub(crate) fn release_age_status_for_version(
     crate::profile::record_release_age_check(
         start.elapsed(),
         !matches!(status, ReleaseTimeStatus::Allowed),
-        matches!(status, ReleaseTimeStatus::Missing),
+        matches!(
+            status,
+            ReleaseTimeStatus::Missing | ReleaseTimeStatus::BeforeMissingTime
+        ),
     );
     status
 }
@@ -67,17 +97,14 @@ pub(crate) fn release_age_status_for_version_unprofiled(
     version: &NpmVersion,
     policy: &ResolverPolicy,
 ) -> ReleaseTimeStatus {
-    if !policy.release_age_applies_to_package(package)
-        || policy.release_age_version_excluded(package, version)
-    {
+    let release_age_applies = policy.release_age_applies_to_package(package)
+        && !policy.release_age_version_excluded(package, version);
+    if policy.before_cutoff_nanos().is_none() && !release_age_applies {
         return ReleaseTimeStatus::Allowed;
     }
-    let published_unix = if info.release_records_empty() {
-        None
-    } else {
-        info.published_at_unix_for(version)
-    };
+    let (published_unix, published_raw) = info.published_at_unix_and_raw_for(version);
     if published_unix.is_none()
+        && policy.before_cutoff_nanos().is_none()
         && policy.metadata_modified_before_or_at_cutoff_for_package(
             package,
             info.modified.as_deref(),
@@ -87,8 +114,11 @@ pub(crate) fn release_age_status_for_version_unprofiled(
         return ReleaseTimeStatus::Allowed;
     }
     // Published after the registry's time map was made: treat it as just
-    // published.
+    // published under minimumReleaseAge, or missing time under --before.
     if published_unix.is_none() && info.release_times_predate_packument {
+        if policy.before_cutoff_nanos().is_some() {
+            return ReleaseTimeStatus::BeforeMissingTime;
+        }
         // Published no later than the packument's last change, so it clears
         // the release age no later than that change does.
         let remaining_secs = info
@@ -99,7 +129,11 @@ pub(crate) fn release_age_status_for_version_unprofiled(
             });
         return ReleaseTimeStatus::TooNew { remaining_secs };
     }
-    policy.release_time_status_unix_for_package_version(package, version, published_unix)
+    policy.release_time_status_with_cached_and_raw(
+        published_unix,
+        published_raw,
+        release_age_applies,
+    )
 }
 
 pub(crate) fn trust_downgrade_violation(
@@ -196,6 +230,25 @@ pub(crate) fn select_override_target(
             }
             ReleaseTimeStatus::Missing => {
                 return Some(OverrideTargetRejection::MissingReleaseTime);
+            }
+            ReleaseTimeStatus::AfterBefore { published_unix } => {
+                let published_at = info
+                    .published_at_unix_and_raw_for(version)
+                    .1
+                    .and_then(crate::policy::parse_npm_time_nanos)
+                    .map_or_else(
+                        || crate::policy::format_before_cutoff_rfc3339(published_unix),
+                        crate::policy::format_before_cutoff_nanos_rfc3339,
+                    );
+                return Some(OverrideTargetRejection::BeforeCutoff {
+                    before_cutoff_nanos: policy.before_cutoff_nanos().unwrap_or_default(),
+                    published_at: Some(published_at),
+                });
+            }
+            ReleaseTimeStatus::BeforeMissingTime => {
+                return Some(OverrideTargetRejection::BeforeMissingTime {
+                    before_cutoff_nanos: policy.before_cutoff_nanos().unwrap_or_default(),
+                });
             }
         }
         if policy.trust_policy().is_no_downgrade()

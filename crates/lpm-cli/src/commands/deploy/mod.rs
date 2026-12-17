@@ -307,6 +307,7 @@ pub async fn run(
             firewall_bypass_report: Some(std::sync::Arc::clone(&firewall_bypass_report)),
             manifest_finalizer: None,
             skip_root_lifecycle: false,
+            before_cutoff_nanos: None,
         }),
         lpm_common::LpmRoot::from_dir(plan.output_dir.join(".lpm")),
     )

@@ -33,6 +33,35 @@ pub async fn resolve_dependencies_routed(
     .await
 }
 
+pub async fn resolve_dependencies_routed_with_policy(
+    client: Arc<RegistryClient>,
+    dependencies: HashMap<String, String>,
+    route_table: RouteTable,
+    policy: ResolverPolicy,
+) -> Result<ResolveResult, ResolveError> {
+    use crate::provider::WalkerDone;
+    use dashmap::DashMap;
+    use std::sync::atomic::AtomicBool;
+    let shared_cache: SharedCache = Arc::new(DashMap::new());
+    let notify_map: NotifyMap = Arc::new(DashMap::new());
+    let walker_done: WalkerDone = Arc::new(AtomicBool::new(false));
+    resolve_with_shared_cache_options_and_policy(
+        client,
+        dependencies,
+        OverrideSet::empty(),
+        shared_cache,
+        notify_map,
+        walker_done,
+        Duration::ZERO,
+        route_table,
+        StreamingBfsMetrics::new(),
+        true,
+        true,
+        policy,
+    )
+    .await
+}
+
 /// Resolve with a fully-parsed [`OverrideSet`].
 ///
 /// **Path-selector wiring.** If the override set declares any path

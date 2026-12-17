@@ -15,9 +15,16 @@ pub(super) enum VersionPick {
         remaining_secs: u64,
         minimum_secs: u64,
     },
+    /// A satisfying version exists but is blocked by `--before`.
+    BlockedByBeforeCutoff {
+        version: NpmVersion,
+        published_unix: Option<i64>,
+    },
     /// The selected candidate would reduce publisher/provenance trust.
     BlockedByTrustPolicy { version: NpmVersion, reason: String },
 }
+
+const _: () = assert!(std::mem::size_of::<VersionPick>() <= 64);
 
 /// Detect a leaked `workspace:` specifier before [`NpmRange::parse`] gets
 /// to it. The implementation lives in [`crate::ranges::is_workspace_specifier`]
@@ -63,31 +70,52 @@ fn find_best_version_with_policy_impl(
     record_policy_profile: bool,
 ) -> VersionPick {
     let mut first_policy_block: Option<VersionPick> = None;
+    let check_time_cutoff = policy.time_cutoff_applies_to_package(canonical);
     let check_trust = !info.trust_is_empty() && policy.trust_policy_applies_to_package(canonical);
     for v in versions_by_npm_preference(info, range) {
-        let release_age_status = if record_policy_profile {
-            release_age_status_for_version(canonical, info, v, policy)
-        } else {
-            release_age_status_for_version_unprofiled(canonical, info, v, policy)
-        };
-        match release_age_status {
-            ReleaseTimeStatus::Allowed => {}
-            ReleaseTimeStatus::Missing => {
-                return VersionPick::BlockedByReleaseAge {
-                    version: v.clone(),
-                    remaining_secs: policy.minimum_release_age_secs(),
-                    minimum_secs: policy.minimum_release_age_secs(),
-                };
-            }
-            ReleaseTimeStatus::TooNew { remaining_secs } => {
-                if first_policy_block.is_none() {
-                    first_policy_block = Some(VersionPick::BlockedByReleaseAge {
+        if check_time_cutoff {
+            let release_age_status = if record_policy_profile {
+                release_age_status_for_version(canonical, info, v, policy)
+            } else {
+                release_age_status_for_version_unprofiled(canonical, info, v, policy)
+            };
+            match release_age_status {
+                ReleaseTimeStatus::Allowed => {}
+                ReleaseTimeStatus::Missing => {
+                    return VersionPick::BlockedByReleaseAge {
                         version: v.clone(),
-                        remaining_secs,
+                        remaining_secs: policy.minimum_release_age_secs(),
                         minimum_secs: policy.minimum_release_age_secs(),
-                    });
+                    };
                 }
-                continue;
+                ReleaseTimeStatus::TooNew { remaining_secs } => {
+                    if first_policy_block.is_none() {
+                        first_policy_block = Some(VersionPick::BlockedByReleaseAge {
+                            version: v.clone(),
+                            remaining_secs,
+                            minimum_secs: policy.minimum_release_age_secs(),
+                        });
+                    }
+                    continue;
+                }
+                ReleaseTimeStatus::BeforeMissingTime => {
+                    if first_policy_block.is_none() {
+                        first_policy_block = Some(VersionPick::BlockedByBeforeCutoff {
+                            version: v.clone(),
+                            published_unix: None,
+                        });
+                    }
+                    continue;
+                }
+                ReleaseTimeStatus::AfterBefore { published_unix } => {
+                    if first_policy_block.is_none() {
+                        first_policy_block = Some(VersionPick::BlockedByBeforeCutoff {
+                            version: v.clone(),
+                            published_unix: Some(published_unix),
+                        });
+                    }
+                    continue;
+                }
             }
         }
         if check_trust

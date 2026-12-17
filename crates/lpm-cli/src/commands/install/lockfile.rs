@@ -286,6 +286,7 @@ pub(super) struct LockfileSelectionInput<'a> {
     pub(super) is_add_invocation: bool,
     pub(super) auto_install_peers: bool,
     pub(super) block_exotic_subdeps: bool,
+    pub(super) before_cutoff_nanos: Option<i128>,
     pub(super) workspace_members: &'a [WorkspaceMemberLink],
     pub(super) json_output: bool,
 }
@@ -460,6 +461,73 @@ pub(super) fn packages_have_non_direct_exotic_candidate(
         }
     }
     Ok(has_candidate)
+}
+
+pub(super) fn enforce_before_cutoff_on_install_packages(
+    packages: &[InstallPackage],
+    before_cutoff_nanos: Option<i128>,
+) -> Result<(), LpmError> {
+    let Some(cutoff) = before_cutoff_nanos else {
+        return Ok(());
+    };
+    for pkg in packages {
+        if !pkg.source.starts_with("registry+") {
+            continue;
+        }
+        match pkg.registry_published_at.as_deref() {
+            None => {
+                let cutoff_rfc3339 = lpm_resolver::format_before_cutoff_nanos_rfc3339(cutoff);
+                return Err(LpmError::Lockfile(format!(
+                    "Lockfile does not record a publish timestamp for {}@{}, required by --before {cutoff_rfc3339}\n  \
+                     lockfile    lpm.lock\n  \
+                     hint        run `lpm install --before {cutoff_rfc3339}` online to refresh lpm.lock with publish timestamps",
+                    pkg.name, pkg.version,
+                )));
+            }
+            Some(raw) => match lpm_resolver::parse_npm_time_nanos(raw) {
+                None => {
+                    let cutoff_rfc3339 = lpm_resolver::format_before_cutoff_nanos_rfc3339(cutoff);
+                    return Err(LpmError::Lockfile(format!(
+                        "Lockfile records an invalid publish timestamp `{raw}` for {}@{}, required by --before {cutoff_rfc3339}\n  \
+                         lockfile    lpm.lock\n  \
+                         hint        run `lpm install --before {cutoff_rfc3339}` online to refresh lpm.lock",
+                        pkg.name, pkg.version,
+                    )));
+                }
+                Some(published_nanos) if published_nanos > cutoff => {
+                    let cutoff_rfc3339 = lpm_resolver::format_before_cutoff_nanos_rfc3339(cutoff);
+                    return Err(LpmError::Lockfile(format!(
+                        "Locked package {}@{} was published at {}, which is after --before {cutoff_rfc3339}\n  \
+                         lockfile    lpm.lock\n  \
+                         hint        run `lpm install --before {cutoff_rfc3339}` online to resolve versions published at or before {cutoff_rfc3339}",
+                        pkg.name,
+                        pkg.version,
+                        lpm_resolver::format_before_cutoff_nanos_rfc3339(published_nanos),
+                    )));
+                }
+                Some(_) => {}
+            },
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn locked_packages_violate_before_cutoff(
+    packages: &[InstallPackage],
+    before_cutoff_nanos: Option<i128>,
+) -> bool {
+    let Some(cutoff) = before_cutoff_nanos else {
+        return false;
+    };
+    packages.iter().any(|pkg| {
+        if !pkg.source.starts_with("registry+") {
+            return false;
+        }
+        !pkg.registry_published_at
+            .as_deref()
+            .and_then(lpm_resolver::parse_npm_time_nanos)
+            .is_some_and(|published_nanos| published_nanos <= cutoff)
+    })
 }
 
 pub(super) fn enforce_block_exotic_subdeps_on_install_packages(
@@ -741,6 +809,7 @@ pub(super) fn select_lockfile_install_plan(
             input.workspace_members,
             input.block_exotic_subdeps,
         )?;
+        enforce_before_cutoff_on_install_packages(&candidate.packages, input.before_cutoff_nanos)?;
         return Ok(Some(candidate));
     }
 
@@ -828,6 +897,16 @@ pub(super) fn select_lockfile_install_plan(
             if !input.json_output {
                 output::info(
                     "Lockfile is in an older format; rebuilding to capture dependency engine constraints. Subsequent installs will be fast.",
+                );
+            }
+            Ok(None)
+        }
+        Some(fast)
+            if locked_packages_violate_before_cutoff(&fast.packages, input.before_cutoff_nanos) =>
+        {
+            if !input.json_output {
+                output::info(
+                    "Lockfile contains packages published after `--before` or missing publish timestamps; resolving again.",
                 );
             }
             Ok(None)
@@ -1951,6 +2030,7 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) emit_install_report: bool,
     pub(super) current_importer_snapshot: &'a lpm_lockfile::ImporterSnapshot,
     pub(super) firewall_bypass_report: Option<&'a super::FirewallBypassReport>,
+    pub(super) before_cutoff_nanos: Option<i128>,
 }
 
 pub(super) async fn run_offline_install_phase(
@@ -2012,6 +2092,7 @@ pub(super) async fn run_offline_install_phase(
         emit_install_report,
         current_importer_snapshot,
         firewall_bypass_report,
+        before_cutoff_nanos,
     } = input;
 
     if override_drift.changed() {
@@ -2105,6 +2186,7 @@ pub(super) async fn run_offline_install_phase(
         all_workspace_members,
         block_exotic_subdeps,
     )?;
+    enforce_before_cutoff_on_install_packages(&fast.packages, before_cutoff_nanos)?;
     let withheld_record = (!fast.linked_member_copies.is_empty()).then(|| {
         super::workspace::report_linked_member_copies(&fast.linked_member_copies, json_output);
         super::workspace::WithheldInstallRecord::new(project_dir)

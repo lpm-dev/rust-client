@@ -15,6 +15,7 @@ pub struct InstallGlobalOverrides {
     pub no_engine_strict: bool,
     pub min_release_age_override: Option<u64>,
     pub min_release_age_exclude: Vec<String>,
+    pub before_cutoff_nanos: Option<i128>,
     pub drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy,
     /// Composed `(EnforceMode, SkipPolicy)` for the install-time
     /// Sigstore verifier. Canonicalized from the
@@ -64,6 +65,7 @@ pub(super) async fn do_install(
             script_policy_override: overrides.script_policy_override,
             min_release_age_override: overrides.min_release_age_override,
             min_release_age_exclude: &overrides.min_release_age_exclude,
+            before_cutoff_nanos: overrides.before_cutoff_nanos,
             drift_ignore_policy: overrides.drift_ignore_policy.clone(),
             verify_policy: overrides.verify_policy.clone(),
         },

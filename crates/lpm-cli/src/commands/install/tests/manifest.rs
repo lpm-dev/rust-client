@@ -31,12 +31,172 @@ async fn lpm_install_preflight_refetches_when_requested_version_is_missing_from_
         .await;
 
     let (metadata, resolved_version) =
-        resolve_lpm_install_preflight(&client, &package_name, "1.0.1")
+        resolve_lpm_install_preflight(&client, &package_name, "1.0.1", None)
             .await
             .unwrap();
 
     assert_eq!(resolved_version, "1.0.1");
     assert!(metadata.versions.contains_key(&resolved_version));
+}
+
+#[tokio::test]
+async fn lpm_install_preflight_with_before_preserves_publication_unavailable_without_latest_tag() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let cache_dir = tempfile::tempdir().unwrap();
+    let package_name = lpm_common::PackageName::parse("@lpm.dev/acme.swift-logger").unwrap();
+    let client = lpm_registry::RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_cache_dir(Some(cache_dir.path().to_path_buf()));
+
+    let mut metadata = make_metadata(&["1.0.0"], "1.0.0");
+    metadata.dist_tags.clear();
+    metadata.latest_version = None;
+    metadata
+        .time
+        .insert("1.0.0".to_string(), "2025-01-01T00:00:00.000Z".to_string());
+    if let Some(version) = metadata.versions.get_mut("1.0.0") {
+        version.publication_status = Some("pending_review".to_string());
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/api/registry/@lpm.dev/acme.swift-logger"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&metadata))
+        .mount(&server)
+        .await;
+
+    let cutoff = lpm_resolver::parse_before_cutoff_nanos("2026-01-01").unwrap();
+    let err = resolve_lpm_install_preflight(&client, &package_name, "*", Some(cutoff))
+        .await
+        .expect_err("package without latest dist-tag must remain unavailable under --before");
+    assert!(
+        matches!(err, LpmError::PublicationUnavailable(_)),
+        "expected PublicationUnavailable, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn lpm_install_preflight_with_before_caps_wildcard_at_latest_tag() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let cache_dir = tempfile::tempdir().unwrap();
+    let package_name = lpm_common::PackageName::parse("@lpm.dev/acme.swift-logger").unwrap();
+    let client = lpm_registry::RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_cache_dir(Some(cache_dir.path().to_path_buf()));
+
+    let mut metadata = make_metadata(&["1.0.0", "2.0.0"], "1.0.0");
+    metadata
+        .time
+        .insert("1.0.0".to_string(), "2025-01-01T00:00:00.000Z".to_string());
+    metadata
+        .time
+        .insert("2.0.0".to_string(), "2025-06-01T00:00:00.000Z".to_string());
+
+    Mock::given(method("GET"))
+        .and(path("/api/registry/@lpm.dev/acme.swift-logger"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&metadata))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let cutoff = lpm_resolver::parse_before_cutoff_nanos("2026-01-01").unwrap();
+    let (_, resolved_version) =
+        resolve_lpm_install_preflight(&client, &package_name, "*", Some(cutoff))
+            .await
+            .unwrap();
+    assert_eq!(resolved_version, "1.0.0");
+}
+
+#[tokio::test]
+async fn lpm_install_preflight_with_before_refetches_stale_cache_on_no_matching_version() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let cache_dir = tempfile::tempdir().unwrap();
+    let package_name = lpm_common::PackageName::parse("@lpm.dev/acme.swift-logger").unwrap();
+    let client = lpm_registry::RegistryClient::new()
+        .with_base_url(server.uri())
+        .with_cache_dir(Some(cache_dir.path().to_path_buf()));
+
+    let mut stale = make_metadata(&["1.0.0"], "1.0.0");
+    stale
+        .time
+        .insert("1.0.0".to_string(), "2025-01-01T00:00:00.000Z".to_string());
+    Mock::given(method("GET"))
+        .and(path("/api/registry/@lpm.dev/acme.swift-logger"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&stale))
+        .expect(1)
+        .mount(&server)
+        .await;
+    client.get_package_metadata(&package_name).await.unwrap();
+
+    server.reset().await;
+    let mut fresh = make_metadata(&["1.0.0", "2.0.0"], "2.0.0");
+    fresh
+        .time
+        .insert("1.0.0".to_string(), "2025-01-01T00:00:00.000Z".to_string());
+    fresh
+        .time
+        .insert("2.0.0".to_string(), "2025-06-01T00:00:00.000Z".to_string());
+    Mock::given(method("GET"))
+        .and(path("/api/registry/@lpm.dev/acme.swift-logger"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&fresh))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let cutoff = lpm_resolver::parse_before_cutoff_nanos("2026-01-01").unwrap();
+    let (_, resolved_version) =
+        resolve_lpm_install_preflight(&client, &package_name, "^2.0.0", Some(cutoff))
+            .await
+            .unwrap();
+    assert_eq!(resolved_version, "2.0.0");
+}
+
+#[test]
+fn swift_requirement_for_install_pins_exact_when_before_cutoff_is_active() {
+    let cutoff = lpm_resolver::parse_before_cutoff_nanos("2026-01-01").unwrap();
+    let bare = swift_requirement_for_install(
+        &crate::save_spec::UserSaveIntent::Bare,
+        "1.2.0",
+        crate::save_spec::SaveFlags::default(),
+        Some(cutoff),
+    )
+    .unwrap();
+    assert_eq!(
+        bare,
+        crate::swift_manifest::SwiftRequirement::Exact("1.2.0".to_string())
+    );
+
+    let caret = swift_requirement_for_install(
+        &crate::save_spec::UserSaveIntent::Range("^1.0.0".to_string()),
+        "1.2.0",
+        crate::save_spec::SaveFlags::default(),
+        Some(cutoff),
+    )
+    .unwrap();
+    assert_eq!(
+        caret,
+        crate::swift_manifest::SwiftRequirement::Exact("1.2.0".to_string())
+    );
+
+    let normal_bare = swift_requirement_for_install(
+        &crate::save_spec::UserSaveIntent::Bare,
+        "1.2.0",
+        crate::save_spec::SaveFlags::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        normal_bare,
+        crate::swift_manifest::SwiftRequirement::UpToNextMajor("1.2.0".to_string())
+    );
 }
 
 // ── stage_packages_to_manifest behavior ─────────────────────

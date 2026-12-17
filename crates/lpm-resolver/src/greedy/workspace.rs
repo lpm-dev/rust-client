@@ -1005,7 +1005,7 @@ fn projection_satisfies_release_age_policy(
 ) -> bool {
     result.packages.iter().all(|package| {
         let canonical = CanonicalKey::from(&package.package);
-        if !policy.release_age_applies_to_package(&canonical) {
+        if !policy.time_cutoff_applies_to_package(&canonical) {
             return true;
         }
         let status = match result.cache.get(&canonical) {
@@ -1958,7 +1958,7 @@ fn select_union_peer_candidate<'a>(
     // the history holds could rank above them or change what's allowed.
     let known_versions_settle = !partial
         || (!policy.trust_policy_applies_to_package(&canonical_key)
-            && !policy.release_age_applies_to_package(&canonical_key)
+            && !policy.time_cutoff_applies_to_package(&canonical_key)
             && (overrides.is_empty() || !overrides.may_match_package(canonical)));
     let selected = |version: &crate::NpmVersion| UnionPeerCandidate::Selected {
         version: version.to_string(),
