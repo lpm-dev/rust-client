@@ -97,7 +97,7 @@ impl FaviconCache {
     }
 
     fn load_at(&mut self, project_dir: &Path, now: Instant) -> Option<Arc<[u8]>> {
-        if let Some(entry) = self.entries.get(project_dir) {
+        if let Some(entry) = self.entries.get_mut(project_dir) {
             match entry {
                 CachedEntry::Found {
                     rel_path,
@@ -105,11 +105,30 @@ impl FaviconCache {
                     bytes,
                     checked_at,
                 } => {
-                    if now.saturating_duration_since(*checked_at) < FOUND_RECHECK_TTL
-                        && let Some(current_stamp) = stat_safe_candidate(project_dir, rel_path)
-                        && current_stamp == *stamp
-                    {
-                        return Some(Arc::clone(bytes));
+                    if now.saturating_duration_since(*checked_at) < FOUND_RECHECK_TTL {
+                        if stat_safe_candidate(project_dir, rel_path) == Some(*stamp) {
+                            return Some(Arc::clone(bytes));
+                        }
+                    } else {
+                        // Only check higher-priority candidates on TTL expiry; if none appeared
+                        // and the current file's stamp matches, keep the existing Arc pointer
+                        // so downstream image caches never thrash.
+                        if let Some((better_rel, better_stamp, better_bytes)) =
+                            discover_favicon_before(project_dir, rel_path)
+                        {
+                            let better_arc: Arc<[u8]> = Arc::from(better_bytes);
+                            *entry = CachedEntry::Found {
+                                rel_path: better_rel,
+                                stamp: better_stamp,
+                                bytes: Arc::clone(&better_arc),
+                                checked_at: now,
+                            };
+                            return Some(better_arc);
+                        }
+                        if stat_safe_candidate(project_dir, rel_path) == Some(*stamp) {
+                            *checked_at = now;
+                            return Some(Arc::clone(bytes));
+                        }
                     }
                 }
                 CachedEntry::Missing { checked_at } => {
@@ -285,11 +304,19 @@ fn is_valid_bounded_ico(bytes: &[u8]) -> bool {
             }
             has_valid_entry = true;
         } else if payload.len() >= 40 {
-            // DIB (BITMAPINFOHEADER): biSize >= 40, biWidth > 0, |biHeight| / 2 (XOR+AND masks) <= cap.
+            // DIB (BITMAPINFOHEADER): only uncompressed RGB (BI_RGB = 0) with standard bit depths.
             let dib_size = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
             let dib_w = i32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
             let dib_h = i32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
-            if dib_size < 40 || dib_w <= 0 || dib_h == 0 {
+            let bit_count = u16::from_le_bytes([payload[14], payload[15]]);
+            let compression =
+                u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
+            if dib_size < 40
+                || dib_w <= 0
+                || dib_h == 0
+                || compression != 0
+                || !matches!(bit_count, 1 | 4 | 8 | 24 | 32)
+            {
                 return false;
             }
             let dib_w_u = dib_w as u32;
@@ -312,7 +339,22 @@ fn is_valid_bounded_ico(bytes: &[u8]) -> bool {
 }
 
 fn discover_favicon(project_dir: &Path) -> Option<(&'static str, FileStamp, Vec<u8>)> {
-    for rel in CANDIDATE_PATHS {
+    discover_favicon_in(project_dir, CANDIDATE_PATHS)
+}
+
+fn discover_favicon_before(
+    project_dir: &Path,
+    stop_at: &str,
+) -> Option<(&'static str, FileStamp, Vec<u8>)> {
+    let idx = CANDIDATE_PATHS.iter().position(|&p| p == stop_at)?;
+    discover_favicon_in(project_dir, &CANDIDATE_PATHS[..idx])
+}
+
+fn discover_favicon_in(
+    project_dir: &Path,
+    candidates: &[&'static str],
+) -> Option<(&'static str, FileStamp, Vec<u8>)> {
+    for &rel in candidates {
         let Some(file) = open_relative_no_symlinks(project_dir, rel) else {
             continue;
         };
@@ -446,6 +488,9 @@ mod tests {
         ico.extend_from_slice(&40u32.to_le_bytes());
         ico.extend_from_slice(&dib_w.to_le_bytes());
         ico.extend_from_slice(&dib_h.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+        ico.extend_from_slice(&32u16.to_le_bytes()); // 32 bpp
+        ico.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
         ico.resize(62, 0);
         ico
     }
@@ -543,6 +588,20 @@ mod tests {
             .load_at(temp.path(), t0 + FOUND_RECHECK_TTL + Duration::from_secs(1))
             .unwrap();
         assert_eq!(&*upgraded, &png[..]);
+
+        // Unchanged highest-priority icon after TTL keeps the exact same Arc pointer.
+        let kept = cache
+            .load_at(
+                temp.path(),
+                t0 + FOUND_RECHECK_TTL * 2 + Duration::from_secs(2),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&upgraded, &kept));
+
+        // ICO DIB with BI_JPEG (compression=4) must be rejected.
+        let mut jpeg_ico = make_ico_with_dib(32, 32, 32, 64);
+        jpeg_ico[22 + 16..22 + 20].copy_from_slice(&4u32.to_le_bytes());
+        assert!(!is_supported_raster_image(&jpeg_ico));
     }
 
     #[test]

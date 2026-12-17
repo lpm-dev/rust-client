@@ -12,8 +12,8 @@ use crate::model::{
     CacheBadge, LanAccess, SessionState, SessionView, Snapshot, ago, now_ms, snapshot_and_prune,
 };
 use crate::qr::{
-    HTTPS_TRUST_DOCS_URL, PhoneAccess, PhonePlan, encode_qr_bmp, recommended_qr_module_px,
-    resolve_phone_plan,
+    HTTPS_TRUST_DOCS_URL, HttpsTrustHint, PhoneAccess, PhonePlan, encode_qr_bmp,
+    recommended_qr_module_px, resolve_phone_plan,
 };
 use lpm_common::LpmRoot;
 use lpm_runner::dev_session::{DevSessionId, ReadinessEvidence, TunnelAccess};
@@ -68,6 +68,7 @@ enum WorkerRequest {
         generation: u64,
         title: String,
         request_id: u64,
+        is_refresh: bool,
     },
     RevealFolder(PathBuf),
 }
@@ -161,7 +162,7 @@ enum MainMessage {
     Resolved(Result<String, String>, UrlUse, CheckedAt),
     /// Verified phone-reachable destinations, tagged with its presentation
     /// request ID so stale replies after closing or switching are discarded.
-    PhoneResolved(Result<PhonePlan, String>, CheckedAt, u64),
+    PhoneResolved(Result<PhonePlan, String>, CheckedAt, u64, bool),
     FolderChecked(Result<PathBuf, String>),
     /// Acknowledge through the sender, then show the popover.
     Reveal(Ticket, Option<std::time::Duration>),
@@ -228,10 +229,10 @@ impl PhoneViewState {
                     | PhoneAccess::UnknownTunnel { .. }
             )
         });
-        if had_lan != session.lan.is_some() {
+        if had_lan && session.lan.is_none() {
             return false;
         }
-        if had_tunnel != session.tunnel.is_some() {
+        if had_tunnel && session.tunnel.is_none() {
             return false;
         }
         true
@@ -444,10 +445,13 @@ define_class!(
 
         #[unsafe(method(workspaceDidWake:))]
         fn workspace_did_wake(&self, _notification: &NSNotification) {
-            {
+            let had_phone = {
                 let mut state = self.ivars().state.borrow_mut();
-                state.phone = None;
                 state.phone_request_id = state.phone_request_id.wrapping_add(1);
+                state.phone.take().is_some()
+            };
+            if had_phone && self.popover_shown() {
+                self.render();
             }
             self.keep_reachable();
             self.records_changed();
@@ -875,11 +879,31 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             ));
                         }
                         WorkerRequest::ResolvePhone {
-                            id,
-                            generation,
-                            title,
-                            request_id,
+                            mut id,
+                            mut generation,
+                            mut title,
+                            mut request_id,
+                            mut is_refresh,
                         } => {
+                            // Coalesce queued phone-resolve requests so only the latest runs.
+                            while let Ok(next) = receiver.try_recv() {
+                                match next {
+                                    WorkerRequest::ResolvePhone {
+                                        id: next_id,
+                                        generation: next_gen,
+                                        title: next_title,
+                                        request_id: next_req,
+                                        is_refresh: next_refresh,
+                                    } => {
+                                        id = next_id;
+                                        generation = next_gen;
+                                        title = next_title;
+                                        request_id = next_req;
+                                        is_refresh = next_refresh;
+                                    }
+                                    other => pending.push_back(other),
+                                }
+                            }
                             let began = continuous_clock();
                             let started = std::time::Instant::now();
                             let resolved = resolve_phone_plan(&root, &id, generation, Some(title));
@@ -890,6 +914,7 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                                     ran: started.elapsed(),
                                 },
                                 request_id,
+                                is_refresh,
                             ));
                         }
                         WorkerRequest::KeepReachable(control) => {
@@ -1126,6 +1151,10 @@ impl Controller {
                     if refresh.error.is_some() && phone.is_some() {
                         *phone = None;
                         *phone_request_id = phone_request_id.wrapping_add(1);
+                        *notice = Some(
+                            "Couldn't refresh sessions, so the phone QR view was closed."
+                                .to_string(),
+                        );
                         phone_invalidated = true;
                     } else if let Some(snapshot) = refresh.snapshot.as_ref() {
                         if !expanded.is_empty() {
@@ -1163,6 +1192,7 @@ impl Controller {
                         generation,
                         title,
                         request_id,
+                        is_refresh: true,
                     });
                 }
                 // A closed popover is built when it next opens.
@@ -1205,7 +1235,7 @@ impl Controller {
                     self.render();
                 }
             }
-            MainMessage::PhoneResolved(result, checked, request_id) => {
+            MainMessage::PhoneResolved(result, checked, request_id, is_refresh) => {
                 if !self.popover_shown() {
                     return;
                 }
@@ -1221,31 +1251,48 @@ impl Controller {
                 };
                 match fresh {
                     Ok(plan) => {
-                        let mut state = self.ivars().state.borrow_mut();
-                        if state.phone_request_id != request_id {
-                            return;
+                        let unchanged = {
+                            let mut state = self.ivars().state.borrow_mut();
+                            if state.phone_request_id != request_id {
+                                return;
+                            }
+                            if is_refresh
+                                && state.phone.as_ref().is_some_and(|prev| prev.plan == plan)
+                            {
+                                true
+                            } else {
+                                let selected = state
+                                    .phone
+                                    .as_ref()
+                                    .and_then(|prev| prev.plan.destinations.get(prev.selected))
+                                    .and_then(|prev_dest| {
+                                        plan.destinations
+                                            .iter()
+                                            .position(|dest| dest.url == prev_dest.url)
+                                    })
+                                    .unwrap_or(0);
+                                state.notice = None;
+                                state.phone = Some(PhoneViewState { plan, selected });
+                                false
+                            }
+                        };
+                        if !unchanged {
+                            self.render();
                         }
-                        let selected = state
-                            .phone
-                            .as_ref()
-                            .and_then(|prev| prev.plan.destinations.get(prev.selected))
-                            .and_then(|prev_dest| {
-                                plan.destinations
-                                    .iter()
-                                    .position(|dest| dest.url == prev_dest.url)
-                            })
-                            .unwrap_or(0);
-                        state.notice = None;
-                        state.phone = Some(PhoneViewState { plan, selected });
-                        drop(state);
-                        self.render();
                     }
                     Err(error) => {
+                        // On a background refresh, keep an active QR view visible if a
+                        // transient scan or timeout occurred; snapshot validation handles
+                        // real session loss or generation changes.
+                        if is_refresh {
+                            return;
+                        }
                         let mut state = self.ivars().state.borrow_mut();
                         if state.phone_request_id != request_id {
                             return;
                         }
                         state.phone = None;
+                        state.saved_scroll_origin = None;
                         state.notice = Some(lpm_common::sanitize_server_text(&error, 200));
                         drop(state);
                         self.request_refresh();
@@ -1354,10 +1401,13 @@ impl Controller {
                     generation,
                     title,
                     request_id,
+                    is_refresh: false,
                 });
                 if sent.is_err() {
-                    self.ivars().state.borrow_mut().notice =
-                        Some("The background scan stopped.".to_string());
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.saved_scroll_origin = None;
+                    state.notice = Some("The background scan stopped.".to_string());
+                    drop(state);
                     self.render();
                 }
             }
@@ -1823,6 +1873,7 @@ impl ViewBuilder<'_> {
         let container = vertical(mtm, 10.0);
 
         let back = self.action_button("← Back", RowAction::ClosePhone, Some("\u{1b}"));
+        back.setAccessibilityLabel(Some(&NSString::from_str("Back")));
         let heading = label(mtm, "Test on phone", Tone::Strong);
         container.addArrangedSubview(&full_width(horizontal(
             mtm,
@@ -1838,12 +1889,12 @@ impl ViewBuilder<'_> {
                 "No reachable local network address was found for this server right now."
             };
             container.addArrangedSubview(&wrapping(mtm, headline, Tone::Primary));
-            container.addArrangedSubview(&wrapping(
-                mtm,
-                "Start it with local network access so devices on the same Wi-Fi can open it:",
-                Tone::Secondary,
-            ));
             if let Some(cmd) = phone.plan.network_hint_command.as_deref() {
+                container.addArrangedSubview(&wrapping(
+                    mtm,
+                    "Start it with local network access so devices on the same Wi-Fi can open it:",
+                    Tone::Secondary,
+                ));
                 let cmd_label = label(mtm, cmd, Tone::Strong);
                 let copy = self.action_button(
                     "Copy command",
@@ -1860,28 +1911,47 @@ impl ViewBuilder<'_> {
         }
 
         if phone.plan.destinations.len() > 1 {
-            // Wrap selector pills in rows of two with a trailing spacer so buttons
-            // neither stretch awkwardly nor overflow the popover width.
-            for chunk_start in (0..phone.plan.destinations.len()).step_by(2) {
-                let chunk_end = (chunk_start + 2).min(phone.plan.destinations.len());
-                let mut row_views: Vec<Retained<NSView>> = Vec::with_capacity(3);
-                for idx in chunk_start..chunk_end {
-                    let dest = &phone.plan.destinations[idx];
-                    let text = if idx == phone.selected {
-                        format!("● {}", dest.label)
-                    } else {
-                        dest.label.clone()
-                    };
-                    let pill = self.pill(
-                        &text,
-                        &format!("Show QR code for {}", dest.url),
-                        RowAction::SelectPhoneDestination(idx),
-                    );
-                    row_views.push(as_view(&pill));
+            // Pack pills by measured intrinsic width against LINE_WIDTH so wide IPv6
+            // labels get their own row instead of colliding or truncating.
+            const PILL_GAP: CGFloat = 6.0;
+            let mut current_row: Vec<Retained<NSView>> = Vec::new();
+            let mut current_width: CGFloat = 0.0;
+            for (idx, dest) in phone.plan.destinations.iter().enumerate() {
+                let is_selected = idx == phone.selected;
+                let text = if is_selected {
+                    format!("● {}", dest.label)
+                } else {
+                    dest.label.clone()
+                };
+                let description = if is_selected {
+                    format!("Selected: {}, {}", dest.label, dest.url)
+                } else {
+                    format!("{}, {}", dest.label, dest.url)
+                };
+                let pill = self.pill(&text, &description, RowAction::SelectPhoneDestination(idx));
+                let pill_width = pill.intrinsicContentSize().width;
+                let needed = if current_row.is_empty() {
+                    pill_width
+                } else {
+                    current_width + PILL_GAP + pill_width
+                };
+                if !current_row.is_empty() && needed > LINE_WIDTH {
+                    current_row.push(spacer(mtm));
+                    let refs: Vec<&NSView> = current_row.iter().map(|v| &**v).collect();
+                    container.addArrangedSubview(&full_width(horizontal(mtm, PILL_GAP, &refs)));
+                    current_row.clear();
+                    current_width = 0.0;
                 }
-                row_views.push(spacer(mtm));
-                let refs: Vec<&NSView> = row_views.iter().map(|v| &**v).collect();
-                container.addArrangedSubview(&full_width(horizontal(mtm, 6.0, &refs)));
+                if !current_row.is_empty() {
+                    current_width += PILL_GAP;
+                }
+                current_width += pill_width;
+                current_row.push(as_view(&pill));
+            }
+            if !current_row.is_empty() {
+                current_row.push(spacer(mtm));
+                let refs: Vec<&NSView> = current_row.iter().map(|v| &**v).collect();
+                container.addArrangedSubview(&full_width(horizontal(mtm, PILL_GAP, &refs)));
             }
         }
 
@@ -1949,18 +2019,29 @@ impl ViewBuilder<'_> {
                     Tone::Warning,
                 ));
             }
-            if dest.https_untrusted_hint {
-                container.addArrangedSubview(&wrapping(
-                    mtm,
-                    "Phone trust unverified: your phone must trust LPM's local HTTPS certificate.",
-                    Tone::Warning,
-                ));
-                let guide = self.action_button(
-                    "HTTPS setup guide ↗",
-                    RowAction::OpenExternalUrl(HTTPS_TRUST_DOCS_URL),
-                    None,
-                );
-                container.addArrangedSubview(&guide);
+            match dest.https_trust_hint {
+                HttpsTrustHint::LpmCa => {
+                    container.addArrangedSubview(&wrapping(
+                        mtm,
+                        "Phone trust unverified: your phone must trust LPM's local HTTPS certificate.",
+                        Tone::Warning,
+                    ));
+                    let guide = self.action_button(
+                        "HTTPS setup guide ↗",
+                        RowAction::OpenExternalUrl(HTTPS_TRUST_DOCS_URL),
+                        None,
+                    );
+                    guide.setAccessibilityLabel(Some(&NSString::from_str("HTTPS setup guide")));
+                    container.addArrangedSubview(&guide);
+                }
+                HttpsTrustHint::CustomServer => {
+                    container.addArrangedSubview(&wrapping(
+                        mtm,
+                        "Phone trust unverified: your phone must trust this server's HTTPS certificate.",
+                        Tone::Warning,
+                    ));
+                }
+                HttpsTrustHint::None => {}
             }
         }
 
@@ -2246,7 +2327,9 @@ fn detail_lines(session: &SessionView, observed_at_ms: u64) -> Vec<String> {
             TunnelAccess::Unknown => format!("Internet: a tunnel forwards {address}"),
         });
     }
-    if let Some(preview) = session.preview.as_ref()
+    if session.state == SessionState::Ready
+        && let Some(preview) = session.preview.as_ref()
+        && preview.listening
         && session.display_address() != preview.url
     {
         lines.push(format!("Preview: {}", preview.url));
@@ -2462,6 +2545,7 @@ fn project_icon_tile(
     if let Some(image) = favicon_image {
         tile.setFillColor(&NSColor::controlBackgroundColor());
         let image_view = NSImageView::imageViewWithImage(&image, mtm);
+        image_view.setAccessibilityElement(false);
         image_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
         image_view.setTranslatesAutoresizingMaskIntoConstraints(false);
         let tile_content = NSView::new(mtm);
@@ -2487,6 +2571,7 @@ fn project_icon_tile(
         let (initial, (r, g, b)) = project_monogram(project_name);
         tile.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0));
         let letter = NSTextField::labelWithString(&NSString::from_str(&initial.to_string()), mtm);
+        letter.setAccessibilityElement(false);
         letter.setFont(Some(&NSFont::boldSystemFontOfSize(14.0)));
         letter.setTextColor(Some(&NSColor::whiteColor()));
         letter.setAlignment(NSTextAlignment::Center);
@@ -3347,7 +3432,7 @@ mod tests {
                         scheme: lpm_common::LocalScheme::Http,
                         port: 3000,
                     },
-                    https_untrusted_hint: false,
+                    https_trust_hint: HttpsTrustHint::None,
                     requires_tunnel_token: false,
                 }],
                 warnings: Vec::new(),
@@ -3364,6 +3449,17 @@ mod tests {
         };
 
         assert!(phone.still_matches(&make_snapshot(session.clone())));
+
+        // A LAN session whose plan currently has zero reachable destinations must NOT
+        // falsely invalidate on refresh.
+        let empty_lan_phone = PhoneViewState {
+            plan: PhonePlan {
+                destinations: Vec::new(),
+                ..phone.plan.clone()
+            },
+            selected: 0,
+        };
+        assert!(empty_lan_phone.still_matches(&make_snapshot(session.clone())));
 
         let mut next_gen = session.clone();
         next_gen.generation = Some(3);

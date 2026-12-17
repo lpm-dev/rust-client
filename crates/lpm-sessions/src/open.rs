@@ -409,7 +409,7 @@ fn surely_takes(listener: &lpm_runner::ports::ListeningPort, address: IpAddr) ->
 
 /// Whether `listener` could accept connections to `address`: anything the
 /// table doesn't describe precisely could.
-fn may_take(listener: &lpm_runner::ports::ListeningPort, address: IpAddr) -> bool {
+pub(crate) fn may_take(listener: &lpm_runner::ports::ListeningPort, address: IpAddr) -> bool {
     use lpm_runner::ports::ListeningAddressFamily;
 
     match listener.address.as_deref() {
@@ -428,7 +428,7 @@ fn may_take(listener: &lpm_runner::ports::ListeningPort, address: IpAddr) -> boo
 const CONNECT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// An IPv4-mapped IPv6 address as the IPv4 address it reaches.
-fn canonical(address: IpAddr) -> IpAddr {
+pub(crate) fn canonical(address: IpAddr) -> IpAddr {
     match address {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(address, IpAddr::V4),
         IpAddr::V4(_) => address,

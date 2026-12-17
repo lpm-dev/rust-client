@@ -446,8 +446,9 @@ impl SessionView {
                 .as_ref()
                 .is_some_and(|preview| preview.listening)
             && let Some(host) = self.proxy_hosts.iter().find(|host| {
-                host.len() > ".localhost".len()
-                    && host[host.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost")
+                let bytes = host.as_bytes();
+                bytes.len() > ".localhost".len()
+                    && bytes[bytes.len() - ".localhost".len()..].eq_ignore_ascii_case(b".localhost")
             })
         {
             return host.clone();
@@ -503,12 +504,11 @@ pub fn snapshot_and_prune(root: &LpmRoot, labels: &mut LabelCache) -> Result<Sna
 /// names and it shows no cache state.
 pub fn snapshot_of(root: &LpmRoot, id_prefix: &str) -> Result<Snapshot, LpmError> {
     let observation = lpm_runner::dev_session::observe_sessions_with_id(root, id_prefix)?;
-    Ok(snapshot_from(
-        &observation,
-        ProjectLabel::of_folder,
-        |_| None,
-        now_ms(),
-    ))
+    Ok(snapshot_from_observation(&observation))
+}
+
+pub(crate) fn snapshot_from_observation(observation: &DevSessionObservation) -> Snapshot {
+    snapshot_from(observation, ProjectLabel::of_folder, |_| None, now_ms())
 }
 
 /// The recorded cache checks of `root`, each read once.
