@@ -1114,6 +1114,10 @@ fn prepare_shim_command(manager: &str, args: Vec<OsString>) -> Result<Command, L
                 .args(args)
                 .current_dir(dir.unwrap_or(cwd))
                 .env("PATH", path_without_shims(&path)?)
+                .env(
+                    lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV,
+                    "1",
+                )
                 .env_remove(LOG_ENV)
                 .env_remove(STARTED_ENV)
                 .env_remove(USER_AGENT_ENV);

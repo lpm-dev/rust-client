@@ -1106,6 +1106,9 @@ fn apply_lpm_env<S: LpmEnvSink>(cmd: &mut S, project: &TempProject) {
     cmd.remove_env("LPM_PREFER_OFFLINE");
     cmd.remove_env("LPM_VERIFY_DEPS_BEFORE_RUN");
     cmd.remove_env("LPM_DEPS_VERIFIED");
+    cmd.remove_env("LPM_PM_ON_FAIL");
+    cmd.remove_env("LPM_PM_POLICY_WARNED");
+    cmd.remove_env("LPM_INTERNAL_NESTED_PM_TRANSLATED");
     cmd.remove_env("LPM_INTERNAL_INSTALL_LIFECYCLE");
     cmd.remove_env("ALL_PROXY");
     cmd.remove_env("NO_PROXY");

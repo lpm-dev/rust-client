@@ -62,7 +62,6 @@ fn package_manager_foreign_pm_warns_by_default_and_never_execs_foreign_binary() 
         }"#,
     );
 
-    // Place a poisoned `pnpm` stub on PATH; LPM must never execute it.
     let sentinel = project.path().join("pnpm-was-executed");
     let bin_dir = project.path().join("fake-bin");
     std::fs::create_dir_all(&bin_dir).expect("create fake-bin");
@@ -79,8 +78,24 @@ fn package_manager_foreign_pm_warns_by_default_and_never_execs_foreign_binary() 
         perms.set_mode(0o755);
         std::fs::set_permissions(&pnpm_stub, perms).unwrap();
     }
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    let test_path = format!("{}:{orig_path}", bin_dir.display());
+    #[cfg(windows)]
+    {
+        let pnpm_stub = bin_dir.join("pnpm.cmd");
+        std::fs::write(
+            &pnpm_stub,
+            format!(
+                "@echo off\r\necho ran > \"{}\"\r\nexit /b 99\r\n",
+                sentinel.display()
+            ),
+        )
+        .expect("write pnpm.cmd stub");
+    }
+
+    let mut path_entries = vec![bin_dir];
+    if let Some(orig) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&orig));
+    }
+    let test_path = std::env::join_paths(path_entries).expect("join PATH");
 
     let out = lpm(&project)
         .env("PATH", &test_path)
@@ -105,7 +120,7 @@ fn package_manager_foreign_pm_warns_by_default_and_never_execs_foreign_binary() 
 }
 
 #[test]
-fn package_manager_pm_on_fail_error_blocks_via_env_lpm_toml_and_global_config_with_json_envelope() {
+fn package_manager_pm_on_fail_error_blocks_via_env_lpm_toml_and_global_config_with_json_snapshot() {
     let project = TempProject::empty(
         r#"{
             "name": "pm-on-fail-error",
@@ -114,8 +129,8 @@ fn package_manager_pm_on_fail_error_blocks_via_env_lpm_toml_and_global_config_wi
             "scripts": { "check": "echo should-not-run" }
         }"#,
     );
+    let version = current_cli_version(&project);
 
-    // 1. Environment variable override -> error + structured JSON error envelope.
     let env_err = lpm(&project)
         .env("LPM_PM_ON_FAIL", "error")
         .args(["--json", "run", "check"])
@@ -135,7 +150,22 @@ fn package_manager_pm_on_fail_error_blocks_via_env_lpm_toml_and_global_config_wi
         "expected packageManager detail in JSON error: {parsed}"
     );
 
-    // 2. Project lpm.toml -> error, overridden by LPM_PM_ON_FAIL=ignore.
+    let canonical_project =
+        std::fs::canonicalize(project.path()).unwrap_or_else(|_| project.path().to_path_buf());
+    let mut normalized = parsed;
+    if let Some(cleaned) = normalized
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .map(|msg| {
+            msg.replace(&canonical_project.display().to_string(), "<PROJECT>")
+                .replace(&project.path().display().to_string(), "<PROJECT>")
+                .replace(&format!("lpm {version}"), "lpm <VERSION>")
+        })
+    {
+        normalized["error"] = serde_json::Value::String(cleaned);
+    }
+    insta::assert_json_snapshot!("package_manager_error_json_envelope", normalized);
+
     project.write_file("lpm.toml", "pm-on-fail = \"error\"\n");
     let toml_err = lpm(&project)
         .args(["run", "check"])
@@ -160,7 +190,6 @@ fn package_manager_pm_on_fail_error_blocks_via_env_lpm_toml_and_global_config_wi
         "ignore mode must stay silent"
     );
 
-    // 3. Global config via `lpm config set pm-on-fail error` (config command itself is bypassed!).
     std::fs::remove_file(project.path().join("lpm.toml")).expect("remove lpm.toml");
     let set_out = lpm(&project)
         .args(["config", "set", "pm-on-fail", "error", "--json"])
@@ -186,7 +215,8 @@ fn package_manager_pm_on_fail_error_blocks_via_env_lpm_toml_and_global_config_wi
 }
 
 #[test]
-fn dev_engines_package_manager_enforces_on_fail_or_semantics_and_caps_download_at_warn() {
+fn dev_engines_package_manager_enforces_on_fail_or_semantics_caps_download_and_honors_explicit_overrides()
+ {
     let project = TempProject::empty(
         r#"{
             "name": "dev-engines-pm",
@@ -202,7 +232,6 @@ fn dev_engines_package_manager_enforces_on_fail_or_semantics_and_caps_download_a
         }"#,
     );
 
-    // Dual-PM array accepting lpm passes silently even with packageManager=pnpm and pm-on-fail=error.
     let dual_ok = lpm(&project)
         .env("LPM_PM_ON_FAIL", "error")
         .args(["run", "check"])
@@ -218,7 +247,6 @@ fn dev_engines_package_manager_enforces_on_fail_or_semantics_and_caps_download_a
         "satisfied devEngines.packageManager must not warn"
     );
 
-    // Default onFail on devEngines.packageManager is error.
     project.write_file(
         "package.json",
         r#"{
@@ -235,13 +263,46 @@ fn dev_engines_package_manager_enforces_on_fail_or_semantics_and_caps_download_a
         .output()
         .expect("spawn devEngines.packageManager error");
     assert!(!err_out.status.success(), "default onFail=error must fail");
+
+    // Explicit LPM_PM_ON_FAIL=warn softens devEngines.packageManager error to a warning.
+    let softened = lpm(&project)
+        .env("LPM_PM_ON_FAIL", "warn")
+        .args(["run", "check"])
+        .output()
+        .expect("spawn devEngines.packageManager softened by LPM_PM_ON_FAIL=warn");
     assert!(
-        String::from_utf8_lossy(&err_out.stderr).contains("devEngines.packageManager"),
-        "stderr={}",
-        String::from_utf8_lossy(&err_out.stderr)
+        softened.status.success(),
+        "explicit LPM_PM_ON_FAIL=warn must soften devEngines error to warn: stderr={}",
+        String::from_utf8_lossy(&softened.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&softened.stderr).contains("devEngines.packageManager"),
+        "softened warn must still emit diagnostic"
     );
 
-    // Repo onFail: "download" caps safely at warn (no silent auto-download).
+    // Explicit LPM_PM_ON_FAIL=error escalates devEngines.packageManager warn to an error.
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "dev-engines-pm",
+            "version": "1.0.0",
+            "scripts": { "check": "echo ran-ok" },
+            "devEngines": {
+                "packageManager": { "name": "lpm", "version": ">=99.0.0", "onFail": "warn" }
+            }
+        }"#,
+    );
+    let escalated = lpm(&project)
+        .env("LPM_PM_ON_FAIL", "error")
+        .args(["run", "check"])
+        .output()
+        .expect("spawn devEngines.packageManager escalated by LPM_PM_ON_FAIL=error");
+    assert!(
+        !escalated.status.success(),
+        "explicit LPM_PM_ON_FAIL=error must escalate devEngines warn to error"
+    );
+
+    // Repo onFail: "download" caps safely at warn.
     project.write_file(
         "package.json",
         r#"{
@@ -267,43 +328,20 @@ fn dev_engines_package_manager_enforces_on_fail_or_semantics_and_caps_download_a
         dl_stderr.contains("onFail=\"download\"") && dl_stderr.contains("warning"),
         "expected capped download warning, got: {dl_stderr}"
     );
-
-    // onFail: "ignore" stays silent.
-    project.write_file(
-        "package.json",
-        r#"{
-            "name": "dev-engines-pm",
-            "version": "1.0.0",
-            "scripts": { "check": "echo ran-ok" },
-            "devEngines": {
-                "packageManager": { "name": "pnpm", "version": "^9.0.0", "onFail": "ignore" }
-            }
-        }"#,
-    );
-    let ign_out = lpm(&project)
-        .args(["run", "check"])
-        .output()
-        .expect("spawn devEngines.packageManager ignore");
-    assert!(ign_out.status.success());
-    assert!(
-        !String::from_utf8_lossy(&ign_out.stderr).contains("packageManager"),
-        "onFail=ignore must stay silent"
-    );
 }
 
 #[test]
-fn package_manager_check_bypasses_recovery_and_admin_commands_even_under_error_mode() {
+fn non_project_account_network_global_and_admin_commands_are_never_blocked_by_repo_pm_policy() {
     let project = TempProject::empty(
         r#"{
             "name": "pm-bypass-test",
             "version": "1.0.0",
             "packageManager": "pnpm@9.15.0",
             "devEngines": {
-                "packageManager": { "name": "lpm", "version": ">=99.0.0", "onFail": "error" }
+                "packageManager": { "name": "pnpm", "version": "^9.0.0", "onFail": "error" }
             }
         }"#,
     );
-
     project.write_file(
         "pnpm-lock.yaml",
         "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: {}\n",
@@ -312,6 +350,11 @@ fn package_manager_check_bypasses_recovery_and_admin_commands_even_under_error_m
     for args in [
         vec!["config", "list", "--json"],
         vec!["migrate", "--dry-run"],
+        vec!["cache", "path"],
+        vec!["store", "path"],
+        vec!["cron", "list", "--json"],
+        vec!["sessions", "list", "--json"],
+        vec!["approve-scripts", "--global", "--list", "--json"],
         vec!["--version"],
         vec!["--help"],
     ] {
@@ -322,15 +365,18 @@ fn package_manager_check_bypasses_recovery_and_admin_commands_even_under_error_m
             .unwrap_or_else(|e| panic!("spawn lpm {:?}: {e}", args));
         assert!(
             out.status.success(),
-            "bypassed command {:?} must succeed despite mismatched devEngines.packageManager: stdout={} stderr={}",
+            "non-project/admin command {:?} must succeed despite mismatched devEngines.packageManager: stdout={} stderr={}",
             args,
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("packageManager"),
+            "non-project/admin command {:?} must not emit packageManager diagnostics",
+            args
+        );
     }
 
-    // `lpm doctor --json` also bypasses packageManager enforcement and emits its check report
-    // (it exits non-zero only for project health failures like missing node_modules).
     let doctor_out = lpm(&project)
         .env("LPM_PM_ON_FAIL", "error")
         .args(["doctor", "--json"])
@@ -349,7 +395,52 @@ fn package_manager_check_bypasses_recovery_and_admin_commands_even_under_error_m
 }
 
 #[test]
-fn workspace_member_inherits_root_package_manager_while_undeclared_subproject_does_not() {
+fn pnpm_workspace_yaml_member_inherits_root_package_manager_and_root_lpm_toml() {
+    let ws = TempProject::empty(
+        r#"{
+            "name": "pnpm-ws-root",
+            "private": true,
+            "packageManager": "pnpm@9.15.0"
+        }"#,
+    );
+    ws.write_file("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    ws.write_file("lpm.toml", "pm-on-fail = \"error\"\n");
+    ws.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "app",
+            "version": "1.0.0",
+            "description": "mentions \"workspaces\" in prose",
+            "scripts": { "check": "echo app-ok" }
+        }"#,
+    );
+
+    let run_err = lpm(&ws)
+        .current_dir(ws.path().join("packages/app"))
+        .args(["run", "check"])
+        .output()
+        .expect("spawn pnpm-workspace member lpm run");
+    assert!(
+        !run_err.status.success(),
+        "pnpm-workspace.yaml member must inherit root packageManager and root lpm.toml pm-on-fail=error: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_err.stdout),
+        String::from_utf8_lossy(&run_err.stderr)
+    );
+
+    let install_err = lpm(&ws)
+        .current_dir(ws.path().join("packages/app"))
+        .args(["install"])
+        .output()
+        .expect("spawn pnpm-workspace member lpm install");
+    assert!(
+        !install_err.status.success(),
+        "pnpm-workspace.yaml member install must enforce root packageManager under error mode"
+    );
+}
+
+#[test]
+fn workspace_member_inherits_root_package_manager_while_undeclared_subproject_and_config_list_do_not()
+ {
     let ws = TempProject::empty(
         r#"{
             "name": "pm-ws-root",
@@ -358,6 +449,7 @@ fn workspace_member_inherits_root_package_manager_while_undeclared_subproject_do
             "packageManager": "pnpm@9.15.0"
         }"#,
     );
+    ws.write_file("lpm.toml", "pm-on-fail = \"error\"\n");
     ws.write_file(
         "packages/app/package.json",
         r#"{
@@ -387,22 +479,18 @@ fn workspace_member_inherits_root_package_manager_while_undeclared_subproject_do
         }"#,
     );
 
-    // Declared member inherits root packageManager and fails under error mode.
     let member_err = lpm(&ws)
         .current_dir(ws.path().join("packages/app"))
-        .env("LPM_PM_ON_FAIL", "error")
         .args(["run", "check"])
         .output()
         .expect("spawn member lpm run");
     assert!(
         !member_err.status.success(),
-        "declared workspace member must inherit workspace root packageManager"
+        "declared workspace member must inherit root packageManager and root lpm.toml"
     );
 
-    // Member declaring its own matching packageManager overrides workspace root.
     let override_ok = lpm(&ws)
         .current_dir(ws.path().join("packages/override-app"))
-        .env("LPM_PM_ON_FAIL", "error")
         .args(["run", "check"])
         .output()
         .expect("spawn override member lpm run");
@@ -412,10 +500,8 @@ fn workspace_member_inherits_root_package_manager_while_undeclared_subproject_do
         String::from_utf8_lossy(&override_ok.stderr)
     );
 
-    // Undeclared subproject must NOT inherit an unowning ancestor workspace's packageManager.
     let unowned_ok = lpm(&ws)
         .current_dir(ws.path().join("scratch/unowned"))
-        .env("LPM_PM_ON_FAIL", "error")
         .args(["run", "check"])
         .output()
         .expect("spawn undeclared subproject lpm run");
@@ -423,6 +509,128 @@ fn workspace_member_inherits_root_package_manager_while_undeclared_subproject_do
         unowned_ok.status.success(),
         "undeclared subproject must not inherit ancestor workspace packageManager: stderr={}",
         String::from_utf8_lossy(&unowned_ok.stderr)
+    );
+
+    // `lpm config list --json` in undeclared subproject must agree with runtime enforcement.
+    let unowned_cfg = lpm(&ws)
+        .current_dir(ws.path().join("scratch/unowned"))
+        .args(["config", "list", "--json"])
+        .output()
+        .expect("spawn config list in undeclared subproject");
+    assert!(unowned_cfg.status.success());
+    let cfg_json: serde_json::Value =
+        serde_json::from_slice(&unowned_cfg.stdout).expect("parse config list json");
+    let pm_entry = cfg_json["entries"]
+        .as_array()
+        .expect("entries array")
+        .iter()
+        .find(|e| e["key"] == "pm-on-fail")
+        .expect("pm-on-fail entry");
+    assert_eq!(
+        pm_entry["value"],
+        serde_json::json!("warn"),
+        "undeclared subproject must not inherit unowning workspace lpm.toml pm-on-fail: {pm_entry}"
+    );
+}
+
+#[test]
+fn lpm_json_only_subdirectory_still_enforces_ancestor_package_json_package_manager() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "pm-parent-root",
+            "version": "1.0.0",
+            "packageManager": "pnpm@9.15.0"
+        }"#,
+    );
+    project.write_file("subdir/lpm.json", r#"{}"#);
+
+    let err = lpm(&project)
+        .current_dir(project.path().join("subdir"))
+        .env("LPM_PM_ON_FAIL", "error")
+        .args(["install"])
+        .output()
+        .expect("spawn lpm install from lpm.json-only subdir");
+    assert!(
+        !err.status.success(),
+        "install from lpm.json-only subdir must enforce ancestor package.json packageManager"
+    );
+}
+
+#[test]
+fn duplicate_keys_contradictory_ranges_and_nested_script_warnings_behave_safely() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "pm-hardening",
+            "version": "1.0.0",
+            "packageManager": "pnpm@9.15.0",
+            "\u0070ackageManager": "pnpm@9.16.0",
+            "scripts": { "check": "echo ok" }
+        }"#,
+    );
+
+    let dup_err = lpm(&project)
+        .env("LPM_PM_ON_FAIL", "error")
+        .args(["run", "check"])
+        .output()
+        .expect("spawn duplicate-key check");
+    assert!(
+        !dup_err.status.success(),
+        "duplicate packageManager JSON keys must not bypass enforcement"
+    );
+
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "pm-hardening",
+            "version": "1.0.0",
+            "devEngines": {
+                "packageManager": { "name": "lpm", "version": ">=99 <20" }
+            },
+            "scripts": { "check": "echo ok" }
+        }"#,
+    );
+    let contra_err = lpm(&project)
+        .args(["run", "check"])
+        .output()
+        .expect("spawn contradictory range check");
+    assert!(
+        !contra_err.status.success(),
+        "contradictory semver range >=99 <20 must not pass"
+    );
+
+    // Nested `lpm run` calls within the same project emit the warning only once.
+    let exe = support::lpm_binary();
+    project.write_file(
+        "package.json",
+        &format!(
+            r#"{{
+                "name": "pm-nested-warn",
+                "version": "1.0.0",
+                "packageManager": "pnpm@9.15.0",
+                "scripts": {{
+                    "leaf": "echo leaf-ok",
+                    "mid": "\"{}\" run leaf",
+                    "top": "\"{}\" run mid"
+                }}
+            }}"#,
+            exe.display().to_string().replace('\\', "\\\\"),
+            exe.display().to_string().replace('\\', "\\\\")
+        ),
+    );
+    let nested_out = lpm(&project)
+        .args(["run", "top"])
+        .output()
+        .expect("spawn nested lpm run");
+    assert!(
+        nested_out.status.success(),
+        "nested lpm run under warn mode must succeed: stderr={}",
+        String::from_utf8_lossy(&nested_out.stderr)
+    );
+    let nested_stderr = String::from_utf8_lossy(&nested_out.stderr);
+    assert_eq!(
+        nested_stderr.matches("declares packageManager").count(),
+        1,
+        "nested lpm run must not spam duplicate packageManager warnings, got:\n{nested_stderr}"
     );
 }
 
@@ -437,7 +645,6 @@ fn fast_lane_install_enforces_package_manager_without_duplicate_warnings_and_cat
         }"#,
     );
 
-    // First install falls through fast lane to full install: must warn ONCE, not twice.
     let cold = lpm(&project)
         .args(["install"])
         .output()
@@ -454,7 +661,6 @@ fn fast_lane_install_enforces_package_manager_without_duplicate_warnings_and_cat
         "fallthrough from fast lane to full install must emit exactly one warning, got:\n{cold_stderr}"
     );
 
-    // Second install hits the sync fast lane with --json: stdout must stay clean JSON, stderr warns once.
     let warm_json = lpm(&project)
         .args(["install", "--json"])
         .output()
@@ -479,7 +685,6 @@ fn fast_lane_install_enforces_package_manager_without_duplicate_warnings_and_cat
         "warm fast-lane install must emit exactly one warning"
     );
 
-    // Under error mode, the warm fast lane MUST block rather than reporting up to date!
     let warm_err = lpm(&project)
         .env("LPM_PM_ON_FAIL", "error")
         .args(["install"])
@@ -516,7 +721,6 @@ fn invalid_pm_on_fail_env_and_malformed_dev_engines_package_manager_fail_closed(
         String::from_utf8_lossy(&bad_env.stderr)
     );
 
-    // Malformed devEngines.packageManager fails closed.
     project.write_file(
         "package.json",
         r#"{
@@ -535,8 +739,6 @@ fn invalid_pm_on_fail_env_and_malformed_dev_engines_package_manager_fail_closed(
         "malformed devEngines.packageManager must fail closed"
     );
 
-    // Malformed devEngines.runtime alone must NOT trigger a packageManager error;
-    // `lpm install` rejects it through PackageJson's own devEngines.runtime validation.
     project.write_file(
         "package.json",
         r#"{

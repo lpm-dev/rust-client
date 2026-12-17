@@ -1,0 +1,10 @@
+---
+source: tests/workflows/tests/package_manager_diagnostics.rs
+expression: normalized
+---
+{
+  "schema_version": 1,
+  "success": false,
+  "error": "package.json error: <PROJECT>/package.json declares packageManager \"pnpm@9.15.0\", but you are running lpm <VERSION>. Run `lpm migrate` and update `packageManager` to migrate this project to LPM, or silence this check with `lpm config set pm-on-fail ignore` or `LPM_PM_ON_FAIL=ignore`.",
+  "error_code": "package_json"
+}

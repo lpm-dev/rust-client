@@ -37,8 +37,21 @@ static SKIP_ENV_VALIDATION: AtomicBool = AtomicBool::new(false);
 
 pub(crate) const LPM_SCRIPT_CHILD_ENV: &str = "LPM_SCRIPT_CHILD";
 pub const LPM_DEPS_VERIFIED_ENV: &str = "LPM_DEPS_VERIFIED";
+pub const LPM_PM_POLICY_WARNED_ENV: &str = "LPM_PM_POLICY_WARNED";
+pub const LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV: &str = "LPM_INTERNAL_NESTED_PM_TRANSLATED";
 
 static VERIFIED_DEPS_MARKER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static PM_WARNED_MARKER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_pm_warned_marker(marker: String) {
+    if let Ok(mut guard) = PM_WARNED_MARKER.lock() {
+        *guard = Some(marker);
+    }
+}
+
+pub fn pm_warned_marker() -> Option<String> {
+    PM_WARNED_MARKER.lock().ok().and_then(|guard| guard.clone())
+}
 
 pub fn set_verified_deps_marker(marker: String) {
     if let Ok(mut guard) = VERIFIED_DEPS_MARKER.lock() {
@@ -82,6 +95,10 @@ fn mark_verified_deps_env(env_vars: &mut dotenv::ChildEnv) {
     if let Some(marker) = verified_deps_marker() {
         env_vars.insert_runtime(LPM_DEPS_VERIFIED_ENV.to_string(), marker);
     }
+    if let Some(marker) = pm_warned_marker() {
+        env_vars.insert_runtime(LPM_PM_POLICY_WARNED_ENV.to_string(), marker);
+    }
+    env_vars.remove_runtime(LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV);
 }
 
 fn mark_script_child_env(env_vars: &mut dotenv::ChildEnv) {

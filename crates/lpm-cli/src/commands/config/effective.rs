@@ -14,6 +14,7 @@ use crate::security_approval::{EffectiveAuthorizedPosture, PostureSourceKind};
 const DEFAULT_SOURCE: &str = "built-in default";
 const DEFAULT_USER_SOURCE: &str = "~/.lpm/config.toml";
 const PROJECT_TOML_SOURCE: &str = "lpm.toml";
+const WORKSPACE_TOML_SOURCE: &str = "workspace lpm.toml";
 const PACKAGE_JSON_SOURCE: &str = "package.json > lpm";
 const WORKSPACE_PACKAGE_JSON_SOURCE: &str = "workspace package.json > lpm";
 
@@ -1215,6 +1216,14 @@ fn add_install_entries(
         GROUP_INSTALL,
     ));
 
+    let project_dir_for_verify = project_toml_path.parent().unwrap_or(Path::new("."));
+    let owned_workspace_root = if workspace_detected {
+        crate::verify_deps::resolve_workspace_ownership(project_dir_for_verify, false).0
+    } else {
+        None
+    };
+    let workspace_root_for_verify = owned_workspace_root.as_deref();
+
     let (pm_on_fail, pm_on_fail_source) = if let Some(value) =
         crate::package_manager_policy::read_pm_on_fail_env()?
     {
@@ -1223,18 +1232,17 @@ fn add_install_entries(
         crate::package_manager_policy::read_pm_on_fail_from_table(project_toml, project_toml_path)?
     {
         (value, PROJECT_TOML_SOURCE)
-    } else if project_toml_path
-        .parent()
-        .zip(workspace_toml_path.parent())
-        .is_none_or(|(project_dir, workspace_dir)| {
-            !lpm_workspace::is_same_directory(project_dir, workspace_dir)
+    } else if let Some(owned_ws_root) = workspace_root_for_verify
+        && !lpm_workspace::is_same_directory(project_dir_for_verify, owned_ws_root)
+        && workspace_toml_path.parent().is_some_and(|workspace_dir| {
+            lpm_workspace::is_same_directory(workspace_dir, owned_ws_root)
         })
         && let Some(value) = crate::package_manager_policy::read_pm_on_fail_from_table(
             workspace_toml,
             workspace_toml_path,
         )?
     {
-        (value, "workspace lpm.toml")
+        (value, WORKSPACE_TOML_SOURCE)
     } else if let Some(value) =
         crate::package_manager_policy::read_pm_on_fail_from_table(global.table(), global_path)?
     {
@@ -1382,13 +1390,6 @@ fn add_install_entries(
         GROUP_INSTALL,
     ));
 
-    let project_dir_for_verify = project_toml_path.parent().unwrap_or(Path::new("."));
-    let owned_workspace_root = if workspace_detected {
-        crate::verify_deps::resolve_workspace_ownership(project_dir_for_verify, false).0
-    } else {
-        None
-    };
-    let workspace_root_for_verify = owned_workspace_root.as_deref();
     let (verify_deps, verify_deps_source) =
         match crate::verify_deps_config::resolve_configured_verify_deps_mode(
             project_dir_for_verify,

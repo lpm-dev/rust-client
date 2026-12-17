@@ -570,6 +570,11 @@ impl ChildEnv {
         insert_project_env(&mut self.vars, key, value);
     }
 
+    pub fn remove_runtime(&mut self, key: &str) {
+        self.origins.release(key);
+        remove_project_env(&mut self.vars, key);
+    }
+
     /// Layer 5: values LPM computes for the child, such as a peer service's
     /// address.
     pub(crate) fn merge_runtime(

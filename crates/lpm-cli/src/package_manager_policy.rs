@@ -39,11 +39,25 @@ impl PmOnFailMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfiguredPmOnFail {
+    pub mode: PmOnFailMode,
+    pub explicit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedPackageManagerTarget {
+    Version {
+        version: lpm_semver::Version,
+        integrity_suffix: Option<String>,
+    },
+    Url(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedPackageManagerSpec {
     pub name: String,
-    pub version: lpm_semver::Version,
-    pub integrity_suffix: Option<String>,
+    pub target: ParsedPackageManagerTarget,
 }
 
 #[derive(Debug)]
@@ -53,20 +67,28 @@ pub enum PackageManagerCheckOutcome {
     Error(LpmError),
 }
 
-#[derive(serde::Deserialize)]
-struct PackageManagerManifestSlice {
-    #[serde(default, rename = "packageManager")]
-    package_manager: Option<serde_json::Value>,
-    #[serde(default, rename = "devEngines")]
-    dev_engines: Option<serde_json::Value>,
-}
-
 /// Fast-lane pre-screen avoiding JSON parsing and config I/O when `package.json`
 /// declares neither `packageManager` nor `devEngines`. Includes `\\u` so JSON
 /// unicode-escaped keys cannot bypass the scan.
 #[inline]
 pub fn raw_manifest_may_declare_package_manager(raw: &str) -> bool {
     raw.contains("\"packageManager\"") || raw.contains("\"devEngines\"") || raw.contains("\\u")
+}
+
+#[inline]
+fn raw_manifest_may_declare_workspaces(raw: &str) -> bool {
+    raw.contains("\"workspaces\"") || raw.contains("\\u")
+}
+
+fn read_regular_text_optional(path: &Path) -> Result<Option<String>, LpmError> {
+    match lpm_common::read_text_regular_file_capped_with_metadata(
+        path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok((raw, _)) => Ok(Some(raw)),
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => Ok(None),
+        Err(error) => Err(LpmError::Config(error.to_string())),
+    }
 }
 
 pub fn read_pm_on_fail_env() -> Result<Option<PmOnFailMode>, LpmError> {
@@ -112,11 +134,8 @@ pub fn read_pm_on_fail_from_table(
 }
 
 fn read_pm_on_fail_from_toml(path: &Path) -> Result<Option<PmOnFailMode>, LpmError> {
-    let raw = match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-    {
-        Ok(raw) => raw,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
-        Err(error) => return Err(LpmError::Config(error.to_string())),
+    let Some(raw) = read_regular_text_optional(path)? else {
+        return Ok(None);
     };
     let parsed: toml::Value = toml::from_str(&raw)
         .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
@@ -146,28 +165,43 @@ fn read_pm_on_fail_from_global(
 /// 2. `./lpm.toml > pm-on-fail`
 /// 3. Owning workspace root `lpm.toml > pm-on-fail` (if distinct)
 /// 4. `~/.lpm/config.toml > pm-on-fail`
-/// 5. Built-in default (`warn`)
-pub fn resolve_pm_on_fail(
+/// 5. Built-in default (`warn`, `explicit: false`)
+pub fn resolve_configured_pm_on_fail(
     project_dir: &Path,
     workspace_root: Option<&Path>,
     global: Option<&GlobalConfig>,
-) -> Result<PmOnFailMode, LpmError> {
+) -> Result<ConfiguredPmOnFail, LpmError> {
     if let Some(env_val) = read_pm_on_fail_env()? {
-        return Ok(env_val);
+        return Ok(ConfiguredPmOnFail {
+            mode: env_val,
+            explicit: true,
+        });
     }
     if let Some(project_val) = read_pm_on_fail_from_toml(&project_dir.join("lpm.toml"))? {
-        return Ok(project_val);
+        return Ok(ConfiguredPmOnFail {
+            mode: project_val,
+            explicit: true,
+        });
     }
     if let Some(ws_root) = workspace_root
         && !lpm_workspace::is_same_directory(ws_root, project_dir)
         && let Some(ws_val) = read_pm_on_fail_from_toml(&ws_root.join("lpm.toml"))?
     {
-        return Ok(ws_val);
+        return Ok(ConfiguredPmOnFail {
+            mode: ws_val,
+            explicit: true,
+        });
     }
     if let Some(global_val) = read_pm_on_fail_from_global(global)? {
-        return Ok(global_val);
+        return Ok(ConfiguredPmOnFail {
+            mode: global_val,
+            explicit: true,
+        });
     }
-    Ok(PmOnFailMode::Warn)
+    Ok(ConfiguredPmOnFail {
+        mode: PmOnFailMode::Warn,
+        explicit: false,
+    })
 }
 
 pub fn parse_package_manager_spec(raw: &str) -> Result<ParsedPackageManagerSpec, String> {
@@ -189,9 +223,25 @@ pub fn parse_package_manager_spec(raw: &str) -> Result<ParsedPackageManagerSpec,
             "packageManager {trimmed:?} has an invalid package manager name {name:?}"
         ));
     }
+    // Corepack allows `<name>@https://...` URLs for foreign package managers.
+    if !name.eq_ignore_ascii_case("lpm")
+        && (rest.starts_with("https://") || rest.starts_with("http://"))
+    {
+        return Ok(ParsedPackageManagerSpec {
+            name: name.to_string(),
+            target: ParsedPackageManagerTarget::Url(rest.to_string()),
+        });
+    }
     let (version_str, integrity_suffix) = match rest.split_once('+') {
-        Some((ver, hash)) if !hash.trim().is_empty() => (ver, Some(hash.trim().to_string())),
-        Some((ver, _)) => (ver, None),
+        Some((ver, hash)) => {
+            let hash_trimmed = hash.trim();
+            if hash_trimmed.is_empty() {
+                return Err(format!(
+                    "packageManager {trimmed:?} has a trailing '+' without an integrity hash"
+                ));
+            }
+            (ver, Some(hash_trimmed.to_string()))
+        }
         None => (rest, None),
     };
     if version_str.is_empty() {
@@ -206,8 +256,10 @@ pub fn parse_package_manager_spec(raw: &str) -> Result<ParsedPackageManagerSpec,
     })?;
     Ok(ParsedPackageManagerSpec {
         name: name.to_string(),
-        version,
-        integrity_suffix,
+        target: ParsedPackageManagerTarget::Version {
+            version,
+            integrity_suffix,
+        },
     })
 }
 
@@ -232,7 +284,7 @@ fn exact_lpm_version_matches(
 }
 
 fn range_lpm_version_matches(
-    range: &lpm_semver::VersionReq,
+    range: &lpm_semver::StrictVersionReq,
     current_version: &str,
     compat_version: &str,
 ) -> bool {
@@ -270,6 +322,35 @@ fn has_only_known_foreign_pms(entries: &[DevEngineEntry]) -> bool {
         })
 }
 
+fn effective_dev_engines_mode(
+    manifest_on_fail: DevEngineOnFail,
+    configured: ConfiguredPmOnFail,
+) -> PmOnFailMode {
+    if configured.explicit {
+        match configured.mode {
+            PmOnFailMode::Ignore => PmOnFailMode::Ignore,
+            PmOnFailMode::Warn => match manifest_on_fail {
+                DevEngineOnFail::Ignore => PmOnFailMode::Ignore,
+                DevEngineOnFail::Warn | DevEngineOnFail::Error | DevEngineOnFail::Download => {
+                    PmOnFailMode::Warn
+                }
+            },
+            PmOnFailMode::Error => match manifest_on_fail {
+                DevEngineOnFail::Ignore => PmOnFailMode::Ignore,
+                DevEngineOnFail::Warn | DevEngineOnFail::Error | DevEngineOnFail::Download => {
+                    PmOnFailMode::Error
+                }
+            },
+        }
+    } else {
+        match manifest_on_fail {
+            DevEngineOnFail::Ignore => PmOnFailMode::Ignore,
+            DevEngineOnFail::Warn | DevEngineOnFail::Download => PmOnFailMode::Warn,
+            DevEngineOnFail::Error => PmOnFailMode::Error,
+        }
+    }
+}
+
 fn apply_pm_on_fail(
     mode: PmOnFailMode,
     message: String,
@@ -298,104 +379,110 @@ enum ManifestPmDeclaration {
     PackageManager(Result<String, String>),
 }
 
-fn extract_manifest_pm_declaration(raw: &str) -> ManifestPmDeclaration {
-    if !raw_manifest_may_declare_package_manager(raw) {
-        return ManifestPmDeclaration::None;
-    }
-    let Ok(slice) =
-        serde_json::from_str::<PackageManagerManifestSlice>(lpm_common::strip_utf8_bom_str(raw))
-    else {
-        return ManifestPmDeclaration::None;
-    };
-    let (dev_entries, dev_invalid) = parse_dev_engines_package_manager(slice.dev_engines.as_ref());
-    if !dev_invalid.is_empty() || !dev_entries.is_empty() {
-        return ManifestPmDeclaration::DevEngines {
-            entries: dev_entries,
-            invalid_fields: dev_invalid,
+struct ParsedManifestHeader {
+    declaration: ManifestPmDeclaration,
+    has_local_workspaces: bool,
+}
+
+fn extract_manifest_header(raw: &str) -> ParsedManifestHeader {
+    if !raw_manifest_may_declare_package_manager(raw) && !raw_manifest_may_declare_workspaces(raw) {
+        return ParsedManifestHeader {
+            declaration: ManifestPmDeclaration::None,
+            has_local_workspaces: false,
         };
     }
-    match slice.package_manager {
+    // Parse via serde_json::Value so duplicate JSON keys follow the same
+    // last-key-wins semantics as PackageJson instead of failing deserialization.
+    let Ok(serde_json::Value::Object(map)) =
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(raw))
+    else {
+        return ParsedManifestHeader {
+            declaration: ManifestPmDeclaration::None,
+            has_local_workspaces: false,
+        };
+    };
+    let has_local_workspaces = map.get("workspaces").is_some_and(|v| {
+        matches!(
+            v,
+            serde_json::Value::Array(_) | serde_json::Value::Object(_)
+        )
+    });
+
+    let (dev_entries, dev_invalid) = parse_dev_engines_package_manager(map.get("devEngines"));
+    if !dev_invalid.is_empty() || !dev_entries.is_empty() {
+        return ParsedManifestHeader {
+            declaration: ManifestPmDeclaration::DevEngines {
+                entries: dev_entries,
+                invalid_fields: dev_invalid,
+            },
+            has_local_workspaces,
+        };
+    }
+    let declaration = match map.get("packageManager") {
         None | Some(serde_json::Value::Null) => ManifestPmDeclaration::None,
-        Some(serde_json::Value::String(s)) => ManifestPmDeclaration::PackageManager(Ok(s)),
+        Some(serde_json::Value::String(s)) => ManifestPmDeclaration::PackageManager(Ok(s.clone())),
         Some(_) => ManifestPmDeclaration::PackageManager(Err(
             "packageManager must be a string".to_string()
         )),
+    };
+    ParsedManifestHeader {
+        declaration,
+        has_local_workspaces,
     }
 }
 
-fn declaration_is_satisfied(
-    declaration: &ManifestPmDeclaration,
-    current_version: &str,
-    compat_version: &str,
-) -> bool {
-    match declaration {
-        ManifestPmDeclaration::None => true,
-        ManifestPmDeclaration::DevEngines {
-            entries,
-            invalid_fields,
-        } => {
-            if !invalid_fields.is_empty() {
-                return false;
-            }
-            for entry in entries {
-                if entry.name.eq_ignore_ascii_case("lpm")
-                    && let Some(spec) = entry.version.as_deref()
-                    && lpm_semver::VersionReq::parse(spec).is_err()
-                {
-                    return false;
-                }
-            }
-            entries.iter().any(|entry| {
-                entry.name.eq_ignore_ascii_case("lpm")
-                    && match entry.version.as_deref() {
-                        None => true,
-                        Some(spec) => lpm_semver::VersionReq::parse(spec).is_ok_and(|range| {
-                            range_lpm_version_matches(&range, current_version, compat_version)
-                        }),
-                    }
-            })
-        }
-        ManifestPmDeclaration::PackageManager(Ok(raw)) => parse_package_manager_spec(raw)
-            .is_ok_and(|parsed| {
-                parsed.name.eq_ignore_ascii_case("lpm")
-                    && exact_lpm_version_matches(&parsed.version, current_version, compat_version)
-            }),
-        ManifestPmDeclaration::PackageManager(Err(_)) => false,
-    }
+enum DeclarationResolution {
+    Satisfied,
+    DevEnginesInvalid {
+        reason: String,
+        manifest_on_fail: DevEngineOnFail,
+    },
+    DevEnginesMismatch {
+        entries: Vec<DevEngineEntry>,
+        manifest_on_fail: DevEngineOnFail,
+    },
+    PackageManagerInvalid(String),
+    PackageManagerLpmMismatch {
+        raw: String,
+        expected: lpm_semver::Version,
+    },
+    PackageManagerForeign {
+        raw: String,
+        name: String,
+    },
 }
 
-fn evaluate_declaration(
+/// Single shared classifier used for both zero-I/O satisfaction checks and full
+/// diagnostic evaluation so the two paths cannot drift.
+fn classify_declaration(
     declaration: ManifestPmDeclaration,
-    manifest_path: &Path,
-    pm_on_fail: PmOnFailMode,
     current_version: &str,
     compat_version: &str,
-) -> PackageManagerCheckOutcome {
-    if pm_on_fail == PmOnFailMode::Ignore {
-        return PackageManagerCheckOutcome::Ok;
-    }
+) -> DeclarationResolution {
     match declaration {
-        ManifestPmDeclaration::None => PackageManagerCheckOutcome::Ok,
+        ManifestPmDeclaration::None => DeclarationResolution::Satisfied,
         ManifestPmDeclaration::DevEngines {
             entries,
             invalid_fields,
         } => {
+            let manifest_on_fail = entries
+                .last()
+                .map_or(DevEngineOnFail::Error, |entry| entry.on_fail);
             if !invalid_fields.is_empty() {
-                return PackageManagerCheckOutcome::Error(LpmError::Config(format!(
-                    "invalid devEngines.packageManager in {}: {}",
-                    manifest_path.display(),
-                    invalid_fields.join("; ")
-                )));
+                return DeclarationResolution::DevEnginesInvalid {
+                    reason: invalid_fields.join("; "),
+                    manifest_on_fail: DevEngineOnFail::Error,
+                };
             }
             for entry in &entries {
                 if entry.name.eq_ignore_ascii_case("lpm")
                     && let Some(spec) = entry.version.as_deref()
-                    && lpm_semver::VersionReq::parse(spec).is_err()
+                    && lpm_semver::StrictVersionReq::parse(spec).is_err()
                 {
-                    return PackageManagerCheckOutcome::Error(LpmError::Config(format!(
-                        "invalid devEngines.packageManager version range {spec:?} for `lpm` in {}",
-                        manifest_path.display()
-                    )));
+                    return DeclarationResolution::DevEnginesInvalid {
+                        reason: format!("invalid version range {spec:?} for `lpm`"),
+                        manifest_on_fail: entry.on_fail,
+                    };
                 }
             }
             for entry in &entries {
@@ -403,34 +490,112 @@ fn evaluate_declaration(
                     continue;
                 }
                 match entry.version.as_deref() {
-                    None => return PackageManagerCheckOutcome::Ok,
+                    None => return DeclarationResolution::Satisfied,
                     Some(spec) => {
-                        if let Ok(range) = lpm_semver::VersionReq::parse(spec)
+                        if let Ok(range) = lpm_semver::StrictVersionReq::parse(spec)
                             && range_lpm_version_matches(&range, current_version, compat_version)
                         {
-                            return PackageManagerCheckOutcome::Ok;
+                            return DeclarationResolution::Satisfied;
                         }
                     }
                 }
             }
-            let effective_on_fail = entries
-                .last()
-                .map_or(DevEngineOnFail::Error, |entry| entry.on_fail);
-            if effective_on_fail == DevEngineOnFail::Ignore {
+            if manifest_on_fail == DevEngineOnFail::Ignore {
+                return DeclarationResolution::Satisfied;
+            }
+            DeclarationResolution::DevEnginesMismatch {
+                entries,
+                manifest_on_fail,
+            }
+        }
+        ManifestPmDeclaration::PackageManager(Err(reason)) => {
+            DeclarationResolution::PackageManagerInvalid(reason)
+        }
+        ManifestPmDeclaration::PackageManager(Ok(raw)) => match parse_package_manager_spec(&raw) {
+            Err(reason) => DeclarationResolution::PackageManagerInvalid(reason),
+            Ok(parsed) => {
+                if parsed.name.eq_ignore_ascii_case("lpm") {
+                    match parsed.target {
+                        ParsedPackageManagerTarget::Version { version, .. } => {
+                            if exact_lpm_version_matches(&version, current_version, compat_version)
+                            {
+                                DeclarationResolution::Satisfied
+                            } else {
+                                DeclarationResolution::PackageManagerLpmMismatch {
+                                    raw,
+                                    expected: version,
+                                }
+                            }
+                        }
+                        ParsedPackageManagerTarget::Url(_) => {
+                            DeclarationResolution::PackageManagerInvalid(format!(
+                                "packageManager {raw:?} has an unsupported URL target for `lpm`"
+                            ))
+                        }
+                    }
+                } else {
+                    DeclarationResolution::PackageManagerForeign {
+                        raw,
+                        name: parsed.name,
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn evaluate_classification(
+    classification: DeclarationResolution,
+    manifest_path: &Path,
+    configured: ConfiguredPmOnFail,
+    current_version: &str,
+) -> PackageManagerCheckOutcome {
+    if configured.mode == PmOnFailMode::Ignore {
+        return PackageManagerCheckOutcome::Ok;
+    }
+    const SILENCE_HINT: &str =
+        "silence this check with `lpm config set pm-on-fail ignore` or `LPM_PM_ON_FAIL=ignore`";
+
+    match classification {
+        DeclarationResolution::Satisfied => PackageManagerCheckOutcome::Ok,
+        DeclarationResolution::DevEnginesInvalid {
+            reason,
+            manifest_on_fail,
+        } => {
+            let mode = effective_dev_engines_mode(manifest_on_fail, configured);
+            apply_pm_on_fail(
+                mode,
+                format!(
+                    "invalid devEngines.packageManager in {}: {reason}",
+                    manifest_path.display()
+                ),
+                true,
+            )
+        }
+        DeclarationResolution::DevEnginesMismatch {
+            entries,
+            manifest_on_fail,
+        } => {
+            let mode = effective_dev_engines_mode(manifest_on_fail, configured);
+            if mode == PmOnFailMode::Ignore {
                 return PackageManagerCheckOutcome::Ok;
             }
             let expected = format_dev_engine_entries(&entries);
             let hint = if has_only_known_foreign_pms(&entries) {
-                "Run `lpm migrate` to migrate this project to LPM, or set `LPM_PM_ON_FAIL=ignore` to bypass."
+                format!("Run `lpm migrate` to migrate this project to LPM, or {SILENCE_HINT}.")
             } else if entries
                 .iter()
                 .any(|entry| entry.name.eq_ignore_ascii_case("lpm"))
             {
-                "Run `lpm self-update` to update LPM, or set `LPM_PM_ON_FAIL=ignore` to bypass."
+                format!(
+                    "Run `lpm self-update` or update devEngines.packageManager, or {SILENCE_HINT}."
+                )
             } else {
-                "Set `LPM_PM_ON_FAIL=ignore` to bypass this check."
+                format!("You can {SILENCE_HINT}.")
             };
-            let download_note = if effective_on_fail == DevEngineOnFail::Download {
+            let download_note = if manifest_on_fail == DevEngineOnFail::Download
+                && mode == PmOnFailMode::Warn
+            {
                 " (devEngines.packageManager onFail=\"download\" is not enabled automatically; treating as warning)"
             } else {
                 ""
@@ -439,86 +604,138 @@ fn evaluate_declaration(
                 "{} requires devEngines.packageManager {expected}, but you are running lpm {current_version}{download_note}. {hint}",
                 manifest_path.display()
             );
-            match effective_on_fail {
-                DevEngineOnFail::Ignore => PackageManagerCheckOutcome::Ok,
-                DevEngineOnFail::Warn | DevEngineOnFail::Download => {
-                    PackageManagerCheckOutcome::Warn(message)
-                }
-                DevEngineOnFail::Error => {
-                    PackageManagerCheckOutcome::Error(LpmError::PackageJson(message))
-                }
-            }
+            apply_pm_on_fail(mode, message, false)
         }
-        ManifestPmDeclaration::PackageManager(Err(reason)) => apply_pm_on_fail(
-            pm_on_fail,
+        DeclarationResolution::PackageManagerInvalid(reason) => apply_pm_on_fail(
+            configured.mode,
             format!(
                 "invalid packageManager in {}: {reason}",
                 manifest_path.display()
             ),
             true,
         ),
-        ManifestPmDeclaration::PackageManager(Ok(raw)) => match parse_package_manager_spec(&raw) {
-            Err(reason) => apply_pm_on_fail(
-                pm_on_fail,
+        DeclarationResolution::PackageManagerLpmMismatch { raw, expected } => {
+            let running_newer =
+                lpm_semver::Version::parse(current_version).is_ok_and(|current| current > expected);
+            let hint = if running_newer {
                 format!(
-                    "invalid packageManager in {}: {reason}",
-                    manifest_path.display()
-                ),
-                true,
-            ),
-            Ok(parsed) => {
-                if parsed.name.eq_ignore_ascii_case("lpm") {
-                    if exact_lpm_version_matches(&parsed.version, current_version, compat_version) {
-                        return PackageManagerCheckOutcome::Ok;
-                    }
-                    let message = format!(
-                        "{} declares packageManager \"{raw}\", but you are running lpm {current_version}. Run `lpm self-update` or set `pm-on-fail = \"ignore\"` to silence this check.",
-                        manifest_path.display()
-                    );
-                    apply_pm_on_fail(pm_on_fail, message, false)
-                } else {
-                    let is_known_foreign = KNOWN_FOREIGN_PMS
-                        .iter()
-                        .any(|known| parsed.name.eq_ignore_ascii_case(known));
-                    let hint = if is_known_foreign {
-                        "Run `lpm migrate` to migrate this project to LPM, or set `pm-on-fail = \"ignore\"` to silence this check."
-                    } else {
-                        "Set `pm-on-fail = \"ignore\"` to silence this check."
-                    };
-                    let message = format!(
-                        "{} declares packageManager \"{raw}\", but you are running lpm {current_version}. {hint}",
-                        manifest_path.display()
-                    );
-                    apply_pm_on_fail(pm_on_fail, message, false)
-                }
-            }
-        },
+                    "Update `packageManager` in package.json (for example to \"lpm@{current_version}\"), or {SILENCE_HINT}."
+                )
+            } else {
+                format!("Run `lpm self-update` to upgrade LPM, or {SILENCE_HINT}.")
+            };
+            let message = format!(
+                "{} declares packageManager \"{raw}\", but you are running lpm {current_version}. {hint}",
+                manifest_path.display()
+            );
+            apply_pm_on_fail(configured.mode, message, false)
+        }
+        DeclarationResolution::PackageManagerForeign { raw, name } => {
+            let is_known_foreign = KNOWN_FOREIGN_PMS
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known));
+            let hint = if is_known_foreign {
+                format!(
+                    "Run `lpm migrate` and update `packageManager` to migrate this project to LPM, or {SILENCE_HINT}."
+                )
+            } else {
+                format!("You can {SILENCE_HINT}.")
+            };
+            let message = format!(
+                "{} declares packageManager \"{raw}\", but you are running lpm {current_version}. {hint}",
+                manifest_path.display()
+            );
+            apply_pm_on_fail(configured.mode, message, false)
+        }
     }
 }
 
-fn emit_outcome(outcome: PackageManagerCheckOutcome) -> Result<(), LpmError> {
+fn canonical_manifest_marker(manifest_path: &Path) -> String {
+    std::fs::canonicalize(manifest_path)
+        .unwrap_or_else(|_| manifest_path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn emit_outcome(outcome: PackageManagerCheckOutcome, manifest_path: &Path) -> Result<(), LpmError> {
     match outcome {
         PackageManagerCheckOutcome::Ok => Ok(()),
         PackageManagerCheckOutcome::Warn(message) => {
-            crate::output::warn(&message);
+            let marker = canonical_manifest_marker(manifest_path);
+            let already_warned = std::env::var(lpm_runner::script::LPM_PM_POLICY_WARNED_ENV)
+                .ok()
+                .is_some_and(|prior| prior == marker);
+            lpm_runner::script::set_pm_warned_marker(marker);
+            if !already_warned {
+                crate::output::warn(&message);
+            }
             Ok(())
         }
         PackageManagerCheckOutcome::Error(error) => Err(error),
     }
 }
 
+fn nested_pm_translation_active() -> bool {
+    std::env::var_os(lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV)
+        .is_some_and(|v| v == "1")
+}
+
+/// Home-bounded lightweight check for whether any strict ancestor of `start_dir`
+/// contains a workspace root indicator (`pnpm-workspace.yaml` or a `package.json`
+/// containing `"workspaces"` / `\\u`). Avoids full workspace discovery on standalone
+/// projects that have no ancestor workspace.
+fn ancestor_may_be_workspace_root(start_dir: &Path, home: Option<&Path>) -> Result<bool, LpmError> {
+    let canon_home = home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    let canon_start = std::fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
+    let mut parent = start_dir.parent();
+    while let Some(dir) = parent {
+        if let Some(ref ch) = canon_home {
+            let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            if canon_start != *ch && ch.starts_with(&canon_dir) {
+                break;
+            }
+        }
+        if dir.join("pnpm-workspace.yaml").symlink_metadata().is_ok() {
+            return Ok(true);
+        }
+        if let Some(raw) = read_regular_text_optional(&dir.join("package.json"))?
+            && raw_manifest_may_declare_workspaces(&raw)
+        {
+            return Ok(true);
+        }
+        parent = dir.parent();
+    }
+    Ok(false)
+}
+
+fn find_nearest_package_json_dir(start_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let canon_home = home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    let canon_start = std::fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
+    let mut current = Some(start_dir);
+    while let Some(dir) = current {
+        if dir.join("package.json").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        if let Some(ref ch) = canon_home {
+            let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            if canon_start != *ch && canon_dir == *ch {
+                break;
+            }
+        }
+        current = dir.parent();
+    }
+    None
+}
+
 /// Fast-lane packageManager check using the already-read `package.json` buffer.
 ///
 /// Zero extra disk reads and zero config I/O when `package.json` declares neither
-/// `packageManager` nor `devEngines`. Marks the process as checked only when a
-/// declaration was evaluated (or `cwd` is a workspace root with none), so if a
-/// workspace member falls through to the full CLI path its owning workspace root
-/// is still checked.
-pub fn enforce_on_install_fast_lane(
-    cwd: &Path,
-    pkg_content: Option<&str>,
-    is_workspace_root: bool,
-) -> Result<(), LpmError> {
+/// `packageManager` nor `devEngines`, or when its declaration is already satisfied.
+pub fn enforce_on_install_fast_lane(cwd: &Path, pkg_content: Option<&str>) -> Result<(), LpmError> {
+    if nested_pm_translation_active() {
+        PM_POLICY_CHECKED_IN_PROCESS.store(true, Ordering::Relaxed);
+        return Ok(());
+    }
     if let Some(env_mode) = read_pm_on_fail_env()?
         && env_mode == PmOnFailMode::Ignore
     {
@@ -528,9 +745,12 @@ pub fn enforce_on_install_fast_lane(
     let Some(raw) = pkg_content else {
         return Ok(());
     };
-    let declaration = extract_manifest_pm_declaration(raw);
-    if matches!(declaration, ManifestPmDeclaration::None) {
-        if is_workspace_root {
+    let header = extract_manifest_header(raw);
+    let cwd_is_local_ws_root =
+        header.has_local_workspaces || cwd.join("pnpm-workspace.yaml").symlink_metadata().is_ok();
+
+    if matches!(header.declaration, ManifestPmDeclaration::None) {
+        if cwd_is_local_ws_root {
             PM_POLICY_CHECKED_IN_PROCESS.store(true, Ordering::Relaxed);
         }
         return Ok(());
@@ -538,32 +758,36 @@ pub fn enforce_on_install_fast_lane(
     PM_POLICY_CHECKED_IN_PROCESS.store(true, Ordering::Relaxed);
     let current_version = crate::build_version::version();
     let compat_version = crate::build_version::engine_compatibility_version();
-    if declaration_is_satisfied(&declaration, current_version, compat_version) {
+    let classification = classify_declaration(header.declaration, current_version, compat_version);
+    if matches!(classification, DeclarationResolution::Satisfied) {
         return Ok(());
     }
-    let workspace_root = if is_workspace_root {
+    let workspace_root = if cwd_is_local_ws_root {
         Some(cwd.to_path_buf())
     } else {
-        crate::verify_deps::resolve_workspace_ownership(cwd, false).0
+        let home = dirs::home_dir();
+        if ancestor_may_be_workspace_root(cwd, home.as_deref())? {
+            crate::verify_deps::resolve_workspace_ownership(cwd, false).0
+        } else {
+            None
+        }
     };
-    let pm_on_fail = resolve_pm_on_fail(cwd, workspace_root.as_deref(), None)?;
+    let configured = resolve_configured_pm_on_fail(cwd, workspace_root.as_deref(), None)?;
     let manifest_path = cwd.join("package.json");
-    let outcome = evaluate_declaration(
-        declaration,
-        &manifest_path,
-        pm_on_fail,
-        current_version,
-        compat_version,
-    );
-    emit_outcome(outcome)
+    let outcome =
+        evaluate_classification(classification, &manifest_path, configured, current_version);
+    emit_outcome(outcome, &manifest_path)
 }
 
 /// Full dispatch gate enforcing `packageManager` and `devEngines.packageManager`
-/// for all non-bypassed commands (sync and async). Checks the nearest project
-/// manifest first, then falls back to the owning workspace root manifest when
-/// the project manifest declares neither field.
+/// for project-scoped commands. Checks the nearest project `package.json` first,
+/// then falls back to the owning workspace root manifest when the project
+/// manifest declares neither field.
 pub fn enforce_for_invocation_dir(invocation_dir: &Path) -> Result<(), LpmError> {
     if PM_POLICY_CHECKED_IN_PROCESS.swap(true, Ordering::Relaxed) {
+        return Ok(());
+    }
+    if nested_pm_translation_active() {
         return Ok(());
     }
     if let Some(env_mode) = read_pm_on_fail_env()?
@@ -572,49 +796,59 @@ pub fn enforce_for_invocation_dir(invocation_dir: &Path) -> Result<(), LpmError>
         return Ok(());
     }
     let home = dirs::home_dir();
-    let Some(project_dir) =
-        lpm_workspace::find_project_config_root(invocation_dir, home.as_deref())
-    else {
-        return Ok(());
+    let config_root = lpm_workspace::find_project_config_root(invocation_dir, home.as_deref());
+    // When `invocation_dir` sits in an `lpm.json`-only subdir, commands like
+    // `lpm install` target the nearest ancestor `package.json` instead.
+    let project_dir = match config_root {
+        Some(dir) if dir.join("package.json").is_file() => dir,
+        Some(dir) => find_nearest_package_json_dir(invocation_dir, home.as_deref()).unwrap_or(dir),
+        None => match find_nearest_package_json_dir(invocation_dir, home.as_deref()) {
+            Some(dir) => dir,
+            None => return Ok(()),
+        },
     };
 
     let project_manifest = project_dir.join("package.json");
-    let project_raw = lpm_common::read_text_file_capped(
-        &project_manifest,
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    )
-    .ok();
-
-    let project_decl = project_raw
-        .as_deref()
-        .map_or(ManifestPmDeclaration::None, extract_manifest_pm_declaration);
+    let project_raw = read_regular_text_optional(&project_manifest)?;
+    let header = project_raw.as_deref().map_or(
+        ParsedManifestHeader {
+            declaration: ManifestPmDeclaration::None,
+            has_local_workspaces: false,
+        },
+        extract_manifest_header,
+    );
+    let project_is_local_ws_root = header.has_local_workspaces
+        || project_dir
+            .join("pnpm-workspace.yaml")
+            .symlink_metadata()
+            .is_ok();
 
     let current_version = crate::build_version::version();
     let compat_version = crate::build_version::engine_compatibility_version();
-    let (active_decl, active_manifest, workspace_root): (
-        ManifestPmDeclaration,
+
+    let (classification, active_manifest, workspace_root): (
+        DeclarationResolution,
         PathBuf,
         Option<PathBuf>,
-    ) = if !matches!(project_decl, ManifestPmDeclaration::None) {
-        if declaration_is_satisfied(&project_decl, current_version, compat_version) {
+    ) = if !matches!(header.declaration, ManifestPmDeclaration::None) {
+        let classification =
+            classify_declaration(header.declaration, current_version, compat_version);
+        if matches!(classification, DeclarationResolution::Satisfied) {
             return Ok(());
         }
-        let ws_root = if project_raw
-            .as_deref()
-            .is_some_and(crate::install_state::is_workspace_root_content)
-            || crate::install_state::has_pnpm_workspace_yaml(&project_dir)
-        {
+        let ws_root = if project_is_local_ws_root {
             Some(project_dir.clone())
-        } else {
+        } else if ancestor_may_be_workspace_root(&project_dir, home.as_deref())? {
             crate::verify_deps::resolve_workspace_ownership(&project_dir, false).0
+        } else {
+            None
         };
-        (project_decl, project_manifest, ws_root)
+        (classification, project_manifest, ws_root)
     } else {
-        let project_is_ws_root = project_raw
-            .as_deref()
-            .is_some_and(crate::install_state::is_workspace_root_content)
-            || crate::install_state::has_pnpm_workspace_yaml(&project_dir);
-        if project_is_ws_root {
+        if project_is_local_ws_root {
+            return Ok(());
+        }
+        if !ancestor_may_be_workspace_root(&project_dir, home.as_deref())? {
             return Ok(());
         }
         let Some(ws_root) = crate::verify_deps::resolve_workspace_ownership(&project_dir, false).0
@@ -625,34 +859,45 @@ pub fn enforce_for_invocation_dir(invocation_dir: &Path) -> Result<(), LpmError>
             return Ok(());
         }
         let ws_manifest = ws_root.join("package.json");
-        let Ok(ws_raw) =
-            lpm_common::read_text_file_capped(&ws_manifest, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-        else {
+        let Some(ws_raw) = read_regular_text_optional(&ws_manifest)? else {
             return Ok(());
         };
-        let ws_decl = extract_manifest_pm_declaration(&ws_raw);
-        if matches!(ws_decl, ManifestPmDeclaration::None)
-            || declaration_is_satisfied(&ws_decl, current_version, compat_version)
-        {
+        let ws_header = extract_manifest_header(&ws_raw);
+        if matches!(ws_header.declaration, ManifestPmDeclaration::None) {
             return Ok(());
         }
-        (ws_decl, ws_manifest, Some(ws_root))
+        let classification =
+            classify_declaration(ws_header.declaration, current_version, compat_version);
+        if matches!(classification, DeclarationResolution::Satisfied) {
+            return Ok(());
+        }
+        (classification, ws_manifest, Some(ws_root))
     };
 
-    let pm_on_fail = resolve_pm_on_fail(&project_dir, workspace_root.as_deref(), None)?;
-    let outcome = evaluate_declaration(
-        active_decl,
+    let configured = resolve_configured_pm_on_fail(&project_dir, workspace_root.as_deref(), None)?;
+    let outcome = evaluate_classification(
+        classification,
         &active_manifest,
-        pm_on_fail,
+        configured,
         current_version,
-        compat_version,
     );
-    emit_outcome(outcome)
+    emit_outcome(outcome, &active_manifest)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn eval_raw(
+        raw: &str,
+        configured: ConfiguredPmOnFail,
+        current: &str,
+        compat: &str,
+    ) -> PackageManagerCheckOutcome {
+        let header = extract_manifest_header(raw);
+        let class = classify_declaration(header.declaration, current, compat);
+        evaluate_classification(class, Path::new("package.json"), configured, current)
+    }
 
     #[test]
     fn fast_prescreen_matches_plain_and_unicode_escaped_keys() {
@@ -671,79 +916,205 @@ mod tests {
     }
 
     #[test]
-    fn parse_package_manager_spec_handles_corepack_integrity_and_rejects_malformed() {
+    fn parse_package_manager_spec_handles_corepack_integrity_urls_and_rejects_malformed() {
         let parsed = parse_package_manager_spec("pnpm@9.15.0+sha512.abcdef0123").unwrap();
         assert_eq!(parsed.name, "pnpm");
         assert_eq!(
-            parsed.version,
-            lpm_semver::Version::parse("9.15.0").unwrap()
+            parsed.target,
+            ParsedPackageManagerTarget::Version {
+                version: lpm_semver::Version::parse("9.15.0").unwrap(),
+                integrity_suffix: Some("sha512.abcdef0123".to_string()),
+            }
         );
-        assert_eq!(
-            parsed.integrity_suffix.as_deref(),
-            Some("sha512.abcdef0123")
-        );
+
+        let url =
+            parse_package_manager_spec("yarn@https://repo.yarnpkg.com/3.2.3/yarn.cjs#sha224.abc")
+                .unwrap();
+        assert_eq!(url.name, "yarn");
+        assert!(matches!(url.target, ParsedPackageManagerTarget::Url(_)));
 
         let lpm = parse_package_manager_spec("lpm@0.90.0").unwrap();
         assert_eq!(lpm.name, "lpm");
-        assert_eq!(lpm.version, lpm_semver::Version::parse("0.90.0").unwrap());
-        assert_eq!(lpm.integrity_suffix, None);
+        assert_eq!(
+            lpm.target,
+            ParsedPackageManagerTarget::Version {
+                version: lpm_semver::Version::parse("0.90.0").unwrap(),
+                integrity_suffix: None,
+            }
+        );
 
         assert!(parse_package_manager_spec("").is_err());
         assert!(parse_package_manager_spec("lpm").is_err());
         assert!(parse_package_manager_spec("lpm@^0.90.0").is_err());
+        assert!(parse_package_manager_spec("lpm@0.90.0+").is_err());
         assert!(parse_package_manager_spec("lpm@+sha256.abc").is_err());
         assert!(parse_package_manager_spec("@0.90.0").is_err());
     }
 
     #[test]
-    fn evaluate_package_manager_matches_exact_and_nightly_compat_and_warns_or_errors() {
-        let manifest = Path::new("package.json");
-        let decl = extract_manifest_pm_declaration(r#"{"packageManager":"lpm@0.90.0"}"#);
+    fn evaluate_package_manager_matches_exact_and_nightly_compat_and_gives_direction_aware_hints() {
+        let err_cfg = ConfiguredPmOnFail {
+            mode: PmOnFailMode::Error,
+            explicit: true,
+        };
+        let default_cfg = ConfiguredPmOnFail {
+            mode: PmOnFailMode::Warn,
+            explicit: false,
+        };
+        let ignore_cfg = ConfiguredPmOnFail {
+            mode: PmOnFailMode::Ignore,
+            explicit: true,
+        };
+
         assert!(matches!(
-            evaluate_declaration(decl, manifest, PmOnFailMode::Error, "0.90.0", "0.90.0"),
+            eval_raw(
+                r#"{"packageManager":"lpm@0.90.0"}"#,
+                err_cfg,
+                "0.90.0",
+                "0.90.0"
+            ),
             PackageManagerCheckOutcome::Ok
         ));
-
-        let decl = extract_manifest_pm_declaration(r#"{"packageManager":"lpm@0.90.0"}"#);
         assert!(matches!(
-            evaluate_declaration(
-                decl,
-                manifest,
-                PmOnFailMode::Error,
+            eval_raw(
+                r#"{"packageManager":"lpm@0.90.0"}"#,
+                err_cfg,
                 "0.91.0-nightly.20261217.1.abc",
                 "0.90.0"
             ),
             PackageManagerCheckOutcome::Ok
         ));
 
-        let decl = extract_manifest_pm_declaration(r#"{"packageManager":"pnpm@9.15.0"}"#);
-        match evaluate_declaration(decl, manifest, PmOnFailMode::Warn, "0.90.0", "0.90.0") {
+        // Running newer LPM than pinned suggests updating package.json, NOT self-update.
+        match eval_raw(
+            r#"{"packageManager":"lpm@0.80.0"}"#,
+            default_cfg,
+            "0.90.0",
+            "0.90.0",
+        ) {
             PackageManagerCheckOutcome::Warn(msg) => {
-                assert!(msg.contains("pnpm@9.15.0"));
-                assert!(msg.contains("lpm migrate"));
+                assert!(msg.contains("Update `packageManager`"), "msg={msg}");
+                assert!(!msg.contains("self-update"), "msg={msg}");
             }
             other => panic!("expected warning, got {other:?}"),
         }
 
-        let decl = extract_manifest_pm_declaration(r#"{"packageManager":"pnpm@9.15.0"}"#);
-        match evaluate_declaration(decl, manifest, PmOnFailMode::Error, "0.90.0", "0.90.0") {
-            PackageManagerCheckOutcome::Error(LpmError::PackageJson(msg)) => {
-                assert!(msg.contains("pnpm@9.15.0"));
+        // Running older LPM than pinned suggests `lpm self-update`.
+        match eval_raw(
+            r#"{"packageManager":"lpm@0.95.0"}"#,
+            default_cfg,
+            "0.90.0",
+            "0.90.0",
+        ) {
+            PackageManagerCheckOutcome::Warn(msg) => {
+                assert!(msg.contains("lpm self-update"), "msg={msg}");
             }
-            other => panic!("expected engine error, got {other:?}"),
+            other => panic!("expected warning, got {other:?}"),
         }
 
-        let decl = extract_manifest_pm_declaration(r#"{"packageManager":"pnpm@9.15.0"}"#);
+        match eval_raw(
+            r#"{"packageManager":"pnpm@9.15.0"}"#,
+            err_cfg,
+            "0.90.0",
+            "0.90.0",
+        ) {
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(msg)) => {
+                assert!(msg.contains("pnpm@9.15.0"));
+                assert!(msg.contains("lpm migrate"));
+            }
+            other => panic!("expected package_json error, got {other:?}"),
+        }
+
         assert!(matches!(
-            evaluate_declaration(decl, manifest, PmOnFailMode::Ignore, "0.90.0", "0.90.0"),
+            eval_raw(
+                r#"{"packageManager":"pnpm@9.15.0"}"#,
+                ignore_cfg,
+                "0.90.0",
+                "0.90.0"
+            ),
             PackageManagerCheckOutcome::Ok
         ));
     }
 
     #[test]
+    fn duplicate_json_keys_and_contradictory_ranges_cannot_bypass_enforcement() {
+        let err_cfg = ConfiguredPmOnFail {
+            mode: PmOnFailMode::Error,
+            explicit: true,
+        };
+        let default_cfg = ConfiguredPmOnFail {
+            mode: PmOnFailMode::Warn,
+            explicit: false,
+        };
+
+        // Duplicate packageManager keys (plain + unicode-escaped) must be evaluated, not skipped.
+        let dup_raw = r#"{"packageManager":"pnpm@9.15.0","\u0070ackageManager":"pnpm@9.16.0"}"#;
+        assert!(matches!(
+            eval_raw(dup_raw, err_cfg, "0.90.0", "0.90.0"),
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
+        ));
+
+        // Contradictory range `>=99 <20` must NOT match 0.90.0.
+        let contra_raw = r#"{"devEngines":{"packageManager":{"name":"lpm","version":">=99 <20"}}}"#;
+        assert!(matches!(
+            eval_raw(contra_raw, default_cfg, "0.90.0", "0.90.0"),
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
+        ));
+    }
+
+    #[test]
+    fn explicit_pm_on_fail_overrides_dev_engines_on_fail_while_default_honors_manifest() {
+        let default_cfg = ConfiguredPmOnFail {
+            mode: PmOnFailMode::Warn,
+            explicit: false,
+        };
+        let explicit_warn = ConfiguredPmOnFail {
+            mode: PmOnFailMode::Warn,
+            explicit: true,
+        };
+        let explicit_err = ConfiguredPmOnFail {
+            mode: PmOnFailMode::Error,
+            explicit: true,
+        };
+
+        let dev_err = r#"{"devEngines":{"packageManager":{"name":"lpm","version":">=99.0.0"}}}"#;
+        assert!(matches!(
+            eval_raw(dev_err, default_cfg, "0.90.0", "0.90.0"),
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
+        ));
+        assert!(matches!(
+            eval_raw(dev_err, explicit_warn, "0.90.0", "0.90.0"),
+            PackageManagerCheckOutcome::Warn(_)
+        ));
+
+        let dev_warn = r#"{"devEngines":{"packageManager":{"name":"lpm","version":">=99.0.0","onFail":"warn"}}}"#;
+        assert!(matches!(
+            eval_raw(dev_warn, default_cfg, "0.90.0", "0.90.0"),
+            PackageManagerCheckOutcome::Warn(_)
+        ));
+        assert!(matches!(
+            eval_raw(dev_warn, explicit_err, "0.90.0", "0.90.0"),
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
+        ));
+
+        // Invalid range on an entry with onFail: "warn" respects warn instead of hard-failing.
+        let bad_range_warn = r#"{"devEngines":{"packageManager":{"name":"lpm","version":"latest","onFail":"warn"}}}"#;
+        assert!(matches!(
+            eval_raw(bad_range_warn, default_cfg, "0.90.0", "0.90.0"),
+            PackageManagerCheckOutcome::Warn(_)
+        ));
+    }
+
+    #[test]
     fn evaluate_dev_engines_package_manager_uses_or_semantics_and_caps_download_at_warn() {
-        let manifest = Path::new("package.json");
-        // Dual-PM array allowing pnpm or lpm >=0.90.0 passes even when packageManager says pnpm.
+        let default_cfg = ConfiguredPmOnFail {
+            mode: PmOnFailMode::Warn,
+            explicit: false,
+        };
+        let err_cfg = ConfiguredPmOnFail {
+            mode: PmOnFailMode::Error,
+            explicit: true,
+        };
         let dual_raw = r#"{
             "packageManager": "pnpm@9.15.0",
             "devEngines": {
@@ -754,29 +1125,16 @@ mod tests {
             }
         }"#;
         assert!(matches!(
-            evaluate_declaration(
-                extract_manifest_pm_declaration(dual_raw),
-                manifest,
-                PmOnFailMode::Error,
-                "0.90.0",
-                "0.90.0"
-            ),
+            eval_raw(dual_raw, err_cfg, "0.90.0", "0.90.0"),
             PackageManagerCheckOutcome::Ok
         ));
 
-        // Repo onFail: "download" caps safely at warn.
         let download_raw = r#"{
             "devEngines": {
                 "packageManager": {"name": "lpm", "version": ">=99.0.0", "onFail": "download"}
             }
         }"#;
-        match evaluate_declaration(
-            extract_manifest_pm_declaration(download_raw),
-            manifest,
-            PmOnFailMode::Warn,
-            "0.90.0",
-            "0.90.0",
-        ) {
+        match eval_raw(download_raw, default_cfg, "0.90.0", "0.90.0") {
             PackageManagerCheckOutcome::Warn(msg) => {
                 assert!(msg.contains("onFail=\"download\""));
                 assert!(msg.contains("lpm@>=99.0.0"));
@@ -784,40 +1142,11 @@ mod tests {
             other => panic!("expected capped warning, got {other:?}"),
         }
 
-        // Default onFail on devEngines.packageManager is error.
-        let error_raw = r#"{
-            "devEngines": {
-                "packageManager": {"name": "lpm", "version": ">=99.0.0"}
-            }
-        }"#;
-        assert!(matches!(
-            evaluate_declaration(
-                extract_manifest_pm_declaration(error_raw),
-                manifest,
-                PmOnFailMode::Warn,
-                "0.90.0",
-                "0.90.0",
-            ),
-            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
-        ));
-
-        // Malformed devEngines.runtime does not break packageManager evaluation.
+        // Malformed devEngines.runtime does not produce a packageManager declaration.
         let runtime_only_invalid = r#"{"devEngines": {"runtime": 123}}"#;
         assert!(matches!(
-            extract_manifest_pm_declaration(runtime_only_invalid),
+            extract_manifest_header(runtime_only_invalid).declaration,
             ManifestPmDeclaration::None
-        ));
-    }
-
-    #[test]
-    fn unicode_escaped_package_manager_key_is_caught_by_prescreen_and_evaluated() {
-        let manifest = Path::new("package.json");
-        let raw = r#"{"\u0070ackageManager":"pnpm@9.15.0"}"#;
-        assert!(raw_manifest_may_declare_package_manager(raw));
-        let decl = extract_manifest_pm_declaration(raw);
-        assert!(matches!(
-            evaluate_declaration(decl, manifest, PmOnFailMode::Error, "0.90.0", "0.90.0"),
-            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
         ));
     }
 }
