@@ -211,13 +211,60 @@ pub async fn run(
         .map(|config| config.patched_dependencies.clone())
         .unwrap_or_default();
     let empty_overrides = HashMap::new();
-    let overrides = lpm_resolver::OverrideSet::parse(
-        package_json
-            .lpm
-            .as_ref()
-            .map_or(&empty_overrides, |config| &config.overrides),
+    let workspace_root_pkg = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
+        .flatten()
+        .and_then(|ws| lpm_workspace::read_package_json(&ws.root.join("package.json")).ok());
+    let root_manifest = workspace_root_pkg.as_ref().unwrap_or(&package_json);
+    let override_catalogs = &root_manifest.catalogs;
+    let raw_lpm_overrides = package_json
+        .lpm
+        .as_ref()
+        .map_or(&empty_overrides, |config| &config.overrides);
+    let mut root_ref_overrides: HashMap<(lpm_resolver::OverrideSource, String), String> =
+        HashMap::new();
+    for (source, map) in [
+        (
+            lpm_resolver::OverrideSource::LpmOverrides,
+            raw_lpm_overrides,
+        ),
+        (
+            lpm_resolver::OverrideSource::Overrides,
+            &package_json.overrides,
+        ),
+        (
+            lpm_resolver::OverrideSource::Resolutions,
+            &package_json.resolutions,
+        ),
+    ] {
+        for (raw_key, raw_target) in map {
+            if let Some(ref_name) = raw_target.trim().strip_prefix('$')
+                && !ref_name.is_empty()
+                && !ref_name.starts_with('$')
+            {
+                root_ref_overrides.insert((source, raw_key.clone()), ref_name.to_string());
+            }
+        }
+    }
+    let expanded_lpm_overrides = crate::commands::install::expand_override_map_references(
+        raw_lpm_overrides,
+        root_manifest,
+        override_catalogs,
+    )?;
+    let expanded_overrides = crate::commands::install::expand_override_map_references(
         &package_json.overrides,
+        root_manifest,
+        override_catalogs,
+    )?;
+    let expanded_resolutions = crate::commands::install::expand_override_map_references(
         &package_json.resolutions,
+        root_manifest,
+        override_catalogs,
+    )?;
+    let overrides = lpm_resolver::OverrideSet::parse(
+        expanded_lpm_overrides.as_ref(),
+        expanded_overrides.as_ref(),
+        expanded_resolutions.as_ref(),
     )
     .map_err(|error| {
         LpmError::PackageJson(format!("failed to parse package overrides: {error}"))
@@ -474,6 +521,7 @@ pub async fn run(
                     &roots,
                     &patched_deps,
                     &overrides,
+                    &root_ref_overrides,
                 ) {
                     Ok(planned) => candidates.extend(planned),
                     Err(error) => fetch_failures.push(UpgradeStatusFailure {
@@ -1054,6 +1102,7 @@ fn plan_upgrade_dependency(
     roots: &LockfileRootIndex<'_>,
     patched_dependencies: &HashMap<String, lpm_workspace::PatchedDependencyEntry>,
     overrides: &lpm_resolver::OverrideSet,
+    root_ref_overrides: &HashMap<(lpm_resolver::OverrideSource, String), String>,
 ) -> Result<Vec<EnrichedCandidate>, LpmError> {
     let latest = &allowed_versions.latest;
     if !is_valid_version_string(latest) {
@@ -1081,9 +1130,10 @@ fn plan_upgrade_dependency(
                     metadata.name
                 ))
             })?;
-        if overrides
-            .find_match(&dependency.lookup_name, &natural_version, None)
-            .is_some()
+        if let Some(entry) = overrides.find_match(&dependency.lookup_name, &natural_version, None)
+            && root_ref_overrides
+                .get(&(entry.source, entry.raw_key.clone()))
+                .is_none_or(|ref_name| ref_name != &dependency.name)
         {
             return Ok(None);
         }

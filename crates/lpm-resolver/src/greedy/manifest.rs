@@ -2674,6 +2674,27 @@ pub(super) fn propagate_fetch_error(
     err: &ResolveError,
     state: &mut ResolveState,
 ) -> Result<(), ResolveError> {
+    if matches!(err, ResolveError::PackageNotFound { .. })
+        && edge.parent != 0
+        && state.overrides.has_removals()
+    {
+        let canonical = edge.canonical.as_canonical_cow();
+        let parent = state.nodes[edge.parent as usize]
+            .canonical
+            .as_canonical_cow();
+        let parent_version = &state.nodes[edge.parent as usize].version;
+        if let Some(entry) = state.overrides.find_match_with_parent_version(
+            &canonical,
+            None,
+            Some(&parent),
+            Some(parent_version),
+        ) && entry.target.is_remove()
+        {
+            let hit = OverrideHit::removed(entry, canonical.into_owned(), None, Some(&parent));
+            state.overrides.record_hit(hit);
+            return Ok(());
+        }
+    }
     if super::edge::edge_is_optional_in_context(edge, state) {
         tracing::debug!(
             "optional dep {} fetch failed; skipping: {err}",

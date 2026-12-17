@@ -9,7 +9,7 @@ use crate::install_ui;
 use graph::{Graph, RenderLimits};
 use lpm_common::LpmError;
 use lpm_registry::RegistryClient;
-use lpm_resolver::{CompiledPeerRules, check_unmet_peers, resolve_dependencies_routed};
+use lpm_resolver::{CompiledPeerRules, resolve_dependencies_routed};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -75,10 +75,11 @@ pub async fn run(
     .map_err(crate::resolver_error::resolver_error_to_lpm)?;
     let graph = Graph::new(&result.packages)?;
     let roots = graph.roots(&requested_roots, &result.root_resolutions)?;
-    let warnings = check_unmet_peers(
+    let warnings = lpm_resolver::check_unmet_peers_with_removed_peers(
         &result.packages,
         &result.cache,
         &CompiledPeerRules::default(),
+        &result.removed_peers,
     );
     let elapsed = start.elapsed();
     if json_output {

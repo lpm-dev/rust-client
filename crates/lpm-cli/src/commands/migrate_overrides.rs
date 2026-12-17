@@ -170,13 +170,27 @@ pub fn build_plan(pkg: &PackageJson) -> Result<PnpmOverridesPlan, LpmError> {
             }
         };
 
-        // Validate the (key, target) pair through LPM's selector parser.
-        // `OverrideSet::parse` accepts three sources; passing the entry
-        // as the lpm-overrides source gives us the same fail-closed
-        // grammar check the install path uses, isolated to this entry.
+        // Validate the (key, target) pair through LPM's override expansion
+        // and selector parser so `$pkg` and `catalog:` references validate
+        // identically to `lpm install`.
         let single = HashMap::from([(key.clone(), target.clone())]);
+        let expanded = match crate::commands::install::expand_override_map_references(
+            &single,
+            pkg,
+            &pkg.catalogs,
+        ) {
+            Ok(expanded) => expanded,
+            Err(e) => {
+                plan.parse_errors.push(OverridesParseError {
+                    key: key.clone(),
+                    target: target.clone(),
+                    error: e.to_string(),
+                });
+                continue;
+            }
+        };
         let empty = HashMap::new();
-        if let Err(e) = OverrideSet::parse(&single, &empty, &empty) {
+        if let Err(e) = OverrideSet::parse(expanded.as_ref(), &empty, &empty) {
             plan.parse_errors.push(OverridesParseError {
                 key: key.clone(),
                 target: target.clone(),
@@ -432,5 +446,32 @@ mod tests {
         );
         let plan = build_plan(&pkg).unwrap();
         assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn build_plan_accepts_dollar_root_reference_and_removal_targets() {
+        let pkg = pkg_from(
+            r#"{
+                "name": "x",
+                "dependencies": {
+                    "react": "^19.0.0"
+                },
+                "pnpm": {
+                    "overrides": {
+                        "react": "$react",
+                        "dead-pkg": "-",
+                        "missing-ref": "$missing"
+                    }
+                }
+            }"#,
+        );
+        let plan = build_plan(&pkg).unwrap();
+        assert_eq!(
+            plan.to_apply.get("react").map(String::as_str),
+            Some("$react")
+        );
+        assert_eq!(plan.to_apply.get("dead-pkg").map(String::as_str), Some("-"));
+        assert_eq!(plan.parse_errors.len(), 1);
+        assert_eq!(plan.parse_errors[0].key, "missing-ref");
     }
 }

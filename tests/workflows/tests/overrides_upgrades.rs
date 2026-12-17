@@ -119,14 +119,32 @@ async fn parent_version_range_and_comparator_gt_override_targets_only_matching_p
         .output()
         .expect("graph why json");
     assert!(graph_out.status.success());
-    let graph_text = String::from_utf8_lossy(&graph_out.stdout);
+    let graph_json: serde_json::Value = serde_json::from_slice(&graph_out.stdout).unwrap();
+    let paths = graph_json["paths"].as_array().expect("paths array");
+    let has_path = |expected_parent: &str, expected_leaf: &str| {
+        paths.iter().any(|path| {
+            let steps: Vec<&str> = path
+                .as_array()
+                .expect("path array")
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            steps
+                .windows(2)
+                .any(|w| w[0] == expected_parent && w[1] == expected_leaf)
+        })
+    };
     assert!(
-        graph_text.contains("parent-pkg@1.0.0") && graph_text.contains("leaf-pkg@2.0.0"),
-        "parent@1.0.0 must resolve overridden leaf-pkg@2.0.0:\n{graph_text}"
+        has_path("parent-pkg@1.0.0", "leaf-pkg@2.0.0"),
+        "parent@1.0.0 must resolve overridden leaf-pkg@2.0.0 on the same path:\n{graph_json}"
     );
     assert!(
-        graph_text.contains("parent-pkg@2.0.0") && graph_text.contains("leaf-pkg@1.0.0"),
-        "parent@2.0.0 must keep natural leaf-pkg@1.0.0:\n{graph_text}"
+        has_path("parent-pkg@2.0.0", "leaf-pkg@1.0.0"),
+        "parent@2.0.0 must keep natural leaf-pkg@1.0.0 on the same path:\n{graph_json}"
+    );
+    assert!(
+        !has_path("parent-pkg@2.0.0", "leaf-pkg@2.0.0"),
+        "parent@2.0.0 must not receive overridden leaf-pkg@2.0.0:\n{graph_json}"
     );
 }
 
@@ -494,5 +512,465 @@ async fn direct_root_removal_and_pubgrub_fallback_fail_closed() {
     assert!(
         pubgrub_stderr.contains("default resolver"),
         "expected default-resolver error under LPM_RESOLVER=pubgrub, got:\n{pubgrub_stderr}"
+    );
+}
+
+#[tokio::test]
+async fn range_qualified_peer_removal_survives_warm_and_offline_strict_peer_replay() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "legacy-peer",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "plugin-host",
+            "version": "1.0.0",
+            "peerDependencies": {
+                "legacy-peer": "^1.0.0"
+            }
+        }),
+        &[],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "range-peer-removal-replay",
+            "version": "1.0.0",
+            "dependencies": {
+                "plugin-host": "^1.0.0"
+            },
+            "lpm": {
+                "overrides": {
+                    "plugin-host>legacy-peer@1": "-"
+                }
+            }
+        }"#,
+    );
+
+    let first = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated", "--strict-peer-dependencies"])
+        .output()
+        .expect("fresh install with range-qualified peer removal");
+    assert!(
+        first.status.success(),
+        "fresh install must succeed:\n{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let lockfile = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(
+        lockfile.contains("[removed-peers]"),
+        "lockfile must persist removed-peers table:\n{lockfile}"
+    );
+    assert!(
+        !lockfile.contains("name = \"legacy-peer\""),
+        "removed peer must not appear in lockfile packages:\n{lockfile}"
+    );
+
+    // Warm online lockfile replay with `--strict-peer-dependencies`.
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let warm = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args([
+            "--frozen-lockfile",
+            "--linker",
+            "isolated",
+            "--strict-peer-dependencies",
+        ])
+        .output()
+        .expect("warm strict peer replay");
+    assert!(
+        warm.status.success(),
+        "warm strict peer replay must succeed:\n{}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+
+    // Offline frozen lockfile replay with `--strict-peer-dependencies`.
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let offline = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args([
+            "--offline",
+            "--frozen-lockfile",
+            "--linker",
+            "isolated",
+            "--strict-peer-dependencies",
+        ])
+        .output()
+        .expect("offline strict peer replay");
+    assert!(
+        offline.status.success(),
+        "offline strict peer replay must succeed:\n{}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+}
+
+#[tokio::test]
+async fn auto_installed_peer_honors_specific_override_exception_over_global_removal() {
+    let mock = MockRegistry::start().await;
+    publish_versions(&mock, "bar", &[("1.0.0", serde_json::json!({}))]).await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "foo",
+            "version": "1.0.0",
+            "peerDependencies": {
+                "bar": "^1.0.0"
+            }
+        }),
+        &[],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "peer-exception-over-global-removal",
+            "version": "1.0.0",
+            "dependencies": {
+                "foo": "^1.0.0"
+            },
+            "lpm": {
+                "overrides": {
+                    "bar": "-",
+                    "foo>bar": "1.0.0"
+                }
+            }
+        }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated"])
+        .output()
+        .expect("install with peer exception over global removal");
+    assert!(
+        out.status.success(),
+        "peer exception foo>bar=1.0.0 over global bar=- must succeed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lockfile = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(
+        lockfile.contains("name = \"bar\"\nversion = \"1.0.0\""),
+        "bar@1.0.0 must be installed for foo:\n{lockfile}"
+    );
+}
+
+#[tokio::test]
+async fn removal_drops_file_dep_transitive_while_rejecting_direct_file_root_removal() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "kept-local-dep", "version": "1.0.0" }),
+        &[],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "file-dep-transitive-removal",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-pkg": "file:./local-pkg"
+            },
+            "lpm": {
+                "overrides": {
+                    "dead-local-transitive": "-"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-pkg/package.json",
+        r#"{
+            "name": "local-pkg",
+            "version": "1.0.0",
+            "dependencies": {
+                "dead-local-transitive": "^1.0.0",
+                "kept-local-dep": "^1.0.0"
+            }
+        }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated"])
+        .output()
+        .expect("install removing transitive of file: dep");
+    assert!(
+        out.status.success(),
+        "removing transitive dep of local file: package must succeed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lockfile = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(lockfile.contains("name = \"kept-local-dep\""));
+    assert!(!lockfile.contains("name = \"dead-local-transitive\""));
+
+    // Direct `file:` root removal must fail closed.
+    let direct_file = TempProject::empty(
+        r#"{
+            "name": "direct-file-removal",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-pkg": "file:./local-pkg"
+            },
+            "lpm": {
+                "overrides": {
+                    "local-pkg": "-"
+                }
+            }
+        }"#,
+    );
+    direct_file.write_file(
+        "local-pkg/package.json",
+        r#"{ "name": "local-pkg", "version": "1.0.0" }"#,
+    );
+    let direct_out = lpm_with_registry(&direct_file, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install removing direct file: root");
+    assert!(!direct_out.status.success());
+    let stderr = String::from_utf8_lossy(&direct_out.stderr);
+    assert!(
+        stderr.contains("cannot remove direct dependency"),
+        "expected direct dependency error, got:\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn upgrade_dry_run_supports_dollar_ref_and_does_not_skip_referenced_root_dependency() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "shared-lib",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("1.2.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "upgrade-dollar-ref-test",
+            "version": "1.0.0",
+            "dependencies": {
+                "shared-lib": "1.0.0"
+            },
+            "overrides": {
+                "shared-lib": "$shared-lib"
+            }
+        }"#,
+    );
+
+    let install_out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("initial install before upgrade");
+    assert!(
+        install_out.status.success(),
+        "initial install must succeed:\n{}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "upgrade-dollar-ref-test",
+            "version": "1.0.0",
+            "dependencies": {
+                "shared-lib": "^1.0.0"
+            },
+            "overrides": {
+                "shared-lib": "$shared-lib"
+            }
+        }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(["upgrade", "--dry-run", "--json"])
+        .output()
+        .expect("upgrade --dry-run with $shared-lib override");
+    assert!(
+        out.status.success(),
+        "upgrade --dry-run must accept $shared-lib override:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let packages = json["packages"].as_array().expect("packages array");
+    assert!(
+        packages
+            .iter()
+            .any(|item| item["name"] == "shared-lib" && item["to"] == "1.2.0"),
+        "shared-lib must still be offered for upgrade when self-referenced via $shared-lib:\n{json}"
+    );
+}
+
+#[tokio::test]
+async fn clean_clone_lockfile_replay_explains_removal_and_unpublished_package_with_range_exception()
+{
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "parent-pkg",
+            "version": "1.0.0",
+            "dependencies": {
+                "ghost-dep": "^1.0.0",
+                "kept-dep": "^1.0.0"
+            }
+        }),
+        &[],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "kept-dep", "version": "1.0.0" }),
+        &[],
+    )
+    .await;
+
+    // `ghost-dep` is unpublished (404), and `"ghost-dep@2": "2.0.1"` defers unconditional
+    // removal. On 404, fallback to `"ghost-dep": "-"` must still remove it cleanly.
+    let project = TempProject::empty(
+        r#"{
+            "name": "clean-clone-why-removal",
+            "version": "1.0.0",
+            "dependencies": {
+                "parent-pkg": "^1.0.0"
+            },
+            "lpm": {
+                "overrides": {
+                    "ghost-dep": "-",
+                    "ghost-dep@2": "2.0.1"
+                }
+            }
+        }"#,
+    );
+
+    let first = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated", "--json"])
+        .output()
+        .expect("install with removal and range exception on unpublished dep");
+    assert!(
+        first.status.success(),
+        "install must succeed by falling back to '-' on 404:\n{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let install_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(install_json["applied_overrides"][0]["package"], "ghost-dep");
+    assert_eq!(install_json["applied_overrides"][0]["to_version"], "-");
+    insta::assert_json_snapshot!(
+        "install_json_applied_overrides_removal",
+        install_json["applied_overrides"]
+    );
+
+    // Simulate a clean clone: delete `.lpm/` and `node_modules/`, keep `lpm.lock`, and replay.
+    let lpm_dir = project.path().join(".lpm");
+    if lpm_dir.exists() {
+        std::fs::remove_dir_all(&lpm_dir).unwrap();
+    }
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+
+    let replay = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--frozen-lockfile", "--linker", "isolated"])
+        .output()
+        .expect("clean clone replay");
+    assert!(
+        replay.status.success(),
+        "clean clone replay must succeed:\n{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+
+    let why_text = lpm(&project)
+        .args(["graph", "--why", "ghost-dep"])
+        .output()
+        .expect("graph why after clean clone");
+    assert!(why_text.status.success());
+    let stdout = String::from_utf8_lossy(&why_text.stdout);
+    assert!(
+        stdout.contains("was removed from your dependency tree by override"),
+        "clean clone graph --why must still explain the removal:\n{stdout}"
+    );
+}
+
+#[tokio::test]
+async fn dollar_ref_to_latest_dist_tag_honors_latest_tag_ceiling() {
+    let mock = MockRegistry::start().await;
+    let mut versions_map = serde_json::Map::new();
+    let mut tarballs = Vec::new();
+    for ver in ["1.0.0", "2.0.0"] {
+        let tgz = make_tarball("tagged-lib", ver);
+        let integrity = compute_integrity(&tgz);
+        versions_map.insert(
+            ver.to_string(),
+            serde_json::json!({
+                "name": "tagged-lib",
+                "version": ver,
+                "dist": {
+                    "tarball": mock.tarball_url("tagged-lib", ver),
+                    "integrity": integrity,
+                }
+            }),
+        );
+        tarballs.push((ver, tgz));
+    }
+    mock.with_package_metadata_and_tarballs(
+        "tagged-lib",
+        serde_json::json!({
+            "name": "tagged-lib",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": serde_json::Value::Object(versions_map),
+        }),
+        &tarballs,
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "consumer-pkg",
+            "version": "1.0.0",
+            "dependencies": { "tagged-lib": "^2.0.0" }
+        }),
+        &[],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "dollar-ref-latest-dist-tag",
+            "version": "1.0.0",
+            "dependencies": {
+                "tagged-lib": "latest",
+                "consumer-pkg": "^1.0.0"
+            },
+            "lpm": {
+                "overrides": {
+                    "consumer-pkg>tagged-lib": "$tagged-lib"
+                }
+            }
+        }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated"])
+        .output()
+        .expect("install with $tagged-lib referencing latest");
+    assert!(
+        out.status.success(),
+        "install must succeed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lockfile = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(
+        lockfile.contains("name = \"tagged-lib\"\nversion = \"1.0.0\""),
+        "consumer-pkg>tagged-lib must resolve to latest tag 1.0.0:\n{lockfile}"
+    );
+    assert!(
+        !lockfile.contains("name = \"tagged-lib\"\nversion = \"2.0.0\""),
+        "tagged-lib@2.0.0 exceeds latest dist-tag and must not be installed:\n{lockfile}"
     );
 }

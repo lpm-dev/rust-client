@@ -240,6 +240,7 @@ pub fn to_lockfile_with_registries(
         // `auto_install_peers` is on, and writes them into the next
         // lockfile.
         ambient_peer_installs: Vec::new(),
+        removed_peers: std::collections::BTreeMap::new(),
     };
 
     Ok((lockfile, skipped, custom_registry_packages))

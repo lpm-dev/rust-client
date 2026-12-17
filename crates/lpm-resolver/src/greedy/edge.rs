@@ -23,7 +23,12 @@ pub(super) fn process_edge_with_preferred(
     state: &mut ResolveState,
 ) -> Result<(), ResolveError> {
     state.work_stats.edge_process_count = state.work_stats.edge_process_count.saturating_add(1);
-    if state.overrides.is_empty() {
+    if state.overrides.is_empty()
+        || (edge.parent == 0
+            && state
+                .synthesized_ambient_peer_roots
+                .contains(&edge.local_name))
+    {
         return process_edge_inner(
             edge,
             info,
@@ -32,11 +37,14 @@ pub(super) fn process_edge_with_preferred(
         );
     }
 
-    let parent =
-        (edge.parent != 0).then(|| state.nodes[edge.parent as usize].canonical.to_string());
-    let parent_version =
-        (edge.parent != 0).then(|| state.nodes[edge.parent as usize].version.clone());
-    let canonical = edge.canonical.to_string();
+    let parent = (edge.parent != 0).then(|| {
+        state.nodes[edge.parent as usize]
+            .canonical
+            .as_canonical_cow()
+    });
+    let parent_version = (edge.parent != 0 && state.overrides.has_parent_ranges())
+        .then(|| &state.nodes[edge.parent as usize].version);
+    let canonical = edge.canonical.as_canonical_cow();
     let rescued_entry = if !state.rescued_exotic_overrides.is_empty() {
         let mut found = None;
         let remove_parent =
@@ -63,7 +71,7 @@ pub(super) fn process_edge_with_preferred(
             Ok(forced) => {
                 let hit = OverrideHit::changed_selection(
                     &entry,
-                    canonical,
+                    canonical.into_owned(),
                     None,
                     &forced,
                     parent.as_deref(),
@@ -110,7 +118,7 @@ pub(super) fn process_edge_with_preferred(
                                 .then(|| format!("{}@{}", node.canonical, node.version))
                         });
                         Err(ResolveError::Resolution(Box::new(ResolutionErrorContext {
-                            package: canonical,
+                            package: canonical.into_owned(),
                             requested: shown_target.into_owned(),
                             dependency: edge.local_name.clone(),
                             required_by,
@@ -160,10 +168,10 @@ pub(super) fn process_edge_with_preferred(
         &canonical,
         natural,
         parent.as_deref(),
-        parent_version.as_ref(),
+        parent_version,
     ) {
         if entry.target.is_remove() {
-            if edge.parent == 0 {
+            if edge.parent == 0 && !state.undeclared_root_names.contains(&edge.local_name) {
                 return Err(ResolveError::Resolution(Box::new(
                     state.edge_resolution_context(
                         edge,
@@ -177,7 +185,8 @@ pub(super) fn process_edge_with_preferred(
                     ),
                 )));
             }
-            let hit = OverrideHit::removed(entry, canonical, natural, parent.as_deref());
+            let hit =
+                OverrideHit::removed(entry, canonical.into_owned(), natural, parent.as_deref());
             state.overrides.record_hit(hit);
             return Ok(());
         }
@@ -185,7 +194,7 @@ pub(super) fn process_edge_with_preferred(
             Ok(forced) => {
                 let hit = OverrideHit::changed_selection(
                     entry,
-                    canonical,
+                    canonical.into_owned(),
                     natural,
                     &forced,
                     parent.as_deref(),

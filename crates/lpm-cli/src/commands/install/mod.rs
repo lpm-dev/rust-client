@@ -100,6 +100,7 @@ pub(crate) use github_source::github_archive_url;
 use gitignore::*;
 use lifecycle::*;
 use linking::*;
+pub(crate) use lockfile::expand_override_map_references;
 use lockfile::*;
 pub(crate) use lockfile::{requested_range_for_locked_lookup, select_locked_root_package};
 #[cfg(test)]
@@ -2160,7 +2161,7 @@ async fn run_with_options_under_store_lock(
         override_catalogs,
         override_catalog_resolutions,
         mut dependency_catalog_resolution_count,
-        override_set,
+        mut override_set,
         package_extensions,
     } = prepare_override_resolution_state(OverrideResolutionInput {
         package: &pkg,
@@ -2826,6 +2827,7 @@ async fn run_with_options_under_store_lock(
         peer_warnings,
         workspace_root_peer_providers_fingerprint,
         ambient_peer_installs_for_lockfile,
+        removed_peers_for_lockfile,
         spec_tracker,
         speculation_join,
         mut fetch_overlap_join,
@@ -3121,6 +3123,7 @@ async fn run_with_options_under_store_lock(
                 store_version,
                 package_extensions: &package_extensions,
                 overrides: &override_set,
+                removed_peers: &removed_peers_for_lockfile,
             },
         )
         .await?;
@@ -3515,6 +3518,28 @@ async fn run_with_options_under_store_lock(
                 &mut catalog_resolutions,
                 &mut dependency_catalog_resolution_count,
             )?;
+            let finalized_lpm_overrides: HashMap<String, String> = current_importer_snapshot
+                .lpm_overrides
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let finalized_overrides: HashMap<String, String> = current_importer_snapshot
+                .overrides
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let finalized_resolutions: HashMap<String, String> = current_importer_snapshot
+                .resolutions
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if let Ok(refreshed_overrides) = OverrideSet::parse(
+                &finalized_lpm_overrides,
+                &finalized_overrides,
+                &finalized_resolutions,
+            ) {
+                override_set = refreshed_overrides;
+            }
         }
         finalized_in_pipeline = true;
         finalizer
@@ -3536,6 +3561,7 @@ async fn run_with_options_under_store_lock(
         packages_for_lockfile: packages_for_lockfile.as_deref().unwrap_or(&packages),
         deps: &deps,
         ambient_peer_installs_for_lockfile: &ambient_peer_installs_for_lockfile,
+        removed_peers_for_lockfile: &removed_peers_for_lockfile,
         catalog_resolutions: &catalog_resolutions,
         dependency_catalog_resolution_count,
         linked_member_versions: &linked_member_versions,

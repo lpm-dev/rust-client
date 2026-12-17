@@ -426,6 +426,7 @@ pub(super) struct ResolveState {
     ///
     /// Sorted alphabetically before drain for deterministic output.
     pub(super) ambient_peer_installs: Vec<String>,
+    pub(super) synthesized_ambient_peer_roots: AHashSet<String>,
     pub(super) ambient_only_root_names: HashSet<String>,
     pub(super) non_materializable_ambient_roots: AHashSet<String>,
     pub(super) optional_edges: AHashSet<(NodeId, NodeId)>,
@@ -544,6 +545,7 @@ impl ResolveState {
             // Typically 0 (most installs don't need ambient peer
             // synthesis). Allocated lazily on first push.
             ambient_peer_installs: Vec::new(),
+            synthesized_ambient_peer_roots: AHashSet::new(),
             ambient_only_root_names: HashSet::new(),
             non_materializable_ambient_roots: AHashSet::new(),
             optional_edges: AHashSet::new(),
@@ -748,24 +750,33 @@ impl ResolveState {
             let range = NpmRange::parse_registry_spec(&effective_range).map_err(|e| {
                 ResolveError::Internal(format!("failed to parse range for root dep {name}: {e}"))
             })?;
-            if let Some(entry) =
-                self.overrides
-                    .find_unconditional_removal(&canonical.to_string(), None, None)
-            {
-                return Err(ResolveError::Resolution(Box::new(ResolutionErrorContext {
-                    package: canonical.to_string(),
-                    requested: range.to_string(),
-                    dependency: name.clone(),
-                    required_by: Some("project root".to_string()),
-                    kind: ResolutionFailureKind::PolicyBlocked,
-                    reason: format!(
-                        "cannot remove direct dependency `{name}` via override `{}` (`\"-\"`); remove it from package.json instead",
-                        entry.raw_key,
-                    ),
-                    available_versions: None,
-                    newest_version: None,
-                    derivation: None,
-                })));
+            if self.overrides.has_removals() {
+                let canonical_name = canonical.as_canonical_cow();
+                if let Some(entry) =
+                    self.overrides
+                        .find_unconditional_removal(&canonical_name, None, None)
+                {
+                    if self.undeclared_root_names.contains(name) {
+                        let hit =
+                            OverrideHit::removed(entry, canonical_name.into_owned(), None, None);
+                        self.overrides.record_hit(hit);
+                        continue;
+                    }
+                    return Err(ResolveError::Resolution(Box::new(ResolutionErrorContext {
+                        package: canonical_name.into_owned(),
+                        requested: range.to_string(),
+                        dependency: name.clone(),
+                        required_by: Some("project root".to_string()),
+                        kind: ResolutionFailureKind::PolicyBlocked,
+                        reason: format!(
+                            "cannot remove direct dependency `{name}` via override `{}` (`\"-\"`); remove it from package.json instead",
+                            entry.raw_key,
+                        ),
+                        available_versions: None,
+                        newest_version: None,
+                        derivation: None,
+                    })));
+                }
             }
             self.task_queue.push_back(Edge {
                 parent: 0,

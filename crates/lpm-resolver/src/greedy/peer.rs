@@ -304,24 +304,20 @@ where
             _ => None,
         };
         let parent_node = state.nodes.get(requirement.consumer as usize);
-        let parent = parent_node.map(|node| node.canonical.to_string());
-        let parent_version = parent_node.map(|node| node.version.clone());
-        let Some(entry) = state
-            .overrides
-            .find_match_with_parent_version(
-                &canonical_name,
-                natural.as_ref(),
-                parent.as_deref(),
-                parent_version.as_ref(),
-            )
-            .cloned()
-        else {
+        let parent = parent_node.map(|node| node.canonical.as_canonical_cow());
+        let parent_version = parent_node.map(|node| &node.version);
+        let Some(entry) = state.overrides.find_match_with_parent_version(
+            &canonical_name,
+            natural.as_ref(),
+            parent.as_deref(),
+            parent_version,
+        ) else {
             kept.push(requirement);
             continue;
         };
         if entry.target.is_remove() {
             let hit = OverrideHit::removed(
-                &entry,
+                entry,
                 canonical_name.clone(),
                 natural.as_ref(),
                 parent.as_deref(),
@@ -350,7 +346,7 @@ where
         requirement.range = NpmRange::exact(forced.clone());
         requirement.range_overridden = true;
         if let Some(hit) = OverrideHit::changed_selection(
-            &entry,
+            entry,
             canonical_name.clone(),
             natural.as_ref(),
             &forced,
@@ -1021,6 +1017,9 @@ fn synthesize_ambient_edge(
             optional: false,
         },
     });
+    state
+        .synthesized_ambient_peer_roots
+        .insert(canonical_name.clone());
     state.ambient_peer_installs.push(canonical_name);
     tracing::debug!(
         "ambient-install: {} @ {} (consumers: {})",

@@ -104,7 +104,7 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
             policies.len()
         )));
     }
-    if overrides.has_removals() {
+    if overrides.has_removals() || overrides.has_parent_ranges() {
         tracing::debug!(
             importers = roots.len(),
             reason = "override-removals",

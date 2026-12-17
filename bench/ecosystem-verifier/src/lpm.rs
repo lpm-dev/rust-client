@@ -899,6 +899,7 @@ mod tests {
             root_aliases: BTreeMap::from([("renderer".into(), "react-dom".into())]),
             root_resolutions: BTreeMap::new(),
             ambient_peer_installs: Vec::new(),
+            removed_peers: BTreeMap::new(),
         };
         react.dependencies.clear();
         let workspace_packages = BTreeMap::from([("app".into(), "packages/app".into())]);
@@ -1111,6 +1112,7 @@ mod tests {
             root_aliases: BTreeMap::new(),
             root_resolutions: BTreeMap::new(),
             ambient_peer_installs: Vec::new(),
+            removed_peers: BTreeMap::new(),
         };
 
         let (importer, diagnostics) = normalize_importer(".", &lockfile, &BTreeMap::new());
@@ -1251,6 +1253,7 @@ mod tests {
             root_aliases: BTreeMap::new(),
             root_resolutions: BTreeMap::new(),
             ambient_peer_installs: Vec::new(),
+            removed_peers: BTreeMap::new(),
         };
 
         let (importer, diagnostics) = normalize_importer(".", &lockfile, &BTreeMap::new());

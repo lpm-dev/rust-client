@@ -894,6 +894,8 @@ pub(super) struct OnlineLockfileWritePhaseInput<'a> {
     pub(super) packages_for_lockfile: &'a [InstallPackage],
     pub(super) deps: &'a HashMap<String, String>,
     pub(super) ambient_peer_installs_for_lockfile: &'a [String],
+    pub(super) removed_peers_for_lockfile:
+        &'a std::collections::BTreeMap<lpm_common::PackageInstanceId, Vec<String>>,
     pub(super) catalog_resolutions: &'a [lpm_workspace::CatalogProtocolResolution],
     pub(super) dependency_catalog_resolution_count: usize,
     /// The versions of the workspace members the install links, under the
@@ -1019,6 +1021,18 @@ fn fresh_resolved_lockfile(
     lockfile.root_aliases = root_aliases_for_lockfile(persisted_packages, input.deps);
     lockfile.root_resolutions = root_resolutions_for_lockfile(persisted_packages);
     lockfile.ambient_peer_installs = input.ambient_peer_installs_for_lockfile.to_vec();
+    if !input.removed_peers_for_lockfile.is_empty() {
+        let persisted_ids: HashSet<_> = persisted_packages
+            .iter()
+            .filter_map(|package| package.instance_id)
+            .collect();
+        lockfile.removed_peers = input
+            .removed_peers_for_lockfile
+            .iter()
+            .filter(|(id, peers)| persisted_ids.contains(id) && !peers.is_empty())
+            .map(|(id, peers)| (*id, peers.clone()))
+            .collect();
+    }
     let dependency_catalog_resolutions: Vec<_> = input.catalog_resolutions
         [..input.dependency_catalog_resolution_count]
         .iter()
@@ -2398,6 +2412,7 @@ pub(super) async fn run_offline_install_phase(
         strict_peer_dependencies,
         package_extensions,
         override_set,
+        &fast.lockfile.removed_peers,
         route_table,
     )
     .await;
@@ -2582,6 +2597,27 @@ pub(super) fn prepare_override_resolution_state<'a>(
         resolutions_map.as_ref(),
     )
     .map_err(|error| LpmError::PackageJson(format!("invalid override in package.json: {error}")))?;
+
+    if override_set.has_removals() {
+        for (name, spec) in input
+            .package
+            .dependencies
+            .iter()
+            .chain(input.package.dev_dependencies.iter())
+            .chain(input.package.optional_dependencies.iter())
+        {
+            let trimmed = spec.trim();
+            if (lpm_resolver::exotic_subdep_kind(trimmed).is_some()
+                || trimmed.starts_with("workspace:"))
+                && let Some(entry) = override_set.find_unconditional_removal(name, None, None)
+            {
+                return Err(LpmError::PackageJson(format!(
+                    "cannot remove direct dependency `{name}` via override `{}` (`\"-\"`); remove it from package.json instead",
+                    entry.raw_key,
+                )));
+            }
+        }
+    }
 
     let package_extensions = if package_extensions_config.entries.is_empty() {
         lpm_resolver::PackageExtensionSet::empty_arc()
@@ -2776,6 +2812,15 @@ fn resolve_effective_override_map<'a>(
     Ok((Cow::Owned(resolved.into_owned()), catalog_resolutions))
 }
 
+pub(crate) fn expand_override_map_references<'a>(
+    overrides: &'a HashMap<String, String>,
+    root_manifest: &lpm_workspace::PackageJson,
+    catalogs: &HashMap<String, HashMap<String, String>>,
+) -> Result<Cow<'a, HashMap<String, String>>, LpmError> {
+    let (expanded, _) = resolve_override_targets_in_map(overrides, root_manifest, catalogs)?;
+    Ok(expanded)
+}
+
 fn resolve_override_targets_in_map<'a>(
     overrides: &'a HashMap<String, String>,
     root_manifest: &lpm_workspace::PackageJson,
@@ -2800,13 +2845,14 @@ fn resolve_override_targets_in_map<'a>(
                 )));
             }
             let root_spec = root_manifest
-                .dependencies
+                .optional_dependencies
                 .get(ref_name)
+                .or_else(|| root_manifest.dependencies.get(ref_name))
                 .or_else(|| root_manifest.dev_dependencies.get(ref_name))
-                .or_else(|| root_manifest.optional_dependencies.get(ref_name))
+                .or_else(|| root_manifest.peer_dependencies.get(ref_name))
                 .ok_or_else(|| {
                     LpmError::PackageJson(format!(
-                        "invalid override `{raw_key}`: referenced `${ref_name}` is not declared in root dependencies, devDependencies, or optionalDependencies"
+                        "invalid override `{raw_key}`: referenced `${ref_name}` is not declared in workspace root dependencies, devDependencies, optionalDependencies, or peerDependencies"
                     ))
                 })?;
             let root_trimmed = root_spec.trim();
@@ -2821,21 +2867,27 @@ fn resolve_override_targets_in_map<'a>(
                 let resolved = lpm_workspace::resolve_catalog_protocol(&mut catalog_dep, catalogs)
                     .map_err(catalog_protocol_error_to_lpm)?;
                 catalog_resolutions.extend(resolved);
-                catalog_dep.remove(ref_name).ok_or_else(|| {
-                    LpmError::Internal(format!(
-                        "catalog resolution failed: root reference `${ref_name}` was not resolved"
-                    ))
-                })?
+                catalog_dep
+                    .remove(ref_name)
+                    .ok_or_else(|| {
+                        LpmError::Internal(format!(
+                            "catalog resolution failed: root reference `${ref_name}` was not resolved"
+                        ))
+                    })?
+                    .trim()
+                    .to_string()
             } else {
                 root_trimmed.to_string()
             };
-            if lpm_resolver::exotic_subdep_kind(&expanded).is_some()
+            if expanded == "-"
+                || expanded.starts_with('$')
+                || lpm_resolver::exotic_subdep_kind(&expanded).is_some()
                 || expanded.starts_with("workspace:")
                 || expanded.starts_with("npm:")
                 || expanded.starts_with("jsr:")
             {
                 return Err(LpmError::PackageJson(format!(
-                    "invalid override `{raw_key}`: referenced `${ref_name}` resolves to non-registry specifier `{}` which cannot be used as an override target",
+                    "invalid override `{raw_key}`: referenced `${ref_name}` resolves to unsupported specifier `{}` which cannot be used as an override target",
                     lpm_resolver::spec_without_url_secrets(&expanded)
                 )));
             }
@@ -2903,7 +2955,7 @@ pub(super) fn catalog_resolutions_for_lockfile(
     for resolution in override_catalog_resolutions {
         if applied_overrides
             .iter()
-            .any(|hit| hit.package == resolution.package_name)
+            .any(|hit| hit.package == resolution.package_name && hit.to_version != "-")
         {
             push_catalog_resolution(&mut catalog_resolutions, resolution.clone());
         }

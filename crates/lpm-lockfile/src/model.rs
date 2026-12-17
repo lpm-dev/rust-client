@@ -312,6 +312,14 @@ pub struct ImporterSnapshot {
     /// Importer-local provenance evidence.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provenance: BTreeMap<String, LockedProvenance>,
+    /// Importer-local peer requirements removed by `"-"` overrides, keyed by
+    /// consumer package instance ID.
+    #[serde(
+        default,
+        rename = "removed-peers",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub removed_peers: BTreeMap<lpm_common::PackageInstanceId, Vec<String>>,
     /// Importer-local automatic isolated-linker decision.
     #[serde(
         default,
@@ -331,6 +339,7 @@ impl ImporterSnapshot {
         snapshot.patches.clear();
         snapshot.catalog_resolutions.clear();
         snapshot.provenance.clear();
+        snapshot.removed_peers.clear();
         snapshot.auto_isolated_peer_conflicts = false;
         snapshot
     }
@@ -647,6 +656,15 @@ pub struct Lockfile {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub ambient_peer_installs: Vec<String>,
+    /// Peer requirements removed by `"-"` overrides, keyed by consumer package
+    /// instance ID. Persisted so offline and frozen peer replay honors
+    /// range-qualified and source-backed peer removals without re-resolving.
+    #[serde(
+        default,
+        rename = "removed-peers",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub removed_peers: BTreeMap<lpm_common::PackageInstanceId, Vec<String>>,
 }
 
 /// A lockfile whose workspace package addresses and importer projections have
@@ -1150,6 +1168,7 @@ impl Lockfile {
             // returns from `Lockfile::read_fast` until the writer
             // updates an existing lockfile.
             ambient_peer_installs: Vec::new(),
+            removed_peers: BTreeMap::new(),
         }
     }
 
@@ -1278,6 +1297,7 @@ impl Lockfile {
         snapshot.patches = standalone.patches;
         snapshot.catalog_resolutions = standalone.catalogs;
         snapshot.provenance = standalone.provenance;
+        snapshot.removed_peers = standalone.removed_peers;
         snapshot.auto_isolated_peer_conflicts = standalone.metadata.auto_isolated_peer_conflicts;
         if union_version < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
             for root in snapshot.root_resolutions.values_mut() {
@@ -1691,6 +1711,7 @@ impl Lockfile {
                 projected.packages.iter(),
                 &projected.root_resolutions,
                 &projected.ambient_peer_installs,
+                &projected.removed_peers,
                 projected.importers.get("."),
                 Some(projected.metadata.lockfile_version),
             )?;
@@ -1730,6 +1751,7 @@ impl Lockfile {
             root_aliases,
             root_resolutions,
             ambient_peer_installs,
+            removed_peers,
         } = self;
         Self {
             metadata: metadata.clone(),
@@ -1742,6 +1764,7 @@ impl Lockfile {
             root_aliases: root_aliases.clone(),
             root_resolutions: root_resolutions.clone(),
             ambient_peer_installs: ambient_peer_installs.clone(),
+            removed_peers: removed_peers.clone(),
         }
     }
 
@@ -1760,6 +1783,7 @@ impl Lockfile {
         projected.patches = snapshot.patches.clone();
         projected.catalogs = snapshot.catalog_resolutions.clone();
         projected.provenance = snapshot.provenance.clone();
+        projected.removed_peers = snapshot.removed_peers.clone();
         projected
             .importers
             .insert(".".to_string(), snapshot.without_projection());
@@ -1870,6 +1894,7 @@ impl Lockfile {
                     importer_packages.iter().copied(),
                     &snapshot.root_resolutions,
                     &snapshot.ambient_peer_installs,
+                    &snapshot.removed_peers,
                     Some(snapshot),
                     None,
                 )?;
@@ -2290,6 +2315,7 @@ impl Lockfile {
             self.packages.iter(),
             &self.root_resolutions,
             &self.ambient_peer_installs,
+            &self.removed_peers,
             self.importers.get("."),
             None,
         )
@@ -2300,6 +2326,7 @@ impl Lockfile {
         mut packages: impl Iterator<Item = &'a LockedPackage> + Clone,
         root_resolutions: &RootResolutions,
         ambient_peer_installs: &[String],
+        removed_peers: &BTreeMap<lpm_common::PackageInstanceId, Vec<String>>,
         importer_snapshot: Option<&ImporterSnapshot>,
         unvalidated_schema_version: Option<u32>,
     ) -> Result<(), LockfileError> {
@@ -2522,6 +2549,20 @@ impl Lockfile {
                 return Err(LockfileError::Deserialize(format!(
                     "ambient peer root {local_name:?}{importer_context} is no peer of a package manifest-declared dependencies reach"
                 )));
+            }
+        }
+        for (consumer_id, peer_names) in removed_peers {
+            if !by_instance.contains_key(consumer_id) {
+                return Err(LockfileError::Deserialize(format!(
+                    "removed-peers entry for {consumer_id}{importer_context} references unknown package instance"
+                )));
+            }
+            for peer_name in peer_names {
+                if peer_name.is_empty() {
+                    return Err(LockfileError::Deserialize(format!(
+                        "removed-peers entry for {consumer_id}{importer_context} contains an empty peer name"
+                    )));
+                }
             }
         }
         if let Some(package) = packages.find(|package| {
@@ -2823,6 +2864,7 @@ impl ValidatedLockfile {
             root_aliases,
             root_resolutions,
             ambient_peer_installs,
+            removed_peers,
         } = &projected;
         *metadata == standalone.metadata
             && *importers == standalone.importers
@@ -2833,6 +2875,7 @@ impl ValidatedLockfile {
             && *root_aliases == standalone.root_aliases
             && *root_resolutions == standalone.root_resolutions
             && *ambient_peer_installs == standalone.ambient_peer_installs
+            && *removed_peers == standalone.removed_peers
     }
 
     /// Borrow validated package rows in standalone package identity order.

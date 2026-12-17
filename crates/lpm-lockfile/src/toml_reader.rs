@@ -511,6 +511,7 @@ const ROOT_PACKAGES_EMPTY: u32 = 1 << 0;
 const ROOT_AMBIENT_PEER_INSTALLS: u32 = 1 << 1;
 const ROOT_METADATA_TABLE: u32 = 1 << 2;
 const ROOT_ALIASES_TABLE: u32 = 1 << 3;
+const ROOT_REMOVED_PEERS_TABLE: u32 = 1 << 4;
 
 const META_VERSION: u32 = 1 << 0;
 const META_RESOLVED_WITH: u32 = 1 << 1;
@@ -600,6 +601,7 @@ const IMP_SUB_OVERRIDES: u32 = 1 << 13;
 const IMP_SUB_RESOLUTIONS: u32 = 1 << 14;
 const IMP_SUB_ROOT_ALIASES: u32 = 1 << 15;
 const IMP_PACKAGE_EXTENSIONS_FP: u32 = 1 << 16;
+const IMP_SUB_REMOVED_PEERS: u32 = 1 << 17;
 
 #[derive(Clone, Copy)]
 enum ImporterMapField {
@@ -847,6 +849,7 @@ enum Section {
     Root,
     Metadata { seen: u32 },
     RootAliases,
+    RootRemovedPeers,
     RootResolution(ActiveRootResolution),
     Patch(ActivePatch),
     EmptyCatalog,
@@ -861,6 +864,7 @@ enum Section {
     ImporterBody,
     ImporterMap(ImporterMapField),
     ImporterCatalogMap(String),
+    ImporterRemovedPeers,
 }
 
 struct ParserState {
@@ -890,6 +894,7 @@ impl ParserState {
                 root_aliases: BTreeMap::new(),
                 root_resolutions: RootResolutions::new(),
                 ambient_peer_installs: Vec::new(),
+                removed_peers: BTreeMap::new(),
             },
             root_seen: 0,
             active_pkg: None,
@@ -987,6 +992,7 @@ impl ParserState {
         match prev {
             Section::Root
             | Section::RootAliases
+            | Section::RootRemovedPeers
             | Section::EmptyCatalog
             | Section::Provenance
             | Section::ProvenanceSnapshot
@@ -995,7 +1001,8 @@ impl ParserState {
             | Section::PackagePeerTargets(_)
             | Section::ImporterBody
             | Section::ImporterMap(_)
-            | Section::ImporterCatalogMap(_) => Some(()),
+            | Section::ImporterCatalogMap(_)
+            | Section::ImporterRemovedPeers => Some(()),
             Section::Metadata { seen } => {
                 if (seen & META_VERSION) == 0 {
                     return None;
@@ -1115,6 +1122,11 @@ impl ParserState {
             "root-aliases" if !is_array && segments.len() == 1 => {
                 mark_bit(&mut self.root_seen, ROOT_ALIASES_TABLE)?;
                 self.section = Section::RootAliases;
+                Some(())
+            }
+            "removed-peers" if !is_array && segments.len() == 1 => {
+                mark_bit(&mut self.root_seen, ROOT_REMOVED_PEERS_TABLE)?;
+                self.section = Section::RootRemovedPeers;
                 Some(())
             }
             "root-resolutions" if !is_array && segments.len() == 2 => {
@@ -1313,6 +1325,12 @@ impl ParserState {
                 self.section = Section::ImporterMap(ImporterMapField::RootAliases);
                 Some(())
             }
+            (3, "removed-peers") => {
+                let imp = self.ensure_active_importer(imp_key)?;
+                mark_bit(&mut imp.seen, IMP_SUB_REMOVED_PEERS)?;
+                self.section = Section::ImporterRemovedPeers;
+                Some(())
+            }
             (4, "catalogs") => {
                 let imp = self.ensure_active_importer(imp_key)?;
                 let cat = segments[3].as_ref();
@@ -1449,6 +1467,23 @@ impl ParserState {
                     .insert(key.into_owned(), val)
                     .is_some()
                 {
+                    return None;
+                }
+                Some(())
+            }
+            Section::RootRemovedPeers => {
+                let id = lpm_common::PackageInstanceId::parse(&key).ok()?;
+                let peers = cursor.parse_str_array_value()?;
+                if self.lockfile.removed_peers.insert(id, peers).is_some() {
+                    return None;
+                }
+                Some(())
+            }
+            Section::ImporterRemovedPeers => {
+                let id = lpm_common::PackageInstanceId::parse(&key).ok()?;
+                let peers = cursor.parse_str_array_value()?;
+                let imp = self.active_importer.as_mut()?;
+                if imp.snapshot.removed_peers.insert(id, peers).is_some() {
                     return None;
                 }
                 Some(())
@@ -1935,6 +1970,10 @@ mod tests {
         lockfile.metadata.resolved_with = Some("greedy".to_string());
         lockfile.metadata.auto_isolated_peer_conflicts = true;
         lockfile.ambient_peer_installs = vec!["react".to_string(), "react-dom".to_string()];
+        lockfile.removed_peers.insert(
+            sample_instance_id("plugin-host"),
+            vec!["legacy-peer".to_string(), "old-peer".to_string()],
+        );
 
         lockfile.importers.insert(
             "apps/web".to_string(),
@@ -2015,6 +2054,10 @@ mod tests {
                         log_index: -42,
                         bundle_sha256: "sha256-bundle".to_string(),
                     },
+                )]),
+                removed_peers: BTreeMap::from([(
+                    sample_instance_id("plugin-host"),
+                    vec!["legacy-peer".to_string()],
                 )]),
                 auto_isolated_peer_conflicts: true,
             },

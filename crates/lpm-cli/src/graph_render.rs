@@ -1932,11 +1932,14 @@ pub fn write_why<W: Write>(
 
     if summary.count == 0 {
         if let Some(state) = overrides_state {
-            let removals: Vec<_> = state
-                .applied
-                .iter()
-                .filter(|hit| hit.package == target_name && hit.to_version == "-")
-                .collect();
+            let removals = removal_hits_for_missing_target(
+                graph
+                    .nodes
+                    .values()
+                    .map(|n| (n.name.as_str(), n.version.as_str())),
+                target_name,
+                state,
+            );
             if !removals.is_empty() {
                 writeln!(
                     writer,
@@ -2049,8 +2052,13 @@ pub fn write_why<W: Write>(
                     }
                     None => String::new(),
                 };
-                let from_version =
-                    sanitize_terminal_inline(hit.from_version.as_deref().unwrap_or("unresolved"));
+                let from_version = sanitize_terminal_inline(hit.from_version.as_deref().unwrap_or(
+                    if hit.to_version == "-" {
+                        "any"
+                    } else {
+                        "unresolved"
+                    },
+                ));
                 let to_version = sanitize_terminal_inline(&hit.to_version);
                 let source_display = hit.source_display();
                 let source_display = sanitize_terminal_inline(&source_display);
@@ -2269,7 +2277,9 @@ impl Serialize for WhyJson<'_, '_> {
         output.serialize_field(
             "applied_overrides",
             &WhyJsonOverrideHits {
+                nodes: &self.plan.index.nodes,
                 target_name: self.target_name,
+                found: self.summary.count > 0,
                 state: self.overrides_state,
             },
         )?;
@@ -2284,16 +2294,104 @@ impl Serialize for WhyJson<'_, '_> {
     }
 }
 
-struct WhyJsonOverrideHits<'value> {
+fn removal_hits_for_missing_target<'a>(
+    nodes: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    target_name: &str,
+    state: &crate::overrides_state::OverridesState,
+) -> Vec<lpm_resolver::OverrideHit> {
+    let recorded: Vec<lpm_resolver::OverrideHit> = state
+        .applied
+        .iter()
+        .filter(|hit| hit.package == target_name && hit.to_version == "-")
+        .cloned()
+        .collect();
+    if !recorded.is_empty() {
+        return recorded;
+    }
+
+    // On clean lockfile replays where `.lpm/overrides-state.json` has no cold-resolve
+    // apply trace yet, synthesize removal explanations from declared `"-"` rules that
+    // match the target (and an installed parent for path selectors).
+    let mut fallback = Vec::new();
+    for entry in &state.parsed {
+        if entry.target != "-" {
+            continue;
+        }
+        match &entry.selector {
+            crate::overrides_state::SelectorView::Name { name }
+            | crate::overrides_state::SelectorView::NameRange { name, .. }
+                if name == target_name =>
+            {
+                fallback.push(lpm_resolver::OverrideHit {
+                    raw_key: entry.raw_key.clone(),
+                    source: entry.source,
+                    package: target_name.to_string(),
+                    from_version: None,
+                    to_version: "-".to_string(),
+                    via_parent: None,
+                });
+            }
+            crate::overrides_state::SelectorView::Path {
+                parent,
+                parent_range,
+                name,
+                ..
+            } if name == target_name => {
+                let parsed_parent_range = parent_range
+                    .as_deref()
+                    .and_then(|raw| lpm_resolver::NpmRangeMatcher::parse(raw).ok());
+                let parent_present = nodes.clone().any(|(node_name, node_version)| {
+                    node_name == parent.as_str()
+                        && parsed_parent_range.as_ref().is_none_or(|range| {
+                            lpm_resolver::NpmVersion::parse(node_version)
+                                .is_ok_and(|ver| range.satisfies(&ver))
+                        })
+                });
+                if parent_present {
+                    fallback.push(lpm_resolver::OverrideHit {
+                        raw_key: entry.raw_key.clone(),
+                        source: entry.source,
+                        package: target_name.to_string(),
+                        from_version: None,
+                        to_version: "-".to_string(),
+                        via_parent: Some(parent.clone()),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    fallback
+}
+
+struct WhyJsonOverrideHits<'graph, 'value> {
+    nodes: &'value [&'graph DepNode],
     target_name: &'value str,
+    found: bool,
     state: Option<&'value crate::overrides_state::OverridesState>,
 }
 
-impl Serialize for WhyJsonOverrideHits<'_> {
+impl Serialize for WhyJsonOverrideHits<'_, '_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
+        if !self.found
+            && let Some(state) = self.state
+        {
+            let removals = removal_hits_for_missing_target(
+                self.nodes
+                    .iter()
+                    .map(|n| (n.name.as_str(), n.version.as_str())),
+                self.target_name,
+                state,
+            );
+            let mut hits = serializer.serialize_seq(Some(removals.len()))?;
+            for hit in &removals {
+                hits.serialize_element(hit)?;
+            }
+            return hits.end();
+        }
         let matching_count = self.state.map_or(0, |state| {
             state
                 .applied

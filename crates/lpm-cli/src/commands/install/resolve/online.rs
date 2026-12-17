@@ -85,6 +85,8 @@ pub(in crate::commands::install) struct OnlineResolutionPhaseResult {
     pub(in crate::commands::install) peer_warnings: Vec<PeerWarning>,
     pub(in crate::commands::install) workspace_root_peer_providers_fingerprint: Option<String>,
     pub(in crate::commands::install) ambient_peer_installs_for_lockfile: Vec<String>,
+    pub(in crate::commands::install) removed_peers_for_lockfile:
+        std::collections::BTreeMap<lpm_common::PackageInstanceId, Vec<String>>,
     pub(in crate::commands::install) spec_tracker: SpeculativeKeyTracker,
     pub(in crate::commands::install) speculation_join: Option<SpeculationJoin>,
     pub(in crate::commands::install) fetch_overlap_join: Option<FetchOverlapJoin>,
@@ -299,6 +301,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     // providers its peer warnings can name.
     let mut resolver_providers: HashSet<String> = HashSet::new();
     let mut ambient_peer_installs_for_lockfile: Vec<String>;
+    let mut removed_peers_for_lockfile =
+        std::collections::BTreeMap::<lpm_common::PackageInstanceId, Vec<String>>::new();
     let mut auto_isolated_peer_conflicts = auto_isolated_peer_conflicts;
     let mut linker_mode = linker_mode;
     let resolve_ahead = workspace_resolution::active();
@@ -316,6 +320,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                     >= MIN_LOCKFILE_VERSION_WITH_AUTHORITATIVE_PEER_STATE;
                 ambient_peer_installs_for_lockfile =
                     fast_path.lockfile.ambient_peer_installs.clone();
+                removed_peers_for_lockfile = fast_path.lockfile.removed_peers.clone();
                 fast_path_lockfile = Some(fast_path.lockfile);
                 obsolete_binary_lockfile = fast_path.obsolete_binary_lockfile;
                 verified_local_archives = fast_path.verified_local_archives;
@@ -453,13 +458,22 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                         } else {
                             None
                         };
+                        let mut undeclared_root_names = promoted_workspace_registry_roots.clone();
+                        for name in constrained_deps.keys() {
+                            if !pkg.dependencies.contains_key(name)
+                                && !pkg.dev_dependencies.contains_key(name)
+                                && !pkg.optional_dependencies.contains_key(name)
+                            {
+                                undeclared_root_names.insert(name.clone());
+                            }
+                        }
                         let resolver_root_dependencies =
                             lpm_resolver::RootDependencies::with_optional_names(
                                 constrained_deps,
                                 optional_registry_roots,
                             )
                             .with_workspace_specs(workspace_specs)
-                            .with_undeclared_names(promoted_workspace_registry_roots.clone());
+                            .with_undeclared_names(undeclared_root_names);
 
                         let (resolve_res, initial_batch_ms_measured, union_release): (
                             Result<lpm_resolver::ResolveResult, LpmError>,
@@ -835,6 +849,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                         dep_names.clone(),
                                         route_table.clone(),
                                     )
+                                    .with_overrides(Arc::new(override_set.clone()))
                                     .run(),
                                 )
                             };
@@ -974,6 +989,30 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             all_workspace_members,
                             project_dir,
                         )?;
+                        if !resolve_result.removed_peers.is_empty() {
+                            let instance_by_res_id: HashMap<_, _> = resolve_result
+                                .packages
+                                .iter()
+                                .zip(packages.iter())
+                                .filter_map(|(resolved, install_pkg)| {
+                                    install_pkg
+                                        .instance_id
+                                        .map(|id| (resolved.resolution_id, id))
+                                })
+                                .collect();
+                            for (res_id, peer_name) in &resolve_result.removed_peers {
+                                if let Some(&instance_id) = instance_by_res_id.get(res_id) {
+                                    removed_peers_for_lockfile
+                                        .entry(instance_id)
+                                        .or_default()
+                                        .push(peer_name.clone());
+                                }
+                            }
+                            for peers in removed_peers_for_lockfile.values_mut() {
+                                peers.sort();
+                                peers.dedup();
+                            }
+                        }
                         if !peer_warnings.is_empty() {
                             resolver_providers.extend(packages.iter().map(install_pkg_key));
                         }
@@ -1276,6 +1315,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         peer_warnings,
         workspace_root_peer_providers_fingerprint,
         ambient_peer_installs_for_lockfile,
+        removed_peers_for_lockfile,
         spec_tracker,
         speculation_join,
         fetch_overlap_join,

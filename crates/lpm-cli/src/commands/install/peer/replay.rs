@@ -12,6 +12,7 @@ pub(in crate::commands::install) struct PeerReplayContext<'a> {
     pub store_version: lpm_store::StoreVersion,
     pub package_extensions: &'a lpm_resolver::PackageExtensionSet,
     pub overrides: &'a lpm_resolver::OverrideSet,
+    pub removed_peers: &'a BTreeMap<lpm_common::PackageInstanceId, Vec<String>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -125,7 +126,14 @@ pub(in crate::commands::install) async fn enforce_replayed_peer_dependencies(
         } else {
             HashMap::new()
         };
+        let removed_for_consumer = consumer
+            .instance_id
+            .and_then(|id| context.removed_peers.get(&id));
+        let mut parsed_consumer_version: Option<Option<NpmVersion>> = None;
         for (local_name, raw_spec) in manifest.requirements {
+            if removed_for_consumer.is_some_and(|peers| peers.iter().any(|p| p == &local_name)) {
+                continue;
+            }
             let optional = optional_meta.as_ref().map_or_else(
                 || {
                     manifest
@@ -151,8 +159,12 @@ pub(in crate::commands::install) async fn enforce_replayed_peer_dependencies(
                 alias.as_ref().map_or((local_name.as_str(), spec), |alias| {
                     (alias.target.as_str(), alias.range.as_str())
                 });
-            if !source_backed && context.overrides.has_removals() {
-                let consumer_version = NpmVersion::parse(&consumer.version).ok();
+            if !source_backed
+                && context.overrides.has_removals()
+                && context.overrides.may_match_package(target_name)
+            {
+                let consumer_version = parsed_consumer_version
+                    .get_or_insert_with(|| NpmVersion::parse(&consumer.version).ok());
                 if context
                     .overrides
                     .find_unconditional_removal(

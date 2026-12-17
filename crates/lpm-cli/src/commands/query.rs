@@ -4903,7 +4903,8 @@ fn build_lockfile_facts<'a>(
 struct LpmOverrideLookup<'a> {
     known: bool,
     entries_by_target: HashMap<String, Vec<lpm_resolver::OverrideEntry>>,
-    parent_names_by_index: HashMap<usize, HashSet<(&'a str, &'a str)>>,
+    parent_versions_by_index:
+        HashMap<usize, HashMap<&'a str, Vec<Option<lpm_resolver::NpmVersion>>>>,
 }
 
 fn build_lpm_override_lookup<'a>(
@@ -4916,7 +4917,7 @@ fn build_lpm_override_lookup<'a>(
         return LpmOverrideLookup {
             known: false,
             entries_by_target: HashMap::new(),
-            parent_names_by_index: HashMap::new(),
+            parent_versions_by_index: HashMap::new(),
         };
     }
 
@@ -4939,7 +4940,7 @@ fn build_lpm_override_lookup<'a>(
         return LpmOverrideLookup {
             known: false,
             entries_by_target: HashMap::new(),
-            parent_names_by_index: HashMap::new(),
+            parent_versions_by_index: HashMap::new(),
         };
     };
 
@@ -4955,7 +4956,10 @@ fn build_lpm_override_lookup<'a>(
         }
     }
 
-    let mut parent_names_by_index: HashMap<usize, HashSet<(&str, &str)>> = HashMap::new();
+    let mut parent_versions_by_index: HashMap<
+        usize,
+        HashMap<&str, Vec<Option<lpm_resolver::NpmVersion>>>,
+    > = HashMap::new();
     if has_path_selectors {
         let target_names = parsed.target_names();
         let target_indices: HashSet<usize> = lf
@@ -4992,6 +4996,19 @@ fn build_lpm_override_lookup<'a>(
                 if excluded_parent_indices.is_some_and(|excluded| excluded.contains(&parent_idx)) {
                     continue;
                 }
+                let mut parsed_parent_ver: Option<Option<lpm_resolver::NpmVersion>> = None;
+                let mut record_parent = |child_idx: usize| {
+                    let parsed_ver = parsed_parent_ver
+                        .get_or_insert_with(|| lpm_resolver::NpmVersion::parse(&pkg.version).ok());
+                    let versions = parent_versions_by_index
+                        .entry(child_idx)
+                        .or_default()
+                        .entry(pkg.name.as_str())
+                        .or_default();
+                    if !versions.contains(parsed_ver) {
+                        versions.push(parsed_ver.clone());
+                    }
+                };
                 if !pkg.dependency_targets.is_empty() || !pkg.peer_targets.is_empty() {
                     for target_id in pkg
                         .dependency_targets
@@ -4999,10 +5016,7 @@ fn build_lpm_override_lookup<'a>(
                         .chain(pkg.peer_targets.values())
                     {
                         if let Some(&child_idx) = index_by_instance.get(target_id) {
-                            parent_names_by_index
-                                .entry(child_idx)
-                                .or_default()
-                                .insert((pkg.name.as_str(), pkg.version.as_str()));
+                            record_parent(child_idx);
                         }
                     }
                 } else if needs_coord_fallback {
@@ -5012,10 +5026,7 @@ fn build_lpm_override_lookup<'a>(
                                 indices_by_coords.get(&(&dep_ref[..at], &dep_ref[at + 1..]))
                         {
                             for &child_idx in children {
-                                parent_names_by_index
-                                    .entry(child_idx)
-                                    .or_default()
-                                    .insert((pkg.name.as_str(), pkg.version.as_str()));
+                                record_parent(child_idx);
                             }
                         }
                     }
@@ -5027,7 +5038,7 @@ fn build_lpm_override_lookup<'a>(
     LpmOverrideLookup {
         known: true,
         entries_by_target,
-        parent_names_by_index,
+        parent_versions_by_index,
     }
 }
 
@@ -5040,7 +5051,7 @@ impl LpmOverrideLookup<'_> {
             return Some(false);
         };
         let parsed_version = lpm_resolver::NpmVersion::parse(&lp.version).ok();
-        let parents = self.parent_names_by_index.get(&pkg_index);
+        let parents = self.parent_versions_by_index.get(&pkg_index);
         let mut saw_uncertain = false;
 
         for entry in entries {
@@ -5067,15 +5078,14 @@ impl LpmOverrideLookup<'_> {
                     range,
                     ..
                 } => {
-                    let parent_matched = parents.is_some_and(|set| {
-                        set.iter().any(|&(parent_name, parent_ver)| {
-                            parent_name == parent.as_str()
-                                && parent_range.as_ref().is_none_or(|pr| {
-                                    lpm_resolver::NpmVersion::parse(parent_ver)
-                                        .is_ok_and(|v| pr.satisfies(&v))
-                                })
-                        })
-                    });
+                    let parent_matched = parents
+                        .and_then(|map| map.get(parent.as_str()))
+                        .is_some_and(|versions| match parent_range {
+                            None => !versions.is_empty(),
+                            Some(pr) => versions
+                                .iter()
+                                .any(|ver| ver.as_ref().is_some_and(|v| pr.satisfies(v))),
+                        });
                     if parent_matched {
                         if range.is_none() {
                             return Some(true);

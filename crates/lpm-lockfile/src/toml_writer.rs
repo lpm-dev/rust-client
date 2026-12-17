@@ -215,6 +215,19 @@ fn write_instance_map_table(
     }
 }
 
+fn write_removed_peers_table(
+    out: &mut String,
+    path: &str,
+    map: &BTreeMap<lpm_common::PackageInstanceId, Vec<String>>,
+) {
+    write_table_header(out, path);
+    let mut hex_buf = [0u8; 64];
+    for (id, peers) in map {
+        let hex_str = encode_instance_id_hex(id, &mut hex_buf);
+        write_kv_bare_str_array(out, hex_str, peers);
+    }
+}
+
 #[inline]
 fn encode_instance_id_hex<'a>(
     id: &lpm_common::PackageInstanceId,
@@ -382,7 +395,8 @@ fn write_importer_snapshot(
                 || !snapshot.root_resolutions.is_empty()
                 || !snapshot.patches.is_empty()
                 || !snapshot.catalog_resolutions.is_empty()
-                || !snapshot.provenance.is_empty()));
+                || !snapshot.provenance.is_empty()
+                || !snapshot.removed_peers.is_empty()));
 
     if has_scalars || !has_children {
         write_table_header(out, path);
@@ -486,6 +500,11 @@ fn write_importer_snapshot(
         if !snapshot.provenance.is_empty() {
             let saved = push_child_path(path, "provenance");
             write_provenance_map(out, path, &snapshot.provenance);
+            path.truncate(saved);
+        }
+        if !snapshot.removed_peers.is_empty() {
+            let saved = push_child_path(path, "removed-peers");
+            write_removed_peers_table(out, path, &snapshot.removed_peers);
             path.truncate(saved);
         }
     }
@@ -696,6 +715,10 @@ pub(crate) fn serialize_lockfile_to_toml(lockfile: &Lockfile) -> String {
         path.clear();
     }
 
+    if !lockfile.removed_peers.is_empty() {
+        write_removed_peers_table(&mut out, "removed-peers", &lockfile.removed_peers);
+    }
+
     out
 }
 
@@ -759,6 +782,10 @@ pub(crate) fn serialize_projected_importer_to_toml(
         path.push_str("root-resolutions");
         write_root_resolutions(&mut out, &mut path, &snapshot.root_resolutions);
         path.clear();
+    }
+
+    if !snapshot.removed_peers.is_empty() {
+        write_removed_peers_table(&mut out, "removed-peers", &snapshot.removed_peers);
     }
 
     out

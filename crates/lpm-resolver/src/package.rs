@@ -343,6 +343,18 @@ impl CanonicalKey {
         }
     }
 
+    /// Borrow the canonical package name without allocating for npm packages.
+    #[inline]
+    pub fn as_canonical_cow(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            CanonicalKey::Root => std::borrow::Cow::Borrowed("root"),
+            CanonicalKey::Npm { name } => std::borrow::Cow::Borrowed(name.as_str()),
+            CanonicalKey::Lpm { owner, name } => {
+                std::borrow::Cow::Owned(format!("@lpm.dev/{owner}.{name}"))
+            }
+        }
+    }
+
     /// Whether `name`, a dependency name, names this package: the same test as
     /// `*self == CanonicalKey::from_dep_name(name)`, without allocating.
     #[inline]

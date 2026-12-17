@@ -46,19 +46,6 @@ pub(super) fn enqueue_child_deps(
             }
 
             let canonical = effective_dependency_canonical_key(&dependency);
-            if !state.overrides.is_empty() {
-                let child_name = canonical.to_string();
-                let parent_name = parent_canonical.to_string();
-                if let Some(entry) = state.overrides.find_unconditional_removal(
-                    &child_name,
-                    Some(&parent_name),
-                    Some(version),
-                ) {
-                    let hit = OverrideHit::removed(entry, child_name, None, Some(&parent_name));
-                    state.overrides.record_hit(hit);
-                    continue;
-                }
-            }
             let optional = state.nodes[parent_id as usize].optional || dependency.optional;
             if optional && !state.include_optional_dependencies {
                 tracing::debug!(
@@ -70,6 +57,31 @@ pub(super) fn enqueue_child_deps(
                 continue;
             }
 
+            if is_workspace_specifier(range_str) && selected_from_workspace {
+                continue;
+            }
+
+            if state.overrides.has_removals() {
+                let child_name = canonical.as_canonical_cow();
+                if state.overrides.may_match_package(&child_name) {
+                    let parent_name = parent_canonical.as_canonical_cow();
+                    if let Some(entry) = state.overrides.find_unconditional_removal(
+                        &child_name,
+                        Some(&parent_name),
+                        Some(version),
+                    ) {
+                        let hit = OverrideHit::removed(
+                            entry,
+                            child_name.into_owned(),
+                            None,
+                            Some(&parent_name),
+                        );
+                        state.overrides.record_hit(hit);
+                        continue;
+                    }
+                }
+            }
+
             // Registry-published packages should
             // never declare `workspace:` deps (npm rejects at publish
             // time), but a malformed cache entry or a future regression
@@ -77,9 +89,6 @@ pub(super) fn enqueue_child_deps(
             // than the generic "invalid range" branch so the diagnosis
             // points at the actual cause.
             if is_workspace_specifier(range_str) {
-                if selected_from_workspace {
-                    continue;
-                }
                 let ver_str = version.to_string();
                 let detail = format!(
                     "invalid range for {local_name}@{range_str}: registry-published packages \
@@ -275,14 +284,45 @@ pub(super) fn enqueue_child_deps(
             let peer_name = peer.name;
             let peer_range_str = peer.range;
 
+            if is_workspace_specifier(peer_range_str) && selected_from_workspace {
+                continue;
+            }
+
+            // Alias-aware canonical lookup. Mirrors the regular-deps
+            // loop: a `"peer-local": "npm:target@range"` declaration
+            // (rare on peers, but legal) keys the requirement on
+            // `target` so the resolver consults the correct manifest.
+            let canonical = effective_peer_canonical_key(&peer);
+            if state.overrides.has_removals() {
+                let peer_canonical_name = canonical.as_canonical_cow();
+                if state.overrides.may_match_package(&peer_canonical_name) {
+                    let parent_name = parent_canonical.as_canonical_cow();
+                    if let Some(entry) = state.overrides.find_unconditional_removal(
+                        &peer_canonical_name,
+                        Some(&parent_name),
+                        Some(version),
+                    ) {
+                        let hit = OverrideHit::removed(
+                            entry,
+                            peer_canonical_name.into_owned(),
+                            None,
+                            Some(&parent_name),
+                        );
+                        state.overrides.record_hit(hit);
+                        state.removed_peers.insert((
+                            lpm_common::ResolutionNodeId::new(parent_id),
+                            peer_name.to_owned(),
+                        ));
+                        continue;
+                    }
+                }
+            }
+
             // `workspace:` peers from a registry-published package
             // shouldn't exist (npm rejects them at publish time).
             // Skip with a specific log rather than letting
             // `NpmRange::parse` emit an opaque error.
             if is_workspace_specifier(peer_range_str) {
-                if selected_from_workspace {
-                    continue;
-                }
                 let ver_str = version.to_string();
                 tracing::warn!(
                     "ignoring `workspace:` peer dep '{}' from {}@{} → {} \
@@ -303,30 +343,6 @@ pub(super) fn enqueue_child_deps(
                         "invalid peer range for {peer_name}@{peer_range_str}: registry-published packages cannot declare workspace peers"
                     ),
                 });
-            }
-
-            // Alias-aware canonical lookup. Mirrors the regular-deps
-            // loop: a `"peer-local": "npm:target@range"` declaration
-            // (rare on peers, but legal) keys the requirement on
-            // `target` so the resolver consults the correct manifest.
-            let canonical = effective_peer_canonical_key(&peer);
-            if !state.overrides.is_empty() {
-                let peer_canonical_name = canonical.to_string();
-                let parent_name = parent_canonical.to_string();
-                if let Some(entry) = state.overrides.find_unconditional_removal(
-                    &peer_canonical_name,
-                    Some(&parent_name),
-                    Some(version),
-                ) {
-                    let hit =
-                        OverrideHit::removed(entry, peer_canonical_name, None, Some(&parent_name));
-                    state.overrides.record_hit(hit);
-                    state.removed_peers.insert((
-                        lpm_common::ResolutionNodeId::new(parent_id),
-                        peer_name.to_owned(),
-                    ));
-                    continue;
-                }
             }
 
             let range = match NpmRange::parse_registry_spec(peer_range_str) {
