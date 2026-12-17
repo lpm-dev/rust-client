@@ -253,7 +253,12 @@ fn resolve_range_against_versions(
     let req = VersionReq::parse(spec).map_err(|e| {
         LpmError::InvalidVersionRange(format!("could not parse version token '{spec}': {e}"))
     })?;
-    if let Some(version) = allowed.iter().rev().find(|version| req.matches(version)) {
+    let matched = if policy.resolution_mode() == lpm_resolver::ResolutionMode::LowestDirect {
+        allowed.iter().find(|version| req.matches(version))
+    } else {
+        allowed.iter().rev().find(|version| req.matches(version))
+    };
+    if let Some(version) = matched {
         return Ok(version.to_string());
     }
     if let Some(blocked) = newest_published_version(metadata, |version| req.matches(version)) {

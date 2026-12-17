@@ -638,6 +638,14 @@ impl PackageMetadata {
     /// - no satisfying version → `LpmError::Resolution` of kind `NoMatchingVersion`, its
     ///   reason `"no version of '{name}' satisfies '{spec}'. Available: {top-5-desc}"`
     pub fn resolve_version_spec(&self, spec: &str) -> Result<String, lpm_common::LpmError> {
+        self.resolve_version_spec_with_preference(spec, false)
+    }
+
+    pub fn resolve_version_spec_with_preference(
+        &self,
+        spec: &str,
+        prefer_lowest: bool,
+    ) -> Result<String, lpm_common::LpmError> {
         // Tier 1: dist-tag fast path.
         if let Some(v) = self.dist_tags.get(spec) {
             return Ok(v.clone());
@@ -646,7 +654,7 @@ impl PackageMetadata {
         if self.versions.contains_key(spec) {
             return Ok(spec.to_string());
         }
-        // Tier 3: parse + max_satisfying.
+        // Tier 3: parse + semver selection.
         let req = lpm_semver::VersionReq::parse(spec).map_err(|e| {
             lpm_common::LpmError::InvalidVersionRange(format!(
                 "could not parse version token '{spec}': {e}"
@@ -663,8 +671,13 @@ impl PackageMetadata {
                 self.name
             )));
         }
-        let refs: Vec<&lpm_semver::Version> = versions.iter().collect();
-        match lpm_semver::max_satisfying(&refs, &req) {
+        let selected = if prefer_lowest {
+            versions.iter().filter(|v| req.matches(v)).min()
+        } else {
+            let refs: Vec<&lpm_semver::Version> = versions.iter().collect();
+            lpm_semver::max_satisfying(&refs, &req)
+        };
+        match selected {
             Some(v) => Ok(v.to_string()),
             None => {
                 versions.sort();

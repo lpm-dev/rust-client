@@ -389,6 +389,7 @@ fn write_importer_snapshot(
     let has_scalars = snapshot.patches_fingerprint.is_some()
         || snapshot.peer_dependency_rules_fingerprint.is_some()
         || snapshot.package_extensions_fingerprint.is_some()
+        || snapshot.resolution_mode.is_some()
         || snapshot.auto_install_peers.is_some()
         || snapshot.workspace_root_peer_providers_fingerprint.is_some()
         || (include_projection
@@ -423,6 +424,9 @@ fn write_importer_snapshot(
     }
     if let Some(fp) = &snapshot.package_extensions_fingerprint {
         write_kv_bare_str(out, "package-extensions-fingerprint", fp);
+    }
+    if let Some(mode) = &snapshot.resolution_mode {
+        write_kv_bare_str(out, "resolution-mode", mode);
     }
     if let Some(auto_install) = snapshot.auto_install_peers {
         write_kv_bare_bool(out, "auto-install-peers", auto_install);
@@ -963,6 +967,7 @@ mod tests {
             patches_fingerprint: Some("sha256-patch".into()),
             peer_dependency_rules_fingerprint: Some("sha256-rules".into()),
             package_extensions_fingerprint: Some("sha256-ext".into()),
+            resolution_mode: Some("lowest-direct".into()),
             auto_install_peers: Some(false),
             workspace_root_peer_providers_fingerprint: Some("sha256-ws".into()),
             locked_packages: vec!["sha256:aaa".into(), "sha256:bbb".into()],

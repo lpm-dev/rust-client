@@ -552,6 +552,88 @@ fn find_best_version_release_age_exclude_allows_latest_for_canonical_package() {
     );
 }
 
+#[test]
+fn find_best_version_lowest_direct_picks_lowest_for_direct_and_highest_for_transitive() {
+    let mut info = mk_info(&["1.5.0", "1.2.0", "1.0.0"], &[]);
+    info.latest_version = Some(NpmVersion::parse("1.5.0").unwrap());
+    let policy =
+        ResolverPolicy::default().with_resolution_mode(crate::ResolutionMode::LowestDirect);
+    let range = NpmRange::parse("^1.0.0").unwrap();
+    let canonical = CanonicalKey::npm("demo");
+
+    assert_eq!(
+        picked(super::version::find_best_version_with_policy_for_edge(
+            &canonical, &info, &range, &policy, true,
+        ))
+        .to_string(),
+        "1.0.0"
+    );
+    assert_eq!(
+        picked(super::version::find_best_version_with_policy_for_edge(
+            &canonical, &info, &range, &policy, false,
+        ))
+        .to_string(),
+        "1.5.0"
+    );
+}
+
+#[test]
+fn find_best_version_lowest_direct_honors_explicit_dist_tag_and_ignores_implicit_latest() {
+    let mut info = mk_info(&["2.0.0", "1.5.0", "1.0.0"], &[]);
+    info.latest_version = Some(NpmVersion::parse("1.5.0").unwrap());
+    let policy =
+        ResolverPolicy::default().with_resolution_mode(crate::ResolutionMode::LowestDirect);
+    let canonical = CanonicalKey::npm("demo");
+
+    // Range `^1.0.0` ignores `latest_version = 1.5.0` and picks lowest matching `1.0.0`.
+    let caret = NpmRange::parse("^1.0.0").unwrap();
+    assert_eq!(
+        picked(super::version::find_best_version_with_policy_for_edge(
+            &canonical, &info, &caret, &policy, true,
+        ))
+        .to_string(),
+        "1.0.0"
+    );
+
+    // Explicit dist-tag `latest` still resolves `latest_version = 1.5.0`.
+    let latest_tag = NpmRange::parse("latest").unwrap();
+    assert_eq!(
+        picked(super::version::find_best_version_with_policy_for_edge(
+            &canonical,
+            &info,
+            &latest_tag,
+            &policy,
+            true,
+        ))
+        .to_string(),
+        "1.5.0"
+    );
+}
+
+#[test]
+fn find_best_version_lowest_direct_respects_release_age_and_skips_blocked_lowest() {
+    let mut info = mk_info(&["1.2.0", "1.1.0", "1.0.0"], &[]);
+    set_published_at(&mut info, "1.0.0", "2025-01-03T00:00:00.000Z");
+    set_published_at(&mut info, "1.1.0", "2025-01-01T00:00:00.000Z");
+    set_published_at(&mut info, "1.2.0", "2025-01-01T00:00:00.000Z");
+    let policy = ResolverPolicy::with_cutoff_unix(86_400, 1_735_776_000, Default::default())
+        .with_resolution_mode(crate::ResolutionMode::LowestDirect);
+    let range = NpmRange::parse("^1.0.0").unwrap();
+
+    // 1.0.0 is too new (2025-01-03 > 2025-01-02 cutoff), so lowest-direct picks 1.1.0 (not 1.2.0).
+    assert_eq!(
+        picked(super::version::find_best_version_with_policy_for_edge(
+            &CanonicalKey::npm("demo"),
+            &info,
+            &range,
+            &policy,
+            true,
+        ))
+        .to_string(),
+        "1.1.0"
+    );
+}
+
 struct CountingTreeProvider {
     manifests: AHashMap<CanonicalKey, Arc<CachedPackageInfo>>,
     cached: Mutex<AHashSet<CanonicalKey>>,

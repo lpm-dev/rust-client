@@ -24,11 +24,11 @@ pub async fn resolve_dependencies_routed(
     dependencies: HashMap<String, String>,
     route_table: RouteTable,
 ) -> Result<ResolveResult, ResolveError> {
-    resolve_dependencies_with_overrides_routed(
+    resolve_dependencies_routed_with_policy(
         client,
         dependencies,
-        OverrideSet::empty(),
         route_table,
+        ResolverPolicy::default(),
     )
     .await
 }
@@ -270,6 +270,16 @@ pub async fn resolve_with_shared_cache_options_and_policy_roots(
         .await;
     }
 
+    if policy.resolution_mode() != crate::policy::ResolutionMode::Highest {
+        return Err(ResolveError::DependencyFetch {
+            package: "<root>".to_string(),
+            version: "*".to_string(),
+            detail: format!(
+                "`resolution-mode = {}` requires the default resolver and is not supported with `LPM_RESOLVER=pubgrub`",
+                policy.resolution_mode()
+            ),
+        });
+    }
     if policy.has_package_extensions() {
         return Err(ResolveError::DependencyFetch {
             package: "<root>".to_string(),

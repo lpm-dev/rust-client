@@ -1397,6 +1397,43 @@ fn add_install_entries(
         GROUP_INSTALL,
     ));
 
+    let (resolution_mode, resolution_mode_src) =
+        crate::resolution_mode_config::resolve_resolution_mode_with_source(
+            project_dir_for_verify,
+            Some(package),
+            crate::resolution_mode_config::WorkspaceRootHint::Known(workspace_root_for_verify),
+            None,
+            Some(global),
+        )?;
+    let resolution_mode_source = match resolution_mode_src {
+        crate::resolution_mode_config::ResolutionModeSource::Cli => "CLI",
+        crate::resolution_mode_config::ResolutionModeSource::Env => {
+            crate::resolution_mode_config::RESOLUTION_MODE_ENV
+        }
+        crate::resolution_mode_config::ResolutionModeSource::ProjectPackageJson => {
+            PACKAGE_JSON_SOURCE
+        }
+        crate::resolution_mode_config::ResolutionModeSource::WorkspacePackageJson => {
+            WORKSPACE_PACKAGE_JSON_SOURCE
+        }
+        crate::resolution_mode_config::ResolutionModeSource::ProjectPnpmWorkspaceYaml
+        | crate::resolution_mode_config::ResolutionModeSource::WorkspacePnpmWorkspaceYaml => {
+            "pnpm-workspace.yaml"
+        }
+        crate::resolution_mode_config::ResolutionModeSource::ProjectLpmToml => PROJECT_TOML_SOURCE,
+        crate::resolution_mode_config::ResolutionModeSource::WorkspaceLpmToml => {
+            "workspace lpm.toml"
+        }
+        crate::resolution_mode_config::ResolutionModeSource::GlobalConfig => user_source,
+        crate::resolution_mode_config::ResolutionModeSource::Default => DEFAULT_SOURCE,
+    };
+    entries.push(EffectiveConfigEntry::new(
+        crate::resolution_mode_config::RESOLUTION_MODE_KEY,
+        resolution_mode.as_str(),
+        resolution_mode_source,
+        GROUP_INSTALL,
+    ));
+
     if global.get_value("linker").is_some() && global.get_str("linker").is_none() {
         return Err(invalid_global_value(
             global_path,

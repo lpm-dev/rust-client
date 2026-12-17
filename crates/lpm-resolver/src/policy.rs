@@ -20,6 +20,50 @@ pub enum PackagePolicyExclusion {
 pub type ReleaseAgeExclusion = PackagePolicyExclusion;
 pub type TrustPolicyExclusion = PackagePolicyExclusion;
 
+/// Direct-dependency version selection strategy for semver ranges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ResolutionMode {
+    /// Select the highest satisfying version for all dependencies (default).
+    #[default]
+    Highest,
+    /// Select the lowest satisfying version for direct dependencies while
+    /// resolving transitive dependencies with `Highest`.
+    LowestDirect,
+}
+
+impl ResolutionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Highest => "highest",
+            Self::LowestDirect => "lowest-direct",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("highest") {
+            Ok(Self::Highest)
+        } else if trimmed.eq_ignore_ascii_case("lowest-direct") {
+            Ok(Self::LowestDirect)
+        } else if trimmed.eq_ignore_ascii_case("time-based") {
+            Err(
+                "`resolution-mode = \"time-based\"` is not yet supported; use `highest` or `lowest-direct`"
+                    .to_string(),
+            )
+        } else {
+            Err(format!(
+                "invalid resolution-mode `{trimmed}`: expected `highest` or `lowest-direct`"
+            ))
+        }
+    }
+}
+
+impl std::fmt::Display for ResolutionMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Default)]
 struct PackagePolicyExclusionSet {
     packages: HashSet<CanonicalKey>,
@@ -265,6 +309,7 @@ pub struct ResolverPolicy {
     /// Whether [`Self::cached_metadata_window`] may grant a window.
     cached_metadata_reuse: bool,
     package_extensions: Option<Arc<crate::package_extensions::PackageExtensionSet>>,
+    resolution_mode: ResolutionMode,
 }
 
 impl Default for ResolverPolicy {
@@ -285,6 +330,7 @@ impl Default for ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            resolution_mode: ResolutionMode::Highest,
         }
     }
 }
@@ -315,7 +361,7 @@ impl ResolverPolicy {
         };
         let package_extensions_key = self.package_extensions_fingerprint().unwrap_or("");
         format!(
-            "{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}",
+            "{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}",
             self.minimum_release_age_secs,
             self.cutoff_unix,
             self.before_cutoff_nanos,
@@ -327,6 +373,7 @@ impl ResolverPolicy {
             self.trust_policy_ignore_after_cutoff_unix,
             self.block_exotic_subdeps,
             package_extensions_key,
+            self.resolution_mode.as_str(),
         )
     }
 
@@ -454,7 +501,19 @@ impl ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            resolution_mode: ResolutionMode::Highest,
         }
+    }
+
+    #[must_use]
+    pub fn with_resolution_mode(mut self, mode: ResolutionMode) -> Self {
+        self.resolution_mode = mode;
+        self
+    }
+
+    #[inline]
+    pub const fn resolution_mode(&self) -> ResolutionMode {
+        self.resolution_mode
     }
 
     #[must_use]
@@ -464,7 +523,6 @@ impl ResolverPolicy {
             before_cutoff_nanos.map(|nanos| nanos.div_euclid(1_000_000_000) as i64);
         self
     }
-
     #[must_use]
     pub fn with_trust_policy_excludes(
         mut self,
@@ -546,6 +604,7 @@ impl ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            resolution_mode: ResolutionMode::Highest,
         }
     }
 
@@ -572,6 +631,7 @@ impl ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            resolution_mode: ResolutionMode::Highest,
         }
     }
 
@@ -598,6 +658,7 @@ impl ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            resolution_mode: ResolutionMode::Highest,
         }
     }
 
@@ -1407,6 +1468,28 @@ mod tests {
             .expect_err("release-age exclusions must identify one exact release");
 
         assert!(error.contains("exact semantic version"), "got: {error}");
+    }
+
+    #[test]
+    fn resolution_mode_parses_highest_and_lowest_direct_and_rejects_unsupported_values() {
+        assert_eq!(ResolutionMode::default(), ResolutionMode::Highest);
+        assert_eq!(
+            ResolutionMode::parse_str("highest").unwrap(),
+            ResolutionMode::Highest
+        );
+        assert_eq!(
+            ResolutionMode::parse_str(" LOWEST-DIRECT ").unwrap(),
+            ResolutionMode::LowestDirect
+        );
+        let time_based_err = ResolutionMode::parse_str("time-based").unwrap_err();
+        assert!(time_based_err.contains("not yet supported"));
+        assert!(ResolutionMode::parse_str("bogus").is_err());
+
+        let highest_key = ResolverPolicy::default().workspace_resolution_key();
+        let lowest_key = ResolverPolicy::default()
+            .with_resolution_mode(ResolutionMode::LowestDirect)
+            .workspace_resolution_key();
+        assert_ne!(highest_key, lowest_key);
     }
 
     #[test]

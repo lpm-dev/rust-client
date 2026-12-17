@@ -1257,7 +1257,7 @@ pub(crate) fn check_install_state_with_parsed_manifest_and_lazy_lockfile(
     else {
         return invalid_integrity_state(project_dir, pkg_content, linker_mode);
     };
-    check_install_state_with_paths(
+    let mut install_state = check_install_state_with_paths(
         FreshnessPaths {
             project_dir,
             lockfile: None,
@@ -1276,7 +1276,28 @@ pub(crate) fn check_install_state_with_parsed_manifest_and_lazy_lockfile(
         },
         allow_mtime_fast_path,
         lazy_lock_content,
-    )
+    );
+    if install_state.up_to_date
+        && let Some(recorded) = state.as_deref()
+    {
+        let workspace_hint = if workspace_detected {
+            crate::resolution_mode_config::WorkspaceRootHint::Discover
+        } else {
+            crate::resolution_mode_config::WorkspaceRootHint::Known(None)
+        };
+        let recorded_mode = parse_recorded_resolution_mode(recorded);
+        let current_mode = crate::resolution_mode_config::resolve_resolution_mode_with_hint(
+            project_dir,
+            Some(package),
+            workspace_hint,
+            None,
+            Some(cfg),
+        );
+        if current_mode.ok() != Some(recorded_mode) {
+            install_state.up_to_date = false;
+        }
+    }
+    install_state
 }
 
 /// Same semantics as [`check_install_state_with_content`] while reusing a
@@ -1317,7 +1338,7 @@ pub(crate) fn check_install_state_with_content_and_config(
     else {
         return invalid_integrity_state(project_dir, pkg_content, linker_mode);
     };
-    check_install_state_with_paths(
+    let mut install_state = check_install_state_with_paths(
         FreshnessPaths {
             project_dir,
             lockfile: None,
@@ -1336,7 +1357,27 @@ pub(crate) fn check_install_state_with_content_and_config(
         },
         true,
         None,
-    )
+    );
+    if install_state.up_to_date
+        && let Some(recorded) = state.as_deref()
+    {
+        let parsed_pkg = serde_json::from_str::<lpm_workspace::PackageJson>(
+            lpm_common::strip_utf8_bom_str(pkg_content),
+        )
+        .ok();
+        let recorded_mode = parse_recorded_resolution_mode(recorded);
+        let current_mode = crate::resolution_mode_config::resolve_resolution_mode(
+            project_dir,
+            parsed_pkg.as_ref(),
+            None,
+            None,
+            Some(cfg),
+        );
+        if current_mode.ok() != Some(recorded_mode) {
+            install_state.up_to_date = false;
+        }
+    }
+    install_state
 }
 
 /// Invalid-linker freshness signal. Shared by [`check_install_state`]
@@ -1467,9 +1508,32 @@ pub(crate) fn check_install_state_with_linker_integrity_dependency_engine_and_se
     store_version: lpm_store::StoreVersion,
     security_analysis_policy: SecurityAnalysisPolicy,
 ) -> InstallState {
+    check_install_state_with_recorded_state(
+        project_dir,
+        pkg_content,
+        None,
+        linker_mode,
+        object_integrity_policy,
+        dependency_engine_key,
+        store_version,
+        security_analysis_policy,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_install_state_with_recorded_state(
+    project_dir: &Path,
+    pkg_content: &str,
+    recorded_state: Option<&str>,
+    linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: ObjectIntegrityPolicy,
+    dependency_engine_key: &str,
+    store_version: lpm_store::StoreVersion,
+    security_analysis_policy: SecurityAnalysisPolicy,
+) -> InstallState {
     check_install_state_with_paths(
         FreshnessPaths {
-            recorded_state: None,
+            recorded_state,
             project_dir,
             lockfile: None,
             lock_path_override: None,
@@ -2834,6 +2898,7 @@ pub(crate) fn release_age_freshness_key(
     policy: crate::release_age_config::ReleaseAgePolicy,
     excludes: &[String],
     allow_new: bool,
+    resolution_mode: lpm_resolver::ResolutionMode,
     before_cutoff_nanos: Option<i128>,
 ) -> Option<String> {
     let strict_part = if !policy.is_strict() || min_age_secs == 0 || allow_new {
@@ -2853,11 +2918,18 @@ pub(crate) fn release_age_freshness_key(
             hex::encode(&digest[..8])
         ))
     };
-    match (strict_part, before_cutoff_nanos) {
+    let age_before_part = match (strict_part, before_cutoff_nanos) {
         (Some(strict), Some(before)) => Some(format!("{strict}:before:{before}")),
         (Some(strict), None) => Some(strict),
         (None, Some(before)) => Some(format!("before:{before}")),
         (None, None) => None,
+    };
+    let mode_part = resolution_mode_freshness_key(resolution_mode);
+    match (age_before_part, mode_part) {
+        (None, None) => None,
+        (Some(age_before), None) => Some(age_before),
+        (None, Some(mode)) => Some(mode),
+        (Some(age_before), Some(mode)) => Some(format!("{age_before}|{mode}")),
     }
 }
 
@@ -2876,6 +2948,17 @@ pub(crate) fn parse_libc_answers_line(content: &str) -> Option<&str> {
     found
 }
 
+pub(crate) fn resolution_mode_freshness_key(
+    resolution_mode: lpm_resolver::ResolutionMode,
+) -> Option<String> {
+    match resolution_mode {
+        lpm_resolver::ResolutionMode::Highest => None,
+        lpm_resolver::ResolutionMode::LowestDirect => {
+            Some(format!("mode:{}", resolution_mode.as_str()))
+        }
+    }
+}
+
 pub(crate) fn parse_release_age_policy_line(content: &str) -> Option<&str> {
     let mut found = None;
     for line in content.lines() {
@@ -2888,6 +2971,20 @@ pub(crate) fn parse_release_age_policy_line(content: &str) -> Option<&str> {
         found = Some(rest);
     }
     found
+}
+
+pub(crate) fn parse_recorded_resolution_mode(content: &str) -> lpm_resolver::ResolutionMode {
+    let Some(policy) = parse_release_age_policy_line(content) else {
+        return lpm_resolver::ResolutionMode::Highest;
+    };
+    for part in policy.split('|') {
+        if let Some(raw) = part.strip_prefix("mode:")
+            && let Ok(mode) = lpm_resolver::ResolutionMode::parse_str(raw)
+        {
+            return mode;
+        }
+    }
+    lpm_resolver::ResolutionMode::Highest
 }
 
 pub(crate) fn write_install_hash_with_integrity_platform_and_dependency_engine(
@@ -3199,6 +3296,8 @@ pub struct FastLaneMode {
     pub(crate) min_release_age: Option<String>,
     /// Raw `--min-release-age-exclude` arguments forwarded to release-age validation.
     pub(crate) min_release_age_exclude: Vec<String>,
+    /// Explicit `--resolution-mode <highest|lowest-direct>` override, if passed.
+    pub(crate) resolution_mode: Option<lpm_resolver::ResolutionMode>,
     /// Raw `--before` argument forwarded to publish-time cutoff validation.
     pub(crate) before: Option<String>,
     /// Explicit `--linker <hoisted|isolated>` override, if passed.
@@ -3231,6 +3330,7 @@ fn fast_lane_mode_from_args(args: &[&str]) -> Option<FastLaneMode> {
     let mut no_skills = false;
     let mut min_release_age: Option<String> = None;
     let mut min_release_age_exclude: Vec<String> = Vec::new();
+    let mut resolution_mode: Option<lpm_resolver::ResolutionMode> = None;
     let mut before: Option<String> = None;
     let mut linker: Option<lpm_linker::LinkerMode> = None;
     let mut policy_seen = false;
@@ -3302,6 +3402,26 @@ fn fast_lane_mode_from_args(args: &[&str]) -> Option<FastLaneMode> {
                     return None;
                 }
                 min_release_age_exclude.push(value.to_string());
+                i += 2;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--resolution-mode=") {
+                if resolution_mode.is_some() {
+                    return None;
+                }
+                resolution_mode = Some(lpm_resolver::ResolutionMode::parse_str(value).ok()?);
+                i += 1;
+                continue;
+            }
+            if arg == "--resolution-mode" {
+                if resolution_mode.is_some() {
+                    return None;
+                }
+                let value = *args.get(i + 1)?;
+                if value.starts_with('-') {
+                    return None;
+                }
+                resolution_mode = Some(lpm_resolver::ResolutionMode::parse_str(value).ok()?);
                 i += 2;
                 continue;
             }
@@ -3445,6 +3565,7 @@ fn fast_lane_mode_from_args(args: &[&str]) -> Option<FastLaneMode> {
         no_skills,
         min_release_age,
         min_release_age_exclude,
+        resolution_mode,
         before,
         linker,
         no_engine_strict,
@@ -3577,6 +3698,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 before: None,
                 linker: None,
                 no_engine_strict: false,
@@ -3603,6 +3725,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 before: None,
                 linker: Some(lpm_linker::LinkerMode::Hoisted),
                 no_engine_strict: true,
@@ -3617,6 +3740,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 before: None,
                 linker: Some(lpm_linker::LinkerMode::Isolated),
                 no_engine_strict: false,
@@ -3662,6 +3786,7 @@ mod tests {
                 no_skills: true,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 before: None,
                 linker: None,
                 no_engine_strict: true,
@@ -3676,6 +3801,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 before: None,
                 linker: None,
                 no_engine_strict: false,
@@ -3720,6 +3846,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: Some("7d".to_string()),
                 min_release_age_exclude: vec!["lodash".to_string(), "@types/*".to_string()],
+                resolution_mode: None,
                 before: None,
                 linker: None,
                 no_engine_strict: false,
@@ -3734,6 +3861,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: Some("3d".to_string()),
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 before: None,
                 linker: None,
                 no_engine_strict: false,
@@ -3755,6 +3883,56 @@ mod tests {
     }
 
     #[test]
+    fn fast_lane_mode_from_args_handles_resolution_mode_flag() {
+        use crate::commands::install::FrozenLockfileMode;
+
+        assert_eq!(
+            fast_lane_mode_from_args(&["install", "--resolution-mode=lowest-direct"]),
+            Some(FastLaneMode {
+                json: false,
+                timing: false,
+                frozen_lockfile: FrozenLockfileMode::Auto,
+                no_skills: false,
+                min_release_age: None,
+                min_release_age_exclude: Vec::new(),
+                resolution_mode: Some(lpm_resolver::ResolutionMode::LowestDirect),
+                before: None,
+                linker: None,
+                no_engine_strict: false,
+            })
+        );
+        assert_eq!(
+            fast_lane_mode_from_args(&["ci", "--resolution-mode", "highest"]),
+            Some(FastLaneMode {
+                json: false,
+                timing: false,
+                frozen_lockfile: FrozenLockfileMode::Always,
+                no_skills: false,
+                min_release_age: None,
+                min_release_age_exclude: Vec::new(),
+                resolution_mode: Some(lpm_resolver::ResolutionMode::Highest),
+                before: None,
+                linker: None,
+                no_engine_strict: false,
+            })
+        );
+        for rejected in [
+            &["--resolution-mode=lowest-direct", "install"][..],
+            &["install", "--resolution-mode"][..],
+            &["install", "--resolution-mode", "--json"][..],
+            &["install", "--resolution-mode=bogus"][..],
+            &["install", "--resolution-mode=time-based"][..],
+            &[
+                "install",
+                "--resolution-mode=highest",
+                "--resolution-mode=lowest-direct",
+            ][..],
+        ] {
+            assert_eq!(fast_lane_mode_from_args(rejected), None, "{rejected:?}");
+        }
+    }
+
+    #[test]
     fn fast_lane_mode_from_args_handles_before_flag() {
         use crate::commands::install::FrozenLockfileMode;
 
@@ -3767,6 +3945,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 before: Some("2026-01-01".to_string()),
                 linker: None,
                 no_engine_strict: false,
@@ -3781,6 +3960,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 before: Some("2026-01-01T12:00:00Z".to_string()),
                 linker: None,
                 no_engine_strict: false,
@@ -6061,6 +6241,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 before: None,
                 linker: None,
                 no_engine_strict: false,
@@ -6075,6 +6256,7 @@ mod tests {
                 no_skills: true,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 before: None,
                 linker: None,
                 no_engine_strict: false,

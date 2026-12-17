@@ -54,8 +54,8 @@ pub use overrides::{
 pub use package::{CanonicalKey, ResolverPackage};
 pub use package_extensions::{PackageExtensionError, PackageExtensionInput, PackageExtensionSet};
 pub use policy::{
-    PackagePolicyExclusion, ReleaseAgeExclusion, ReleaseTimeStatus, ResolverPolicy, TrustEvidence,
-    TrustPolicyExclusion, TrustPolicyMode, format_before_cutoff_nanos_rfc3339,
+    PackagePolicyExclusion, ReleaseAgeExclusion, ReleaseTimeStatus, ResolutionMode, ResolverPolicy,
+    TrustEvidence, TrustPolicyExclusion, TrustPolicyMode, format_before_cutoff_nanos_rfc3339,
     format_before_cutoff_rfc3339, parse_before_cutoff_nanos, parse_npm_time_nanos,
     parse_npm_time_unix,
 };

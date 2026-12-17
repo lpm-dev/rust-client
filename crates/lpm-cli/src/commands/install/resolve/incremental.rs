@@ -456,6 +456,7 @@ pub(super) async fn try_incremental_resolution(
         workspace_resolution::IncrementalDeltaKey {
             route,
             auto_install_peers: input.auto_install_peers,
+            resolution_mode: input.resolver_policy.resolution_mode(),
             deps,
             optional_roots,
         }
@@ -734,6 +735,7 @@ fn extract_kept_subgraph_spec_from_rows(
             != input
                 .current_importer_snapshot
                 .package_extensions_fingerprint
+        || old_importer.resolution_mode != input.current_importer_snapshot.resolution_mode
     {
         return None;
     }

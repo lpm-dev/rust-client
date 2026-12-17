@@ -10,8 +10,7 @@ use graph::{Graph, RenderLimits};
 use lpm_common::LpmError;
 use lpm_registry::RegistryClient;
 use lpm_resolver::{
-    CompiledPeerRules, ResolverPolicy, resolve_dependencies_routed,
-    resolve_dependencies_routed_with_policy,
+    CompiledPeerRules, ResolutionMode, ResolverPolicy, resolve_dependencies_routed_with_policy,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -22,6 +21,7 @@ pub async fn run(
     client: &RegistryClient,
     project_dir: &Path,
     packages: &[String],
+    resolution_mode: ResolutionMode,
     before_cutoff_nanos: Option<i128>,
     json_output: bool,
 ) -> Result<(), LpmError> {
@@ -70,22 +70,16 @@ pub async fn run(
         ));
     }
     let context = prepare_routed_read_context(client, project_dir, &top_level_specs, json_output)?;
-    let result = if before_cutoff_nanos.is_some() {
-        resolve_dependencies_routed_with_policy(
-            Arc::new(context.client.clone_with_config()),
-            deps,
-            context.route_table,
-            ResolverPolicy::default().with_before_cutoff_nanos(before_cutoff_nanos),
-        )
-        .await
-    } else {
-        resolve_dependencies_routed(
-            Arc::new(context.client.clone_with_config()),
-            deps,
-            context.route_table,
-        )
-        .await
-    }
+    let policy = ResolverPolicy::default()
+        .with_resolution_mode(resolution_mode)
+        .with_before_cutoff_nanos(before_cutoff_nanos);
+    let result = resolve_dependencies_routed_with_policy(
+        Arc::new(context.client.clone_with_config()),
+        deps,
+        context.route_table,
+        policy,
+    )
+    .await
     .map_err(crate::resolver_error::resolver_error_to_lpm)?;
     let graph = Graph::new(&result.packages)?;
     let roots = graph.roots(&requested_roots, &result.root_resolutions)?;

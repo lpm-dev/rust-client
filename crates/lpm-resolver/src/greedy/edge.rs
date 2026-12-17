@@ -3,7 +3,24 @@ use super::policy::{PolicyBlock, handle_no_version, handle_policy_blocked};
 use super::prelude::*;
 use super::state::{ResolveState, ResolvedNodeBuilder};
 use super::types::{Edge, NodeId};
-use super::version::{VersionPick, find_best_version_with_policy};
+use super::version::{VersionPick, find_best_version_with_policy_for_edge};
+
+#[inline]
+pub(super) fn is_direct_manifest_edge(edge: &Edge, state: &ResolveState) -> bool {
+    edge.parent == 0
+        && !state.promoted_non_direct_names.contains(&edge.local_name)
+        && !state.promoted_source_parents.contains_key(&edge.local_name)
+        && !state.undeclared_root_names.contains(&edge.local_name)
+        && !state
+            .synthesized_ambient_peer_roots
+            .contains(&edge.local_name)
+}
+
+#[inline]
+pub(super) fn edge_prefers_lowest(edge: &Edge, state: &ResolveState) -> bool {
+    state.policy.resolution_mode() == crate::policy::ResolutionMode::LowestDirect
+        && is_direct_manifest_edge(edge, state)
+}
 
 /// Select or reuse an exact package identity, applying overrides before a
 /// missing natural candidate can fail or omit the edge.
@@ -117,7 +134,14 @@ pub(super) fn process_edge_with_preferred(
         None
     };
     if let Some(entry) = rescued_entry {
-        match select_override_target(&edge.canonical, info, &entry.target, &state.policy) {
+        let prefer_lowest = edge_prefers_lowest(edge, state);
+        match select_override_target_for_edge(
+            &edge.canonical,
+            info,
+            &entry.target,
+            &state.policy,
+            prefer_lowest,
+        ) {
             Ok(forced) => {
                 let hit = OverrideHit::changed_selection(
                     &entry,
@@ -210,7 +234,16 @@ pub(super) fn process_edge_with_preferred(
         }
     }
     let natural_pick = preferred.map_or_else(
-        || find_best_version_with_policy(&edge.canonical, info, &edge.range, &state.policy),
+        || {
+            let prefer_lowest = edge_prefers_lowest(edge, state);
+            find_best_version_with_policy_for_edge(
+                &edge.canonical,
+                info,
+                &edge.range,
+                &state.policy,
+                prefer_lowest,
+            )
+        },
         VersionPick::Picked,
     );
     let natural = match &natural_pick {
@@ -273,7 +306,14 @@ pub(super) fn process_edge_with_preferred(
             }
             return Ok(());
         }
-        match select_override_target(&edge.canonical, info, &entry.target, &state.policy) {
+        let prefer_lowest = edge_prefers_lowest(edge, state);
+        match select_override_target_for_edge(
+            &edge.canonical,
+            info,
+            &entry.target,
+            &state.policy,
+            prefer_lowest,
+        ) {
             Ok(forced) => {
                 if let Some(parents) = promoted_parents {
                     for (parent_name, pver) in parents {
@@ -457,11 +497,13 @@ fn process_edge_inner(
     let (target_version, override_selected, override_hit) = match selected {
         Some(selection) => selection,
         None => {
-            let version = match find_best_version_with_policy(
+            let prefer_lowest = edge_prefers_lowest(edge, state);
+            let version = match find_best_version_with_policy_for_edge(
                 &edge.canonical,
                 info,
                 &edge.range,
                 &state.policy,
+                prefer_lowest,
             ) {
                 VersionPick::Picked(v) => v,
                 VersionPick::NoSatisfying => {

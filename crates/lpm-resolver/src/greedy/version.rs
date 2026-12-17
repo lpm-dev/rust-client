@@ -50,7 +50,17 @@ pub(super) fn find_best_version_with_policy(
     range: &NpmRange,
     policy: &ResolverPolicy,
 ) -> VersionPick {
-    find_best_version_with_policy_impl(canonical, info, range, policy, true)
+    find_best_version_with_policy_impl(canonical, info, range, policy, false, true)
+}
+
+pub(super) fn find_best_version_with_policy_for_edge(
+    canonical: &CanonicalKey,
+    info: &CachedPackageInfo,
+    range: &NpmRange,
+    policy: &ResolverPolicy,
+    is_direct: bool,
+) -> VersionPick {
+    find_best_version_with_policy_impl(canonical, info, range, policy, is_direct, true)
 }
 
 pub(super) fn find_best_version_with_policy_unprofiled(
@@ -59,20 +69,62 @@ pub(super) fn find_best_version_with_policy_unprofiled(
     range: &NpmRange,
     policy: &ResolverPolicy,
 ) -> VersionPick {
-    find_best_version_with_policy_impl(canonical, info, range, policy, false)
+    find_best_version_with_policy_impl(canonical, info, range, policy, false, false)
 }
 
+pub(super) fn find_best_version_with_policy_unprofiled_for_edge(
+    canonical: &CanonicalKey,
+    info: &CachedPackageInfo,
+    range: &NpmRange,
+    policy: &ResolverPolicy,
+    is_direct: bool,
+) -> VersionPick {
+    find_best_version_with_policy_impl(canonical, info, range, policy, is_direct, false)
+}
+
+#[inline]
 fn find_best_version_with_policy_impl(
     canonical: &CanonicalKey,
     info: &CachedPackageInfo,
     range: &NpmRange,
     policy: &ResolverPolicy,
+    is_direct: bool,
     record_policy_profile: bool,
+) -> VersionPick {
+    let prefer_lowest = is_direct
+        && policy.resolution_mode() == crate::policy::ResolutionMode::LowestDirect
+        && range.dist_tag().is_none();
+    if prefer_lowest {
+        select_version_from_candidates(
+            canonical,
+            info,
+            policy,
+            record_policy_profile,
+            versions_by_lowest_preference(info, range),
+        )
+    } else {
+        select_version_from_candidates(
+            canonical,
+            info,
+            policy,
+            record_policy_profile,
+            versions_by_npm_preference(info, range),
+        )
+    }
+}
+
+#[inline]
+fn select_version_from_candidates<'a>(
+    canonical: &CanonicalKey,
+    info: &CachedPackageInfo,
+    policy: &ResolverPolicy,
+    record_policy_profile: bool,
+    candidates: impl Iterator<Item = &'a NpmVersion>,
 ) -> VersionPick {
     let mut first_policy_block: Option<VersionPick> = None;
     let check_time_cutoff = policy.time_cutoff_applies_to_package(canonical);
     let check_trust = !info.trust_is_empty() && policy.trust_policy_applies_to_package(canonical);
-    for v in versions_by_npm_preference(info, range) {
+    for v in candidates {
         if check_time_cutoff {
             let release_age_status = if record_policy_profile {
                 release_age_status_for_version(canonical, info, v, policy)
@@ -138,6 +190,7 @@ fn find_best_version_with_policy_impl(
     first_policy_block.unwrap_or(VersionPick::NoSatisfying)
 }
 
+#[inline]
 pub(super) fn versions_by_npm_preference<'a>(
     info: &'a CachedPackageInfo,
     range: &'a NpmRange,
@@ -153,4 +206,15 @@ pub(super) fn versions_by_npm_preference<'a>(
         .chain(info.versions.iter().filter(move |version| {
             preferred_version != Some(*version) && info.range_satisfies(range, version)
         }))
+}
+
+#[inline]
+pub(super) fn versions_by_lowest_preference<'a>(
+    info: &'a CachedPackageInfo,
+    range: &'a NpmRange,
+) -> impl Iterator<Item = &'a NpmVersion> {
+    info.versions
+        .iter()
+        .rev()
+        .filter(move |version| info.range_satisfies(range, version))
 }

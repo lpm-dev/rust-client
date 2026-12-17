@@ -106,11 +106,20 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
     }
     let has_promoted_path_overrides = !overrides.split_targets().is_empty()
         && roots.iter().any(|r| !r.promoted_source_parents.is_empty());
-    if overrides.has_removals() || overrides.has_parent_ranges() || has_promoted_path_overrides {
+    let has_non_highest_resolution_mode = policies
+        .iter()
+        .any(|p| p.resolution_mode() != crate::policy::ResolutionMode::Highest);
+    if overrides.has_removals()
+        || overrides.has_parent_ranges()
+        || has_promoted_path_overrides
+        || has_non_highest_resolution_mode
+    {
         let reason = if overrides.has_removals() {
             "override-removals"
         } else if overrides.has_parent_ranges() {
             "override-parent-ranges"
+        } else if has_non_highest_resolution_mode {
+            "resolution-mode"
         } else {
             "promoted-source-parents"
         };

@@ -70,6 +70,7 @@ mod release_age_selection;
 mod release_channel;
 mod release_lookup;
 mod release_plan;
+mod resolution_mode_config;
 mod resolver_error;
 mod sandbox_config;
 mod save_config;
