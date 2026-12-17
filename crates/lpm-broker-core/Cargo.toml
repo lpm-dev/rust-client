@@ -1,0 +1,29 @@
+[package]
+name = "lpm-broker-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust sans-IO policy, session, approval-window, locked-screen cache, port-block, and ephemeral session CA engine for LPM Vault Agent"
+
+[dependencies]
+base64.workspace = true
+hex.workspace = true
+lpm-broker-protocol.workspace = true
+lpm-env-companion.workspace = true
+p256.workspace = true
+pkcs8.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

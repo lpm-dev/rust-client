@@ -42,6 +42,9 @@ members = [
     "crates/lpm-env-wasm",
     "crates/lpm-broker-protocol",
     "crates/lpm-broker-client",
+    "crates/lpm-broker-core",
+    "crates/lpm-agent-ffi",
+    "crates/lpm-relay-ffi",
     "crates/lpm-pg-broker",
     "crates/lpm-http-broker",
     "crates/lpm-global",
@@ -105,6 +108,7 @@ lpm-env-backup = { path = "crates/lpm-env-backup" }
 lpm-env-companion = { path = "crates/lpm-env-companion" }
 lpm-broker-protocol = { path = "crates/lpm-broker-protocol" }
 lpm-broker-client = { path = "crates/lpm-broker-client" }
+lpm-broker-core = { path = "crates/lpm-broker-core" }
 lpm-pg-broker = { path = "crates/lpm-pg-broker" }
 lpm-http-broker = { path = "crates/lpm-http-broker" }
 lpm-global = { path = "crates/lpm-global" }

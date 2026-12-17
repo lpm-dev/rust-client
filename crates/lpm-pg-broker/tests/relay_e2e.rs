@@ -1059,7 +1059,7 @@ async fn relay_enforces_scram_plus_downgrade_pin_spki_pin_tx_hint_and_revoke() {
     );
     let mut cfg = PgSessionConfig::new("Pooler 6543", binding, Zeroizing::new(b"pw".to_vec()));
     cfg.capture_opening_inspection = false;
-    let mut session = PgBrokerSession::start(cfg).await.unwrap();
+    let session = PgBrokerSession::start(cfg).await.unwrap();
 
     // First connection succeeds over local SSLRequest -> TLS and triggers 42P05 hint injection!
     let mut tcp1 = TcpStream::connect((Ipv4Addr::LOCALHOST, session.port()))
@@ -1265,7 +1265,7 @@ async fn revoke_during_in_flight_upstream_handshake_aborts_within_budget_with_57
         Zeroizing::new(b"pw".to_vec()),
     );
     cfg.capture_opening_inspection = false;
-    let mut session = PgBrokerSession::start(cfg).await.unwrap();
+    let session = PgBrokerSession::start(cfg).await.unwrap();
     let port = session.port();
     let token = session.session_token().to_owned();
 
@@ -2065,7 +2065,7 @@ async fn revoke_closes_backpressured_tls_relay_and_upstream_within_budget() {
         Zeroizing::new(b"pw".to_vec()),
     );
     cfg2.capture_opening_inspection = false;
-    let mut s2 = PgBrokerSession::start(cfg2).await.unwrap();
+    let s2 = PgBrokerSession::start(cfg2).await.unwrap();
     let tcp2 = TcpStream::connect((Ipv4Addr::LOCALHOST, s2.port()))
         .await
         .unwrap();

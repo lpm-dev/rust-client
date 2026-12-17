@@ -4,6 +4,7 @@
 
 pub mod messages;
 pub mod policy;
+pub mod session;
 
 pub use messages::{
     AgentCapabilities, BrokerError, BrokerErrorCode, BrokerWireRequest, BrokerWireRequestRef,
@@ -18,6 +19,20 @@ pub use policy::{
     classes_present_in_values_blob, is_valid_vault_id, project_overrides_record_for_classes,
     project_values_blob_for_classes, validate_account_for_vault, validate_batch_request,
     validate_marker_update_preserves_protection, validate_operation,
+};
+pub use session::{
+    ActiveSessionSummary, AgentStateSnapshot, ApprovalWindowSummary, BrokerSecurityAlert,
+    BrokerSessionLogEntry, CancelSessionQueriesRequest, CancelSessionQueriesResponse,
+    CloseSessionRequest, CloseSessionResponse, HttpProxyGrant, MAX_BINDINGS_PER_SESSION,
+    MAX_IDENTIFIER_LEN, MAX_LOG_FIELD_BYTES, MAX_SESSION_ID_LEN, MAX_SESSION_LOG_QUERY_LIMIT,
+    ManageRequest, ManageResponse, OpenSessionRequest, OpenSessionResponse, OpenedSession,
+    PG_SESSION_TOKEN_PREFIX, PG_SESSION_TOKEN_RANDOM_CHARS, PgStandinGrant, RelayChainedProxy,
+    RelayEvent, RelayGrantRequest, RelayGrantResponse, RelayHealthResponse, RelayHttpBindingGrant,
+    RelayHttpSessionGrant, RelayLeaseRequest, RelayLeaseResponse, RelayPgBindingGrant,
+    RelayRevokeRequest, RelayRevokeResponse, RelaySessionCaMaterial, RelayWireRequest,
+    RelayWireResponse, RenewSessionRequest, RenewSessionResponse, SessionEndReason, SessionId,
+    SessionLogEntryKind, SessionLogQuery, SessionLogResponse, SessionStatusRequest,
+    SessionStatusResponse, SystemLifecycleEvent, is_disallowed_ui_char, is_valid_pg_session_token,
 };
 
 /// Current CLI-to-Agent wire protocol version.
@@ -40,6 +55,8 @@ pub const CLI_SIGNING_IDENTIFIER: &str = "dev.lpm.cli";
 pub const VAULT_SIGNING_IDENTIFIER: &str = "dev.lpm.vault";
 /// Bundle/signing identifier for LPM Vault Agent.app.
 pub const AGENT_SIGNING_IDENTIFIER: &str = "dev.lpm.vault.agent";
+/// Bundle/signing identifier for LPM Vault Relay.xpc.
+pub const RELAY_SIGNING_IDENTIFIER: &str = "dev.lpm.vault.relay";
 
 /// Peer code-signing requirement enforced by release builds when connecting to
 /// LPM Vault Agent (requires Apple notarization).
@@ -74,6 +91,14 @@ pub const PEER_REQUIREMENT_VAULT_RELEASE: &str = concat!(
     r#"and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "#,
     r#"and certificate leaf[subject.OU] = "823S8YKMRW" "#,
     r#"and identifier "dev.lpm.vault" and notarized"#,
+);
+
+/// Peer code-signing requirement enforced by release Agents connecting to Relay.xpc.
+pub const PEER_REQUIREMENT_RELAY_RELEASE: &str = concat!(
+    r#"anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists "#,
+    r#"and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "#,
+    r#"and certificate leaf[subject.OU] = "823S8YKMRW" "#,
+    r#"and identifier "dev.lpm.vault.relay" and notarized"#,
 );
 
 /// Returns the compile-time peer requirement string the CLI enforces for the
@@ -148,6 +173,7 @@ mod tests {
             PEER_REQUIREMENT_AGENT_RELEASE,
             PEER_REQUIREMENT_CLI_RELEASE,
             PEER_REQUIREMENT_VAULT_RELEASE,
+            PEER_REQUIREMENT_RELAY_RELEASE,
         ] {
             assert!(req.contains("notarized"), "missing notarized in {req}");
             assert!(

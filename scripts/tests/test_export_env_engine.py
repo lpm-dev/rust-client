@@ -83,6 +83,37 @@ def engine_cargo(args, **kwargs):
 RUSTC_COMMIT = 'c' * 40
 RUSTC_VERSION = 'rustc 1.23.4 (cccccccc 2026-01-01)\nhost: aarch64-apple-darwin\ncommit-hash: ' + RUSTC_COMMIT + '\n'
 PINNED_TOOLCHAIN = '1.23.4'
+FULL_PINNED_TOOLCHAIN = PINNED_TOOLCHAIN + '-aarch64-apple-darwin'
+DEPLOYMENT_TARGETS = {
+    'aarch64-apple-darwin': '11.0',
+    'x86_64-apple-darwin': '10.12',
+}
+
+
+def stub_otool_output(args):
+    arch = args[args.index('-arch') + 1]
+    ver = '11.0' if arch == 'arm64' else '10.12'
+    return (
+        'Archive : lib.a\n'
+        'lib.a(obj.o):\n'
+        'Load command 0\n'
+        '      cmd LC_BUILD_VERSION\n'
+        '  cmdsize 32\n'
+        ' platform 1\n'
+        '    minos ' + ver + '\n'
+        '      sdk 15.2\n'
+    )
+
+
+def stub_rustc_output(args, sysroot):
+    if '--print' in args:
+        kind = args[args.index('--print') + 1]
+        if kind == 'sysroot':
+            return str(sysroot) + '\n'
+        if kind == 'deployment-target':
+            target = args[args.index('--target') + 1]
+            return 'deployment_target=' + DEPLOYMENT_TARGETS[target] + '\n'
+    return RUSTC_VERSION
 MANIFESTS = {
     'rust-toolchain.toml': '[toolchain]\nchannel = "' + PINNED_TOOLCHAIN + '"\ncomponents = ["clippy", "rustfmt"]\n',
     'Cargo.toml': '[workspace.dependencies]\nlpm-env = { path = "crates/lpm-env" }\nlpm-env-source = { path = "crates/lpm-env-source" }\n',
@@ -284,7 +315,9 @@ class EngineExportTests(unittest.TestCase):
             def read(args, **kwargs):
                 if args[:2] == ['git', 'show']: return (root / args[2].split(':', 1)[1]).read_bytes()
                 if args[0] == 'rustc':
-                    return str(sysroot) + '\n' if '--print' in args else RUSTC_VERSION
+                    return stub_rustc_output(args, sysroot)
+                if args[0] == 'otool':
+                    return stub_otool_output(args)
                 if args[0] == 'cargo': return engine_cargo(args)
                 return paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
 
@@ -342,13 +375,15 @@ class EngineExportTests(unittest.TestCase):
             def read(args, **kwargs):
                 if args[:2] == ['git', 'show']: return (root / args[2].split(':', 1)[1]).read_bytes()
                 if args[0] == 'rustc':
-                    return str(sysroot) + '\n' if '--print' in args else RUSTC_VERSION
-                if args[:3] == ['cargo', '+' + PINNED_TOOLCHAIN, 'metadata']:
+                    return stub_rustc_output(args, sysroot)
+                if args[0] == 'otool':
+                    return stub_otool_output(args)
+                if args[:3] == ['cargo', '+' + FULL_PINNED_TOOLCHAIN, 'metadata']:
                     if '--offline' in args and 'workspace dependencies' not in cache:
                         raise subprocess.CalledProcessError(101, args, stderr=b'attempting to make an HTTP request, but --offline was specified')
                     cache.add('workspace dependencies')
                     return engine_cargo(args)
-                if args[:3] == ['cargo', '+' + PINNED_TOOLCHAIN, 'tree']:
+                if args[:3] == ['cargo', '+' + FULL_PINNED_TOOLCHAIN, 'tree']:
                     self.assertIn('engine dependencies', cache)
                     return engine_cargo(args)
                 return paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
@@ -423,7 +458,9 @@ class EngineExportTests(unittest.TestCase):
             if args[0] in {'cargo', 'rustc'}:
                 built.append(args[1])
             if args[0] == 'rustc':
-                return str(sysroot) + '\n' if '--print' in args else RUSTC_VERSION
+                return stub_rustc_output(args, sysroot)
+            if args[0] == 'otool':
+                return stub_otool_output(args)
             if args[0] == 'cargo': return cargo(args, **kwargs)
             return paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
 
@@ -497,9 +534,13 @@ class EngineExportTests(unittest.TestCase):
             output = Path(temporary) / 'engine'
             built = []
             self.exported_with(root, temporary, output, built)
-            self.assertEqual(len(built), 8)
-            self.assertEqual(set(built), {'+' + PINNED_TOOLCHAIN})
-            self.assertEqual(json.loads((output / 'provenance.json').read_text())['toolchain'], PINNED_TOOLCHAIN)
+            self.assertEqual(len(built), 10)
+            self.assertEqual(set(built), {'+' + FULL_PINNED_TOOLCHAIN})
+            prov = json.loads((output / 'provenance.json').read_text())
+            self.assertEqual(prov['toolchain'], PINNED_TOOLCHAIN)
+            self.assertEqual(prov['host'], 'aarch64-apple-darwin')
+            self.assertEqual(prov['deploymentTargets'], DEPLOYMENT_TARGETS)
+            self.assertNotIn('cToolchain', prov)
 
     def test_a_toolchain_without_an_exact_release_stops_the_export_before_any_build(self):
         for text in ['[toolchain]\nchannel = "stable"\n', '[toolchain]\nchannel = "1.99"\n', '[toolchain]\ncomponents = ["clippy"]\n', 'channel = [', None]:
@@ -743,7 +784,26 @@ marker = (root / 'crates/lpm-env/src/lib.rs').read_text()
 paths = b'\0'.join(str(path.relative_to(root)).encode() for path in root.rglob('*') if path.is_file()) + b'\0'
 engine_metadata = json.dumps({"packages": [{"id": "ffi", "name": "lpm-env-ffi", "version": "1.0.0", "source": None, "targets": [], "manifest_path": str(root / 'crates/lpm-env-ffi/Cargo.toml')}], "workspace_members": ["ffi"], "resolve": {"nodes": [{"id": "ffi", "deps": []}]}})
 engine_tree = 'lpm-env-ffi v1.0.0 (' + str(root / 'crates/lpm-env-ffi') + ')\n'
-module.subprocess.check_output = lambda args, **kwargs: (str(sysroot) + '\n' if '--print' in args else 'host: aarch64-apple-darwin\ncommit-hash: ' + 'c' * 40 + '\n') if args[0] == 'rustc' else (engine_tree if 'tree' in args else engine_metadata) if args[0] == 'cargo' else (root / args[2].split(':', 1)[1]).read_bytes() if args[1] == 'show' else paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
+def stub_check_output(args, **kwargs):
+    if args[0] == 'rustc':
+        if '--print' in args:
+            kind = args[args.index('--print') + 1]
+            if kind == 'sysroot':
+                return str(sysroot) + '\n'
+            if kind == 'deployment-target':
+                return 'deployment_target=' + ('11.0' if args[-1] == 'aarch64-apple-darwin' else '10.12') + '\n'
+        return 'host: aarch64-apple-darwin\ncommit-hash: ' + 'c' * 40 + '\n'
+    if args[0] == 'otool':
+        arch = args[args.index('-arch') + 1]
+        return 'lib.a(obj.o):\nLoad command 0\n      cmd LC_BUILD_VERSION\n platform 1\n    minos ' + ('11.0' if arch == 'arm64' else '10.12') + '\n'
+    if args[0] == 'cargo':
+        return engine_tree if 'tree' in args else engine_metadata
+    if args[1] == 'show':
+        return (root / args[2].split(':', 1)[1]).read_bytes()
+    if args[1] == 'ls-files':
+        return paths
+    return 'a' * 40 + '\n'
+module.subprocess.check_output = stub_check_output
 def command(args, **kwargs):
     if args[0] == 'cargo':
         library = pathlib.Path(kwargs['env']['CARGO_TARGET_DIR']) / args[-1] / 'release/liblpm_env_ffi.a'
@@ -793,6 +853,208 @@ module.export(root, target, output)
                 self.assertEqual(bundled.read_text(), '{"marker": "' + name[-1] + '"}\n')
                 self.assertEqual(provenance['fixtures'], {'fixtures/companion/markers.json': exporter.file_hash(bundled)})
                 self.assertIn(str(exporter.FIXTURES / 'markers.json'), provenance['sources'])
+
+
+class MultiLibraryAndReproducibilityTests(unittest.TestCase):
+    def _write_library_sources(self, root, library):
+        spec = exporter.library_spec(library)
+        manifests = {
+            'rust-toolchain.toml': '[toolchain]\nchannel = "' + PINNED_TOOLCHAIN + '"\n',
+            'Cargo.toml': '[workspace.dependencies]\n',
+            str(spec.crate_dir / 'Cargo.toml'): '[dependencies]\n',
+        }
+        for name, text in manifests.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        (root / 'Cargo.lock').write_text('version = 4\n')
+        script = root / 'scripts/export-env-engine.py'
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text('# stub\n')
+        src = root / spec.crate_dir / 'src/lib.rs'
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text('pub fn ok() {}\n')
+        header = root / spec.header_relpath
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.write_text('#define ' + spec.abi_define + ' 1u\n')
+
+    def _run_library_export(self, library, temporary, extra_env=None, host='aarch64-apple-darwin', otool_override=None, verify_provenance=None, xcode_version='Xcode 16.2\nBuild version 16C5032a\n'):
+        spec = exporter.library_spec(library)
+        root = Path(temporary) / ('src-' + library)
+        self._write_library_sources(root, library)
+        output = Path(temporary) / ('out-' + library)
+        sysroot = fake_sysroot(Path(temporary) / ('sysroot-' + library))
+        paths = b'\0'.join(str(path.relative_to(root)).encode() for path in root.rglob('*') if path.is_file()) + b'\0'
+        pkg = package(spec.crate, source=None, directory=root / spec.crate_dir)
+        meta_json = json.dumps(metadata([pkg], {}))
+        tree_txt = tree(pkg)
+        captured_build_envs = {}
+        probed_commands = []
+
+        def command(args, **kwargs):
+            if args[0] == 'cargo':
+                target = args[args.index('--target') + 1]
+                captured_build_envs[target] = dict(kwargs['env'])
+                lib = Path(kwargs['env']['CARGO_TARGET_DIR']) / target / 'release' / spec.staticlib_filename
+                lib.parent.mkdir(parents=True, exist_ok=True)
+                lib.write_bytes(b'archive')
+            elif args[0] == 'lipo':
+                Path(args[-1]).write_bytes(b'universal')
+            elif args[0] == 'xcodebuild':
+                artifact = Path(args[-1])
+                artifact.mkdir()
+                (artifact / 'library').write_bytes(b'xcframework')
+
+        def read(args, **kwargs):
+            probed_commands.append(args[0])
+            if args[:2] == ['git', 'show']:
+                return (root / args[2].split(':', 1)[1]).read_bytes()
+            if args[0] == 'rustc':
+                if '--print' in args:
+                    return stub_rustc_output(args, sysroot)
+                return 'rustc 1.23.4 (cccccccc 2026-01-01)\nhost: ' + host + '\ncommit-hash: ' + RUSTC_COMMIT + '\n'
+            if args[0] == 'otool':
+                return otool_override(args) if otool_override else stub_otool_output(args)
+            if args[0] == 'xcodebuild':
+                return xcode_version
+            if args[0] == '/usr/bin/clang':
+                return 'Apple clang version 16.0.0 (clang-1600.0.26.6)\nTarget: arm64-apple-darwin\n'
+            if args[0] == 'xcrun':
+                self.assertEqual(args, ['xcrun', '--sdk', 'macosx', '--show-sdk-version'])
+                return '15.2\n'
+            if args[0] == 'cargo':
+                return tree_txt if 'tree' in args else meta_json
+            return paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
+
+        env_patch = dict(extra_env or {})
+        with patch.dict(exporter.os.environ, env_patch), patch.object(exporter.subprocess, 'run', side_effect=command), patch.object(exporter.subprocess, 'check_output', side_effect=read):
+            exporter.export(root, Path(temporary) / ('target-' + library), output, library=library, verify_provenance=verify_provenance)
+        return output, captured_build_envs, probed_commands
+
+    def test_build_env_sets_per_target_deployment_target_pinned_c_tools_aws_lc_flags_and_drops_sdkroot(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output, build_envs, probed = self._run_library_export(
+                'LPMAgentCore',
+                temporary,
+                extra_env={'SDKROOT': '/Library/Developer/CommandLineTools/SDKs/MacOSX14.sdk'},
+            )
+            self.assertEqual(build_envs['aarch64-apple-darwin']['MACOSX_DEPLOYMENT_TARGET'], '11.0')
+            self.assertEqual(build_envs['x86_64-apple-darwin']['MACOSX_DEPLOYMENT_TARGET'], '10.12')
+            for target_env in build_envs.values():
+                self.assertEqual(target_env['CC'], '/usr/bin/clang')
+                self.assertEqual(target_env['CXX'], '/usr/bin/clang++')
+                self.assertEqual(target_env['AR'], '/usr/bin/ar')
+                self.assertEqual(target_env['AWS_LC_SYS_USE_SYSTEM'], '0')
+                self.assertEqual(target_env['AWS_LC_SYS_CMAKE_BUILDER'], '0')
+                self.assertNotIn('SDKROOT', target_env)
+            # Pure-Rust LPMAgentCore must never probe Xcode/clang/SDK or record cToolchain.
+            self.assertNotIn('xcodebuild', probed)
+            self.assertNotIn('/usr/bin/clang', probed)
+            self.assertNotIn('xcrun', probed)
+            prov = json.loads((output / 'provenance.json').read_text())
+            self.assertEqual(prov['library'], 'LPMAgentCore')
+            self.assertEqual(prov['abiVersion'], 1)
+            self.assertNotIn('cToolchain', prov)
+            self.assertNotIn('fixtures', prov)
+            self.assertTrue((output / 'LPMAgentCore.xcframework').is_dir())
+
+    def test_non_arm64_host_is_refused_before_any_build(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(RuntimeError, 'aarch64-apple-darwin host toolchain'):
+                self._run_library_export('LPMAgentCore', temporary, host='x86_64-apple-darwin')
+
+    def test_post_objcopy_min_os_guard_rejects_mismatched_or_missing_member_version(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bad_otool = lambda args: 'lib.a(a.o):\nLoad command 0\n      cmd LC_BUILD_VERSION\n platform 1\n    minos 14.0\n'
+            with self.assertRaisesRegex(RuntimeError, 'Mach-O minimum macOS version mismatch'):
+                self._run_library_export('LPMRelayCore', temporary, otool_override=bad_otool)
+
+            missing_member_otool = lambda args: (
+                'lib.a(good.o):\nLoad command 0\n      cmd LC_BUILD_VERSION\n platform 1\n    minos 11.0\n'
+                'lib.a(asm_without_ver.o):\nLoad command 0\n      cmd LC_SEGMENT_64\n'
+            )
+            with self.assertRaisesRegex(RuntimeError, 'missing minimum macOS version.*asm_without_ver.o'):
+                self._run_library_export('LPMRelayCore', temporary, otool_override=missing_member_otool)
+
+    def test_relay_core_records_c_toolchain_provenance_and_verifies_automatically_on_rebuild(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output, _, _ = self._run_library_export('LPMRelayCore', temporary)
+            prov_path = output / 'provenance.json'
+            prov = json.loads(prov_path.read_text())
+            self.assertEqual(prov['library'], 'LPMRelayCore')
+            self.assertEqual(prov['cToolchain'], {
+                'xcode': 'Xcode 16.2 / Build version 16C5032a',
+                'clang': 'Apple clang version 16.0.0 (clang-1600.0.26.6)',
+                'sdk': '15.2',
+            })
+            # Matching toolchain passes --verify-provenance AND automatic rebuild check.
+            self._run_library_export('LPMRelayCore', temporary, verify_provenance=prov_path)
+            # Pure-Rust verify-provenance also validates library name mismatch!
+            with self.assertRaisesRegex(RuntimeError, 'Build environment does not match recorded provenance'):
+                self._run_library_export('LPMAgentCore', temporary, verify_provenance=prov_path)
+            # Different Xcode build fails automatically when rebuilding over existing output/provenance.json.
+            with self.assertRaisesRegex(RuntimeError, 'Build environment does not match recorded provenance'):
+                self._run_library_export(
+                    'LPMRelayCore',
+                    temporary,
+                    xcode_version='Xcode 16.3\nBuild version 16E140\n',
+                )
+
+    def test_pure_rust_library_guard_refuses_c_crates_native_links_and_build_deps(self):
+        spec = exporter.library_spec('LPMAgentCore')
+        with self.assertRaisesRegex(RuntimeError, 'links C crates: aws-lc-sys'):
+            exporter.verify_pure_rust_packages(spec, [package('aws-lc-sys', version='0.1.0')])
+
+        # Any unknown `-sys` crate declaring a Cargo `links` attribute is also refused.
+        native_pkg = dict(package('custom-native-sys', version='0.1.0'), links='custom_native')
+        with self.assertRaisesRegex(RuntimeError, 'links C crates: custom-native-sys'):
+            exporter.verify_pure_rust_packages(spec, [native_pkg])
+
+        # Activated build-dependencies (e.g. optional `cc`) in cargo metadata resolve graph are refused.
+        meta_with_cc = [{
+            'packages': [
+                {'id': 'root', 'name': 'lpm-agent-ffi', 'links': None},
+                {'id': 'sig', 'name': 'signal-hook', 'links': None},
+                {'id': 'cc_pkg', 'name': 'cc', 'links': None},
+            ],
+            'resolve': {
+                'nodes': [
+                    {'id': 'root', 'deps': [{'pkg': 'sig', 'dep_kinds': [{'kind': None}]}]},
+                    {'id': 'sig', 'deps': [{'pkg': 'cc_pkg', 'dep_kinds': [{'kind': 'build'}]}]},
+                    {'id': 'cc_pkg', 'deps': []},
+                ],
+            },
+        }]
+        with self.assertRaisesRegex(RuntimeError, 'links C crates: cc'):
+            exporter.verify_pure_rust_packages(spec, [], metadata_documents=meta_with_cc)
+
+        # Truncated provenance missing required keys fails verification.
+        with tempfile.TemporaryDirectory() as temporary:
+            truncated = Path(temporary) / 'provenance.json'
+            truncated.write_text(json.dumps({'toolchain': '1.23.4'}))
+            with self.assertRaisesRegex(RuntimeError, 'library: expected None.*host: expected None'):
+                exporter.verify_provenance_matches(
+                    truncated,
+                    spec,
+                    '1.23.4',
+                    'aarch64-apple-darwin',
+                    {'aarch64-apple-darwin': '11.0', 'x86_64-apple-darwin': '10.12'},
+                    None,
+                )
+
+    def test_every_exported_library_ships_swift_modulemap_for_its_c_header(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        for name, spec in exporter.LIBRARIES.items():
+            modulemap = repo_root / spec.header_relpath.parent / 'module.modulemap'
+            self.assertTrue(modulemap.is_file(), f'missing {modulemap}')
+            content = modulemap.read_text()
+            self.assertIn(f'module {name}', content)
+            self.assertIn(f'header "{spec.header_relpath.name}"', content)
+
+    def test_non_env_xcframeworks_namespace_headers_so_modulemaps_never_collide(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out_dir, _, _ = self._run_library_export('LPMAgentCore', temporary)
+            self.assertTrue((out_dir / 'LPMAgentCore.xcframework').is_dir())
 
 
 if __name__ == '__main__':

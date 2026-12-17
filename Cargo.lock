@@ -3447,6 +3447,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lpm-agent-ffi"
+version = "0.90.0"
+dependencies = [
+ "lpm-broker-core",
+ "lpm-broker-protocol",
+ "lpm-env-companion",
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "lpm-audit-corpus"
 version = "0.90.0"
 dependencies = [
@@ -3508,6 +3520,26 @@ dependencies = [
  "lpm-env-companion",
  "serde_json",
  "tempfile",
+ "zeroize",
+]
+
+[[package]]
+name = "lpm-broker-core"
+version = "0.90.0"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "libc",
+ "lpm-broker-protocol",
+ "lpm-env-companion",
+ "p256",
+ "pkcs8",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "time",
  "zeroize",
 ]
 
@@ -4239,6 +4271,25 @@ dependencies = [
  "wiremock",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "lpm-relay-ffi"
+version = "0.90.0"
+dependencies = [
+ "base64 0.23.1",
+ "libc",
+ "lpm-broker-core",
+ "lpm-broker-protocol",
+ "lpm-env-companion",
+ "lpm-http-broker",
+ "lpm-pg-broker",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "tokio",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

@@ -92,7 +92,7 @@ async fn live_postgres_opening_inspection_query_and_end_check_detects_new_login_
         binding,
         Zeroizing::new(password.into_bytes()),
     );
-    let mut session = PgBrokerSession::start(cfg)
+    let session = PgBrokerSession::start(cfg)
         .await
         .expect("start live PG broker");
 

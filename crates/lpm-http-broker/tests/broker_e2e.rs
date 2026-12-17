@@ -592,6 +592,7 @@ async fn listener_refuses_origin_form_missing_token_wrong_token_and_local_target
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -692,6 +693,7 @@ async fn h1_h2_compression_scrubbing_grpc_trailers_redaction_and_smuggling_e2e()
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -1033,6 +1035,7 @@ async fn sse_streams_unbuffered_and_revoke_closes_within_100ms() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -1209,6 +1212,7 @@ async fn websocket_phoenix_substitution_extension_stripping_scrubbing_and_revoke
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -1309,6 +1313,7 @@ async fn client_hello_fingerprint_passthrough_and_known_good_protection_e2e() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -1466,6 +1471,7 @@ async fn chained_corporate_proxy_dials_before_connect_200_and_relays_status() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
     let (_, code, head) = open_connect_tunnel(
@@ -1516,6 +1522,7 @@ async fn chained_corporate_proxy_dials_before_connect_200_and_relays_status() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
     let (tcp, code2, _) = open_connect_tunnel(
@@ -1550,6 +1557,146 @@ async fn chained_corporate_proxy_dials_before_connect_200_and_relays_status() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert!(std::str::from_utf8(&body).unwrap().contains("[redacted]"));
     server_good_chain.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_http_server_isolates_per_session_chained_proxy_and_credentials() {
+    let fake_ca = FakeUpstreamCa::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let up_addr = spawn_fake_http_upstream(
+        fake_ca.server_config(&["api.openai.com"], &[b"http/1.1"], false),
+        hits,
+        "real_shared_chain_secret_1234".to_owned(),
+    )
+    .await;
+
+    let corp_hits = Arc::new(AtomicUsize::new(0));
+    let corp_hits_bg = Arc::clone(&corp_hits);
+    let corp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let corp_addr = corp_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = corp_listener.accept().await else {
+                break;
+            };
+            let counter = Arc::clone(&corp_hits_bg);
+            tokio::spawn(async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let n = client.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if !req.contains("Proxy-Authorization: Basic Y29ycDpwYXNz") {
+                    let _ = client
+                        .write_all(
+                            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Corp\"\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+                let mut up = TcpStream::connect(up_addr).await.unwrap();
+                let _ = client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
+            });
+        }
+    });
+
+    // ONE shared server with no server-wide chained proxy; direct sessions route
+    // straight to upstream while chained sessions use their own proxy + credentials.
+    let server = HttpBrokerServer::start(HttpBrokerConfig {
+        bind_port: Some(0),
+        chained_proxy: None,
+        upstream_dial_override: Some(Arc::new(move |host, port| {
+            (host == "api.openai.com" && port == 443).then_some(up_addr)
+        })),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let make_spec = |sid: &str, chain: Option<ChainedUpstreamProxy>| HttpSessionSpec {
+        session_id: sid.to_owned(),
+        bindings: vec![HttpBindingGrant {
+            env_key: "OPENAI_API_KEY".to_owned(),
+            binding: HttpBinding {
+                hosts: vec!["api.openai.com".to_owned()],
+                placements: vec![HttpPlacement::AuthorizationBearer {}],
+                path_policy: HttpPathPolicy::DenyList { denied: vec![] },
+                preset_id: Some("openai".to_owned()),
+                placeholder: HttpPlaceholderKind::SameClassRandom {
+                    charset: PlaceholderCharset::Alphanumeric,
+                    length: 32,
+                },
+                upstream_trust: HttpUpstreamTrust::CustomCa {
+                    ca_pem: fake_ca.ca_pem.clone(),
+                },
+                redact_response_fields: vec![],
+                is_admin_class: false,
+            },
+            real_secret: Zeroizing::new(b"real_shared_chain_secret_1234".to_vec()),
+            standin: None,
+        }],
+        lifetime: Duration::from_secs(3600),
+        proxy_token: None,
+        ca_material: None,
+        chained_proxy: chain,
+    };
+
+    let s_direct = server.add_session(make_spec("direct-1", None)).unwrap();
+    let s_bad_chain = server
+        .add_session(make_spec(
+            "chain-bad-1",
+            Some(ChainedUpstreamProxy {
+                host: "127.0.0.1".to_owned(),
+                port: corp_addr.port(),
+                proxy_authorization: Some(Zeroizing::new("Basic wrong".to_owned())),
+            }),
+        ))
+        .unwrap();
+    let s_good_chain = server
+        .add_session(make_spec(
+            "chain-good-1",
+            Some(ChainedUpstreamProxy {
+                host: "127.0.0.1".to_owned(),
+                port: corp_addr.port(),
+                proxy_authorization: Some(Zeroizing::new("Basic Y29ycDpwYXNz".to_owned())),
+            }),
+        ))
+        .unwrap();
+
+    // Direct session succeeds without touching the corporate proxy.
+    let (_, code_direct, _) = open_connect_tunnel(
+        server.listen_addr(),
+        s_direct.proxy_token.as_str(),
+        "api.openai.com:443",
+    )
+    .await;
+    assert_eq!(code_direct, 200);
+    assert_eq!(corp_hits.load(Ordering::SeqCst), 0);
+
+    // Good-chain session routes through corporate proxy with its own credentials.
+    let (_, code_good, _) = open_connect_tunnel(
+        server.listen_addr(),
+        s_good_chain.proxy_token.as_str(),
+        "api.openai.com:443",
+    )
+    .await;
+    assert_eq!(code_good, 200);
+    assert_eq!(corp_hits.load(Ordering::SeqCst), 1);
+
+    // Bad-chain session on the SAME port gets 407 and never inherits s_good_chain's credentials.
+    let (_, code_bad, head_bad) = open_connect_tunnel(
+        server.listen_addr(),
+        s_bad_chain.proxy_token.as_str(),
+        "api.openai.com:443",
+    )
+    .await;
+    assert_eq!(code_bad, 407);
+    assert!(head_bad.contains("Corp"));
+    assert_eq!(corp_hits.load(Ordering::SeqCst), 2);
+
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -1598,6 +1745,7 @@ async fn upstream_requiring_mtls_fails_safe_with_clear_error_code() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -1688,6 +1836,7 @@ async fn heavy_decoder_budget_exhaustion_fails_fast_with_502() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -1826,6 +1975,7 @@ async fn idle_timeout_never_cuts_off_in_flight_slow_requests() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -1915,6 +2065,7 @@ async fn max_connections_cap_holds_for_active_connect_tunnels() {
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -2009,6 +2160,7 @@ async fn websocket_upgrade_refuses_non_get_method_bypass_and_sanitizes_non_101_r
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -2060,6 +2212,7 @@ async fn websocket_upgrade_refuses_non_get_method_bypass_and_sanitizes_non_101_r
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -2248,6 +2401,7 @@ async fn redaction_required_host_fails_closed_on_jsonp_and_handles_concurrent_re
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 
@@ -2490,6 +2644,7 @@ async fn streaming_body_standin_past_256kib_returns_403_and_strips_range_and_for
         lifetime: Duration::from_secs(3600),
         proxy_token: None,
         ca_material: None,
+        chained_proxy: None,
     });
     assert!(short_err.is_err());
 
@@ -2519,6 +2674,7 @@ async fn streaming_body_standin_past_256kib_returns_403_and_strips_range_and_for
             lifetime: Duration::from_secs(3600),
             proxy_token: None,
             ca_material: None,
+            chained_proxy: None,
         })
         .unwrap();
 

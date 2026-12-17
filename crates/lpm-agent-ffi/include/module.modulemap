@@ -1,0 +1,4 @@
+module LPMAgentCore {
+    header "lpm_agent_core.h"
+    export *
+}

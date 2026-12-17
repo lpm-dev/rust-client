@@ -52,6 +52,24 @@ pub struct SessionLogEntry {
     pub outcome: SessionOutcome,
 }
 
+/// Incremental polling cursor into a [`SessionLog`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionLogCursor {
+    pub entry_seq: u64,
+    pub observed_hosts_count: usize,
+    pub passthrough_count: usize,
+}
+
+/// Incremental slice of session log events recorded strictly after a
+/// [`SessionLogCursor`].
+#[derive(Debug, Clone, Default)]
+pub struct SessionLogDelta {
+    pub entries: Vec<SessionLogEntry>,
+    pub observed_hosts: Vec<String>,
+    pub passthrough_failures: Vec<PassthroughFailureEvent>,
+    pub next_cursor: SessionLogCursor,
+}
+
 /// Snapshot of a session's log entries, observed CONNECT hostnames, per-binding
 /// usage counts, and first-failure passthrough events.
 #[derive(Debug, Clone, Default)]
@@ -69,8 +87,10 @@ pub struct SessionLog {
 
 #[derive(Debug, Default)]
 struct SessionLogInner {
-    entries: VecDeque<SessionLogEntry>,
+    next_entry_seq: u64,
+    entries: VecDeque<(u64, SessionLogEntry)>,
     observed_hosts: BTreeMap<String, u64>,
+    observed_hosts_order: Vec<String>,
     binding_usage: BTreeMap<String, u64>,
     passthrough_failures: Vec<PassthroughFailureEvent>,
 }
@@ -86,7 +106,8 @@ impl SessionLog {
         if let Some(count) = guard.observed_hosts.get_mut(&h) {
             *count = count.saturating_add(1);
         } else if guard.observed_hosts.len() < MAX_OBSERVED_HOSTS {
-            guard.observed_hosts.insert(h, 1);
+            guard.observed_hosts.insert(h.clone(), 1);
+            guard.observed_hosts_order.push(h);
         }
     }
 
@@ -127,19 +148,58 @@ impl SessionLog {
             outcome,
         };
         let mut guard = self.inner.lock();
+        guard.next_entry_seq = guard.next_entry_seq.saturating_add(1);
+        let seq = guard.next_entry_seq;
         if guard.entries.len() >= MAX_LOG_ENTRIES {
             guard.entries.pop_front();
         }
-        guard.entries.push_back(entry);
+        guard.entries.push_back((seq, entry));
     }
 
     pub fn snapshot(&self) -> SessionLogSnapshot {
         let guard = self.inner.lock();
         SessionLogSnapshot {
-            entries: guard.entries.iter().cloned().collect(),
+            entries: guard.entries.iter().map(|(_, e)| e.clone()).collect(),
             observed_hosts: guard.observed_hosts.clone(),
             binding_usage: guard.binding_usage.clone(),
             passthrough_failures: guard.passthrough_failures.clone(),
+        }
+    }
+
+    /// Returns only the log entries, observed hosts, and passthrough failures
+    /// recorded strictly after `cursor`, continuing cleanly past the 2,048-entry
+    /// ring-buffer wrap point.
+    pub fn snapshot_since(&self, cursor: SessionLogCursor) -> SessionLogDelta {
+        let guard = self.inner.lock();
+        let entries = if guard.next_entry_seq > cursor.entry_seq {
+            guard
+                .entries
+                .iter()
+                .filter(|(seq, _)| *seq > cursor.entry_seq)
+                .map(|(_, e)| e.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let observed_hosts = if guard.observed_hosts_order.len() > cursor.observed_hosts_count {
+            guard.observed_hosts_order[cursor.observed_hosts_count..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let passthrough_failures = if guard.passthrough_failures.len() > cursor.passthrough_count {
+            guard.passthrough_failures[cursor.passthrough_count..].to_vec()
+        } else {
+            Vec::new()
+        };
+        SessionLogDelta {
+            entries,
+            observed_hosts,
+            passthrough_failures,
+            next_cursor: SessionLogCursor {
+                entry_seq: guard.next_entry_seq,
+                observed_hosts_count: guard.observed_hosts_order.len(),
+                passthrough_count: guard.passthrough_failures.len(),
+            },
         }
     }
 }
@@ -178,4 +238,44 @@ fn sanitize_path_prefix(path: &str) -> String {
         end -= 1;
     }
     prefix[..end].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_log_cursor_continues_reporting_entries_past_ring_buffer_wrap() {
+        let log = SessionLog::new();
+        for i in 0..(MAX_LOG_ENTRIES + 5) {
+            log.record_request(
+                Some("API_KEY".to_owned()),
+                "api.example.com",
+                "GET",
+                &format!("/v1/r{i}"),
+                Some(200),
+                10,
+                1,
+                SessionOutcome::Substituted,
+            );
+        }
+        let d1 = log.snapshot_since(SessionLogCursor::default());
+        assert_eq!(d1.entries.len(), MAX_LOG_ENTRIES);
+        assert_eq!(d1.next_cursor.entry_seq, (MAX_LOG_ENTRIES + 5) as u64);
+
+        log.record_request(
+            Some("API_KEY".to_owned()),
+            "api.example.com",
+            "POST",
+            "/v1/after-wrap",
+            Some(201),
+            42,
+            2,
+            SessionOutcome::Substituted,
+        );
+        let d2 = log.snapshot_since(d1.next_cursor);
+        assert_eq!(d2.entries.len(), 1);
+        assert_eq!(d2.entries[0].path_prefix, "/v1/after-wrap");
+        assert_eq!(d2.next_cursor.entry_seq, (MAX_LOG_ENTRIES + 6) as u64);
+    }
 }

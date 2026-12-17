@@ -55,5 +55,8 @@ pub use scrub::{
     JsonRedactError, REDACTED_MARKER, REDACTED_STR, ResponseScrubber, StreamScrubber,
     redact_json_fields,
 };
-pub use session_log::{SessionLog, SessionLogEntry, SessionLogSnapshot, SessionOutcome};
+pub use session_log::{
+    SessionLog, SessionLogCursor, SessionLogDelta, SessionLogEntry, SessionLogSnapshot,
+    SessionOutcome,
+};
 pub use ws::{WsFrameAction, WsRelayStats, broker_ws_config, rewrite_client_ws_text_frame};

@@ -8,7 +8,16 @@
 //!   on local addresses and verifying loopback / local-VM-bridge plaintext eligibility.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(unix)]
+use std::sync::Arc;
 use std::time::Duration;
+
+/// Optional callback invoked when the sandboxed Relay needs a connected
+/// Unix-domain socket descriptor for a local PostgreSQL upstream (for example,
+/// obtained from the Agent via `xpc_fd_create`).
+#[cfg(unix)]
+pub type UnixUpstreamConnector =
+    Arc<dyn Fn(&str) -> std::io::Result<std::os::unix::net::UnixStream> + Send + Sync>;
 
 use lpm_broker_protocol::{PORT_BLOCK_END, PORT_BLOCK_START};
 use lpm_env_companion::brokered::PostgresqlBinding;
@@ -452,6 +461,35 @@ pub async fn dial_upstream(
     binding: &PostgresqlBinding,
     connect_timeout: Duration,
 ) -> Result<UpstreamTransport, ConnectError> {
+    #[cfg(unix)]
+    {
+        dial_upstream_with_connector(binding, connect_timeout, None).await
+    }
+    #[cfg(not(unix))]
+    {
+        dial_upstream_inner(binding, connect_timeout).await
+    }
+}
+
+/// Dials the upstream PostgreSQL endpoint, delegating Unix-domain socket
+/// connections to `unix_connector` when provided (used by sandboxed Relays that
+/// obtain connected descriptors from the Agent).
+#[cfg(unix)]
+pub async fn dial_upstream_with_connector(
+    binding: &PostgresqlBinding,
+    connect_timeout: Duration,
+    unix_connector: Option<&UnixUpstreamConnector>,
+) -> Result<UpstreamTransport, ConnectError> {
+    if let Some(socket_path) = &binding.unix_socket_path {
+        return dial_unix_with_connector(socket_path, connect_timeout, unix_connector).await;
+    }
+    dial_upstream_inner(binding, connect_timeout).await
+}
+
+async fn dial_upstream_inner(
+    binding: &PostgresqlBinding,
+    connect_timeout: Duration,
+) -> Result<UpstreamTransport, ConnectError> {
     if let Some(socket_path) = &binding.unix_socket_path {
         return dial_unix(socket_path, connect_timeout).await;
     }
@@ -529,6 +567,34 @@ pub async fn dial_cancel_target(
     target: &CancelTarget,
     connect_timeout: Duration,
 ) -> Result<UpstreamTransport, ConnectError> {
+    #[cfg(unix)]
+    {
+        dial_cancel_target_with_connector(binding, target, connect_timeout, None).await
+    }
+    #[cfg(not(unix))]
+    {
+        dial_cancel_target_inner(binding, target, connect_timeout).await
+    }
+}
+
+#[cfg(unix)]
+pub async fn dial_cancel_target_with_connector(
+    binding: &PostgresqlBinding,
+    target: &CancelTarget,
+    connect_timeout: Duration,
+    unix_connector: Option<&UnixUpstreamConnector>,
+) -> Result<UpstreamTransport, ConnectError> {
+    if let CancelTarget::Unix(path) = target {
+        return dial_unix_with_connector(path, connect_timeout, unix_connector).await;
+    }
+    dial_cancel_target_inner(binding, target, connect_timeout).await
+}
+
+async fn dial_cancel_target_inner(
+    binding: &PostgresqlBinding,
+    target: &CancelTarget,
+    connect_timeout: Duration,
+) -> Result<UpstreamTransport, ConnectError> {
     let deadline = Instant::now() + connect_timeout;
     match target {
         CancelTarget::Tcp(addr) => {
@@ -555,6 +621,56 @@ pub async fn dial_cancel_target(
         #[cfg(unix)]
         CancelTarget::Unix(path) => dial_unix(path, connect_timeout).await,
     }
+}
+
+#[cfg(unix)]
+async fn dial_unix_with_connector(
+    path: &str,
+    connect_timeout: Duration,
+    unix_connector: Option<&UnixUpstreamConnector>,
+) -> Result<UpstreamTransport, ConnectError> {
+    if let Some(connector) = unix_connector {
+        let connector = Arc::clone(connector);
+        let owned_path = path.to_owned();
+        let std_stream = timeout(
+            connect_timeout,
+            tokio::task::spawn_blocking(move || connector(&owned_path)),
+        )
+        .await
+        .map_err(|_| ConnectError::DialFailed {
+            host: path.to_owned(),
+            port: 0,
+            detail: "unix socket delegate connect timed out".to_owned(),
+        })?
+        .map_err(|e| ConnectError::DialFailed {
+            host: path.to_owned(),
+            port: 0,
+            detail: e.to_string(),
+        })?
+        .map_err(|e| ConnectError::DialFailed {
+            host: path.to_owned(),
+            port: 0,
+            detail: e.to_string(),
+        })?;
+        std_stream
+            .set_nonblocking(true)
+            .map_err(|e| ConnectError::DialFailed {
+                host: path.to_owned(),
+                port: 0,
+                detail: e.to_string(),
+            })?;
+        let stream =
+            tokio::net::UnixStream::from_std(std_stream).map_err(|e| ConnectError::DialFailed {
+                host: path.to_owned(),
+                port: 0,
+                detail: e.to_string(),
+            })?;
+        return Ok(UpstreamTransport::Unix {
+            stream,
+            path: path.to_owned(),
+        });
+    }
+    dial_unix(path, connect_timeout).await
 }
 
 #[cfg(unix)]

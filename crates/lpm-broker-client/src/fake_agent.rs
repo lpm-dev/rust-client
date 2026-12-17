@@ -337,6 +337,70 @@ fn handle_connection(
                     break;
                 }
             }
+            BrokerWireRequest::OpenSession(_)
+            | BrokerWireRequest::RenewSession(_)
+            | BrokerWireRequest::CloseSession(_)
+            | BrokerWireRequest::SessionStatus(_)
+            | BrokerWireRequest::CancelSessionQueries(_)
+            | BrokerWireRequest::SessionLog(_) => {
+                let err = BrokerError::new(
+                    BrokerErrorCode::HelperIncompatible,
+                    "fake agent does not advertise level3_sessions",
+                );
+                let reply = match req {
+                    BrokerWireRequest::OpenSession(_) => BrokerWireResponse::OpenSession(Box::new(
+                        lpm_broker_protocol::OpenSessionResponse {
+                            ok: false,
+                            session: None,
+                            error: Some(err),
+                        },
+                    )),
+                    BrokerWireRequest::RenewSession(_) => BrokerWireResponse::RenewSession(
+                        lpm_broker_protocol::RenewSessionResponse {
+                            ok: false,
+                            expires_at_ms: None,
+                            error: Some(err),
+                        },
+                    ),
+                    BrokerWireRequest::CloseSession(_) => BrokerWireResponse::CloseSession(
+                        lpm_broker_protocol::CloseSessionResponse {
+                            ok: false,
+                            existed: false,
+                            error: Some(err),
+                        },
+                    ),
+                    BrokerWireRequest::SessionStatus(_) => BrokerWireResponse::SessionStatus(
+                        lpm_broker_protocol::SessionStatusResponse {
+                            ok: false,
+                            active: false,
+                            ended_reason: None,
+                            expires_at_ms: None,
+                            relay_throttled: false,
+                            error: Some(err),
+                        },
+                    ),
+                    BrokerWireRequest::CancelSessionQueries(_) => {
+                        BrokerWireResponse::CancelSessionQueries(
+                            lpm_broker_protocol::CancelSessionQueriesResponse {
+                                ok: false,
+                                cancelled_connections: 0,
+                                error: Some(err),
+                            },
+                        )
+                    }
+                    BrokerWireRequest::SessionLog(_) => {
+                        BrokerWireResponse::SessionLog(lpm_broker_protocol::SessionLogResponse {
+                            ok: false,
+                            entries: Vec::new(),
+                            error: Some(err),
+                        })
+                    }
+                    _ => unreachable!(),
+                };
+                if encode_frame(&mut stream, &reply).is_err() {
+                    break;
+                }
+            }
         }
     }
 }

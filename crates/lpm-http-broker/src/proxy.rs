@@ -58,7 +58,9 @@ use crate::matching::{
 };
 use crate::placeholder::{InjectedForms, PlaceholderError, generate_placeholder};
 use crate::scrub::{JsonRedactError, ResponseScrubber, StreamScrubber, redact_json_fields};
-use crate::session_log::{SessionLog, SessionLogSnapshot, SessionOutcome};
+use crate::session_log::{
+    SessionLog, SessionLogCursor, SessionLogDelta, SessionLogSnapshot, SessionOutcome,
+};
 use crate::ws::{broker_ws_config, relay_websocket};
 
 const MAX_CONNECT_HEADER_BYTES: usize = 16 * 1024;
@@ -182,6 +184,10 @@ pub struct HttpSessionSpec {
     pub proxy_token: Option<Zeroizing<String>>,
     /// Optional existing session CA material (for Relay restart continuity).
     pub ca_material: Option<SessionCaMaterial>,
+    /// Optional per-session chained corporate HTTPS proxy (overrides any server
+    /// default so sessions with different `HTTPS_PROXY` settings share one
+    /// loopback listener without leaking proxy credentials across sessions).
+    pub chained_proxy: Option<ChainedUpstreamProxy>,
 }
 
 /// Handle returned when a session is registered on `HttpBrokerServer`.
@@ -198,6 +204,7 @@ pub struct HttpSessionInfo {
 
 struct ActiveSession {
     proxy_token: Zeroizing<String>,
+    chained_proxy: Option<ChainedUpstreamProxy>,
     ca: Arc<SessionCa>,
     bindings: Arc<Vec<ActiveHttpBinding>>,
     standin_scanner: Arc<StandinScanner>,
@@ -447,7 +454,48 @@ impl HttpBrokerServer {
     /// Starts the shared loopback listener in the broker port block (`23552..=23615`)
     /// or on `config.bind_port`, with no address-reuse options.
     pub async fn start(config: HttpBrokerConfig) -> Result<Self, HttpBrokerError> {
-        let (listener, listen_addr) = bind_loopback_listener(config.bind_port)?;
+        Self::start_with_listener(config, None).await
+    }
+
+    /// Starts the shared loopback listener using an optional pre-bound loopback
+    /// socket passed from the Agent (for example via `xpc_fd_create`).
+    pub async fn start_with_listener(
+        config: HttpBrokerConfig,
+        prebound_listener: Option<std::net::TcpListener>,
+    ) -> Result<Self, HttpBrokerError> {
+        let (listener, listen_addr) = match prebound_listener {
+            Some(std_listener) => {
+                let addr = std_listener
+                    .local_addr()
+                    .map_err(|e| HttpBrokerError::BindFailed(e.to_string()))?;
+                if !addr.ip().is_loopback() {
+                    return Err(HttpBrokerError::BindFailed(format!(
+                        "prebound HTTP listener {addr} is not loopback"
+                    )));
+                }
+                if !(BROKER_PORT_BLOCK_START..=BROKER_PORT_BLOCK_END).contains(&addr.port()) {
+                    return Err(HttpBrokerError::BindFailed(format!(
+                        "prebound HTTP listener port {} outside broker port block",
+                        addr.port()
+                    )));
+                }
+                if let Some(expected) = config.bind_port
+                    && addr.port() != expected
+                {
+                    return Err(HttpBrokerError::BindFailed(format!(
+                        "prebound HTTP listener port {} does not match granted port {expected}",
+                        addr.port()
+                    )));
+                }
+                std_listener
+                    .set_nonblocking(true)
+                    .map_err(|e| HttpBrokerError::BindFailed(e.to_string()))?;
+                let tokio_listener = TcpListener::from_std(std_listener)
+                    .map_err(|e| HttpBrokerError::BindFailed(e.to_string()))?;
+                (tokio_listener, addr)
+            }
+            None => bind_loopback_listener(config.bind_port)?,
+        };
         if let Some(chain) = &config.chained_proxy {
             validate_chained_proxy_target(&chain.host, chain.port, listen_addr)
                 .map_err(|msg| HttpBrokerError::InvalidChainedProxy(msg.to_owned()))?;
@@ -512,6 +560,23 @@ impl HttpBrokerServer {
         sessions.get(session_id).map(|s| s.log.snapshot())
     }
 
+    /// Returns only the structured log entries, observed hosts, and passthrough
+    /// events recorded strictly after `cursor` without cloning older history.
+    pub fn session_log_since(
+        &self,
+        session_id: &str,
+        cursor: SessionLogCursor,
+    ) -> Option<SessionLogDelta> {
+        let sessions = self.shared.sessions.read();
+        sessions
+            .get(session_id)
+            .map(|s| s.log.snapshot_since(cursor))
+    }
+
+    pub fn active_session_ids(&self) -> Vec<String> {
+        self.shared.sessions.read().keys().cloned().collect()
+    }
+
     /// Immediately revokes a session, terminating all active tunnels, HTTP/1.1
     /// & HTTP/2 connections, SSE streams, and WebSockets within `<= 100 ms`.
     pub async fn revoke_session(&self, session_id: &str) -> Option<SessionLogSnapshot> {
@@ -520,21 +585,53 @@ impl HttpBrokerServer {
         Some(session.log.snapshot())
     }
 
-    /// Shuts down the shared listener and revokes all active sessions.
+    /// Immediately revokes a session and returns only the events recorded
+    /// strictly after `cursor`.
+    pub async fn revoke_session_since(
+        &self,
+        session_id: &str,
+        cursor: SessionLogCursor,
+    ) -> Option<SessionLogDelta> {
+        let session = self.shared.sessions.write().remove(session_id)?;
+        session.revoke_and_drain().await;
+        Some(session.log.snapshot_since(cursor))
+    }
+
+    /// Shuts down the shared listener and revokes all active sessions concurrently.
     pub async fn shutdown(&self) {
         let _ = self.shared.shutdown_tx.send(true);
+        // Drain and signal currently active sessions synchronously BEFORE
+        // awaiting the accept task so live tunnels observe revocation
+        // immediately even if an outer timeout drops `shutdown()`.
+        let mut all: Vec<Arc<ActiveSession>> = {
+            let mut guard = self.shared.sessions.write();
+            guard.drain().map(|(_, s)| s).collect()
+        };
+        for s in &all {
+            s.revoked.store(true, Ordering::Release);
+            let _ = s.revoke_tx.send(true);
+        }
         let handle = self.accept_task.lock().take();
         if let Some(handle) = handle {
             handle.abort();
             let _ = handle.await;
         }
-        let all: Vec<Arc<ActiveSession>> = {
+        let stragglers: Vec<Arc<ActiveSession>> = {
             let mut guard = self.shared.sessions.write();
             guard.drain().map(|(_, s)| s).collect()
         };
-        for s in all {
-            s.revoke_and_drain().await;
+        for s in &stragglers {
+            s.revoked.store(true, Ordering::Release);
+            let _ = s.revoke_tx.send(true);
         }
+        all.extend(stragglers);
+        let mut join = tokio::task::JoinSet::new();
+        for s in all {
+            join.spawn(async move {
+                s.revoke_and_drain().await;
+            });
+        }
+        while join.join_next().await.is_some() {}
     }
 }
 
@@ -782,8 +879,14 @@ fn add_session_impl(
     let root_cert_pem = ca.root_cert_pem().to_owned();
     let ca_material = ca.material().clone();
 
+    if let Some(chain) = &spec.chained_proxy {
+        validate_chained_proxy_target(&chain.host, chain.port, shared.listen_addr)
+            .map_err(|msg| HttpBrokerError::InvalidChainedProxy(msg.to_owned()))?;
+    }
+
     let session = Arc::new(ActiveSession {
         proxy_token: proxy_token.clone(),
+        chained_proxy: spec.chained_proxy,
         ca,
         bindings: Arc::new(active_bindings),
         standin_scanner,
@@ -1034,26 +1137,36 @@ async fn handle_authenticated_connect(
     let is_bound = session.is_bound_host(&target_host);
     let revoke_rx = session.revoke_tx.subscribe();
 
+    let effective_chain = session
+        .chained_proxy
+        .as_ref()
+        .or(shared.config.chained_proxy.as_ref());
+
     if !is_bound {
         let _keep_conn_permit = conn_permit;
-        let upstream =
-            match dial_upstream_tcp(&target_host, target_port, &shared, Some(&mut client_stream))
-                .await
-            {
-                Ok(s) => s,
-                Err(DialFailure::ChainedStatusRelayed) => return,
-                Err(DialFailure::Error(status, msg)) => {
-                    let _ = write_raw_status(
-                        &mut client_stream,
-                        status.as_u16(),
-                        status.canonical_reason().unwrap_or("Error"),
-                        &[],
-                        &msg,
-                    )
-                    .await;
-                    return;
-                }
-            };
+        let upstream = match dial_upstream_tcp(
+            &target_host,
+            target_port,
+            &shared,
+            effective_chain,
+            Some(&mut client_stream),
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(DialFailure::ChainedStatusRelayed) => return,
+            Err(DialFailure::Error(status, msg)) => {
+                let _ = write_raw_status(
+                    &mut client_stream,
+                    status.as_u16(),
+                    status.canonical_reason().unwrap_or("Error"),
+                    &[],
+                    &msg,
+                )
+                .await;
+                return;
+            }
+        };
         if write_connect_ok(&mut client_stream).await.is_err() {
             return;
         }
@@ -1080,8 +1193,15 @@ async fn handle_authenticated_connect(
 
     // Dial any chained corporate proxy before answering 200 so upstream proxy
     // errors (e.g. 407/403/502) are relayed verbatim.
-    let pre_dialed_chain: Option<TcpStream> = if shared.config.chained_proxy.is_some() {
-        match dial_upstream_tcp(&target_host, target_port, &shared, Some(&mut client_stream)).await
+    let pre_dialed_chain: Option<TcpStream> = if effective_chain.is_some() {
+        match dial_upstream_tcp(
+            &target_host,
+            target_port,
+            &shared,
+            effective_chain,
+            Some(&mut client_stream),
+        )
+        .await
         {
             Ok(s) => Some(s),
             Err(DialFailure::ChainedStatusRelayed) => return,
@@ -1138,10 +1258,14 @@ async fn handle_authenticated_connect(
         let _keep_conn_permit = conn_permit;
         let upstream = match pre_dialed_chain {
             Some(s) => s,
-            None => match dial_upstream_tcp(&target_host, target_port, &shared, None).await {
-                Ok(s) => s,
-                Err(_) => return,
-            },
+            None => {
+                match dial_upstream_tcp(&target_host, target_port, &shared, effective_chain, None)
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(_) => return,
+                }
+            }
         };
         let started = Instant::now();
         let bytes = tunnel_bidirectional_idle(
@@ -3823,12 +3947,23 @@ async fn dial_upstream_tls(
             s
         } else {
             drop(pre);
-            dial_upstream_tcp(&ctx.connect_host, ctx.connect_port, &ctx.shared, None)
-                .await
-                .map_err(|e| match e {
-                    DialFailure::ChainedStatusRelayed => "chained proxy refused CONNECT".to_owned(),
-                    DialFailure::Error(_, m) => m,
-                })?
+            let effective_chain = ctx.session.chained_proxy.as_ref().or(ctx
+                .shared
+                .config
+                .chained_proxy
+                .as_ref());
+            dial_upstream_tcp(
+                &ctx.connect_host,
+                ctx.connect_port,
+                &ctx.shared,
+                effective_chain,
+                None,
+            )
+            .await
+            .map_err(|e| match e {
+                DialFailure::ChainedStatusRelayed => "chained proxy refused CONNECT".to_owned(),
+                DialFailure::Error(_, m) => m,
+            })?
         }
     };
     let tls_cfg = ctx
@@ -4088,9 +4223,10 @@ async fn dial_upstream_tcp(
     host: &str,
     port: u16,
     shared: &ServerShared,
+    chained_proxy: Option<&ChainedUpstreamProxy>,
     relay_status_to_client: Option<&mut TcpStream>,
 ) -> Result<TcpStream, DialFailure> {
-    if let Some(chain) = &shared.config.chained_proxy {
+    if let Some(chain) = chained_proxy {
         // Resolve chained proxy hostname and validate every resolved address
         // against LPM's own listener and broker port block before dialing.
         let clean_chain_host = chain
