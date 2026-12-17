@@ -9,10 +9,15 @@ description = "Script execution engine for LPM — PATH injection, pre/post hook
 
 [dependencies]
 tempfile = "3"
+lpm-broker-client = { workspace = true }
+lpm-broker-protocol = { workspace = true }
 lpm-cert = { workspace = true }
 lpm-common = { workspace = true }
 lpm-env = { workspace = true }
 lpm-env-source.workspace = true
+lpm-http = { workspace = true }
+url = "2"
+webpki-root-certs = { workspace = true }
 cap-std = "4.0.2"
 lpm-workspace = { path = "../lpm-workspace" }
 lpm-runtime = { path = "../lpm-runtime" }
@@ -42,6 +47,11 @@ oxc_ast = "=0.161.0"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 signal-hook = "0.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+security-framework = { version = "3", features = ["OSX_10_15"] }
+security-framework-sys = { version = "2", features = ["OSX_10_15"] }
 
 [target.'cfg(windows)'.dependencies]
 dirs = { workspace = true }

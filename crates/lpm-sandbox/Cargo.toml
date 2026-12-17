@@ -35,6 +35,9 @@ seccompiler = "0.5"
 # on `cfg(unix)` so the Linux landlock build, the macOS Seatbelt
 # build, and any future Unix-family backend all share the same
 # AS-safe primitives without needing a per-OS dep block.
+[target.'cfg(target_os = "macos")'.dependencies]
+lpm-broker-protocol = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

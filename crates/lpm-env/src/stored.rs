@@ -142,6 +142,7 @@ const PROCESS_ENV_VARS: &[&str] = &[
     "TERM",
     "COMSPEC",
     "LPM_PERSONAL_OVERRIDES_MARKER",
+    "LPM_SESSION_PROXY",
 ];
 
 /// Runtime hooks LPM also removes from the environment a process inherits,

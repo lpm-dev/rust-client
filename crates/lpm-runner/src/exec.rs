@@ -266,11 +266,51 @@ pub fn execute_exec_plan_with_config_and_signals(
         .pattern_set
         .map(lpm_common::secret_mask::activate_for_session);
     let mut env_vars = layers.take_child_env()?;
-    dotenv::announce_personal_overrides(&env_vars, &resolved.canonical);
     let validator = config
         .filter(|_| !plan.no_env_check)
         .and_then(|config| config.env_schema.as_ref())
         .map(lpm_env::EnvValidator::new);
+    dotenv::prevalidate_non_brokered_env(
+        &env_vars,
+        validator.as_ref(),
+        lpm_env::EvalContext {
+            environment: &resolved.canonical,
+            ..Default::default()
+        },
+        &plan.command.path,
+        !plan.no_env_check,
+    )?;
+    let exec_bin = plan
+        .command
+        .program
+        .file_name()
+        .and_then(|n| n.to_str())
+        .or_else(|| plan.command.program.to_str())
+        .unwrap_or("exec");
+    let exec_label = format!("lpm exec {exec_bin}");
+    let banner_hint = if plan.command.args.is_empty() {
+        exec_bin.to_owned()
+    } else {
+        format!("{exec_bin} {}", plan.command.args.join(" "))
+    };
+    let local_domains = config
+        .map(crate::local_domains::configured_hostnames)
+        .unwrap_or_default();
+    let _broker_guard = crate::broker_session::BrokerRuntimeGuard::open_for_layers(
+        project_dir,
+        &resolved.canonical,
+        layers.values_environment(),
+        config.and_then(|c| c.vault.as_deref()),
+        layers.brokered(),
+        layers.broker_binding_ids(),
+        Some(&exec_label),
+        Some(&banner_hint),
+        &local_domains,
+        &plan.command.env_overrides,
+        env_vars.vars(),
+        crate::broker_session::BrokerPolicy::Open,
+    )?;
+    dotenv::announce_personal_overrides(&env_vars, &resolved.canonical);
     dotenv::validate_child_env_with_trusted(
         &mut env_vars,
         validator.as_ref(),
@@ -280,7 +320,7 @@ pub fn execute_exec_plan_with_config_and_signals(
         },
         &plan.command.path,
         !plan.no_env_check,
-        &plan.command.env_overrides,
+        _broker_guard.trusted_env(),
     )?;
     let env_vars = env_vars.into_vars();
 

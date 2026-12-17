@@ -790,12 +790,63 @@ fn artifact_download_client_builder_with(
         .read_timeout(read_stall_timeout)
 }
 
+/// Environment variable set by an active LPM HTTPS credential broker session
+/// so nested `lpm` invocations bypass the child session proxy for LPM's own
+/// registry/artifact traffic and route through the original upstream proxy
+/// (or directly when set to [`LPM_SESSION_PROXY_DIRECT`]).
+pub const LPM_SESSION_PROXY_ENV: &str = "LPM_SESSION_PROXY";
+
+/// Sentinel value for [`LPM_SESSION_PROXY_ENV`] indicating the parent process
+/// had no upstream HTTPS proxy before LPM injected its session proxy.
+pub const LPM_SESSION_PROXY_DIRECT: &str = "direct";
+
+enum SessionProxyOverride {
+    InheritEnv,
+    Direct,
+    Upstream(Box<reqwest::Proxy>),
+}
+
+fn resolve_nested_session_proxy_override(override_value: Option<&str>) -> SessionProxyOverride {
+    let Some(raw) = override_value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SessionProxyOverride::InheritEnv;
+    };
+    if raw == LPM_SESSION_PROXY_DIRECT {
+        return SessionProxyOverride::Direct;
+    }
+    match reqwest::Proxy::https(raw) {
+        Ok(proxy) => {
+            SessionProxyOverride::Upstream(Box::new(proxy.no_proxy(reqwest::NoProxy::from_env())))
+        }
+        Err(_) => SessionProxyOverride::Direct,
+    }
+}
+
+fn apply_nested_session_proxy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    apply_nested_session_proxy_value(
+        builder,
+        std::env::var(LPM_SESSION_PROXY_ENV).ok().as_deref(),
+    )
+}
+
+fn apply_nested_session_proxy_value(
+    builder: reqwest::ClientBuilder,
+    override_value: Option<&str>,
+) -> reqwest::ClientBuilder {
+    match resolve_nested_session_proxy_override(override_value) {
+        SessionProxyOverride::InheritEnv => builder,
+        SessionProxyOverride::Direct => builder.no_proxy(),
+        SessionProxyOverride::Upstream(proxy) => builder.no_proxy().proxy(*proxy),
+    }
+}
+
 /// Build an asynchronous reqwest client with a caller-selected redirect limit,
 /// trusting the [bundled root certificates](bundled_root_certificates).
 pub fn client_builder_with_redirect_limit(limit: usize) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .redirect(redirect_policy(limit))
-        .tls_certs_only(bundled_root_certificates())
+    apply_nested_session_proxy(
+        reqwest::Client::builder()
+            .redirect(redirect_policy(limit))
+            .tls_certs_only(bundled_root_certificates()),
+    )
 }
 
 /// Validate DER-encoded root certificates against `rustls::RootCertStore` so
@@ -820,18 +871,26 @@ pub fn validate_der_root_certificates<'a>(
 pub fn client_builder_trusting_only(
     roots: impl IntoIterator<Item = reqwest::Certificate>,
 ) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .redirect(redirect_policy(DEFAULT_REDIRECT_LIMIT))
-        .tls_certs_only(roots)
+    apply_nested_session_proxy(
+        reqwest::Client::builder()
+            .redirect(redirect_policy(DEFAULT_REDIRECT_LIMIT))
+            .tls_certs_only(roots),
+    )
 }
 
 /// Build a blocking reqwest client with the workspace redirect policy,
 /// trusting the [bundled root certificates](bundled_root_certificates).
 #[cfg(feature = "blocking")]
 pub fn blocking_client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder()
+    let builder = reqwest::blocking::Client::builder()
         .redirect(redirect_policy(DEFAULT_REDIRECT_LIMIT))
-        .tls_certs_only(bundled_root_certificates())
+        .tls_certs_only(bundled_root_certificates());
+    let override_val = std::env::var(LPM_SESSION_PROXY_ENV).ok();
+    match resolve_nested_session_proxy_override(override_val.as_deref()) {
+        SessionProxyOverride::InheritEnv => builder,
+        SessionProxyOverride::Direct => builder.no_proxy(),
+        SessionProxyOverride::Upstream(proxy) => builder.no_proxy().proxy(*proxy),
+    }
 }
 
 /// Read a response body while enforcing declared-length and streamed-byte caps.

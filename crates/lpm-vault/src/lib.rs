@@ -238,7 +238,7 @@ pub fn plant_debug_companion_state(
     })
 }
 
-pub use broker::{EnvBrokerRefusal, parse_env_broker_error};
+pub use broker::{EnvBrokerRefusal, home_scope_for_current_process, parse_env_broker_error};
 pub use lpm_env_companion::brokered::{
     BindingKind, BindingPolicy, BindingRecord, BindingState, BrokerAccount, BrokeredKeyNameError,
     BrokeredKind, HttpBinding, HttpPathPolicy, HttpPathRule, HttpPlaceholderKind, HttpPlacement,
@@ -891,7 +891,7 @@ fn with_link_transaction<T>(
 
 /// The vault ID `project_dir`'s lpm.json names, when this machine lets the
 /// folder use that vault. See [`links`].
-fn linked_vault_id(project_dir: &Path) -> Result<Option<String>, String> {
+pub fn linked_vault_id(project_dir: &Path) -> Result<Option<String>, String> {
     vault_id::read_vault_id(project_dir)
         .map(|vault_id| link_checked(project_dir, vault_id))
         .transpose()

@@ -1027,14 +1027,30 @@ pub fn run_script_with_envs_config_and_package(
     }
     mark_script_child_env(&mut env_vars);
     env_vars.apply_npm_context(&context, script_name, &script_cmd);
+    dotenv::prevalidate_non_brokered_env(
+        &env_vars,
+        validator.as_ref(),
+        eval_context,
+        &path,
+        validate_schema,
+    )?;
+    let run_label = format!("lpm run {script_name}");
+    let broker_guard = loaded.open_broker_session(
+        project_dir,
+        config,
+        Some(&run_label),
+        Some(&script_cmd),
+        env_vars.vars(),
+    )?;
     let pre_command = hooks::find_pre_hook(&scripts, script_name);
     if pre_command.is_some() {
-        dotenv::validate_child_env(
+        dotenv::validate_child_env_with_trusted(
             &mut env_vars,
             validator.as_ref(),
             eval_context,
             &path,
             validate_schema,
+            broker_guard.trusted_env(),
         )?;
     }
 
@@ -1042,12 +1058,13 @@ pub fn run_script_with_envs_config_and_package(
     if let Some(pre_cmd) = pre_command {
         let pre_name = hooks::pre_hook_name(script_name);
         env_vars.apply_npm_context(&context, &pre_name, pre_cmd);
-        dotenv::validate_child_env(
+        dotenv::validate_child_env_with_trusted(
             &mut env_vars,
             validator.as_ref(),
             eval_context,
             &path,
             validate_schema,
+            broker_guard.trusted_env(),
         )?;
         tracing::debug!("running pre-hook: {pre_name}");
 
@@ -1070,12 +1087,13 @@ pub fn run_script_with_envs_config_and_package(
     }
 
     env_vars.apply_npm_context(&context, script_name, &script_cmd);
-    dotenv::validate_child_env(
+    dotenv::validate_child_env_with_trusted(
         &mut env_vars,
         validator.as_ref(),
         eval_context,
         &path,
         validate_schema,
+        broker_guard.trusted_env(),
     )?;
     let full_cmd =
         assemble_shell_command(&script_cmd, extra_args, project_dir, &path, env_vars.vars())?;
@@ -1097,12 +1115,13 @@ pub fn run_script_with_envs_config_and_package(
     if let Some(post_cmd) = hooks::find_post_hook(&scripts, script_name) {
         let post_name = hooks::post_hook_name(script_name);
         env_vars.apply_npm_context(&context, &post_name, post_cmd);
-        dotenv::validate_child_env(
+        dotenv::validate_child_env_with_trusted(
             &mut env_vars,
             validator.as_ref(),
             eval_context,
             &path,
             validate_schema,
+            broker_guard.trusted_env(),
         )?;
         tracing::debug!("running post-hook: {post_name}");
 
@@ -1225,14 +1244,29 @@ pub fn run_dev_script_with_envs_and_config(
     }
     mark_script_child_env(&mut env_vars);
     env_vars.apply_npm_context(&context, "dev", &script_cmd);
+    dotenv::prevalidate_non_brokered_env(
+        &env_vars,
+        validator.as_ref(),
+        eval_context,
+        &path,
+        validate_schema,
+    )?;
+    let broker_guard = loaded.open_broker_session(
+        project_dir,
+        config,
+        Some("lpm dev"),
+        Some(&script_cmd),
+        env_vars.vars(),
+    )?;
     let pre_command = hooks::find_pre_hook(&scripts, "dev");
     if pre_command.is_some() {
-        dotenv::validate_child_env(
+        dotenv::validate_child_env_with_trusted(
             &mut env_vars,
             validator.as_ref(),
             eval_context,
             &path,
             validate_schema,
+            broker_guard.trusted_env(),
         )?;
     }
 
@@ -1241,12 +1275,13 @@ pub fn run_dev_script_with_envs_and_config(
     let stopped = || endpoint_options.stop_requested.load(Ordering::Acquire);
     if let Some(pre_cmd) = pre_command {
         env_vars.apply_npm_context(&context, "predev", pre_cmd);
-        dotenv::validate_child_env(
+        dotenv::validate_child_env_with_trusted(
             &mut env_vars,
             validator.as_ref(),
             eval_context,
             &path,
             validate_schema,
+            broker_guard.trusted_env(),
         )?;
         if stopped() {
             return Ok(());
@@ -1275,12 +1310,13 @@ pub fn run_dev_script_with_envs_and_config(
     }
 
     env_vars.apply_npm_context(&context, "dev", &script_cmd);
-    dotenv::validate_child_env(
+    dotenv::validate_child_env_with_trusted(
         &mut env_vars,
         validator.as_ref(),
         eval_context,
         &path,
         validate_schema,
+        broker_guard.trusted_env(),
     )?;
     let full_cmd =
         assemble_shell_command(&script_cmd, extra_args, project_dir, &path, env_vars.vars())?;
@@ -1313,12 +1349,13 @@ pub fn run_dev_script_with_envs_and_config(
 
     if let Some(post_cmd) = hooks::find_post_hook(&scripts, "dev") {
         env_vars.apply_npm_context(&context, "postdev", post_cmd);
-        dotenv::validate_child_env(
+        dotenv::validate_child_env_with_trusted(
             &mut env_vars,
             validator.as_ref(),
             eval_context,
             &path,
             validate_schema,
+            broker_guard.trusted_env(),
         )?;
         let status = shell::spawn_shell_cancellable(
             &ShellCommand {
@@ -1561,15 +1598,32 @@ fn run_script_with_output_at_path_and_config(
         loaded.env_name.as_deref().unwrap_or("default"),
     );
     mark_script_child_env(&mut environment);
+    environment.apply_npm_context(&context, script_name, &command);
+    dotenv::prevalidate_non_brokered_env(
+        &environment,
+        validator.as_ref(),
+        eval_context,
+        path,
+        validate_schema,
+    )?;
+    let run_label = format!("lpm run {script_name}");
+    let broker_guard = loaded.open_broker_session(
+        project_dir,
+        config,
+        Some(&run_label),
+        Some(&command),
+        environment.vars(),
+    )?;
     let pre_command = hooks::find_pre_hook(&scripts, script_name);
     if pre_command.is_some() {
         environment.apply_npm_context(&context, script_name, &command);
-        dotenv::validate_child_env(
+        dotenv::validate_child_env_with_trusted(
             &mut environment,
             validator.as_ref(),
             eval_context,
             path,
             validate_schema,
+            broker_guard.trusted_env(),
         )?;
     }
     let pre_name = hooks::pre_hook_name(script_name);
@@ -1591,12 +1645,13 @@ fn run_script_with_output_at_path_and_config(
             continue;
         };
         environment.apply_npm_context(&context, phase, declared_command);
-        dotenv::validate_child_env(
+        dotenv::validate_child_env_with_trusted(
             &mut environment,
             validator.as_ref(),
             eval_context,
             path,
             validate_schema,
+            broker_guard.trusted_env(),
         )?;
         let full_command;
         let command = if phase == script_name {
@@ -1770,12 +1825,32 @@ fn run_command_buffered_named_with_config(
         );
     }
     mark_script_child_env(&mut env_vars);
-    dotenv::validate_child_env(
+    dotenv::prevalidate_non_brokered_env(
+        &env_vars,
+        validator.as_ref(),
+        eval_context,
+        &path,
+        validate_schema,
+    )?;
+    let task_label = if task_name.is_empty() {
+        "lpm task".to_owned()
+    } else {
+        format!("lpm task {task_name}")
+    };
+    let broker_guard = loaded.open_broker_session(
+        project_dir,
+        config,
+        Some(&task_label),
+        Some(command),
+        env_vars.vars(),
+    )?;
+    dotenv::validate_child_env_with_trusted(
         &mut env_vars,
         validator.as_ref(),
         eval_context,
         &path,
         validate_schema,
+        broker_guard.trusted_env(),
     )?;
 
     let full_cmd =
@@ -1944,12 +2019,32 @@ fn run_command_prefixed_named_with_config(
         );
     }
     mark_script_child_env(&mut env_vars);
-    dotenv::validate_child_env(
+    dotenv::prevalidate_non_brokered_env(
+        &env_vars,
+        validator.as_ref(),
+        eval_context,
+        &path,
+        validate_schema,
+    )?;
+    let task_label = if task_name.is_empty() {
+        "lpm task".to_owned()
+    } else {
+        format!("lpm task {task_name}")
+    };
+    let broker_guard = loaded.open_broker_session(
+        project_dir,
+        config,
+        Some(&task_label),
+        Some(command),
+        env_vars.vars(),
+    )?;
+    dotenv::validate_child_env_with_trusted(
         &mut env_vars,
         validator.as_ref(),
         eval_context,
         &path,
         validate_schema,
+        broker_guard.trusted_env(),
     )?;
 
     let full_cmd =
@@ -2113,12 +2208,32 @@ fn run_command_named_with_envs_and_config(
         );
     }
     mark_script_child_env(&mut env_vars);
-    dotenv::validate_child_env(
+    dotenv::prevalidate_non_brokered_env(
+        &env_vars,
+        validator.as_ref(),
+        eval_context,
+        &path,
+        validate_schema,
+    )?;
+    let task_label = if task_name.is_empty() {
+        "lpm task".to_owned()
+    } else {
+        format!("lpm task {task_name}")
+    };
+    let broker_guard = loaded.open_broker_session(
+        project_dir,
+        config,
+        Some(&task_label),
+        Some(command),
+        env_vars.vars(),
+    )?;
+    dotenv::validate_child_env_with_trusted(
         &mut env_vars,
         validator.as_ref(),
         eval_context,
         &path,
         validate_schema,
+        broker_guard.trusted_env(),
     )?;
 
     let full_cmd =
@@ -2139,6 +2254,40 @@ fn run_command_named_with_envs_and_config(
     Ok(())
 }
 
+/// A configured project-local binary `Command` paired with the RAII masking
+/// and Level-3 broker session guards that must outlive the spawned process.
+pub struct BuiltLocalBinCommand {
+    pub command: Command,
+    _mask_guard: lpm_common::secret_mask::ActiveMaskGuard,
+    _broker_guard: crate::broker_session::BrokerRuntimeGuard,
+}
+
+impl std::fmt::Debug for BuiltLocalBinCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuiltLocalBinCommand")
+            .field("program", &self.command.get_program())
+            .field(
+                "has_broker_session",
+                &self._broker_guard.session().is_some(),
+            )
+            .finish()
+    }
+}
+
+impl std::ops::Deref for BuiltLocalBinCommand {
+    type Target = Command;
+
+    fn deref(&self) -> &Self::Target {
+        &self.command
+    }
+}
+
+impl std::ops::DerefMut for BuiltLocalBinCommand {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.command
+    }
+}
+
 /// Build a direct process command for a project-local binary.
 ///
 /// Resolves `command_name` only from `node_modules/.bin` directories discovered
@@ -2151,7 +2300,7 @@ pub fn build_local_bin_command(
     env_mode: Option<&str>,
     no_env_check: bool,
     bin_hint: &ManagedRuntimeHint,
-) -> Result<Command, LpmError> {
+) -> Result<BuiltLocalBinCommand, LpmError> {
     let bin_path = resolve_local_bin_path(project_dir, command_name)?;
     let path = bin_path::build_path_with_bins_pre_resolved(project_dir, bin_hint)?;
     build_configured_local_bin_command(
@@ -2176,7 +2325,7 @@ pub fn build_local_bin_command_bounded(
     env_mode: Option<&str>,
     no_env_check: bool,
     bin_hint: &ManagedRuntimeHint,
-) -> Result<Command, LpmError> {
+) -> Result<BuiltLocalBinCommand, LpmError> {
     build_local_bin_command_bounded_with_stage(
         project_dir,
         boundary,
@@ -2200,7 +2349,7 @@ pub fn build_local_bin_command_bounded_with_stage(
     no_env_check: bool,
     bin_hint: &ManagedRuntimeHint,
     stage: lpm_env::EnvStage,
-) -> Result<Command, LpmError> {
+) -> Result<BuiltLocalBinCommand, LpmError> {
     build_local_bin_command_bounded_for_script(
         project_dir,
         boundary,
@@ -2226,7 +2375,7 @@ pub fn build_local_bin_command_bounded_for_script(
     bin_hint: &ManagedRuntimeHint,
     stage: lpm_env::EnvStage,
     script_name: Option<&str>,
-) -> Result<Command, LpmError> {
+) -> Result<BuiltLocalBinCommand, LpmError> {
     let bin_dirs = bin_path::find_bin_dirs_bounded(project_dir, boundary)?;
     let bin_path = resolve_local_bin_path_from_dirs(command_name, &bin_dirs)?;
     let path = bin_path::build_path_from_bin_dirs(project_dir, &bin_dirs, bin_hint)?;
@@ -2252,7 +2401,7 @@ fn build_configured_local_bin_command(
     path: String,
     stage: lpm_env::EnvStage,
     script_name: Option<&str>,
-) -> Result<Command, LpmError> {
+) -> Result<BuiltLocalBinCommand, LpmError> {
     let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     let explicit_mode = env_mode.or_else(|| {
         config
@@ -2300,26 +2449,67 @@ fn build_configured_local_bin_command(
             .as_ref()
             .and_then(|config| config.env_schema.as_ref()),
     );
-    if let Some(patterns) = classification.pattern_set {
-        let _ = lpm_common::secret_mask::activate_for_session(patterns);
-    }
+    let mask_guard = classification.pattern_set.map_or_else(
+        lpm_common::secret_mask::ActiveMaskGuard::inactive,
+        lpm_common::secret_mask::activate_for_session,
+    );
     let mut env_vars = layers.take_child_env()?;
-    dotenv::announce_personal_overrides(&env_vars, &resolved.canonical);
     let validator = config
         .as_ref()
         .filter(|_| !no_env_check)
         .and_then(|config| config.env_schema.as_ref())
         .map(lpm_env::EnvValidator::new);
-    dotenv::validate_child_env(
-        &mut env_vars,
+    let eval_context = lpm_env::EvalContext {
+        environment: &resolved.canonical,
+        stage,
+        service: None,
+    };
+    dotenv::prevalidate_non_brokered_env(
+        &env_vars,
         validator.as_ref(),
-        lpm_env::EvalContext {
-            environment: &resolved.canonical,
-            stage,
-            service: None,
-        },
+        eval_context,
         &path,
         !no_env_check,
+    )?;
+    let bin_label = bin_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("local-bin");
+    let command_label = match script_name {
+        Some(name) => format!("lpm {name}"),
+        None => format!("lpm exec {bin_label}"),
+    };
+    let banner_hint = if extra_args.is_empty() {
+        bin_label.to_owned()
+    } else {
+        format!("{bin_label} {}", extra_args.join(" "))
+    };
+    let local_domains = config
+        .as_ref()
+        .map(crate::local_domains::configured_hostnames)
+        .unwrap_or_default();
+    let broker_guard = crate::broker_session::BrokerRuntimeGuard::open_for_layers(
+        project_dir,
+        &resolved.canonical,
+        layers.values_environment(),
+        config.as_ref().and_then(|c| c.vault.as_deref()),
+        layers.brokered(),
+        layers.broker_binding_ids(),
+        Some(&command_label),
+        Some(&banner_hint),
+        &local_domains,
+        &[],
+        env_vars.vars(),
+        crate::broker_session::BrokerPolicy::Open,
+    )?;
+    dotenv::announce_personal_overrides(&env_vars, &resolved.canonical);
+    dotenv::validate_child_env_with_trusted(
+        &mut env_vars,
+        validator.as_ref(),
+        eval_context,
+        &path,
+        !no_env_check,
+        broker_guard.trusted_env(),
     )?;
     let stripped_vault_keys = env_vars.stripped_vault_keys().to_vec();
     let env_vars = env_vars.into_vars();
@@ -2335,7 +2525,11 @@ fn build_configured_local_bin_command(
         command.envs(&env_vars);
     }
 
-    Ok(command)
+    Ok(BuiltLocalBinCommand {
+        command,
+        _mask_guard: mask_guard,
+        _broker_guard: broker_guard,
+    })
 }
 
 /// Execute a project-local binary directly, with LPM env and PATH handling.
@@ -2359,8 +2553,8 @@ pub fn run_local_bin(
 }
 
 /// Run a command from [`build_local_bin_command`], forwarding signals and
-/// the child's exit code.
-pub fn run_built_local_bin_command(mut command: Command) -> Result<(), LpmError> {
+/// the child's exit code while keeping its RAII broker/masking guards alive.
+pub fn run_built_local_bin_command(mut command: BuiltLocalBinCommand) -> Result<(), LpmError> {
     let signals = crate::execution::ExecutionSignals::new()?;
     let status = signals.run(&mut command)?;
 
@@ -2613,12 +2807,32 @@ fn run_command_captured_named_with_config(
         );
     }
     mark_script_child_env(&mut env_vars);
-    dotenv::validate_child_env(
+    dotenv::prevalidate_non_brokered_env(
+        &env_vars,
+        validator.as_ref(),
+        eval_context,
+        &path,
+        validate_schema,
+    )?;
+    let task_label = if task_name.is_empty() {
+        "lpm task".to_owned()
+    } else {
+        format!("lpm task {task_name}")
+    };
+    let broker_guard = loaded.open_broker_session(
+        project_dir,
+        config,
+        Some(&task_label),
+        Some(command),
+        env_vars.vars(),
+    )?;
+    dotenv::validate_child_env_with_trusted(
         &mut env_vars,
         validator.as_ref(),
         eval_context,
         &path,
         validate_schema,
+        broker_guard.trusted_env(),
     )?;
 
     let full_cmd =

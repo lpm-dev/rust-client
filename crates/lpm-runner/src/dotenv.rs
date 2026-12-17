@@ -258,6 +258,10 @@ pub struct ProjectEnvLayers {
     /// Vault/override keys stripped by `tasks.<name>.vaultEnv` so launchers
     /// also remove any copy inherited from the parent process environment.
     stripped_vault_keys: Vec<String>,
+    /// Optional subset of Level-3 broker binding IDs permitted by `vaultEnv`.
+    /// `None` means open all bindings for the environment; `Some(vec![])`
+    /// means `vaultEnv` excluded every brokered key for this task.
+    broker_binding_ids: Option<Vec<String>>,
 }
 
 /// Cached classification `(hidden_keys, pattern_set)` reused across
@@ -283,6 +287,7 @@ impl Default for ProjectEnvLayers {
             raw_vault_read: None,
             cached_classification: None,
             stripped_vault_keys: Vec::new(),
+            broker_binding_ids: None,
         }
     }
 }
@@ -661,6 +666,7 @@ impl ProjectEnvLayers {
             raw_vault_read: None,
             cached_classification: None,
             stripped_vault_keys: Vec::new(),
+            broker_binding_ids: None,
         }
     }
 
@@ -735,6 +741,22 @@ impl ProjectEnvLayers {
 
     pub(crate) fn has_brokered_credentials(&self) -> bool {
         self.has_brokered_credentials
+    }
+
+    pub(crate) fn brokered(&self) -> &lpm_vault::EffectiveBrokered {
+        &self.brokered
+    }
+
+    pub(crate) fn broker_binding_ids(&self) -> Option<&[String]> {
+        self.broker_binding_ids.as_deref()
+    }
+
+    pub(crate) fn values_environment(&self) -> &str {
+        self.raw_vault_read
+            .as_deref()
+            .map_or(&self.requested_environment, |r| {
+                r.values_environment.as_str()
+            })
     }
 
     /// Classifies this environment's unfiltered Vault and personal-override
@@ -1195,6 +1217,70 @@ pub(crate) fn validate_child_env(
     validate_schema: bool,
 ) -> Result<(), LpmError> {
     validate_child_env_with_trusted(child, validator, context, path, validate_schema, &[])
+}
+
+/// Evaluates non-brokered schema rules BEFORE opening a Level-3 broker session
+/// so schema failures never open a session or hold ports for 60 s.
+pub(crate) fn prevalidate_non_brokered_env(
+    child: &ChildEnv,
+    validator: Option<&lpm_env::EnvValidator<'_>>,
+    context: lpm_env::EvalContext<'_>,
+    path: &str,
+    validate_schema: bool,
+) -> Result<(), LpmError> {
+    if !validate_schema || validator.is_none() || !child.brokered.is_present() {
+        return Ok(());
+    }
+    let mut probe = child.clone();
+    remove_dangerous_env_vars(&mut probe.vars, "child env");
+    probe.insert_runtime("PATH".into(), path.into());
+    let mut verdict = probe.evaluate(validator, context)?;
+    if verdict.errors.is_empty() {
+        return Ok(());
+    }
+    let brokered_entries = match &child.brokered {
+        lpm_vault::EffectiveBrokered::Mirror(mirror) => mirror
+            .0
+            .get(context.environment)
+            .filter(|m| !m.is_empty())
+            .or_else(|| {
+                mirror
+                    .0
+                    .get(&child.values_environment)
+                    .filter(|m| !m.is_empty())
+            }),
+        _ => None,
+    };
+    let is_broker_owned = |key: &str| {
+        brokered_entries.is_some_and(|entries| entries.contains_key(key))
+            || matches!(
+                key,
+                "HTTPS_PROXY"
+                    | "https_proxy"
+                    | "NO_PROXY"
+                    | "no_proxy"
+                    | "LPM_SESSION_PROXY"
+                    | "NODE_USE_ENV_PROXY"
+                    | "NODE_OPTIONS"
+                    | "SSL_CERT_FILE"
+                    | "REQUESTS_CA_BUNDLE"
+                    | "CURL_CA_BUNDLE"
+                    | "GIT_SSL_CAINFO"
+                    | "NODE_EXTRA_CA_CERTS"
+                    | "DENO_CERT"
+            )
+    };
+    let mut filtered_errors = Vec::with_capacity(verdict.errors.len());
+    let mut filtered_from_overrides = Vec::with_capacity(verdict.from_overrides.len());
+    for (err, from_ov) in verdict.errors.into_iter().zip(verdict.from_overrides) {
+        if !is_broker_owned(&err.key) {
+            filtered_errors.push(err);
+            filtered_from_overrides.push(from_ov);
+        }
+    }
+    verdict.errors = filtered_errors;
+    verdict.from_overrides = filtered_from_overrides;
+    validation_result(verdict)
 }
 
 /// [`validate_child_env`] with code-owned trusted values, such as the exec
@@ -1769,14 +1855,43 @@ pub(crate) fn load_project_env_layers_with_vault_env(
     let has_brokered_credentials = read.has_brokered_credentials;
     let requested_environment = env_name.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT).to_owned();
 
-    let stripped_vault_keys = if let Some(allowed) = vault_env {
-        let stripped = filter_vault_env(&mut vault_vars, &mut overrides, allowed);
+    let (stripped_vault_keys, broker_binding_ids) = if let Some(allowed) = vault_env {
+        let mut stripped = filter_vault_env(&mut vault_vars, &mut overrides, allowed);
+        let binding_ids = match &brokered {
+            lpm_vault::EffectiveBrokered::Mirror(mirror) => {
+                let effective_env = if mirror
+                    .0
+                    .get(&requested_environment)
+                    .is_some_and(|m| !m.is_empty())
+                {
+                    requested_environment.as_str()
+                } else {
+                    read.values_environment.as_str()
+                };
+                if let Some(entries) = mirror.0.get(effective_env) {
+                    let mut ids = Vec::new();
+                    for (env_key, entry) in entries {
+                        if key_in_vault_env(env_key, allowed) {
+                            ids.push(entry.binding_id.clone());
+                        } else {
+                            stripped.push(env_key.clone());
+                        }
+                    }
+                    ids.sort();
+                    ids.dedup();
+                    Some(ids)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         if !stripped.is_empty() {
             loaded.retain(|key, _| !key_in_vault_env(key, &stripped));
         }
-        stripped
+        (stripped, binding_ids)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
     let vault_count = vault_vars.len();
@@ -1800,6 +1915,7 @@ pub(crate) fn load_project_env_layers_with_vault_env(
         requested_environment,
         raw_vault_read,
         stripped_vault_keys,
+        broker_binding_ids,
         cached_classification: None,
     })
 }
@@ -3820,6 +3936,7 @@ mod tests {
             requested_environment: "default".into(),
             raw_vault_read: Some(Arc::new(raw)),
             stripped_vault_keys: Vec::new(),
+            broker_binding_ids: None,
             cached_classification: None,
         };
         layers.cache_classification(&classified);

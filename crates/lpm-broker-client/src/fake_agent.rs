@@ -79,6 +79,18 @@ pub struct FakeAgentState {
     pub prompt_delay: Duration,
     pub fault: FakeAgentFault,
     interrupted_once: bool,
+    /// When true, advertises `capabilities.level3_sessions = true` and handles
+    /// `OpenSession` / `RenewSession` / `CloseSession` / `SessionStatus` calls.
+    pub level3_sessions_enabled: bool,
+    pub level3_open_fault: Option<BrokerError>,
+    pub level3_queued_opens: std::collections::VecDeque<lpm_broker_protocol::OpenedSession>,
+    pub level3_active_sessions:
+        BTreeMap<lpm_broker_protocol::SessionId, lpm_broker_protocol::OpenedSession>,
+    pub level3_ended_sessions:
+        BTreeMap<lpm_broker_protocol::SessionId, lpm_broker_protocol::SessionEndReason>,
+    pub level3_open_requests: Vec<lpm_broker_protocol::OpenSessionRequest>,
+    pub level3_renew_requests: Vec<lpm_broker_protocol::RenewSessionRequest>,
+    pub level3_close_requests: Vec<lpm_broker_protocol::CloseSessionRequest>,
 }
 
 impl FakeAgentState {
@@ -259,7 +271,7 @@ fn handle_connection(
                                 capabilities: AgentCapabilities {
                                     keychain_proxy: true,
                                     locked_screen_cache: true,
-                                    level3_sessions: false,
+                                    level3_sessions: st.level3_sessions_enabled,
                                 },
                                 error: None,
                                 detail: None,
@@ -337,48 +349,209 @@ fn handle_connection(
                     break;
                 }
             }
-            BrokerWireRequest::OpenSession(_)
-            | BrokerWireRequest::RenewSession(_)
-            | BrokerWireRequest::CloseSession(_)
-            | BrokerWireRequest::SessionStatus(_)
-            | BrokerWireRequest::CancelSessionQueries(_)
-            | BrokerWireRequest::SessionLog(_) => {
-                let err = BrokerError::new(
-                    BrokerErrorCode::HelperIncompatible,
-                    "fake agent does not advertise level3_sessions",
-                );
-                let reply = match req {
-                    BrokerWireRequest::OpenSession(_) => BrokerWireResponse::OpenSession(Box::new(
+            BrokerWireRequest::OpenSession(req) => {
+                let prompt_delay = state.lock().unwrap().prompt_delay;
+                if !prompt_delay.is_zero() {
+                    thread::sleep(prompt_delay);
+                }
+                let resp = {
+                    let mut st = state.lock().unwrap();
+                    if !st.level3_sessions_enabled {
                         lpm_broker_protocol::OpenSessionResponse {
                             ok: false,
                             session: None,
-                            error: Some(err),
-                        },
-                    )),
-                    BrokerWireRequest::RenewSession(_) => BrokerWireResponse::RenewSession(
+                            error: Some(BrokerError::new(
+                                BrokerErrorCode::HelperIncompatible,
+                                "fake agent does not advertise level3_sessions",
+                            )),
+                        }
+                    } else {
+                        st.level3_open_requests.push(req.clone());
+                        if let Err(detail) = req.validate() {
+                            lpm_broker_protocol::OpenSessionResponse {
+                                ok: false,
+                                session: None,
+                                error: Some(BrokerError::new(BrokerErrorCode::ScopeDenied, detail)),
+                            }
+                        } else if let Some(err) = st.level3_open_fault.clone() {
+                            lpm_broker_protocol::OpenSessionResponse {
+                                ok: false,
+                                session: None,
+                                error: Some(err),
+                            }
+                        } else if let Some(prev_id) = &req.resume_session_id
+                            && st.level3_ended_sessions.contains_key(prev_id)
+                        {
+                            lpm_broker_protocol::OpenSessionResponse {
+                                ok: false,
+                                session: None,
+                                error: Some(BrokerError::default_for(
+                                    BrokerErrorCode::SessionEnded,
+                                )),
+                            }
+                        } else if req.resume_session_id.is_some() && req.resume_had_https {
+                            lpm_broker_protocol::OpenSessionResponse {
+                                ok: false,
+                                session: None,
+                                error: Some(BrokerError::default_for(
+                                    BrokerErrorCode::RestartRequired,
+                                )),
+                            }
+                        } else if let Some(opened) = st.level3_queued_opens.pop_front() {
+                            if let Some(prev_id) = &req.resume_session_id {
+                                st.level3_ended_sessions.insert(
+                                    prev_id.clone(),
+                                    lpm_broker_protocol::SessionEndReason::Closed,
+                                );
+                            }
+                            st.level3_active_sessions
+                                .insert(opened.session_id.clone(), opened.clone());
+                            lpm_broker_protocol::OpenSessionResponse {
+                                ok: true,
+                                session: Some(opened),
+                                error: None,
+                            }
+                        } else {
+                            lpm_broker_protocol::OpenSessionResponse {
+                                ok: false,
+                                session: None,
+                                error: Some(BrokerError::default_for(
+                                    BrokerErrorCode::PortsExhausted,
+                                )),
+                            }
+                        }
+                    }
+                };
+                if encode_frame(
+                    &mut stream,
+                    &BrokerWireResponse::OpenSession(Box::new(resp)),
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+            BrokerWireRequest::RenewSession(req) => {
+                let resp = {
+                    let mut st = state.lock().unwrap();
+                    if !st.level3_sessions_enabled {
                         lpm_broker_protocol::RenewSessionResponse {
                             ok: false,
                             expires_at_ms: None,
-                            error: Some(err),
-                        },
-                    ),
-                    BrokerWireRequest::CloseSession(_) => BrokerWireResponse::CloseSession(
+                            error: Some(BrokerError::new(
+                                BrokerErrorCode::HelperIncompatible,
+                                "fake agent does not advertise level3_sessions",
+                            )),
+                        }
+                    } else {
+                        st.level3_renew_requests.push(req.clone());
+                        if st.level3_ended_sessions.contains_key(&req.session_id) {
+                            lpm_broker_protocol::RenewSessionResponse {
+                                ok: false,
+                                expires_at_ms: None,
+                                error: Some(BrokerError::default_for(
+                                    BrokerErrorCode::SessionEnded,
+                                )),
+                            }
+                        } else if let Some(active) = st.level3_active_sessions.get(&req.session_id)
+                        {
+                            lpm_broker_protocol::RenewSessionResponse {
+                                ok: true,
+                                expires_at_ms: Some(active.expires_at_ms),
+                                error: None,
+                            }
+                        } else {
+                            lpm_broker_protocol::RenewSessionResponse {
+                                ok: false,
+                                expires_at_ms: None,
+                                error: Some(BrokerError::default_for(
+                                    BrokerErrorCode::SessionNotFound,
+                                )),
+                            }
+                        }
+                    }
+                };
+                if encode_frame(&mut stream, &BrokerWireResponse::RenewSession(resp)).is_err() {
+                    break;
+                }
+            }
+            BrokerWireRequest::CloseSession(req) => {
+                let resp = {
+                    let mut st = state.lock().unwrap();
+                    if !st.level3_sessions_enabled {
                         lpm_broker_protocol::CloseSessionResponse {
                             ok: false,
                             existed: false,
-                            error: Some(err),
-                        },
-                    ),
-                    BrokerWireRequest::SessionStatus(_) => BrokerWireResponse::SessionStatus(
+                            error: Some(BrokerError::new(
+                                BrokerErrorCode::HelperIncompatible,
+                                "fake agent does not advertise level3_sessions",
+                            )),
+                        }
+                    } else {
+                        st.level3_close_requests.push(req.clone());
+                        let existed = st.level3_active_sessions.remove(&req.session_id).is_some();
+                        if existed {
+                            st.level3_ended_sessions.insert(
+                                req.session_id,
+                                lpm_broker_protocol::SessionEndReason::Closed,
+                            );
+                        }
+                        lpm_broker_protocol::CloseSessionResponse {
+                            ok: true,
+                            existed,
+                            error: None,
+                        }
+                    }
+                };
+                if encode_frame(&mut stream, &BrokerWireResponse::CloseSession(resp)).is_err() {
+                    break;
+                }
+            }
+            BrokerWireRequest::SessionStatus(req) => {
+                let resp = {
+                    let st = state.lock().unwrap();
+                    if !st.level3_sessions_enabled {
                         lpm_broker_protocol::SessionStatusResponse {
                             ok: false,
                             active: false,
                             ended_reason: None,
                             expires_at_ms: None,
                             relay_throttled: false,
-                            error: Some(err),
-                        },
-                    ),
+                            error: Some(BrokerError::new(
+                                BrokerErrorCode::HelperIncompatible,
+                                "fake agent does not advertise level3_sessions",
+                            )),
+                        }
+                    } else if let Some(active) = st.level3_active_sessions.get(&req.session_id) {
+                        lpm_broker_protocol::SessionStatusResponse {
+                            ok: true,
+                            active: true,
+                            ended_reason: None,
+                            expires_at_ms: Some(active.expires_at_ms),
+                            relay_throttled: false,
+                            error: None,
+                        }
+                    } else {
+                        lpm_broker_protocol::SessionStatusResponse {
+                            ok: true,
+                            active: false,
+                            ended_reason: st.level3_ended_sessions.get(&req.session_id).copied(),
+                            expires_at_ms: None,
+                            relay_throttled: false,
+                            error: None,
+                        }
+                    }
+                };
+                if encode_frame(&mut stream, &BrokerWireResponse::SessionStatus(resp)).is_err() {
+                    break;
+                }
+            }
+            BrokerWireRequest::CancelSessionQueries(_) | BrokerWireRequest::SessionLog(_) => {
+                let err = BrokerError::new(
+                    BrokerErrorCode::HelperIncompatible,
+                    "fake agent does not implement cancel/log",
+                );
+                let reply = match req {
                     BrokerWireRequest::CancelSessionQueries(_) => {
                         BrokerWireResponse::CancelSessionQueries(
                             lpm_broker_protocol::CancelSessionQueriesResponse {

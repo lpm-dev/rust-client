@@ -35,6 +35,22 @@ pub mod fake_agent;
 #[cfg(all(unix, any(test, feature = "acceptance-test-hooks")))]
 pub const ACCEPTANCE_BROKER_SOCKET_ENV: &str = "LPM_ACCEPTANCE_BROKER_SOCKET";
 
+/// Returns a non-secret endpoint discriminator for process-scoped session
+/// sharing. Always `None` in production builds; returns the active Unix socket
+/// path only when `acceptance-test-hooks` / `test` is enabled on Unix.
+pub fn active_endpoint_cache_key() -> Option<String> {
+    #[cfg(all(unix, any(test, feature = "acceptance-test-hooks")))]
+    {
+        std::env::var(ACCEPTANCE_BROKER_SOCKET_ENV)
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(all(unix, any(test, feature = "acceptance-test-hooks"))))]
+    {
+        None
+    }
+}
+
 /// Low-level transport outcome distinguishing transient `Connection interrupted`
 /// (which triggers one 12 s hello + same-`OperationId` retry) from terminal
 /// [`BrokerError`] failures.
@@ -207,8 +223,8 @@ impl BrokerClient {
         self
     }
 
-    /// Overrides the batch request timeout (useful in tests).
-    #[cfg(any(test, feature = "acceptance-test-hooks"))]
+    /// Overrides the per-request timeout (used by non-interactive renewal and
+    /// close calls so shutdown never stalls behind the 120 s approval timeout).
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self

@@ -2520,26 +2520,50 @@ mod tests {
                 .any(|entry| entry.kinds.iter().any(|k| k == BROKERED_KIND))
         );
 
-        // Current B1 engine also refuses brokered v1 while it remains dormant.
+        // Current engine accepts brokered v1 and still refuses future brokered v2.
         let gate = crate::assessment::gate_of("proj-b", Some(&bytes));
         for op in [
             crate::gate::Operation::ReadExcludingOverrides,
             crate::gate::Operation::ReadApplyingOverrides,
             crate::gate::Operation::Write,
+            crate::gate::Operation::Maintenance,
         ] {
-            let err = gate
+            assert!(
+                gate.authorize(op).is_ok(),
+                "supported brokered v1 must authorize {op:?}"
+            );
+        }
+
+        let mut future_marker = marker.clone();
+        future_marker
+            .features
+            .get_mut(crate::brokered::BROKERED_FEATURE)
+            .unwrap()
+            .version = 2;
+        let future_bytes = future_marker.encode().unwrap();
+        let future_gate = crate::assessment::gate_of("proj-b", Some(&future_bytes));
+        for op in [
+            crate::gate::Operation::ReadExcludingOverrides,
+            crate::gate::Operation::ReadApplyingOverrides,
+            crate::gate::Operation::Write,
+        ] {
+            let err = future_gate
                 .authorize(op)
-                .expect_err("dormant brokered v1 must refuse operations");
+                .expect_err("future brokered v2 must refuse operations");
             assert_eq!(
                 err,
                 crate::gate::GateError::Unsupported {
                     feature: "brokered".to_owned(),
-                    version: 1,
+                    version: 2,
                     level: Level::Refuse,
                 }
             );
         }
-        assert!(gate.authorize(crate::gate::Operation::Maintenance).is_ok());
+        assert!(
+            future_gate
+                .authorize(crate::gate::Operation::Maintenance)
+                .is_ok()
+        );
 
         // Disabling `protected` while `brokered` is still present must be refused.
         assert_eq!(

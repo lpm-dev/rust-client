@@ -108,6 +108,38 @@ impl LoadedEnv {
             None => lpm_common::secret_mask::ActiveMaskGuard::inactive(),
         }
     }
+
+    /// Opens a Level-3 broker session for this loaded environment when the
+    /// project has brokered bindings, returning an RAII guard that outlives
+    /// `ChildEnv` and supplies the trusted stand-in/proxy env vars.
+    pub(crate) fn open_broker_session(
+        &self,
+        project_dir: &Path,
+        config: Option<&lpm_json::LpmJsonConfig>,
+        command_label: Option<&str>,
+        banner_command_hint: Option<&str>,
+        child_vars_for_warnings: &HashMap<String, String>,
+    ) -> Result<crate::broker_session::BrokerRuntimeGuard, LpmError> {
+        let env = self.env_name.as_deref().unwrap_or("default");
+        let values_env = self.layers.values_environment();
+        let local_domains = config
+            .map(crate::local_domains::configured_hostnames)
+            .unwrap_or_default();
+        crate::broker_session::BrokerRuntimeGuard::open_for_layers(
+            project_dir,
+            env,
+            values_env,
+            config.and_then(|c| c.vault.as_deref()),
+            self.layers.brokered(),
+            self.layers.broker_binding_ids(),
+            command_label,
+            banner_command_hint,
+            &local_domains,
+            &[],
+            child_vars_for_warnings,
+            crate::broker_session::BrokerPolicy::Open,
+        )
+    }
 }
 
 /// Machine-readable reason why [`ProjectMaskingState::FailClosed`] was
