@@ -2271,6 +2271,7 @@ async fn run_with_options_under_store_lock(
         && direct_workspace_member_deps.is_empty()
     {
         let mut empty_unused_patches = Vec::new();
+        let prior_patch_state = patch_state::read_state(project_dir);
         if !current_patches.is_empty() {
             if !allow_unused_patches {
                 let key = current_patches.keys().min().expect("non-empty patches");
@@ -2314,8 +2315,8 @@ async fn run_with_options_under_store_lock(
                     }
                 }
             }
-            persist_patch_state(project_dir, &current_patches, &None, &[]);
         }
+        persist_patch_state(project_dir, &current_patches, &prior_patch_state, &[]);
         workspace_resolution::publish_root_peer_providers_for_empty_install(
             project_dir,
             omit_policy,
@@ -3257,6 +3258,9 @@ async fn run_with_options_under_store_lock(
         force,
         compatibility_bin_names,
         store_version,
+        current_patches: &current_patches,
+        current_lockfile_patches: &current_lockfile_patches,
+        require_locked_applied_patches: frozen_lockfile_active || offline,
     })
     .await?;
     // Every link entry this install needs is populated; copies made for it
@@ -3302,7 +3306,9 @@ async fn run_with_options_under_store_lock(
     //
     // Apply is unconditional even on the lockfile fast path: see the
     // module-level comment in `patch_engine.rs` for why.
-    let omitted_patch_targets = if let Some(all_packages) = packages_for_lockfile.as_deref() {
+    let omitted_patch_targets = if let Some(all_packages) = packages_for_lockfile.as_deref()
+        && all_packages.len() != packages.len()
+    {
         let mut targets = registered_patch_targets(&current_patches, all_packages.iter())?;
         retain_omitted_patch_targets(&mut targets, packages.iter());
         targets

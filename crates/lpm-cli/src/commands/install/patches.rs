@@ -306,6 +306,133 @@ pub(super) fn compute_patch_fingerprints<'a>(
     Ok(out)
 }
 
+/// Validate baselines and dry-run every matched patch against the pristine v2
+/// object store BEFORE `link_packages_v2` touches any shared link entry.
+///
+/// Prevents a failing install (baseline drift, invalid hunk, missing locked
+/// `applied.<ver>`, or tampered patch file) from leaving another project's
+/// shared patched v2 link entry overwritten with pristine bytes.
+pub(super) fn preflight_v2_patches_before_link(
+    project_dir: &Path,
+    patches: &HashMap<String, PatchedDependencyEntry>,
+    patch_records: &lpm_lockfile::LockfilePatches,
+    require_locked_applied: bool,
+    store_v2: &lpm_store::v2::Store,
+    v2_targets: &[lpm_linker::v2::V2Target],
+) -> Result<(), LpmError> {
+    if patches.is_empty() {
+        return Ok(());
+    }
+
+    let parsed_entries = parse_sorted_patch_entries(patches)?;
+    let patch_index = patch_engine::PatchIndex::build(&parsed_entries);
+
+    let mut needed_artifact_paths: HashSet<&str> = HashSet::new();
+    let mut planned: Vec<(
+        &str,
+        &str,
+        &str,
+        &str,
+        &patch_engine::ParsedPatchKey,
+        &PatchedDependencyEntry,
+    )> = Vec::new();
+    let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
+
+    for target in v2_targets {
+        let name = target.target.name.as_str();
+        let version = target.target.version.as_str();
+        if !patch_index.contains_name(name) {
+            continue;
+        }
+        let Some((key, parsed_key, entry)) = patch_index.resolve(name, version)? else {
+            continue;
+        };
+        if !seen.insert((name, version, target.source_sri.as_str())) {
+            continue;
+        }
+        needed_artifact_paths.insert(entry.path.as_str());
+        planned.push((
+            name,
+            version,
+            target.source_sri.as_str(),
+            key,
+            parsed_key,
+            entry,
+        ));
+    }
+
+    if planned.is_empty() {
+        return Ok(());
+    }
+
+    let mut loaded_artifacts: HashMap<&str, crate::patch_fs::PatchArtifact> =
+        HashMap::with_capacity(needed_artifact_paths.len());
+    for (key, _, entry) in &parsed_entries {
+        let path_key = entry.path.as_str();
+        if !needed_artifact_paths.contains(path_key) {
+            continue;
+        }
+        let record = patch_records.get(key).ok_or_else(|| {
+            LpmError::Patch(format!(
+                "patch {key} has no checksum record; re-run `lpm install` to refresh lpm.lock"
+            ))
+        })?;
+        if !loaded_artifacts.contains_key(path_key) {
+            let artifact = crate::patch_fs::load_patch_artifact(project_dir, path_key)?;
+            loaded_artifacts.insert(path_key, artifact);
+        }
+        let artifact = &loaded_artifacts[path_key];
+        validate_apply_artifact_checksum(key, entry, artifact, record)?;
+    }
+
+    let multi_patch = planned.len() > 1;
+    for (name, version, source_sri, key, parsed_key, entry) in planned {
+        let record = &patch_records[key];
+        let artifact = &loaded_artifacts[entry.path.as_str()];
+        let expected_integrity: Option<&str> = if parsed_key.is_exact() {
+            entry.original_integrity.as_deref()
+        } else if let Some(locked_applied) = record.applied.get(version) {
+            Some(locked_applied.original_integrity.as_str())
+        } else if require_locked_applied {
+            return Err(LpmError::Patch(format!(
+                "range patch {key} has no locked baseline integrity for {name}@{version} in lpm.lock — run `lpm install` to refresh lpm.lock"
+            )));
+        } else {
+            None
+        };
+
+        if let Some(expected) = expected_integrity
+            && source_sri != expected
+        {
+            // A lone exact-pin baseline drift on a mutable install has a
+            // distinct source_sri (disjoint v2 GraphKey from any other
+            // project's entry) and preserves the existing contract that links
+            // the replacement package before rejecting the stale patch.
+            if require_locked_applied || multi_patch || !parsed_key.is_exact() {
+                return Err(LpmError::Patch(format!(
+                    "patch baseline drift for {key} ({name}@{version}): installed source integrity does not match {expected} — regenerate with `lpm patch {key}`"
+                )));
+            }
+            continue;
+        }
+
+        if let Ok(object_dir) = store_v2.paths().object_dir(source_sri)
+            && object_dir.is_dir()
+        {
+            let patch_file = project_dir.join(&artifact.relative_path);
+            patch_engine::validate_authored_patch(
+                &object_dir,
+                &patch_file,
+                &artifact.bytes,
+                name,
+                version,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
 pub(super) fn registered_patch_targets<'a>(
     patches: &HashMap<String, PatchedDependencyEntry>,
     packages: impl Iterator<Item = &'a InstallPackage>,

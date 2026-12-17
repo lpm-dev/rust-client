@@ -1251,8 +1251,9 @@ pub(super) async fn run_online_fetch_phase(
     // as one batch. `LPM_SERIAL_LINK=1` reverts to the single-shot
     // `link_packages` path. The hoisted linker uses the serial path because
     // it has a different layout model.
-    let serial_link =
-        defer_link_for_peer_validation || std::env::var("LPM_SERIAL_LINK").is_ok_and(|v| v == "1");
+    let serial_link = defer_link_for_peer_validation
+        || !current_patches.is_empty()
+        || std::env::var("LPM_SERIAL_LINK").is_ok_and(|v| v == "1");
     let v2_mode = store_v2_handle.is_some();
     if let Some(store_v2) = store_v2_handle.as_ref() {
         fetch_stage_timings.local_source_count +=

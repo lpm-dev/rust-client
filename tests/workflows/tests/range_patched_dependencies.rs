@@ -1194,3 +1194,368 @@ async fn lpm_migrate_with_pnpm_range_patch_writes_valid_lockfile_and_applies_pat
         Some(integrity.as_str())
     );
 }
+
+#[tokio::test]
+async fn failed_frozen_install_on_second_project_preserves_other_projects_shared_v2_patched_packages()
+ {
+    let mock = MockRegistry::start().await;
+    publish_custom_versions(
+        &mock,
+        "aaa-lib",
+        &[(
+            "1.0.0",
+            serde_json::json!({}),
+            &[("lib.js", b"module.exports = 'aaa-original';\n")],
+        )],
+    )
+    .await;
+    publish_custom_versions(
+        &mock,
+        "demo-lib",
+        &[(
+            "1.2.0",
+            serde_json::json!({}),
+            &[("lib.js", b"module.exports = 'demo-original';\n")],
+        )],
+    )
+    .await;
+
+    let shared_lpm_home = tempfile::tempdir().unwrap();
+    let project_a = TempProject::empty(
+        r#"{
+            "name": "project-a-multi",
+            "version": "1.0.0",
+            "dependencies": { "aaa-lib": "1.0.0", "demo-lib": "1.2.0" },
+            "lpm": {
+                "patchedDependencies": {
+                    "aaa-lib@^1.0.0": { "path": "patches/aaa.patch" },
+                    "demo-lib@^1.0.0": { "path": "patches/demo.patch" }
+                }
+            }
+        }"#,
+    );
+    project_a.write_file(
+        "patches/aaa.patch",
+        "--- a/lib.js\n+++ b/lib.js\n@@ -1 +1 @@\n-module.exports = 'aaa-original';\n+module.exports = 'aaa-patched';\n",
+    );
+    project_a.write_file(
+        "patches/demo.patch",
+        "--- a/lib.js\n+++ b/lib.js\n@@ -1 +1 @@\n-module.exports = 'demo-original';\n+module.exports = 'demo-patched';\n",
+    );
+    let out_a = lpm_with_registry(&project_a, &mock.url())
+        .env("LPM_HOME", shared_lpm_home.path())
+        .args(["install"])
+        .output()
+        .expect("install project A");
+    assert!(
+        out_a.status.success(),
+        "project A install failed: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(project_a.path().join("node_modules/demo-lib/lib.js")).unwrap(),
+        "module.exports = 'demo-patched';\n"
+    );
+
+    // Case 1: Project B shares demo-lib, has baseline drift on aaa-lib.
+    let project_b = TempProject::empty(&project_a.read_file("package.json"));
+    project_b.write_file(
+        "patches/aaa.patch",
+        &project_a.read_file("patches/aaa.patch"),
+    );
+    project_b.write_file(
+        "patches/demo.patch",
+        &project_a.read_file("patches/demo.patch"),
+    );
+    let mut lock_b =
+        lpm_lockfile::Lockfile::read_from_file(&project_a.path().join("lpm.lock")).unwrap();
+    lock_b
+        .patches
+        .get_mut("aaa-lib@^1.0.0")
+        .unwrap()
+        .applied
+        .get_mut("1.0.0")
+        .unwrap()
+        .original_integrity = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".to_string();
+    lock_b
+        .write_all(&project_b.path().join("lpm.lock"))
+        .unwrap();
+
+    let out_b_drift = lpm_with_registry(&project_b, &mock.url())
+        .env("LPM_HOME", shared_lpm_home.path())
+        .args(["install", "--frozen-lockfile"])
+        .output()
+        .expect("install project B drift");
+    assert!(
+        !out_b_drift.status.success(),
+        "project B drifted frozen install must fail"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project_a.path().join("node_modules/demo-lib/lib.js")).unwrap(),
+        "module.exports = 'demo-patched';\n",
+        "project A's shared patched demo-lib must stay intact after project B baseline drift failure"
+    );
+
+    // Case 2: Project C shares demo-lib, has an invalid hunk on aaa-lib with a matching patch sha256.
+    let project_c = TempProject::empty(&project_a.read_file("package.json"));
+    let bad_hunk = "--- a/lib.js\n+++ b/lib.js\n@@ -1 +1 @@\n-module.exports = 'nonexistent-context';\n+module.exports = 'aaa-bad';\n";
+    project_c.write_file("patches/aaa.patch", bad_hunk);
+    project_c.write_file(
+        "patches/demo.patch",
+        &project_a.read_file("patches/demo.patch"),
+    );
+    let mut lock_c =
+        lpm_lockfile::Lockfile::read_from_file(&project_a.path().join("lpm.lock")).unwrap();
+    use sha2::{Digest, Sha256};
+    let bad_sha = format!(
+        "sha256-{}",
+        hex::encode(Sha256::digest(bad_hunk.as_bytes()))
+    );
+    lock_c.patches.get_mut("aaa-lib@^1.0.0").unwrap().sha256 = bad_sha;
+    lock_c
+        .write_all(&project_c.path().join("lpm.lock"))
+        .unwrap();
+
+    let out_c_hunk = lpm_with_registry(&project_c, &mock.url())
+        .env("LPM_HOME", shared_lpm_home.path())
+        .args(["install", "--frozen-lockfile"])
+        .output()
+        .expect("install project C bad hunk");
+    assert!(
+        !out_c_hunk.status.success(),
+        "project C invalid-hunk frozen install must fail"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project_a.path().join("node_modules/demo-lib/lib.js")).unwrap(),
+        "module.exports = 'demo-patched';\n",
+        "project A's shared patched demo-lib must stay intact after project C invalid-hunk failure"
+    );
+}
+
+#[tokio::test]
+async fn patch_commit_rejects_range_overlapping_another_locked_version() {
+    let mock = MockRegistry::start().await;
+    publish_custom_versions(
+        &mock,
+        "demo-lib",
+        &[
+            (
+                "1.2.0",
+                serde_json::json!({}),
+                &[("lib.js", b"module.exports = 'v1.2';\n")],
+            ),
+            (
+                "1.3.0",
+                serde_json::json!({}),
+                &[("lib.js", b"module.exports = 'v1.3';\n")],
+            ),
+        ],
+    )
+    .await;
+    publish_custom_versions(
+        &mock,
+        "holder-13",
+        &[(
+            "1.0.0",
+            serde_json::json!({ "dependencies": { "demo-lib": "1.3.0" } }),
+            &[("index.js", b"module.exports = require('demo-lib');\n")],
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "commit-overlap-other-version",
+            "version": "1.0.0",
+            "dependencies": { "demo-lib": "1.2.0", "holder-13": "1.0.0" },
+            "lpm": {
+                "patchedDependencies": {
+                    "demo-lib@~1.3.0": { "path": "patches/demo-13.patch" }
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "patches/demo-13.patch",
+        "--- a/lib.js\n+++ b/lib.js\n@@ -1 +1 @@\n-module.exports = 'v1.3';\n+module.exports = 'v1.3-patched';\n",
+    );
+    assert!(run_install(&project, &mock, &[]).status.success());
+
+    let stage = lpm(&project)
+        .args(["--json", "patch", "demo-lib@1.2.0", "--range", "^1.0.0"])
+        .output()
+        .expect("stage range patch");
+    assert!(
+        stage.status.success(),
+        "staging range patch failed: {}",
+        String::from_utf8_lossy(&stage.stderr)
+    );
+    let stage_json: serde_json::Value = serde_json::from_slice(&stage.stdout).unwrap();
+    let edit_dir = std::path::PathBuf::from(stage_json["staging_dir"].as_str().unwrap());
+    std::fs::write(
+        edit_dir.join("node_modules/demo-lib/lib.js"),
+        "module.exports = 'v1.2-patched';\n",
+    )
+    .unwrap();
+
+    let commit = lpm(&project)
+        .args(["patch-commit", edit_dir.to_str().unwrap()])
+        .output()
+        .expect("patch-commit overlapping range");
+    assert!(
+        !commit.status.success(),
+        "patch-commit must reject a range overlapping an existing range on another locked version"
+    );
+    let stderr = String::from_utf8_lossy(&commit.stderr);
+    assert!(
+        stderr.contains("ambiguous"),
+        "expected ambiguity diagnostic, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn patch_commit_and_patch_remove_keep_allow_unused_patches_snapshot_valid_for_frozen_replay()
+{
+    let mock = MockRegistry::start().await;
+    publish_custom_versions(
+        &mock,
+        "demo-lib",
+        &[(
+            "1.2.0",
+            serde_json::json!({}),
+            &[("lib.js", b"module.exports = 'original';\n")],
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "allow-unused-commit-remove",
+            "version": "1.0.0",
+            "dependencies": { "demo-lib": "1.2.0" },
+            "lpm": {
+                "allowUnusedPatches": true
+            }
+        }"#,
+    );
+    assert!(run_install(&project, &mock, &[]).status.success());
+
+    // Add the first patch via patch + patch-commit, then replay frozen immediately.
+    let stage = lpm(&project)
+        .args(["--json", "patch", "demo-lib@1.2.0", "--range", "^1.0.0"])
+        .output()
+        .expect("stage first patch");
+    assert!(stage.status.success());
+    let stage_json: serde_json::Value = serde_json::from_slice(&stage.stdout).unwrap();
+    let edit_dir = std::path::PathBuf::from(stage_json["staging_dir"].as_str().unwrap());
+    std::fs::write(
+        edit_dir.join("node_modules/demo-lib/lib.js"),
+        "module.exports = 'patched';\n",
+    )
+    .unwrap();
+
+    let commit = lpm(&project)
+        .args(["patch-commit", edit_dir.to_str().unwrap()])
+        .output()
+        .expect("commit first patch");
+    assert!(
+        commit.status.success(),
+        "patch-commit failed: {}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+
+    let frozen_after_commit = run_install(&project, &mock, &["--frozen-lockfile"]);
+    assert!(
+        frozen_after_commit.status.success(),
+        "frozen replay after adding first patch with allowUnusedPatches failed: {}",
+        String::from_utf8_lossy(&frozen_after_commit.stderr)
+    );
+
+    // Remove the last patch via patch-remove, then replay frozen immediately.
+    let remove = lpm(&project)
+        .args(["patch-remove", "demo-lib@^1.0.0"])
+        .output()
+        .expect("remove last patch");
+    assert!(
+        remove.status.success(),
+        "patch-remove failed: {}",
+        String::from_utf8_lossy(&remove.stderr)
+    );
+
+    let frozen_after_remove = run_install(&project, &mock, &["--frozen-lockfile"]);
+    assert!(
+        frozen_after_remove.status.success(),
+        "frozen replay after removing last patch with allowUnusedPatches failed: {}",
+        String::from_utf8_lossy(&frozen_after_remove.stderr)
+    );
+}
+
+#[tokio::test]
+async fn unchanged_patched_project_uses_warm_fast_path_and_empty_install_clears_patch_state() {
+    let mock = MockRegistry::start().await;
+    publish_custom_versions(
+        &mock,
+        "demo-lib",
+        &[(
+            "1.2.0",
+            serde_json::json!({}),
+            &[("lib.js", b"module.exports = 'original';\n")],
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "warm-fast-path-and-empty-cleanup",
+            "version": "1.0.0",
+            "dependencies": { "demo-lib": "1.2.0" },
+            "lpm": {
+                "patchedDependencies": {
+                    "demo-lib@^1.0.0": { "path": "patches/demo-range.patch" }
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "patches/demo-range.patch",
+        "--- a/lib.js\n+++ b/lib.js\n@@ -1 +1 @@\n-module.exports = 'original';\n+module.exports = 'patched';\n",
+    );
+    assert!(run_install(&project, &mock, &[]).status.success());
+    assert!(project.path().join(".lpm/patch-state.json").is_file());
+
+    let warm = run_install(&project, &mock, &["--json"]);
+    assert!(warm.status.success());
+    let warm_json: serde_json::Value = serde_json::from_slice(&warm.stdout).unwrap();
+    assert_eq!(
+        warm_json["up_to_date"], true,
+        "unchanged patched project must keep the warm up_to_date fast path: {warm_json}"
+    );
+
+    // Remove the sole patch registration via patch-remove and remove the sole dependency, then install.
+    let remove_patch = lpm(&project)
+        .args(["patch-remove", "demo-lib@^1.0.0"])
+        .output()
+        .expect("patch-remove sole patch");
+    assert!(
+        remove_patch.status.success(),
+        "patch-remove failed: {}",
+        String::from_utf8_lossy(&remove_patch.stderr)
+    );
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "warm-fast-path-and-empty-cleanup",
+            "version": "1.0.0"
+        }"#,
+    );
+    let empty_out = run_install(&project, &mock, &[]);
+    assert!(
+        empty_out.status.success(),
+        "empty install failed: {}",
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
+    assert!(
+        !project.path().join(".lpm/patch-state.json").exists(),
+        "empty install after removing last patch must delete stale patch-state.json"
+    );
+}

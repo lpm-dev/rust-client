@@ -510,6 +510,15 @@ async fn run_patch_commit_inner(
             }
             Ok(_) => {}
         }
+        if let Ok(lockfile) =
+            crate::commands::install::workspace_lockfile::read_project(project_dir)
+        {
+            for locked in &lockfile.packages {
+                if parsed_key.matches(&locked.name, &locked.version) {
+                    candidate_index.resolve(&locked.name, &locked.version)?;
+                }
+            }
+        }
     }
 
     // 4. Original integrity comes from the v2 link sidecar
@@ -1289,9 +1298,7 @@ fn upsert_lockfile_patch_record(
         for pkg in &lockfile.packages {
             if parsed_key.matches(&pkg.name, &pkg.version) {
                 let shadowed = manifest_index
-                    .resolve(&pkg.name, &pkg.version)
-                    .ok()
-                    .flatten()
+                    .resolve(&pkg.name, &pkg.version)?
                     .is_some_and(|(winner, _, _)| winner != key);
                 if !shadowed
                     && let Some(pkg_integrity) = pkg.integrity.as_deref()
@@ -1373,15 +1380,45 @@ fn sync_importer_patches_fingerprint(project_dir: &Path, lockfile: &mut Lockfile
     let Some(importer) = lockfile.importers.get_mut(".") else {
         return;
     };
-    let Ok(pkg) = lpm_workspace::read_package_json(&project_dir.join("package.json")) else {
+    let Ok(mut pkg) = lpm_workspace::read_package_json(&project_dir.join("package.json")) else {
         return;
     };
+    let _ =
+        lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(project_dir, &mut pkg);
     let patches = pkg
         .lpm
         .as_ref()
         .map(|lpm| &lpm.patched_dependencies)
         .filter(|map| !map.is_empty());
     importer.patches_fingerprint = patches.map(crate::patch_state::compute_fingerprint);
+    let allow_unused = if patches.is_some() {
+        let ws_root_pkg = lpm_workspace::find_workspace_root(project_dir)
+            .ok()
+            .flatten()
+            .filter(|root| !lpm_workspace::is_same_directory(root, project_dir))
+            .and_then(|root| {
+                let mut root_pkg =
+                    lpm_workspace::read_package_json(&root.join("package.json")).ok()?;
+                let _ = lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
+                    &root,
+                    &mut root_pkg,
+                );
+                Some(root_pkg)
+            });
+        pkg.lpm
+            .as_ref()
+            .and_then(|l| l.allow_unused_patches)
+            .or_else(|| {
+                ws_root_pkg
+                    .as_ref()
+                    .and_then(|root| root.lpm.as_ref())
+                    .and_then(|l| l.allow_unused_patches)
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    importer.allow_unused_patches = allow_unused.then_some(true);
 }
 
 fn write_package_json_value(project_dir: &Path, value: &serde_json::Value) -> Result<(), LpmError> {

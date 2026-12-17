@@ -553,6 +553,9 @@ pub(super) struct OnlineLinkPhaseInput<'a> {
     pub(super) force: bool,
     pub(super) compatibility_bin_names: &'a [String],
     pub(super) store_version: lpm_store::StoreVersion,
+    pub(super) current_patches: &'a HashMap<String, PatchedDependencyEntry>,
+    pub(super) current_lockfile_patches: &'a lpm_lockfile::LockfilePatches,
+    pub(super) require_locked_applied_patches: bool,
 }
 
 pub(super) struct OnlineLinkPhaseResult {
@@ -639,6 +642,9 @@ pub(super) async fn run_online_link_phase(
         force,
         compatibility_bin_names,
         store_version,
+        current_patches,
+        current_lockfile_patches,
+        require_locked_applied_patches,
     } = input;
 
     validate_store_graph_compatibility(packages, store_version)?;
@@ -721,6 +727,14 @@ pub(super) async fn run_online_link_phase(
             }
         } else {
             let v2_targets = build_v2_targets(packages, link_targets)?;
+            preflight_v2_patches_before_link(
+                project_dir,
+                current_patches,
+                current_lockfile_patches,
+                require_locked_applied_patches,
+                store_v2,
+                &v2_targets,
+            )?;
             lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
                 project_dir,
                 v2_targets,
@@ -907,6 +921,14 @@ pub(super) async fn run_link_and_finish(
         // and makes a copy no earlier install left in the store.
         populate_local_folder_objects(project_dir, &link_targets, &store_v2).await?;
         let v2_targets = build_v2_targets(&packages, &link_targets)?;
+        preflight_v2_patches_before_link(
+            project_dir,
+            &current_patches_for_link,
+            current_lockfile_patches,
+            true,
+            &store_v2,
+            &v2_targets,
+        )?;
         if authoritative_peer_context {
             lpm_linker::v2::link_packages_v2_with_authoritative_peer_context_and_compatibility_bin_names(
                 project_dir,

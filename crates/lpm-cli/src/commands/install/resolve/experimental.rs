@@ -639,7 +639,10 @@ pub(in crate::commands::install) async fn run(
         populate_v2_local_source_objects(project_dir, &link_targets, store_v2)?;
     }
     let v2_event_plan = match store_v2_handle.as_ref() {
-        Some(store_v2) if stored_integrities_known(&install_packages, &link_targets) => {
+        Some(store_v2)
+            if current_patches.is_empty()
+                && stored_integrities_known(&install_packages, &link_targets) =>
+        {
             let v2_targets_start = Instant::now();
             let v2_targets = build_v2_targets(&install_packages, &link_targets)?;
             stage_timings.v2_targets_ms = v2_targets_start.elapsed().as_millis();
@@ -737,6 +740,9 @@ pub(in crate::commands::install) async fn run(
             force,
             pkg.name.as_deref(),
             compatibility_bin_names,
+            current_patches,
+            current_lockfile_patches,
+            require_locked_applied_patches,
         )?;
         LinkOutcomeWithTimings {
             result,
@@ -1204,9 +1210,20 @@ fn link_experimental_targets(
     force: bool,
     self_package_name: Option<&str>,
     compatibility_bin_names: &[String],
+    current_patches: &HashMap<String, PatchedDependencyEntry>,
+    current_lockfile_patches: &lpm_lockfile::LockfilePatches,
+    require_locked_applied_patches: bool,
 ) -> Result<LinkResult, LpmError> {
     if let Some(store_v2) = store_v2 {
         let v2_targets = build_v2_targets(packages, link_targets)?;
+        preflight_v2_patches_before_link(
+            project_dir,
+            current_patches,
+            current_lockfile_patches,
+            require_locked_applied_patches,
+            store_v2,
+            &v2_targets,
+        )?;
         return lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
             project_dir,
             v2_targets,
