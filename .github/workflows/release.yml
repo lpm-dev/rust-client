@@ -511,7 +511,7 @@ jobs:
             os: macos-15-intel
             binary: lpm-darwin-x64
             bundle_platform: darwin-x64
-            timeout_minutes: 180
+            timeout_minutes: 240
           - target: aarch64-apple-darwin
             os: macos-15
             binary: lpm-darwin-arm64
