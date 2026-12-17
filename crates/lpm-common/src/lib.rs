@@ -16,6 +16,7 @@ pub mod error;
 pub mod git_directory;
 pub mod global_fs;
 pub mod integrity;
+pub mod json_edit;
 pub mod known_projects;
 pub mod local_target;
 pub mod lpm_json;
@@ -117,6 +118,7 @@ pub use global_fs::{
     open_or_create_global_directory,
 };
 pub use integrity::{Integrity, IntegrityHasher, SriComparison, compare_sri};
+pub use json_edit::{JsonDocument, JsonEditError};
 pub use local_target::{LocalScheme, LocalTarget};
 pub use lpm_json::{
     LpmJsonAndLocalState, LpmJsonFileState, LpmJsonMutation, LpmJsonTransactionError,

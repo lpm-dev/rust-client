@@ -5,6 +5,7 @@ pub mod bundle;
 pub mod cache;
 pub mod cache_prune;
 pub mod catalog;
+pub mod catalog_migrate;
 pub mod cert;
 pub mod check;
 pub mod completions;

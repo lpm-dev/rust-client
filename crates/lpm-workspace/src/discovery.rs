@@ -1761,6 +1761,15 @@ pub fn read_pnpm_workspace_verify_deps_before_run(
     Ok(config.verify_deps_before_run)
 }
 
+/// Returns `true` when `<root>/pnpm-workspace.yaml` exists and defines one or
+/// more `catalog` / `catalogs` entries.
+pub fn pnpm_workspace_defines_catalogs(root: &Path) -> Result<bool, WorkspaceError> {
+    let Some(config) = read_pnpm_workspace(&root.join("pnpm-workspace.yaml"))? else {
+        return Ok(false);
+    };
+    Ok(config.catalogs.values().any(|entries| !entries.is_empty()))
+}
+
 /// Read pnpm-workspace.yaml and extract package globs plus root catalogs.
 fn read_pnpm_workspace(path: &Path) -> Result<Option<PnpmWorkspaceConfig>, WorkspaceError> {
     let content =
