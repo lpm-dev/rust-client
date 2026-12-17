@@ -793,16 +793,26 @@ fn extract_lpm_registry_pins_from_package_resolved(
         })?;
     let mut coordinates = Vec::new();
     for pin in pins {
-        let Some(identity) = pin.get("identity").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let is_registry = pin
-            .get("kind")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(|kind| kind == "registry");
-        if !is_registry {
+        let kind = pin.get("kind").and_then(serde_json::Value::as_str);
+        if let Some(kind) = kind
+            && kind != "registry"
+        {
             continue;
         }
+        let identity = match pin
+            .get("identity")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            Some(identity) => identity,
+            None if kind == Some("registry") => {
+                return Err(LpmError::Swift(format!(
+                    "Swift lockfile '{}' has a registry pin without an identity",
+                    lockfile_path.display()
+                )));
+            }
+            None => continue,
+        };
         let Some(identifier) = identity.strip_prefix("lpmdev.") else {
             continue;
         };
@@ -835,7 +845,7 @@ async fn validate_swift_resolved_before_cutoff(
     coordinates: &[lpm_registry::ManagedInstallRoot],
     before_cutoff_nanos: i128,
 ) -> Result<(), LpmError> {
-    use futures::{StreamExt as _, TryStreamExt as _};
+    use futures::StreamExt as _;
 
     let mut versions_by_package: std::collections::BTreeMap<
         String,
@@ -849,7 +859,7 @@ async fn validate_swift_resolved_before_cutoff(
     }
     let cutoff = lpm_resolver::format_before_cutoff_nanos_rfc3339(before_cutoff_nanos);
     let concurrency = versions_by_package.len().clamp(1, 8);
-    let fetched = futures::stream::iter(versions_by_package)
+    let mut fetched = futures::stream::iter(versions_by_package)
         .map(|(name, versions)| async move {
             let package_name = lpm_common::PackageName::parse(&name)?;
             let mut metadata = client.get_package_metadata(&package_name).await?;
@@ -863,10 +873,9 @@ async fn validate_swift_resolved_before_cutoff(
             }
             Ok::<_, LpmError>((name, versions, metadata))
         })
-        .buffered(concurrency)
-        .try_collect::<Vec<_>>()
-        .await?;
-    for (name, versions, metadata) in fetched {
+        .buffered(concurrency);
+    while let Some(item) = fetched.next().await {
+        let (name, versions, metadata) = item?;
         for version in versions {
             let published_nanos = metadata
                 .time
@@ -1668,6 +1677,25 @@ exit 0
                         && ctx.package == "@lpm.dev/acme.swift-transitive"
             ),
             "expected PolicyBlocked for @lpm.dev/acme.swift-transitive, got {err:?}"
+        );
+
+        let malformed_lockfile = dir.path().join("Malformed.resolved");
+        std::fs::write(
+            &malformed_lockfile,
+            serde_json::json!({
+                "version": 3,
+                "pins": [
+                    { "kind": "registry", "state": { "version": "2.0.0" } }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let malformed_err = extract_lpm_registry_pins_from_package_resolved(&malformed_lockfile)
+            .expect_err("registry pin missing identity must fail closed");
+        assert!(
+            matches!(malformed_err, LpmError::Swift(_)),
+            "expected LpmError::Swift, got {malformed_err:?}"
         );
     }
 }
