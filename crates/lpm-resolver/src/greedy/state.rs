@@ -184,7 +184,7 @@ impl ResolveWorkStats {
         let direct = miss.public_npm;
         let version_doc_policy_eligible =
             !miss.policy.release_times_needed_for_package(miss.canonical)
-                && !miss.policy.requires_trust_history();
+                && !miss.policy.trust_policy_applies_to_package(miss.canonical);
         if version_doc_policy_eligible {
             self.metadata_edge_miss_version_doc_policy_eligible_count = self
                 .metadata_edge_miss_version_doc_policy_eligible_count

@@ -87,6 +87,7 @@ mod tool_runtime;
 pub mod tools;
 pub mod tools_ui;
 pub mod trust;
+pub(crate) mod trust_policy_exclude;
 pub mod tunnel;
 pub mod uninstall;
 pub mod uninstall_global;

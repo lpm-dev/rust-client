@@ -743,6 +743,77 @@ async fn speculation_refuses_version_without_trust_metadata_under_trust_policy()
     assert_eq!(dispatched, 0);
 }
 
+#[test]
+fn fetch_phase_trust_downgrade_exempts_excluded_and_aged_packages() {
+    use lpm_resolver::{PackagePolicyExclusion, ResolverPolicy, TrustPolicyMode};
+
+    let make_pkg = |name: &str, version: &str, published_at: Option<&str>| InstallPackage {
+        instance_id: None,
+        name: name.to_string(),
+        version: version.to_string(),
+        source: "npm".to_string(),
+        dependencies: Vec::new(),
+        dependency_targets: HashMap::new(),
+        aliases: HashMap::new(),
+        optional_dependencies: None,
+        root_link_names: None,
+        is_direct: true,
+        is_lpm: false,
+        peers: Vec::new(),
+        peer_targets: HashMap::new(),
+        integrity: None,
+        unpacked_size: None,
+        registry_signatures: Vec::new(),
+        registry_published_at: published_at.map(str::to_string),
+        platform: None,
+        node_engine: None,
+        optional: false,
+        tarball_url: None,
+        metadata_checked_for_tarball: false,
+        manifest_fingerprint: None,
+    };
+
+    let policy = ResolverPolicy::new(0, TrustPolicyMode::NoDowngrade)
+        .with_trust_policy_excludes(vec![
+            "legacy-pkg@1.0.0"
+                .parse::<PackagePolicyExclusion>()
+                .unwrap(),
+            "@internal/*".parse::<PackagePolicyExclusion>().unwrap(),
+        ])
+        .with_trust_policy_ignore_after_secs(Some(86_400), Some(1_735_948_800));
+
+    assert!(!super::fetch::trust_downgrade_applies_to_package(
+        &make_pkg("legacy-pkg", "1.0.0", Some("2025-01-05T00:00:00Z")),
+        &policy,
+    ));
+    assert!(super::fetch::trust_downgrade_applies_to_package(
+        &make_pkg("legacy-pkg", "2.0.0", Some("2025-01-05T00:00:00Z")),
+        &policy,
+    ));
+    assert!(!super::fetch::trust_downgrade_applies_to_package(
+        &make_pkg("@internal/tool", "3.0.0", Some("2025-01-05T00:00:00Z")),
+        &policy,
+    ));
+    assert!(!super::fetch::trust_downgrade_applies_to_package(
+        &make_pkg("old-pkg", "1.0.0", Some("2025-01-03T00:00:00Z")),
+        &policy,
+    ));
+    assert!(super::fetch::trust_downgrade_applies_to_package(
+        &make_pkg("new-pkg", "1.0.0", Some("2025-01-05T00:00:00Z")),
+        &policy,
+    ));
+    assert!(super::fetch::trust_downgrade_applies_to_package(
+        &make_pkg("unknown-age", "1.0.0", None),
+        &policy,
+    ));
+
+    let off_policy = ResolverPolicy::new(0, TrustPolicyMode::Off);
+    assert!(!super::fetch::trust_downgrade_applies_to_package(
+        &make_pkg("new-pkg", "1.0.0", Some("2025-01-05T00:00:00Z")),
+        &off_policy,
+    ));
+}
+
 #[tokio::test]
 async fn speculation_coalesces_alias_and_canonical_roots_for_the_same_version() {
     let dispatched = count_dispatched_speculative_frames(

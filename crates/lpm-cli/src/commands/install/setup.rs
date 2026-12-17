@@ -39,6 +39,8 @@ pub(super) struct InstallSetupContext {
     pub(super) resolver_min_age_secs: u64,
     pub(super) release_age_policy: crate::release_age_config::ReleaseAgePolicy,
     pub(super) resolver_trust_policy: lpm_resolver::TrustPolicyMode,
+    pub(super) trust_policy_exclude: Vec<lpm_resolver::TrustPolicyExclusion>,
+    pub(super) trust_policy_ignore_after_secs: Option<u64>,
     pub(super) minimum_release_age_exclude: Vec<String>,
     pub(super) auto_install_peers: bool,
     pub(super) strict_peer_dependencies: bool,
@@ -180,11 +182,14 @@ pub(super) fn prepare_install_setup_context(
         effective_min_age_secs
     };
     let release_age_policy = release_age_config.minimum_release_age_policy;
-    let resolver_trust_policy = crate::trust_policy_config::resolve_runtime_trust_policy(
+    let trust_policy_config = crate::trust_policy_config::resolve_runtime_trust_policy_config(
         &global_config,
         input.policy_project_dir,
         input.json_output,
     )?;
+    let resolver_trust_policy = trust_policy_config.mode;
+    let trust_policy_exclude = trust_policy_config.excludes;
+    let trust_policy_ignore_after_secs = trust_policy_config.ignore_after_secs;
     let minimum_release_age_exclude = release_age_config.minimum_release_age_exclude;
 
     let auto_install_peers = resolve_auto_install_peers(&pkg, &global_config);
@@ -269,6 +274,8 @@ pub(super) fn prepare_install_setup_context(
         resolver_min_age_secs,
         release_age_policy,
         resolver_trust_policy,
+        trust_policy_exclude,
+        trust_policy_ignore_after_secs,
         minimum_release_age_exclude,
         auto_install_peers,
         strict_peer_dependencies,

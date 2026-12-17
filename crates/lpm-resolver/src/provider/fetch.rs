@@ -212,7 +212,7 @@ impl LpmDependencyProvider {
                 {
                     record.cache_info_parse_ms = start.elapsed().as_millis();
                 }
-                if info.needs_trust_metadata(&self.policy) {
+                if info.needs_trust_metadata(&key, &self.policy) {
                     let policy_start = trace_metadata_fetches.then(Instant::now);
                     info = self.fetch_full_policy_info(name, route, &key)?;
                     if let Some(record) = &mut detail

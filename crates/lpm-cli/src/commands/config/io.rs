@@ -655,6 +655,15 @@ pub(super) fn guard_generic_set_against_force_floor(
                 crate::security_floor::reject_looser_trust_policy_write(global, requested)?;
             }
         }
+        crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY => {
+            if let Ok(requested) =
+                crate::trust_policy_config::parse_trust_policy_ignore_after(value)
+            {
+                crate::security_floor::reject_looser_trust_policy_ignore_after_write(
+                    global, requested,
+                )?;
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -695,6 +704,22 @@ pub(super) fn guard_generic_delete_against_force_floor(
                 crate::security_floor::reject_looser_trust_policy_write(
                     global,
                     crate::trust_policy_config::DEFAULT_TRUST_POLICY,
+                )?;
+            }
+        }
+        crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY => {
+            if crate::security_floor::force_security_floor_enabled(global) {
+                let effective = crate::security_approval::load_effective_authorized_posture()?;
+                let post_delete = if effective.sources.trust_policy_ignore_after_secs
+                    == crate::security_approval::PostureSourceKind::ManagedPolicy
+                {
+                    effective.posture.trust_policy_ignore_after_secs()
+                } else {
+                    None
+                };
+                crate::security_floor::reject_looser_trust_policy_ignore_after_write(
+                    global,
+                    post_delete,
                 )?;
             }
         }

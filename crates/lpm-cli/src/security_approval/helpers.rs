@@ -172,6 +172,23 @@ pub fn format_unlock_duration(ttl_secs: u64) -> String {
     format!("{ttl_secs}s")
 }
 
+pub(crate) fn quote_shell_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@/._+=-".contains(&b))
+    {
+        return arg.to_string();
+    }
+    if cfg!(windows) {
+        let escaped = arg.replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        let escaped = arg.replace('\'', "'\\''");
+        format!("'{escaped}'")
+    }
+}
+
 pub(super) fn suggested_unlock_command(
     scope: &str,
     target: UnlockTargetKind,
@@ -186,7 +203,8 @@ pub(super) fn suggested_unlock_command(
         }
     };
     for package in normalized_packages(packages) {
-        command.push_str(&format!(" --package {package}"));
+        command.push_str(" --package ");
+        command.push_str(&quote_shell_arg(&package));
     }
     command
 }

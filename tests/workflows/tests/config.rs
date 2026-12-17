@@ -576,6 +576,192 @@ fn noop_install_rejects_hand_edited_weaker_trust_policy_after_up_to_date_install
 }
 
 #[test]
+fn config_trust_policy_exclude_list_defaults_to_empty_and_guards_additions() {
+    let project = TempProject::empty(r#"{"name":"config-trust-excludes","version":"1.0.0"}"#);
+
+    let list = lpm(&project)
+        .args(["--json", "config", "trust-policy-exclude", "list"])
+        .output()
+        .expect("failed to run lpm config trust-policy-exclude list");
+    assert!(list.status.success());
+    let list_envelope: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    insta::assert_json_snapshot!(list_envelope, @r###"
+    {
+      "success": true,
+      "schema_version": 1,
+      "command": "config trust-policy-exclude",
+      "scope": "user",
+      "action": "list",
+      "changed": false,
+      "normalized": false,
+      "count": 0,
+      "exclusions": []
+    }
+    "###);
+
+    let add = lpm(&project)
+        .args([
+            "--json",
+            "config",
+            "trust-policy-exclude",
+            "add",
+            "legacy@1.0.0",
+        ])
+        .output()
+        .unwrap();
+    let add_env = assertions::assert_security_approval_required(&add);
+    assert_eq!(
+        add_env["error"]["requested_scopes"],
+        serde_json::json!(["trust-policy-disable"])
+    );
+
+    let add_scope = lpm(&project)
+        .args(["--json", "config", "trust-policy-exclude", "add", "@org/*"])
+        .output()
+        .unwrap();
+    let add_scope_env = assertions::assert_security_approval_required(&add_scope);
+    let suggested = add_scope_env["error"]["suggested_command"]
+        .as_str()
+        .expect("suggested command");
+    assert!(
+        suggested.contains("'@org/*'") || suggested.contains("\"@org/*\""),
+        "wildcard exclusion suggestion must be shell-quoted, got: {suggested}"
+    );
+
+    let set_array = lpm(&project)
+        .args(["--json", "config", "set", "trust-policy-exclude", "legacy"])
+        .output()
+        .unwrap();
+    assert!(!set_array.status.success());
+}
+
+#[test]
+fn config_trust_policy_exclude_remove_normalizes_unsorted_duplicate_entries() {
+    let project = TempProject::empty(r#"{"name":"config-trust-normalize","version":"1.0.0"}"#);
+    seed_config(
+        &project,
+        "trust-policy-exclude = [\"zlib@1.0.0\", \"alpha\", \"zlib@1.0.0\"]\n",
+    );
+
+    let remove = lpm(&project)
+        .args([
+            "--json",
+            "config",
+            "trust-policy-exclude",
+            "remove",
+            "nonexistent",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        remove.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&remove.stdout),
+        String::from_utf8_lossy(&remove.stderr)
+    );
+    let env: serde_json::Value = serde_json::from_slice(&remove.stdout).unwrap();
+    assert_eq!(env["changed"], false);
+    assert_eq!(env["normalized"], true);
+    assert_eq!(
+        env["exclusions"],
+        serde_json::json!(["alpha", "zlib@1.0.0"])
+    );
+}
+
+#[test]
+fn config_trust_policy_ignore_after_persists_explicit_zero_for_off_and_guards_loosening() {
+    let project = TempProject::empty(r#"{"name":"config-trust-ignore-after","version":"1.0.0"}"#);
+
+    let ignore_off = lpm(&project)
+        .args([
+            "--json",
+            "config",
+            "trust-policy-ignore-after",
+            "--set",
+            "off",
+        ])
+        .output()
+        .unwrap();
+    assert!(ignore_off.status.success());
+    let ignore_off_env: serde_json::Value = serde_json::from_slice(&ignore_off.stdout).unwrap();
+    insta::assert_json_snapshot!(ignore_off_env, @r###"
+    {
+      "success": true,
+      "trust-policy-ignore-after-secs": 0,
+      "formatted": "off"
+    }
+    "###);
+    let config_toml = std::fs::read_to_string(project.home().join(".lpm/config.toml")).unwrap();
+    assert!(
+        config_toml.contains("trust-policy-ignore-after-secs = 0"),
+        "setting ignore-after to off must persist explicit 0 so it overrides inherited posture; got:\n{config_toml}"
+    );
+
+    let set_off = lpm(&project)
+        .args([
+            "--json",
+            "config",
+            "set",
+            "trust-policy-ignore-after-secs",
+            "off",
+        ])
+        .output()
+        .unwrap();
+    assert!(set_off.status.success());
+    let set_off_env: serde_json::Value = serde_json::from_slice(&set_off.stdout).unwrap();
+    assert_eq!(set_off_env["value"], serde_json::json!(0));
+
+    let ignore_loosen = lpm(&project)
+        .args([
+            "--json",
+            "config",
+            "trust-policy-ignore-after",
+            "--set",
+            "30d",
+        ])
+        .output()
+        .unwrap();
+    let ignore_env = assertions::assert_security_approval_required(&ignore_loosen);
+    assert_eq!(
+        ignore_env["error"]["requested_scopes"],
+        serde_json::json!(["trust-policy-disable"])
+    );
+}
+
+#[test]
+fn install_requires_approval_for_unapproved_trust_policy_exclude_only_when_no_downgrade_active() {
+    let project =
+        TempProject::empty(r#"{"name":"config-trust-runtime-exclude","version":"1.0.0"}"#);
+
+    // With trust-policy = no-downgrade, a hand-edited unapproved exclude fails closed.
+    seed_config(
+        &project,
+        "trust-policy = \"no-downgrade\"\ntrust-policy-exclude = [\"legacy@1.0.0\"]\n",
+    );
+    let install_out = lpm(&project).args(["--json", "install"]).output().unwrap();
+    let install_env = assertions::assert_security_approval_required(&install_out);
+    assert_eq!(
+        install_env["error"]["requested_scopes"],
+        serde_json::json!(["trust-policy-disable"])
+    );
+
+    // With trust-policy = off, stale exclusions do not block installs.
+    let off_project =
+        TempProject::empty(r#"{"name":"config-trust-runtime-off","version":"1.0.0"}"#);
+    seed_config(&off_project, "trust-policy-exclude = [\"legacy@1.0.0\"]\n");
+    let off_out = lpm(&off_project)
+        .args(["--json", "install"])
+        .output()
+        .unwrap();
+    assert!(
+        off_out.status.success(),
+        "trust-policy = off must not fail on stale trust-policy-exclude; stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&off_out.stdout),
+        String::from_utf8_lossy(&off_out.stderr)
+    );
+}
+
+#[test]
 fn config_socket_section_and_editor_point_scripts_at_the_setting() {
     let project = TempProject::empty(r#"{"name":"config-socket-editor","version":"1.0.0"}"#);
 
@@ -1540,6 +1726,8 @@ fn config_list_json_reports_every_known_effective_key() {
             "sigstore.availability",
             "signatures",
             "trust-policy",
+            "trust-policy-ignore-after-secs",
+            "trust-policy-exclude",
             "typosquat-guard",
             "firewall.mode",
             "firewall.npm.policies.trusted_public_malicious_advisories",

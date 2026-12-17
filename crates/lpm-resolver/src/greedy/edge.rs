@@ -249,7 +249,8 @@ fn process_edge_inner(
             }
         }
         if state.policy.trust_policy().is_no_downgrade()
-            && let Some(reason) = trust_downgrade_violation(info, &target_version)
+            && let Some(reason) =
+                trust_downgrade_violation(&edge.canonical, info, &target_version, &state.policy)
         {
             return handle_policy_blocked(
                 edge,

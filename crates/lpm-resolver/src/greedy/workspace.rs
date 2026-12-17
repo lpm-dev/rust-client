@@ -1927,7 +1927,7 @@ fn select_union_peer_candidate<'a>(
     // Versions known from partial metadata can be chosen only where nothing
     // the history holds could rank above them or change what's allowed.
     let known_versions_settle = !partial
-        || (!policy.requires_trust_history()
+        || (!policy.trust_policy_applies_to_package(&canonical_key)
             && !policy.release_age_applies_to_package(&canonical_key)
             && (overrides.is_empty() || !overrides.may_match_package(canonical)));
     let selected = |version: &crate::NpmVersion| UnionPeerCandidate::Selected {

@@ -1903,6 +1903,8 @@ async fn run_with_options_under_store_lock(
         resolver_min_age_secs,
         release_age_policy,
         resolver_trust_policy,
+        trust_policy_exclude,
+        trust_policy_ignore_after_secs,
         minimum_release_age_exclude,
         auto_install_peers,
         strict_peer_dependencies,
@@ -2359,7 +2361,12 @@ async fn run_with_options_under_store_lock(
                 direct_canonicals,
             ),
         }
-    };
+    }
+    .with_trust_policy_excludes(trust_policy_exclude)
+    .with_trust_policy_ignore_after_secs(
+        trust_policy_ignore_after_secs,
+        release_age_reference_unix,
+    );
 
     if offline {
         return run_offline_install_phase(OfflineInstallInput {
@@ -3021,7 +3028,7 @@ async fn run_with_options_under_store_lock(
         current_patches: &current_patches,
         current_lockfile_patches: &current_lockfile_patches,
         lockfile_provenance: &lockfile_provenance,
-        trust_no_downgrade: resolver_trust_policy.is_no_downgrade(),
+        trust_policy: &resolver_policy,
         used_lockfile,
         verified_local_archives,
         fresh_non_registry_materialized,

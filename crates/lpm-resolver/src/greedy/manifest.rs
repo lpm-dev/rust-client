@@ -435,7 +435,7 @@ async fn fetch_metadata_for_resolver_inner(
             (info, dist_tags, latest_version, version_count, false, None)
         };
 
-    if info.needs_trust_metadata(policy) {
+    if info.needs_trust_metadata(canonical, policy) {
         drop(abbreviated_permit.take());
         let _policy_permit = match policy_semaphore {
             Some(sem) => Arc::clone(sem).acquire_owned().await.ok(),
@@ -1179,7 +1179,7 @@ pub(super) fn exact_metadata_fast_path_eligible(
     canonical: &CanonicalKey,
     policy: &ResolverPolicy,
 ) -> bool {
-    !policy.requires_trust_history()
+    !policy.trust_policy_applies_to_package(canonical)
         && !policy.release_times_needed_for_package(canonical)
         && reads_public_npm(client, route_table, canonical)
 }
@@ -1196,7 +1196,7 @@ pub(super) fn exact_document_lane_eligible(
     canonical: &CanonicalKey,
     policy: &ResolverPolicy,
 ) -> bool {
-    if policy.requires_trust_history() {
+    if policy.trust_policy_applies_to_package(canonical) {
         return false;
     }
     let CanonicalKey::Npm { name } = canonical else {
@@ -1701,7 +1701,9 @@ pub(super) async fn hydrate_cached_manifest_for_edge(
     exact_version: Option<&str>,
     include_speculation: bool,
 ) -> FetchResult {
-    let needs_trust = info.needs_trust_metadata(policy);
+    let exact_npm_version = exact_version.and_then(|version| NpmVersion::parse(version).ok());
+    let needs_trust =
+        info.needs_trust_metadata_for_version(canonical, exact_npm_version.as_ref(), policy);
     let needs_release_time = info.needs_release_time_metadata(canonical, policy);
     let needs_platform = match exact_version {
         Some(version) => info.needs_platform_metadata_for_version(version),
@@ -1889,7 +1891,9 @@ pub(super) async fn ensure_policy_metadata_for_cached_manifest_for_edge(
     trace_metadata_fetches: bool,
     exact_version: Option<&str>,
 ) -> Result<Arc<CachedPackageInfo>, ResolveError> {
-    let needs_trust = info.needs_trust_metadata(policy);
+    let exact_npm_version = exact_version.and_then(|version| NpmVersion::parse(version).ok());
+    let needs_trust =
+        info.needs_trust_metadata_for_version(canonical, exact_npm_version.as_ref(), policy);
     let needs_release_time = info.needs_release_time_metadata(canonical, policy);
     let needs_platform = match exact_version {
         Some(version) => info.needs_platform_metadata_for_version(version),

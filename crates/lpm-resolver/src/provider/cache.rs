@@ -530,7 +530,7 @@ impl LpmDependencyProvider {
             .get(key)
             .map(|info| (**info).clone())
             .ok_or_else(|| ProviderError::Registry(format!("npm:{name}: metadata cache miss")))?;
-        let fetched_full_policy_metadata = info.needs_trust_metadata(&self.policy);
+        let fetched_full_policy_metadata = info.needs_trust_metadata(key, &self.policy);
         let mut info = if fetched_full_policy_metadata {
             self.fetch_full_policy_info(name, route.clone(), key)?
         } else {

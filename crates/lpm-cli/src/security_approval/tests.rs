@@ -541,6 +541,330 @@ fn force_security_floor_enforces_local_signed_trust_policy_under_looser_managed_
 }
 
 #[test]
+fn trust_policy_ignore_after_enabling_or_shortening_requires_approval_while_lengthening_or_clearing_is_free()
+ {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        let error = without_test_native_auth(|| {
+            authorize_persistent_trust_policy_ignore_after(
+                Some(30 * 86_400),
+                None,
+                true,
+                "lpm config trust-policy-ignore-after --set 30d",
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            LpmError::SecurityApprovalRequired(ref approval)
+                if approval.requested_scopes == ["trust-policy-disable"]
+        ));
+
+        authorize_persistent_trust_policy_ignore_after(
+            Some(30 * 86_400),
+            None,
+            false,
+            "lpm config trust-policy-ignore-after --set 30d",
+        )
+        .unwrap();
+        assert_eq!(
+            load_authorized_posture()
+                .unwrap()
+                .trust_policy_ignore_after_secs(),
+            Some(30 * 86_400)
+        );
+
+        without_test_native_auth(|| {
+            authorize_persistent_trust_policy_ignore_after(
+                Some(180 * 86_400),
+                None,
+                true,
+                "lpm config trust-policy-ignore-after --set 180d",
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            load_authorized_posture()
+                .unwrap()
+                .trust_policy_ignore_after_secs(),
+            Some(180 * 86_400)
+        );
+
+        let shorten_err = without_test_native_auth(|| {
+            authorize_persistent_trust_policy_ignore_after(
+                Some(60 * 86_400),
+                None,
+                true,
+                "lpm config trust-policy-ignore-after --set 60d",
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(
+            shorten_err,
+            LpmError::SecurityApprovalRequired(ref approval)
+                if approval.requested_scopes == ["trust-policy-disable"]
+        ));
+
+        without_test_native_auth(|| {
+            authorize_persistent_trust_policy_ignore_after(
+                None,
+                None,
+                true,
+                "lpm config trust-policy-ignore-after --set off",
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            load_authorized_posture()
+                .unwrap()
+                .trust_policy_ignore_after_secs(),
+            None
+        );
+    });
+}
+
+#[test]
+fn adding_trust_policy_exclusion_requires_approval_even_when_trust_policy_is_off_and_removing_is_free()
+ {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        let error = without_test_native_auth(|| {
+            authorize_persistent_trust_policy_exclusion(
+                "legacy-pkg@1.0.0",
+                true,
+                true,
+                "lpm config trust-policy-exclude add legacy-pkg@1.0.0",
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            LpmError::SecurityApprovalRequired(ref approval)
+                if approval.requested_scopes == ["trust-policy-disable"]
+        ));
+
+        authorize_persistent_trust_policy_exclusion(
+            "legacy-pkg@1.0.0",
+            true,
+            false,
+            "lpm config trust-policy-exclude add legacy-pkg@1.0.0",
+        )
+        .unwrap();
+        assert_eq!(
+            load_authorized_posture().unwrap().trust_policy_exclude,
+            vec!["legacy-pkg@1.0.0".to_string()]
+        );
+
+        without_test_native_auth(|| {
+            authorize_persistent_trust_policy_exclusion(
+                "legacy-pkg@1.0.0",
+                false,
+                true,
+                "lpm config trust-policy-exclude remove legacy-pkg@1.0.0",
+            )
+        })
+        .unwrap();
+        assert!(
+            load_authorized_posture()
+                .unwrap()
+                .trust_policy_exclude
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn runtime_unapproved_trust_policy_exclude_and_shorter_ignore_after_require_unlock() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    with_test_env(temp.path(), || {
+        let exclude_err = without_test_native_auth(|| {
+            ensure_runtime_trust_policy_excludes_authorized(
+                &project,
+                true,
+                &["legacy-pkg@1.0.0".to_string()],
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(
+            exclude_err,
+            LpmError::SecurityApprovalRequired(ref approval)
+                if approval.requested_scopes == ["trust-policy-disable"]
+        ));
+
+        let ignore_err = without_test_native_auth(|| {
+            resolve_runtime_trust_policy_ignore_after(
+                &project,
+                true,
+                crate::trust_policy_config::TrustPolicyIgnoreAfterRequest {
+                    secs: Some(86_400),
+                    source: crate::trust_policy_config::TrustPolicyRequestSource::Config,
+                },
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(
+            ignore_err,
+            LpmError::SecurityApprovalRequired(ref approval)
+                if approval.requested_scopes == ["trust-policy-disable"]
+        ));
+    });
+}
+
+#[test]
+fn managed_trust_policy_without_ignore_after_blocks_local_ignore_after_weakening() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    with_test_env(temp.path(), || {
+        write_managed_policy(temp.path(), "trust-policy = \"no-downgrade\"\n");
+
+        let effective = load_effective_authorized_posture().unwrap();
+        assert_eq!(effective.posture.trust_policy_ignore_after_secs(), None);
+        assert_eq!(
+            effective.sources.trust_policy_ignore_after_secs,
+            PostureSourceKind::ManagedPolicy
+        );
+
+        let err = authorize_persistent_trust_policy_ignore_after(
+            Some(60),
+            None,
+            true,
+            "lpm config trust-policy-ignore-after --set 60s",
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), "security_floor");
+    });
+}
+
+#[test]
+fn managed_trust_policy_clears_previously_approved_exclusions_at_runtime() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    with_test_env(temp.path(), || {
+        authorize_persistent_trust_policy_exclusion(
+            "legacy-pkg@1.0.0",
+            true,
+            true,
+            "lpm config trust-policy-exclude add legacy-pkg@1.0.0",
+        )
+        .unwrap();
+        assert_eq!(
+            load_authorized_posture().unwrap().trust_policy_exclude,
+            vec!["legacy-pkg@1.0.0".to_string()]
+        );
+
+        write_managed_policy(temp.path(), "trust-policy = \"no-downgrade\"\n");
+
+        let effective = load_effective_authorized_posture().unwrap();
+        assert!(effective.posture.trust_policy_exclude.is_empty());
+
+        let err = without_test_native_auth(|| {
+            ensure_runtime_trust_policy_excludes_authorized(
+                &project,
+                true,
+                &["legacy-pkg@1.0.0".to_string()],
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.error_code(), "security_floor");
+    });
+}
+
+#[test]
+fn tightening_under_looser_managed_ignore_after_still_guards_local_signed_posture() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        // Local signed posture is None (strictest), while managed policy permits 180d.
+        persist_authorized_posture(&AuthorizedPosture::default()).unwrap();
+        write_managed_policy(
+            temp.path(),
+            "trust-policy = \"no-downgrade\"\ntrust-policy-ignore-after-secs = 15552000\n",
+        );
+
+        // Requesting 365d tightens relative to 180d managed window, but loosens local None.
+        let err = without_test_native_auth(|| {
+            authorize_persistent_trust_policy_ignore_after(
+                Some(365 * 86_400),
+                None,
+                true,
+                "lpm config trust-policy-ignore-after --set 1y",
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(err, LpmError::SecurityApprovalRequired(_)));
+        assert_eq!(
+            load_authorized_posture()
+                .unwrap()
+                .trust_policy_ignore_after_secs(),
+            None
+        );
+    });
+}
+
+#[test]
+fn managed_ignore_after_only_policy_names_ignore_after_key_in_error() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        write_managed_policy(temp.path(), "trust-policy-ignore-after-secs = 31536000\n");
+
+        let err = authorize_persistent_trust_policy_ignore_after(
+            Some(86_400),
+            None,
+            true,
+            "lpm config trust-policy-ignore-after --set 1d",
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), "security_floor");
+        assert!(
+            err.to_string().contains("trust-policy-ignore-after-secs"),
+            "expected error to name trust-policy-ignore-after-secs, got: {err}"
+        );
+    });
+}
+
+#[test]
+fn force_floor_allows_tightening_inherited_ignore_after_and_blocks_loosening_delete() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        write_managed_policy(temp.path(), "trust-policy-ignore-after-secs = 2592000\n");
+
+        // Absent config key inherits managed 30d; tightening to 180d is allowed under force floor.
+        let absent_table: toml::Table = toml::from_str("force-security-floor = true\n").unwrap();
+        let absent_global = crate::commands::config::GlobalConfig::from_table(absent_table);
+        crate::security_floor::reject_looser_trust_policy_ignore_after_write(
+            &absent_global,
+            Some(180 * 86_400),
+        )
+        .expect("tightening an inherited ignore-after window must be allowed under force floor");
+
+        // Explicit local 0 under managed 30d blocks loosening back to managed 30d.
+        let strict_table: toml::Table =
+            toml::from_str("force-security-floor = true\ntrust-policy-ignore-after-secs = 0\n")
+                .unwrap();
+        let strict_global = crate::commands::config::GlobalConfig::from_table(strict_table);
+        let err = crate::security_floor::reject_looser_trust_policy_ignore_after_write(
+            &strict_global,
+            Some(2_592_000),
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), "security_floor");
+    });
+}
+
+#[test]
+fn quote_shell_arg_quotes_shell_metacharacters_and_preserves_plain_names() {
+    assert_eq!(quote_shell_arg("lodash@4.17.21"), "lodash@4.17.21");
+    assert_eq!(quote_shell_arg("@scope/pkg-1_2+3"), "@scope/pkg-1_2+3");
+    let wildcard = quote_shell_arg("@org/*");
+    assert!(wildcard.starts_with('\'') || wildcard.starts_with('"'));
+    let subshell = quote_shell_arg("@org/$(id)");
+    assert!(subshell.starts_with('\'') || subshell.starts_with('"'));
+}
+
+#[test]
 fn runtime_source_analysis_disable_requires_project_unlock_when_posture_is_enabled() {
     let temp = tempdir().unwrap();
     let project = temp.path().join("project");

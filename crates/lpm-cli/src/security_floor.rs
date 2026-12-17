@@ -413,6 +413,32 @@ fn reject_below_floor(
                     .to_owned(),
             )
         }
+        Setting::TrustPolicyIgnoreAfterSecs(requested) => {
+            if requested.is_none() {
+                return Ok(());
+            }
+            let config_req = crate::trust_policy_config::trust_policy_ignore_after_request(global)?;
+            let posture_floor = crate::security_approval::load_effective_authorized_posture()?
+                .posture
+                .trust_policy_ignore_after_secs();
+            let floor = match config_req.source {
+                crate::trust_policy_config::TrustPolicyRequestSource::Default => posture_floor,
+                crate::trust_policy_config::TrustPolicyRequestSource::Config => {
+                    match (config_req.secs, posture_floor) {
+                        (None, _) | (_, None) => None,
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                    }
+                }
+            };
+            if !crate::trust_policy_config::trust_policy_ignore_after_loosens(requested, floor) {
+                return Ok(());
+            }
+            return Err(security_floor_write_error(
+                crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY,
+                crate::trust_policy_config::format_trust_policy_ignore_after(requested),
+                crate::trust_policy_config::format_trust_policy_ignore_after(floor),
+            ));
+        }
     };
     Err(security_floor_write_error(knob, requested, floor))
 }
@@ -496,6 +522,28 @@ pub fn reject_looser_trust_policy_write(
     requested: lpm_resolver::TrustPolicyMode,
 ) -> Result<(), LpmError> {
     reject_looser_writes(global, &[PersistentSecuritySetting::TrustPolicy(requested)])
+}
+
+pub fn reject_looser_trust_policy_ignore_after_write(
+    global: &GlobalConfig,
+    requested: Option<u64>,
+) -> Result<(), LpmError> {
+    reject_looser_writes(
+        global,
+        &[PersistentSecuritySetting::TrustPolicyIgnoreAfterSecs(
+            requested,
+        )],
+    )
+}
+
+pub fn reject_trust_policy_exclusion_addition(global: &GlobalConfig) -> Result<(), LpmError> {
+    if !force_security_floor_enabled(global) {
+        return Ok(());
+    }
+    Err(LpmError::SecurityFloor(
+        "cannot add to `trust-policy-exclude` while `force-security-floor = true` is set in ~/.lpm/config.toml."
+            .to_string(),
+    ))
 }
 
 pub fn current_firewall_floor(

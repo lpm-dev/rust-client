@@ -154,7 +154,7 @@ pub(super) fn authorize(
         options.reserve_stdout,
     )?;
     let effective_posture = security_approval::load_effective_authorized_posture()?;
-    crate::trust_policy_config::resolve_runtime_trust_policy_with_effective(
+    crate::trust_policy_config::authorize_runtime_trust_policy_config_with_effective(
         &effective_posture,
         &global,
         project_dir,
