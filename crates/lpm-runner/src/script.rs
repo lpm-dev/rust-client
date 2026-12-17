@@ -1418,7 +1418,7 @@ pub fn run_script_captured_with_reserved_stdout(
         bin_hint,
         true,
         |command, passive| {
-            shell::spawn_shell_tee_with_reserved_stdout_observed(command, reserve_stdout, passive)
+            shell::spawn_shell_tee_with_reserved_stdout(command, reserve_stdout, passive)
         },
     )
     .map_err(without_echoed_output)
@@ -1887,7 +1887,7 @@ pub fn run_script_prefixed(
         env_mode,
         bin_hint,
         true,
-        |command, passive| shell::spawn_shell_prefixed_observed(command, prefix, color, passive),
+        |command, passive| shell::spawn_shell_prefixed(command, prefix, color, passive),
     )
 }
 
@@ -2031,7 +2031,7 @@ fn run_command_prefixed_named_with_config(
         || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
         config,
     );
-    let captured = shell::spawn_shell_prefixed_observed(
+    let captured = shell::spawn_shell_prefixed(
         &ShellCommand {
             command: &full_cmd,
             cwd: project_dir,
@@ -2720,7 +2720,7 @@ fn run_command_captured_named_with_config(
         || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
         config,
     );
-    let captured = shell::spawn_shell_tee_with_reserved_stdout_observed(
+    let captured = shell::spawn_shell_tee_with_reserved_stdout(
         &ShellCommand {
             command: &full_cmd,
             cwd: project_dir,
@@ -3096,7 +3096,7 @@ pub fn run_script_captured_with_config(
         config,
         true,
         |command, passive| {
-            shell::spawn_shell_tee_with_reserved_stdout_observed(command, reserve_stdout, passive)
+            shell::spawn_shell_tee_with_reserved_stdout(command, reserve_stdout, passive)
         },
     )
     .map_err(without_echoed_output)
@@ -3142,7 +3142,7 @@ pub fn run_script_prefixed_with_config(
         hint,
         config,
         true,
-        |command, passive| shell::spawn_shell_prefixed_observed(command, prefix, color, passive),
+        |command, passive| shell::spawn_shell_prefixed(command, prefix, color, passive),
     )
 }
 pub fn run_task_command_with_config(

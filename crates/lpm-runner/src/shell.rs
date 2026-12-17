@@ -943,18 +943,11 @@ pub struct CapturedOutput {
 /// into strings so stored data keeps its original semantics. Cache replay must
 /// sanitize the captured strings again at its terminal boundary.
 pub fn spawn_shell_tee(cmd: &ShellCommand) -> Result<CapturedOutput, LpmError> {
-    spawn_shell_tee_with_reserved_stdout(cmd, false)
+    spawn_shell_tee_with_reserved_stdout(cmd, false, None)
 }
 
 /// Capture both streams, with optional live stdout routing to stderr.
 pub fn spawn_shell_tee_with_reserved_stdout(
-    cmd: &ShellCommand,
-    reserve_stdout: bool,
-) -> Result<CapturedOutput, LpmError> {
-    spawn_shell_tee_with_reserved_stdout_observed(cmd, reserve_stdout, None)
-}
-
-pub(crate) fn spawn_shell_tee_with_reserved_stdout_observed(
     cmd: &ShellCommand,
     reserve_stdout: bool,
     mut passive_session: Option<crate::passive_session::PassiveSessionConfig>,
@@ -1058,19 +1051,12 @@ pub(crate) fn spawn_shell_capture_observed(
     }
     command.env("PATH", cmd.path);
 
-    spawn_command_capture_observed(command, cmd.command, passive_session)
+    spawn_command_capture(command, cmd.command, passive_session)
 }
 
 /// Spawn a configured direct command with null stdin and bounded captured
 /// stdout/stderr.
 pub fn spawn_command_capture(
-    command: Command,
-    display_name: &str,
-) -> Result<CapturedOutput, LpmError> {
-    spawn_command_capture_observed(command, display_name, None)
-}
-
-fn spawn_command_capture_observed(
     mut command: Command,
     display_name: &str,
     mut passive_session: Option<crate::passive_session::PassiveSessionConfig>,
@@ -1168,14 +1154,6 @@ pub fn print_prefixed_output(output: &str, prefix: &str, color: &str) {
 /// Prefixes and child lines are sanitized before LPM-owned styling is added.
 /// Captured strings remain verbatim and must be sanitized by any later renderer.
 pub fn spawn_shell_prefixed(
-    cmd: &ShellCommand,
-    prefix: &str,
-    color: &str,
-) -> Result<CapturedOutput, LpmError> {
-    spawn_shell_prefixed_observed(cmd, prefix, color, None)
-}
-
-pub(crate) fn spawn_shell_prefixed_observed(
     cmd: &ShellCommand,
     prefix: &str,
     color: &str,
@@ -1588,6 +1566,7 @@ mod tests {
             },
             "my-task",
             "36",
+            None,
         )
         .unwrap();
 
