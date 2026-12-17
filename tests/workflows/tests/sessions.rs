@@ -713,10 +713,27 @@ fn script_shortcut_start_publishes_a_verified_session_with_script_label_and_clea
         r#"{"name":"storefront-api","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
     )
     .unwrap();
-    std::fs::write(checkout.join("server.js"), SERVER_JS).unwrap();
+    let stoppable_server_js = r#"
+const fs = require("fs");
+const net = require("net");
+const server = net.createServer();
+server.listen(Number(process.env.PORT), "127.0.0.1", () => {
+  const timer = setInterval(() => {
+    if (fs.existsSync("stop.flag")) {
+      clearInterval(timer);
+      server.close(() => process.exit(0));
+    }
+  }, 50);
+  setTimeout(() => {
+    clearInterval(timer);
+    server.close(() => process.exit(0));
+  }, 20000);
+});
+"#;
+    std::fs::write(checkout.join("server.js"), stoppable_server_js).unwrap();
     let port = free_port();
 
-    let server = start_script_server(&project, &checkout, port, &["start"], &[]);
+    let mut server = start_script_server(&project, &checkout, port, &["start"], &[]);
     let listed = wait_for_ready_sessions(&project, 1);
     let session = &listed["sessions"][0];
     assert_eq!(session["service"], serde_json::Value::Null);
@@ -739,6 +756,25 @@ fn script_shortcut_start_publishes_a_verified_session_with_script_label_and_clea
         "expected script name in terminal list:\n{stdout}"
     );
 
+    // Signal the server to exit cleanly so `lpm start` unwinds normally on all
+    // platforms (including Windows, where `DevServer::drop` hard-kills).
+    std::fs::write(checkout.join("stop.flag"), "stop").unwrap();
+    let child = server.child.as_mut().unwrap();
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "expected clean exit from lpm start, got {status}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "lpm start did not exit after stop.flag was written"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     drop(server);
 
     // Assert the `.json` record file itself was removed on disk (not merely
@@ -1079,4 +1115,29 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(status.success(), "expected clean exit, got {status}");
+}
+
+#[cfg(unix)]
+#[test]
+fn dual_stack_node_script_publishes_localhost_preview_url_and_reports_listening() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("dual-stack");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(
+        checkout.join("package.json"),
+        r#"{"name":"dual-stack","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(checkout.join("server.js"), DUAL_STACK_SERVER_JS).unwrap();
+    let port = free_port();
+
+    let _server = start_script_server(&project, &checkout, port, &["start"], &[]);
+    let listed = wait_for_ready_sessions(&project, 1);
+    let session = &listed["sessions"][0];
+    assert_eq!(session["script"], "start");
+    assert_eq!(
+        session["preview"]["url"],
+        format!("http://localhost:{port}/")
+    );
+    assert_eq!(session["preview"]["listening"], true);
 }

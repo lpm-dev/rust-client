@@ -1,11 +1,13 @@
 //! Passive session publishing for long-lived servers launched via `lpm run`
 //! or script shortcuts (such as `lpm start`, `lpm preview`, `lpm storybook`).
 //!
-//! Ordinary scripts keep inherited stdio/TTY untouched and incur zero observer
-//! threads, zero CSPRNG work, and zero listener-table scans unless the child
-//! stays running past [`INITIAL_DELAY`]. Discovery relies strictly on OS
-//! listener ownership and process identity without opening unsolicited TCP
-//! connections to the script's server.
+//! Ordinary unmasked scripts keep inherited stdio/TTY untouched and incur zero
+//! observer threads, zero CSPRNG work, and zero listener-table scans unless the
+//! child stays running past [`INITIAL_DELAY`] (masked `child_io` interposer
+//! paths start a sleeping observer thread that still skips scans until
+//! [`INITIAL_DELAY`]). Discovery relies strictly on OS listener ownership and
+//! process identity without opening unsolicited TCP connections to the script's
+//! server.
 
 use crate::dev_endpoint::DevEndpoint;
 use crate::dev_session::{
@@ -49,7 +51,6 @@ const EXCLUDED_PASSIVE_PORTS: &[u16] = &[
     6379,  // Redis
     6380,  // Redis TLS
     6499,  // Bun inspector
-    8888,  // Jupyter
     9092,  // Kafka
     9200,  // Elasticsearch
     9222,  // Chrome DevTools Protocol
@@ -63,7 +64,9 @@ const NODE_INSPECTOR_PORT_RANGE: std::ops::RangeInclusive<u16> = 9229..=9249;
 
 const CONFIRM_DELAY: Duration = Duration::from_millis(150);
 const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const MAX_POLL_INTERVAL: Duration = Duration::from_secs(8);
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const EARLY_CLAIM_RECHECK_INTERVAL: Duration = Duration::from_millis(300);
+const EARLY_CLAIM_RECHECK_COUNT: u8 = 3;
 const OWNER_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const KEEPER_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const LISTENER_SCAN_BUDGET: Duration = Duration::from_secs(2);
@@ -225,7 +228,7 @@ impl PassiveSessionGuard {
     /// Start passive observation after [`INITIAL_DELAY`] (used by interposer
     /// paths that cannot hook `ChildWait`).
     pub(crate) fn start_delayed(root_pid: u32, config: PassiveSessionConfig) -> Option<Self> {
-        let root_identity = ports::process_identity_for_pid(root_pid);
+        let root_identity = ports::process_identity_for_pid(root_pid)?;
         Self::start_with_timing(
             root_pid,
             root_identity,
@@ -242,7 +245,7 @@ impl PassiveSessionGuard {
         started_at_ms: u64,
         config: PassiveSessionConfig,
     ) -> Option<Self> {
-        let root_identity = ports::process_identity_for_pid(root_pid);
+        let root_identity = ports::process_identity_for_pid(root_pid)?;
         Self::start_with_timing(
             root_pid,
             root_identity,
@@ -257,7 +260,7 @@ impl PassiveSessionGuard {
 
     fn start_with_timing(
         root_pid: u32,
-        root_identity: Option<ProcessIdentity>,
+        root_identity: ProcessIdentity,
         started_at_ms: u64,
         config: PassiveSessionConfig,
         timing: ObserverTiming,
@@ -350,18 +353,27 @@ struct ActiveLease {
     lease: DevSessionLease,
     candidate: PassiveCandidate,
     last_full_check: Instant,
+    early_claim_rechecks_remaining: u8,
 }
 
-fn root_matches_identity(root_pid: u32, expected: Option<&ProcessIdentity>) -> bool {
-    match expected {
-        Some(expected) => ports::process_identity_for_pid(root_pid).as_ref() == Some(expected),
-        None => ports::process_is_running(root_pid),
-    }
+fn root_matches_identity(root_pid: u32, expected: &ProcessIdentity) -> bool {
+    ports::process_identity_for_pid(root_pid)
+        .is_some_and(|current| current.same_process_across_exec(expected))
+}
+
+fn should_yield_to_claim(claim: OwnerClaim) -> bool {
+    matches!(
+        claim,
+        OwnerClaim::Native
+            | OwnerClaim::Passive {
+                from_descendant: false
+            }
+    )
 }
 
 fn run_observer(
     root_pid: u32,
-    root_identity: Option<ProcessIdentity>,
+    root_identity: ProcessIdentity,
     started_at_ms: u64,
     config: PassiveSessionConfig,
     timing: ObserverTiming,
@@ -373,7 +385,7 @@ fn run_observer(
     {
         return;
     }
-    if cancel.load(Ordering::Acquire) || !root_matches_identity(root_pid, root_identity.as_ref()) {
+    if cancel.load(Ordering::Acquire) || !root_matches_identity(root_pid, &root_identity) {
         return;
     }
 
@@ -383,7 +395,7 @@ fn run_observer(
     run_observer_loop(
         &home,
         root_pid,
-        root_identity,
+        &root_identity,
         started_at_ms,
         config,
         timing,
@@ -399,7 +411,7 @@ fn run_observer(
 fn run_observer_loop(
     home: &LpmRoot,
     root_pid: u32,
-    root_identity: Option<ProcessIdentity>,
+    root_identity: &ProcessIdentity,
     started_at_ms: u64,
     config: PassiveSessionConfig,
     timing: ObserverTiming,
@@ -413,18 +425,23 @@ fn run_observer_loop(
     let mut poll_interval = timing.initial_poll_interval;
 
     while !cancel.load(Ordering::Acquire) {
-        if !root_matches_identity(root_pid, root_identity.as_ref()) {
+        if !root_matches_identity(root_pid, root_identity) {
             break;
         }
 
         if let Some(current) = active.as_mut() {
-            let sleep_step = timing
+            let base_step = timing
                 .owner_check_interval
                 .min(timing.keeper_refresh_interval);
+            let sleep_step = if current.early_claim_rechecks_remaining > 0 {
+                EARLY_CLAIM_RECHECK_INTERVAL.min(base_step)
+            } else {
+                base_step
+            };
             if wait_for_stop(wake, sleep_step) || cancel.load(Ordering::Acquire) {
                 break;
             }
-            if !root_matches_identity(root_pid, root_identity.as_ref()) {
+            if !root_matches_identity(root_pid, root_identity) {
                 break;
             }
             let owner_changed = match (
@@ -439,61 +456,143 @@ fn run_observer_loop(
             let full_check_due =
                 current.last_full_check.elapsed() >= timing.keeper_refresh_interval;
             if !owner_changed && !full_check_due {
+                if current.early_claim_rechecks_remaining > 0 {
+                    current.early_claim_rechecks_remaining -= 1;
+                    if should_yield_to_claim(claim_for_candidate(
+                        home,
+                        my_lpm_pid,
+                        &current.candidate,
+                    )) {
+                        active = None;
+                        poll_interval = timing.initial_poll_interval;
+                    }
+                }
                 continue;
             }
 
+            let preferred_owner = current
+                .candidate
+                .endpoint
+                .owner_pid
+                .zip(current.candidate.endpoint.owner_identity.as_ref());
             let scan_deadline = Instant::now() + timing.listener_scan_budget;
-            match scan_tree_candidate(root_pid, root_identity.as_ref(), scan_deadline, cancel) {
-                TreeScan::Ambiguous => {
+            let mut scan_result = scan_tree_candidate(
+                root_pid,
+                root_identity,
+                scan_deadline,
+                cancel,
+                preferred_owner,
+            );
+
+            // Absorb a brief reload gap before withdrawing an active lease on
+            // `TreeScan::None`.
+            if matches!(scan_result, TreeScan::None) && !timing.confirm_delay.is_zero() {
+                if wait_for_stop(wake, timing.confirm_delay) || cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let confirm_deadline = Instant::now() + timing.listener_scan_budget;
+                scan_result = scan_tree_candidate(
+                    root_pid,
+                    root_identity,
+                    confirm_deadline,
+                    cancel,
+                    preferred_owner,
+                );
+            }
+
+            match scan_result {
+                TreeScan::Ambiguous | TreeScan::None => {
                     active = None;
                     poll_interval = timing.initial_poll_interval;
                 }
                 TreeScan::Unique(next) => {
-                    let claim = claim_for_candidate(home, my_lpm_pid, &next);
-                    if matches!(
-                        claim,
-                        OwnerClaim::Native
-                            | OwnerClaim::Passive {
-                                from_descendant: false
-                            }
-                    ) {
+                    if should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &next)) {
                         active = None;
                         poll_interval = timing.initial_poll_interval;
                         continue;
                     }
                     if !current.candidate.same_binding(&next) {
+                        let confirmed = if timing.confirm_delay.is_zero() {
+                            Some(next)
+                        } else if wait_for_stop(wake, timing.confirm_delay)
+                            || cancel.load(Ordering::Acquire)
+                        {
+                            break;
+                        } else {
+                            let next_owner = next
+                                .endpoint
+                                .owner_pid
+                                .zip(next.endpoint.owner_identity.as_ref());
+                            let confirm_deadline = Instant::now() + timing.listener_scan_budget;
+                            match scan_tree_candidate(
+                                root_pid,
+                                root_identity,
+                                confirm_deadline,
+                                cancel,
+                                next_owner,
+                            ) {
+                                TreeScan::Unique(second) if next.same_binding(&second) => {
+                                    Some(second)
+                                }
+                                TreeScan::Ambiguous | TreeScan::None => {
+                                    active = None;
+                                    poll_interval = timing.initial_poll_interval;
+                                    continue;
+                                }
+                                _ => {
+                                    if owner_changed {
+                                        active = None;
+                                        poll_interval = timing.initial_poll_interval;
+                                    }
+                                    continue;
+                                }
+                            }
+                        };
+                        let Some(confirmed) = confirmed else {
+                            continue;
+                        };
                         if cancel.load(Ordering::Acquire) {
                             break;
+                        }
+                        if should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &confirmed))
+                        {
+                            active = None;
+                            poll_interval = timing.initial_poll_interval;
+                            continue;
                         }
                         let identity = launch_identity.get_or_insert_with(|| {
                             DevLaunchIdentity::new_with_start(started_at_ms)
                         });
                         let task_cache =
                             resolve_cached_task_cache(&mut cached_task_cache, home, &config);
-                        if let Some(replacement) =
-                            publish_passive_endpoint(home, &config, identity, task_cache, &next)
-                        {
+                        if let Some(replacement) = publish_passive_endpoint(
+                            home, &config, identity, task_cache, &confirmed,
+                        ) {
+                            if should_yield_to_claim(claim_for_candidate(
+                                home, my_lpm_pid, &confirmed,
+                            )) {
+                                drop(replacement);
+                                active = None;
+                                poll_interval = timing.initial_poll_interval;
+                                continue;
+                            }
                             current.lease = replacement;
-                            current.candidate = next;
+                            current.candidate = confirmed;
                             current.last_full_check = Instant::now();
-                            continue;
+                            current.early_claim_rechecks_remaining = EARLY_CLAIM_RECHECK_COUNT;
+                        } else {
+                            active = None;
+                            poll_interval = timing.initial_poll_interval;
                         }
+                        continue;
                     }
                     current.last_full_check = Instant::now();
                     if let Err(error) = current.lease.refresh() {
                         tracing::debug!(%error, "could not refresh passive session record");
                     }
                 }
-                TreeScan::None => {
-                    if full_check_due {
-                        current.last_full_check = Instant::now();
-                        if let Err(error) = current.lease.refresh() {
-                            tracing::debug!(%error, "could not refresh passive session record");
-                        }
-                    }
-                }
                 TreeScan::Incomplete => {
-                    if full_check_due {
+                    if !owner_changed && full_check_due {
                         current.last_full_check = Instant::now();
                         if let Err(error) = current.lease.refresh() {
                             tracing::debug!(%error, "could not refresh passive session record");
@@ -506,7 +605,8 @@ fn run_observer_loop(
 
         let scan_deadline = Instant::now() + timing.listener_scan_budget;
         if let TreeScan::Unique(first) =
-            scan_tree_candidate(root_pid, root_identity.as_ref(), scan_deadline, cancel)
+            scan_tree_candidate(root_pid, root_identity, scan_deadline, cancel, None)
+            && !should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &first))
         {
             // Confirm on a second poll so staggered multi-port startups (e.g.
             // `concurrently "vite" "node api.js"`) do not race publication.
@@ -515,12 +615,17 @@ fn run_observer_loop(
             } else if wait_for_stop(wake, timing.confirm_delay) || cancel.load(Ordering::Acquire) {
                 break;
             } else {
+                let first_owner = first
+                    .endpoint
+                    .owner_pid
+                    .zip(first.endpoint.owner_identity.as_ref());
                 let confirm_deadline = Instant::now() + timing.listener_scan_budget;
                 match scan_tree_candidate(
                     root_pid,
-                    root_identity.as_ref(),
+                    root_identity,
                     confirm_deadline,
                     cancel,
+                    first_owner,
                 ) {
                     TreeScan::Unique(second) if first.same_binding(&second) => Some(second),
                     _ => None,
@@ -528,7 +633,7 @@ fn run_observer_loop(
             };
             if let Some(candidate) = confirmed
                 && !cancel.load(Ordering::Acquire)
-                && claim_for_candidate(home, my_lpm_pid, &candidate) == OwnerClaim::None
+                && !should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &candidate))
             {
                 let identity = launch_identity
                     .get_or_insert_with(|| DevLaunchIdentity::new_with_start(started_at_ms));
@@ -536,20 +641,23 @@ fn run_observer_loop(
                 if let Some(lease) =
                     publish_passive_endpoint(home, &config, identity, task_cache, &candidate)
                 {
-                    active = Some(ActiveLease {
-                        lease,
-                        candidate,
-                        last_full_check: Instant::now(),
-                    });
-                    poll_interval = timing.initial_poll_interval;
-                    continue;
+                    if should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &candidate)) {
+                        drop(lease);
+                    } else {
+                        active = Some(ActiveLease {
+                            lease,
+                            candidate,
+                            last_full_check: Instant::now(),
+                            early_claim_rechecks_remaining: EARLY_CLAIM_RECHECK_COUNT,
+                        });
+                        poll_interval = timing.initial_poll_interval;
+                        continue;
+                    }
                 }
             }
         }
 
-        if cancel.load(Ordering::Acquire)
-            || !root_matches_identity(root_pid, root_identity.as_ref())
-        {
+        if cancel.load(Ordering::Acquire) || !root_matches_identity(root_pid, root_identity) {
             break;
         }
         if wait_for_stop(wake, poll_interval) {
@@ -657,9 +765,10 @@ fn publish_passive_endpoint(
 /// OS listener query without opening any TCP connection to the child server.
 fn scan_tree_candidate(
     root_pid: u32,
-    root_identity: Option<&ProcessIdentity>,
+    root_identity: &ProcessIdentity,
     deadline: Instant,
     cancel: &AtomicBool,
+    preferred_owner: Option<(u32, &ProcessIdentity)>,
 ) -> TreeScan {
     if cancel.load(Ordering::Acquire) || !root_matches_identity(root_pid, root_identity) {
         return TreeScan::Incomplete;
@@ -673,8 +782,9 @@ fn scan_tree_candidate(
     if !descendants.is_complete() {
         return TreeScan::Incomplete;
     }
-    if let Some(expected_root) = root_identity
-        && descendants.identity(root_pid) != Some(expected_root)
+    if !descendants
+        .identity(root_pid)
+        .is_some_and(|current| current.same_process_across_exec(root_identity))
     {
         return TreeScan::Incomplete;
     }
@@ -695,8 +805,11 @@ fn scan_tree_candidate(
         let Some(pid) = listener.pid else {
             continue;
         };
-        let Some(expected) = descendants.identity(pid) else {
+        if !descendants.contains(pid) {
             continue;
+        }
+        let Some(expected) = descendants.identity(pid) else {
+            return TreeScan::Incomplete;
         };
         let verified = if let Some(cached) = verified_identities.get(&pid) {
             cached == expected
@@ -714,19 +827,52 @@ fn scan_tree_candidate(
         return TreeScan::Incomplete;
     }
 
-    classify_passive_listeners(&verified_rows, &verified_identities, descendant_ids)
+    classify_passive_listeners(
+        &verified_rows,
+        &verified_identities,
+        descendant_ids,
+        preferred_owner,
+    )
+}
+
+fn prefer_listener_row(
+    candidate: &ListeningPort,
+    current: Option<&ListeningPort>,
+    preferred_owner: Option<(u32, &ProcessIdentity)>,
+    identities: &HashMap<u32, ProcessIdentity>,
+) -> bool {
+    let Some(cand_pid) = candidate.pid else {
+        return false;
+    };
+    let Some(existing) = current else {
+        return true;
+    };
+    let Some(existing_pid) = existing.pid else {
+        return true;
+    };
+    if let Some((pref_pid, pref_identity)) = preferred_owner {
+        let cand_is_pref = cand_pid == pref_pid && identities.get(&cand_pid) == Some(pref_identity);
+        let existing_is_pref =
+            existing_pid == pref_pid && identities.get(&existing_pid) == Some(pref_identity);
+        if cand_is_pref != existing_is_pref {
+            return cand_is_pref;
+        }
+    }
+    cand_pid < existing_pid
 }
 
 fn classify_passive_listeners(
     listeners: &[ListeningPort],
     identities: &HashMap<u32, ProcessIdentity>,
     descendant_pids: HashSet<u32>,
+    preferred_owner: Option<(u32, &ProcessIdentity)>,
 ) -> TreeScan {
     let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
     let mut candidate_port: Option<u16> = None;
     let mut v4_listener: Option<&ListeningPort> = None;
     let mut v6_listener: Option<&ListeningPort> = None;
+    let mut v6_wildcard = false;
 
     for listener in listeners {
         if is_excluded_passive_port(listener.port) {
@@ -742,11 +888,14 @@ fn classify_passive_listeners(
             Some(existing) if existing == listener.port => {}
             Some(_) => return TreeScan::Ambiguous,
         }
-        if listens_v4 && v4_listener.is_none() {
+        if listens_v4 && prefer_listener_row(listener, v4_listener, preferred_owner, identities) {
             v4_listener = Some(listener);
         }
-        if listens_v6 && v6_listener.is_none() {
-            v6_listener = Some(listener);
+        if listens_v6 {
+            v6_wildcard |= listener.listens_on_all_interfaces();
+            if prefer_listener_row(listener, v6_listener, preferred_owner, identities) {
+                v6_listener = Some(listener);
+            }
         }
     }
 
@@ -757,6 +906,7 @@ fn classify_passive_listeners(
     let (chosen, address, any_loopback_family, preview_host) = match (v4_listener, v6_listener) {
         (Some(v4_row), Some(_)) => (v4_row, v4, true, "localhost".to_string()),
         (Some(v4_row), None) => (v4_row, v4, false, "127.0.0.1".to_string()),
+        (None, Some(v6_row)) if v6_wildcard => (v6_row, v6, true, "localhost".to_string()),
         (None, Some(v6_row)) => (v6_row, v6, false, "::1".to_string()),
         (None, None) => return TreeScan::None,
     };
@@ -925,8 +1075,8 @@ mod tests {
             "EXCLUDED_PASSIVE_PORTS must be strictly ascending"
         );
         for excluded in [
-            2345, 4983, 5005, 5432, 5555, 5678, 6379, 6499, 8888, 9200, 9222, 9229, 9230, 9249,
-            24678, 27017,
+            2345, 4983, 5005, 5432, 5555, 5678, 6379, 6499, 9200, 9222, 9229, 9230, 9249, 24678,
+            27017,
         ] {
             assert!(
                 is_excluded_passive_port(excluded),
@@ -935,6 +1085,7 @@ mod tests {
         }
         assert!(!is_excluded_passive_port(3000));
         assert!(!is_excluded_passive_port(5173));
+        assert!(!is_excluded_passive_port(8888));
         assert!(!is_excluded_passive_port(9250));
     }
 
@@ -948,7 +1099,7 @@ mod tests {
             listener(3000, "127.0.0.1", ListeningAddressFamily::Ipv4),
         ];
         let TreeScan::Unique(candidate) =
-            classify_passive_listeners(&listeners, &fake_identities(42), HashSet::from([42]))
+            classify_passive_listeners(&listeners, &fake_identities(42), HashSet::from([42]), None)
         else {
             panic!("expected unique IPv4 candidate");
         };
@@ -958,27 +1109,83 @@ mod tests {
     }
 
     #[test]
-    fn classify_listeners_uses_localhost_only_when_both_loopback_families_are_owned() {
+    fn classify_listeners_uses_localhost_for_dual_family_and_ipv6_wildcard_only() {
         let dual = vec![
             listener(5173, "127.0.0.1", ListeningAddressFamily::Ipv4),
             listener(5173, "::1", ListeningAddressFamily::Ipv6),
         ];
         let TreeScan::Unique(dual_candidate) =
-            classify_passive_listeners(&dual, &fake_identities(42), HashSet::from([42]))
+            classify_passive_listeners(&dual, &fake_identities(42), HashSet::from([42]), None)
         else {
             panic!("expected unique dual-stack candidate");
         };
         assert_eq!(dual_candidate.preview_host, "localhost");
         assert!(dual_candidate.endpoint.target.any_loopback_family);
 
+        let v6_wildcard = vec![listener(3000, "::", ListeningAddressFamily::Ipv6)];
+        let TreeScan::Unique(v6_wild_candidate) = classify_passive_listeners(
+            &v6_wildcard,
+            &fake_identities(42),
+            HashSet::from([42]),
+            None,
+        ) else {
+            panic!("expected unique IPv6 wildcard candidate");
+        };
+        assert_eq!(v6_wild_candidate.preview_host, "localhost");
+        assert_eq!(
+            v6_wild_candidate.endpoint.target.address,
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        );
+        assert!(v6_wild_candidate.endpoint.target.any_loopback_family);
+
         let v6_only = vec![listener(5173, "::1", ListeningAddressFamily::Ipv6)];
         let TreeScan::Unique(v6_candidate) =
-            classify_passive_listeners(&v6_only, &fake_identities(42), HashSet::from([42]))
+            classify_passive_listeners(&v6_only, &fake_identities(42), HashSet::from([42]), None)
         else {
             panic!("expected unique IPv6 candidate");
         };
         assert_eq!(v6_candidate.preview_host, "::1");
         assert!(!v6_candidate.endpoint.target.any_loopback_family);
+    }
+
+    #[test]
+    fn classify_listeners_selects_deterministic_owner_and_retains_preferred_owner_for_shared_sockets()
+     {
+        let mut high = listener(3000, "127.0.0.1", ListeningAddressFamily::Ipv4);
+        high.pid = Some(200);
+        let mut low = listener(3000, "127.0.0.1", ListeningAddressFamily::Ipv4);
+        low.pid = Some(100);
+        let base = ports::process_identity_for_pid(std::process::id()).unwrap();
+        let identities = HashMap::from([(100, base.clone()), (200, base.clone())]);
+
+        let TreeScan::Unique(order_a) = classify_passive_listeners(
+            &[high.clone(), low.clone()],
+            &identities,
+            HashSet::from([100, 200]),
+            None,
+        ) else {
+            panic!("expected unique candidate");
+        };
+        let TreeScan::Unique(order_b) = classify_passive_listeners(
+            &[low.clone(), high.clone()],
+            &identities,
+            HashSet::from([100, 200]),
+            None,
+        ) else {
+            panic!("expected unique candidate");
+        };
+        assert_eq!(order_a.endpoint.owner_pid, Some(100));
+        assert_eq!(order_b.endpoint.owner_pid, Some(100));
+
+        let TreeScan::Unique(retained) = classify_passive_listeners(
+            &[low, high],
+            &identities,
+            HashSet::from([100, 200]),
+            Some((200, &base)),
+        ) else {
+            panic!("expected unique candidate");
+        };
+        assert_eq!(retained.endpoint.owner_pid, Some(200));
     }
 
     #[test]
@@ -988,7 +1195,7 @@ mod tests {
             listener(4000, "127.0.0.1", ListeningAddressFamily::Ipv4),
         ];
         assert!(matches!(
-            classify_passive_listeners(&listeners, &fake_identities(42), HashSet::from([42])),
+            classify_passive_listeners(&listeners, &fake_identities(42), HashSet::from([42]), None),
             TreeScan::Ambiguous
         ));
     }
@@ -997,13 +1204,13 @@ mod tests {
     fn classify_listeners_ignores_non_loopback_interface_only_listener() {
         let listeners = vec![listener(3000, "192.168.1.50", ListeningAddressFamily::Ipv4)];
         assert!(matches!(
-            classify_passive_listeners(&listeners, &fake_identities(42), HashSet::from([42])),
+            classify_passive_listeners(&listeners, &fake_identities(42), HashSet::from([42]), None),
             TreeScan::None
         ));
 
         let wildcard = vec![listener(3000, "0.0.0.0", ListeningAddressFamily::Ipv4)];
         let TreeScan::Unique(candidate) =
-            classify_passive_listeners(&wildcard, &fake_identities(42), HashSet::from([42]))
+            classify_passive_listeners(&wildcard, &fake_identities(42), HashSet::from([42]), None)
         else {
             panic!("expected wildcard IPv4 candidate");
         };
@@ -1015,9 +1222,11 @@ mod tests {
     fn guard_drop_cancels_before_initial_delay_without_waiting() {
         let started = Instant::now();
         let pid = std::process::id();
+        let identity = ports::process_identity_for_pid(pid)
+            .expect("current process should have a readable identity");
         let guard = PassiveSessionGuard::start_with_timing(
             pid,
-            ports::process_identity_for_pid(pid),
+            identity,
             unix_time_ms(),
             PassiveSessionConfig {
                 project_dir: PathBuf::from("/tmp/nonexistent-passive-test"),
@@ -1040,19 +1249,60 @@ mod tests {
     }
 
     #[test]
-    fn passive_discovery_republishes_same_process_port_changes_and_withdraws_on_ambiguity() {
+    fn passive_discovery_tracks_port_changes_ambiguity_and_listener_close_without_probing() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("lpm");
         let project = temp.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
         let home_root = resolved_home(&LpmRoot::from_dir(&home));
-        let pid = std::process::id();
-        let root_identity = ports::process_identity_for_pid(pid);
 
-        // Bind a first loopback TCP listener without accepting connections.
-        let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port_a = listener_a.local_addr().unwrap().port();
-        listener_a.set_nonblocking(true).unwrap();
+        let helper_js = r#"
+const net = require("net");
+const readline = require("readline");
+let connections = 0;
+const onConnect = (s) => { connections += 1; s.end(); };
+let a = net.createServer(onConnect);
+let b = null;
+a.listen(0, "127.0.0.1", () => {
+  console.log("PORT_A " + a.address().port);
+});
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (line === "OPEN_B") {
+    b = net.createServer(onConnect);
+    b.listen(0, "127.0.0.1", () => console.log("PORT_B " + b.address().port));
+  } else if (line === "CLOSE_A") {
+    a.close(() => console.log("CLOSED_A"));
+  } else if (line === "CLOSE_B") {
+    b.close(() => console.log("CLOSED_B"));
+  } else if (line === "EXIT") {
+    process.exit(connections === 0 ? 0 : 42);
+  }
+});
+"#;
+        let mut child = Command::new("node")
+            .args(["-e", helper_js])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("node helper should spawn");
+        let child_pid = child.id();
+        let mut child_stdin = child.stdin.take().unwrap();
+        let mut child_stdout = BufReader::new(child.stdout.take().unwrap());
+
+        let mut line = String::new();
+        child_stdout.read_line(&mut line).unwrap();
+        let port_a: u16 = line
+            .trim()
+            .strip_prefix("PORT_A ")
+            .expect("expected PORT_A line")
+            .parse()
+            .unwrap();
+        let root_identity = ports::process_identity_for_pid(child_pid)
+            .expect("helper child should have a readable identity");
 
         let timing = ObserverTiming {
             initial_delay: Duration::from_millis(10),
@@ -1077,7 +1327,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             run_observer_in_home(
                 &resolved_home(&LpmRoot::from_dir(&home)),
-                pid,
+                child_pid,
                 root_identity,
                 unix_time_ms(),
                 config,
@@ -1110,15 +1360,18 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
-        // Assert ZERO unsolicited TCP connections were accepted on listener_a!
-        assert!(
-            matches!(listener_a.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
-            "passive discovery opened an unsolicited TCP connection"
-        );
 
-        // 2. Open a second port in the same process -> becomes ambiguous -> lease withdrawn!
-        let listener_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port_b = listener_b.local_addr().unwrap().port();
+        // 2. Open a second port in the same child -> becomes ambiguous -> lease withdrawn.
+        writeln!(child_stdin, "OPEN_B").unwrap();
+        child_stdin.flush().unwrap();
+        line.clear();
+        child_stdout.read_line(&mut line).unwrap();
+        let port_b: u16 = line
+            .trim()
+            .strip_prefix("PORT_B ")
+            .expect("expected PORT_B line")
+            .parse()
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !read_ports().is_empty() {
             assert!(
@@ -1129,13 +1382,33 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
 
-        // 3. Close port_a, leaving only port_b in the same process -> republishes port_b!
-        drop(listener_a);
+        // 3. Close port_a, leaving only port_b -> republishes port_b.
+        writeln!(child_stdin, "CLOSE_A").unwrap();
+        child_stdin.flush().unwrap();
+        line.clear();
+        child_stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "CLOSED_A");
         let deadline = Instant::now() + Duration::from_secs(5);
         while read_ports() != vec![port_b] {
             assert!(
                 Instant::now() < deadline,
                 "expected republish on port {port_b}, saw {:?}",
+                read_ports()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // 4. Close port_b while child stays alive -> TreeScan::None withdraws the dead lease.
+        writeln!(child_stdin, "CLOSE_B").unwrap();
+        child_stdin.flush().unwrap();
+        line.clear();
+        child_stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "CLOSED_B");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !read_ports().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "expected dead lease withdrawal after listener closed, saw {:?}",
                 read_ports()
             );
             std::thread::sleep(Duration::from_millis(25));
@@ -1147,18 +1420,123 @@ mod tests {
         }
         wake.1.notify_all();
         handle.join().unwrap();
-        drop(listener_b);
+
+        writeln!(child_stdin, "EXIT").unwrap();
+        child_stdin.flush().unwrap();
+        let status = child.wait().unwrap();
         assert!(
-            read_ports().is_empty(),
-            "session record remained after observer stopped"
+            status.success(),
+            "helper child saw an unsolicited TCP connection (status: {status})"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passive_observer_survives_shell_exec_replacing_root_image() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("lpm");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let home_root = resolved_home(&LpmRoot::from_dir(&home));
+
+        // Capture root identity while the child is still `/bin/sh`, then let
+        // `sh` replace its own image via `exec node`, bumping macOS `id_version`.
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"sleep 0.15; exec node -e 'const net=require("net");const s=net.createServer();s.listen(0,"127.0.0.1",()=>{console.log("PORT "+s.address().port);setTimeout(()=>s.close(()=>process.exit(0)),15000);});'"#,
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sh child should spawn");
+        let child_pid = child.id();
+        let initial_root_identity = ports::process_identity_for_pid(child_pid)
+            .expect("shell child should have a readable identity");
+
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let port: u16 = line
+            .trim()
+            .strip_prefix("PORT ")
+            .expect("expected PORT line after exec")
+            .parse()
+            .unwrap();
+
+        let timing = ObserverTiming {
+            initial_delay: Duration::from_millis(10),
+            confirm_delay: Duration::from_millis(20),
+            initial_poll_interval: Duration::from_millis(25),
+            max_poll_interval: Duration::from_millis(50),
+            owner_check_interval: Duration::from_millis(25),
+            keeper_refresh_interval: Duration::from_millis(50),
+            listener_scan_budget: Duration::from_secs(2),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let t_cancel = Arc::clone(&cancel);
+        let t_wake = Arc::clone(&wake);
+        let config = PassiveSessionConfig {
+            project_dir: project,
+            script_name: "start".to_string(),
+            environment: None,
+            personal_overrides: false,
+            task_cache_config: None,
+        };
+        let handle = std::thread::spawn(move || {
+            run_observer_in_home(
+                &resolved_home(&LpmRoot::from_dir(&home)),
+                child_pid,
+                initial_root_identity,
+                unix_time_ms(),
+                config,
+                timing,
+                &t_cancel,
+                &t_wake,
+            );
+        });
+
+        let read_ports = || -> Vec<u16> {
+            let Ok(entries) = std::fs::read_dir(home_root.dev_sessions_dir()) else {
+                return Vec::new();
+            };
+            entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+                .filter_map(|e| std::fs::read(e.path()).ok())
+                .filter_map(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .filter_map(|v| v["target"]["port"].as_u64().map(|p| p as u16))
+                .collect()
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while read_ports() != vec![port] {
+            assert!(
+                Instant::now() < deadline,
+                "observer failed to publish port {port} after shell exec (saw {:?})",
+                read_ports()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        cancel.store(true, Ordering::Release);
+        {
+            *wake.0.lock().unwrap() = true;
+        }
+        wake.1.notify_all();
+        handle.join().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[expect(clippy::too_many_arguments)]
     fn run_observer_in_home(
         home: &LpmRoot,
         root_pid: u32,
-        root_identity: Option<ProcessIdentity>,
+        root_identity: ProcessIdentity,
         started_at_ms: u64,
         config: PassiveSessionConfig,
         timing: ObserverTiming,
@@ -1170,15 +1548,13 @@ mod tests {
         {
             return;
         }
-        if cancel.load(Ordering::Acquire)
-            || !root_matches_identity(root_pid, root_identity.as_ref())
-        {
+        if cancel.load(Ordering::Acquire) || !root_matches_identity(root_pid, &root_identity) {
             return;
         }
         run_observer_loop(
             home,
             root_pid,
-            root_identity,
+            &root_identity,
             started_at_ms,
             config,
             timing,

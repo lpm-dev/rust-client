@@ -61,6 +61,10 @@ struct PersistedDevSession {
     /// record is a newer CLI's, never one from before launch details.
     #[serde(skip)]
     unreadable_launch: bool,
+    /// Raw `launch.script` was present and non-null even if lenient
+    /// deserialization could not decode it as a string.
+    #[serde(skip)]
+    has_non_null_script: bool,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +87,11 @@ struct RawPersistedDevSession {
 impl From<RawPersistedDevSession> for PersistedDevSession {
     fn from(raw: RawPersistedDevSession) -> Self {
         let present = raw.launch.as_ref().is_some_and(|launch| !launch.is_null());
+        let has_non_null_script = raw
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.get("script"))
+            .is_some_and(|script| !script.is_null());
         let launch = raw
             .launch
             .and_then(|launch| serde_json::from_value::<DevSessionLaunch>(launch).ok());
@@ -93,6 +102,7 @@ impl From<RawPersistedDevSession> for PersistedDevSession {
             https_active: raw.https_active,
             host: raw.host,
             unreadable_launch: present && launch.is_none(),
+            has_non_null_script,
             launch,
         }
     }
@@ -527,10 +537,12 @@ enum RecordOrigin {
 
 impl PersistedDevSession {
     fn is_passive_script(&self) -> bool {
-        self.launch
-            .as_ref()
-            .and_then(|launch| launch.script.as_deref())
-            .is_some()
+        self.has_non_null_script
+            || self
+                .launch
+                .as_ref()
+                .and_then(|launch| launch.script.as_deref())
+                .is_some()
     }
 
     fn origin(&self) -> RecordOrigin {
@@ -752,6 +764,10 @@ impl PreparedDevSession {
             owner_identity,
             https_active,
             host: host_marker().map(str::to_owned),
+            has_non_null_script: launch
+                .as_ref()
+                .and_then(|launch| launch.script.as_deref())
+                .is_some(),
             launch,
             unreadable_launch: false,
         };
@@ -1086,18 +1102,34 @@ fn discover_active_sessions_with(
     let (observation, _) = observe_and_prune_with(root, system)?;
     // Another host's session or a passive script session is never implicitly
     // auto-selected by `lpm tunnel`, so it never makes the choice uncertain.
+    // An unreadable launch could be either native or passive, so fail closed:
+    // never auto-select it and mark discovery incomplete while it is active or
+    // unverified.
     let complete = observation.complete()
         && observation.sessions.iter().all(|observed| {
-            observed.state != DevSessionState::Unverified
-                || observed.record.origin() == RecordOrigin::Elsewhere
+            if observed.record.origin() == RecordOrigin::Elsewhere
                 || observed.record.is_passive_script()
+            {
+                return true;
+            }
+            if observed.record.unreadable_launch
+                && matches!(
+                    observed.state,
+                    DevSessionState::Active | DevSessionState::Unverified
+                )
+            {
+                return false;
+            }
+            observed.state != DevSessionState::Unverified
         });
     Ok(ActiveSessions {
         sessions: observation
             .sessions
             .into_iter()
             .filter(|observed| {
-                observed.state == DevSessionState::Active && !observed.record.is_passive_script()
+                observed.state == DevSessionState::Active
+                    && !observed.record.is_passive_script()
+                    && !observed.record.unreadable_launch
             })
             .map(|observed| observed.record.session)
             .collect(),
@@ -1136,7 +1168,7 @@ pub(crate) fn existing_claim_for_owner(
     let mut passive_claim: Option<bool> = None;
     for entry in entries.flatten().take(MAX_SESSION_RECORDS) {
         let name = entry.file_name();
-        if !is_published_record_name(&name) {
+        if !is_published_record_name(&name) || record_name_lpm_pid(&name) == Some(my_lpm_pid) {
             continue;
         }
         let Ok(bytes) = read_record_bytes(&entry.path()) else {
@@ -1179,6 +1211,12 @@ pub(crate) fn existing_claim_for_owner(
         Some(from_descendant) => OwnerClaim::Passive { from_descendant },
         None => OwnerClaim::None,
     }
+}
+
+fn record_name_lpm_pid(name: &std::ffi::OsStr) -> Option<u32> {
+    let text = name.to_str()?;
+    let (pid, _) = text.split_once('-')?;
+    pid.parse::<u32>().ok()
 }
 
 fn discover_local_tls_sessions_with(
@@ -1984,7 +2022,10 @@ fn endpoint_state(
         } else {
             DevSessionState::NotListening
         }
-    } else if std::time::Instant::now() >= probes_until {
+    } else if record.is_passive_script()
+        || record.unreadable_launch
+        || std::time::Instant::now() >= probes_until
+    {
         DevSessionState::Unverified
     } else {
         match system.connection(&session.target) {
@@ -2400,6 +2441,7 @@ mod tests {
             host: None,
             launch: None,
             unreadable_launch: false,
+            has_non_null_script: false,
         }
     }
 
@@ -5215,5 +5257,73 @@ mod tests {
         assert!(active.complete);
         assert_eq!(active.sessions.len(), 1);
         assert_eq!(active.sessions[0].target.port, 5173);
+    }
+
+    #[test]
+    fn malformed_script_and_unreadable_launch_records_never_auto_select_for_tunnel() {
+        let (_temp, root) = temp_root();
+        let mut malformed_script = persisted_session();
+        malformed_script.launch = Some(sample_launch());
+        let mut malformed_value = serde_json::to_value(&malformed_script).unwrap();
+        malformed_value["launch"]["script"] = serde_json::json!(123);
+        std::fs::create_dir_all(root.dev_sessions_dir()).unwrap();
+        std::fs::write(
+            root.dev_sessions_dir().join("10-malformed-script.json"),
+            serde_json::to_vec(&malformed_value).unwrap(),
+        )
+        .unwrap();
+
+        let active = discover_active_sessions_with(&root, &FakeSystem::healthy()).unwrap();
+        assert!(
+            active.sessions.is_empty(),
+            "a record with a non-null malformed script must be treated as passive"
+        );
+        assert!(active.complete);
+
+        let (_temp2, root2) = temp_root();
+        let mut future_launch = persisted_session();
+        future_launch.launch = Some(sample_launch());
+        let mut future_value = serde_json::to_value(&future_launch).unwrap();
+        future_value["launch"]["sessionId"] = serde_json::json!({"v2": "future"});
+        std::fs::create_dir_all(root2.dev_sessions_dir()).unwrap();
+        std::fs::write(
+            root2.dev_sessions_dir().join("10-future.json"),
+            serde_json::to_vec(&future_value).unwrap(),
+        )
+        .unwrap();
+
+        let active_future = discover_active_sessions_with(&root2, &FakeSystem::healthy()).unwrap();
+        assert!(
+            active_future.sessions.is_empty(),
+            "a record with an unreadable launch must not auto-select for tunnel"
+        );
+        assert!(
+            !active_future.complete,
+            "an active unreadable-launch record must leave tunnel discovery incomplete"
+        );
+    }
+
+    #[test]
+    fn observe_sessions_never_probes_passive_script_targets_with_tcp_connections() {
+        let (_temp, root) = temp_root();
+        let mut passive = persisted_session();
+        let mut launch = sample_launch();
+        launch.script = Some("start".to_string());
+        passive.launch = Some(launch);
+        passive.has_non_null_script = true;
+        write_record(&root, "10-passive.json", &passive);
+
+        let mut system = FakeSystem::healthy();
+        system.listeners = Some(Vec::new());
+        system.ports_in_use = None;
+
+        let observation = observe_sessions_with(&root, &system).unwrap();
+        assert_eq!(observation.sessions().len(), 1);
+        assert_eq!(observation.sessions()[0].state, DevSessionState::Unverified);
+        assert_eq!(
+            system.probed.get(),
+            0,
+            "passive script observation must never open unsolicited TCP connections"
+        );
     }
 }
