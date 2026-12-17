@@ -2078,10 +2078,11 @@ async fn failed_reverted_v2_patch_repair_does_not_partially_mutate_shared_entry(
     std::fs::write(&shared_b, "module.exports = 'b-original';\n").unwrap();
 
     // Run a warm frozen install from a second project sharing the store under a
-    // 64 KiB file-size cap so writing the second file (96 KiB) fails with
-    // EFBIG. Because repair runs in private staging before atomic swap, the
-    // first file MUST remain pristine rather than leaving the shared entry
-    // half-patched.
+    // 64 KiB RLIMIT_FSIZE cap so writing the second file (200 KiB) fails with
+    // SIGXFSZ or EFBIG. Because repair runs in private staging before atomic
+    // swap, the first file MUST remain pristine rather than leaving the shared
+    // entry half-patched.
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     let project_b = TempProject::empty(&project.read_file("package.json"));
     project_b.write_file("patches/two-file.patch", &patch_text);
     std::fs::copy(
@@ -2089,20 +2090,32 @@ async fn failed_reverted_v2_patch_repair_does_not_partially_mutate_shared_entry(
         project_b.path().join("lpm.lock"),
     )
     .unwrap();
-    let lpm_bin = std::env::var("CARGO_BIN_EXE_lpm-rs").expect("CARGO_BIN_EXE_lpm-rs set");
-    let failed_repair = std::process::Command::new("sh")
-        .arg("-c")
-        .arg("ulimit -f 128 && exec \"$1\" install --frozen-lockfile --registry \"$2\"")
-        .arg("sh")
-        .arg(&lpm_bin)
-        .arg(mock.url())
-        .current_dir(project_b.path())
-        .env("LPM_HOME", shared_lpm_home.path())
-        .output()
-        .expect("run repair under RLIMIT_FSIZE");
+    let mut cmd = support::lpm_spawnable_with_registry(&project_b, &mock.url());
+    cmd.env("LPM_HOME", shared_lpm_home.path())
+        .args(["install", "--frozen-lockfile"]);
+    // SAFETY: `setrlimit` is async-signal-safe and mutates only the child
+    // process's own `RLIMIT_FSIZE` right before `exec`.
+    unsafe {
+        cmd.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 65_536,
+                rlim_max: 65_536,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let failed_repair = cmd.output().expect("run repair under RLIMIT_FSIZE");
+    let stderr_text = String::from_utf8_lossy(&failed_repair.stderr).to_ascii_lowercase();
+    let hit_fsize_limit = failed_repair.status.signal() == Some(libc::SIGXFSZ)
+        || stderr_text.contains("file too large")
+        || stderr_text.contains("efbig");
     assert!(
-        !failed_repair.status.success(),
-        "repair under 64 KiB RLIMIT_FSIZE must fail when patching 96 KiB file; stdout={} stderr={}",
+        !failed_repair.status.success() && hit_fsize_limit,
+        "repair under 64 KiB RLIMIT_FSIZE must fail via SIGXFSZ/EFBIG when patching 200 KiB file; status={:?} stdout={} stderr={}",
+        failed_repair.status,
         String::from_utf8_lossy(&failed_repair.stdout),
         String::from_utf8_lossy(&failed_repair.stderr)
     );

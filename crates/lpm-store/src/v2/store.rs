@@ -5880,6 +5880,15 @@ fn link_entry_is_reusable(
         }
     }
 
+    if require_layout_snapshot
+        && !existing_snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.content_integrity == expected.as_ref()
+                && snapshot.layout_content_integrity.is_some()
+        })
+    {
+        return Ok(None);
+    }
+
     let object_snapshot = read_object_tree_snapshot(object_dir);
     let has_layout_override = existing_snapshot
         .as_ref()

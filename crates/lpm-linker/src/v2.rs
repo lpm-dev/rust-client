@@ -605,12 +605,14 @@ pub fn link_v2_one(
         .map(|(materialized, freshly_populated, _)| (materialized, freshly_populated))
 }
 
+#[cfg(target_os = "macos")]
+const DEFAULT_V2_LINK_PARALLEL_THRESHOLD: usize = 32;
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_V2_LINK_PARALLEL_THRESHOLD: usize = 8;
+
 /// Minimum target count before virtual-store link materialization fans out on
 /// rayon. Below this threshold, thread-pool overhead exceeds parallelism gains.
-#[cfg(target_os = "macos")]
-pub const V2_LINK_PARALLEL_THRESHOLD: usize = 32;
-#[cfg(not(target_os = "macos"))]
-pub const V2_LINK_PARALLEL_THRESHOLD: usize = 8;
+pub const V2_LINK_PARALLEL_THRESHOLD: usize = DEFAULT_V2_LINK_PARALLEL_THRESHOLD;
 
 pub fn link_v2_one_with_timings(
     plan: &LinkPlanV2,
@@ -687,6 +689,11 @@ fn link_v2_one_inner(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(entry.key.dir_name().to_string());
+    } else if force_restage {
+        plan.reused_link_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(entry.key.dir_name());
     }
     let mat = MaterializedPackage {
         instance_id: Some(target.instance_id),

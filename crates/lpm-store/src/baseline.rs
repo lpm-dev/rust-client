@@ -1501,6 +1501,51 @@ mod tests {
             std::fs::read_to_string(package_dir.join("index.js")).unwrap(),
             "module.exports = 'patched';\n"
         );
+
+        // 6. Forced atomic restage replaces an existing entry cleanly and
+        // preserves the existing entry if its post-stage hook fails.
+        let failed_force = store
+            .repopulate_link_entry_with_post_stage(request(), |staging_pkg_dir, _| {
+                std::fs::write(
+                    staging_pkg_dir.join("index.js"),
+                    "module.exports = 'corrupt-stage';\n",
+                )?;
+                Err(lpm_common::LpmError::Io(std::io::Error::other(
+                    "simulated forced-restage failure",
+                )))
+            })
+            .unwrap_err();
+        assert!(
+            failed_force
+                .to_string()
+                .contains("simulated forced-restage failure")
+        );
+        assert_eq!(
+            std::fs::read_to_string(package_dir.join("index.js")).unwrap(),
+            "module.exports = 'patched';\n",
+            "failed forced restage must leave existing shared entry untouched"
+        );
+
+        let restaged = store
+            .repopulate_link_entry_with_post_stage(request(), |staging_pkg_dir, _| {
+                std::fs::write(
+                    staging_pkg_dir.join("index.js"),
+                    "module.exports = 'restaged-v2';\n",
+                )?;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(restaged.freshly_populated);
+        assert_eq!(
+            std::fs::read_to_string(package_dir.join("index.js")).unwrap(),
+            "module.exports = 'restaged-v2';\n"
+        );
+        let reused_after_restage = store
+            .populate_link_entry_with_post_stage(request(), |_, _| {
+                panic!("forced-restaged entry must be reused without re-staging")
+            })
+            .unwrap();
+        assert!(!reused_after_restage.freshly_populated);
     }
 
     #[test]
