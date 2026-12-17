@@ -104,6 +104,14 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
             policies.len()
         )));
     }
+    if overrides.has_removals() {
+        tracing::debug!(
+            importers = roots.len(),
+            reason = "override-removals",
+            "workspace union resolution retained isolated importer fallbacks"
+        );
+        return Ok(WorkspaceResolveOutcome::RequiresIsolatedResolution);
+    }
     let Some(first_policy) = policies.first() else {
         tracing::debug!(
             reason = "empty-union-group",
@@ -1238,6 +1246,7 @@ fn project_importer(
         root_aliases,
         root_resolutions,
         ambient_peer_installs,
+        removed_peers: HashSet::new(),
         peer_conflicts,
         stage_timing: Default::default(),
     })))
@@ -1715,7 +1724,12 @@ fn apply_projected_peer_override(
     };
     let parent = consumer.package.canonical_name();
     let Some(entry) = overrides
-        .find_match_optional(target, natural.as_ref(), Some(&parent))
+        .find_match_with_parent_version(
+            target,
+            natural.as_ref(),
+            Some(&parent),
+            Some(&consumer.version),
+        )
         .cloned()
     else {
         return Ok(Some((range, false)));

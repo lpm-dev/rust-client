@@ -774,6 +774,7 @@ pub(super) async fn run_link_and_finish(
     emit_install_report: bool,
     strict_peer_dependencies: bool,
     package_extensions: &lpm_resolver::PackageExtensionSet,
+    overrides: &OverrideSet,
     route_table: &RouteTable,
 ) -> Result<(), LpmError> {
     crate::security_floor::clear_recorded_suppressions();
@@ -791,6 +792,7 @@ pub(super) async fn run_link_and_finish(
                 lpm_root,
                 store_version,
                 package_extensions,
+                overrides,
             },
         )
         .await?;

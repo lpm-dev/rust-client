@@ -949,10 +949,11 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             })?,
                             None => CompiledPeerRules::default(),
                         };
-                        peer_warnings = check_unmet_peers(
+                        peer_warnings = lpm_resolver::check_unmet_peers_with_removed_peers(
                             &resolve_result.packages,
                             &resolve_result.cache,
                             &compiled_peer_rules,
+                            &resolve_result.removed_peers,
                         );
                         applied_overrides = resolve_result.applied_overrides.clone();
                         peer_conflicts = resolve_result.peer_conflicts.clone();

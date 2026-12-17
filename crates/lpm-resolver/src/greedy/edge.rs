@@ -34,6 +34,8 @@ pub(super) fn process_edge_with_preferred(
 
     let parent =
         (edge.parent != 0).then(|| state.nodes[edge.parent as usize].canonical.to_string());
+    let parent_version =
+        (edge.parent != 0).then(|| state.nodes[edge.parent as usize].version.clone());
     let canonical = edge.canonical.to_string();
     let rescued_entry = if !state.rescued_exotic_overrides.is_empty() {
         let mut found = None;
@@ -154,10 +156,31 @@ pub(super) fn process_edge_with_preferred(
         VersionPick::Picked(version) => Some(version),
         _ => None,
     };
-    if let Some(entry) = state
-        .overrides
-        .find_match_optional(&canonical, natural, parent.as_deref())
-    {
+    if let Some(entry) = state.overrides.find_match_with_parent_version(
+        &canonical,
+        natural,
+        parent.as_deref(),
+        parent_version.as_ref(),
+    ) {
+        if entry.target.is_remove() {
+            if edge.parent == 0 {
+                return Err(ResolveError::Resolution(Box::new(
+                    state.edge_resolution_context(
+                        edge,
+                        ResolutionFailureKind::PolicyBlocked,
+                        format!(
+                            "cannot remove direct dependency `{}` via override `{}` (`\"-\"`); remove it from package.json instead",
+                            edge.local_name, entry.raw_key,
+                        ),
+                        None,
+                        None,
+                    ),
+                )));
+            }
+            let hit = OverrideHit::removed(entry, canonical, natural, parent.as_deref());
+            state.overrides.record_hit(hit);
+            return Ok(());
+        }
         match select_override_target(&edge.canonical, info, &entry.target, &state.policy) {
             Ok(forced) => {
                 let hit = OverrideHit::changed_selection(

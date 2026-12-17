@@ -1,0 +1,25 @@
+---
+source: tests/workflows/tests/overrides_upgrades.rs
+expression: why_json
+---
+{
+  "success": true,
+  "target": "unpublished-broken-dep",
+  "found": false,
+  "path_count": 0,
+  "path_count_exact": true,
+  "paths": [],
+  "path_keys": [],
+  "paths_truncated": false,
+  "applied_overrides": [
+    {
+      "raw_key": "unpublished-broken-dep",
+      "source": "lpm.overrides",
+      "package": "unpublished-broken-dep",
+      "from_version": null,
+      "to_version": "-",
+      "via_parent": "parent-with-dead-dep"
+    }
+  ],
+  "applied_patches": []
+}

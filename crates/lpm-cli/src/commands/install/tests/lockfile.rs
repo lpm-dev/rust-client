@@ -493,6 +493,120 @@ fn prepare_override_resolution_state_inherits_root_maps_with_member_precedence()
     );
 }
 
+#[test]
+fn prepare_override_resolution_state_expands_dollar_root_refs_and_catalogs_fail_closed() {
+    let mut root_package = lpm_workspace::PackageJson {
+        dependencies: HashMap::from([
+            ("react".to_string(), "^19.0.0".to_string()),
+            ("shared-cat".to_string(), "catalog:".to_string()),
+        ]),
+        dev_dependencies: HashMap::from([
+            ("react".to_string(), "^18.0.0".to_string()),
+            ("dev-only".to_string(), "^2.0.0".to_string()),
+        ]),
+        optional_dependencies: HashMap::from([("opt-only".to_string(), "^3.0.0".to_string())]),
+        catalogs: HashMap::from([(
+            "default".to_string(),
+            HashMap::from([("shared-cat".to_string(), "^4.5.0".to_string())]),
+        )]),
+        ..Default::default()
+    };
+    root_package.lpm = Some(lpm_workspace::LpmConfig {
+        overrides: HashMap::from([
+            ("react".to_string(), "$react".to_string()),
+            ("parent>dev-only".to_string(), "$dev-only".to_string()),
+            ("opt-only".to_string(), "$opt-only".to_string()),
+            ("other-leaf".to_string(), "$shared-cat".to_string()),
+        ]),
+        ..Default::default()
+    });
+
+    let mut catalog_resolutions = Vec::new();
+    let state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &root_package,
+        workspace_root: None,
+        catalog_resolutions: &mut catalog_resolutions,
+    })
+    .expect("$pkg override refs should expand");
+
+    assert_eq!(
+        state.lpm_overrides.get("react").map(String::as_str),
+        Some("^19.0.0"),
+        "dependencies must take precedence over devDependencies"
+    );
+    assert_eq!(
+        state
+            .lpm_overrides
+            .get("parent>dev-only")
+            .map(String::as_str),
+        Some("^2.0.0")
+    );
+    assert_eq!(
+        state.lpm_overrides.get("opt-only").map(String::as_str),
+        Some("^3.0.0")
+    );
+    assert_eq!(
+        state.lpm_overrides.get("other-leaf").map(String::as_str),
+        Some("^4.5.0"),
+        "$shared-cat must resolve catalog: using ref_name `shared-cat`, not leaf `other-leaf`"
+    );
+    assert!(
+        catalog_resolutions
+            .iter()
+            .any(|r| r.package_name == "shared-cat" && r.specifier == "^4.5.0"),
+        "catalog resolution for $shared-cat must be recorded"
+    );
+
+    // Missing root dependency must fail closed.
+    let missing = lpm_workspace::PackageJson {
+        lpm: Some(lpm_workspace::LpmConfig {
+            overrides: HashMap::from([("foo".to_string(), "$missing".to_string())]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut empty_cats = Vec::new();
+    let err = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &missing,
+        workspace_root: None,
+        catalog_resolutions: &mut empty_cats,
+    })
+    .err()
+    .expect("missing $ref must fail closed");
+    assert!(err.to_string().contains("$missing"), "{err}");
+
+    // Recursive $$ and non-registry workspace: specs must fail closed.
+    let mut recursive = lpm_workspace::PackageJson {
+        dependencies: HashMap::from([("local-ws".to_string(), "workspace:*".to_string())]),
+        ..Default::default()
+    };
+    recursive.lpm = Some(lpm_workspace::LpmConfig {
+        overrides: HashMap::from([("foo".to_string(), "$$bar".to_string())]),
+        ..Default::default()
+    });
+    assert!(
+        prepare_override_resolution_state(OverrideResolutionInput {
+            package: &recursive,
+            workspace_root: None,
+            catalog_resolutions: &mut empty_cats,
+        })
+        .is_err()
+    );
+
+    recursive.lpm = Some(lpm_workspace::LpmConfig {
+        overrides: HashMap::from([("foo".to_string(), "$local-ws".to_string())]),
+        ..Default::default()
+    });
+    let ws_err = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &recursive,
+        workspace_root: None,
+        catalog_resolutions: &mut empty_cats,
+    })
+    .err()
+    .expect("non-registry $ref must fail closed");
+    assert!(ws_err.to_string().contains("non-registry"), "{ws_err}");
+}
+
 fn catalog_resolution(
     package_name: &str,
     specifier: &str,

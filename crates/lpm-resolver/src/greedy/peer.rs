@@ -275,7 +275,7 @@ fn newest_existing_version_for_requirement(
 async fn apply_peer_overrides<F, Fut>(
     state: &mut ResolveState,
     canonical: &CanonicalKey,
-    requirements: &mut [PeerRequirement],
+    requirements: &mut Vec<PeerRequirement>,
     fetch_manifest: &mut F,
 ) -> Result<(), ResolveError>
 where
@@ -292,7 +292,8 @@ where
     }
 
     let info = fetch_peer_manifest(state, canonical.clone(), fetch_manifest).await?;
-    for requirement in requirements {
+    let mut kept = Vec::with_capacity(requirements.len());
+    for mut requirement in std::mem::take(requirements) {
         let natural = match find_best_version_with_policy(
             canonical,
             &info,
@@ -302,17 +303,36 @@ where
             VersionPick::Picked(version) => Some(version),
             _ => None,
         };
-        let parent = state
-            .nodes
-            .get(requirement.consumer as usize)
-            .map(|node| node.canonical.to_string());
+        let parent_node = state.nodes.get(requirement.consumer as usize);
+        let parent = parent_node.map(|node| node.canonical.to_string());
+        let parent_version = parent_node.map(|node| node.version.clone());
         let Some(entry) = state
             .overrides
-            .find_match_optional(&canonical_name, natural.as_ref(), parent.as_deref())
+            .find_match_with_parent_version(
+                &canonical_name,
+                natural.as_ref(),
+                parent.as_deref(),
+                parent_version.as_ref(),
+            )
             .cloned()
         else {
+            kept.push(requirement);
             continue;
         };
+        if entry.target.is_remove() {
+            let hit = OverrideHit::removed(
+                &entry,
+                canonical_name.clone(),
+                natural.as_ref(),
+                parent.as_deref(),
+            );
+            state.overrides.record_hit(hit);
+            state.removed_peers.insert((
+                lpm_common::ResolutionNodeId::new(requirement.consumer),
+                requirement.peer_name.clone(),
+            ));
+            continue;
+        }
         let forced = match select_override_target(canonical, &info, &entry.target, &state.policy) {
             Ok(forced) => forced,
             Err(rejection) => {
@@ -323,6 +343,7 @@ where
                     canonical_name,
                     rejection,
                 );
+                kept.push(requirement);
                 continue;
             }
         };
@@ -337,7 +358,9 @@ where
         ) {
             state.overrides.record_hit(hit);
         }
+        kept.push(requirement);
     }
+    *requirements = kept;
     Ok(())
 }
 
@@ -579,6 +602,9 @@ where
                 .then_with(|| left.optional.cmp(&right.optional))
         });
         apply_peer_overrides(state, &canonical, &mut reqs_owned, &mut fetch_manifest).await?;
+        if reqs_owned.is_empty() {
+            continue;
+        }
         let any_host_materializable = reqs_owned
             .iter()
             .any(|requirement| state.nodes[requirement.consumer as usize].host_materializable);

@@ -245,5 +245,6 @@ pub(crate) fn select_override_target(
             }
             Err(first_rejection.unwrap_or(unmatched))
         }
+        OverrideTarget::Remove => Err(unmatched),
     }
 }

@@ -2397,6 +2397,7 @@ pub(super) async fn run_offline_install_phase(
         emit_install_report,
         strict_peer_dependencies,
         package_extensions,
+        override_set,
         route_table,
     )
     .await;
@@ -2528,22 +2529,26 @@ pub(super) fn prepare_override_resolution_state<'a>(
         .and_then(|root| root.lpm.as_ref())
         .map(|lpm| &lpm.overrides);
     let dependency_catalog_resolution_count = input.catalog_resolutions.len();
+    let root_manifest = input.workspace_root.unwrap_or(input.package);
     let override_catalogs = input
         .workspace_root
         .map_or(&input.package.catalogs, |root| &root.catalogs);
     let (lpm_overrides_map, lpm_override_catalog_resolutions) = resolve_effective_override_map(
         package_lpm_overrides,
         root_lpm_overrides,
+        root_manifest,
         override_catalogs,
     )?;
     let (overrides_map, npm_override_catalog_resolutions) = resolve_effective_override_map(
         &input.package.overrides,
         input.workspace_root.map(|root| &root.overrides),
+        root_manifest,
         override_catalogs,
     )?;
     let (resolutions_map, resolution_catalog_resolutions) = resolve_effective_override_map(
         &input.package.resolutions,
         input.workspace_root.map(|root| &root.resolutions),
+        root_manifest,
         override_catalogs,
     )?;
     let mut override_catalog_resolutions = Vec::new();
@@ -2742,16 +2747,17 @@ pub(crate) fn compile_package_extensions(
 fn resolve_effective_override_map<'a>(
     package_overrides: &'a HashMap<String, String>,
     root_overrides: Option<&'a HashMap<String, String>>,
+    root_manifest: &lpm_workspace::PackageJson,
     catalogs: &HashMap<String, HashMap<String, String>>,
 ) -> Result<OverrideCatalogResolution<'a>, LpmError> {
     let Some(root_overrides) = root_overrides.filter(|root| !root.is_empty()) else {
-        return resolve_catalog_protocol_in_override_map(package_overrides, catalogs);
+        return resolve_override_targets_in_map(package_overrides, root_manifest, catalogs);
     };
     if package_overrides.is_empty() {
-        return resolve_catalog_protocol_in_override_map(root_overrides, catalogs);
+        return resolve_override_targets_in_map(root_overrides, root_manifest, catalogs);
     }
     if root_overrides == package_overrides {
-        return resolve_catalog_protocol_in_override_map(package_overrides, catalogs);
+        return resolve_override_targets_in_map(package_overrides, root_manifest, catalogs);
     }
 
     let mut effective = HashMap::with_capacity(root_overrides.len() + package_overrides.len());
@@ -2766,18 +2772,19 @@ fn resolve_effective_override_map<'a>(
             .map(|(key, value)| (key.clone(), value.clone())),
     );
     let (resolved, catalog_resolutions) =
-        resolve_catalog_protocol_in_override_map(&effective, catalogs)?;
+        resolve_override_targets_in_map(&effective, root_manifest, catalogs)?;
     Ok((Cow::Owned(resolved.into_owned()), catalog_resolutions))
 }
 
-pub(super) fn resolve_catalog_protocol_in_override_map<'a>(
+fn resolve_override_targets_in_map<'a>(
     overrides: &'a HashMap<String, String>,
+    root_manifest: &lpm_workspace::PackageJson,
     catalogs: &HashMap<String, HashMap<String, String>>,
 ) -> Result<OverrideCatalogResolution<'a>, LpmError> {
-    if !overrides
-        .values()
-        .any(|target| target.starts_with("catalog:"))
-    {
+    if !overrides.values().any(|target| {
+        let trimmed = target.trim();
+        trimmed.starts_with("catalog:") || trimmed.starts_with('$')
+    }) {
         return Ok((Cow::Borrowed(overrides), Vec::new()));
     }
 
@@ -2785,7 +2792,58 @@ pub(super) fn resolve_catalog_protocol_in_override_map<'a>(
     let mut catalog_resolutions = Vec::new();
 
     for (raw_key, raw_target) in overrides {
-        if !raw_target.starts_with("catalog:") {
+        let trimmed = raw_target.trim();
+        if let Some(ref_name) = trimmed.strip_prefix('$') {
+            if ref_name.is_empty() || ref_name.starts_with('$') {
+                return Err(LpmError::PackageJson(format!(
+                    "invalid override `{raw_key}`: `{raw_target}` is not a valid `$<package>` root dependency reference"
+                )));
+            }
+            let root_spec = root_manifest
+                .dependencies
+                .get(ref_name)
+                .or_else(|| root_manifest.dev_dependencies.get(ref_name))
+                .or_else(|| root_manifest.optional_dependencies.get(ref_name))
+                .ok_or_else(|| {
+                    LpmError::PackageJson(format!(
+                        "invalid override `{raw_key}`: referenced `${ref_name}` is not declared in root dependencies, devDependencies, or optionalDependencies"
+                    ))
+                })?;
+            let root_trimmed = root_spec.trim();
+            if root_trimmed.starts_with('$') {
+                return Err(LpmError::PackageJson(format!(
+                    "invalid override `{raw_key}`: root dependency `{ref_name}` cannot recursively reference `{root_spec}`"
+                )));
+            }
+            let expanded = if root_trimmed.starts_with("catalog:") {
+                let mut catalog_dep = HashMap::with_capacity(1);
+                catalog_dep.insert(ref_name.to_string(), root_trimmed.to_string());
+                let resolved = lpm_workspace::resolve_catalog_protocol(&mut catalog_dep, catalogs)
+                    .map_err(catalog_protocol_error_to_lpm)?;
+                catalog_resolutions.extend(resolved);
+                catalog_dep.remove(ref_name).ok_or_else(|| {
+                    LpmError::Internal(format!(
+                        "catalog resolution failed: root reference `${ref_name}` was not resolved"
+                    ))
+                })?
+            } else {
+                root_trimmed.to_string()
+            };
+            if lpm_resolver::exotic_subdep_kind(&expanded).is_some()
+                || expanded.starts_with("workspace:")
+                || expanded.starts_with("npm:")
+                || expanded.starts_with("jsr:")
+            {
+                return Err(LpmError::PackageJson(format!(
+                    "invalid override `{raw_key}`: referenced `${ref_name}` resolves to non-registry specifier `{}` which cannot be used as an override target",
+                    lpm_resolver::spec_without_url_secrets(&expanded)
+                )));
+            }
+            resolved_overrides.insert(raw_key.clone(), expanded);
+            continue;
+        }
+
+        if !trimmed.starts_with("catalog:") {
             resolved_overrides.insert(raw_key.clone(), raw_target.clone());
             continue;
         }
@@ -2795,7 +2853,7 @@ pub(super) fn resolve_catalog_protocol_in_override_map<'a>(
                 LpmError::PackageJson(format!("invalid override in package.json: {error}"))
             })?;
         let mut catalog_dep = HashMap::with_capacity(1);
-        catalog_dep.insert(target_name.clone(), raw_target.clone());
+        catalog_dep.insert(target_name.clone(), trimmed.to_string());
         let resolved = lpm_workspace::resolve_catalog_protocol(&mut catalog_dep, catalogs)
             .map_err(catalog_protocol_error_to_lpm)?;
         let resolved_target = catalog_dep.remove(&target_name).ok_or_else(|| {

@@ -414,6 +414,7 @@ pub(super) struct ResolveState {
     /// installs would share a single link entry and contaminate each other's
     /// `node_modules/`.
     pub(super) peer_requirements: Vec<PeerRequirement>,
+    pub(super) removed_peers: HashSet<(lpm_common::ResolutionNodeId, String)>,
     pub(super) peer_bindings: AHashMap<NodeId, AHashMap<String, NodeId>>,
     pub(super) pending_peer_bindings: AHashMap<(CanonicalKey, NpmVersion), Vec<(NodeId, String)>>,
     /// Canonical names of packages the peer-drain pass synthesized as
@@ -537,6 +538,7 @@ impl ResolveState {
             // bench/fixture-large produces ~10s of total peer entries
             // across 250+ packages. Start small; Vec::push amortizes.
             peer_requirements: Vec::new(),
+            removed_peers: HashSet::new(),
             peer_bindings: AHashMap::new(),
             pending_peer_bindings: AHashMap::new(),
             // Typically 0 (most installs don't need ambient peer
@@ -746,6 +748,25 @@ impl ResolveState {
             let range = NpmRange::parse_registry_spec(&effective_range).map_err(|e| {
                 ResolveError::Internal(format!("failed to parse range for root dep {name}: {e}"))
             })?;
+            if let Some(entry) =
+                self.overrides
+                    .find_unconditional_removal(&canonical.to_string(), None, None)
+            {
+                return Err(ResolveError::Resolution(Box::new(ResolutionErrorContext {
+                    package: canonical.to_string(),
+                    requested: range.to_string(),
+                    dependency: name.clone(),
+                    required_by: Some("project root".to_string()),
+                    kind: ResolutionFailureKind::PolicyBlocked,
+                    reason: format!(
+                        "cannot remove direct dependency `{name}` via override `{}` (`\"-\"`); remove it from package.json instead",
+                        entry.raw_key,
+                    ),
+                    available_versions: None,
+                    newest_version: None,
+                    derivation: None,
+                })));
+            }
             self.task_queue.push_back(Edge {
                 parent: 0,
                 local_name: name.clone(),

@@ -2584,6 +2584,8 @@ async fn run_with_options_under_store_lock(
 
     if experimental_resolver_requested
         && package_extensions.is_empty()
+        && !override_set.has_removals()
+        && !override_set.has_parent_ranges()
         && !workspace_resolution::active()
         && !root_versions::active(project_dir)
         && experimental_resolver::should_run(
@@ -3118,6 +3120,7 @@ async fn run_with_options_under_store_lock(
                 lpm_root,
                 store_version,
                 package_extensions: &package_extensions,
+                overrides: &override_set,
             },
         )
         .await?;

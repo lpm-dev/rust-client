@@ -288,6 +288,10 @@ pub struct ResolveResult {
     /// Empty when no peers needed synthesis OR when
     /// `auto_install_peers` was false.
     pub ambient_peer_installs: Vec<String>,
+    /// Peer dependencies explicitly removed by `"-"` overrides, keyed by
+    /// `(consumer resolution_id, local peer_name)`, so `check_unmet_peers`
+    /// suppresses unmet-peer diagnostics for intentionally removed peers.
+    pub removed_peers: std::collections::HashSet<(lpm_common::ResolutionNodeId, String)>,
     /// Best-effort peer-conflict reports. Each entry is one peer
     /// canonical whose required consumer ranges were pairwise-
     /// incompatible: lpm picked the version satisfying the most

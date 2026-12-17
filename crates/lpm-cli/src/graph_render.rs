@@ -1931,6 +1931,39 @@ pub fn write_why<W: Write>(
     let (summary, collected) = plan.collect_summary_and_paths(path_limit, MAX_COLLECTED_PATH_NODES);
 
     if summary.count == 0 {
+        if let Some(state) = overrides_state {
+            let removals: Vec<_> = state
+                .applied
+                .iter()
+                .filter(|hit| hit.package == target_name && hit.to_version == "-")
+                .collect();
+            if !removals.is_empty() {
+                writeln!(
+                    writer,
+                    "{target_display} was removed from your dependency tree by override:"
+                )?;
+                for hit in removals {
+                    let parent_suffix = match &hit.via_parent {
+                        Some(parent) => {
+                            format!(", reached through {}", sanitize_terminal_inline(parent))
+                        }
+                        None => String::new(),
+                    };
+                    let from_version = hit
+                        .from_version
+                        .as_deref()
+                        .map_or(std::borrow::Cow::Borrowed("any"), sanitize_terminal_inline);
+                    let source_raw = hit.source_display();
+                    let source_display = sanitize_terminal_inline(&source_raw);
+                    writeln!(
+                        writer,
+                        "  {} → - (via {}{parent_suffix})",
+                        from_version, source_display,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
         writeln!(writer, "{target_display} is not in your dependency tree.")?;
         return Ok(());
     }

@@ -796,6 +796,18 @@ pub fn check_unmet_peers(
     cache: &HashMap<CanonicalKey, std::sync::Arc<CachedPackageInfo>>,
     peer_rules: &CompiledPeerRules,
 ) -> Vec<PeerWarning> {
+    let empty = HashSet::new();
+    check_unmet_peers_with_removed_peers(resolved, cache, peer_rules, &empty)
+}
+
+/// Variant of [`check_unmet_peers`] that suppresses warnings for peer edges
+/// explicitly removed via `"-"` overrides.
+pub fn check_unmet_peers_with_removed_peers(
+    resolved: &[ResolvedPackage],
+    cache: &HashMap<CanonicalKey, std::sync::Arc<CachedPackageInfo>>,
+    peer_rules: &CompiledPeerRules,
+    removed_peers: &HashSet<(lpm_common::ResolutionNodeId, String)>,
+) -> Vec<PeerWarning> {
     use crate::ranges::NpmRange;
 
     // Build lookup: canonical_name → all resolved instances for that package.
@@ -832,6 +844,11 @@ pub fn check_unmet_peers(
 
         for peer in peer_dependencies {
             let peer_name = peer.name;
+            if !removed_peers.is_empty()
+                && removed_peers.contains(&(resolved_pkg.resolution_id, peer_name.to_owned()))
+            {
+                continue;
+            }
             let peer_range_str = peer.range;
             let target_name = peer.alias.unwrap_or(peer_name);
             let parsed_range = NpmRange::parse_registry_spec(peer_range_str).ok();

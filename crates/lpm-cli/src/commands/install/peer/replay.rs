@@ -11,6 +11,7 @@ pub(in crate::commands::install) struct PeerReplayContext<'a> {
     pub lpm_root: &'a lpm_common::LpmRoot,
     pub store_version: lpm_store::StoreVersion,
     pub package_extensions: &'a lpm_resolver::PackageExtensionSet,
+    pub overrides: &'a lpm_resolver::OverrideSet,
 }
 
 #[derive(serde::Deserialize)]
@@ -150,6 +151,20 @@ pub(in crate::commands::install) async fn enforce_replayed_peer_dependencies(
                 alias.as_ref().map_or((local_name.as_str(), spec), |alias| {
                     (alias.target.as_str(), alias.range.as_str())
                 });
+            if !source_backed && context.overrides.has_removals() {
+                let consumer_version = NpmVersion::parse(&consumer.version).ok();
+                if context
+                    .overrides
+                    .find_unconditional_removal(
+                        target_name,
+                        Some(&consumer.name),
+                        consumer_version.as_ref(),
+                    )
+                    .is_some()
+                {
+                    continue;
+                }
+            }
             let parsed = match source_spec {
                 Some(spec) => source_resolution::local_source_peer_range(spec),
                 None => NpmRange::parse_registry_spec(range_text).map(Some),

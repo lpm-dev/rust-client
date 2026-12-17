@@ -46,6 +46,19 @@ pub(super) fn enqueue_child_deps(
             }
 
             let canonical = effective_dependency_canonical_key(&dependency);
+            if !state.overrides.is_empty() {
+                let child_name = canonical.to_string();
+                let parent_name = parent_canonical.to_string();
+                if let Some(entry) = state.overrides.find_unconditional_removal(
+                    &child_name,
+                    Some(&parent_name),
+                    Some(version),
+                ) {
+                    let hit = OverrideHit::removed(entry, child_name, None, Some(&parent_name));
+                    state.overrides.record_hit(hit);
+                    continue;
+                }
+            }
             let optional = state.nodes[parent_id as usize].optional || dependency.optional;
             if optional && !state.include_optional_dependencies {
                 tracing::debug!(
@@ -102,17 +115,82 @@ pub(super) fn enqueue_child_deps(
                     if exotic_kind.is_some()
                         && let Some(entry) = state
                             .overrides
-                            .find_match_optional(&child_name, None, Some(&parent_name))
+                            .find_match_with_parent_version(
+                                &child_name,
+                                None,
+                                Some(&parent_name),
+                                Some(version),
+                            )
                             .cloned()
-                        && let Ok(override_range) =
-                            NpmRange::parse_registry_spec(entry.target.raw())
                     {
-                        state
-                            .rescued_exotic_overrides
-                            .entry(parent_id)
-                            .or_default()
-                            .push((local_name.to_owned(), entry));
-                        override_range
+                        if entry.target.is_remove() {
+                            let hit =
+                                OverrideHit::removed(&entry, child_name, None, Some(&parent_name));
+                            state.overrides.record_hit(hit);
+                            continue;
+                        }
+                        if let Ok(override_range) =
+                            NpmRange::parse_registry_spec(entry.target.raw())
+                        {
+                            state
+                                .rescued_exotic_overrides
+                                .entry(parent_id)
+                                .or_default()
+                                .push((local_name.to_owned(), entry));
+                            override_range
+                        } else if let Some(exotic_kind) =
+                            exotic_kind.filter(|_| state.policy.block_exotic_subdeps())
+                        {
+                            let shown = crate::spec_without_url_secrets(range_str);
+                            if optional {
+                                tracing::warn!(
+                                    "optional exotic {exotic_kind} dependency {local_name}@{shown} \
+                                     from {parent_canonical}@{ver_str} skipped"
+                                );
+                            }
+                            let error =
+                                ResolveError::Resolution(Box::new(ResolutionErrorContext {
+                                    package: child_name,
+                                    requested: shown.into_owned(),
+                                    dependency: local_name.to_owned(),
+                                    required_by: Some(format!("{parent_canonical}@{ver_str}")),
+                                    kind: ResolutionFailureKind::PolicyBlocked,
+                                    reason: format!(
+                                        "exotic {exotic_kind} subdependency blocked by \
+                                     block-exotic-subdeps; override it to a registry version via \
+                                     lpm.overrides"
+                                    ),
+                                    available_versions: None,
+                                    newest_version: None,
+                                    derivation: None,
+                                }));
+                            if optional {
+                                if !dependency.optional {
+                                    state.defer_optional_failure(
+                                        parent_id,
+                                        local_name.to_string(),
+                                        error,
+                                    );
+                                }
+                                continue;
+                            }
+                            return Err(error);
+                        } else {
+                            let shown = crate::spec_without_url_secrets(range_str);
+                            let detail = format!("invalid range for {local_name}@{shown}: {e}");
+                            if optional {
+                                tracing::warn!(
+                                    "optional dependency {local_name}@{shown} from \
+                                     {parent_canonical}@{ver_str} is invalid: {e}"
+                                );
+                                continue;
+                            }
+                            return Err(ResolveError::DependencyFetch {
+                                package: parent_canonical.to_string(),
+                                version: ver_str,
+                                detail,
+                            });
+                        }
                     } else if let Some(exotic_kind) =
                         exotic_kind.filter(|_| state.policy.block_exotic_subdeps())
                     {
@@ -232,6 +310,24 @@ pub(super) fn enqueue_child_deps(
             // (rare on peers, but legal) keys the requirement on
             // `target` so the resolver consults the correct manifest.
             let canonical = effective_peer_canonical_key(&peer);
+            if !state.overrides.is_empty() {
+                let peer_canonical_name = canonical.to_string();
+                let parent_name = parent_canonical.to_string();
+                if let Some(entry) = state.overrides.find_unconditional_removal(
+                    &peer_canonical_name,
+                    Some(&parent_name),
+                    Some(version),
+                ) {
+                    let hit =
+                        OverrideHit::removed(entry, peer_canonical_name, None, Some(&parent_name));
+                    state.overrides.record_hit(hit);
+                    state.removed_peers.insert((
+                        lpm_common::ResolutionNodeId::new(parent_id),
+                        peer_name.to_owned(),
+                    ));
+                    continue;
+                }
+            }
 
             let range = match NpmRange::parse_registry_spec(peer_range_str) {
                 Ok(r) => r,

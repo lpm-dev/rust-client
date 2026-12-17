@@ -4903,7 +4903,7 @@ fn build_lockfile_facts<'a>(
 struct LpmOverrideLookup<'a> {
     known: bool,
     entries_by_target: HashMap<String, Vec<lpm_resolver::OverrideEntry>>,
-    parent_names_by_index: HashMap<usize, HashSet<&'a str>>,
+    parent_names_by_index: HashMap<usize, HashSet<(&'a str, &'a str)>>,
 }
 
 fn build_lpm_override_lookup<'a>(
@@ -4955,7 +4955,7 @@ fn build_lpm_override_lookup<'a>(
         }
     }
 
-    let mut parent_names_by_index: HashMap<usize, HashSet<&str>> = HashMap::new();
+    let mut parent_names_by_index: HashMap<usize, HashSet<(&str, &str)>> = HashMap::new();
     if has_path_selectors {
         let target_names = parsed.target_names();
         let target_indices: HashSet<usize> = lf
@@ -5002,7 +5002,7 @@ fn build_lpm_override_lookup<'a>(
                             parent_names_by_index
                                 .entry(child_idx)
                                 .or_default()
-                                .insert(pkg.name.as_str());
+                                .insert((pkg.name.as_str(), pkg.version.as_str()));
                         }
                     }
                 } else if needs_coord_fallback {
@@ -5015,7 +5015,7 @@ fn build_lpm_override_lookup<'a>(
                                 parent_names_by_index
                                     .entry(child_idx)
                                     .or_default()
-                                    .insert(pkg.name.as_str());
+                                    .insert((pkg.name.as_str(), pkg.version.as_str()));
                             }
                         }
                     }
@@ -5051,6 +5051,7 @@ impl LpmOverrideLookup<'_> {
                 lpm_resolver::OverrideTarget::Range { range, .. } => {
                     parsed_version.as_ref().is_some_and(|v| range.satisfies(v))
                 }
+                lpm_resolver::OverrideTarget::Remove => false,
             };
             if !target_matches {
                 continue;
@@ -5060,8 +5061,22 @@ impl LpmOverrideLookup<'_> {
                 lpm_resolver::OverrideSelector::NameRange { .. } => {
                     saw_uncertain = true;
                 }
-                lpm_resolver::OverrideSelector::Path { parent, range, .. } => {
-                    if parents.is_some_and(|set| set.contains(parent.as_str())) {
+                lpm_resolver::OverrideSelector::Path {
+                    parent,
+                    parent_range,
+                    range,
+                    ..
+                } => {
+                    let parent_matched = parents.is_some_and(|set| {
+                        set.iter().any(|&(parent_name, parent_ver)| {
+                            parent_name == parent.as_str()
+                                && parent_range.as_ref().is_none_or(|pr| {
+                                    lpm_resolver::NpmVersion::parse(parent_ver)
+                                        .is_ok_and(|v| pr.satisfies(&v))
+                                })
+                        })
+                    });
+                    if parent_matched {
                         if range.is_none() {
                             return Some(true);
                         }
