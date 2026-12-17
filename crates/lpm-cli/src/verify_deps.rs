@@ -1610,7 +1610,17 @@ mod tests {
     #[test]
     fn verify_deps_recursion_guard_handles_colons_in_directory_names() {
         let parent = TempDir::new().unwrap();
-        let repo_with_colon = parent.path().join("dir:with:colons");
+        let repo_with_colon = if cfg!(windows) {
+            // NTFS forbids colons inside path components, while temp paths already carry a drive-letter colon.
+            parent.path().join("drive-colon-project")
+        } else {
+            parent.path().join("dir:with:colons")
+        };
+        assert!(
+            repo_with_colon.to_string_lossy().contains(':'),
+            "test path should contain a colon: {}",
+            repo_with_colon.display()
+        );
         std::fs::create_dir_all(&repo_with_colon).unwrap();
         std::fs::write(repo_with_colon.join("package.json"), r#"{"name":"colon"}"#).unwrap();
         let _env = ScopedEnv::update([
