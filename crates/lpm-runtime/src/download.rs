@@ -108,6 +108,24 @@ pub struct InstalledRuntimeChecksums {
     pub platform_checksums: std::collections::BTreeMap<String, String>,
 }
 
+/// Validate that an archive checksum entry has a safe filename and a 64-hex SHA-256 digest.
+pub fn is_valid_runtime_checksum_entry(filename: &str, sha256: &str) -> bool {
+    if filename.is_empty()
+        || filename.len() > 256
+        || filename.contains(['/', '\\', '\0'])
+        || filename == "."
+        || filename == ".."
+    {
+        return false;
+    }
+    let hex = sha256
+        .trim()
+        .strip_prefix("sha256-")
+        .or_else(|| sha256.trim().strip_prefix("sha256:"))
+        .unwrap_or(sha256.trim());
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Read the verified archive checksum metadata recorded when a managed runtime
 /// was installed into `~/.lpm/runtimes/<kind>/<version>/`.
 pub fn read_installed_runtime_checksums(
@@ -118,8 +136,16 @@ pub fn read_installed_runtime_checksums(
         crate::detect::RuntimeKind::Node => node::node_version_dir(version).ok()?,
         crate::detect::RuntimeKind::Bun => bun::bun_version_dir(version).ok()?,
     };
-    let raw = std::fs::read_to_string(dir.join(RUNTIME_ARCHIVE_METADATA_FILE)).ok()?;
-    serde_json::from_str(&raw).ok()
+    let raw = lpm_common::read_text_file_capped(
+        &dir.join(RUNTIME_ARCHIVE_METADATA_FILE),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .ok()?;
+    let meta: InstalledRuntimeChecksums = serde_json::from_str(&raw).ok()?;
+    if !is_valid_runtime_checksum_entry(&meta.filename, &meta.sha256) {
+        return None;
+    }
+    Some(meta)
 }
 
 pub fn node_archive_filename(release: &NodeRelease, platform: &Platform) -> String {
@@ -131,7 +157,32 @@ pub fn node_archive_filename(release: &NodeRelease, platform: &Platform) -> Stri
     format!("node-{}-{}.{ext}", release.version, platform.node_suffix())
 }
 
-fn verify_locked_expected_sha256(
+/// Resolve the expected SHA-256 checksum for `filename` from a locked runtime's
+/// checksum table. Fails closed when the lockfile pins checksums for this runtime
+/// version but omits the current platform's archive.
+pub(crate) fn expected_locked_sha256_for_archive<'a>(
+    checksums: &'a std::collections::BTreeMap<String, String>,
+    filename: &str,
+    runtime: crate::detect::RuntimeKind,
+    version: &str,
+) -> Result<Option<&'a str>, LpmError> {
+    if checksums.is_empty() {
+        return Ok(None);
+    }
+    match checksums.get(filename) {
+        Some(expected) if is_valid_runtime_checksum_entry(filename, expected) => {
+            Ok(Some(expected.as_str()))
+        }
+        Some(expected) => Err(LpmError::Runtime(format!(
+            "lpm.lock pins {runtime}@{version} with an invalid checksum entry for archive {filename}: {expected}"
+        ))),
+        None => Err(LpmError::Runtime(format!(
+            "lpm.lock pins {runtime}@{version} with checksums, but has no checksum entry for archive {filename}"
+        ))),
+    }
+}
+
+pub(crate) fn verify_locked_expected_sha256(
     expected_sha256: Option<&str>,
     actual_sha256: &str,
     filename: &str,

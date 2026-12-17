@@ -86,6 +86,47 @@ impl Lockfile {
         })
     }
 
+    /// Read only the locked `[runtimes]` pins for `project_dir` without parsing
+    /// `[packages]` or running workspace projections.
+    pub fn read_project_runtimes(
+        project_dir: &Path,
+    ) -> Result<crate::LockfileRuntimes, LockfileError> {
+        let path = Self::locate_for_project(project_dir)?;
+        let content = read_authoritative_toml(&path)?;
+        if !content.contains("[runtimes") {
+            return Ok(crate::LockfileRuntimes::new());
+        }
+        let mut section = String::new();
+        let mut in_runtimes = false;
+        for line in content.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('[') {
+                in_runtimes = trimmed == "[runtimes]"
+                    || trimmed.starts_with("[runtimes.")
+                    || trimmed.starts_with("[runtimes ");
+            }
+            if in_runtimes {
+                section.push_str(line);
+                section.push('\n');
+            }
+        }
+        if section.is_empty() {
+            return Ok(crate::LockfileRuntimes::new());
+        }
+        #[derive(serde::Deserialize)]
+        struct RuntimesSection {
+            #[serde(default)]
+            runtimes: crate::LockfileRuntimes,
+        }
+        match toml::from_str::<RuntimesSection>(&section) {
+            Ok(parsed) => Ok(parsed.runtimes),
+            Err(_) => {
+                let shared = Self::read_shared(&path)?;
+                Ok(shared.runtimes.clone())
+            }
+        }
+    }
+
     /// Read only the target project's lockfile view along with its owning
     /// lockfile path and importer key, skipping the ancestor workspace root
     /// projection and dropping raw TOML text.

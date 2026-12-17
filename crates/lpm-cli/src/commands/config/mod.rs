@@ -705,6 +705,7 @@ pub async fn run(
                         | FETCH_LPM_SECURITY_INSIGHTS_KEY
                         | INSTALL_TIME_SOURCE_ANALYSIS_KEY
                         | crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY
+                        | "runtime-auto-download"
                 ) {
                     serde_json::Value::Bool(
                         parse_config_bool(value)

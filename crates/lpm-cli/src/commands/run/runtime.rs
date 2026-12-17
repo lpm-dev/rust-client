@@ -1,7 +1,7 @@
 use crate::install_ui;
 use lpm_common::LpmError;
 use lpm_runner::bin_path::{ManagedRuntimeBin, ManagedRuntimeHint};
-use lpm_runtime::effective::PathNodeVersionCache;
+use lpm_runtime::effective::{PathBunVersionCache, PathNodeVersionCache};
 use std::path::Path;
 
 fn runtime_display_name(runtime: &str) -> &str {
@@ -12,25 +12,58 @@ fn runtime_display_name(runtime: &str) -> &str {
     }
 }
 
-fn load_runtime_ensure_options(project_dir: &Path) -> lpm_runtime::RuntimeEnsureOptions {
-    let allow_auto_download = crate::commands::config::GlobalConfig::load()
-        .get_bool("runtime-auto-download")
-        .unwrap_or(true);
-    let mut locked_checksums = std::collections::HashMap::new();
-    if let Ok(project_lockfile) = lpm_lockfile::Lockfile::read_for_project(project_dir) {
-        for (name, runtime) in &project_lockfile.lockfile.runtimes {
-            if let Ok(kind) = name.parse::<lpm_runtime::detect::RuntimeKind>()
-                && !runtime.checksums.is_empty()
-            {
-                locked_checksums.insert((kind, runtime.version.clone()), runtime.checksums.clone());
-            }
+fn load_allow_auto_download() -> Result<bool, LpmError> {
+    let cfg = crate::commands::config::GlobalConfig::load_checked()?;
+    if cfg.get_value("runtime-auto-download").is_none() {
+        return Ok(true);
+    }
+    cfg.get_bool("runtime-auto-download").ok_or_else(|| {
+        LpmError::Config(
+            "invalid value for configuration key `runtime-auto-download` (expected true or false)"
+                .into(),
+        )
+    })
+}
+
+fn load_locked_runtimes(
+    project_dir: &Path,
+) -> Result<
+    std::collections::BTreeMap<lpm_runtime::detect::RuntimeKind, lpm_runtime::LockedRuntimePin>,
+    LpmError,
+> {
+    let runtimes = match lpm_lockfile::Lockfile::read_project_runtimes(project_dir) {
+        Ok(runtimes) => runtimes,
+        Err(lpm_lockfile::LockfileError::NotFound(_)) => {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        Err(error) => {
+            return Err(LpmError::Lockfile(format!(
+                "failed to read runtime pins from lpm.lock: {error}"
+            )));
+        }
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (name, runtime) in runtimes {
+        if let Ok(kind) = name.parse::<lpm_runtime::detect::RuntimeKind>() {
+            out.insert(
+                kind,
+                lpm_runtime::LockedRuntimePin {
+                    version: runtime.version,
+                    checksums: runtime.checksums,
+                },
+            );
         }
     }
-    lpm_runtime::RuntimeEnsureOptions {
-        allow_auto_download,
-        offline: false,
-        locked_checksums,
-    }
+    Ok(out)
+}
+
+fn load_runtime_ensure_options(
+    project_dir: &Path,
+) -> Result<lpm_runtime::RuntimeEnsureOptions, LpmError> {
+    Ok(lpm_runtime::RuntimeEnsureOptions {
+        allow_auto_download: load_allow_auto_download()?,
+        locked_runtimes: load_locked_runtimes(project_dir)?,
+    })
 }
 
 /// Ensure required managed runtimes are available before running scripts.
@@ -50,8 +83,16 @@ pub async fn prepare_runtime(
     json_output: bool,
 ) -> Result<ManagedRuntimeHint, LpmError> {
     let detected = detect_runtime_selectors_with_workspace_root(project_dir)?;
-    let hint = ensure_detected_runtimes_for_project(project_dir, detected.clone()).await?;
-    validate_runtime_with_detected(project_dir, &hint, json_output, &detected)?;
+    let hint = ensure_detected_runtimes_for_project(project_dir, detected).await?;
+    let mut node_versions = crate::engine_check::path_node_versions();
+    let mut bun_versions = PathBunVersionCache::default();
+    validate_runtime_with_cache_and_bun(
+        project_dir,
+        &hint,
+        json_output,
+        &mut node_versions,
+        &mut bun_versions,
+    )?;
     Ok(hint)
 }
 
@@ -63,19 +104,74 @@ pub fn try_prepare_runtime_sync(
     json_output: bool,
 ) -> Result<Option<ManagedRuntimeHint>, LpmError> {
     let detected = detect_runtime_selectors_with_workspace_root(project_dir)?;
-    let options = if detected.is_empty() {
-        lpm_runtime::RuntimeEnsureOptions::default()
+    let statuses = if detected.iter().any(|entry| entry.is_runtime_selector()) {
+        // Enforce lockfile `[runtimes]` pins and installed checksums on the warm
+        // path via the lightweight `[runtimes]` scanner without reading config.toml.
+        let warm_options = lpm_runtime::RuntimeEnsureOptions {
+            allow_auto_download: true,
+            locked_runtimes: load_locked_runtimes(project_dir)?,
+        };
+        let Some(statuses) =
+            lpm_runtime::try_ensure_detected_runtimes_sync_with_options(&detected, &warm_options)
+        else {
+            return Ok(None);
+        };
+        statuses
     } else {
-        load_runtime_ensure_options(project_dir)
-    };
-    let Some(statuses) =
-        lpm_runtime::try_ensure_detected_runtimes_sync_with_options(&detected, &options)
-    else {
-        return Ok(None);
+        Vec::new()
     };
     let hint = finalize_runtime_statuses(statuses)?;
-    validate_runtime_with_detected(project_dir, &hint, json_output, &detected)?;
+    let mut node_versions = crate::engine_check::path_node_versions();
+    let mut bun_versions = PathBunVersionCache::default();
+    validate_runtime_with_cache_and_bun(
+        project_dir,
+        &hint,
+        json_output,
+        &mut node_versions,
+        &mut bun_versions,
+    )?;
     Ok(Some(hint))
+}
+
+/// Enforce `devEngines.runtime` selectors and constraints before running a root
+/// lifecycle script (e.g. `postinstall` / `prepare` during `lpm install`).
+pub(crate) fn prepare_root_lifecycle_runtime_sync(
+    project_dir: &Path,
+    json_output: bool,
+) -> Result<ManagedRuntimeHint, LpmError> {
+    let constraints = detect_dev_engine_runtime_constraints_with_workspace_root(project_dir)?;
+    if constraints.is_empty() {
+        return Ok(ManagedRuntimeHint::Unknown);
+    }
+    if let Some(hint) = try_prepare_runtime_sync(project_dir, json_output)? {
+        return Ok(hint);
+    }
+    // Needs async download or fail-closed check (e.g. runtime-auto-download = false).
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(prepare_runtime(project_dir, json_output)))
+    } else {
+        let detected = detect_runtime_selectors_with_workspace_root(project_dir)?;
+        let options = load_runtime_ensure_options(project_dir)?;
+        let statuses =
+            lpm_runtime::try_ensure_detected_runtimes_sync_with_options(&detected, &options)
+                .ok_or_else(|| {
+                    LpmError::Runtime(
+                        "devEngines.runtime requires downloading a managed runtime outside an async runtime"
+                            .into(),
+                    )
+                })?;
+        let hint = finalize_runtime_statuses(statuses)?;
+        let mut node_versions = crate::engine_check::path_node_versions();
+        let mut bun_versions = PathBunVersionCache::default();
+        validate_runtime_with_cache_and_bun(
+            project_dir,
+            &hint,
+            json_output,
+            &mut node_versions,
+            &mut bun_versions,
+        )?;
+        Ok(hint)
+    }
 }
 
 /// The project's runtime selectors, with the workspace root's selector for
@@ -94,63 +190,90 @@ fn detect_runtime_selectors_with_workspace_root(
         return Ok(detected);
     };
     for inherited in lpm_runtime::detect::detect_runtime_versions(&root)? {
-        let selected_here = detected
-            .iter()
-            .any(|own| own.runtime == inherited.runtime && own.is_runtime_selector());
-        if inherited.is_runtime_selector() && !selected_here {
+        let selected_here = detected.iter().any(|own| own.runtime == inherited.runtime);
+        if !selected_here {
             detected.push(inherited);
         }
     }
     Ok(detected)
 }
 
-fn validate_runtime_with_detected(
+fn detect_dev_engine_runtime_constraints_with_workspace_root(
     project_dir: &Path,
-    hint: &ManagedRuntimeHint,
-    json_output: bool,
-    detected: &[lpm_runtime::detect::DetectedRuntimeVersion],
-) -> Result<(), LpmError> {
-    let requirements =
-        crate::engine_check::resolve_execution_node_engine_requirements(project_dir)?;
-    let dev_checks: Vec<&lpm_runtime::detect::DetectedRuntimeVersion> = detected
-        .iter()
-        .filter(|entry| {
-            matches!(
-                entry.on_fail,
-                Some(
-                    lpm_runtime::detect::RuntimeOnFail::Warn
-                        | lpm_runtime::detect::RuntimeOnFail::Error
-                )
-            )
-        })
-        .collect();
-    if requirements.is_empty() && dev_checks.is_empty() {
-        return Ok(());
+) -> Result<Vec<lpm_runtime::detect::DetectedRuntimeVersion>, LpmError> {
+    let own = lpm_runtime::detect::detect_dev_engine_runtime_constraints(project_dir, None)?;
+    if !own.is_empty() {
+        return Ok(own);
     }
-    let script_path = lpm_runner::bin_path::build_path_with_bins_pre_resolved(project_dir, hint)?;
-    let mut node_versions = crate::engine_check::path_node_versions();
-    let needs_node = !requirements.is_empty()
-        || dev_checks
-            .iter()
-            .any(|entry| entry.runtime == lpm_runtime::detect::RuntimeKind::Node);
-    let effective_node =
-        needs_node.then(|| node_versions.resolve(project_dir, std::ffi::OsStr::new(&script_path)));
-    if let Some(effective_node) = effective_node.as_ref() {
-        for requirement in requirements {
-            crate::engine_check::enforce_resolved_node_requirement_for_run(
-                requirement.required,
-                requirement.engine_strict,
-                requirement.source,
-                effective_node.clone(),
-                json_output,
-            )?;
-        }
+    let Some(root) = lpm_workspace::find_workspace_root(project_dir)
+        .ok()
+        .flatten()
+        .filter(|root| root != project_dir)
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(lpm_runtime::detect::detect_dev_engine_runtime_constraints(
+        &root, None,
+    )?)
+}
+
+fn runtime_spec_matches_version(
+    runtime: lpm_runtime::detect::RuntimeKind,
+    raw_spec: &str,
+    found_version: Option<&str>,
+) -> Result<bool, String> {
+    let trimmed = raw_spec.trim();
+    let normalized = match runtime {
+        lpm_runtime::detect::RuntimeKind::Node => trimmed.strip_prefix('v').unwrap_or(trimmed),
+        lpm_runtime::detect::RuntimeKind::Bun => trimmed
+            .strip_prefix("bun-v")
+            .or_else(|| trimmed.strip_prefix('v'))
+            .unwrap_or(trimmed),
+    };
+    if normalized.eq_ignore_ascii_case("latest")
+        || normalized == "*"
+        || normalized.eq_ignore_ascii_case("x")
+    {
+        return Ok(found_version.is_some());
+    }
+    if runtime == lpm_runtime::detect::RuntimeKind::Node
+        && normalized.to_ascii_lowercase().starts_with("lts/")
+    {
+        let Some(found) = found_version else {
+            return Ok(false);
+        };
+        let single = [found.to_string()];
+        return Ok(lpm_runtime::find_matching_installed(runtime, normalized, &single).is_some());
+    }
+    let range = lpm_semver::StrictVersionReq::parse(normalized)
+        .map_err(|e| format!("invalid version range '{raw_spec}': {e}"))?;
+    Ok(found_version
+        .and_then(|v| lpm_semver::Version::parse(v).ok())
+        .is_some_and(|v| range.matches(&v)))
+}
+
+/// Validate `devEngines.runtime` constraints against the effective script `PATH`.
+///
+/// Array entries follow npm's `checkDevEngines` alternative (OR) semantics:
+/// if ANY non-ignored entry is satisfied, validation passes. Only when EVERY
+/// entry fails does the strictest `onFail` (`error` / `download` > `warn`) apply.
+pub(crate) fn validate_dev_engine_runtime_constraints(
+    project_dir: &Path,
+    script_path: &std::ffi::OsStr,
+    effective_node: Option<&lpm_runtime::effective::PathNodeResolution>,
+    bun_versions: &mut PathBunVersionCache,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    let constraints = detect_dev_engine_runtime_constraints_with_workspace_root(project_dir)?;
+    if constraints.is_empty() {
+        return Ok(());
     }
     enforce_dev_engine_runtime_checks(
         project_dir,
-        std::ffi::OsStr::new(&script_path),
-        effective_node.as_ref(),
-        &dev_checks,
+        script_path,
+        effective_node,
+        bun_versions,
+        &constraints,
         json_output,
     )
 }
@@ -159,93 +282,106 @@ fn enforce_dev_engine_runtime_checks(
     project_dir: &Path,
     script_path: &std::ffi::OsStr,
     effective_node: Option<&lpm_runtime::effective::PathNodeResolution>,
-    dev_checks: &[&lpm_runtime::detect::DetectedRuntimeVersion],
+    bun_versions: &mut PathBunVersionCache,
+    constraints: &[lpm_runtime::detect::DetectedRuntimeVersion],
     json_output: bool,
 ) -> Result<(), LpmError> {
-    for entry in dev_checks {
+    if constraints.is_empty() {
+        return Ok(());
+    }
+    let mut cached_node: Option<Option<String>> =
+        effective_node.map(|res| res.version().map(str::to_string));
+    let mut cached_bun: Option<Option<String>> = None;
+    let mut failures: Vec<(lpm_runtime::detect::RuntimeOnFail, String)> = Vec::new();
+
+    for entry in constraints {
         let on_fail = match entry.on_fail {
-            Some(lpm_runtime::detect::RuntimeOnFail::Warn) => {
-                lpm_runtime::detect::RuntimeOnFail::Warn
-            }
-            Some(lpm_runtime::detect::RuntimeOnFail::Error) => {
-                lpm_runtime::detect::RuntimeOnFail::Error
-            }
-            _ => continue,
+            Some(lpm_runtime::detect::RuntimeOnFail::Ignore) | None => continue,
+            Some(policy) => policy,
         };
-        let range = lpm_semver::StrictVersionReq::parse(&entry.spec).map_err(|e| {
-            LpmError::Runtime(format!(
-                "invalid version range '{}' in {}: {e}",
-                entry.spec,
-                entry.source_label()
-            ))
-        })?;
-        let found_version: Option<String> = match entry.runtime {
-            lpm_runtime::detect::RuntimeKind::Node => {
-                effective_node.and_then(|res| res.version().map(str::to_string))
-            }
-            lpm_runtime::detect::RuntimeKind::Bun => {
-                lpm_runtime::effective::resolve_bun_on_path(project_dir, script_path)
-                    .version()
-                    .map(str::to_string)
-            }
+        let found_version: Option<&str> = match entry.runtime {
+            lpm_runtime::detect::RuntimeKind::Node => cached_node
+                .get_or_insert_with(|| {
+                    crate::engine_check::path_node_versions()
+                        .resolve(project_dir, script_path)
+                        .version()
+                        .map(str::to_string)
+                })
+                .as_deref(),
+            lpm_runtime::detect::RuntimeKind::Bun => cached_bun
+                .get_or_insert_with(|| {
+                    bun_versions
+                        .resolve(project_dir, script_path)
+                        .version()
+                        .map(str::to_string)
+                })
+                .as_deref(),
         };
-        let satisfied = found_version
-            .as_deref()
-            .and_then(|v| lpm_semver::Version::parse(v).ok())
-            .is_some_and(|v| range.matches(&v));
-        if satisfied {
-            continue;
-        }
         let runtime_name = runtime_display_name(entry.runtime.as_str());
-        let found_label = found_version.as_deref().unwrap_or("not found on PATH");
-        let message = format!(
-            "{} requires {runtime_name} {}, but found {found_label}",
-            entry.source_label(),
-            entry.spec,
-        );
-        match on_fail {
-            lpm_runtime::detect::RuntimeOnFail::Warn => {
-                if !json_output {
-                    crate::output::warn(&message);
-                }
+        match runtime_spec_matches_version(entry.runtime, &entry.spec, found_version) {
+            Ok(true) => {
+                // Any matching alternative satisfies `devEngines.runtime`.
+                return Ok(());
             }
-            lpm_runtime::detect::RuntimeOnFail::Error => {
-                return Err(LpmError::Runtime(message));
+            Ok(false) => {
+                let message = match found_version {
+                    Some(version) => format!(
+                        "{} requires {runtime_name} {}, but found {version}",
+                        entry.source_label(),
+                        entry.spec,
+                    ),
+                    None => format!(
+                        "{} requires {runtime_name} {}, but {runtime_name} was not found on PATH",
+                        entry.source_label(),
+                        entry.spec,
+                    ),
+                };
+                failures.push((on_fail, message));
             }
-            _ => {}
+            Err(parse_err) => {
+                let message = format!("{} ({runtime_name}): {parse_err}", entry.source_label());
+                failures.push((on_fail, message));
+            }
+        }
+    }
+
+    if failures.is_empty() {
+        return Ok(());
+    }
+    if let Some((_, err_msg)) = failures.iter().find(|(policy, _)| {
+        matches!(
+            policy,
+            lpm_runtime::detect::RuntimeOnFail::Error
+                | lpm_runtime::detect::RuntimeOnFail::Download
+        )
+    }) {
+        return Err(LpmError::Runtime(err_msg.clone()));
+    }
+    if !json_output {
+        for (_, msg) in &failures {
+            crate::output::warn(msg);
         }
     }
     Ok(())
 }
 
-/// Validate a workspace member while reusing probes for shared Node executables.
-pub fn validate_runtime_with_cache(
+/// Validate a project or workspace member while reusing probes for shared Node and Bun executables.
+pub(crate) fn validate_runtime_with_cache_and_bun(
     project_dir: &Path,
     hint: &ManagedRuntimeHint,
     json_output: bool,
     node_versions: &mut PathNodeVersionCache,
+    bun_versions: &mut PathBunVersionCache,
 ) -> Result<(), LpmError> {
     let requirements =
         crate::engine_check::resolve_execution_node_engine_requirements(project_dir)?;
-    let detected = detect_runtime_selectors_with_workspace_root(project_dir)?;
-    let dev_checks: Vec<&lpm_runtime::detect::DetectedRuntimeVersion> = detected
-        .iter()
-        .filter(|entry| {
-            matches!(
-                entry.on_fail,
-                Some(
-                    lpm_runtime::detect::RuntimeOnFail::Warn
-                        | lpm_runtime::detect::RuntimeOnFail::Error
-                )
-            )
-        })
-        .collect();
-    if requirements.is_empty() && dev_checks.is_empty() {
+    let constraints = detect_dev_engine_runtime_constraints_with_workspace_root(project_dir)?;
+    if requirements.is_empty() && constraints.is_empty() {
         return Ok(());
     }
     let script_path = lpm_runner::bin_path::build_path_with_bins_pre_resolved(project_dir, hint)?;
     let needs_node = !requirements.is_empty()
-        || dev_checks
+        || constraints
             .iter()
             .any(|entry| entry.runtime == lpm_runtime::detect::RuntimeKind::Node);
     let effective_node =
@@ -265,7 +401,8 @@ pub fn validate_runtime_with_cache(
         project_dir,
         std::ffi::OsStr::new(&script_path),
         effective_node.as_ref(),
-        &dev_checks,
+        bun_versions,
+        &constraints,
         json_output,
     )
 }
@@ -275,55 +412,65 @@ pub fn validate_runtime_requirements_with_cache(
     hint: &ManagedRuntimeHint,
     json_output: bool,
     node_versions: &mut PathNodeVersionCache,
+    bun_versions: &mut PathBunVersionCache,
     requirements: &[crate::engine_check::NodeEngineRequirement],
 ) -> Result<(), LpmError> {
-    if requirements.is_empty() {
+    let constraints = detect_dev_engine_runtime_constraints_with_workspace_root(project_dir)?;
+    if requirements.is_empty() && constraints.is_empty() {
         return Ok(());
     }
     let script_path = lpm_runner::bin_path::build_path_with_bins_pre_resolved(project_dir, hint)?;
-    let effective_node = node_versions.resolve(project_dir, std::ffi::OsStr::new(&script_path));
-    for requirement in requirements {
-        crate::engine_check::enforce_resolved_node_requirement_for_run(
-            requirement.required.clone(),
-            requirement.engine_strict,
-            requirement.source.clone(),
-            effective_node.clone(),
-            json_output,
-        )?;
+    let needs_node = !requirements.is_empty()
+        || constraints
+            .iter()
+            .any(|entry| entry.runtime == lpm_runtime::detect::RuntimeKind::Node);
+    let effective_node =
+        needs_node.then(|| node_versions.resolve(project_dir, std::ffi::OsStr::new(&script_path)));
+    if let Some(effective_node) = effective_node.as_ref() {
+        for requirement in requirements {
+            crate::engine_check::enforce_resolved_node_requirement_for_run(
+                requirement.required.clone(),
+                requirement.engine_strict,
+                requirement.source.clone(),
+                effective_node.clone(),
+                json_output,
+            )?;
+        }
     }
-    Ok(())
+    enforce_dev_engine_runtime_checks(
+        project_dir,
+        std::ffi::OsStr::new(&script_path),
+        effective_node.as_ref(),
+        bun_versions,
+        &constraints,
+        json_output,
+    )
 }
 
-/// Ensure already-detected managed runtimes are available before running scripts.
-///
-/// This preserves the runtime status UI and PATH hint while allowing callers to
-/// complete fallible configuration reads before starting unrelated work.
-pub async fn ensure_detected_runtimes(
-    detected: Vec<lpm_runtime::detect::DetectedRuntimeVersion>,
-) -> Result<ManagedRuntimeHint, LpmError> {
-    let allow_auto_download = if detected.is_empty() {
-        true
-    } else {
-        crate::commands::config::GlobalConfig::load()
-            .get_bool("runtime-auto-download")
-            .unwrap_or(true)
-    };
-    let options = lpm_runtime::RuntimeEnsureOptions {
-        allow_auto_download,
-        ..Default::default()
-    };
-    let statuses = lpm_runtime::ensure_detected_runtimes_with_options(detected, &options).await;
-    finalize_runtime_statuses(statuses)
-}
-
-async fn ensure_detected_runtimes_for_project(
+/// Ensure already-detected managed runtimes for `project_dir`, lazily loading
+/// `runtime-auto-download` config and lockfile `[runtimes]` pins when a download
+/// is required.
+pub(crate) async fn ensure_detected_runtimes_for_project(
     project_dir: &Path,
     detected: Vec<lpm_runtime::detect::DetectedRuntimeVersion>,
 ) -> Result<ManagedRuntimeHint, LpmError> {
-    if detected.is_empty() {
+    if !detected.iter().any(|entry| entry.is_runtime_selector()) {
         return Ok(ManagedRuntimeHint::Absent);
     }
-    let options = load_runtime_ensure_options(project_dir);
+    let locked_runtimes = load_locked_runtimes(project_dir)?;
+    let warm_options = lpm_runtime::RuntimeEnsureOptions {
+        allow_auto_download: true,
+        locked_runtimes,
+    };
+    if let Some(statuses) =
+        lpm_runtime::try_ensure_detected_runtimes_sync_with_options(&detected, &warm_options)
+    {
+        return finalize_runtime_statuses(statuses);
+    }
+    let options = lpm_runtime::RuntimeEnsureOptions {
+        allow_auto_download: load_allow_auto_download()?,
+        locked_runtimes: warm_options.locked_runtimes,
+    };
     let statuses = lpm_runtime::ensure_detected_runtimes_with_options(detected, &options).await;
     finalize_runtime_statuses(statuses)
 }

@@ -21,10 +21,11 @@ use std::sync::Arc;
 use crate::install_ui;
 
 pub use dlx::{DlxOptions, dlx, initializer_package};
-pub(crate) use runtime::validate_runtime_with_cache;
-pub use runtime::{
-    ensure_detected_runtimes, ensure_runtime, prepare_runtime, try_prepare_runtime_sync,
+pub(crate) use runtime::{
+    ensure_detected_runtimes_for_project, prepare_root_lifecycle_runtime_sync,
+    validate_dev_engine_runtime_constraints, validate_runtime_with_cache_and_bun,
 };
+pub use runtime::{ensure_runtime, prepare_runtime, try_prepare_runtime_sync};
 pub use single::{exec, run_file, run_file_watch, run_watch, try_exec_sync};
 pub use workspace::run_workspace;
 

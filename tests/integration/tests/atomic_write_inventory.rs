@@ -319,7 +319,7 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "moves existing package directories during a cache-layout migration",
     ),
     (
-        "crates/lpm-runtime/src/download.rs::install_bun_with_report",
+        "crates/lpm-runtime/src/download.rs::install_bun_with_expected_sha256",
         "moves the extracted Bun executable within a private staging directory",
     ),
     (

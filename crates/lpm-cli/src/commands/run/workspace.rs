@@ -518,6 +518,7 @@ pub async fn run_workspace(
     let runnable_members: Vec<bool> = member_task_plans.iter().map(Option::is_some).collect();
     let mut member_runtime_hints = vec![Arc::clone(&root_hint); ws_graph.members.len()];
     let mut node_versions = crate::engine_check::path_node_versions();
+    let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
     for idx in levels
         .iter()
         .flatten()
@@ -527,11 +528,12 @@ pub async fn run_workspace(
         let member_dir = &ws_graph.members[idx].path;
         let member_selectors = lpm_runtime::detect::detect_runtime_versions(member_dir)?;
         if !member_selectors.is_empty() {
-            let member_hint = ensure_runtime(member_dir).await?;
             let selected_runtimes: Vec<_> = member_selectors
                 .iter()
                 .map(|selector| selector.runtime)
                 .collect();
+            let member_hint =
+                super::ensure_detected_runtimes_for_project(member_dir, member_selectors).await?;
             member_runtime_hints[idx] = Arc::new(
                 member_hint.inherit_unselected_from(root_hint.as_ref(), &selected_runtimes),
             );
@@ -540,6 +542,7 @@ pub async fn run_workspace(
                 member_runtime_hints[idx].as_ref(),
                 json_output,
                 &mut node_versions,
+                &mut bun_versions,
                 &member_engine_requirements[idx],
             )?;
         } else {
@@ -548,6 +551,7 @@ pub async fn run_workspace(
                 root_hint.as_ref(),
                 json_output,
                 &mut node_versions,
+                &mut bun_versions,
                 &member_engine_requirements[idx],
             )?;
         }

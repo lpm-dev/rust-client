@@ -64,27 +64,79 @@ pub enum RuntimeStatus {
     },
 }
 
-/// Policy and lockfile-checksum options for runtime resolution/download.
+/// A lockfile-pinned managed runtime version and its platform archive checksums.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedRuntimePin {
+    pub version: String,
+    pub checksums: std::collections::BTreeMap<String, String>,
+}
+
+/// Policy and lockfile-pin options for runtime resolution/download.
 #[derive(Debug, Clone)]
 pub struct RuntimeEnsureOptions {
     pub allow_auto_download: bool,
-    pub offline: bool,
-    /// Optional lockfile-pinned runtime checksums keyed by `(runtime, version)` ->
-    /// `archive_filename -> sha256`.
-    pub locked_checksums: std::collections::HashMap<
-        (detect::RuntimeKind, String),
-        std::collections::BTreeMap<String, String>,
-    >,
+    /// Optional lockfile-pinned runtime versions and archive checksums keyed by runtime kind.
+    pub locked_runtimes: std::collections::BTreeMap<detect::RuntimeKind, LockedRuntimePin>,
 }
 
 impl Default for RuntimeEnsureOptions {
     fn default() -> Self {
         Self {
             allow_auto_download: true,
-            offline: false,
-            locked_checksums: std::collections::HashMap::new(),
+            locked_runtimes: std::collections::BTreeMap::new(),
         }
     }
+}
+
+fn normalize_locked_runtime_version(runtime: detect::RuntimeKind, raw: &str) -> String {
+    let trimmed = raw.trim();
+    match runtime {
+        detect::RuntimeKind::Node => trimmed.strip_prefix('v').unwrap_or(trimmed).to_string(),
+        detect::RuntimeKind::Bun => trimmed
+            .strip_prefix("bun-v")
+            .or_else(|| trimmed.strip_prefix('v'))
+            .unwrap_or(trimmed)
+            .to_string(),
+    }
+}
+
+fn matching_locked_pin<'a>(
+    runtime: detect::RuntimeKind,
+    spec: &str,
+    options: &'a RuntimeEnsureOptions,
+) -> Option<(String, &'a LockedRuntimePin)> {
+    let pin = options.locked_runtimes.get(&runtime)?;
+    let normalized = normalize_locked_runtime_version(runtime, &pin.version);
+    if normalized.is_empty() {
+        return None;
+    }
+    let single = [normalized.clone()];
+    find_matching_installed(runtime, spec, &single).map(|_| (normalized, pin))
+}
+
+fn verify_installed_runtime_against_lock(
+    runtime: detect::RuntimeKind,
+    version: &str,
+    locked_pin: Option<&LockedRuntimePin>,
+) -> Result<(), String> {
+    let Some(pin) = locked_pin else {
+        return Ok(());
+    };
+    if pin.checksums.is_empty() {
+        return Ok(());
+    }
+    if let Some(sidecar) = download::read_installed_runtime_checksums(runtime, version) {
+        let expected = download::expected_locked_sha256_for_archive(
+            &pin.checksums,
+            &sidecar.filename,
+            runtime,
+            version,
+        )
+        .map_err(|e| e.to_string())?;
+        download::verify_locked_expected_sha256(expected, &sidecar.sha256, &sidecar.filename)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Detect required managed runtime versions and auto-install if needed.
@@ -124,7 +176,6 @@ pub fn try_ensure_detected_runtimes_sync_with_options(
 
     let mut platform_cache: Option<Option<platform::Platform>> = None;
     let no_auto_install = !options.allow_auto_download
-        || options.offline
         || std::env::var("LPM_NO_AUTO_INSTALL").is_ok_and(|v| v == "true" || v == "1");
     let mut statuses = Vec::with_capacity(detected.len());
 
@@ -182,11 +233,29 @@ pub fn try_ensure_detected_runtimes_sync_with_options(
             }
         }
 
+        let locked_pin = matching_locked_pin(runtime, spec, options);
+        let lookup_spec = locked_pin
+            .as_ref()
+            .map_or(spec.as_str(), |(ver, _)| ver.as_str());
+
         if let Ok(installed) = list_installed(runtime)
-            && let Some(version) = find_matching_installed(runtime, spec, &installed)
+            && let Some(version) = find_matching_installed(runtime, lookup_spec, &installed)
             && let Ok(bin_dir) = bin_dir(runtime, &version)
             && bin_dir.exists()
         {
+            if let Err(reason) = verify_installed_runtime_against_lock(
+                runtime,
+                &version,
+                locked_pin.as_ref().map(|(_, pin)| *pin),
+            ) {
+                statuses.push(RuntimeStatus::Failed {
+                    runtime,
+                    spec: clean_spec,
+                    source,
+                    reason,
+                });
+                continue;
+            }
             statuses.push(RuntimeStatus::Ready {
                 runtime,
                 version,
@@ -207,10 +276,8 @@ pub fn try_ensure_detected_runtimes_sync_with_options(
 
         if no_auto_install {
             if matches!(on_fail, Some(detect::RuntimeOnFail::Download)) {
-                let reason = if options.offline {
-                    "offline mode prevents downloading managed runtimes".to_string()
-                } else if !options.allow_auto_download {
-                    "runtime-auto-download is disabled in ~/.lpm/config.toml".to_string()
+                let reason = if !options.allow_auto_download {
+                    "runtime-auto-download is disabled in config.toml".to_string()
                 } else {
                     "LPM_NO_AUTO_INSTALL is set".to_string()
                 };
@@ -352,11 +419,28 @@ async fn ensure_one_runtime(
         return Some(not_installed_or_failed(clean_spec, reason.to_string()));
     }
 
+    let locked_pin = matching_locked_pin(runtime, spec, options);
+    let effective_spec = locked_pin
+        .as_ref()
+        .map_or(spec.as_str(), |(ver, _)| ver.as_str());
+
     if let Ok(installed) = list_installed(runtime)
-        && let Some(version) = find_matching_installed(runtime, spec, &installed)
+        && let Some(version) = find_matching_installed(runtime, effective_spec, &installed)
         && let Ok(bin_dir) = bin_dir(runtime, &version)
         && bin_dir.exists()
     {
+        if let Err(reason) = verify_installed_runtime_against_lock(
+            runtime,
+            &version,
+            locked_pin.as_ref().map(|(_, pin)| *pin),
+        ) {
+            return Some(RuntimeStatus::Failed {
+                runtime,
+                spec: clean_spec,
+                source,
+                reason,
+            });
+        }
         return Some(RuntimeStatus::Ready {
             runtime,
             version,
@@ -375,11 +459,9 @@ async fn ensure_one_runtime(
     let env_no_auto_install =
         std::env::var("LPM_NO_AUTO_INSTALL").is_ok_and(|v| v == "true" || v == "1");
 
-    if !options.allow_auto_download || options.offline || env_no_auto_install {
-        let reason = if options.offline {
-            "offline mode prevents downloading managed runtimes".to_string()
-        } else if !options.allow_auto_download {
-            "runtime-auto-download is disabled in ~/.lpm/config.toml".to_string()
+    if !options.allow_auto_download || env_no_auto_install {
+        let reason = if !options.allow_auto_download {
+            "runtime-auto-download is disabled in config.toml".to_string()
         } else {
             "LPM_NO_AUTO_INSTALL is set".to_string()
         };
@@ -399,15 +481,21 @@ async fn ensure_one_runtime(
         ));
     };
 
+    let download_spec = locked_pin
+        .as_ref()
+        .map(|(ver, _)| ver.clone())
+        .unwrap_or(clean_spec);
+    let pin_ref = locked_pin.as_ref().map(|(_, pin)| *pin);
+
     Some(match runtime {
         detect::RuntimeKind::Node => {
             ensure_node_installed(
                 &http_client,
                 &platform,
-                clean_spec,
+                download_spec,
                 source,
                 fail_closed,
-                options,
+                pin_ref,
             )
             .await
         }
@@ -415,10 +503,10 @@ async fn ensure_one_runtime(
             ensure_bun_installed(
                 &http_client,
                 &platform,
-                clean_spec,
+                download_spec,
                 source,
                 fail_closed,
-                options,
+                pin_ref,
             )
             .await
         }
@@ -431,7 +519,7 @@ async fn ensure_node_installed(
     clean_spec: String,
     source: String,
     fail_closed: bool,
-    options: &RuntimeEnsureOptions,
+    locked_pin: Option<&LockedRuntimePin>,
 ) -> RuntimeStatus {
     let runtime = detect::RuntimeKind::Node;
     let err_status = |reason: String| {
@@ -467,11 +555,25 @@ async fn ensure_node_installed(
     };
 
     let archive_name = download::node_archive_filename(&release, platform);
-    let expected_sha256 = options
-        .locked_checksums
-        .get(&(runtime, release.version_bare().to_string()))
-        .and_then(|map| map.get(&archive_name))
-        .map(String::as_str);
+    let expected_sha256 = match locked_pin {
+        Some(pin) => match download::expected_locked_sha256_for_archive(
+            &pin.checksums,
+            &archive_name,
+            runtime,
+            release.version_bare(),
+        ) {
+            Ok(expected) => expected,
+            Err(e) => {
+                return RuntimeStatus::Failed {
+                    runtime,
+                    spec: clean_spec,
+                    source,
+                    reason: e.to_string(),
+                };
+            }
+        },
+        None => None,
+    };
 
     match download::install_node_with_expected_sha256(
         http_client,
@@ -498,10 +600,17 @@ async fn ensure_node_installed(
                 "failed to auto-install node {}: {e}",
                 release.version_bare()
             );
-            err_status(format!(
-                "failed to install Node.js {}: {e}",
-                release.version_bare()
-            ))
+            let reason = format!("failed to install Node.js {}: {e}", release.version_bare());
+            if expected_sha256.is_some() && e.to_string().contains("checksum mismatch") {
+                RuntimeStatus::Failed {
+                    runtime,
+                    spec: clean_spec,
+                    source,
+                    reason,
+                }
+            } else {
+                err_status(reason)
+            }
         }
     }
 }
@@ -512,7 +621,7 @@ async fn ensure_bun_installed(
     clean_spec: String,
     source: String,
     fail_closed: bool,
-    options: &RuntimeEnsureOptions,
+    locked_pin: Option<&LockedRuntimePin>,
 ) -> RuntimeStatus {
     let runtime = detect::RuntimeKind::Bun;
     let err_status = |reason: String| {
@@ -566,11 +675,25 @@ async fn ensure_bun_installed(
         }
     };
 
-    let expected_sha256 = options
-        .locked_checksums
-        .get(&(runtime, release.version_bare().to_string()))
-        .and_then(|map| map.get(&asset.name))
-        .map(String::as_str);
+    let expected_sha256 = match locked_pin {
+        Some(pin) => match download::expected_locked_sha256_for_archive(
+            &pin.checksums,
+            &asset.name,
+            runtime,
+            release.version_bare(),
+        ) {
+            Ok(expected) => expected,
+            Err(e) => {
+                return RuntimeStatus::Failed {
+                    runtime,
+                    spec: clean_spec,
+                    source,
+                    reason: e.to_string(),
+                };
+            }
+        },
+        None => None,
+    };
 
     match download::install_bun_with_expected_sha256(http_client, &release, &asset, expected_sha256)
         .await
@@ -589,10 +712,17 @@ async fn ensure_bun_installed(
         },
         Err(e) => {
             tracing::warn!("failed to auto-install bun {}: {e}", release.version_bare());
-            err_status(format!(
-                "failed to install Bun {}: {e}",
-                release.version_bare()
-            ))
+            let reason = format!("failed to install Bun {}: {e}", release.version_bare());
+            if expected_sha256.is_some() && e.to_string().contains("checksum mismatch") {
+                RuntimeStatus::Failed {
+                    runtime,
+                    spec: clean_spec,
+                    source,
+                    reason,
+                }
+            } else {
+                err_status(reason)
+            }
         }
     }
 }
@@ -661,5 +791,85 @@ mod tests {
         let statuses = ensure_detected_runtimes(vec![detected]).await;
 
         assert!(statuses.is_empty());
+    }
+
+    #[test]
+    fn matching_locked_pin_selects_only_satisfying_locked_version() {
+        let mut locked = std::collections::BTreeMap::new();
+        locked.insert(
+            detect::RuntimeKind::Node,
+            LockedRuntimePin {
+                version: "22.14.0".to_string(),
+                checksums: std::collections::BTreeMap::from([(
+                    "node-v22.14.0-darwin-arm64.tar.gz".to_string(),
+                    format!("sha256-{}", "a".repeat(64)),
+                )]),
+            },
+        );
+        let options = RuntimeEnsureOptions {
+            allow_auto_download: true,
+            locked_runtimes: locked,
+        };
+
+        let hit = matching_locked_pin(detect::RuntimeKind::Node, "^22.0.0", &options);
+        assert_eq!(hit.map(|(v, _)| v), Some("22.14.0".to_string()));
+
+        let miss = matching_locked_pin(detect::RuntimeKind::Node, "^20.0.0", &options);
+        assert!(miss.is_none());
+    }
+
+    #[test]
+    fn expected_locked_sha256_for_archive_fails_closed_on_missing_or_malformed_entry() {
+        let valid_hex = "a".repeat(64);
+        let checksums = std::collections::BTreeMap::from([
+            (
+                "node-v22.14.0-darwin-arm64.tar.gz".to_string(),
+                format!("sha256-{valid_hex}"),
+            ),
+            (
+                "node-v22.14.0-linux-x64.tar.gz".to_string(),
+                "sha256-short".to_string(),
+            ),
+        ]);
+
+        let expected_entry = format!("sha256-{valid_hex}");
+        assert_eq!(
+            download::expected_locked_sha256_for_archive(
+                &checksums,
+                "node-v22.14.0-darwin-arm64.tar.gz",
+                detect::RuntimeKind::Node,
+                "22.14.0",
+            )
+            .unwrap(),
+            Some(expected_entry.as_str())
+        );
+        assert!(
+            download::expected_locked_sha256_for_archive(
+                &checksums,
+                "node-v22.14.0-linux-x64.tar.gz",
+                detect::RuntimeKind::Node,
+                "22.14.0",
+            )
+            .is_err()
+        );
+        assert!(
+            download::expected_locked_sha256_for_archive(
+                &checksums,
+                "node-v22.14.0-win-x64.zip",
+                detect::RuntimeKind::Node,
+                "22.14.0",
+            )
+            .is_err()
+        );
+        assert_eq!(
+            download::expected_locked_sha256_for_archive(
+                &std::collections::BTreeMap::new(),
+                "node-v22.14.0-darwin-arm64.tar.gz",
+                detect::RuntimeKind::Node,
+                "22.14.0",
+            )
+            .unwrap(),
+            None
+        );
     }
 }

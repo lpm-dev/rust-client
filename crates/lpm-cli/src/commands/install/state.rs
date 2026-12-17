@@ -1338,7 +1338,13 @@ pub(super) fn materialize_empty_install_artifacts(
     current_importer_snapshot: &lpm_lockfile::ImporterSnapshot,
 ) -> Result<(), LpmError> {
     let lockfile_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
+    let prior_runtimes = lpm_lockfile::Lockfile::read_project_runtimes(project_dir).ok();
     let mut lockfile = lpm_lockfile::Lockfile::default();
+    super::lockfile::record_locked_runtimes(
+        project_dir,
+        prior_runtimes.as_ref(),
+        &mut lockfile.runtimes,
+    );
     lockfile
         .importers
         .insert(".".to_string(), current_importer_snapshot.clone());

@@ -232,6 +232,8 @@ impl RootProjectLifecycle {
             RootCommand::Named(command) => command.as_str(),
             RootCommand::NativeBuild => lpm_security::native_build::IMPLIED_INSTALL_SCRIPT,
         };
+        let runtime_hint =
+            crate::commands::run::prepare_root_lifecycle_runtime_sync(project_dir, json_output)?;
         let mut envs = self.envs_for(project_dir, script.phase, named)?;
         envs.extend(node_gyp);
         let result = if json_output {
@@ -241,7 +243,7 @@ impl RootProjectLifecycle {
                 &[],
                 None,
                 &envs,
-                &ManagedRuntimeHint::Unknown,
+                &runtime_hint,
             );
             match output {
                 Ok(output) => {
@@ -267,7 +269,7 @@ impl RootProjectLifecycle {
                 &[],
                 None,
                 &envs,
-                &ManagedRuntimeHint::Unknown,
+                &runtime_hint,
             )
         };
 

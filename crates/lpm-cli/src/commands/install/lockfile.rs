@@ -1143,7 +1143,7 @@ fn fresh_resolved_lockfile(
     lockfile.provenance = input.verified_provenance.clone();
     record_locked_runtimes(
         input.project_dir,
-        prior_lockfile.as_deref(),
+        prior_lockfile.as_deref().map(|lf| &lf.runtimes),
         &mut lockfile.runtimes,
     );
     lockfile
@@ -1153,44 +1153,52 @@ fn fresh_resolved_lockfile(
     Ok(lockfile)
 }
 
-fn record_locked_runtimes(
+pub(super) fn record_locked_runtimes(
     project_dir: &Path,
-    prior_lockfile: Option<&lpm_lockfile::Lockfile>,
+    prior_runtimes: Option<&lpm_lockfile::LockfileRuntimes>,
     out: &mut lpm_lockfile::LockfileRuntimes,
 ) {
+    // Workspace-level `[runtimes]` lives on the workspace root importer; skip
+    // per-member probes during workspace installs so members don't repeat I/O.
+    if workspace_lockfile::active()
+        && let Some(root) = workspace_lockfile::active_workspace_root()
+        && root != project_dir
+    {
+        return;
+    }
     let Ok(detected) = lpm_runtime::detect::detect_runtime_versions(project_dir) else {
         return;
     };
     for entry in detected {
-        if !entry.is_runtime_selector() {
-            continue;
-        }
-        let installed = match entry.runtime {
-            lpm_runtime::detect::RuntimeKind::Node => {
-                lpm_runtime::node::list_installed().unwrap_or_default()
-            }
-            lpm_runtime::detect::RuntimeKind::Bun => {
-                lpm_runtime::bun::list_installed().unwrap_or_default()
-            }
+        let runtime_key = entry.runtime.as_str();
+        let prior = prior_runtimes.and_then(|runtimes| runtimes.get(runtime_key));
+        let prior_matches_spec = prior.is_some_and(|r| {
+            let single = [r.version.clone()];
+            lpm_runtime::find_matching_installed(entry.runtime, &entry.spec, &single).is_some()
+        });
+
+        // Prefer the prior locked version if it still satisfies the spec so
+        // developers with different locally installed versions don't churn lpm.lock.
+        let version = if let Some(prior_rt) = prior.filter(|_| prior_matches_spec) {
+            prior_rt.version.clone()
+        } else {
+            let installed = match entry.runtime {
+                lpm_runtime::detect::RuntimeKind::Node => {
+                    lpm_runtime::node::list_installed().unwrap_or_default()
+                }
+                lpm_runtime::detect::RuntimeKind::Bun => {
+                    lpm_runtime::bun::list_installed().unwrap_or_default()
+                }
+            };
+            let Some(found) =
+                lpm_runtime::find_matching_installed(entry.runtime, &entry.spec, &installed)
+            else {
+                continue;
+            };
+            found
         };
-        let Some(version) =
-            lpm_runtime::find_matching_installed(entry.runtime, &entry.spec, &installed)
-        else {
-            if let Some(prior) = prior_lockfile
-                .and_then(|lf| lf.runtimes.get(entry.runtime.as_str()))
-                .filter(|r| {
-                    lpm_semver::StrictVersionReq::parse(&entry.spec)
-                        .ok()
-                        .zip(lpm_semver::Version::parse(&r.version).ok())
-                        .is_some_and(|(req, v)| req.matches(&v))
-                })
-            {
-                out.insert(entry.runtime.as_str().to_string(), prior.clone());
-            }
-            continue;
-        };
-        let mut checksums = prior_lockfile
-            .and_then(|lf| lf.runtimes.get(entry.runtime.as_str()))
+
+        let mut checksums = prior
             .filter(|r| r.version == version)
             .map(|r| r.checksums.clone())
             .unwrap_or_default();
@@ -1198,15 +1206,18 @@ fn record_locked_runtimes(
             lpm_runtime::download::read_installed_runtime_checksums(entry.runtime, &version)
         {
             for (filename, sha) in meta.platform_checksums {
-                checksums.entry(filename).or_insert(sha);
+                if lpm_runtime::download::is_valid_runtime_checksum_entry(&filename, &sha) {
+                    checksums.insert(filename, sha);
+                }
             }
-            checksums
-                .entry(meta.filename)
-                .or_insert_with(|| format!("sha256-{}", meta.sha256));
+            let own_sha = format!("sha256-{}", meta.sha256);
+            if lpm_runtime::download::is_valid_runtime_checksum_entry(&meta.filename, &own_sha) {
+                checksums.insert(meta.filename, own_sha);
+            }
         }
         if !checksums.is_empty() {
             out.insert(
-                entry.runtime.as_str().to_string(),
+                runtime_key.to_string(),
                 lpm_lockfile::LockfileRuntime { version, checksums },
             );
         }

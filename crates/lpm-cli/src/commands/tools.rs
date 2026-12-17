@@ -469,16 +469,16 @@ async fn prepare_runner_runtime(
                 .iter()
                 .map(|entry| entry.runtime)
                 .collect::<Vec<_>>();
-            super::run::ensure_detected_runtimes(selected)
+            super::run::ensure_detected_runtimes_for_project(project_dir, selected)
                 .await?
                 .inherit_unselected_from(root_hint, &runtimes)
         }
     };
     let requirements =
         crate::engine_check::resolve_execution_node_engine_requirements(project_dir)?;
-    if !requirements.is_empty() {
-        let path =
-            lpm_runner::bin_path::build_path_with_bins_bounded(project_dir, boundary, &hint)?;
+    let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
+    let path = lpm_runner::bin_path::build_path_with_bins_bounded(project_dir, boundary, &hint)?;
+    let node = if !requirements.is_empty() {
         let node = crate::engine_check::path_node_versions()
             .resolve(project_dir, std::ffi::OsStr::new(&path));
         for requirement in requirements {
@@ -490,7 +490,17 @@ async fn prepare_runner_runtime(
                 json_output,
             )?;
         }
-    }
+        Some(node)
+    } else {
+        None
+    };
+    super::run::validate_dev_engine_runtime_constraints(
+        project_dir,
+        std::ffi::OsStr::new(&path),
+        node.as_ref(),
+        &mut bun_versions,
+        json_output,
+    )?;
     Ok(hint)
 }
 

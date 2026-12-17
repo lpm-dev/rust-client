@@ -94,7 +94,7 @@ pub struct PackageJson {
     pub package_manager: Option<String>,
 
     /// Structured development engine constraints (`devEngines.runtime`, `devEngines.packageManager`).
-    pub dev_engines: Option<DevEngines>,
+    pub dev_engines: Option<Box<DevEngines>>,
 
     /// Operating-system allow/deny selectors from package.json.
     pub os: Vec<String>,
@@ -282,9 +282,9 @@ fn parse_dev_engine_list(
     let Some(value) = value else {
         return Vec::new();
     };
-    let items: Vec<&serde_json::Value> = match value {
-        serde_json::Value::Object(_) => vec![value],
-        serde_json::Value::Array(arr) => arr.iter().collect(),
+    let items: &[serde_json::Value] = match value {
+        serde_json::Value::Object(_) => std::slice::from_ref(value),
+        serde_json::Value::Array(arr) => arr.as_slice(),
         serde_json::Value::Null => return Vec::new(),
         _ => {
             invalid.push(format!(
@@ -294,7 +294,7 @@ fn parse_dev_engine_list(
         }
     };
     let mut out = Vec::with_capacity(items.len());
-    for (idx, item) in items.into_iter().enumerate() {
+    for (idx, item) in items.iter().enumerate() {
         let Some(obj) = item.as_object() else {
             invalid.push(format!("devEngines.{field_name}[{idx}] must be an object"));
             continue;
@@ -349,7 +349,7 @@ fn parse_dev_engine_list(
     out
 }
 
-fn dev_engines_from_value(value: Option<&serde_json::Value>) -> Option<DevEngines> {
+fn dev_engines_from_value(value: Option<&serde_json::Value>) -> Option<Box<DevEngines>> {
     let value = value?;
     if value.is_null() {
         return None;
@@ -357,10 +357,10 @@ fn dev_engines_from_value(value: Option<&serde_json::Value>) -> Option<DevEngine
     let mut invalid_fields = Vec::new();
     let Some(obj) = value.as_object() else {
         invalid_fields.push("devEngines must be an object".to_string());
-        return Some(DevEngines {
+        return Some(Box::new(DevEngines {
             invalid_fields,
             ..Default::default()
-        });
+        }));
     };
     let runtime = parse_dev_engine_list("runtime", obj.get("runtime"), &mut invalid_fields);
     let package_manager = parse_dev_engine_list(
@@ -368,11 +368,11 @@ fn dev_engines_from_value(value: Option<&serde_json::Value>) -> Option<DevEngine
         obj.get("packageManager"),
         &mut invalid_fields,
     );
-    Some(DevEngines {
+    Some(Box::new(DevEngines {
         runtime,
         package_manager,
         invalid_fields,
-    })
+    }))
 }
 
 fn string_field(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {

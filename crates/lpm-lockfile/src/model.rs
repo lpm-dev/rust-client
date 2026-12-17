@@ -1317,6 +1317,13 @@ impl Lockfile {
         snapshot.provenance = standalone.provenance;
         snapshot.removed_peers = standalone.removed_peers;
         snapshot.auto_isolated_peer_conflicts = standalone.metadata.auto_isolated_peer_conflicts;
+        if importer == "." {
+            self.runtimes = standalone.runtimes;
+        } else {
+            for (kind, runtime) in standalone.runtimes {
+                self.runtimes.entry(kind).or_insert(runtime);
+            }
+        }
         if union_version < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
             for root in snapshot.root_resolutions.values_mut() {
                 root.instance_id = None;
@@ -2937,7 +2944,10 @@ impl ValidatedLockfile {
             auto_isolated_peer_conflicts: snapshot.auto_isolated_peer_conflicts,
         };
         Ok(crate::toml_writer::serialize_projected_importer_to_toml(
-            &metadata, snapshot, &packages,
+            &metadata,
+            snapshot,
+            &packages,
+            &self.0.runtimes,
         ))
     }
 

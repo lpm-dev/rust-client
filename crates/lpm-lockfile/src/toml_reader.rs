@@ -845,6 +845,31 @@ impl ActiveImporter {
     }
 }
 
+struct ActiveRuntime {
+    name: String,
+    runtime: LockfileRuntime,
+    seen_version: bool,
+    seen_checksums: bool,
+}
+
+impl ActiveRuntime {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            runtime: LockfileRuntime::default(),
+            seen_version: false,
+            seen_checksums: false,
+        }
+    }
+
+    fn finish(self) -> Option<(String, LockfileRuntime)> {
+        if !self.seen_version {
+            return None;
+        }
+        Some((self.name, self.runtime))
+    }
+}
+
 enum Section {
     Root,
     Metadata { seen: u32 },
@@ -865,8 +890,8 @@ enum Section {
     ImporterMap(ImporterMapField),
     ImporterCatalogMap(String),
     ImporterRemovedPeers,
-    Runtime(String),
-    RuntimeChecksums(String),
+    Runtime,
+    RuntimeChecksums,
 }
 
 struct ParserState {
@@ -875,6 +900,7 @@ struct ParserState {
     active_pkg: Option<ActivePackage>,
     active_importer: Option<ActiveImporter>,
     active_provenance: Option<ActiveProvenance>,
+    active_runtime: Option<ActiveRuntime>,
     section: Section,
 }
 
@@ -903,6 +929,7 @@ impl ParserState {
             active_pkg: None,
             active_importer: None,
             active_provenance: None,
+            active_runtime: None,
             section: Section::Root,
         }
     }
@@ -934,6 +961,17 @@ impl ParserState {
             None => {
                 self.lockfile.packages.push(pkg);
             }
+        }
+        Some(())
+    }
+
+    fn flush_active_runtime(&mut self) -> Option<()> {
+        let Some(active) = self.active_runtime.take() else {
+            return Some(());
+        };
+        let (name, runtime) = active.finish()?;
+        if self.lockfile.runtimes.insert(name, runtime).is_some() {
+            return None;
         }
         Some(())
     }
@@ -1006,18 +1044,8 @@ impl ParserState {
             | Section::ImporterMap(_)
             | Section::ImporterCatalogMap(_)
             | Section::ImporterRemovedPeers
-            | Section::RuntimeChecksums(_) => Some(()),
-            Section::Runtime(name) => {
-                if self
-                    .lockfile
-                    .runtimes
-                    .get(&name)
-                    .is_some_and(|r| r.version.is_empty())
-                {
-                    return None;
-                }
-                Some(())
-            }
+            | Section::Runtime
+            | Section::RuntimeChecksums => Some(()),
             Section::Metadata { seen } => {
                 if (seen & META_VERSION) == 0 {
                     return None;
@@ -1126,6 +1154,18 @@ impl ParserState {
 
         if first != "importers" {
             self.flush_active_importer()?;
+        }
+
+        let continues_runtime_checksums = first == "runtimes"
+            && !is_array
+            && segments.len() == 3
+            && segments[2].as_ref() == "checksums"
+            && self
+                .active_runtime
+                .as_ref()
+                .is_some_and(|rt| rt.name == segments[1].as_ref());
+        if !continues_runtime_checksums {
+            self.flush_active_runtime()?;
         }
 
         match first {
@@ -1245,21 +1285,19 @@ impl ParserState {
                 if self.lockfile.runtimes.contains_key(name) {
                     return None;
                 }
-                self.lockfile
-                    .runtimes
-                    .insert(name.to_owned(), LockfileRuntime::default());
-                self.section = Section::Runtime(name.to_owned());
+                self.active_runtime = Some(ActiveRuntime::new(name.to_owned()));
+                self.section = Section::Runtime;
                 Some(())
             }
             "runtimes"
                 if !is_array && segments.len() == 3 && segments[2].as_ref() == "checksums" =>
             {
-                let name = segments[1].as_ref();
-                let entry = self.lockfile.runtimes.get(name)?;
-                if !entry.checksums.is_empty() {
+                let active = self.active_runtime.as_mut()?;
+                if active.name != segments[1].as_ref() || active.seen_checksums {
                     return None;
                 }
-                self.section = Section::RuntimeChecksums(name.to_owned());
+                active.seen_checksums = true;
+                self.section = Section::RuntimeChecksums;
                 Some(())
             }
             _ => None,
@@ -1525,21 +1563,27 @@ impl ParserState {
                 }
                 Some(())
             }
-            Section::Runtime(name) => match key.as_ref() {
+            Section::Runtime => match key.as_ref() {
                 "version" => {
-                    let runtime = self.lockfile.runtimes.get_mut(name)?;
-                    if !runtime.version.is_empty() {
+                    let active = self.active_runtime.as_mut()?;
+                    if active.seen_version {
                         return None;
                     }
-                    runtime.version = cursor.parse_string_value()?.into_owned();
+                    active.seen_version = true;
+                    active.runtime.version = cursor.parse_string_value()?.into_owned();
                     Some(())
                 }
                 _ => None,
             },
-            Section::RuntimeChecksums(name) => {
+            Section::RuntimeChecksums => {
                 let val = cursor.parse_string_value()?.into_owned();
-                let runtime = self.lockfile.runtimes.get_mut(name)?;
-                if runtime.checksums.insert(key.into_owned(), val).is_some() {
+                let active = self.active_runtime.as_mut()?;
+                if active
+                    .runtime
+                    .checksums
+                    .insert(key.into_owned(), val)
+                    .is_some()
+                {
                     return None;
                 }
                 Some(())
@@ -1836,6 +1880,7 @@ impl ParserState {
 
     fn finish(mut self) -> Option<Lockfile> {
         self.close_section()?;
+        self.flush_active_runtime()?;
         self.flush_active_provenance()?;
         self.flush_active_package()?;
         self.flush_active_importer()?;
@@ -2356,12 +2401,12 @@ mod tests {
                 version: "22.14.0".to_string(),
                 checksums: BTreeMap::from([
                     (
-                        "darwin-arm64".to_string(),
+                        "node-v22.14.0-darwin-arm64.tar.gz".to_string(),
                         "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                             .to_string(),
                     ),
                     (
-                        "linux-x64".to_string(),
+                        "node-v22.14.0-linux-x64.tar.gz".to_string(),
                         "sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                             .to_string(),
                     ),
@@ -2373,7 +2418,7 @@ mod tests {
             crate::LockfileRuntime {
                 version: "1.2.4".to_string(),
                 checksums: BTreeMap::from([(
-                    "darwin-arm64".to_string(),
+                    "bun-darwin-aarch64.zip".to_string(),
                     "sha256-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                         .to_string(),
                 )]),
@@ -2385,10 +2430,26 @@ mod tests {
         assert!(encoded.contains("[runtimes.node.checksums]"), "{encoded}");
         assert!(encoded.contains("[runtimes.bun]"), "{encoded}");
 
-        let fast = try_parse_lockfile_fast(&encoded)
-            .expect("fast reader must parse [runtimes] section without fallback");
+        let fast = try_parse_lockfile_fast(&encoded).expect(
+            "fast reader must parse [runtimes] section with dotted filenames without fallback",
+        );
         let reference: Lockfile = toml::from_str(&encoded).unwrap();
         assert_eq!(fast, reference);
         assert_eq!(fast.runtimes, lockfile.runtimes);
+
+        // Duplicate empty [runtimes.node.checksums] header must fall back (and be rejected by TOML).
+        let duplicate_empty = format!("{encoded}\n[runtimes.node.checksums]\n");
+        assert!(try_parse_lockfile_fast(&duplicate_empty).is_none());
+
+        // Workspace union must preserve [runtimes] when absorbing root importer and projecting TOML.
+        let mut union = Lockfile::new();
+        union.absorb_importer(".", lockfile.clone()).unwrap();
+        assert_eq!(union.runtimes, lockfile.runtimes);
+        let union_toml = union.to_toml().unwrap();
+        let validated = crate::ValidatedLockfile::from_toml(&union_toml).unwrap();
+        let projected_toml = validated.project_importer_to_toml(".").unwrap();
+        let projected_fast = try_parse_lockfile_fast(&projected_toml)
+            .expect("projected importer TOML with [runtimes] must fast-parse");
+        assert_eq!(projected_fast.runtimes, lockfile.runtimes);
     }
 }
