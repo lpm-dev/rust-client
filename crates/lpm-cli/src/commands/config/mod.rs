@@ -41,19 +41,19 @@ use wizards::{
     INTEGRITY_KEY, RELEASE_AGE_GUIDED_MENU_LABEL, RELEASE_AGE_KEY, RELEASE_AGE_POLICY_KEY,
     SANDBOX_MODE_VALUES, SCRIPT_POLICY_KEY, SCRIPT_POLICY_VALUES, SIGNATURES_KEY,
     SIGSTORE_AVAILABILITY_VALUES, SIGSTORE_SCOPE_VALUES, SIGSTORE_VERIFY_VALUES, SKILL_SETTINGS,
-    TRIAGE_ADVISOR_KEY, TRIAGE_ADVISOR_VALUES, TRUST_POLICY_VALUES, apply_firewall_mode,
-    apply_sandbox_mode, apply_sigstore_assignment, format_bool_enabled,
-    format_current_firewall_mode, format_current_integrity_policy, format_current_release_age,
-    format_current_skill_settings, format_current_typosquat_guard, format_socket_settings,
-    parse_config_bool, parse_firewall_mode_selection, parse_integrity_policy_selection,
-    parse_sigstore_assignment, parse_typosquat_guard_selection, persist_skill_settings,
+    TRIAGE_ADVISOR_KEY, TRIAGE_ADVISOR_VALUES, apply_firewall_mode, apply_sandbox_mode,
+    apply_sigstore_assignment, format_bool_enabled, format_current_firewall_mode,
+    format_current_integrity_policy, format_current_release_age, format_current_skill_settings,
+    format_current_typosquat_guard, format_socket_settings, parse_config_bool,
+    parse_firewall_mode_selection, parse_integrity_policy_selection, parse_sigstore_assignment,
+    parse_trust_policy_value, parse_typosquat_guard_selection, persist_skill_settings,
     persist_socket_firewall, read_skill_settings, read_socket_settings, read_string_value,
     run_firewall_wizard, run_integrations_menu, run_integrity_wizard, run_lpm_dev_wizard,
     run_lpm_insights_wizard, run_lpm_skills_wizard, run_npm_skills_wizard,
     run_release_age_configuration_wizard, run_release_age_policy_wizard, run_release_age_wizard,
     run_sandbox_wizard, run_scripts_wizard, run_signatures_wizard, run_sigstore_wizard,
     run_skills_wizard, run_socket_wizard, run_source_analysis_wizard, run_triage_wizard,
-    run_trust_policy_wizard, run_typosquat_wizard, run_vercel_wizard, validate_trust_policy_value,
+    run_trust_policy_wizard, run_typosquat_wizard, run_vercel_wizard,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -549,7 +549,16 @@ pub async fn run(
                         &format!("lpm config set {key} {value}"),
                     )?;
                     }
-                    TRUST_POLICY_KEY => validate_trust_policy_value(value)?,
+                    TRUST_POLICY_KEY => {
+                        let requested = parse_trust_policy_value(value)?;
+                        let current_config_mode = config.get_trust_policy()?;
+                        crate::security_approval::authorize_persistent_trust_policy(
+                            requested,
+                            current_config_mode,
+                            json_output,
+                            &format!("lpm config set {key} {}", requested.as_str()),
+                        )?;
+                    }
                     INTEGRITY_KEY => {
                         parse_integrity_policy_selection(value)?;
                     }
@@ -717,6 +726,17 @@ pub async fn run(
                             json_output,
                             &format!("lpm config delete {key}"),
                         )?;
+                    }
+                    TRUST_POLICY_KEY => {
+                        let current_config_mode = config.get_trust_policy()?;
+                        if current_config_mode != Some(lpm_resolver::TrustPolicyMode::Off) {
+                            crate::security_approval::authorize_persistent_trust_policy(
+                                crate::trust_policy_config::DEFAULT_TRUST_POLICY,
+                                current_config_mode,
+                                json_output,
+                                &format!("lpm config delete {key}"),
+                            )?;
+                        }
                     }
                     _ => {}
                 }
@@ -1057,11 +1077,20 @@ fn read_guided_config_summary(
             .filter(|value| SIGSTORE_AVAILABILITY_VALUES.contains(value))
             .map_or_else(|| "best-effort".to_string(), str::to_string),
         signatures: format_bool_enabled(global.get_bool(SIGNATURES_KEY).unwrap_or(false)),
-        trust_policy: global
-            .get_str(TRUST_POLICY_KEY)
-            .map(str::to_string)
-            .filter(|value| TRUST_POLICY_VALUES.contains(&value.as_str()))
-            .unwrap_or_else(|| "off".to_string()),
+        trust_policy: {
+            let configured = global
+                .get_str(TRUST_POLICY_KEY)
+                .and_then(lpm_resolver::TrustPolicyMode::parse);
+            let posture = crate::security_approval::load_effective_authorized_posture()?
+                .posture
+                .trust_policy();
+            match configured {
+                Some(mode) if !mode.loosens(posture) => mode,
+                _ => posture,
+            }
+            .as_str()
+            .to_string()
+        },
         typosquat_guard: format_current_typosquat_guard(global.get_typosquat_guard_mode()),
         firewall_mode: format_current_firewall_mode(crate::npm_firewall_config::config_mode(
             &global,

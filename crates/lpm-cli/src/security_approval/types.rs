@@ -19,10 +19,11 @@ pub enum ApprovalScope {
     FirewallDisable,
     SourceAnalysisDisable,
     SocketFirewallDisable,
+    TrustPolicyDisable,
     FloorEdit,
 }
 
-const ALL_APPROVAL_SCOPES: [ApprovalScope; 17] = [
+const ALL_APPROVAL_SCOPES: [ApprovalScope; 18] = [
     ApprovalScope::CooldownBypass,
     ApprovalScope::CooldownWindow,
     ApprovalScope::ProvenanceIgnoreDrift,
@@ -39,10 +40,11 @@ const ALL_APPROVAL_SCOPES: [ApprovalScope; 17] = [
     ApprovalScope::FirewallDisable,
     ApprovalScope::SourceAnalysisDisable,
     ApprovalScope::SocketFirewallDisable,
+    ApprovalScope::TrustPolicyDisable,
     ApprovalScope::FloorEdit,
 ];
 
-const DEFAULT_UNLOCK_SCOPES: [ApprovalScope; 13] = [
+const DEFAULT_UNLOCK_SCOPES: [ApprovalScope; 14] = [
     ApprovalScope::CooldownBypass,
     ApprovalScope::CooldownWindow,
     ApprovalScope::ProvenanceIgnoreDrift,
@@ -56,6 +58,7 @@ const DEFAULT_UNLOCK_SCOPES: [ApprovalScope; 13] = [
     ApprovalScope::FirewallDisable,
     ApprovalScope::SourceAnalysisDisable,
     ApprovalScope::SocketFirewallDisable,
+    ApprovalScope::TrustPolicyDisable,
 ];
 
 impl ApprovalScope {
@@ -85,6 +88,7 @@ impl ApprovalScope {
             Self::FirewallDisable => "firewall-disable",
             Self::SourceAnalysisDisable => "source-analysis-disable",
             Self::SocketFirewallDisable => "socket-firewall-disable",
+            Self::TrustPolicyDisable => "trust-policy-disable",
             Self::FloorEdit => "floor-edit",
         }
     }
@@ -143,6 +147,8 @@ pub struct AuthorizedPosture {
     pub install_time_source_analysis: bool,
     #[serde(default)]
     pub socket_firewall: bool,
+    #[serde(default = "default_trust_policy_string")]
+    pub trust_policy: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -158,6 +164,7 @@ pub struct AuthorizedPostureView {
     pub firewall_policies: BTreeMap<String, String>,
     pub install_time_source_analysis: bool,
     pub socket_firewall: bool,
+    pub trust_policy: String,
 }
 
 fn default_release_age_policy_string() -> String {
@@ -180,6 +187,12 @@ fn default_install_time_source_analysis() -> bool {
     crate::source_analysis_config::DEFAULT_INSTALL_TIME_SOURCE_ANALYSIS
 }
 
+fn default_trust_policy_string() -> String {
+    crate::trust_policy_config::DEFAULT_TRUST_POLICY
+        .as_str()
+        .to_string()
+}
+
 impl Default for AuthorizedPosture {
     fn default() -> Self {
         Self {
@@ -197,6 +210,7 @@ impl Default for AuthorizedPosture {
             firewall_policies: BTreeMap::new(),
             install_time_source_analysis: default_install_time_source_analysis(),
             socket_firewall: crate::socket_config::DEFAULT_FIREWALL,
+            trust_policy: default_trust_policy_string(),
         }
     }
 }
@@ -253,6 +267,11 @@ impl AuthorizedPosture {
         self.socket_firewall
     }
 
+    pub fn trust_policy(&self) -> lpm_resolver::TrustPolicyMode {
+        lpm_resolver::TrustPolicyMode::parse(&self.trust_policy)
+            .unwrap_or(lpm_resolver::TrustPolicyMode::NoDowngrade)
+    }
+
     pub fn to_view(&self) -> AuthorizedPostureView {
         AuthorizedPostureView {
             script_policy: self.script_policy.clone(),
@@ -268,6 +287,7 @@ impl AuthorizedPosture {
             ),
             install_time_source_analysis: self.install_time_source_analysis,
             socket_firewall: self.socket_firewall,
+            trust_policy: self.trust_policy().as_str().to_string(),
         }
     }
 }
@@ -293,6 +313,7 @@ pub struct EffectivePostureSources {
     pub firewall_policies: PostureSourceKind,
     pub install_time_source_analysis: PostureSourceKind,
     pub socket_firewall: PostureSourceKind,
+    pub trust_policy: PostureSourceKind,
 }
 
 impl EffectivePostureSources {
@@ -309,6 +330,7 @@ impl EffectivePostureSources {
             firewall_policies: base,
             install_time_source_analysis: base,
             socket_firewall: base,
+            trust_policy: base,
         }
     }
 }
@@ -470,6 +492,7 @@ pub(super) struct ManagedPolicy {
     pub(super) firewall_bypass: Vec<ManagedFirewallBypass>,
     pub(super) install_time_source_analysis: Option<bool>,
     pub(super) socket_firewall: Option<bool>,
+    pub(super) trust_policy: Option<lpm_resolver::TrustPolicyMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]

@@ -528,6 +528,7 @@ fn policy_value_has_enforced_controls(value: &toml::Value) -> bool {
         return false;
     };
     table.contains_key(crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY)
+        || table.contains_key(crate::trust_policy_config::TRUST_POLICY_KEY)
         || table.contains_key("script-policy")
         || table.contains_key("minimum-release-age-secs")
         || table.contains_key(crate::release_age_config::GLOBAL_POLICY_KEY)
@@ -1537,6 +1538,29 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
             })
         })
         .transpose()?;
+    let trust_policy = table
+        .get(crate::trust_policy_config::TRUST_POLICY_KEY)
+        .map(|value| {
+            let raw = value.as_str().ok_or_else(|| {
+                managed_policy_error(
+                    &path,
+                    format!(
+                        "must set `{}` to a string",
+                        crate::trust_policy_config::TRUST_POLICY_KEY
+                    ),
+                )
+            })?;
+            lpm_resolver::TrustPolicyMode::parse(raw).ok_or_else(|| {
+                managed_policy_error(
+                    &path,
+                    format!(
+                        "has invalid `{}` `{raw}`; expected off or no-downgrade",
+                        crate::trust_policy_config::TRUST_POLICY_KEY
+                    ),
+                )
+            })
+        })
+        .transpose()?;
 
     let mut enforced_controls = Vec::new();
     if script_policy.is_some() {
@@ -1576,6 +1600,9 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
     if socket_firewall.is_some() {
         enforced_controls.push(crate::socket_config::FIREWALL_SETTING.to_string());
     }
+    if trust_policy.is_some() {
+        enforced_controls.push(crate::trust_policy_config::TRUST_POLICY_KEY.to_string());
+    }
 
     Ok(Some(ManagedPolicy {
         status: ManagedPolicyStatus {
@@ -1596,6 +1623,7 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         firewall_bypass,
         install_time_source_analysis,
         socket_firewall,
+        trust_policy,
     }))
 }
 

@@ -650,6 +650,11 @@ pub(super) fn guard_generic_set_against_force_floor(
                 )?;
             }
         }
+        crate::trust_policy_config::TRUST_POLICY_KEY => {
+            if let Some(requested) = lpm_resolver::TrustPolicyMode::parse(value) {
+                crate::security_floor::reject_looser_trust_policy_write(global, requested)?;
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -682,6 +687,16 @@ pub(super) fn guard_generic_delete_against_force_floor(
                 global,
                 crate::source_analysis_config::DEFAULT_INSTALL_TIME_SOURCE_ANALYSIS,
             )?
+        }
+        crate::trust_policy_config::TRUST_POLICY_KEY => {
+            if crate::security_floor::force_security_floor_enabled(global)
+                && global.get_trust_policy()? != Some(lpm_resolver::TrustPolicyMode::Off)
+            {
+                crate::security_floor::reject_looser_trust_policy_write(
+                    global,
+                    crate::trust_policy_config::DEFAULT_TRUST_POLICY,
+                )?;
+            }
         }
         "force-security-floor" if crate::security_floor::force_security_floor_enabled(global) => {
             authorize_force_floor_removal()?;

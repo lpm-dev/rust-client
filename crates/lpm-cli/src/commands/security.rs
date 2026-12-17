@@ -25,6 +25,7 @@ pub(crate) enum SecurityScopeSelector {
     FirewallDisable,
     SourceAnalysisDisable,
     SocketFirewallDisable,
+    TrustPolicyDisable,
     FloorEdit,
 }
 
@@ -56,6 +57,7 @@ impl SecurityScopeSelector {
             Self::FirewallDisable => ApprovalScope::FirewallDisable.as_str(),
             Self::SourceAnalysisDisable => ApprovalScope::SourceAnalysisDisable.as_str(),
             Self::SocketFirewallDisable => ApprovalScope::SocketFirewallDisable.as_str(),
+            Self::TrustPolicyDisable => ApprovalScope::TrustPolicyDisable.as_str(),
             Self::FloorEdit => ApprovalScope::FloorEdit.as_str(),
         }
     }
@@ -84,6 +86,7 @@ impl SecurityScopeSelector {
             Self::FirewallDisable => vec![ApprovalScope::FirewallDisable],
             Self::SourceAnalysisDisable => vec![ApprovalScope::SourceAnalysisDisable],
             Self::SocketFirewallDisable => vec![ApprovalScope::SocketFirewallDisable],
+            Self::TrustPolicyDisable => vec![ApprovalScope::TrustPolicyDisable],
             Self::FloorEdit => vec![ApprovalScope::FloorEdit],
         }
     }
@@ -665,6 +668,11 @@ fn print_security_status(status: &security_approval::SecurityStatus) {
             "Socket.dev firewall",
             bool_policy_value(floor.socket_firewall).to_owned(),
             sources.socket_firewall,
+        ),
+        (
+            "trust policy",
+            floor.trust_policy.clone(),
+            sources.trust_policy,
         ),
     ] {
         let value = if source == security_approval::PostureSourceKind::BuiltinDefault {

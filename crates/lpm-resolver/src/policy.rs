@@ -146,6 +146,26 @@ impl TrustPolicyMode {
     pub fn is_no_downgrade(self) -> bool {
         matches!(self, Self::NoDowngrade)
     }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::NoDowngrade => "no-downgrade",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "no-downgrade" => Some(Self::NoDowngrade),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn loosens(self, floor: Self) -> bool {
+        matches!((self, floor), (Self::Off, Self::NoDowngrade))
+    }
 }
 
 /// The longest a cached package document may go without the registry

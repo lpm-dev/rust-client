@@ -180,9 +180,11 @@ pub(super) fn prepare_install_setup_context(
         effective_min_age_secs
     };
     let release_age_policy = release_age_config.minimum_release_age_policy;
-    let resolver_trust_policy = global_config
-        .get_trust_policy()?
-        .unwrap_or(lpm_resolver::TrustPolicyMode::Off);
+    let resolver_trust_policy = crate::trust_policy_config::resolve_runtime_trust_policy(
+        &global_config,
+        input.policy_project_dir,
+        input.json_output,
+    )?;
     let minimum_release_age_exclude = release_age_config.minimum_release_age_exclude;
 
     let auto_install_peers = resolve_auto_install_peers(&pkg, &global_config);

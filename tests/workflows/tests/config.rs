@@ -446,6 +446,136 @@ fn config_socket_firewall_stays_on_under_the_force_floor() {
 }
 
 #[test]
+fn config_trust_policy_enables_freely_and_disables_only_with_security_approval() {
+    let project = TempProject::empty(r#"{"name":"config-trust-policy","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["--json", "config", "trust-policy", "--set", "no-downgrade"])
+        .output()
+        .expect("failed to run lpm config trust-policy --set no-downgrade");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["success"], serde_json::json!(true));
+    assert_eq!(envelope["trust-policy"], serde_json::json!("no-downgrade"));
+    assert!(
+        std::fs::read_to_string(config_path(&project))
+            .unwrap()
+            .contains("trust-policy = \"no-downgrade\"")
+    );
+
+    for args in [
+        vec!["--json", "config", "trust-policy", "--set", "off"],
+        vec!["--json", "config", "set", "trust-policy", "off"],
+        vec!["--json", "config", "delete", "trust-policy"],
+    ] {
+        let output = lpm(&project).args(&args).output().unwrap();
+        let envelope = assertions::assert_security_approval_required(&output);
+        assert_eq!(
+            envelope["error"]["requested_scopes"],
+            serde_json::json!(["trust-policy-disable"]),
+            "{args:?}"
+        );
+        assert!(
+            std::fs::read_to_string(config_path(&project))
+                .unwrap()
+                .contains("trust-policy = \"no-downgrade\""),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn config_trust_policy_stays_enabled_under_the_force_floor() {
+    let project = TempProject::empty(r#"{"name":"config-trust-policy-floor","version":"1.0.0"}"#);
+    seed_config(
+        &project,
+        "force-security-floor = true\ntrust-policy = \"no-downgrade\"\n",
+    );
+
+    for args in [
+        vec!["--json", "config", "trust-policy", "--set", "off"],
+        vec!["--json", "config", "set", "trust-policy", "off"],
+        vec!["--json", "config", "delete", "trust-policy"],
+    ] {
+        let output = lpm(&project).args(&args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], "security_floor", "{args:?}");
+    }
+    assert!(
+        std::fs::read_to_string(config_path(&project))
+            .unwrap()
+            .contains("trust-policy = \"no-downgrade\"")
+    );
+}
+
+#[test]
+fn install_rejects_hand_edited_weaker_trust_policy_against_approved_and_managed_posture() {
+    let project = TempProject::empty(r#"{"name":"install-trust-posture","version":"1.0.0"}"#);
+    lpm(&project)
+        .args(["config", "trust-policy", "--set", "no-downgrade"])
+        .assert()
+        .success();
+
+    seed_config(&project, "trust-policy = \"off\"\n");
+    let output = lpm(&project)
+        .args(["--json", "install"])
+        .output()
+        .expect("failed to run lpm --json install");
+    let envelope = assertions::assert_security_approval_required(&output);
+    assert_eq!(
+        envelope["error"]["requested_scopes"],
+        serde_json::json!(["trust-policy-disable"])
+    );
+
+    let managed_project =
+        TempProject::empty(r#"{"name":"install-trust-managed","version":"1.0.0"}"#);
+    let policy_path = managed_project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::fs::write(&policy_path, "trust-policy = \"no-downgrade\"\n").unwrap();
+    seed_config(&managed_project, "trust-policy = \"off\"\n");
+
+    let managed_out = lpm(&managed_project)
+        .args(["--json", "install"])
+        .output()
+        .expect("failed to run lpm --json install under managed trust-policy");
+    assert!(!managed_out.status.success());
+    let managed_envelope: serde_json::Value = serde_json::from_slice(&managed_out.stdout).unwrap();
+    assert_eq!(managed_envelope["error_code"], "security_floor");
+}
+
+#[test]
+fn noop_install_rejects_hand_edited_weaker_trust_policy_after_up_to_date_install() {
+    let project = TempProject::empty(r#"{"name":"noop-trust-posture","version":"1.0.0"}"#);
+    lpm(&project)
+        .args(["config", "trust-policy", "--set", "no-downgrade"])
+        .assert()
+        .success();
+
+    lpm(&project).args(["--json", "install"]).assert().success();
+    let second = lpm(&project)
+        .args(["--json", "install"])
+        .output()
+        .expect("second install");
+    assert!(second.status.success());
+
+    seed_config(&project, "trust-policy = \"off\"\n");
+    let third = lpm(&project)
+        .args(["--json", "install"])
+        .output()
+        .expect("third install");
+    let envelope = assertions::assert_security_approval_required(&third);
+    assert_eq!(
+        envelope["error"]["requested_scopes"],
+        serde_json::json!(["trust-policy-disable"])
+    );
+}
+
+#[test]
 fn config_socket_section_and_editor_point_scripts_at_the_setting() {
     let project = TempProject::empty(r#"{"name":"config-socket-editor","version":"1.0.0"}"#);
 
@@ -1050,10 +1180,7 @@ fn config_set_release_age_policy_direct_requires_approval_after_strict() {
 #[test]
 fn config_trust_policy_set_off_preserves_unrelated_keys() {
     let project = TempProject::empty(r#"{"name":"config-trust-policy","version":"1.0.0"}"#);
-    seed_config(
-        &project,
-        "registry = \"https://registry.example.test\"\ntrust-policy = \"no-downgrade\"\n",
-    );
+    seed_config(&project, "registry = \"https://registry.example.test\"\n");
 
     let output = lpm(&project)
         .args(["--json", "config", "trust-policy", "--set", "off"])
