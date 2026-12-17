@@ -1332,13 +1332,12 @@ fn add_install_entries(
     ));
 
     let project_dir_for_verify = project_toml_path.parent().unwrap_or(Path::new("."));
-    let (owned_workspace_root, _) =
-        crate::verify_deps::resolve_workspace_ownership(project_dir_for_verify, false);
-    let workspace_root_for_verify = if workspace_detected {
-        owned_workspace_root.as_deref()
+    let owned_workspace_root = if workspace_detected {
+        crate::verify_deps::resolve_workspace_ownership(project_dir_for_verify, false).0
     } else {
         None
     };
+    let workspace_root_for_verify = owned_workspace_root.as_deref();
     let (verify_deps, verify_deps_source) =
         match crate::verify_deps_config::resolve_configured_verify_deps_mode(
             project_dir_for_verify,

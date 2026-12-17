@@ -10,6 +10,7 @@ const ROLLBACK_DIR_PREFIX: &str = ".workspace-install-rollback-";
 const PROJECT_STATE_FILES: &[&str] = &[
     ".gitignore",
     ".lpm/install-hash",
+    ".lpm/install-omit-state.json",
     ".lpm/overrides-state.json",
     ".lpm/patch-state.json",
     ".lpm/trust-snapshot.json",

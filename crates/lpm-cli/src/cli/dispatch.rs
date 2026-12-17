@@ -3152,17 +3152,17 @@ async fn async_main(cli: Cli) -> Result<()> {
                 args,
             } = *args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            let project_dir = lpm_workspace::find_project_root(&cwd).unwrap_or(cwd);
             let workspace_mode = all || !filter.is_empty() || !filter_prod.is_empty() || affected;
             crate::verify_deps::verify_deps_async(
                 &client,
                 crate::verify_deps_config::VerifyDepsCommand::Test,
-                &project_dir,
+                &cwd,
                 workspace_mode,
                 no_verify_deps,
                 cli.json,
             )
             .await?;
+            let project_dir = lpm_workspace::find_project_root(&cwd).unwrap_or(cwd);
             tool_pin_validation::warn_unsupported_tool_pins_once(&project_dir);
             commands::tools::dispatch_test_or_bench(
                 &project_dir,
@@ -3196,17 +3196,17 @@ async fn async_main(cli: Cli) -> Result<()> {
                 args,
             } = *args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            let project_dir = lpm_workspace::find_project_root(&cwd).unwrap_or(cwd);
             let workspace_mode = all || !filter.is_empty() || !filter_prod.is_empty() || affected;
             crate::verify_deps::verify_deps_async(
                 &client,
                 crate::verify_deps_config::VerifyDepsCommand::Bench,
-                &project_dir,
+                &cwd,
                 workspace_mode,
                 no_verify_deps,
                 cli.json,
             )
             .await?;
+            let project_dir = lpm_workspace::find_project_root(&cwd).unwrap_or(cwd);
             tool_pin_validation::warn_unsupported_tool_pins_once(&project_dir);
             commands::tools::dispatch_test_or_bench(
                 &project_dir,

@@ -892,3 +892,199 @@ execFileSync(process.env.TEST_LPM_BIN, ['run', 'inner'], {
     );
     assert!(!project.file_exists("packages/strict/strict-ran"));
 }
+
+#[tokio::test]
+async fn verify_deps_pnpm_workspace_yaml_catalog_bump_is_stale_and_does_not_poison_install() {
+    let mock = MockRegistry::start().await;
+    let tarball_1 = make_tarball_from_pkg_json(
+        serde_json::json!({ "name": "cat-pkg", "version": "1.0.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = '1.0.0';\n")],
+    );
+    let tarball_2 = make_tarball_from_pkg_json(
+        serde_json::json!({ "name": "cat-pkg", "version": "2.0.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = '2.0.0';\n")],
+    );
+    let mut packument = mock.package_metadata("cat-pkg", "1.0.0", &tarball_1);
+    let packument_2 = mock.package_metadata("cat-pkg", "2.0.0", &tarball_2);
+    packument["dist-tags"]["latest"] = serde_json::json!("2.0.0");
+    packument["versions"]["2.0.0"] = packument_2["versions"]["2.0.0"].clone();
+    Mock::given(method("GET"))
+        .and(path("/cat-pkg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&packument))
+        .mount(mock.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(MockRegistry::tarball_path("cat-pkg", "1.0.0")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tarball_1)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(mock.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(MockRegistry::tarball_path("cat-pkg", "2.0.0")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tarball_2)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(mock.server())
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-cat-root",
+            "private": true
+        }"#,
+    );
+    project.write_file(
+        "pnpm-workspace.yaml",
+        "packages:\n  - packages/*\nverifyDepsBeforeRun: error\ncatalog:\n  cat-pkg: 1.0.0\n",
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "scripts": { "check": "node -e \"console.log(require('cat-pkg'))\"" },
+            "dependencies": { "cat-pkg": "catalog:" }
+        }"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "initial catalog install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    project.write_file(
+        "pnpm-workspace.yaml",
+        "packages:\n  - packages/*\nverifyDepsBeforeRun: error\ncatalog:\n  cat-pkg: 2.0.0\n",
+    );
+
+    let member_dir = project.path().join("packages/app");
+    let blocked = lpm(&project)
+        .current_dir(&member_dir)
+        .args(["--json", "run", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        !blocked.status.success(),
+        "bumping catalog version in pnpm-workspace.yaml must be reported stale"
+    );
+    let blocked_json: serde_json::Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(blocked_json["error_code"], "install_policy");
+
+    let reinstall = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        reinstall.status.success(),
+        "reinstall after catalog bump failed: {}",
+        String::from_utf8_lossy(&reinstall.stderr)
+    );
+
+    let run = lpm(&project)
+        .current_dir(&member_dir)
+        .args(["run", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "run after reinstall should succeed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("2.0.0"),
+        "reinstall must resolve bumped catalog 2.0.0, got: {}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+}
+
+#[tokio::test]
+async fn verify_deps_new_empty_member_dir_followed_by_manifest_is_caught_as_stale() {
+    let mock = MockRegistry::start().await;
+    mount_simple_pkg(&mock, "ws-newdir-pkg", "1.0.0", None).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-newdir-root",
+            "private": true
+        }"#,
+    );
+    project.write_file(
+        "pnpm-workspace.yaml",
+        "packages:\n  - packages/*\nverifyDepsBeforeRun: error\n",
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "scripts": { "check": "node -e \"console.log('ok')\"" },
+            "dependencies": { "ws-newdir-pkg": "^1.0.0" }
+        }"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "initial install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    // Create an empty directory under packages/ and run verification (which restamps watch dirs).
+    std::fs::create_dir_all(project.path().join("packages/new")).unwrap();
+    let member_dir = project.path().join("packages/app");
+    let still_fresh = lpm(&project)
+        .current_dir(&member_dir)
+        .args(["run", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        still_fresh.status.success(),
+        "empty dir under packages/ must stay fresh: {}",
+        String::from_utf8_lossy(&still_fresh.stderr)
+    );
+
+    // Now add a manifest inside packages/new: must be detected as stale!
+    project.write_file(
+        "packages/new/package.json",
+        r#"{
+            "name": "@ws/new",
+            "dependencies": { "ws-newdir-pkg": "^1.0.0" }
+        }"#,
+    );
+    let blocked = lpm(&project)
+        .current_dir(&member_dir)
+        .args(["--json", "run", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        !blocked.status.success(),
+        "adding packages/new/package.json after restamp must be detected as stale"
+    );
+    let blocked_json: serde_json::Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(blocked_json["error_code"], "install_policy");
+
+    let reinstall = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        reinstall.status.success(),
+        "reinstall must pick up packages/new: {}",
+        String::from_utf8_lossy(&reinstall.stderr)
+    );
+    assert!(
+        project.path().join("packages/new/node_modules").is_dir(),
+        "packages/new must have node_modules installed"
+    );
+}

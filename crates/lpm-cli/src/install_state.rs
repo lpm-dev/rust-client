@@ -1160,6 +1160,35 @@ pub fn check_install_state_with_content(project_dir: &Path, pkg_content: &str) -
     check_install_state_with_content_and_config(project_dir, pkg_content, &cfg)
 }
 
+/// Compute the standard v10 install fingerprint for a project (covering
+/// `package.json`, lockfile, local `file:`/`link:` and workspace freshness
+/// snapshots, linker, integrity, platform, and install-time source analysis).
+pub(crate) fn compute_project_install_fingerprint(
+    project_dir: &Path,
+    pkg_content: &str,
+    lock_content: &str,
+    linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: ObjectIntegrityPolicy,
+    security_analysis_policy: SecurityAnalysisPolicy,
+    store_version: lpm_store::StoreVersion,
+) -> String {
+    let platform = PlatformTuple::current();
+    let file_link_bytes =
+        collect_file_link_manifest_bytes_shared(project_dir, pkg_content, store_version);
+    compute_install_hash_v10(
+        pkg_content,
+        lock_content,
+        file_link_bytes.as_ref(),
+        linker_mode,
+        object_integrity_policy,
+        &platform,
+        InstallHashContext {
+            dependency_engine_key: "none",
+            security_analysis_policy,
+        },
+    )
+}
+
 /// Same semantics as [`check_install_state_with_content_and_config`] while
 /// reusing a caller-parsed [`lpm_workspace::PackageJson`] and already-known
 /// `workspace_detected` flag to avoid redundant JSON parsing and workspace
@@ -1171,26 +1200,32 @@ pub(crate) fn check_install_state_with_parsed_manifest(
     cfg: &crate::commands::config::GlobalConfig,
     workspace_detected: bool,
 ) -> InstallState {
-    check_install_state_with_parsed_manifest_and_lockfile(
+    check_install_state_with_parsed_manifest_and_lazy_lockfile(
         project_dir,
         pkg_content,
         package,
         cfg,
         workspace_detected,
         None,
+        None,
+        true,
     )
 }
 
 /// Same semantics as [`check_install_state_with_parsed_manifest`] while
-/// accepting an optional pre-projected [`lpm_lockfile::ProjectLockfile`] so
-/// workspace-wide verification parses `lpm.lock` once across all targets.
-pub(crate) fn check_install_state_with_parsed_manifest_and_lockfile(
+/// accepting an optional lockfile path override and lazy TOML provider so
+/// workspace-wide verification keeps the mtime fast path alive and parses
+/// `lpm.lock` at most once across all targets.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_install_state_with_parsed_manifest_and_lazy_lockfile(
     project_dir: &Path,
     pkg_content: &str,
     package: &lpm_workspace::PackageJson,
     cfg: &crate::commands::config::GlobalConfig,
     workspace_detected: bool,
-    lockfile: Option<&lpm_lockfile::ProjectLockfile>,
+    lock_path_override: Option<&Path>,
+    lazy_lock_content: Option<&mut dyn FnMut() -> Option<String>>,
+    allow_mtime_fast_path: bool,
 ) -> InstallState {
     let linker_mode = match crate::linker_config::resolve_effective_linker_with_source_and_workspace(
         None,
@@ -1225,9 +1260,11 @@ pub(crate) fn check_install_state_with_parsed_manifest_and_lockfile(
     check_install_state_with_paths(
         FreshnessPaths {
             project_dir,
-            lockfile,
+            lockfile: None,
+            lock_path_override,
             recorded_state: state.as_deref(),
             enforce_node_modules_mtime: false,
+            manifest_already_parsed: true,
         },
         pkg_content,
         linker_mode,
@@ -1237,7 +1274,8 @@ pub(crate) fn check_install_state_with_parsed_manifest_and_lockfile(
             dependency_engine_key: &engine_key,
             security_analysis_policy,
         },
-        lockfile.is_none(),
+        allow_mtime_fast_path,
+        lazy_lock_content,
     )
 }
 
@@ -1283,8 +1321,10 @@ pub(crate) fn check_install_state_with_content_and_config(
         FreshnessPaths {
             project_dir,
             lockfile: None,
+            lock_path_override: None,
             recorded_state: state.as_deref(),
             enforce_node_modules_mtime: true,
+            manifest_already_parsed: false,
         },
         pkg_content,
         linker_mode,
@@ -1295,6 +1335,7 @@ pub(crate) fn check_install_state_with_content_and_config(
             security_analysis_policy,
         },
         true,
+        None,
     )
 }
 
@@ -1431,7 +1472,9 @@ pub(crate) fn check_install_state_with_linker_integrity_dependency_engine_and_se
             recorded_state: None,
             project_dir,
             lockfile: None,
+            lock_path_override: None,
             enforce_node_modules_mtime: true,
+            manifest_already_parsed: false,
         },
         pkg_content,
         linker_mode,
@@ -1442,6 +1485,7 @@ pub(crate) fn check_install_state_with_linker_integrity_dependency_engine_and_se
             security_analysis_policy,
         },
         true,
+        None,
     )
 }
 
@@ -1459,7 +1503,9 @@ pub(crate) fn check_install_state_with_lockfile(
             recorded_state: None,
             project_dir,
             lockfile: Some(lockfile),
+            lock_path_override: None,
             enforce_node_modules_mtime: true,
+            manifest_already_parsed: false,
         },
         pkg_content,
         linker_mode,
@@ -1467,9 +1513,11 @@ pub(crate) fn check_install_state_with_lockfile(
         store_version,
         hash_context,
         false,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_install_state_with_paths(
     paths: FreshnessPaths<'_>,
     pkg_content: &str,
@@ -1478,6 +1526,7 @@ fn check_install_state_with_paths(
     store_version: lpm_store::StoreVersion,
     hash_context: InstallHashContext<'_>,
     allow_mtime_fast_path: bool,
+    lazy_lock_content: Option<&mut dyn FnMut() -> Option<String>>,
 ) -> InstallState {
     let mut state = check_recorded_install_state(
         paths,
@@ -1487,6 +1536,7 @@ fn check_install_state_with_paths(
         store_version,
         hash_context,
         allow_mtime_fast_path,
+        lazy_lock_content,
     );
     // A member bin left out because its script wasn't built yet changes
     // nothing an install records, so building it never makes one stale.
@@ -1496,6 +1546,7 @@ fn check_install_state_with_paths(
     state
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_recorded_install_state(
     paths: FreshnessPaths<'_>,
     pkg_content: &str,
@@ -1504,6 +1555,7 @@ fn check_recorded_install_state(
     store_version: lpm_store::StoreVersion,
     hash_context: InstallHashContext<'_>,
     allow_mtime_fast_path: bool,
+    lazy_lock_content: Option<&mut dyn FnMut() -> Option<String>>,
 ) -> InstallState {
     let project_dir = paths.project_dir;
     let platform = PlatformTuple::current();
@@ -1526,10 +1578,20 @@ fn check_recorded_install_state(
     let nm = project_dir.join("node_modules");
 
     // Read lockfile — empty string if missing (hash will mismatch → needs install)
-    let lock_content = paths.lockfile.map_or_else(
-        || crate::commands::install::workspace_lockfile::active_lockfile_content(project_dir),
-        |project| std::sync::Arc::new(project.lockfile.to_toml().unwrap_or_default()),
-    );
+    let lock_content = if let Some(provider) = lazy_lock_content {
+        let Some(content) = provider() else {
+            return InstallState {
+                up_to_date: false,
+                hash: None,
+            };
+        };
+        std::sync::Arc::new(content)
+    } else {
+        paths.lockfile.map_or_else(
+            || crate::commands::install::workspace_lockfile::active_lockfile_content(project_dir),
+            |project| std::sync::Arc::new(project.lockfile.to_toml().unwrap_or_default()),
+        )
+    };
     // Local directory source manifests participate in freshness. Empty
     // bytes for projects without local-source deps preserve the common
     // no-local-source path.
@@ -1552,10 +1614,11 @@ fn check_recorded_install_state(
     //
     // The hash is still returned as Some so callers like dev.rs::needs_install()
     // know the file exists and can trigger a full install which surfaces the error.
-    if serde_json::from_str::<lpm_workspace::PackageJson>(lpm_common::strip_utf8_bom_str(
-        pkg_content,
-    ))
-    .is_err()
+    if !paths.manifest_already_parsed
+        && serde_json::from_str::<lpm_workspace::PackageJson>(lpm_common::strip_utf8_bom_str(
+            pkg_content,
+        ))
+        .is_err()
     {
         return InstallState {
             up_to_date: false,
@@ -1753,11 +1816,16 @@ struct FreshnessPaths<'a> {
     recorded_state: Option<&'a str>,
     project_dir: &'a Path,
     lockfile: Option<&'a lpm_lockfile::ProjectLockfile>,
+    lock_path_override: Option<&'a Path>,
     enforce_node_modules_mtime: bool,
+    manifest_already_parsed: bool,
 }
 
 impl<'a> FreshnessPaths<'a> {
     fn lockfile_path(self) -> std::borrow::Cow<'a, Path> {
+        if let Some(path) = self.lock_path_override {
+            return std::borrow::Cow::Borrowed(path);
+        }
         self.lockfile.map_or_else(
             || {
                 std::borrow::Cow::Owned(
@@ -4856,7 +4924,9 @@ mod tests {
                 recorded_state: None,
                 project_dir: p,
                 lockfile: None,
+                lock_path_override: None,
                 enforce_node_modules_mtime: true,
+                manifest_already_parsed: false,
             },
             &pkg_content,
             lpm_linker::LinkerMode::Isolated,
@@ -4875,7 +4945,9 @@ mod tests {
                 recorded_state: None,
                 project_dir: p,
                 lockfile: None,
+                lock_path_override: None,
                 enforce_node_modules_mtime: true,
+                manifest_already_parsed: false,
             },
             &pkg_content,
             lpm_linker::LinkerMode::Hoisted,
@@ -4914,7 +4986,9 @@ mod tests {
                 recorded_state: None,
                 project_dir: p,
                 lockfile: None,
+                lock_path_override: None,
                 enforce_node_modules_mtime: true,
+                manifest_already_parsed: false,
             },
             &pkg_content,
             lpm_linker::LinkerMode::Hoisted,
@@ -4954,7 +5028,9 @@ mod tests {
                 recorded_state: None,
                 project_dir: p,
                 lockfile: None,
+                lock_path_override: None,
                 enforce_node_modules_mtime: true,
+                manifest_already_parsed: false,
             },
             &pkg_content,
             lpm_linker::LinkerMode::Hoisted,
