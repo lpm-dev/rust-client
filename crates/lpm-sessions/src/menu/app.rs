@@ -126,6 +126,7 @@ struct CronLogViewState {
     name: String,
     content: String,
     log_file: Option<String>,
+    scroll_to_bottom: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -553,12 +554,18 @@ define_class!(
 
         #[unsafe(method(popoverWillClose:))]
         fn popover_will_close(&self, _notification: &NSNotification) {
-            let mut state = self.ivars().state.borrow_mut();
-            state.phase = PopoverPhase::Closing;
-            state.closed_at = Some(std::time::Instant::now());
-            state.close_phone(false);
-            state.close_cron_log(false);
-            state.tunnel_prompt_for = None;
+            let had_log = {
+                let mut state = self.ivars().state.borrow_mut();
+                state.phase = PopoverPhase::Closing;
+                state.closed_at = Some(std::time::Instant::now());
+                state.close_phone(false);
+                let had_log = state.close_cron_log(false);
+                state.tunnel_prompt_for = None;
+                had_log
+            };
+            if had_log && let Some(ui) = self.ivars().ui.borrow().as_ref() {
+                *ui.scroll.borrow_mut() = None;
+            }
         }
 
         #[unsafe(method(popoverDidClose:))]
@@ -794,9 +801,13 @@ pub(super) fn run(
             return 1;
         }
     }
+    let update_dir = crate::update::default_update_cache_path()
+        .and_then(|p| p.parent())
+        .map(PathBuf::from);
     super::watch::watch(sessions_dir, || post(MainMessage::RecordsChanged));
     super::watch::watch_cron(
         cron_dir,
+        update_dir,
         || post(MainMessage::CronsChanged),
         || post(MainMessage::HomeChanged),
     );
@@ -1078,6 +1089,7 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                                             name: name.clone(),
                                             content,
                                             log_file: Some(file),
+                                            scroll_to_bottom: true,
                                         },
                                     )
                                 }
@@ -1089,6 +1101,7 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                                             .to_string()
                                     }),
                                     log_file: None,
+                                    scroll_to_bottom: true,
                                 }),
                             };
                             post(MainMessage::CronLogLoaded { request_id, result });
@@ -1757,14 +1770,28 @@ impl Controller {
                             apply_update_candidate(&mut state, updated_cache);
                             message
                         }
-                        SelfUpdateOutcome::UpToDate { message } => {
-                            state.update_available = None;
-                            message
+                        SelfUpdateOutcome::UpToDate { current, message } => {
+                            let upgraded_elsewhere = current
+                                .as_deref()
+                                .is_some_and(|ver| is_version_newer(ver, super::VERSION));
+                            if let Some(ver) = current.filter(|_| upgraded_elsewhere) {
+                                state.installed_update_version = Some(ver);
+                            }
+                            apply_update_candidate(&mut state, updated_cache);
+                            if upgraded_elsewhere {
+                                format!("{message} Reopen the menu to use the new version.")
+                            } else {
+                                message
+                            }
                         }
                         SelfUpdateOutcome::ManualCommand { command, message } => {
-                            let _ = copy_text(&command);
+                            let copied = copy_text(&command);
                             apply_update_candidate(&mut state, updated_cache);
-                            format!("{message} (command copied)")
+                            if copied {
+                                format!("{message} (command copied)")
+                            } else {
+                                message
+                            }
                         }
                         SelfUpdateOutcome::Failed(err) => {
                             apply_update_candidate(&mut state, updated_cache);
@@ -1798,7 +1825,7 @@ impl Controller {
                             let content_changed = state
                                 .crons
                                 .as_ref()
-                                .is_none_or(|prev| !prev.same_content(&loaded.snapshot));
+                                .is_none_or(|prev| !prev.same_visible_content(&loaded.snapshot));
                             state.crons = Some(loaded.snapshot);
                             if content_changed {
                                 changed = true;
@@ -1872,6 +1899,7 @@ impl Controller {
                 if !self.popover_shown() {
                     return;
                 }
+                let mut opened_log = false;
                 let mut state = self.ivars().state.borrow_mut();
                 if state.cron_log_request_id != request_id || state.active_tab != ActiveTab::Crons {
                     return;
@@ -1880,6 +1908,7 @@ impl Controller {
                     Ok(view) => {
                         state.notice = None;
                         state.cron_log = Some(view);
+                        opened_log = true;
                     }
                     Err(error) => {
                         state.saved_scroll_origin = None;
@@ -1887,6 +1916,9 @@ impl Controller {
                     }
                 }
                 drop(state);
+                if opened_log && let Some(ui) = self.ivars().ui.borrow().as_ref() {
+                    *ui.scroll.borrow_mut() = None;
+                }
                 self.render();
             }
             MainMessage::Resolved(result, then, checked) => {
@@ -2278,7 +2310,7 @@ impl Controller {
                     (changed, had_drilldown, should_refresh)
                 };
                 if changed || had_drilldown {
-                    if changed && let Some(ui) = self.ivars().ui.borrow().as_ref() {
+                    if let Some(ui) = self.ivars().ui.borrow().as_ref() {
                         *ui.scroll.borrow_mut() = None;
                     }
                     self.render();
@@ -2420,6 +2452,9 @@ impl Controller {
                     let mut state = self.ivars().state.borrow_mut();
                     state.close_cron_log(true);
                     state.notice = None;
+                }
+                if let Some(ui) = self.ivars().ui.borrow().as_ref() {
+                    *ui.scroll.borrow_mut() = None;
                 }
                 self.render();
             }
@@ -2710,6 +2745,10 @@ impl Controller {
                     .then(|| state.saved_scroll_origin.take())
                     .flatten()
             });
+        let scroll_log_to_bottom = state
+            .cron_log
+            .as_mut()
+            .is_some_and(|log| std::mem::take(&mut log.scroll_to_bottom));
         let mut builder = ViewBuilder {
             mtm,
             target: self,
@@ -2718,7 +2757,7 @@ impl Controller {
             summary: None,
             refresh_button: None,
             scroll: None,
-            scroll_to_bottom: false,
+            scroll_to_bottom: scroll_log_to_bottom,
             live_tunnels: HashMap::new(),
             scroller_style: NSScroller::preferredScrollerStyle(mtm),
             row_width: LINE_WIDTH,
@@ -3009,16 +3048,17 @@ impl ViewBuilder<'_> {
                 tab_box.setFillColor(&NSColor::clearColor());
                 tab_box.setBorderWidth(0.0);
             }
+            let border_inset = if selected { 1.0 } else { 0.0 };
             tab_box.setContentViewMargins(NSSize::new(7.0, 3.0));
             tab_box.setContentView(Some(&button));
             tab_box.setTranslatesAutoresizingMaskIntoConstraints(false);
             tab_box
                 .widthAnchor()
-                .constraintEqualToConstant((btn_size.width + 14.0).ceil())
+                .constraintEqualToConstant((btn_size.width + 14.0 + border_inset).ceil())
                 .setActive(true);
             tab_box
                 .heightAnchor()
-                .constraintEqualToConstant((btn_size.height + 6.0).ceil())
+                .constraintEqualToConstant((btn_size.height + 6.0 + border_inset).ceil())
                 .setActive(true);
             holds(&tab_box);
             items.push(as_view(&tab_box));
@@ -3372,10 +3412,9 @@ impl ViewBuilder<'_> {
             .setActive(true);
         scroll
             .widthAnchor()
-            .constraintEqualToConstant(LINE_WIDTH - 24.0)
+            .constraintEqualToConstant(LINE_WIDTH - 26.0)
             .setActive(true);
         self.scroll = Some(scroll.clone());
-        self.scroll_to_bottom = true;
 
         let box_stack = vertical(mtm, 0.0);
         box_stack.addArrangedSubview(&scroll);

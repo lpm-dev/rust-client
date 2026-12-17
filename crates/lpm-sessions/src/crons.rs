@@ -16,6 +16,8 @@ const MAX_LOG_READ_BYTES: u64 = 64 * 1024;
 const MAX_CLI_PIPE_BYTES: u64 = 64 * 1024;
 const CRON_TOGGLE_TIMEOUT: Duration = Duration::from_secs(30);
 const PIPE_DRAIN_AFTER_KILL_TIMEOUT: Duration = Duration::from_millis(200);
+const PIPE_DRAIN_AFTER_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "macos")]
 const PID_START_MTIME_TOLERANCE_SECS: u64 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,11 +56,48 @@ impl CronTabSnapshot {
         self.jobs.iter().filter(|job| job.enabled).count()
     }
 
-    /// Compares visible job state while ignoring `observed_at_utc`, so routine
-    /// heartbeat ticks do not trigger needless UI view-tree rebuilds.
-    pub fn same_content(&self, other: &Self) -> bool {
-        self.jobs == other.jobs && self.dispatcher_stalled == other.dispatcher_stalled
+    /// Compares visible job state AND each job's rendered relative-time label,
+    /// so routine heartbeat ticks do not rebuild the UI while countdowns and
+    /// failure ages stay unchanged, yet refreshes still update when a visible
+    /// relative timestamp rolls over.
+    pub fn same_visible_content(&self, other: &Self) -> bool {
+        if self.dispatcher_stalled != other.dispatcher_stalled
+            || self.jobs.len() != other.jobs.len()
+        {
+            return false;
+        }
+        self.jobs.iter().zip(&other.jobs).all(|(a, b)| {
+            a == b
+                && job_relative_status_text(a, self.observed_at_utc)
+                    == job_relative_status_text(b, other.observed_at_utc)
+        })
     }
+}
+
+fn job_relative_status_text(job: &CronJobItem, observed_at_utc: i64) -> Option<String> {
+    if job.is_running || !job.enabled || job.state == JobHealthState::Paused {
+        return None;
+    }
+    if job.state == JobHealthState::Failing
+        && let Some(run) = job.last_run.as_ref().filter(|run| {
+            matches!(
+                run.status,
+                RunStatus::Failed
+                    | RunStatus::TimedOut
+                    | RunStatus::SpawnFailed
+                    | RunStatus::SecretsLocked
+                    | RunStatus::EnvUnresolvable
+            )
+        })
+    {
+        return Some(format_failed_relative(run.ended_at_utc, observed_at_utc));
+    }
+    if job.state == JobHealthState::Active {
+        return job
+            .next_fire_utc
+            .map(|next| format_future_relative(next, observed_at_utc));
+    }
+    None
 }
 
 pub fn now_utc_secs() -> i64 {
@@ -440,16 +479,18 @@ pub fn is_safe_single_component(value: &str) -> bool {
         && !value.bytes().any(|b| b == 0 || b.is_ascii_control())
 }
 
-fn stable_launcher_path(root: &LpmRoot) -> std::ffi::OsString {
-    let mut dirs: Vec<PathBuf> = vec![
-        root.root().join("bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ];
+pub(crate) fn package_manager_launcher_path(root: Option<&LpmRoot>) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(root) = root {
+        dirs.push(root.root().join("bin"));
+    }
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         dirs.push(home.join(".local/bin"));
         dirs.push(home.join(".cargo/bin"));
         dirs.push(home.join(".volta/bin"));
+        dirs.push(home.join(".bun/bin"));
         dirs.push(home.join("Library/pnpm"));
     }
     dirs.extend([
@@ -481,7 +522,7 @@ pub fn toggle_cron_enabled(root: &LpmRoot, job_id: &str, enable: bool) -> Result
         .arg("--")
         .arg(job_id)
         .current_dir("/")
-        .env("PATH", stable_launcher_path(root))
+        .env("PATH", package_manager_launcher_path(Some(root)))
         .env("LPM_HOME", root.root())
         .env_remove("LPM_SESSIONS_READY_FD")
         .stdin(Stdio::null())
@@ -560,17 +601,31 @@ pub(crate) fn run_with_timeout_and_capped_output(
             }
         }
     };
-    let remaining = deadline
+    let post_exit_budget = deadline
         .saturating_duration_since(Instant::now())
-        .max(PIPE_DRAIN_AFTER_KILL_TIMEOUT);
-    let stdout_bytes = stdout_rx.recv_timeout(remaining).unwrap_or_default();
-    let remaining = deadline
-        .saturating_duration_since(Instant::now())
-        .max(PIPE_DRAIN_AFTER_KILL_TIMEOUT);
-    let stderr_bytes = stderr_rx.recv_timeout(remaining).unwrap_or_default();
+        .clamp(PIPE_DRAIN_AFTER_KILL_TIMEOUT, PIPE_DRAIN_AFTER_EXIT_TIMEOUT);
+    let stdout_bytes = match stdout_rx.recv_timeout(post_exit_budget) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            kill_process_group_or_child(&mut child, child_pid);
+            stdout_rx
+                .recv_timeout(PIPE_DRAIN_AFTER_KILL_TIMEOUT)
+                .unwrap_or_default()
+        }
+    };
+    let stderr_bytes = match stderr_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL_TIMEOUT) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            kill_process_group_or_child(&mut child, child_pid);
+            stderr_rx
+                .recv_timeout(PIPE_DRAIN_AFTER_KILL_TIMEOUT)
+                .unwrap_or_default()
+        }
+    };
     Ok((status, stdout_bytes, stderr_bytes))
 }
 
+#[cfg_attr(not(unix), expect(unused_variables))]
 fn kill_process_group_or_child(child: &mut std::process::Child, child_pid: u32) {
     #[cfg(unix)]
     if let Ok(pgid) = libc::pid_t::try_from(child_pid)
@@ -778,6 +833,7 @@ mod tests {
         assert!(read_cron_log_content(&root, "job123", "../run1.log").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn read_cron_log_content_rejects_symlinked_intermediate_directories_and_leaf_symlinks() {
         let dir = tempfile::tempdir().unwrap();
@@ -789,24 +845,21 @@ mod tests {
         std::fs::create_dir_all(home.join("cron")).unwrap();
         let root = LpmRoot::from_dir(home.clone());
 
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&outside, home.join("cron").join("logs")).unwrap();
-            assert!(
-                read_cron_log_content(&root, "job123", "secret.log").is_err(),
-                "symlinked cron/logs directory must not escape containment"
-            );
+        std::os::unix::fs::symlink(&outside, home.join("cron").join("logs")).unwrap();
+        assert!(
+            read_cron_log_content(&root, "job123", "secret.log").is_err(),
+            "symlinked cron/logs directory must not escape containment"
+        );
 
-            std::fs::remove_file(home.join("cron").join("logs")).unwrap();
-            let job_dir = home.join("cron").join("logs").join("job123");
-            std::fs::create_dir_all(&job_dir).unwrap();
-            std::os::unix::fs::symlink(
-                outside.join("job123").join("secret.log"),
-                job_dir.join("link.log"),
-            )
-            .unwrap();
-            assert!(read_cron_log_content(&root, "job123", "link.log").is_err());
-        }
+        std::fs::remove_file(home.join("cron").join("logs")).unwrap();
+        let job_dir = home.join("cron").join("logs").join("job123");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("job123").join("secret.log"),
+            job_dir.join("link.log"),
+        )
+        .unwrap();
+        assert!(read_cron_log_content(&root, "job123", "link.log").is_err());
     }
 
     #[test]
@@ -861,18 +914,36 @@ mod tests {
     }
 
     #[test]
-    fn cron_tab_snapshot_same_content_ignores_observed_at_timestamp() {
+    fn cron_tab_snapshot_same_visible_content_tracks_relative_time_bucket_changes() {
+        let job = CronJobItem {
+            id: "j1".to_string(),
+            name: "sync".to_string(),
+            project_label: "Storefront".to_string(),
+            project_dir: None,
+            schedule_description: "Every hour".to_string(),
+            enabled: true,
+            state: JobHealthState::Active,
+            is_running: false,
+            next_fire_utc: Some(2000),
+            last_run: None,
+        };
         let a = CronTabSnapshot {
-            jobs: Vec::new(),
+            jobs: vec![job.clone()],
             dispatcher_stalled: false,
-            observed_at_utc: 100,
+            observed_at_utc: 1000, // Next in 17 min
         };
         let b = CronTabSnapshot {
-            jobs: Vec::new(),
+            jobs: vec![job.clone()],
             dispatcher_stalled: false,
-            observed_at_utc: 200,
+            observed_at_utc: 1005, // Still Next in 17 min
         };
-        assert!(a.same_content(&b));
+        let c = CronTabSnapshot {
+            jobs: vec![job],
+            dispatcher_stalled: false,
+            observed_at_utc: 1120, // Now Next in 15 min
+        };
+        assert!(a.same_visible_content(&b));
+        assert!(!a.same_visible_content(&c));
     }
 
     #[cfg(unix)]

@@ -25,16 +25,18 @@ const MAX_WATCHED_RUN_FILES: usize = 64;
 
 /// Watches `$LPM_HOME/cron` (plus its `runs/`, `runs/*.jsonl`, and `locks/`
 /// entries) on a background kqueue thread and calls `changed` after each burst
-/// of cron changes. Also calls `home_changed` when `$LPM_HOME` itself changes
-/// (e.g. when `update-check.json` is written).
+/// of cron changes. Also watches `update_dir` (when it differs from `$LPM_HOME`)
+/// and calls `home_changed` when either directory changes (e.g. when
+/// `update-check.json` is written).
 pub(super) fn watch_cron(
     cron_dir: PathBuf,
+    update_dir: Option<PathBuf>,
     changed: impl Fn() + Send + 'static,
     home_changed: impl Fn() + Send + 'static,
 ) -> bool {
     std::thread::Builder::new()
         .name("lpm-sessions-cron-watch".to_string())
-        .spawn(move || run_cron(&cron_dir, &changed, &home_changed))
+        .spawn(move || run_cron(&cron_dir, update_dir.as_deref(), &changed, &home_changed))
         .is_ok()
 }
 
@@ -70,10 +72,16 @@ fn open_file_for_events(path: &Path) -> Option<Fd> {
     (descriptor >= 0).then_some(Fd(descriptor))
 }
 
-fn run_cron(cron_dir: &Path, changed: &dyn Fn(), home_changed: &dyn Fn()) {
+fn run_cron(
+    cron_dir: &Path,
+    update_dir: Option<&Path>,
+    changed: &dyn Fn(),
+    home_changed: &dyn Fn(),
+) {
     let Some(home) = cron_dir.parent() else {
         return;
     };
+    let extra_update_dir = update_dir.filter(|dir| *dir != home);
     let runs_dir = cron_dir.join("runs");
     let locks_dir = cron_dir.join("locks");
     // SAFETY: kqueue takes no arguments.
@@ -98,6 +106,7 @@ fn run_cron(cron_dir: &Path, changed: &dyn Fn(), home_changed: &dyn Fn()) {
             std::thread::sleep(RETRY);
             continue;
         };
+        let update_watch = extra_update_dir.and_then(open_for_events);
         let cron_watch = open_for_events(cron_dir);
         let runs_watch = open_for_events(&runs_dir);
         let locks_watch = open_for_events(&locks_dir);
@@ -107,6 +116,7 @@ fn run_cron(cron_dir: &Path, changed: &dyn Fn(), home_changed: &dyn Fn()) {
             Vec::new()
         };
         let armed = arm(&queue, &home_watch)
+            && update_watch.as_ref().is_none_or(|fd| arm(&queue, fd))
             && cron_watch.as_ref().is_none_or(|fd| arm(&queue, fd))
             && runs_watch.as_ref().is_none_or(|fd| arm(&queue, fd))
             && locks_watch.as_ref().is_none_or(|fd| arm(&queue, fd))
@@ -152,6 +162,11 @@ fn run_cron(cron_dir: &Path, changed: &dyn Fn(), home_changed: &dyn Fn()) {
                 if ident == home_watch.0 as libc::uintptr_t {
                     home_dirty = true;
                     home_or_cron_changed = true;
+                } else if update_watch
+                    .as_ref()
+                    .is_some_and(|fd| ident == fd.0 as libc::uintptr_t)
+                {
+                    home_dirty = true;
                 } else if cron_watch
                     .as_ref()
                     .is_some_and(|fd| ident == fd.0 as libc::uintptr_t)
@@ -599,6 +614,7 @@ mod tests {
         let (home_tx, home_rx) = std::sync::mpsc::channel();
         assert!(watch_cron(
             cron_dir,
+            None,
             move || {
                 let _ = cron_tx.send(());
             },

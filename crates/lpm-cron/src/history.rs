@@ -123,6 +123,8 @@ pub fn read_recent_runs(
     job_id: &str,
     limit: usize,
 ) -> Result<Vec<RunRecord>, CronError> {
+    use std::io::{Read, Seek, SeekFrom};
+
     const MAX_RUN_HISTORY_BYTES: u64 = 2 * 1024 * 1024;
     if job_id.is_empty()
         || job_id == "."
@@ -134,13 +136,42 @@ pub fn read_recent_runs(
         return Ok(Vec::new());
     }
     let path = runs_dir.join(format!("{job_id}.jsonl"));
-    let bytes = match lpm_common::read_file_capped_unlinked(&path, MAX_RUN_HISTORY_BYTES) {
-        Ok((bytes, _)) => bytes,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(Vec::new()),
-        Err(lpm_common::BoundedReadError::Io { source, .. }) => return Err(CronError::Io(source)),
-        Err(error) => return Err(CronError::RegistryCorrupt(error.to_string())),
+    let mut file = match lpm_common::open_nofollow(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(CronError::Io(error)),
     };
-    let content = String::from_utf8_lossy(&bytes);
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(CronError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "run history path is not a regular file",
+        )));
+    }
+    let total_len = meta.len();
+    let tailed = total_len > MAX_RUN_HISTORY_BYTES;
+    if tailed {
+        let _ = file.seek(SeekFrom::Start(total_len - MAX_RUN_HISTORY_BYTES));
+    }
+    let mut bytes = Vec::with_capacity(total_len.min(MAX_RUN_HISTORY_BYTES) as usize);
+    (&mut file)
+        .take(MAX_RUN_HISTORY_BYTES)
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() && tailed {
+        let _ = file.seek(SeekFrom::Start(0));
+        (&mut file)
+            .take(MAX_RUN_HISTORY_BYTES)
+            .read_to_end(&mut bytes)?;
+    }
+    let slice = if tailed {
+        match bytes.iter().position(|&b| b == b'\n') {
+            Some(nl) if nl + 1 < bytes.len() => &bytes[nl + 1..],
+            _ => &bytes[..],
+        }
+    } else {
+        &bytes[..]
+    };
+    let content = String::from_utf8_lossy(slice);
     let mut records = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -326,5 +357,25 @@ mod tests {
         assert_eq!(encoded, "\"replaced\"");
         let decoded: RunStatus = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, RunStatus::Replaced);
+    }
+
+    #[test]
+    fn oversized_history_file_tails_recent_records_and_preserves_slot_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let big_msg = "x".repeat(32 * 1024);
+        let mut content = String::new();
+        for i in 0..80i64 {
+            let mut rec = sample_record("big", 10_000 + i, RunTrigger::Schedule);
+            rec.message = Some(big_msg.clone());
+            content.push_str(&serde_json::to_string(&rec).unwrap());
+            content.push('\n');
+        }
+        assert!(content.len() > 2 * 1024 * 1024);
+        std::fs::write(dir.path().join("big.jsonl"), content).unwrap();
+
+        assert!(has_scheduled_slot_run(dir.path(), "big", 10_079).unwrap());
+        let last = read_recent_runs(dir.path(), "big", 1).unwrap();
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].slot_utc, 10_079);
     }
 }

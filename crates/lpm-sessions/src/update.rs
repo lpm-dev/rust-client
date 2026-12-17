@@ -11,9 +11,8 @@ use std::time::Duration;
 
 const UPDATE_CACHE_SIZE_CAP_BYTES: u64 = 64 * 1024;
 const SELF_UPDATE_TIMEOUT: Duration = Duration::from_secs(180);
-const SAFE_SYSTEM_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
-static CACHED_UPDATE_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+static CACHED_UPDATE_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateAvailable {
@@ -28,6 +27,7 @@ pub enum SelfUpdateOutcome {
         message: String,
     },
     UpToDate {
+        current: Option<String>,
         message: String,
     },
     ManualCommand {
@@ -152,7 +152,7 @@ pub fn run_self_update() -> SelfUpdateOutcome {
         .arg("self-update")
         .arg("--json")
         .current_dir("/")
-        .env("PATH", SAFE_SYSTEM_PATH)
+        .env("PATH", crate::crons::package_manager_launcher_path(None))
         .env_remove("LPM_SESSIONS_READY_FD")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -217,7 +217,18 @@ pub fn parse_self_update_output(
         }
 
         if json.get("up_to_date").and_then(|v| v.as_bool()) == Some(true) {
+            let current = json
+                .get("current")
+                .and_then(|v| v.as_str())
+                .map(|s| {
+                    lpm_common::sanitize_server_text(
+                        s.trim().strip_prefix('v').unwrap_or(s.trim()),
+                        48,
+                    )
+                })
+                .filter(|s| !s.is_empty());
             return SelfUpdateOutcome::UpToDate {
+                current,
                 message: "LPM is already up to date.".to_string(),
             };
         }
@@ -241,15 +252,16 @@ pub fn parse_self_update_output(
         }
 
         if json.get("applied").and_then(|v| v.as_bool()) == Some(false) {
-            if let Some(cmd) = json
+            if let Some(raw_cmd) = json
                 .get("update_command")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
             {
-                let clean_cmd = lpm_common::sanitize_server_text(cmd.trim(), 180);
-                let message = format!("Update in your terminal: {clean_cmd}");
+                let display_cmd = lpm_common::sanitize_server_text(raw_cmd, 180);
+                let message = format!("Update in your terminal: {display_cmd}");
                 return SelfUpdateOutcome::ManualCommand {
-                    command: clean_cmd,
+                    command: raw_cmd.to_string(),
                     message,
                 };
             }
@@ -264,10 +276,10 @@ pub fn parse_self_update_output(
     }
 
     if status_success {
-        SelfUpdateOutcome::Updated {
-            latest: None,
-            message: "Updated LPM. Reopen the menu to use the new version.".to_string(),
-        }
+        SelfUpdateOutcome::Failed(
+            "Could not read `lpm self-update` result. Run `lpm self-update` in your terminal."
+                .to_string(),
+        )
     } else {
         let detail = if !stderr.trim().is_empty() {
             lpm_common::sanitize_server_text(stderr.trim(), 220)
@@ -279,14 +291,15 @@ pub fn parse_self_update_output(
 }
 
 pub fn default_update_cache_path() -> Option<&'static Path> {
-    CACHED_UPDATE_PATH
-        .get_or_init(|| {
-            let home = operating_system_home_dir()?;
-            std::fs::canonicalize(home)
-                .ok()
-                .map(|home| home.join(".lpm").join("update-check.json"))
-        })
-        .as_deref()
+    if let Some(cached) = CACHED_UPDATE_PATH.get() {
+        return Some(cached.as_path());
+    }
+    let home = operating_system_home_dir()?;
+    let resolved = std::fs::canonicalize(home)
+        .ok()
+        .map(|home| home.join(".lpm").join("update-check.json"))?;
+    let _ = CACHED_UPDATE_PATH.set(resolved);
+    CACHED_UPDATE_PATH.get().map(PathBuf::as_path)
 }
 
 #[cfg(unix)]
@@ -431,18 +444,38 @@ mod tests {
         assert_eq!(
             parse_self_update_output(true, up_to_date, ""),
             SelfUpdateOutcome::UpToDate {
+                current: Some("0.91.0".to_string()),
                 message: "LPM is already up to date.".to_string(),
             }
         );
 
-        let brew_plan = r#"{"success":true,"current":"0.90.0","latest":"0.91.0","up_to_date":false,"applied":false,"install_method":"homebrew","update_command":"brew upgrade lpm"}"#;
-        assert_eq!(
-            parse_self_update_output(true, brew_plan, ""),
-            SelfUpdateOutcome::ManualCommand {
-                command: "brew upgrade lpm".to_string(),
-                message: "Update in your terminal: brew upgrade lpm".to_string(),
+        let long_cargo = "/Users/example/My  Apps/.cargo/bin/cargo install --git https://github.com/lpm-dev/rust-client --rev 0123456789abcdef0123456789abcdef01234567 --root /Users/example/My  Apps/.cargo lpm-cli --force --locked";
+        let cargo_plan = serde_json::json!({
+            "success": true,
+            "current": "0.90.0",
+            "latest": "0.91.0",
+            "up_to_date": false,
+            "applied": false,
+            "install_method": "cargo",
+            "update_command": long_cargo,
+        })
+        .to_string();
+        match parse_self_update_output(true, &cargo_plan, "") {
+            SelfUpdateOutcome::ManualCommand { command, message } => {
+                assert_eq!(
+                    command, long_cargo,
+                    "clipboard command must never be truncated or have spaces collapsed"
+                );
+                assert!(message.starts_with("Update in your terminal: "));
             }
-        );
+            other => panic!("expected ManualCommand, got {other:?}"),
+        }
+
+        // Empty/unparseable stdout on exit 0 must not falsely report an installed update.
+        assert!(matches!(
+            parse_self_update_output(true, "", ""),
+            SelfUpdateOutcome::Failed(_)
+        ));
 
         let object_err =
             r#"{"success":false,"error":{"code":"RATE_LIMITED","message":"Try again later"}}"#;

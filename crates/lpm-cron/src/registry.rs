@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
+const MAX_REGISTRY_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Current `jobs.json` schema version.
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
 
@@ -274,7 +276,6 @@ impl CronStore {
 
     /// Load the registry (returns empty default if `jobs.json` does not exist yet).
     pub fn load_registry(&self) -> Result<CronRegistry, CronError> {
-        const MAX_REGISTRY_BYTES: u64 = 8 * 1024 * 1024;
         let path = self.jobs_path();
         let bytes = match lpm_common::read_file_capped_unlinked(&path, MAX_REGISTRY_BYTES) {
             Ok((bytes, _)) => bytes,
@@ -320,12 +321,18 @@ impl CronStore {
             .or_else(|| self.read_raw_index().map(|idx| idx.last_tick_utc))
             .unwrap_or(now_utc);
 
+        let payload = serde_json::to_vec_pretty(&registry)
+            .map_err(|error| CronError::RegistryCorrupt(error.to_string()))?;
+        if payload.len() as u64 > MAX_REGISTRY_BYTES {
+            return Err(CronError::RegistryCorrupt(format!(
+                "cron registry exceeds maximum size of {MAX_REGISTRY_BYTES} bytes"
+            )));
+        }
+
         // Invalidate the fast-path index before writing jobs.json so a crash
         // between the two writes forces the next tick through `plan_tick`.
         let _ = std::fs::remove_file(self.index_path());
 
-        let payload = serde_json::to_vec_pretty(&registry)
-            .map_err(|error| CronError::RegistryCorrupt(error.to_string()))?;
         write_file_atomic_with_options(
             &self.jobs_path(),
             payload,
