@@ -883,6 +883,7 @@ fn start_restart_service(
     crate::shell::strip_inherited_env_hooks(&mut command);
     crate::shell::strip_command_env_keys(&mut command, env.stripped_vault_keys());
     command.envs(env.vars());
+    command.env(crate::passive_session::LPM_NO_SESSION_ENV, "1");
 
     let mut new_child = match super::spawn_service_command_with(
         &mut command,

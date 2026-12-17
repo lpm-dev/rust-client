@@ -251,6 +251,7 @@ fn session_json(session: &SessionView) -> Value {
             "path": session.project_dir.display().to_string(),
         },
         "service": session.service,
+        "script": session.script,
         "state": session.state.as_str(),
         "readiness": session.readiness.map(|readiness| match readiness {
             lpm_runner::dev_session::ReadinessEvidence::Listener => "listener",
@@ -328,16 +329,16 @@ fn print_snapshot(snapshot: &Snapshot) {
             println!(
                 "{}",
                 install_ui::terminal_line!(
-                    "  No {} sessions are running. Start one in a project and it appears here.",
-                    install_ui::cyan("lpm dev")
+                    "  No sessions are running. Start a server with {} or a script such as {} and it appears here.",
+                    install_ui::cyan("lpm dev"),
+                    install_ui::cyan("lpm start")
                 )
             );
         } else {
             println!(
                 "{}",
                 install_ui::terminal_line!(
-                    "  No {} session could be listed. The note below says why.",
-                    install_ui::cyan("lpm dev")
+                    "  No session could be listed. The note below says why."
                 )
             );
         }
@@ -354,9 +355,10 @@ fn print_snapshot(snapshot: &Snapshot) {
 
 fn print_session(session: &SessionView, shows_cache: bool) {
     let id = session.short_id().unwrap_or("no id");
-    let title = match &session.service {
-        Some(service) => format!("{} · {service}", session.title()),
-        None => session.title(),
+    let title = match (&session.service, &session.script) {
+        (Some(service), Some(script)) => format!("{} · {service} · {script}", session.title()),
+        (Some(label), None) | (None, Some(label)) => format!("{} · {label}", session.title()),
+        (None, None) => session.title(),
     };
     println!(
         "{}",
@@ -465,6 +467,7 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: Some("web".to_string()),
+            script: None,
             state: SessionState::Ready,
             readiness: Some(ReadinessEvidence::ReadinessCheck),
             started_at_ms: Some(1_000),

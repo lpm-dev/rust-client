@@ -267,6 +267,7 @@ pub(super) fn run(
     options: ChildIoOptions<'_>,
     #[cfg(test)] test_fds: Option<TestOuterFds>,
     #[cfg(not(test))] _test_fds: Option<()>,
+    on_spawn: Option<&mut dyn FnMut(u32)>,
 ) -> Result<ExitStatus, LpmError> {
     if stop.is_stopped() {
         return stop.pre_spawn_stopped_result();
@@ -294,7 +295,7 @@ pub(super) fn run(
     // reads (`ENXIO`), blocks `$(tty)` / `>&0`, and prevents background `&`
     // jobs from stealing shell input.
     if !stdout_tty && !stderr_tty && !allow_raw_stdin {
-        return run_pipe_mode(command, patterns, stop, options, outer, stdin_tty);
+        return run_pipe_mode(command, patterns, stop, options, outer, stdin_tty, on_spawn);
     }
 
     // Attempt exclusive claim over the outer controlling terminal whenever any
@@ -310,7 +311,7 @@ pub(super) fn run(
         outer.stdin
     };
     let Some(outer_guard) = OuterTerminalGuard::try_claim(primary_tty_fd) else {
-        return run_pipe_mode(command, patterns, stop, options, outer, stdin_tty);
+        return run_pipe_mode(command, patterns, stop, options, outer, stdin_tty, on_spawn);
     };
 
     run_pty_mode(
@@ -323,6 +324,7 @@ pub(super) fn run(
         stdout_tty,
         stderr_tty,
         outer_guard,
+        on_spawn,
     )
 }
 
@@ -340,6 +342,7 @@ pub(crate) fn run_with_test_fds(
         StopControl::Signals(signals),
         options,
         Some(fds),
+        None,
     )
 }
 
@@ -357,6 +360,7 @@ pub(crate) fn run_cancellable_with_test_fds(
         StopControl::Flag(stop_requested),
         options,
         Some(fds),
+        None,
     )
 }
 
@@ -1038,6 +1042,7 @@ fn run_pipe_mode(
     options: ChildIoOptions<'_>,
     outer: OuterFds,
     stdin_tty: bool,
+    on_spawn: Option<&mut dyn FnMut(u32)>,
 ) -> Result<ExitStatus, LpmError> {
     let detach_ctty = outer.is_real_stdio && has_controlling_tty();
     // Only install process-wide `PtyJobSignals` in `setsid` pipe mode when we
@@ -1123,6 +1128,9 @@ fn run_pipe_mode(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut child = spawn_result?;
+    if let Some(notify) = on_spawn {
+        notify(child.id());
+    }
 
     let mut scratch = ReadScratch::new();
     let mut streams = Vec::with_capacity(2);
@@ -1519,6 +1527,7 @@ fn run_pty_mode(
     stdout_tty: bool,
     stderr_tty: bool,
     mut outer_guard: OuterTerminalGuard,
+    on_spawn: Option<&mut dyn FnMut(u32)>,
 ) -> Result<ExitStatus, LpmError> {
     crate::env_access::check_spawn_allowed()?;
 
@@ -1656,6 +1665,12 @@ fn run_pty_mode(
         &extra_close,
         &inherited_extra_fds,
     )?;
+    if let Some(notify) = on_spawn
+        && let Ok(pid) = u32::try_from(shim.child_pid())
+        && pid > 0
+    {
+        notify(pid);
+    }
 
     // Drop `spec` immediately after `EVT_STARTED` to zeroize and release the
     // duplicate plaintext environment buffer instead of holding it for the

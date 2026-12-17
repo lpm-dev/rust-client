@@ -133,6 +133,7 @@ mod tests {
             show_folder: true,
             distinct_folder: None,
             service: None,
+            script: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,

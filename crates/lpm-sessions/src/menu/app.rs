@@ -653,13 +653,13 @@ fn take_reveal(
 fn empty_list_text(complete: bool) -> (&'static str, Option<&'static str>) {
     if complete {
         (
-            "No lpm dev sessions are running.",
+            "No sessions are running.",
             Some(
-                "Run lpm dev in a project and it appears here. Closing this menu leaves every dev server running.",
+                "Run lpm dev or a server script such as lpm start in a project and it appears here. Closing this menu leaves every server running.",
             ),
         )
     } else {
-        ("No lpm dev session could be listed.", None)
+        ("No session could be listed.", None)
     }
 }
 
@@ -1308,6 +1308,10 @@ impl ViewBuilder<'_> {
             title.push_str(" · ");
             title.push_str(service);
         }
+        if let Some(script) = &session.script {
+            title.push_str(" · ");
+            title.push_str(script);
+        }
         let key = session_key(session);
         let expanded = state.expanded.contains(&key);
         let row = vertical(mtm, 4.0);
@@ -1329,6 +1333,10 @@ impl ViewBuilder<'_> {
         {
             heading.push_str(" · ");
             heading.push_str(service);
+        }
+        if let Some(script) = &session.script {
+            heading.push_str(" · ");
+            heading.push_str(script);
         }
         // Texts give way to the badges and buttons, the branch first and
         // the name last, since the folder may be all that tells two rows
@@ -1653,6 +1661,9 @@ fn detail_lines(session: &SessionView, observed_at_ms: u64) -> Vec<String> {
     if let Some(service) = &session.service {
         lines.push(format!("Service: {service}"));
     }
+    if let Some(script) = &session.script {
+        lines.push(format!("Script: {script}"));
+    }
     if let Some(environment) = &session.environment {
         lines.push(format!("Environment: {environment}"));
     }
@@ -1753,10 +1764,11 @@ fn summary_text(state: &ViewState) -> String {
 /// and service, so a copied record's row never expands with the original.
 fn session_key(session: &SessionView) -> String {
     format!(
-        "{}\0{}\0{}",
+        "{}\0{}\0{}\0{}",
         session.id.as_ref().map_or("", |id| id.as_str()),
         session.project_dir.display(),
-        session.service.as_deref().unwrap_or_default()
+        session.service.as_deref().unwrap_or_default(),
+        session.script.as_deref().unwrap_or_default(),
     )
 }
 
@@ -2134,6 +2146,7 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: None,
+            script: None,
             state,
             readiness: None,
             started_at_ms: None,
@@ -2198,6 +2211,7 @@ mod tests {
             show_folder: true,
             distinct_folder: None,
             service: None,
+            script: None,
             state: crate::model::SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -2374,7 +2388,7 @@ mod tests {
     #[test]
     fn an_empty_list_from_a_partial_scan_never_says_nothing_runs() {
         let (complete, hint) = empty_list_text(true);
-        assert_eq!(complete, "No lpm dev sessions are running.");
+        assert_eq!(complete, "No sessions are running.");
         assert!(hint.is_some());
 
         let (partial, hint) = empty_list_text(false);
@@ -2559,5 +2573,20 @@ mod tests {
             assert_eq!(split_action_tag(action_tag(epoch, index)), (epoch, index));
         }
         assert_ne!(action_tag(1, 3), action_tag(2, 3));
+    }
+
+    #[test]
+    fn detail_lines_and_session_key_surface_and_separate_script_labels() {
+        let mut start = plain_row(crate::model::SessionState::Ready);
+        start.script = Some("start".to_string());
+        let mut preview = start.clone();
+        preview.script = Some("preview".to_string());
+
+        let lines = detail_lines(&start, 0);
+        assert!(
+            lines.iter().any(|line| line == "Script: start"),
+            "missing script detail line: {lines:?}"
+        );
+        assert_ne!(session_key(&start), session_key(&preview));
     }
 }

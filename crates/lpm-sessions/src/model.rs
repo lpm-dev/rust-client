@@ -132,6 +132,7 @@ pub struct SessionView {
     /// session's folder of the same name, when the name alone doesn't.
     pub distinct_folder: Option<String>,
     pub service: Option<String>,
+    pub script: Option<String>,
     pub state: SessionState,
     pub readiness: Option<ReadinessEvidence>,
     pub started_at_ms: Option<u64>,
@@ -633,6 +634,10 @@ fn session_view(
             .as_deref()
             .map(sanitize_label)
             .filter(|service| !service.is_empty()),
+        script: launch
+            .and_then(|launch| launch.script.as_deref())
+            .map(sanitize_label)
+            .filter(|script| !script.is_empty()),
         state,
         readiness: launch.map(|launch| launch.readiness),
         started_at_ms: launch.and_then(|launch| launch.started_at_ms),
@@ -765,11 +770,14 @@ fn provider_name(provider: &str) -> String {
 /// Shows the folder for sessions whose titles would otherwise match, and
 /// for any whose branch is unknown.
 fn mark_ambiguous_titles(sessions: &mut [SessionView]) {
-    fn title_key(session: &SessionView) -> (&str, Option<&BranchLabel>, Option<&str>) {
+    fn title_key(
+        session: &SessionView,
+    ) -> (&str, Option<&BranchLabel>, Option<&str>, Option<&str>) {
         (
             session.project.name.as_str(),
             session.project.branch.as_ref(),
             session.service.as_deref(),
+            session.script.as_deref(),
         )
     }
     let shown: Vec<bool> = {
@@ -788,8 +796,14 @@ fn mark_ambiguous_titles(sessions: &mut [SessionView]) {
     }
     // Same-named folders under one title get as many parent folders as tell
     // them apart.
-    /// Name, branch, service and folder name: sessions alike in all four.
-    type LookAlike = (String, Option<BranchLabel>, Option<String>, String);
+    /// Name, branch, service, script and folder name: sessions alike in all five.
+    type LookAlike = (
+        String,
+        Option<BranchLabel>,
+        Option<String>,
+        Option<String>,
+        String,
+    );
     let mut groups: HashMap<LookAlike, Vec<usize>> = HashMap::new();
     for (index, session) in sessions.iter().enumerate() {
         if session.show_folder {
@@ -798,6 +812,7 @@ fn mark_ambiguous_titles(sessions: &mut [SessionView]) {
                     session.project.name.clone(),
                     session.project.branch.clone(),
                     session.service.clone(),
+                    session.script.clone(),
                     session.project.folder.clone(),
                 ))
                 .or_default()
@@ -1321,6 +1336,7 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: None,
+            script: None,
             state,
             readiness: None,
             started_at_ms: None,
@@ -1400,6 +1416,7 @@ mod tests {
             show_folder: true,
             distinct_folder: None,
             service: None,
+            script: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -1457,6 +1474,7 @@ mod tests {
             show_folder: true,
             distinct_folder: None,
             service: None,
+            script: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -1490,6 +1508,7 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: None,
+            script: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -1533,6 +1552,7 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: None,
+            script: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -1573,6 +1593,7 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: None,
+            script: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -1680,5 +1701,29 @@ mod tests {
             preview_url(LocalScheme::Http, "localhost", 80, "/a b"),
             None
         );
+    }
+
+    #[test]
+    fn different_scripts_in_one_checkout_and_branch_are_not_marked_ambiguous() {
+        let mut dev = row("/code/shop", SessionState::Ready, None);
+        dev.project.branch = Some(BranchLabel::Branch("main".to_string()));
+        let mut start = dev.clone();
+        start.script = Some("start".to_string());
+        let mut sessions = vec![dev, start];
+
+        mark_ambiguous_titles(&mut sessions);
+
+        assert!(!sessions[0].show_folder);
+        assert!(!sessions[1].show_folder);
+
+        let mut second_start = sessions[1].clone();
+        second_start.project_dir = PathBuf::from("/code/shop-fix");
+        second_start.project.folder = "shop-fix".to_string();
+        let mut duplicate_scripts = vec![sessions[1].clone(), second_start];
+
+        mark_ambiguous_titles(&mut duplicate_scripts);
+
+        assert!(duplicate_scripts[0].show_folder);
+        assert!(duplicate_scripts[1].show_folder);
     }
 }

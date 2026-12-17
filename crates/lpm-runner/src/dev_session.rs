@@ -255,6 +255,14 @@ pub struct DevSessionLaunch {
         deserialize_with = "deserialize_lenient"
     )]
     pub task_cache: Option<TaskCachePolicy>,
+    /// The script or task name that started the server when published passively
+    /// from `lpm run` or a script shortcut.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient"
+    )]
+    pub script: Option<String>,
 }
 
 fn deserialize_lenient_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -425,6 +433,7 @@ impl DevLaunchIdentity {
             tunnel: details.tunnel,
             environment: details.environment,
             task_cache: details.task_cache,
+            script: details.script,
         }
     }
 }
@@ -467,6 +476,7 @@ pub struct DevLaunchDetails {
     pub tunnel: Option<TunnelExposure>,
     pub environment: Option<String>,
     pub task_cache: Option<TaskCachePolicy>,
+    pub script: Option<String>,
 }
 
 impl DevLaunchDetails {
@@ -481,6 +491,7 @@ impl DevLaunchDetails {
             tunnel: None,
             environment: None,
             task_cache: None,
+            script: None,
         }
     }
 }
@@ -719,6 +730,7 @@ impl PreparedDevSession {
             session_key(
                 &record.project_dir,
                 record.service.as_deref(),
+                launch.as_ref().and_then(|launch| launch.script.as_deref()),
                 host_marker()
             )
         ));
@@ -980,7 +992,12 @@ fn sync_directory(_directory: &Path) -> std::io::Result<()> {
 /// Names a record by checkout, service and host, so two containers sharing
 /// an LPM home, each running `lpm dev` as the same PID in the same path,
 /// never publish to one file.
-fn session_key(project_dir: &Path, service: Option<&str>, host: Option<&str>) -> String {
+fn session_key(
+    project_dir: &Path,
+    service: Option<&str>,
+    script: Option<&str>,
+    host: Option<&str>,
+) -> String {
     use sha2::Digest as _;
 
     let mut digest = sha2::Sha256::new();
@@ -992,6 +1009,10 @@ fn session_key(project_dir: &Path, service: Option<&str>, host: Option<&str>) ->
     digest.update([0]);
     if let Some(host) = host {
         digest.update(host.as_bytes());
+    }
+    if let Some(script) = script {
+        digest.update([0]);
+        digest.update(script.as_bytes());
     }
     hex::encode(&digest.finalize()[..12])
 }
@@ -4979,5 +5000,37 @@ mod tests {
         publication.rollback().unwrap();
 
         assert_eq!(std::fs::read(&old.path).unwrap(), old_bytes);
+    }
+
+    #[test]
+    fn script_session_key_keeps_dev_records_unchanged_and_separates_parallel_scripts() {
+        let project = Path::new("/code/shop");
+        let dev_key = session_key(project, None, None, Some("host-a"));
+        let start_key = session_key(project, None, Some("start"), Some("host-a"));
+        let preview_key = session_key(project, None, Some("preview"), Some("host-a"));
+
+        assert_ne!(dev_key, start_key);
+        assert_ne!(start_key, preview_key);
+        assert_eq!(dev_key.len(), 24);
+    }
+
+    #[test]
+    fn launch_details_round_trip_script_name_and_drop_malformed_script_leniently() {
+        let identity = DevLaunchIdentity::new();
+        let launch = identity.next(DevLaunchDetails {
+            script: Some("start".to_string()),
+            ..DevLaunchDetails::new(ReadinessEvidence::Listener)
+        });
+        let encoded = serde_json::to_value(&launch).unwrap();
+        assert_eq!(encoded["script"], "start");
+
+        let decoded: DevSessionLaunch = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(decoded.script.as_deref(), Some("start"));
+
+        let mut malformed = encoded;
+        malformed["script"] = serde_json::json!(12345);
+        let decoded_malformed: DevSessionLaunch = serde_json::from_value(malformed).unwrap();
+        assert_eq!(decoded_malformed.script, None);
+        assert_eq!(decoded_malformed.session_id, launch.session_id);
     }
 }

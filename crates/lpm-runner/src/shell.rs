@@ -379,6 +379,13 @@ fn await_dev_server_stop(
 /// Returns the exit status. Unprotected runs inherit stdio directly for zero
 /// overhead; runs with active secret masking route through `child_io`.
 pub fn spawn_shell(cmd: &ShellCommand) -> Result<ExitStatus, LpmError> {
+    spawn_shell_observed(cmd, None)
+}
+
+pub(crate) fn spawn_shell_observed(
+    cmd: &ShellCommand,
+    mut passive_session: Option<crate::passive_session::PassiveSessionConfig>,
+) -> Result<ExitStatus, LpmError> {
     let mut command = shell_process(cmd.command)?;
     command.current_dir(cmd.cwd);
 
@@ -397,14 +404,22 @@ pub fn spawn_shell(cmd: &ShellCommand) -> Result<ExitStatus, LpmError> {
     // Forwarding stop signals matters most here: as a container's PID 1, or
     // under an IDE's stop button, LPM is the only process that receives them.
     let signals = crate::execution::ExecutionSignals::new()?;
-    signals
-        .run_with_arg0(&mut command, shell_arg0())
-        .map_err(|error| match error {
-            LpmError::Io(e) => {
-                LpmError::Script(format!("failed to execute '{}': {e}", cmd.command))
+    let mut passive_guard = None;
+    let status = if passive_session.is_some() {
+        let mut on_spawn = |pid: u32| {
+            if let Some(config) = passive_session.take() {
+                passive_guard = crate::passive_session::PassiveSessionGuard::start(pid, config);
             }
-            other => other,
-        })
+        };
+        signals.run_with_arg0_observed(&mut command, shell_arg0(), Some(&mut on_spawn))
+    } else {
+        signals.run_with_arg0(&mut command, shell_arg0())
+    };
+    drop(passive_guard);
+    status.map_err(|error| match error {
+        LpmError::Io(e) => LpmError::Script(format!("failed to execute '{}': {e}", cmd.command)),
+        other => other,
+    })
 }
 
 pub(crate) fn spawn_shell_cancellable(
@@ -1095,6 +1110,15 @@ pub fn spawn_shell_prefixed(
     prefix: &str,
     color: &str,
 ) -> Result<CapturedOutput, LpmError> {
+    spawn_shell_prefixed_observed(cmd, prefix, color, None)
+}
+
+pub(crate) fn spawn_shell_prefixed_observed(
+    cmd: &ShellCommand,
+    prefix: &str,
+    color: &str,
+    passive_session: Option<crate::passive_session::PassiveSessionConfig>,
+) -> Result<CapturedOutput, LpmError> {
     let mut command = shell_process(cmd.command)?;
     command
         .current_dir(cmd.cwd)
@@ -1115,6 +1139,8 @@ pub fn spawn_shell_prefixed(
     let _directory = reach_directory_through_drive(&mut command)?;
     let mut child = crate::env_access::spawn(&mut command)
         .map_err(|e| LpmError::Script(format!("failed to execute '{}': {e}", cmd.command)))?;
+    let _passive_guard = passive_session
+        .and_then(|config| crate::passive_session::PassiveSessionGuard::start(child.id(), config));
 
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();

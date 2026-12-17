@@ -319,6 +319,15 @@ impl ExecutionSignals {
         crate::child_io::run_with_signals(command, self, arg0)
     }
 
+    pub(crate) fn run_with_arg0_observed(
+        &self,
+        command: &mut Command,
+        arg0: Option<&std::ffi::OsStr>,
+        on_spawn: Option<&mut dyn FnMut(u32)>,
+    ) -> Result<ExitStatus, LpmError> {
+        crate::child_io::run_with_signals_observed(command, self, arg0, on_spawn)
+    }
+
     /// Prepares to wait on a child that the caller spawns next. Created
     /// before the spawn, so an exit that happens first still wakes the wait.
     pub fn prepare_wait(&self) -> Result<ChildWait<'_>, LpmError> {
