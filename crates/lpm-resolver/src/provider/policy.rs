@@ -219,6 +219,16 @@ pub(crate) fn select_override_target(
     target: &OverrideTarget,
     policy: &ResolverPolicy,
 ) -> Result<NpmVersion, OverrideTargetRejection> {
+    select_override_target_for_edge(package, info, target, policy, false)
+}
+
+pub(crate) fn select_override_target_for_edge(
+    package: &CanonicalKey,
+    info: &CachedPackageInfo,
+    target: &OverrideTarget,
+    policy: &ResolverPolicy,
+    prefer_lowest: bool,
+) -> Result<NpmVersion, OverrideTargetRejection> {
     let candidate_rejection = |version: &NpmVersion| {
         match release_age_status_for_version(package, info, version, policy) {
             ReleaseTimeStatus::Allowed => {}
@@ -287,15 +297,29 @@ pub(crate) fn select_override_target(
         } => {
             let tagged_version = info.tagged_version_for_range(target_range.inner());
             let mut first_rejection = None;
-            for version in info.versions.iter() {
-                if !target_range.satisfies_with_dist_tag(version, tagged_version) {
-                    continue;
+            let pick_lowest = prefer_lowest && target_range.inner().dist_tag().is_none();
+            if pick_lowest {
+                for version in info.versions.iter().rev() {
+                    if !target_range.satisfies_with_dist_tag(version, tagged_version) {
+                        continue;
+                    }
+                    if let Some(rejection) = candidate_rejection(version) {
+                        first_rejection.get_or_insert(rejection);
+                        continue;
+                    }
+                    return Ok(version.clone());
                 }
-                if let Some(rejection) = candidate_rejection(version) {
-                    first_rejection.get_or_insert(rejection);
-                    continue;
+            } else {
+                for version in info.versions.iter() {
+                    if !target_range.satisfies_with_dist_tag(version, tagged_version) {
+                        continue;
+                    }
+                    if let Some(rejection) = candidate_rejection(version) {
+                        first_rejection.get_or_insert(rejection);
+                        continue;
+                    }
+                    return Ok(version.clone());
                 }
-                return Ok(version.clone());
             }
             Err(first_rejection.unwrap_or(unmatched))
         }

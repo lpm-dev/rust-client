@@ -12,6 +12,7 @@ use super::{InstallOmitPolicy, InstallPackage, LpmError, PeerWarning, install_pk
 pub(super) struct IncrementalDeltaKey {
     pub(super) route: lpm_registry::WorkspaceResolutionKey,
     pub(super) auto_install_peers: bool,
+    pub(super) resolution_mode: lpm_resolver::ResolutionMode,
     pub(super) deps: Vec<(String, String)>,
     pub(super) optional_roots: Vec<String>,
 }
@@ -1047,6 +1048,16 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
         let Some(route_key) = route_key else {
             continue;
         };
+        if requests[indices[0]].policy.resolution_mode() != lpm_resolver::ResolutionMode::Highest {
+            for &importer_index in &indices {
+                tracing::debug!(
+                    importer_index,
+                    reason = "non-highest-resolution-mode",
+                    "workspace union resolution retained isolated importer"
+                );
+            }
+            continue;
+        }
         let roots = indices
             .iter()
             .map(|index| requests[*index].root_dependencies.clone())

@@ -4515,11 +4515,22 @@ pub(super) fn pick_speculative_version(
     )
 }
 
+#[cfg(test)]
 pub(super) fn pick_speculative_version_with_policy(
     package_name: &str,
     meta: &SpeculativePackageMetadata,
     range_str: &str,
     policy: &lpm_resolver::ResolverPolicy,
+) -> Option<(String, String, Option<String>)> {
+    pick_speculative_version_with_policy_for_edge(package_name, meta, range_str, policy, false)
+}
+
+pub(super) fn pick_speculative_version_with_policy_for_edge(
+    package_name: &str,
+    meta: &SpeculativePackageMetadata,
+    range_str: &str,
+    policy: &lpm_resolver::ResolverPolicy,
+    is_root: bool,
 ) -> Option<(String, String, Option<String>)> {
     let canonical = lpm_resolver::CanonicalKey::from_dep_name(package_name);
     if meta.info.needs_trust_metadata(&canonical, policy) {
@@ -4580,17 +4591,27 @@ pub(super) fn pick_speculative_version_with_policy(
     }
 
     let range = lpm_resolver::NpmRange::parse(range_str).ok()?;
-    let version = meta
-        .info
-        .latest_version
-        .as_ref()
-        .filter(|version| range.satisfies(version) && version_allowed_parsed(version))
-        .or_else(|| {
-            meta.info
-                .versions
-                .iter()
-                .find(|version| range.satisfies(version) && version_allowed_parsed(version))
-        })?;
+    let version = if is_root
+        && policy.resolution_mode() == lpm_resolver::ResolutionMode::LowestDirect
+        && range.dist_tag().is_none()
+    {
+        meta.info
+            .versions
+            .iter()
+            .rev()
+            .find(|version| range.satisfies(version) && version_allowed_parsed(version))
+    } else {
+        meta.info
+            .latest_version
+            .as_ref()
+            .filter(|version| range.satisfies(version) && version_allowed_parsed(version))
+            .or_else(|| {
+                meta.info
+                    .versions
+                    .iter()
+                    .find(|version| range.satisfies(version) && version_allowed_parsed(version))
+            })
+    }?;
     let v_str = version.to_string();
     let url = meta.info.tarball_url(&v_str)?.to_owned();
     let integrity = meta.info.integrity(&v_str).map(str::to_owned);
@@ -4877,8 +4898,14 @@ pub(super) fn spawn_speculation_dispatcher(
                     && lpm_resolver::NpmRange::parse_registry_spec(effective_range).map_or(
                         true,
                         |parsed| {
-                            meta.info.needs_metadata_for_range(&parsed)
-                                && !meta.info.preferred_latest_satisfies(&parsed)
+                            let prefer_lowest_needs_history = is_root
+                                && resolver_policy.resolution_mode()
+                                    == lpm_resolver::ResolutionMode::LowestDirect
+                                && parsed.dist_tag().is_none()
+                                && parsed.exact_version().is_none();
+                            prefer_lowest_needs_history
+                                || (meta.info.needs_metadata_for_range(&parsed)
+                                    && !meta.info.preferred_latest_satisfies(&parsed))
                         },
                     )
                 {
@@ -4926,11 +4953,12 @@ pub(super) fn spawn_speculation_dispatcher(
                     }
                 };
 
-                let Some((version, url, integrity)) = pick_speculative_version_with_policy(
+                let Some((version, url, integrity)) = pick_speculative_version_with_policy_for_edge(
                     &name,
                     meta,
                     effective_range,
                     &resolver_policy,
+                    is_root,
                 ) else {
                     if is_root {
                         complete_pending_root(

@@ -414,6 +414,14 @@ pub(crate) struct CiArgs {
     #[arg(long, value_name = "SELECTOR")]
     pub(crate) min_release_age_exclude: Vec<String>,
 
+    /// Direct-dependency resolution strategy (`highest` or `lowest-direct`).
+    #[arg(
+        long,
+        value_name = "MODE",
+        value_parser = crate::resolution_mode_config::parse_resolution_mode_cli
+    )]
+    pub(crate) resolution_mode: Option<lpm_resolver::ResolutionMode>,
+
     /// Require all locked registry versions to have been published at or before this ISO-8601 date (`YYYY-MM-DD`) or RFC 3339 timestamp.
     #[arg(long, value_name = "ISO-8601")]
     pub(crate) before: Option<String>,

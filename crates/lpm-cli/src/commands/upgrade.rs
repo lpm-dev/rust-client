@@ -689,56 +689,72 @@ pub async fn run(
 
     let install_client = read_context.client.clone_with_metadata_memory_cache();
     seed_selected_metadata_for_install(&install_client, &mut deduped)?;
+    let effective_resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
+        project_dir,
+        Some(&package_json),
+        discovered_workspace.as_deref().map(|ws| ws.root.as_path()),
+        None,
+        None,
+    )?;
+    let locked_resolution_mode = lockfile
+        .as_ref()
+        .and_then(|lock| lock.importers.get("."))
+        .and_then(|importer| importer.resolution_mode.as_deref());
+    let pin_unchanged_roots =
+        crate::resolution_mode_config::lockfile_resolution_mode(effective_resolution_mode)
+            == locked_resolution_mode;
     let mut root_versions = HashMap::new();
-    for (name, value, kind) in extract_deps_from_value(&doc) {
-        let (spec, range) = ManifestDependencySpec::from_manifest_value(&name, &value)?;
-        if !value.starts_with("catalog:")
-            && VersionReq::parse(&range).is_err()
-            && let Some(snapshot) = lockfile.as_ref().and_then(|lock| lock.importers.get("."))
-        {
-            let declared = match kind {
-                DependencyKind::Runtime => snapshot.dependencies.get(&name),
-                DependencyKind::Development => snapshot.dev_dependencies.get(&name),
-                DependencyKind::Optional => snapshot.optional_dependencies.get(&name),
-            };
-            if declared != Some(&value) {
-                continue;
-            }
-        }
-        let canonical = match &spec {
-            ManifestDependencySpec::Plain if value.starts_with("catalog:") => lockfile
-                .as_ref()
-                .and_then(|lock| lock.root_resolutions.get(&name))
-                .map_or(name.as_str(), |root| root.package.as_str()),
-            ManifestDependencySpec::Plain => &name,
-            ManifestDependencySpec::NpmAlias { target } => target,
-        };
-        if let Some(locked) = roots.root_package(&name, canonical)
-            && matches!(
-                locked.source_kind(),
-                Some(Ok(lpm_lockfile::Source::Registry { .. })) | None
-            )
-        {
-            let catalog_specifier = value.strip_prefix("catalog:").map(|catalog| {
-                let catalog = if catalog.is_empty() {
-                    "default"
-                } else {
-                    catalog
+    if pin_unchanged_roots {
+        for (name, value, kind) in extract_deps_from_value(&doc) {
+            let (spec, range) = ManifestDependencySpec::from_manifest_value(&name, &value)?;
+            if !value.starts_with("catalog:")
+                && VersionReq::parse(&range).is_err()
+                && let Some(snapshot) = lockfile.as_ref().and_then(|lock| lock.importers.get("."))
+            {
+                let declared = match kind {
+                    DependencyKind::Runtime => snapshot.dependencies.get(&name),
+                    DependencyKind::Development => snapshot.dev_dependencies.get(&name),
+                    DependencyKind::Optional => snapshot.optional_dependencies.get(&name),
                 };
-                lockfile
+                if declared != Some(&value) {
+                    continue;
+                }
+            }
+            let canonical = match &spec {
+                ManifestDependencySpec::Plain if value.starts_with("catalog:") => lockfile
                     .as_ref()
-                    .and_then(|lock| lock.catalogs.get(catalog))
-                    .and_then(|entries| entries.get(&name))
-                    .map_or_else(|| value.clone(), |entry| entry.specifier.clone())
-            });
-            root_versions.insert(
-                name,
-                crate::commands::install::root_versions::RootVersionPin {
-                    canonical_name: locked.name.clone(),
-                    version: locked.version.clone(),
-                    catalog_specifier,
-                },
-            );
+                    .and_then(|lock| lock.root_resolutions.get(&name))
+                    .map_or(name.as_str(), |root| root.package.as_str()),
+                ManifestDependencySpec::Plain => &name,
+                ManifestDependencySpec::NpmAlias { target } => target,
+            };
+            if let Some(locked) = roots.root_package(&name, canonical)
+                && matches!(
+                    locked.source_kind(),
+                    Some(Ok(lpm_lockfile::Source::Registry { .. })) | None
+                )
+            {
+                let catalog_specifier = value.strip_prefix("catalog:").map(|catalog| {
+                    let catalog = if catalog.is_empty() {
+                        "default"
+                    } else {
+                        catalog
+                    };
+                    lockfile
+                        .as_ref()
+                        .and_then(|lock| lock.catalogs.get(catalog))
+                        .and_then(|entries| entries.get(&name))
+                        .map_or_else(|| value.clone(), |entry| entry.specifier.clone())
+                });
+                root_versions.insert(
+                    name,
+                    crate::commands::install::root_versions::RootVersionPin {
+                        canonical_name: locked.name.clone(),
+                        version: locked.version.clone(),
+                        catalog_specifier,
+                    },
+                );
+            }
         }
     }
     for candidate in &deduped {

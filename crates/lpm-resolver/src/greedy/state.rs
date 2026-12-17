@@ -457,6 +457,7 @@ pub(super) struct ResolveState {
     /// Registry dependencies promoted from `file:`/`git:`/`tarball:` packages
     /// alongside their immediate source parent `(name, version)` contexts.
     pub(super) promoted_source_parents: HashMap<String, Vec<(String, Option<NpmVersion>)>>,
+    pub(super) promoted_non_direct_names: HashSet<String>,
     pub(super) union_declarations: Option<crate::resolve::UnionDeclarations>,
     pub(super) work_stats: ResolveWorkStats,
     pub(super) peer_work_stats: PeerWorkStats,
@@ -525,6 +526,7 @@ impl ResolveState {
             workspace_specs,
             undeclared_names: undeclared_root_names,
             promoted_source_parents,
+            promoted_non_direct_names,
             union_declarations,
         } = root_dependencies;
         ResolveState {
@@ -563,6 +565,7 @@ impl ResolveState {
             workspace_specs,
             undeclared_root_names,
             promoted_source_parents,
+            promoted_non_direct_names,
             union_declarations,
             work_stats: ResolveWorkStats::default(),
             peer_work_stats: PeerWorkStats::default(),

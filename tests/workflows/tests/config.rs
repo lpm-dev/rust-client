@@ -1803,6 +1803,7 @@ fn config_list_json_reports_every_known_effective_key() {
             "audit-after-install",
             "prefer-offline",
             "verify-deps-before-run",
+            "resolution-mode",
             "linker",
             "workspace-concurrency",
             "tunnel.relay-url",
