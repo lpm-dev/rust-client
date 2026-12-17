@@ -72,7 +72,7 @@ pub(crate) struct InstallArgs {
     pub(crate) offline: bool,
 
     /// Prefer cached registry metadata (up to 24h stale) before revalidating over the network.
-    #[arg(long, conflicts_with_all = ["offline", "no_prefer_offline"])]
+    #[arg(long, conflicts_with_all = ["offline", "force", "no_prefer_offline"])]
     pub(crate) prefer_offline: bool,
 
     /// Disable `--prefer-offline` for this invocation even if configured via env or config files.

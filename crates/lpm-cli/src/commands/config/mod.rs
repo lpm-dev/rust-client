@@ -657,6 +657,15 @@ pub async fn run(
                             toml::Value::Boolean(parse_config_bool(value).map_err(|message| {
                                 LpmError::Config(format!("`{key}` {message}"))
                             })?)
+                        } else if key == crate::prefer_offline_config::PREFER_OFFLINE_KEY {
+                            toml::Value::Boolean(
+                                crate::prefer_offline_config::parse_prefer_offline_bool(value)
+                                    .ok_or_else(|| {
+                                        LpmError::Config(format!(
+                                            "invalid value for configuration key `{key}`"
+                                        ))
+                                    })?,
+                            )
                         } else if key == RELEASE_AGE_POLICY_KEY {
                             toml::Value::String(
                                 crate::release_age_config::ReleaseAgePolicy::parse(key, value)?
@@ -689,6 +698,16 @@ pub async fn run(
                     serde_json::Value::Bool(
                         parse_config_bool(value)
                             .map_err(|message| LpmError::Config(format!("`{key}` {message}")))?,
+                    )
+                } else if key == crate::prefer_offline_config::PREFER_OFFLINE_KEY {
+                    serde_json::Value::Bool(
+                        crate::prefer_offline_config::parse_prefer_offline_bool(value).ok_or_else(
+                            || {
+                                LpmError::Config(format!(
+                                    "invalid value for configuration key `{key}`"
+                                ))
+                            },
+                        )?,
                     )
                 } else if key == RELEASE_AGE_POLICY_KEY {
                     serde_json::Value::String(

@@ -137,6 +137,18 @@ pub(super) enum StaleReuse {
     Keep,
 }
 
+/// Freshness state of a disk-cached resolution document read under
+/// `MetadataFreshness` and optional `--prefer-offline` staleness bounds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ResolutionCacheFreshness {
+    /// Entry is within its normal HTTP/local freshness lifetime.
+    Fresh,
+    /// Entry is expired, accepted by `MetadataFreshness::ValidatedWithin`.
+    ExpiredReleaseAge,
+    /// Entry is expired, accepted solely by `--prefer-offline`.
+    ExpiredPreferOffline,
+}
+
 pub fn ensure_private_metadata_cache_dir(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
@@ -605,8 +617,27 @@ impl OpenedMetadataCacheEntry {
             return Some(remaining);
         }
         prefer_offline_max_staleness
-            .filter(|&window| self.reflects_registry_within(window))
-            .map(|_| std::time::Duration::ZERO)
+            .and_then(|window| self.remaining_staleness_window(window))
+            .map(|remaining| remaining.min(METADATA_CACHE_TTL))
+    }
+
+    /// Remaining duration within `window` since the registry state reflected by
+    /// this entry, or `None` when the entry has no recorded validation time,
+    /// has a future validation time, or has aged past `window`.
+    fn remaining_staleness_window(
+        &self,
+        window: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        let now = std::time::SystemTime::now();
+        let age = self
+            .header
+            .validated_at
+            .filter(|validated_at| *validated_at <= now)
+            .and_then(|validated_at| validated_at.checked_sub(self.header.fresh_for))
+            .and_then(|reflected_at| now.duration_since(reflected_at).ok())?;
+        window
+            .checked_sub(age)
+            .filter(|remaining| !remaining.is_zero())
     }
 
     /// Whether this entry shows the registry as it stood no longer than
@@ -1554,9 +1585,19 @@ impl RegistryClient {
         let Ok(meta) = path.metadata() else {
             return false;
         };
-        meta.modified()
+        if meta
+            .modified()
             .ok()
             .and_then(remaining_cache_freshness)
+            .is_some()
+        {
+            return true;
+        }
+        let Some(window) = self.prefer_offline_max_staleness else {
+            return false;
+        };
+        open_metadata_cache_entry(&path)
+            .and_then(|entry| entry.effective_remaining_freshness(Some(window)))
             .is_some()
     }
 
@@ -1594,15 +1635,30 @@ impl RegistryClient {
 
     pub(super) async fn read_fresh_metadata_cache_content_id(&self, key: &str) -> Option<u128> {
         let path = self.cache_path(key)?;
-        let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
         tokio::task::spawn_blocking(move || {
             let opened = open_metadata_cache_entry(&path)?;
-            opened.effective_remaining_freshness(prefer_offline_max_staleness)?;
+            remaining_cache_freshness(opened.modified)?;
             Some(opened.header.content_id)
         })
         .await
         .ok()
         .flatten()
+    }
+
+    pub(super) async fn read_fresh_metadata_cache_as_async<
+        T: serde::de::DeserializeOwned + Send + 'static,
+    >(
+        &self,
+        key: &str,
+    ) -> Option<(T, Option<String>)> {
+        let path = self.cache_path(key)?;
+        let entry = tokio::task::spawn_blocking(move || {
+            Self::read_metadata_cache_path_entry_with_staleness_as::<T>(&path, None)
+        })
+        .await
+        .ok()
+        .flatten()?;
+        Some((entry.value, entry.etag))
     }
 
     pub(super) async fn read_metadata_cache_as_async<
@@ -1791,7 +1847,7 @@ impl RegistryClient {
         &self,
         key: &str,
         freshness: MetadataFreshness,
-    ) -> Option<(CachedResolution<T, P>, bool)> {
+    ) -> Option<(CachedResolution<T, P>, ResolutionCacheFreshness)> {
         let path = self.cache_path(key)?;
         let mutation = self.metadata_cache_mutation(&path);
         let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
@@ -1805,21 +1861,22 @@ impl RegistryClient {
                 .content_revision
                 .load(std::sync::atomic::Ordering::Acquire);
             let result = open_metadata_cache_entry(&path).and_then(|entry| {
-                let expired = entry.remaining_freshness().is_none();
-                let within_release_age = expired
-                    && matches!(freshness, MetadataFreshness::ValidatedWithin(window)
-                        if entry.reflects_registry_within(window));
-                let within_prefer_offline = expired
-                    && !within_release_age
-                    && prefer_offline_max_staleness
-                        .is_some_and(|window| entry.reflects_registry_within(window));
-                let usable = !expired || within_release_age || within_prefer_offline;
-                if !usable {
+                let state = if entry.remaining_freshness().is_some() {
+                    ResolutionCacheFreshness::Fresh
+                } else if matches!(freshness, MetadataFreshness::ValidatedWithin(window)
+                    if entry.reflects_registry_within(window))
+                {
+                    ResolutionCacheFreshness::ExpiredReleaseAge
+                } else if prefer_offline_max_staleness
+                    .is_some_and(|window| entry.reflects_registry_within(window))
+                {
+                    ResolutionCacheFreshness::ExpiredPreferOffline
+                } else {
                     return None;
-                }
+                };
                 Some((
                     entry.resolve(&path, Arc::clone(&mutation), content_revision)?,
-                    within_release_age,
+                    state,
                 ))
             });
             tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, cached = result.is_some());
@@ -1937,7 +1994,7 @@ impl RegistryClient {
 
         for value in headers.get_all(reqwest::header::CACHE_CONTROL) {
             let Ok(value) = value.to_str() else {
-                return MetadataCacheDirective::Store {
+                return MetadataCacheDirective::StoreUntilStale {
                     fresh_for: std::time::Duration::ZERO,
                 };
             };

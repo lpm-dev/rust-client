@@ -1,6 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use lpm_common::{LpmError, LpmRoot};
+
+use crate::commands::config::GlobalConfig;
 
 pub const PREFER_OFFLINE_KEY: &str = "prefer-offline";
 pub const PREFER_OFFLINE_ENV: &str = "LPM_PREFER_OFFLINE";
@@ -18,6 +20,7 @@ pub fn resolve_prefer_offline(
     cli_prefer_offline: bool,
     cli_no_prefer_offline: bool,
     offline: bool,
+    global: Option<&GlobalConfig>,
 ) -> Result<bool, LpmError> {
     if offline {
         return Ok(false);
@@ -34,15 +37,15 @@ pub fn resolve_prefer_offline(
     if let Some(project_val) = read_prefer_offline_from_toml(&project_dir.join("lpm.toml"))? {
         return Ok(project_val);
     }
-    if let Ok(Some(ws_root)) = lpm_workspace::find_workspace_root(project_dir)
+    let ws_root = crate::workspace_discovery_cache::find_workspace_root(project_dir)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?;
+    if let Some(ws_root) = ws_root
         && !lpm_workspace::is_same_directory(&ws_root, project_dir)
         && let Some(ws_val) = read_prefer_offline_from_toml(&ws_root.join("lpm.toml"))?
     {
         return Ok(ws_val);
     }
-    if let Some(global_path) = global_config_path()
-        && let Some(global_val) = read_prefer_offline_from_toml(&global_path)?
-    {
+    if let Some(global_val) = read_prefer_offline_from_global(global)? {
         return Ok(global_val);
     }
     Ok(false)
@@ -54,6 +57,7 @@ pub fn resolve_prefer_offline_global(
     cli_prefer_offline: bool,
     cli_no_prefer_offline: bool,
     offline: bool,
+    global: Option<&GlobalConfig>,
 ) -> Result<bool, LpmError> {
     if offline {
         return Ok(false);
@@ -67,9 +71,7 @@ pub fn resolve_prefer_offline_global(
     if let Some(env_val) = read_prefer_offline_env()? {
         return Ok(env_val);
     }
-    if let Some(global_path) = global_config_path()
-        && let Some(global_val) = read_prefer_offline_from_toml(&global_path)?
-    {
+    if let Some(global_val) = read_prefer_offline_from_global(global)? {
         return Ok(global_val);
     }
     Ok(false)
@@ -91,17 +93,13 @@ pub fn read_prefer_offline_env() -> Result<Option<bool>, LpmError> {
     }
     parse_prefer_offline_bool(trimmed).map(Some).ok_or_else(|| {
         LpmError::Config(format!(
-            "invalid `{PREFER_OFFLINE_ENV}` value `{trimmed}`: expected `true`, `false`, `1`, `0`, `yes`, `no`, `on`, or `off`"
+            "invalid `{PREFER_OFFLINE_ENV}` value `{trimmed}`: expected `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `enabled`, or `disabled`"
         ))
     })
 }
 
 pub fn parse_prefer_offline_bool(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Some(true),
-        "false" | "0" | "no" | "off" => Some(false),
-        _ => None,
-    }
+    crate::commands::config::parse_user_bool(&raw.trim().to_ascii_lowercase())
 }
 
 pub fn read_prefer_offline_from_table(
@@ -126,9 +124,22 @@ pub fn read_prefer_offline_from_table(
     }
 }
 
+fn read_prefer_offline_from_global(
+    global: Option<&GlobalConfig>,
+) -> Result<Option<bool>, LpmError> {
+    let global_path = LpmRoot::from_env()?.root().join("config.toml");
+    if let Some(cfg) = global {
+        return read_prefer_offline_from_table(cfg.table(), &global_path);
+    }
+    let cfg = GlobalConfig::load_checked()?;
+    read_prefer_offline_from_table(cfg.table(), &global_path)
+}
+
 fn read_prefer_offline_from_toml(path: &Path) -> Result<Option<bool>, LpmError> {
-    let raw = match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-    {
+    let raw = match lpm_common::read_text_file_capped_nofollow(
+        path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) {
         Ok(raw) => raw,
         Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
         Err(error) => return Err(LpmError::Config(error.to_string())),
@@ -142,12 +153,6 @@ fn read_prefer_offline_from_toml(path: &Path) -> Result<Option<bool>, LpmError> 
         )));
     };
     read_prefer_offline_from_table(&table, path)
-}
-
-fn global_config_path() -> Option<PathBuf> {
-    LpmRoot::from_env()
-        .ok()
-        .map(|root| root.root().join("config.toml"))
 }
 
 #[cfg(test)]
@@ -167,6 +172,12 @@ mod tests {
         std::fs::write(&path, "prefer-offline = \"false\"\n").unwrap();
         assert_eq!(read_prefer_offline_from_toml(&path).unwrap(), Some(false));
 
+        std::fs::write(&path, "prefer-offline = \"enabled\"\n").unwrap();
+        assert_eq!(read_prefer_offline_from_toml(&path).unwrap(), Some(true));
+
+        std::fs::write(&path, "prefer-offline = \"DISABLED\"\n").unwrap();
+        assert_eq!(read_prefer_offline_from_toml(&path).unwrap(), Some(false));
+
         std::fs::write(&path, "prefer-offline = \"maybe\"\n").unwrap();
         let err = read_prefer_offline_from_toml(&path).unwrap_err();
         assert!(err.to_string().contains("prefer-offline"), "{err}");
@@ -179,9 +190,10 @@ mod tests {
     fn resolve_prefer_offline_honors_cli_and_offline_precedence() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("lpm.toml"), "prefer-offline = true\n").unwrap();
+        let empty = GlobalConfig::empty();
 
-        assert!(!resolve_prefer_offline(dir.path(), true, false, true).unwrap());
-        assert!(!resolve_prefer_offline(dir.path(), false, true, false).unwrap());
-        assert!(resolve_prefer_offline(dir.path(), true, false, false).unwrap());
+        assert!(!resolve_prefer_offline(dir.path(), true, false, true, Some(&empty)).unwrap());
+        assert!(!resolve_prefer_offline(dir.path(), false, true, false, Some(&empty)).unwrap());
+        assert!(resolve_prefer_offline(dir.path(), true, false, false, Some(&empty)).unwrap());
     }
 }

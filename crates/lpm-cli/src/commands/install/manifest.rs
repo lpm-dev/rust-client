@@ -945,14 +945,32 @@ pub(super) async fn resolve_catalog_policy_candidate_version(
     if let Some(version) = matching_workspace_version(workspace, package, requested_spec) {
         return Ok(version);
     }
-    let resolved = if lpm_common::package_name::is_lpm_package(package) {
+    let metadata = if lpm_common::package_name::is_lpm_package(package) {
         let pkg_name = lpm_common::PackageName::parse(package)?;
         client.get_package_metadata(&pkg_name).await?
     } else {
         let route = route_table.route_for_package(package);
         client.get_npm_metadata_routed(package, route).await?
-    }
-    .resolve_version_spec(requested_spec)?;
+    };
+    let resolved = match metadata.resolve_version_spec(requested_spec) {
+        Ok(version) => version,
+        Err(_) if client.prefer_offline() => {
+            let refreshed = if lpm_common::package_name::is_lpm_package(package) {
+                let pkg_name = lpm_common::PackageName::parse(package)?;
+                client
+                    .revalidate_package_metadata_with_timings(&pkg_name)
+                    .await?
+                    .metadata
+            } else {
+                let route = route_table.route_for_package(package);
+                client
+                    .revalidate_npm_metadata_routed(package, route)
+                    .await?
+            };
+            refreshed.resolve_version_spec(requested_spec)?
+        }
+        Err(error) => return Err(error),
+    };
 
     lpm_semver::Version::parse(&resolved).map_err(|e| {
         LpmError::Registry(format!(
@@ -1154,14 +1172,30 @@ async fn pin_staged_dist_tags_for_resolution_cached(
         let resolved_version = if let Some(cached) = dist_tag_cache.get(&cache_key) {
             cached.clone()
         } else {
-            let resolved = if lpm_common::package_name::is_lpm_package(name) {
+            let metadata = if lpm_common::package_name::is_lpm_package(name) {
                 let pkg_name = lpm_common::PackageName::parse(name)?;
                 client.get_package_metadata(&pkg_name).await?
             } else {
                 let route = route_table.route_for_package(name);
                 client.get_npm_metadata_routed(name, route).await?
-            }
-            .resolve_version_spec(tag)?;
+            };
+            let resolved = match metadata.resolve_version_spec(tag) {
+                Ok(version) => version,
+                Err(_) if client.prefer_offline() => {
+                    let refreshed = if lpm_common::package_name::is_lpm_package(name) {
+                        let pkg_name = lpm_common::PackageName::parse(name)?;
+                        client
+                            .revalidate_package_metadata_with_timings(&pkg_name)
+                            .await?
+                            .metadata
+                    } else {
+                        let route = route_table.route_for_package(name);
+                        client.revalidate_npm_metadata_routed(name, route).await?
+                    };
+                    refreshed.resolve_version_spec(tag)?
+                }
+                Err(error) => return Err(error),
+            };
             dist_tag_cache.insert(cache_key, resolved.clone());
             resolved
         };

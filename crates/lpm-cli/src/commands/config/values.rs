@@ -12,11 +12,13 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
         "save-exact" => {
             crate::save_config::coerce_bool(&toml::Value::String(value.to_string())).is_some()
         }
+        "prefer-offline" => {
+            crate::prefer_offline_config::parse_prefer_offline_bool(value).is_some()
+        }
         "engine-strict"
         | "strict-peer-dependencies"
         | "auto-install-peers"
         | "audit-after-install"
-        | "prefer-offline"
         | "force-security-floor"
         | "allowNew"
         | "autoBuild"

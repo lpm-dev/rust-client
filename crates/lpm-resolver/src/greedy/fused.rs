@@ -3885,10 +3885,14 @@ pub(super) async fn resolve_fused_pass(
     //   - On per-name parse failure (server returned something we
     //     can't interpret as a CanonicalKey), skip that entry and
     //     let the main loop refetch it.
+    let prefer_offline = client.prefer_offline();
     let worker_root_package_specs = if range_aware_worker_batch {
         worker_package_specs_from_root_deps(&state.root_deps, &route_table)
             .into_iter()
-            .filter(|(name, _)| !shared_cache.contains_key(&CanonicalKey::from_dep_name(name)))
+            .filter(|(name, _)| {
+                !shared_cache.contains_key(&CanonicalKey::from_dep_name(name))
+                    && !(prefer_offline && client.is_metadata_fresh(name))
+            })
             .collect()
     } else {
         Vec::new()
@@ -3905,6 +3909,7 @@ pub(super) async fn resolve_fused_pass(
             })
             .filter(|name| {
                 !shared_cache.contains_key(&CanonicalKey::from_dep_name(name))
+                    && !(prefer_offline && client.is_metadata_fresh(name))
                     && matches!(
                         route_table.route_for_package(name),
                         UpstreamRoute::LpmWorker
@@ -4300,6 +4305,7 @@ pub(super) async fn resolve_fused_pass(
                 let worker_name = match &canonical {
                     CanonicalKey::Npm { name }
                         if !worker_batch_disabled.load(Ordering::Relaxed)
+                            && !(prefer_offline && client.is_metadata_fresh(name))
                             && matches!(
                                 route_table.route_for_package(name),
                                 UpstreamRoute::LpmWorker

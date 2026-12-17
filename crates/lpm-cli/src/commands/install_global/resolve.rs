@@ -47,7 +47,7 @@ pub(super) async fn pre_resolve(
     // (`eslint`, `@types/node`, `@scope/foo`) is fetched via the npm
     // upstream proxy. This matches what the project install pipeline
     // does — global install just lifts the same dispatch.
-    let metadata = if lpm_common::package_name::is_lpm_package(&name) {
+    let mut metadata = if lpm_common::package_name::is_lpm_package(&name) {
         let pkg_name = lpm_common::PackageName::parse(&name)?;
         registry.get_package_metadata(&pkg_name).await?
     } else {
@@ -55,18 +55,42 @@ pub(super) async fn pre_resolve(
             .get_npm_metadata_routed(&name, route.clone())
             .await?
     };
-    // A request the registry refused with 401 is retried once the transport
-    // refreshes the session, so the credential that authorized `metadata` is
-    // the one current after the fetch, not the one before it.
-    let principal = registry.capture_command_cache_principal(&route);
 
-    // Pick a concrete version that satisfies `intent`.
-    let version_str = pick_version_with_policy(
+    // Pick a concrete version that satisfies `intent`. Under `--prefer-offline`,
+    // if a bounded stale cache document lacks the requested version or tag,
+    // revalidate once against the registry before reporting an error.
+    let version_str = match pick_version_with_policy(
         &metadata,
         &intent,
         crate::commands::global_util::GlobalCommand::Install,
         policy,
-    )?;
+    ) {
+        Ok(version) => version,
+        Err(_) if registry.prefer_offline() => {
+            metadata = if lpm_common::package_name::is_lpm_package(&name) {
+                let pkg_name = lpm_common::PackageName::parse(&name)?;
+                registry
+                    .revalidate_package_metadata_with_timings(&pkg_name)
+                    .await?
+                    .metadata
+            } else {
+                registry
+                    .revalidate_npm_metadata_routed(&name, route.clone())
+                    .await?
+            };
+            pick_version_with_policy(
+                &metadata,
+                &intent,
+                crate::commands::global_util::GlobalCommand::Install,
+                policy,
+            )?
+        }
+        Err(error) => return Err(error),
+    };
+    // A request the registry refused with 401 is retried once the transport
+    // refreshes the session, so the credential that authorized `metadata` is
+    // the one current after the fetch, not the one before it.
+    let principal = registry.capture_command_cache_principal(&route);
     let version = Version::parse(&version_str).map_err(|e| {
         LpmError::Registry(format!(
             "registry returned unparseable version '{version_str}' for '{name}': {e}"

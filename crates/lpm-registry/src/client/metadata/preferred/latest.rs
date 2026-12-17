@@ -394,6 +394,7 @@ impl RegistryClient {
 
         let mutations = Arc::clone(&self.metadata_cache_mutations);
         let target_name = name.to_owned();
+        let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
         tokio::task::spawn_blocking(move || {
             let mut has_stale_complete_validator = false;
             let mut stale_preferred_coverage = None;
@@ -404,7 +405,10 @@ impl RegistryClient {
                     .load(std::sync::atomic::Ordering::Acquire);
                 if let Some(mut entry) = crate::client::cache::open_metadata_cache_entry(&path) {
                     let entry_has_etag = entry.header.etag.is_some();
-                    if entry.remaining_freshness().is_some() {
+                    if entry
+                        .effective_remaining_freshness(prefer_offline_max_staleness)
+                        .is_some()
+                    {
                         if let Some(resolution) = entry.resolve::<ResolverPreferred, P>(
                             &path,
                             Arc::clone(&mutation),
@@ -443,7 +447,9 @@ impl RegistryClient {
                     .load(std::sync::atomic::Ordering::Acquire);
                 if let Some(entry) = crate::client::cache::open_metadata_cache_entry(&path) {
                     let entry_has_etag = entry.header.etag.is_some();
-                    if entry.remaining_freshness().is_some()
+                    if entry
+                        .effective_remaining_freshness(prefer_offline_max_staleness)
+                        .is_some()
                         && let Some(resolution) = entry
                             .resolve::<resolver_cache::ResolverMetadata, P>(
                                 &path,
@@ -481,7 +487,9 @@ impl RegistryClient {
             if let Some(path) = latest_path
                 && let Some(mut entry) = crate::client::cache::open_metadata_cache_entry(&path)
             {
-                let is_fresh = entry.remaining_freshness().is_some();
+                let is_fresh = entry
+                    .effective_remaining_freshness(prefer_offline_max_staleness)
+                    .is_some();
                 if let Some(manifest) = crate::client::cache::decode_metadata_cache_payload::<
                     VersionMetadata,
                 >(&mut entry.reader)
