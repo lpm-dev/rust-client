@@ -1521,6 +1521,78 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn prefer_offline_serves_expired_direct_document_within_cap_without_release_age_flag() {
+        let server = wiremock::MockServer::start().await;
+        mount_cacheable_history(&server).await;
+        let cache = tempfile::tempdir().unwrap();
+        let client = cache_direct_document_validated(&server, cache.path(), 2 * 3600)
+            .await
+            .with_prefer_offline(true);
+
+        let resolved = client
+            .get_npm_metadata_direct_resolution_with_timings::<NoProjection>(
+                "pkg",
+                PublicNpmAccess::ANONYMOUS,
+                MetadataFreshness::Registry,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !resolved.expired_within_window,
+            "prefer-offline must not set the release-age expired_within_window flag"
+        );
+        assert!(resolved.timings.cache_hit);
+        assert_eq!(
+            requests_for_pkg(&server).await,
+            1,
+            "expired cache within 24h must answer without a network round trip"
+        );
+
+        // `get_npm_metadata_direct_with_timings` (`UseFresh`) also reuses the entry.
+        let direct = client
+            .get_npm_metadata_direct_with_timings("pkg")
+            .await
+            .unwrap();
+        assert!(direct.timings.cache_hit);
+        assert_eq!(requests_for_pkg(&server).await, 1);
+
+        // Explicit `revalidate_*` must still hit the registry under `--prefer-offline`.
+        client
+            .revalidate_npm_metadata_direct_with_timings("pkg")
+            .await
+            .unwrap();
+        assert_eq!(requests_for_pkg(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn prefer_offline_fetches_when_expired_document_exceeds_staleness_cap() {
+        let server = wiremock::MockServer::start().await;
+        mount_cacheable_history(&server).await;
+        let cache = tempfile::tempdir().unwrap();
+        let client = cache_direct_document_validated(&server, cache.path(), 25 * 3600)
+            .await
+            .with_prefer_offline(true);
+
+        let resolved = client
+            .get_npm_metadata_direct_resolution_with_timings::<NoProjection>(
+                "pkg",
+                PublicNpmAccess::ANONYMOUS,
+                MetadataFreshness::Registry,
+            )
+            .await
+            .unwrap();
+
+        assert!(!resolved.expired_within_window);
+        assert!(!resolved.timings.cache_hit);
+        assert_eq!(
+            requests_for_pkg(&server).await,
+            2,
+            "entries older than the 24h prefer-offline cap must revalidate"
+        );
+    }
+
     /// The cache files under `cache`, for tests that edit them.
     fn cache_files(cache: &std::path::Path) -> Vec<std::path::PathBuf> {
         let mut files = Vec::new();

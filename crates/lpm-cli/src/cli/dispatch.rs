@@ -897,8 +897,17 @@ async fn async_main(cli: Cli) -> Result<()> {
         Commands::Resolve(args) => {
             let lifecycle_args::ResolveArgs {
                 packages,
+                prefer_offline,
+                no_prefer_offline,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
+                &cwd,
+                prefer_offline,
+                no_prefer_offline,
+                false,
+            )?;
+            let client = client.clone_with_config().with_prefer_offline(eff_prefer_offline);
             commands::resolve::run(&client, &cwd, &packages, cli.json).await
         }
         Commands::Install(args) => async {
@@ -911,6 +920,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 omit,
                 prod,
                 offline,
+                prefer_offline,
+                no_prefer_offline,
                 frozen_lockfile,
                 no_frozen_lockfile,
                 force,
@@ -1035,6 +1046,13 @@ async fn async_main(cli: Cli) -> Result<()> {
                 overrides.no_sandbox = no_sandbox;
                 overrides.no_skills = no_skills;
 
+                let eff_prefer_offline =
+                    crate::prefer_offline_config::resolve_prefer_offline_global(
+                        prefer_offline,
+                        no_prefer_offline,
+                        offline,
+                    )?;
+                let client = client.clone_with_config().with_prefer_offline(eff_prefer_offline);
                 return crate::trust_snapshot::scope_install(commands::install_global::run(
                     &client,
                     package,
@@ -1107,6 +1125,13 @@ async fn async_main(cli: Cli) -> Result<()> {
                     cwd.display(),
                 ));
             }
+            let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
+                &cwd,
+                prefer_offline,
+                no_prefer_offline,
+                offline,
+            )?;
+            let client = client.clone_with_config().with_prefer_offline(eff_prefer_offline);
             let cfg = commands::config::GlobalConfig::load_checked()?;
             let eff_allow_new = allow_new || cfg.get_bool("allowNew").unwrap_or(false);
             let lpm_skills_preference =
@@ -2056,11 +2081,20 @@ async fn async_main(cli: Cli) -> Result<()> {
                 dry_run,
                 interactive,
                 yes,
+                prefer_offline,
+                no_prefer_offline,
             } = args;
             let cwd = package_root_for(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
                 cli.json,
             );
+            let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
+                &cwd,
+                prefer_offline,
+                no_prefer_offline,
+                false,
+            )?;
+            let client = client.clone_with_config().with_prefer_offline(eff_prefer_offline);
             commands::upgrade::run(
                 &client,
                 &cwd,
@@ -2615,12 +2649,22 @@ async fn async_main(cli: Cli) -> Result<()> {
             let network_args::DlxArgs {
                 package,
                 refresh,
+                prefer_offline,
+                no_prefer_offline,
                 allow_new,
                 min_release_age,
                 min_release_age_exclude,
                 args,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let eff_prefer_offline = !refresh
+                && crate::prefer_offline_config::resolve_prefer_offline(
+                    &cwd,
+                    prefer_offline,
+                    no_prefer_offline,
+                    false,
+                )?;
+            let client = client.clone_with_config().with_prefer_offline(eff_prefer_offline);
             let min_release_age_override = match min_release_age.as_deref() {
                 Some(s) => Some(release_age_config::parse_duration(s)?),
                 None => None,
@@ -2645,12 +2689,22 @@ async fn async_main(cli: Cli) -> Result<()> {
             let network_args::CreateArgs {
                 package,
                 refresh,
+                prefer_offline,
+                no_prefer_offline,
                 allow_new,
                 min_release_age,
                 min_release_age_exclude,
                 args,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let eff_prefer_offline = !refresh
+                && crate::prefer_offline_config::resolve_prefer_offline(
+                    &cwd,
+                    prefer_offline,
+                    no_prefer_offline,
+                    false,
+                )?;
+            let client = client.clone_with_config().with_prefer_offline(eff_prefer_offline);
             let min_release_age_override = match min_release_age.as_deref() {
                 Some(s) => Some(release_age_config::parse_duration(s)?),
                 None => None,
@@ -3095,6 +3149,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 omit,
                 prod,
                 offline,
+                prefer_offline,
+                no_prefer_offline,
                 allow_new,
                 strict_integrity,
                 strict_peer_dependencies,
@@ -3137,6 +3193,13 @@ async fn async_main(cli: Cli) -> Result<()> {
 
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let (cwd, _) = resolve_install_project_dir(&cwd, false, cli.json, |_| Ok(()))?;
+            let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
+                &cwd,
+                prefer_offline,
+                no_prefer_offline,
+                offline,
+            )?;
+            let client = client.clone_with_config().with_prefer_offline(eff_prefer_offline);
             let cfg = commands::config::GlobalConfig::load_checked()?;
             let eff_allow_new = allow_new || cfg.get_bool("allowNew").unwrap_or(false);
             let lpm_skills_preference =

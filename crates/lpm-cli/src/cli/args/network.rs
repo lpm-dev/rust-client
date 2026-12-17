@@ -166,8 +166,14 @@ pub(crate) struct CreateArgs {
     #[arg(value_name = "INITIALIZER", value_parser = super::parsers::parse_initializer)]
     pub(crate) package: String,
     /// Force reinstall (ignore cache).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prefer_offline")]
     pub(crate) refresh: bool,
+    /// Prefer cached registry metadata (up to 24h stale) before revalidating over the network.
+    #[arg(long, conflicts_with_all = ["refresh", "no_prefer_offline"])]
+    pub(crate) prefer_offline: bool,
+    /// Disable `--prefer-offline` for this invocation even if configured via env or config files.
+    #[arg(long, conflicts_with = "prefer_offline")]
+    pub(crate) no_prefer_offline: bool,
     /// Allow recently published packages for this run.
     #[arg(long)]
     pub(crate) allow_new: bool,
@@ -187,8 +193,14 @@ pub(crate) struct DlxArgs {
     /// Package to run (e.g., cowsay, create-next-app@latest).
     pub(crate) package: String,
     /// Force reinstall (ignore cache).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prefer_offline")]
     pub(crate) refresh: bool,
+    /// Prefer cached registry metadata (up to 24h stale) before revalidating over the network.
+    #[arg(long, conflicts_with_all = ["refresh", "no_prefer_offline"])]
+    pub(crate) prefer_offline: bool,
+    /// Disable `--prefer-offline` for this invocation even if configured via env or config files.
+    #[arg(long, conflicts_with = "prefer_offline")]
+    pub(crate) no_prefer_offline: bool,
     /// Allow recently published packages for this dlx run.
     #[arg(long)]
     pub(crate) allow_new: bool,

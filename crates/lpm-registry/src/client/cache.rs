@@ -594,6 +594,21 @@ impl OpenedMetadataCacheEntry {
             .filter(|remaining| *remaining <= self.header.fresh_for)
     }
 
+    /// Remaining freshness for a `UseFresh` read, falling back to the bounded
+    /// `--prefer-offline` staleness window when enabled and the registry did
+    /// not forbid stale reuse (`no-cache` / `must-revalidate`).
+    pub(super) fn effective_remaining_freshness(
+        &self,
+        prefer_offline_max_staleness: Option<std::time::Duration>,
+    ) -> Option<std::time::Duration> {
+        if let Some(remaining) = self.remaining_freshness() {
+            return Some(remaining);
+        }
+        prefer_offline_max_staleness
+            .filter(|&window| self.reflects_registry_within(window))
+            .map(|_| std::time::Duration::ZERO)
+    }
+
     /// Whether this entry shows the registry as it stood no longer than
     /// `window` ago: it records when the registry last validated it, and a
     /// shared cache in front of the registry may have held that answer for
@@ -1579,9 +1594,10 @@ impl RegistryClient {
 
     pub(super) async fn read_fresh_metadata_cache_content_id(&self, key: &str) -> Option<u128> {
         let path = self.cache_path(key)?;
+        let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
         tokio::task::spawn_blocking(move || {
             let opened = open_metadata_cache_entry(&path)?;
-            remaining_cache_freshness(opened.modified)?;
+            opened.effective_remaining_freshness(prefer_offline_max_staleness)?;
             Some(opened.header.content_id)
         })
         .await
@@ -1606,13 +1622,17 @@ impl RegistryClient {
         key: &str,
     ) -> Option<MetadataCacheEntry<T>> {
         let path = self.cache_path(key)?;
+        let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
         let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_read");
         tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
         let worker_span = span.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _entered = worker_span.enter();
             tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
-            let result = Self::read_metadata_cache_path_entry_as::<T>(&path);
+            let result = Self::read_metadata_cache_path_entry_with_staleness_as::<T>(
+                &path,
+                prefer_offline_max_staleness,
+            );
             tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, cached = result.is_some());
             result
         }).await;
@@ -1652,8 +1672,18 @@ impl RegistryClient {
     pub(super) fn read_metadata_cache_path_entry_as<T: serde::de::DeserializeOwned>(
         path: &std::path::Path,
     ) -> Option<MetadataCacheEntry<T>> {
+        Self::read_metadata_cache_path_entry_with_staleness_as(path, None)
+    }
+
+    pub(super) fn read_metadata_cache_path_entry_with_staleness_as<
+        T: serde::de::DeserializeOwned,
+    >(
+        path: &std::path::Path,
+        prefer_offline_max_staleness: Option<std::time::Duration>,
+    ) -> Option<MetadataCacheEntry<T>> {
         let mut entry = open_metadata_cache_entry(path)?;
-        let remaining_freshness = entry.remaining_freshness()?;
+        let remaining_freshness =
+            entry.effective_remaining_freshness(prefer_offline_max_staleness)?;
         let value = decode_metadata_cache_payload(&mut entry.reader)?;
         Some(MetadataCacheEntry {
             value,
@@ -1717,6 +1747,7 @@ impl RegistryClient {
     ) -> Option<MetadataCacheEntry<CachedResolution<T, P>>> {
         let path = self.cache_path(key)?;
         let mutation = self.metadata_cache_mutation(&path);
+        let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
         let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_read");
         tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
         let worker_span = span.clone();
@@ -1727,7 +1758,8 @@ impl RegistryClient {
                 .content_revision
                 .load(std::sync::atomic::Ordering::Acquire);
             let result = open_metadata_cache_entry(&path).and_then(|entry| {
-                let remaining_freshness = entry.remaining_freshness()?;
+                let remaining_freshness =
+                    entry.effective_remaining_freshness(prefer_offline_max_staleness)?;
                 let etag = entry.header.etag.clone();
                 Some(MetadataCacheEntry {
                     value: entry.resolve(&path, Arc::clone(&mutation), content_revision)?,
@@ -1744,9 +1776,14 @@ impl RegistryClient {
     }
 
     /// [`Self::read_metadata_cache_resolution_async`] under `freshness`, in
-    /// one read: a fresh entry, or under
-    /// [`MetadataFreshness::ValidatedWithin`] an expired one that still shows
-    /// the registry within the window. The flag tells which.
+    /// one read: a fresh entry, an expired one accepted under
+    /// [`MetadataFreshness::ValidatedWithin`], or an expired one accepted under
+    /// `--prefer-offline`'s bounded staleness window.
+    ///
+    /// The boolean flag reports ONLY whether the entry was accepted via
+    /// [`MetadataFreshness::ValidatedWithin`] (the release-age window), never
+    /// `--prefer-offline` alone, so unsatisfied ranges under `--prefer-offline`
+    /// trigger normal network revalidation rather than release-age rejection.
     pub(super) async fn read_metadata_cache_resolution_under_async<
         T: serde::de::DeserializeOwned + Send + 'static,
         P: MetadataProjection,
@@ -1757,6 +1794,7 @@ impl RegistryClient {
     ) -> Option<(CachedResolution<T, P>, bool)> {
         let path = self.cache_path(key)?;
         let mutation = self.metadata_cache_mutation(&path);
+        let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
         let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_read");
         tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
         let worker_span = span.clone();
@@ -1768,13 +1806,21 @@ impl RegistryClient {
                 .load(std::sync::atomic::Ordering::Acquire);
             let result = open_metadata_cache_entry(&path).and_then(|entry| {
                 let expired = entry.remaining_freshness().is_none();
-                let usable = !expired
-                    || matches!(freshness, MetadataFreshness::ValidatedWithin(window)
+                let within_release_age = expired
+                    && matches!(freshness, MetadataFreshness::ValidatedWithin(window)
                         if entry.reflects_registry_within(window));
+                let within_prefer_offline = expired
+                    && !within_release_age
+                    && prefer_offline_max_staleness
+                        .is_some_and(|window| entry.reflects_registry_within(window));
+                let usable = !expired || within_release_age || within_prefer_offline;
                 if !usable {
                     return None;
                 }
-                Some((entry.resolve(&path, Arc::clone(&mutation), content_revision)?, expired))
+                Some((
+                    entry.resolve(&path, Arc::clone(&mutation), content_revision)?,
+                    within_release_age,
+                ))
             });
             tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, cached = result.is_some());
             result

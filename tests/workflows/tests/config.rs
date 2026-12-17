@@ -1801,6 +1801,7 @@ fn config_list_json_reports_every_known_effective_key() {
             "skills.other-packages",
             "skills.security-provider",
             "audit-after-install",
+            "prefer-offline",
             "linker",
             "workspace-concurrency",
             "tunnel.relay-url",
@@ -1817,6 +1818,7 @@ fn config_list_json_reports_every_known_effective_key() {
         ("install-time-source-analysis", serde_json::json!(false)),
         ("socket.firewall", serde_json::json!(false)),
         ("block-exotic-subdeps", serde_json::json!(true)),
+        ("prefer-offline", serde_json::json!(false)),
     ] {
         let entry = entries.iter().find(|entry| entry["key"] == key).unwrap();
         assert_eq!(entry["value"], expected, "unexpected default for {key}");

@@ -889,19 +889,36 @@ async fn fetch_metadata(
                     "invalid LPM dependency name `{name}`: {error}"
                 ))
             })?;
-            client
-                .revalidate_package_metadata_with_timings(&package)
-                .await
-                .map(|result| result.metadata)
+            if client.prefer_offline() {
+                client.get_package_metadata(&package).await
+            } else {
+                client
+                    .revalidate_package_metadata_with_timings(&package)
+                    .await
+                    .map(|result| result.metadata)
+            }
         }
-        MetadataRoute::PublicNpm => client
-            .revalidate_npm_metadata_direct_with_timings(name)
-            .await
-            .map(|result| result.metadata),
+        MetadataRoute::PublicNpm => {
+            if client.prefer_offline() {
+                client
+                    .get_npm_metadata_direct_with_timings(name)
+                    .await
+                    .map(|result| result.metadata)
+            } else {
+                client
+                    .revalidate_npm_metadata_direct_with_timings(name)
+                    .await
+                    .map(|result| result.metadata)
+            }
+        }
         MetadataRoute::ConfiguredRegistry => {
-            client
-                .revalidate_npm_package_metadata_proxy_only(name)
-                .await
+            if client.prefer_offline() {
+                client.get_npm_package_metadata_proxy_only(name).await
+            } else {
+                client
+                    .revalidate_npm_package_metadata_proxy_only(name)
+                    .await
+            }
         }
     }
 }

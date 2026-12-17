@@ -16,6 +16,7 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
         | "strict-peer-dependencies"
         | "auto-install-peers"
         | "audit-after-install"
+        | "prefer-offline"
         | "force-security-floor"
         | "allowNew"
         | "autoBuild"

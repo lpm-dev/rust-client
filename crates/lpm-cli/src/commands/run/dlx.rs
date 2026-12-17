@@ -236,15 +236,17 @@ async fn install_dlx_target(
         .expected_identity
         .as_ref()
         .map(|expected| expected.version.as_str());
-    client.invalidate_routed_metadata_cache(
-        &lpm_registry::UpstreamRoute::NpmDirect,
-        &target.package_name,
-        expected_version,
-    );
-    if let route @ lpm_registry::UpstreamRoute::Custom { .. } =
-        caller_routes.route_for_package(&target.package_name)
-    {
-        client.invalidate_routed_metadata_cache(&route, &target.package_name, expected_version);
+    if options.refresh || !client.prefer_offline() {
+        client.invalidate_routed_metadata_cache(
+            &lpm_registry::UpstreamRoute::NpmDirect,
+            &target.package_name,
+            expected_version,
+        );
+        if let route @ lpm_registry::UpstreamRoute::Custom { .. } =
+            caller_routes.route_for_package(&target.package_name)
+        {
+            client.invalidate_routed_metadata_cache(&route, &target.package_name, expected_version);
+        }
     }
 
     // With stdout reserved for the tool, the install is quiet, and what

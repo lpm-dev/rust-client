@@ -144,6 +144,10 @@ impl EffectiveConfig {
             &mut entries,
             &package_json,
             root_package,
+            &project_toml,
+            &project_toml_path,
+            workspace_toml,
+            &workspace_toml_path,
             &global,
             &global_path,
             &user_source,
@@ -1166,10 +1170,15 @@ fn add_firewall_policy_entries(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_install_entries(
     entries: &mut Vec<EffectiveConfigEntry>,
     package: &lpm_workspace::PackageJson,
     root_package: &lpm_workspace::PackageJson,
+    project_toml: &toml::map::Map<String, toml::Value>,
+    project_toml_path: &Path,
+    workspace_toml: &toml::map::Map<String, toml::Value>,
+    workspace_toml_path: &Path,
     global: &GlobalConfig,
     global_path: &Path,
     user_source: &str,
@@ -1280,6 +1289,44 @@ fn add_install_entries(
         if audit_env_value.is_some() {
             "LPM_AUDIT_AFTER_INSTALL"
         } else if configured_audit.is_some() {
+            user_source
+        } else {
+            DEFAULT_SOURCE
+        },
+        GROUP_INSTALL,
+    ));
+
+    let prefer_offline_env = crate::prefer_offline_config::read_prefer_offline_env()?;
+    let project_prefer_offline = crate::prefer_offline_config::read_prefer_offline_from_table(
+        project_toml,
+        project_toml_path,
+    )?;
+    let workspace_prefer_offline =
+        if !lpm_workspace::is_same_directory(project_toml_path, workspace_toml_path) {
+            crate::prefer_offline_config::read_prefer_offline_from_table(
+                workspace_toml,
+                workspace_toml_path,
+            )?
+        } else {
+            None
+        };
+    let global_prefer_offline =
+        crate::prefer_offline_config::read_prefer_offline_from_table(global.table(), global_path)?;
+    let prefer_offline = prefer_offline_env
+        .or(project_prefer_offline)
+        .or(workspace_prefer_offline)
+        .or(global_prefer_offline)
+        .unwrap_or(false);
+    entries.push(EffectiveConfigEntry::new(
+        crate::prefer_offline_config::PREFER_OFFLINE_KEY,
+        prefer_offline,
+        if prefer_offline_env.is_some() {
+            crate::prefer_offline_config::PREFER_OFFLINE_ENV
+        } else if project_prefer_offline.is_some() {
+            PROJECT_TOML_SOURCE
+        } else if workspace_prefer_offline.is_some() {
+            "workspace lpm.toml"
+        } else if global_prefer_offline.is_some() {
             user_source
         } else {
             DEFAULT_SOURCE

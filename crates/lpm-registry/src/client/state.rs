@@ -466,6 +466,14 @@ impl From<TimedPreferredResolution<super::NoProjection>> for TimedPreferredMetad
     }
 }
 
+/// Default maximum staleness accepted by `--prefer-offline` metadata lookups.
+///
+/// Bounded to 24 hours so stale cache reuse never blinds registry takedowns
+/// indefinitely while still serving normal offline-preferring workflows without
+/// unnecessary revalidation round trips.
+pub const DEFAULT_PREFER_OFFLINE_MAX_STALENESS: std::time::Duration =
+    std::time::Duration::from_secs(24 * 3600);
+
 /// How old a cached metadata entry may be and still answer a lookup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MetadataFreshness {
@@ -742,6 +750,9 @@ pub struct RegistryClient {
     pub(super) worker_metadata_http3_enabled: bool,
     /// Lazily-built HTTP/3-capable client for Worker-routed metadata.
     pub(super) worker_metadata_http3_client: Arc<tokio::sync::Mutex<Option<reqwest::Client>>>,
+    /// Bounded staleness window for `--prefer-offline` `UseFresh` metadata reads.
+    /// `Revalidate` / `Reload` requests and security gates always bypass this.
+    pub(super) prefer_offline_max_staleness: Option<std::time::Duration>,
 }
 
 // ============================================================================

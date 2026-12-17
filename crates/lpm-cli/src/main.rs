@@ -54,6 +54,7 @@ mod patch_fs;
 pub mod patch_state;
 pub mod path_onboarding;
 pub mod precedence;
+mod prefer_offline_config;
 mod private_cache_dir;
 mod privilege;
 mod project_fs;
