@@ -49,10 +49,11 @@
 //! still written.
 
 use lpm_common::LpmError;
-use lpm_lockfile::Lockfile;
+use lpm_lockfile::{Lockfile, LockfilePatchApplied};
 use lpm_migrate::backup::resolve_manifest_path;
 use lpm_migrate::pnpm::clean_pnpm_key;
 use lpm_workspace::PackageJson;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Outcome of analyzing `package.json > pnpm.patchedDependencies`
@@ -62,6 +63,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub struct PnpmPatchesPlan {
     pub to_apply: Vec<PatchTranslation>,
+    pub allow_unused_patches: Option<bool>,
     pub conflicts: Vec<PatchConflict>,
     pub parse_errors: Vec<KeyParseError>,
     pub unsupported_shapes: Vec<UnsupportedShape>,
@@ -95,9 +97,13 @@ pub struct PatchTranslation {
     pub dest_relative: String,
     /// Absolute destination (may not exist yet).
     pub dest_absolute: PathBuf,
-    /// SRI integrity hash from the migrated lockfile — written to the
-    /// `originalIntegrity` field on the LPM manifest entry.
-    pub integrity: String,
+    /// SRI integrity hash from the migrated lockfile for exact pins —
+    /// written to `originalIntegrity` in `package.json` and `lpm.lock`.
+    /// `None` for semver range and unversioned keys (which store per-version
+    /// integrities in `applied` inside `lpm.lock` v16).
+    pub integrity: Option<String>,
+    /// Per-version applied integrities for range/unversioned patches.
+    pub applied: BTreeMap<String, LockfilePatchApplied>,
     /// True iff source and destination resolve to the same canonical
     /// path. The migrate handler skips the copy in this case (and the
     /// destination is NOT added to the backup chain — there's no write
@@ -192,13 +198,14 @@ impl PnpmPatchesPlan {
 
     /// True iff there are translations to apply after validation passed.
     pub fn has_entries(&self) -> bool {
-        !self.to_apply.is_empty()
+        !self.to_apply.is_empty() || self.allow_unused_patches.is_some()
     }
 
     /// True iff there is nothing to translate AND no errors.
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.to_apply.is_empty()
+            && self.allow_unused_patches.is_none()
             && self.conflicts.is_empty()
             && self.parse_errors.is_empty()
             && self.unsupported_shapes.is_empty()
@@ -221,21 +228,52 @@ pub fn build_plan(
     project_dir: &Path,
     lockfile: &Lockfile,
 ) -> Result<PnpmPatchesPlan, LpmError> {
-    let pnpm = match pkg.pnpm.as_ref() {
-        Some(p) => p,
-        None => return Ok(PnpmPatchesPlan::default()),
-    };
-
-    if pnpm.patched_dependencies.is_null() {
-        return Ok(PnpmPatchesPlan::default());
+    let mut merged_entries: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    let workspace_yaml_patches =
+        lpm_workspace::read_pnpm_workspace_patched_dependencies(project_dir)
+            .map_err(|e| LpmError::Migrate(e.to_string()))?;
+    for (k, v) in workspace_yaml_patches {
+        merged_entries.insert(k, serde_json::Value::String(v));
     }
 
-    let entries = pnpm.patched_dependencies.as_object().ok_or_else(|| {
-        LpmError::Migrate(format!(
-            "package.json > pnpm.patchedDependencies must be an object, got {}",
-            json_kind(&pnpm.patched_dependencies)
-        ))
-    })?;
+    if let Some(pnpm) = pkg.pnpm.as_ref()
+        && !pnpm.patched_dependencies.is_null()
+    {
+        let entries = pnpm.patched_dependencies.as_object().ok_or_else(|| {
+            LpmError::Migrate(format!(
+                "package.json > pnpm.patchedDependencies must be an object, got {}",
+                json_kind(&pnpm.patched_dependencies)
+            ))
+        })?;
+        for (k, v) in entries {
+            merged_entries.insert(k.clone(), v.clone());
+        }
+    }
+
+    let pnpm_allow_unused = pkg
+        .pnpm
+        .as_ref()
+        .and_then(|p| p.allow_unused_patches)
+        .or_else(|| {
+            lpm_workspace::read_pnpm_workspace_allow_unused_patches(project_dir)
+                .ok()
+                .flatten()
+        });
+    let lpm_allow_unused = pkg.lpm.as_ref().and_then(|l| l.allow_unused_patches);
+    let allow_unused_to_set = match (pnpm_allow_unused, lpm_allow_unused) {
+        (Some(val), None) => Some(val),
+        _ => None,
+    };
+    let effective_allow_unused = lpm_allow_unused.or(pnpm_allow_unused).unwrap_or(false);
+
+    if merged_entries.is_empty() {
+        return Ok(PnpmPatchesPlan {
+            allow_unused_patches: allow_unused_to_set,
+            ..PnpmPatchesPlan::default()
+        });
+    }
+
+    let entries = &merged_entries;
 
     let lpm_patches = pkg
         .lpm
@@ -244,19 +282,19 @@ pub fn build_plan(
         .cloned()
         .unwrap_or_default();
 
-    let lockfile_integrities: std::collections::HashMap<(&str, &str), Option<&str>> =
-        if entries.is_empty() {
-            std::collections::HashMap::new()
-        } else {
-            let mut map = std::collections::HashMap::with_capacity(lockfile.packages.len());
-            for package in &lockfile.packages {
-                map.entry((package.name.as_str(), package.version.as_str()))
-                    .or_insert(package.integrity.as_deref());
-            }
-            map
-        };
+    let lockfile_integrities: std::collections::HashMap<(&str, &str), Option<&str>> = {
+        let mut map = std::collections::HashMap::with_capacity(lockfile.packages.len());
+        for package in &lockfile.packages {
+            map.entry((package.name.as_str(), package.version.as_str()))
+                .or_insert(package.integrity.as_deref());
+        }
+        map
+    };
 
-    let mut plan = PnpmPatchesPlan::default();
+    let mut plan = PnpmPatchesPlan {
+        allow_unused_patches: allow_unused_to_set,
+        ..PnpmPatchesPlan::default()
+    };
 
     for (raw_key, value) in entries {
         // ── Shape ────────────────────────────────────────────────
@@ -328,42 +366,103 @@ pub fn build_plan(
 
         // ── Key parse + integrity lookup ─────────────────────────
         let cleaned_key = clean_pnpm_key(raw_key).to_string();
-        let (name, version) = match split_name_version(&cleaned_key) {
-            Some(pair) => pair,
-            None => {
+        let parsed = match crate::patch_engine::parse_persisted_patch_key(&cleaned_key) {
+            Ok(parsed) => parsed,
+            Err(_) => {
                 plan.parse_errors.push(KeyParseError {
                     key: raw_key.clone(),
-                    reason: "key is not `name@version`-shaped",
+                    reason: "key is not a valid package selector (`name@version`, `name@range`, or `name`)",
                 });
                 continue;
             }
         };
 
-        let integrity = match lookup_integrity_indexed(&lockfile_integrities, &name, &version) {
-            IntegrityLookup::Found(integrity) => integrity,
-            IntegrityLookup::NotInLockfile => {
-                plan.integrity_misses.push(IntegrityMiss {
-                    key: raw_key.clone(),
-                    name,
-                    version,
-                    reason: IntegrityMissReason::NotInLockfile,
-                });
-                continue;
+        let (integrity, applied, is_exact) = match &parsed {
+            crate::patch_engine::ParsedPatchKey::Exact { name, version } => {
+                match lookup_integrity_indexed(&lockfile_integrities, name, version) {
+                    IntegrityLookup::Found(integrity) => (Some(integrity), BTreeMap::new(), true),
+                    IntegrityLookup::NotInLockfile => {
+                        if effective_allow_unused {
+                            plan.integrity_misses.push(IntegrityMiss {
+                                key: raw_key.clone(),
+                                name: name.clone(),
+                                version: version.clone(),
+                                reason: IntegrityMissReason::NotInLockfile,
+                            });
+                            continue;
+                        }
+                        plan.integrity_misses.push(IntegrityMiss {
+                            key: raw_key.clone(),
+                            name: name.clone(),
+                            version: version.clone(),
+                            reason: IntegrityMissReason::NotInLockfile,
+                        });
+                        continue;
+                    }
+                    IntegrityLookup::NoIntegrity => {
+                        plan.integrity_misses.push(IntegrityMiss {
+                            key: raw_key.clone(),
+                            name: name.clone(),
+                            version: version.clone(),
+                            reason: IntegrityMissReason::LockfileMissingIntegrity,
+                        });
+                        continue;
+                    }
+                }
             }
-            IntegrityLookup::NoIntegrity => {
-                plan.integrity_misses.push(IntegrityMiss {
-                    key: raw_key.clone(),
-                    name,
-                    version,
-                    reason: IntegrityMissReason::LockfileMissingIntegrity,
-                });
-                continue;
+            crate::patch_engine::ParsedPatchKey::Range { name, .. }
+            | crate::patch_engine::ParsedPatchKey::Unversioned { name } => {
+                let mut applied = BTreeMap::new();
+                let mut missing_integrity_version = None;
+                let mut matched_any = false;
+                for package in &lockfile.packages {
+                    if parsed.matches(&package.name, &package.version) {
+                        matched_any = true;
+                        match package.integrity.as_deref() {
+                            Some(integ) if !integ.is_empty() => {
+                                applied.insert(
+                                    package.version.clone(),
+                                    LockfilePatchApplied {
+                                        original_integrity: integ.to_string(),
+                                    },
+                                );
+                            }
+                            _ => {
+                                missing_integrity_version = Some(package.version.clone());
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(version) = missing_integrity_version {
+                    plan.integrity_misses.push(IntegrityMiss {
+                        key: raw_key.clone(),
+                        name: name.clone(),
+                        version,
+                        reason: IntegrityMissReason::LockfileMissingIntegrity,
+                    });
+                    continue;
+                }
+                if !matched_any && !effective_allow_unused {
+                    plan.integrity_misses.push(IntegrityMiss {
+                        key: raw_key.clone(),
+                        name: name.clone(),
+                        version: cleaned_key.clone(),
+                        reason: IntegrityMissReason::NotInLockfile,
+                    });
+                    continue;
+                }
+                (None, applied, false)
             }
         };
 
         // ── Destination resolution + self-copy / pre-exists flags ─
-        let safe_key = cleaned_key.replace('/', "__");
-        let dest_relative = format!("patches/{safe_key}.patch");
+        let dest_relative = if is_exact {
+            let safe_key = cleaned_key.replace('/', "__");
+            format!("patches/{safe_key}.patch")
+        } else {
+            crate::commands::patch::patch_file_relative_path(parsed.name(), &cleaned_key)
+        };
         let dest_absolute = project_dir.join(&dest_relative);
         lpm_migrate::backup::validate_output_path(project_dir, &dest_absolute)?;
 
@@ -392,6 +491,7 @@ pub fn build_plan(
             dest_relative,
             dest_absolute,
             integrity,
+            applied,
             is_self_copy,
         });
     }
@@ -410,22 +510,6 @@ fn json_kind(v: &serde_json::Value) -> &'static str {
         serde_json::Value::Array(_) => "array",
         serde_json::Value::Object(_) => "object",
     }
-}
-
-/// Split `name@version` at the LAST `@` that isn't position 0 (handles
-/// scoped names like `@scope/foo@1.0.0` correctly).
-fn split_name_version(key: &str) -> Option<(String, String)> {
-    let at_pos = key
-        .char_indices()
-        .rev()
-        .find(|&(i, c)| c == '@' && i > 0)
-        .map(|(i, _)| i)?;
-    let (name, rest) = key.split_at(at_pos);
-    let version = &rest[1..];
-    if name.is_empty() || version.is_empty() {
-        return None;
-    }
-    Some((name.to_string(), version.to_string()))
 }
 
 enum IntegrityLookup {
@@ -570,7 +654,7 @@ mod tests {
         let t = &plan.to_apply[0];
         assert_eq!(t.lpm_key, "react@18.0.0");
         assert_eq!(t.dest_relative, "patches/react@18.0.0.patch");
-        assert_eq!(t.integrity, "sha512-abc");
+        assert_eq!(t.integrity.as_deref(), Some("sha512-abc"));
         assert!(t.is_self_copy, "src already at canonical dest is self-copy");
 
         assert!(!plan.has_blocking_errors());
@@ -904,12 +988,12 @@ mod tests {
     }
 
     #[test]
-    fn build_plan_unparseable_key_no_at() {
+    fn build_plan_rejects_unparseable_dist_tag_selector() {
         let (dir, _) = with_patch_file("diff", "patches/x.patch");
         let pkg_json = r#"{
             "name": "x",
             "pnpm": {
-                "patchedDependencies": { "no-at-sign-key": "patches/x.patch" }
+                "patchedDependencies": { "react@latest": "patches/x.patch" }
             }
         }"#;
         let pkg: PackageJson = serde_json::from_str(pkg_json).unwrap();
@@ -917,7 +1001,7 @@ mod tests {
 
         let plan = build_plan(&pkg, dir.path(), &lf).unwrap();
         assert_eq!(plan.parse_errors.len(), 1);
-        assert_eq!(plan.parse_errors[0].key, "no-at-sign-key");
+        assert_eq!(plan.parse_errors[0].key, "react@latest");
     }
 
     #[test]
@@ -929,7 +1013,7 @@ mod tests {
                 "patchedDependencies": {
                     "ok@1.0.0": "patches/ok.patch",
                     "bad-shape@1.0.0": { "version": "1.0.0" },
-                    "no-at-key": "patches/ok.patch",
+                    "bad-selector@latest": "patches/ok.patch",
                     "absolute@1.0.0": "/etc/passwd",
                     "ghost@1.0.0": "patches/ok.patch"
                 }
@@ -946,5 +1030,36 @@ mod tests {
         assert_eq!(plan.path_violations.len(), 1);
         assert_eq!(plan.integrity_misses.len(), 1);
         assert!(plan.has_blocking_errors());
+    }
+
+    #[test]
+    fn build_plan_migrates_range_patch_and_pnpm_workspace_yaml_with_allow_unused_patches() {
+        let (dir, _) = with_patch_file("diff", "patches/lodash-range.patch");
+        std::fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\nallowUnusedPatches: true\npatchedDependencies:\n  lodash@^4.17.0: patches/lodash-range.patch\n",
+        )
+        .unwrap();
+        let pkg = pkg_from(r#"{"name": "root"}"#);
+        let lf = lockfile_with(&[
+            ("lodash", "4.17.20", Some("sha512-v20")),
+            ("lodash", "4.17.21", Some("sha512-v21")),
+        ]);
+
+        let plan = build_plan(&pkg, dir.path(), &lf).unwrap();
+        assert!(!plan.has_blocking_errors(), "{plan:?}");
+        assert_eq!(plan.allow_unused_patches, Some(true));
+        assert_eq!(plan.to_apply.len(), 1);
+        let t = &plan.to_apply[0];
+        assert_eq!(t.lpm_key, "lodash@^4.17.0");
+        assert!(t.integrity.is_none());
+        assert_eq!(t.applied.len(), 2);
+        assert_eq!(t.applied["4.17.20"].original_integrity, "sha512-v20");
+        assert_eq!(t.applied["4.17.21"].original_integrity, "sha512-v21");
+        assert!(
+            !t.dest_relative.contains('^'),
+            "range destination must be Windows-safe: {}",
+            t.dest_relative
+        );
     }
 }

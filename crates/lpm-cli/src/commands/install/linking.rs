@@ -778,6 +778,7 @@ pub(super) async fn run_link_and_finish(
     own_workspace_peers: &OwnWorkspacePeers,
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
     omitted_patch_targets: &HashSet<(String, String)>,
+    allow_unused_patches: bool,
     // same CLI-side policy override as
     // [`run_with_options`]. Reached via the lockfile fast path when
     // `run_with_options` short-circuits resolution; both paths must
@@ -838,8 +839,13 @@ pub(super) async fn run_link_and_finish(
         .as_ref()
         .map(|l| l.patched_dependencies.clone())
         .unwrap_or_default();
-    let patch_fingerprints =
-        compute_patch_fingerprints(&current_patches_for_link, current_lockfile_patches)?;
+    let patch_fingerprints = compute_patch_fingerprints(
+        &current_patches_for_link,
+        current_lockfile_patches,
+        packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str())),
+    )?;
 
     let source_index = source_dependency_index(&packages);
     let linked_member_dirs = workspace::linked_member_dirs_for_packages(project_dir, &packages);
@@ -972,7 +978,10 @@ pub(super) async fn run_link_and_finish(
             object_integrity_policy,
         )
     });
-    let applied_patches = apply_patches_for_install(
+    let ApplyPatchesOutcome {
+        applied: applied_patches,
+        unused: unused_patches,
+    } = apply_patches_for_install(
         &current_patches,
         current_lockfile_patches,
         &link_result,
@@ -981,6 +990,9 @@ pub(super) async fn run_link_and_finish(
         omitted_patch_targets,
         store_version.uses_virtual_store(),
         lpm_root,
+        true,
+        allow_unused_patches,
+        json_output,
     )?;
 
     if !applied_patches.is_empty()
@@ -1291,6 +1303,9 @@ pub(super) async fn run_link_and_finish(
             current_patches.len(),
             patch_state::compute_fingerprint(&current_patches),
         );
+        if !unused_patches.is_empty() {
+            json["unused_patches"] = serde_json::json!(unused_patches);
+        }
         // surface the install-time blocked set so
         // agents and CI can drive `lpm approve-scripts` without re-scanning.
         // Mirrors the online path.

@@ -429,8 +429,46 @@ fn the_workspace_package_id_covers_peer_edge_optionality_from_version_14() {
 
 #[test]
 fn the_current_lockfile_version_records_optional_peer_edges() {
-    assert_eq!(LOCKFILE_VERSION, 15);
-    assert_eq!(LOCKFILE_VERSION, LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES);
+    assert_eq!(LOCKFILE_VERSION, 16);
+    const {
+        assert!(LOCKFILE_VERSION >= LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES);
+    }
+    assert_eq!(LOCKFILE_VERSION, LOCKFILE_VERSION_WITH_RANGE_PATCHES);
+}
+
+#[test]
+fn range_patch_metadata_is_rejected_before_version_16_and_v15_upgrades_to_v16() {
+    let mut lf = lockfile_with_an_optional_peer_edge();
+    lf.metadata.lockfile_version = LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES;
+    assert_eq!(
+        lf.upgradable_version(),
+        LOCKFILE_VERSION_WITH_RANGE_PATCHES,
+        "v15 lockfile with peer edges must upgrade to v16, never downgrade to v14"
+    );
+
+    lf.patches.insert(
+        "lodash@^4.0.0".to_string(),
+        LockfilePatch {
+            path: "patches/lodash-range.patch".to_string(),
+            sha256: "sha256-abc".to_string(),
+            original_integrity: None,
+            applied: BTreeMap::from([(
+                "4.17.21".to_string(),
+                LockfilePatchApplied {
+                    original_integrity: "sha512-orig".to_string(),
+                },
+            )]),
+        },
+    );
+    let err = lf
+        .to_toml()
+        .expect_err("range patch metadata must be rejected below v16");
+    assert!(err.to_string().contains("range-patch metadata"), "{err}");
+
+    lf.metadata.lockfile_version = LOCKFILE_VERSION_WITH_RANGE_PATCHES;
+    let encoded = lf.to_toml().expect("v16 encodes range patch metadata");
+    let decoded = Lockfile::from_toml(&encoded).expect("v16 decodes range patch metadata");
+    assert_eq!(decoded, lf);
 }
 
 fn at_version(mut lockfile: Lockfile, lockfile_version: u32) -> Lockfile {
@@ -495,7 +533,11 @@ fn a_lockfile_before_version_14_cannot_mark_a_peer_edge_optional() {
         .to_toml()
         .expect_err("a version 13 writer has no optional peer edges");
     let current = lockfile_with_an_optional_peer_edge().to_toml().unwrap();
-    let older = current.replacen("lockfile-version = 15", "lockfile-version = 13", 1);
+    let older = current.replacen(
+        &format!("lockfile-version = {LOCKFILE_VERSION}"),
+        "lockfile-version = 13",
+        1,
+    );
     assert_ne!(older, current, "the fixture names its version");
     let read_error = Lockfile::from_toml(&older).expect_err("a version 13 file has none either");
 
@@ -798,9 +840,12 @@ fn a_lockfile_records_optional_dependency_edges_only_from_version_14_and_only_fo
         .to_toml()
         .expect_err("a version 13 writer records no optional dependency edges");
     let current = lockfile_with_a_dependency_edge(true).to_toml().unwrap();
-    let read_error =
-        Lockfile::from_toml(&current.replacen("lockfile-version = 15", "lockfile-version = 13", 1))
-            .expect_err("a version 13 file records none either");
+    let read_error = Lockfile::from_toml(&current.replacen(
+        &format!("lockfile-version = {LOCKFILE_VERSION}"),
+        "lockfile-version = 13",
+        1,
+    ))
+    .expect_err("a version 13 file records none either");
     for error in [write_error, read_error] {
         assert!(error.to_string().contains("optional dependency"), "{error}");
     }
@@ -1797,7 +1842,8 @@ fn patch_records_round_trip_through_toml() {
         LockfilePatch {
             path: "patches/lodash@4.17.21.patch".to_string(),
             sha256: "sha256-0123456789abcdef".to_string(),
-            original_integrity: "sha512-original".to_string(),
+            original_integrity: Some("sha512-original".to_string()),
+            applied: BTreeMap::new(),
         },
     );
     let toml = lf.to_toml().expect("serialize patch records");
@@ -6346,7 +6392,8 @@ fn project_importer_to_toml_matches_materialized_projection_serialization() {
                 LockfilePatch {
                     path: "patches/app-dep.patch".to_string(),
                     sha256: format!("sha256-{}", "12".repeat(32)),
-                    original_integrity: sri.to_string(),
+                    original_integrity: Some(sri.to_string()),
+                    applied: BTreeMap::new(),
                 },
             );
             standalone.catalogs.insert(

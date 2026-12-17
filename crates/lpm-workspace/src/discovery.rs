@@ -1676,6 +1676,10 @@ struct PnpmWorkspaceManifest {
         deserialize_with = "deserialize_present_yaml_value"
     )]
     package_extensions: Option<serde_yaml::Value>,
+    #[serde(default, rename = "allowUnusedPatches")]
+    allow_unused_patches: Option<bool>,
+    #[serde(default, rename = "patchedDependencies")]
+    patched_dependencies: HashMap<String, String>,
 }
 
 fn deserialize_present_yaml_value<'de, D>(
@@ -1707,6 +1711,8 @@ struct PnpmWorkspaceConfig {
     overrides: HashMap<String, String>,
     unsupported_override_values: Vec<String>,
     package_extensions: Option<serde_yaml::Value>,
+    allow_unused_patches: Option<bool>,
+    patched_dependencies: HashMap<String, String>,
 }
 
 impl PnpmWorkspaceManifest {
@@ -1747,6 +1753,8 @@ impl PnpmWorkspaceManifest {
             overrides,
             unsupported_override_values,
             package_extensions,
+            allow_unused_patches: self.allow_unused_patches,
+            patched_dependencies: self.patched_dependencies,
         }
     }
 }
@@ -1878,7 +1886,34 @@ fn merge_pnpm_workspace_config(
         let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
         lpm.workspace_yaml_package_extensions = Some(json_extensions);
     }
+    if let Some(allow_unused_patches) = config.allow_unused_patches {
+        let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
+        if lpm.allow_unused_patches.is_none() {
+            lpm.allow_unused_patches = Some(allow_unused_patches);
+        }
+    }
     Ok(())
+}
+
+/// Read `patchedDependencies` (selector -> relative path) from `<root>/pnpm-workspace.yaml`
+/// if present. Used by `lpm migrate` to import pnpm v10+ YAML patch registrations.
+pub fn read_pnpm_workspace_patched_dependencies(
+    root: &Path,
+) -> Result<HashMap<String, String>, WorkspaceError> {
+    let Some(config) = read_pnpm_workspace(&root.join("pnpm-workspace.yaml"))? else {
+        return Ok(HashMap::new());
+    };
+    Ok(config.patched_dependencies)
+}
+
+/// Read `allowUnusedPatches` from `<root>/pnpm-workspace.yaml` if present.
+pub fn read_pnpm_workspace_allow_unused_patches(
+    root: &Path,
+) -> Result<Option<bool>, WorkspaceError> {
+    let Some(config) = read_pnpm_workspace(&root.join("pnpm-workspace.yaml"))? else {
+        return Ok(None);
+    };
+    Ok(config.allow_unused_patches)
 }
 
 /// Merge only `packageExtensions` from `<dir>/pnpm-workspace.yaml` into `package`

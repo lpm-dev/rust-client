@@ -198,11 +198,37 @@ pub fn detect_patch_invalidation(
     if candidate_from_version == candidate_to_version {
         return None;
     }
-    for (raw_key, entry) in patches {
-        let Ok((pname, pver)) = patch_engine::parse_patch_key(raw_key) else {
-            continue;
-        };
-        if pname == candidate_name && pver == candidate_from_version {
+    let parsed_entries: Vec<(
+        String,
+        patch_engine::ParsedPatchKey,
+        &PatchedDependencyEntry,
+    )> = patches
+        .iter()
+        .filter_map(|(k, v)| {
+            patch_engine::parse_persisted_patch_key(k)
+                .ok()
+                .map(|parsed| (k.clone(), parsed, v))
+        })
+        .collect();
+    if let Ok(Some((raw_key, parsed, entry))) = patch_engine::resolve_patch_for_package(
+        &parsed_entries,
+        candidate_name,
+        candidate_from_version,
+    ) {
+        if !parsed.matches(candidate_name, candidate_to_version) {
+            return Some(PatchInvalidation {
+                key: raw_key.to_string(),
+                patch_path: entry.path.clone(),
+                from_version: candidate_from_version.to_string(),
+                to_version: candidate_to_version.to_string(),
+            });
+        }
+        return None;
+    }
+    for (raw_key, parsed, entry) in &parsed_entries {
+        if parsed.matches(candidate_name, candidate_from_version)
+            && !parsed.matches(candidate_name, candidate_to_version)
+        {
             return Some(PatchInvalidation {
                 key: raw_key.clone(),
                 patch_path: entry.path.clone(),
@@ -492,7 +518,7 @@ mod tests {
     fn patch_entry(path: &str) -> PatchedDependencyEntry {
         PatchedDependencyEntry {
             path: path.into(),
-            original_integrity: "sha512-test".into(),
+            original_integrity: Some("sha512-test".into()),
         }
     }
 
@@ -534,6 +560,25 @@ mod tests {
         let result = detect_patch_invalidation(&patches, "@types/node", "20.0.0", "20.10.0");
         assert!(result.is_some());
         assert_eq!(result.unwrap().key, "@types/node@20.0.0");
+    }
+
+    #[test]
+    fn patch_invalidation_keeps_matching_range_patch_and_flags_out_of_range_upgrade() {
+        let mut patches = HashMap::new();
+        patches.insert(
+            "lodash@^4.17.0".into(),
+            PatchedDependencyEntry {
+                path: "patches/lodash.patch".into(),
+                original_integrity: None,
+            },
+        );
+        assert!(
+            detect_patch_invalidation(&patches, "lodash", "4.17.20", "4.17.21").is_none(),
+            "in-range upgrade must not orphan range patch"
+        );
+        let major = detect_patch_invalidation(&patches, "lodash", "4.17.21", "5.0.0")
+            .expect("out-of-range major upgrade must flag range patch invalidation");
+        assert_eq!(major.key, "lodash@^4.17.0");
     }
 
     #[test]

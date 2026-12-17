@@ -931,7 +931,20 @@ fn lpm_discovered_packages_with_options(
         _ => None,
     };
     let legacy_local_names = legacy_local_names(lockfile);
-    let has_patches = !lockfile.patches.is_empty();
+    let parsed_patches: Vec<(
+        String,
+        crate::patch_engine::ParsedPatchKey,
+        &lpm_lockfile::LockfilePatch,
+    )> = lockfile
+        .patches
+        .iter()
+        .filter_map(|(k, v)| {
+            crate::patch_engine::parse_persisted_patch_key(k)
+                .ok()
+                .map(|parsed| (k.clone(), parsed, v))
+        })
+        .collect();
+    let has_patches = !parsed_patches.is_empty();
     lockfile
         .packages
         .iter()
@@ -945,11 +958,10 @@ fn lpm_discovered_packages_with_options(
             };
 
             let patch_sha256 = if has_patches {
-                let selector = format!("{}@{}", p.name, p.version);
-                lockfile
-                    .patches
-                    .get(&selector)
-                    .map(|patch| patch.sha256.clone())
+                crate::patch_engine::resolve_patch_for_package(&parsed_patches, &p.name, &p.version)
+                    .ok()
+                    .flatten()
+                    .map(|(_, _, patch)| patch.sha256.clone())
             } else {
                 None
             };

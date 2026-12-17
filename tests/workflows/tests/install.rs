@@ -23023,7 +23023,8 @@ async fn adding_a_package_records_optional_dependency_slots_on_the_rows_an_older
         lpm_lockfile::Lockfile::read_from_file(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
             .unwrap();
     assert_eq!(
-        lockfile.metadata.lockfile_version, 15,
+        lockfile.metadata.lockfile_version,
+        lpm_lockfile::LOCKFILE_VERSION,
         "every kept row now records its optional slots"
     );
     let host = lockfile

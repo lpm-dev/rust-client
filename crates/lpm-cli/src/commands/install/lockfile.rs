@@ -1631,6 +1631,8 @@ pub(super) struct EmptyDependencyInstallInput<'a> {
     pub(super) security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
     pub(super) dependency_engine_policy: &'a crate::engine_check::DependencyEnginePolicy,
     pub(super) current_importer_snapshot: &'a lpm_lockfile::ImporterSnapshot,
+    pub(super) current_lockfile_patches: &'a lpm_lockfile::LockfilePatches,
+    pub(super) unused_patches: &'a [String],
     pub(super) warnings: &'a [String],
     pub(super) project_name: Option<&'a str>,
     pub(super) own_workspace_peers: &'a OwnWorkspacePeers,
@@ -1661,6 +1663,8 @@ pub(super) async fn run_empty_dependency_install_phase(
         security_analysis_policy,
         dependency_engine_policy,
         current_importer_snapshot,
+        current_lockfile_patches,
+        unused_patches,
         warnings,
         project_name,
         own_workspace_peers,
@@ -1753,6 +1757,9 @@ pub(super) async fn run_empty_dependency_install_phase(
             json["target_set"] =
                 serde_json::Value::Array(targets.iter().map(|s| serde_json::json!(s)).collect());
         }
+        if !unused_patches.is_empty() {
+            json["unused_patches"] = serde_json::json!(unused_patches);
+        }
         crate::security_floor::attach_security_posture(&mut json, force_security_floor);
         report_capture::emit_install_json(&json);
     } else if emit_install_report {
@@ -1765,7 +1772,11 @@ pub(super) async fn run_empty_dependency_install_phase(
     {
         tracing::warn!("failed to delete stale overrides-state.json: {e}");
     }
-    materialize_empty_install_artifacts(project_dir, current_importer_snapshot)?;
+    materialize_empty_install_artifacts(
+        project_dir,
+        current_importer_snapshot,
+        current_lockfile_patches,
+    )?;
     // An install that left something out never records the project as up to
     // date, so the next default install links what it omitted.
     if omit_policy.is_default() {
@@ -1908,6 +1919,7 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) override_drift: &'a OverrideDrift,
     pub(super) current_patches: &'a HashMap<String, PatchedDependencyEntry>,
     pub(super) current_lockfile_patches: &'a lpm_lockfile::LockfilePatches,
+    pub(super) allow_unused_patches: bool,
     pub(super) auto_install_peers: bool,
     pub(super) strict_peer_dependencies: bool,
     pub(super) block_exotic_subdeps: bool,
@@ -1970,6 +1982,7 @@ pub(super) async fn run_offline_install_phase(
         override_drift,
         current_patches,
         current_lockfile_patches,
+        allow_unused_patches,
         auto_install_peers,
         strict_peer_dependencies,
         block_exotic_subdeps,
@@ -2420,6 +2433,7 @@ pub(super) async fn run_offline_install_phase(
         own_workspace_peers,
         current_lockfile_patches,
         &omitted_patch_targets,
+        allow_unused_patches,
         script_policy_override,
         lpm_root,
         global_config,

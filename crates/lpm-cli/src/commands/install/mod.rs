@@ -2235,8 +2235,9 @@ async fn run_with_options_under_store_lock(
 
     let LockfileValidationState {
         current_patches,
+        allow_unused_patches,
         current_patch_fingerprint,
-        current_lockfile_patches,
+        mut current_lockfile_patches,
         mut current_importer_snapshot,
         prior_verified_provenance,
         workspace_root_provider_state_changed,
@@ -2246,6 +2247,7 @@ async fn run_with_options_under_store_lock(
         project_dir,
         lockfile_path: &lockfile_path,
         package: &pkg,
+        workspace_root_package: workspace_root_for_overrides.as_deref(),
         lpm_overrides: &lpm_overrides,
         overrides: overrides.as_ref(),
         resolutions: resolutions.as_ref(),
@@ -2268,10 +2270,34 @@ async fn run_with_options_under_store_lock(
         && workspace_member_deps.is_empty()
         && direct_workspace_member_deps.is_empty()
     {
-        if let Some(key) = current_patches.keys().min() {
-            return Err(LpmError::NotFound(format!(
-                "{key} declared in lpm.patchedDependencies but this project has no dependencies — remove the stale registration with `lpm patch-remove {key}`"
-            )));
+        let mut empty_unused_patches = Vec::new();
+        if !current_patches.is_empty() {
+            if !allow_unused_patches {
+                let key = current_patches.keys().min().expect("non-empty patches");
+                return Err(LpmError::NotFound(format!(
+                    "{key} declared in lpm.patchedDependencies but this project has no dependencies — remove the stale registration with `lpm patch-remove {key}`"
+                )));
+            }
+            let mut sorted_keys: Vec<&String> = current_patches.keys().collect();
+            sorted_keys.sort();
+            for key in sorted_keys {
+                let entry = &current_patches[key];
+                let artifact = crate::patch_fs::load_patch_artifact(project_dir, &entry.path)?;
+                if let Some(record) = current_lockfile_patches.get(key)
+                    && artifact.sha256 != record.sha256
+                {
+                    return Err(LpmError::Patch(format!(
+                        "patch file `{}` for {key} changed on disk (expected sha256 {}, got {})",
+                        entry.path, record.sha256, artifact.sha256
+                    )));
+                }
+                empty_unused_patches.push(key.clone());
+                if !json_output {
+                    output::warn(&format!(
+                        "unused patch `{key}` declared in lpm.patchedDependencies did not match any installed package (allowed by allowUnusedPatches)"
+                    ));
+                }
+            }
         }
         workspace_resolution::publish_root_peer_providers_for_empty_install(
             project_dir,
@@ -2312,6 +2338,8 @@ async fn run_with_options_under_store_lock(
             security_analysis_policy,
             dependency_engine_policy: dependency_engine_policy.as_ref(),
             current_importer_snapshot: &current_importer_snapshot,
+            current_lockfile_patches: &current_lockfile_patches,
+            unused_patches: &empty_unused_patches,
             warnings: &warnings,
             project_name: pkg.name.as_deref(),
             own_workspace_peers: &own_workspace_peers,
@@ -2425,6 +2453,7 @@ async fn run_with_options_under_store_lock(
             override_drift: &override_drift,
             current_patches: &current_patches,
             current_lockfile_patches: &current_lockfile_patches,
+            allow_unused_patches,
             auto_install_peers,
             strict_peer_dependencies,
             block_exotic_subdeps,
@@ -2773,6 +2802,7 @@ async fn run_with_options_under_store_lock(
             ),
             &current_patches,
             &current_lockfile_patches,
+            allow_unused_patches,
             &prior_patch_state,
             &current_patch_fingerprint,
             dependency_engine_policy.as_ref(),
@@ -3258,7 +3288,10 @@ async fn run_with_options_under_store_lock(
         packages_for_lockfile.as_deref().unwrap_or(&packages).iter(),
     )?;
     retain_omitted_patch_targets(&mut omitted_patch_targets, packages.iter());
-    let applied_patches = apply_patches_for_install(
+    let ApplyPatchesOutcome {
+        applied: applied_patches,
+        unused: unused_patches,
+    } = apply_patches_for_install(
         &current_patches,
         &current_lockfile_patches,
         &link_result,
@@ -3267,7 +3300,17 @@ async fn run_with_options_under_store_lock(
         &omitted_patch_targets,
         store_version.uses_virtual_store(),
         lpm_root,
+        frozen_lockfile_active || offline,
+        allow_unused_patches,
+        json_output,
     )?;
+    if !frozen_lockfile_active && !offline {
+        record_applied_range_patch_integrities(
+            &mut current_lockfile_patches,
+            &applied_patches,
+            &omitted_patch_targets,
+        );
+    }
 
     if !applied_patches.is_empty()
         && let Some(store_v2) = store_v2_handle.as_deref()
@@ -3775,6 +3818,7 @@ async fn run_with_options_under_store_lock(
             current_patches: &current_patches,
             current_patch_fingerprint: &current_patch_fingerprint,
             applied_patches: &applied_patches,
+            unused_patches: &unused_patches,
             blocked_capture: &blocked_capture,
             install_provenance_status_map: &install_provenance_status_map,
             audit_summary_for_envelope: &audit_summary_for_envelope,

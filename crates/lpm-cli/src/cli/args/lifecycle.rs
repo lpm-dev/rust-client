@@ -1030,11 +1030,17 @@ pub(crate) struct DeployArgs {
 #[derive(Args)]
 pub(crate) struct PatchArgs {
     /// Package selector: bare name (`lodash`), exact pin
-    /// (`lodash@4.17.21`), or semver range (`lodash@^4.0.0`). The
-    /// resolved exact pin is persisted in `package.json`. Dist-tags
-    /// (`latest`, `next`) are not accepted.
+    /// (`lodash@4.17.21`), or semver range (`lodash@^4.0.0`). Without
+    /// `--range`, the resolved exact pin is persisted in `package.json`.
+    /// Dist-tags (`latest`, `next`) are not accepted.
     #[arg(value_parser = crate::patch_engine::parse_patch_selector)]
     pub(crate) key: crate::patch_engine::PatchSelector,
+
+    /// Persist a semver range key in `lpm.patchedDependencies` instead of
+    /// pinning the exact staged version. Pass `--range` alone to keep a
+    /// range selector or derive `^<version>`, or `--range <SEMVER_RANGE>`.
+    #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "RANGE")]
+    pub(crate) range: Option<String>,
 }
 
 #[derive(Args)]
@@ -1045,9 +1051,8 @@ pub(crate) struct PatchCommitArgs {
 
 #[derive(Args)]
 pub(crate) struct PatchRemoveArgs {
-    /// Patched package selector(s). Exact pins (`lodash@4.17.21`) match
-    /// one manifest entry; bare names (`lodash`) are accepted only when
-    /// they uniquely match one patched version.
+    /// Patched package selector(s). Exact pins (`lodash@4.17.21`), semver
+    /// range keys (`lodash@^4.0.0`), or bare names (`lodash`).
     #[arg(
         required = true,
         num_args = 1..,

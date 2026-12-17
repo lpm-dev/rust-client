@@ -1336,12 +1336,14 @@ fn decide_dependency_engine_freshness(
 pub(super) fn materialize_empty_install_artifacts(
     project_dir: &Path,
     current_importer_snapshot: &lpm_lockfile::ImporterSnapshot,
+    current_lockfile_patches: &lpm_lockfile::LockfilePatches,
 ) -> Result<(), LpmError> {
     let lockfile_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
     let mut lockfile = lpm_lockfile::Lockfile::default();
     lockfile
         .importers
         .insert(".".to_string(), current_importer_snapshot.clone());
+    lockfile.patches = current_lockfile_patches.clone();
     if !workspace_lockfile::stage(&lockfile) {
         lockfile
             .write_all(&lockfile_path)

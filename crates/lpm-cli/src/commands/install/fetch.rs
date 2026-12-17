@@ -1085,7 +1085,13 @@ pub(super) async fn run_online_fetch_phase(
     // Pre-compute the per-target patch fingerprint map so each `LinkTarget`
     // carries its own `Some("p-…")` when patched. v2's GraphKey folds it in,
     // splitting patched installs into project-isolated link entries.
-    let patch_fingerprints = compute_patch_fingerprints(current_patches, current_lockfile_patches)?;
+    let patch_fingerprints = compute_patch_fingerprints(
+        current_patches,
+        current_lockfile_patches,
+        packages
+            .iter()
+            .map(|pkg| (pkg.name.as_str(), pkg.version.as_str())),
+    )?;
 
     if used_lockfile {
         use futures::stream::{self, StreamExt as _, TryStreamExt as _};

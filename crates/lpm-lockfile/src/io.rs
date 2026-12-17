@@ -218,7 +218,11 @@ impl Lockfile {
         for snapshot in self.importers.values() {
             Self::validate_root_resolution_schema(&snapshot.root_resolutions, lockfile_version)
                 .map_err(|error| LockfileError::Serialize(error.to_string()))?;
+            Self::validate_patch_schema(&snapshot.patches, lockfile_version)
+                .map_err(LockfileError::Serialize)?;
         }
+        Self::validate_patch_schema(&self.patches, lockfile_version)
+            .map_err(LockfileError::Serialize)?;
         self.validate_workspace_projections()
             .map_err(|error| LockfileError::Serialize(error.to_string()))?;
         self.validate_peer_edge_targets()
@@ -322,7 +326,11 @@ impl Lockfile {
         Self::validate_root_resolution_schema(&lockfile.root_resolutions, lockfile_version)?;
         for snapshot in lockfile.importers.values() {
             Self::validate_root_resolution_schema(&snapshot.root_resolutions, lockfile_version)?;
+            Self::validate_patch_schema(&snapshot.patches, lockfile_version)
+                .map_err(LockfileError::Deserialize)?;
         }
+        Self::validate_patch_schema(&lockfile.patches, lockfile_version)
+            .map_err(LockfileError::Deserialize)?;
         if let Some(package_name) = first_git_package {
             return Err(LockfileError::Deserialize(format!(
                 "package {:?} uses Git metadata, which requires lockfile version {}",

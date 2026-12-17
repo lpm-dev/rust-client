@@ -308,6 +308,7 @@ pub(in crate::commands::install) async fn run(
     catalog_resolutions: super::super::lockfile::CatalogResolutions<'_>,
     current_patches: &HashMap<String, PatchedDependencyEntry>,
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
+    allow_unused_patches: bool,
     prior_patch_state: &Option<patch_state::PatchState>,
     current_patch_fingerprint: &str,
     dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
@@ -327,7 +328,6 @@ pub(in crate::commands::install) async fn run(
     let metadata_queue = Arc::new(Semaphore::new(metadata_concurrency));
     let metadata_caches = MetadataCaches::new();
     let store = PackageStore::from_root(lpm_root);
-    let patch_fingerprints = compute_patch_fingerprints(current_patches, current_lockfile_patches)?;
     let gate_stats = Arc::new(GateStats::default());
 
     let setup_ms = start.elapsed().as_millis();
@@ -618,6 +618,13 @@ pub(in crate::commands::install) async fn run(
     stage_timings.parity_ms = parity_start.elapsed().as_millis();
 
     let link_targets_start = Instant::now();
+    let patch_fingerprints = compute_patch_fingerprints(
+        current_patches,
+        current_lockfile_patches,
+        install_packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str())),
+    )?;
     let link_targets = build_experimental_link_targets(
         project_dir,
         &store,
@@ -747,7 +754,10 @@ pub(in crate::commands::install) async fn run(
         ));
     }
     retain_omitted_patch_targets(&mut omitted_patch_targets, install_packages.iter());
-    let applied_patches = apply_patches_for_install(
+    let ApplyPatchesOutcome {
+        applied: applied_patches,
+        unused: unused_patches,
+    } = apply_patches_for_install(
         current_patches,
         current_lockfile_patches,
         &link_result,
@@ -756,6 +766,9 @@ pub(in crate::commands::install) async fn run(
         &omitted_patch_targets,
         store_v2_handle.is_some(),
         lpm_root,
+        false,
+        allow_unused_patches,
+        json_output,
     )?;
     if !applied_patches.is_empty()
         && let Some(store_v2) = store_v2_handle.as_deref()
@@ -883,6 +896,9 @@ pub(in crate::commands::install) async fn run(
         json["patches_count"] = serde_json::json!(current_patches.len());
         json["patches_fingerprint"] =
             fingerprint_json_value(current_patches.len(), current_patch_fingerprint);
+        if !unused_patches.is_empty() {
+            json["unused_patches"] = serde_json::json!(unused_patches);
+        }
         crate::security_floor::attach_security_posture(&mut json, false);
         report_capture::emit_install_json(&json);
     } else if reports {

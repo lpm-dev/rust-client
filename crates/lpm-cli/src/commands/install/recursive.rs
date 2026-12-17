@@ -2416,6 +2416,18 @@ fn target_lockfile_is_replay_ready(
     }) else {
         return false;
     };
+    let allow_unused_patches = package
+        .lpm
+        .as_ref()
+        .and_then(|l| l.allow_unused_patches)
+        .or_else(|| {
+            workspace
+                .root_package
+                .lpm
+                .as_ref()
+                .and_then(|l| l.allow_unused_patches)
+        })
+        .unwrap_or(false);
     let mut current_importer = validation::importer_snapshot_for_current_manifest(
         package,
         &overrides.lpm_overrides,
@@ -2423,6 +2435,7 @@ fn target_lockfile_is_replay_ready(
         overrides.resolutions.as_ref(),
         overrides.override_catalogs,
         None,
+        allow_unused_patches,
         overrides.package_extensions.fingerprint(),
         auto_install_peers,
     );
@@ -4645,6 +4658,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             None,
+            false,
             None,
             true,
         );

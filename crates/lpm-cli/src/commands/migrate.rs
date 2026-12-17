@@ -1307,7 +1307,7 @@ fn apply_package_json_translations(
         apply_overrides_into_value(&mut value, &overrides_plan.to_apply)?;
     }
     if patches_plan.has_entries() {
-        apply_patches_into_value(&mut value, &patches_plan.to_apply)?;
+        apply_patches_into_value(&mut value, patches_plan)?;
     }
     if peer_rules_plan.has_entries() {
         apply_peer_rules_into_value(&mut value, peer_rules_plan)?;
@@ -1739,8 +1739,9 @@ fn copy_patch_files(
 
 fn apply_patches_into_value(
     value: &mut serde_json::Value,
-    to_apply: &[super::migrate_patches::PatchTranslation],
+    patches_plan: &super::migrate_patches::PnpmPatchesPlan,
 ) -> Result<(), LpmError> {
+    let to_apply = &patches_plan.to_apply;
     {
         let lpm_section = value
             .as_object_mut()
@@ -1752,21 +1753,33 @@ fn apply_patches_into_value(
             .as_object_mut()
             .ok_or_else(|| LpmError::Migrate("package.json `lpm` is not an object".into()))?;
 
-        let patches = lpm_obj
-            .entry("patchedDependencies".to_string())
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-        let patches_obj = patches.as_object_mut().ok_or_else(|| {
-            LpmError::Migrate("package.json `lpm.patchedDependencies` is not an object".into())
-        })?;
-
-        for t in to_apply {
-            patches_obj.insert(
-                t.lpm_key.clone(),
-                serde_json::json!({
-                    "path": t.dest_relative,
-                    "originalIntegrity": t.integrity,
-                }),
+        if let Some(allow_unused) = patches_plan.allow_unused_patches {
+            lpm_obj.insert(
+                "allowUnusedPatches".to_string(),
+                serde_json::Value::Bool(allow_unused),
             );
+        }
+
+        if !to_apply.is_empty() {
+            let patches = lpm_obj
+                .entry("patchedDependencies".to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            let patches_obj = patches.as_object_mut().ok_or_else(|| {
+                LpmError::Migrate("package.json `lpm.patchedDependencies` is not an object".into())
+            })?;
+
+            for t in to_apply {
+                let entry = match &t.integrity {
+                    Some(integrity) => serde_json::json!({
+                        "path": t.dest_relative,
+                        "originalIntegrity": integrity,
+                    }),
+                    None => serde_json::json!({
+                        "path": t.dest_relative,
+                    }),
+                };
+                patches_obj.insert(t.lpm_key.clone(), entry);
+            }
         }
     }
 
@@ -1812,6 +1825,7 @@ fn record_migrated_patch_records(
                 path: t.dest_relative.clone(),
                 sha256: patch_state::patch_file_sha256(project_dir, &t.dest_relative)?,
                 original_integrity: t.integrity.clone(),
+                applied: t.applied.clone(),
             },
         );
     }

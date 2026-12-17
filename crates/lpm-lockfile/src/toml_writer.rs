@@ -289,11 +289,23 @@ fn write_root_resolutions(out: &mut String, path: &mut String, resolutions: &Roo
     }
 }
 
-fn write_patch(out: &mut String, path: &str, patch: &LockfilePatch) {
+fn write_patch(out: &mut String, path: &mut String, patch: &LockfilePatch) {
     write_table_header(out, path);
     write_kv_bare_str(out, "path", &patch.path);
     write_kv_bare_str(out, "sha256", &patch.sha256);
-    write_kv_bare_str(out, "original-integrity", &patch.original_integrity);
+    if let Some(original_integrity) = &patch.original_integrity {
+        write_kv_bare_str(out, "original-integrity", original_integrity);
+    }
+    if !patch.applied.is_empty() {
+        let saved_applied = push_child_path(path, "applied");
+        for (version, entry) in &patch.applied {
+            let saved_ver = push_child_path(path, version);
+            write_table_header(out, path);
+            write_kv_bare_str(out, "original-integrity", &entry.original_integrity);
+            path.truncate(saved_ver);
+        }
+        path.truncate(saved_applied);
+    }
 }
 
 fn write_patches(out: &mut String, path: &mut String, patches: &LockfilePatches) {
@@ -373,6 +385,7 @@ fn write_importer_snapshot(
     include_projection: bool,
 ) {
     let has_scalars = snapshot.patches_fingerprint.is_some()
+        || snapshot.allow_unused_patches.is_some()
         || snapshot.peer_dependency_rules_fingerprint.is_some()
         || snapshot.package_extensions_fingerprint.is_some()
         || snapshot.auto_install_peers.is_some()
@@ -403,6 +416,9 @@ fn write_importer_snapshot(
     }
     if let Some(fp) = &snapshot.patches_fingerprint {
         write_kv_bare_str(out, "patches-fingerprint", fp);
+    }
+    if let Some(allow_unused) = snapshot.allow_unused_patches {
+        write_kv_bare_bool(out, "allow-unused-patches", allow_unused);
     }
     if let Some(fp) = &snapshot.peer_dependency_rules_fingerprint {
         write_kv_bare_str(out, "peer-dependency-rules-fingerprint", fp);
@@ -973,12 +989,28 @@ mod tests {
                 source: Some("registry+https://registry.npmjs.org".into()),
             },
         );
+        full_importer.allow_unused_patches = Some(true);
         full_importer.patches.insert(
             "react@19.0.0".into(),
             LockfilePatch {
                 path: "patches/react@19.0.0.patch".into(),
                 sha256: "sha256-abcd".into(),
-                original_integrity: "sha512-orig".into(),
+                original_integrity: Some("sha512-orig".into()),
+                applied: BTreeMap::new(),
+            },
+        );
+        full_importer.patches.insert(
+            "zod@^4.0.0".into(),
+            LockfilePatch {
+                path: "patches/zod-range.patch".into(),
+                sha256: "sha256-ef01".into(),
+                original_integrity: None,
+                applied: BTreeMap::from([(
+                    "4.1.0".into(),
+                    crate::model::LockfilePatchApplied {
+                        original_integrity: "sha512-zod410".into(),
+                    },
+                )]),
             },
         );
         let mut cat_res = BTreeMap::new();
@@ -1018,7 +1050,8 @@ mod tests {
             LockfilePatch {
                 path: "patches/foo.patch".into(),
                 sha256: "sha256-1234".into(),
-                original_integrity: "sha512-5678".into(),
+                original_integrity: Some("sha512-5678".into()),
+                applied: BTreeMap::new(),
             },
         );
         let mut top_cat = BTreeMap::new();

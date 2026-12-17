@@ -97,7 +97,11 @@ pub fn compute_fingerprint(patches: &HashMap<String, PatchedDependencyEntry>) ->
         hasher.update(b"\x00");
         hasher.update(v.path.as_bytes());
         hasher.update(b"\x00");
-        hasher.update(v.original_integrity.as_bytes());
+        if let Some(integrity) = &v.original_integrity {
+            hasher.update(integrity.as_bytes());
+        } else {
+            hasher.update(b"\x02");
+        }
         // Record terminator — different byte from the field separator
         // so adversarially-crafted strings can't fake the boundary.
         hasher.update(b"\x01");
@@ -127,14 +131,15 @@ pub fn lockfile_patches_from_manifest(
     let mut keys: Vec<&String> = patches.keys().collect();
     keys.sort();
     for key in keys {
-        crate::patch_engine::parse_patch_key(key)?;
         let entry = &patches[key];
+        crate::patch_engine::validate_patch_entry(key, entry)?;
         out.insert(
             key.clone(),
             LockfilePatch {
                 path: entry.path.clone(),
                 sha256: patch_file_sha256(project_dir, &entry.path)?,
                 original_integrity: entry.original_integrity.clone(),
+                applied: BTreeMap::new(),
             },
         );
     }
@@ -203,7 +208,7 @@ mod tests {
     fn entry(path: &str, integrity: &str) -> PatchedDependencyEntry {
         PatchedDependencyEntry {
             path: path.to_string(),
-            original_integrity: integrity.to_string(),
+            original_integrity: Some(integrity.to_string()),
         }
     }
 
