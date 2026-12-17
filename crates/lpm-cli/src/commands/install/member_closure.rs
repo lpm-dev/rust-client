@@ -43,6 +43,7 @@ pub(super) struct MemberClosureOptions<'a> {
     pub(super) no_sandbox: bool,
     pub(super) verbose: bool,
     pub(super) audit_after_install: bool,
+    pub(super) skip_root_lifecycle: bool,
 }
 
 impl MemberClosureOptions<'_> {
@@ -78,7 +79,7 @@ impl MemberClosureOptions<'_> {
             timing: false,
             workspace_concurrency: None,
             firewall_bypass_report: None,
-            skip_root_lifecycle: false,
+            skip_root_lifecycle: self.skip_root_lifecycle,
         }
     }
 }

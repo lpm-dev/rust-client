@@ -1,6 +1,7 @@
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use lpm_common::LpmError;
 use lpm_workspace::PackageJson;
@@ -18,6 +19,7 @@ use crate::verify_deps_config::{
 };
 
 const OMIT_INSTALL_STATE_FILENAME: &str = "install-omit-state.json";
+pub(crate) const INSTALL_LIFECYCLE_ACTIVE_ENV: &str = "LPM_INTERNAL_INSTALL_LIFECYCLE";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VerifyDepsSyncOutcome {
@@ -25,10 +27,26 @@ pub(crate) enum VerifyDepsSyncOutcome {
     NeedsAsyncInstall,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum VerifiedOutcome {
+    Fresh,
+    Warned,
+    Skipped,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct VerifiedScopeEntry {
     root: String,
     stamp: String,
+    #[serde(default = "default_verified_outcome")]
+    outcome: VerifiedOutcome,
+    #[serde(default)]
+    verified_at_unix_secs: u64,
+}
+
+fn default_verified_outcome() -> VerifiedOutcome {
+    VerifiedOutcome::Fresh
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -38,6 +56,12 @@ struct OmitInstallState {
     omit_dev: bool,
     omit_optional: bool,
     has_node_modules: bool,
+    #[serde(default)]
+    linker: String,
+    #[serde(default)]
+    store_version: String,
+    #[serde(default)]
+    platform: String,
 }
 
 enum FreshnessDecision {
@@ -55,6 +79,33 @@ enum FreshnessDecision {
     },
 }
 
+fn running_inside_install_lifecycle() -> bool {
+    lpm_common::runs_inside_an_install()
+        || std::env::var_os(INSTALL_LIFECYCLE_ACTIVE_ENV).is_some_and(|v| !v.is_empty())
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn file_mtime_unix_secs(path: &Path) -> Option<u64> {
+    std::fs::symlink_metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn find_bounded_project_root(start_dir: &Path) -> PathBuf {
+    let home = dirs::home_dir();
+    lpm_workspace::find_project_config_root(start_dir, home.as_deref())
+        .unwrap_or_else(|| start_dir.to_path_buf())
+}
+
 fn canonical_scope_root(scope_root: &Path) -> PathBuf {
     std::fs::canonicalize(scope_root).unwrap_or_else(|_| scope_root.to_path_buf())
 }
@@ -69,17 +120,19 @@ fn file_mtime_size_tag(path: &Path) -> String {
     let mtime = meta
         .modified()
         .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
     format!("{}:{}.{}", meta.len(), mtime.0, mtime.1)
 }
 
 fn scope_freshness_stamp(canonical_root: &Path) -> String {
+    let nm_exists = u8::from(canonical_root.join("node_modules").is_dir());
     format!(
-        "{}|{}|{}",
+        "{}|{}|{}|{}",
         file_mtime_size_tag(&canonical_root.join("package.json")),
         file_mtime_size_tag(&canonical_root.join(lpm_lockfile::LOCKFILE_NAME)),
         file_mtime_size_tag(&canonical_root.join("pnpm-workspace.yaml")),
+        nm_exists,
     )
 }
 
@@ -101,7 +154,7 @@ fn current_verified_entries() -> Vec<VerifiedScopeEntry> {
     if let Some(marker) = lpm_runner::script::verified_deps_marker() {
         for entry in parse_verified_entries(&marker) {
             if let Some(existing) = entries.iter_mut().find(|e| e.root == entry.root) {
-                existing.stamp = entry.stamp;
+                *existing = entry;
             } else {
                 entries.push(entry);
             }
@@ -110,47 +163,123 @@ fn current_verified_entries() -> Vec<VerifiedScopeEntry> {
     entries
 }
 
-pub(crate) fn is_already_verified_for_scope(scope_root: &Path) -> bool {
+fn verified_entry_for_scope(
+    scope_root: &Path,
+    member_dir: Option<&Path>,
+) -> Option<VerifiedOutcome> {
     let has_env =
         std::env::var_os(lpm_runner::script::LPM_DEPS_VERIFIED_ENV).is_some_and(|v| !v.is_empty());
     let has_marker = lpm_runner::script::verified_deps_marker().is_some_and(|v| !v.is_empty());
     if !has_env && !has_marker {
-        return false;
+        return None;
     }
     let entries = current_verified_entries();
     if entries.is_empty() {
-        return false;
+        return None;
     }
     let canonical = canonical_scope_root(scope_root);
     let canonical_str = canonical.to_string_lossy();
+    let entry = entries.iter().find(|e| e.root == canonical_str)?;
+    if entry.outcome == VerifiedOutcome::Skipped {
+        return Some(VerifiedOutcome::Skipped);
+    }
     let current_stamp = scope_freshness_stamp(&canonical);
-    entries
-        .iter()
-        .any(|entry| entry.root == canonical_str && entry.stamp == current_stamp)
+    if entry.stamp != current_stamp {
+        return None;
+    }
+    if let Some(member) = member_dir {
+        let member_pkg = member.join("package.json");
+        if let Some(member_mtime) = file_mtime_unix_secs(&member_pkg)
+            && entry.verified_at_unix_secs > 0
+            && member_mtime > entry.verified_at_unix_secs
+        {
+            return None;
+        }
+    }
+    Some(entry.outcome)
 }
 
-pub(crate) fn record_verified_scope(scope_root: &Path) {
+fn recorded_outcome_for_project(
+    effective_project_dir: &Path,
+    workspace_root: Option<&Path>,
+    workspace_wide: bool,
+) -> Option<VerifiedOutcome> {
+    if workspace_wide {
+        let ws_scope = workspace_root.unwrap_or(effective_project_dir);
+        return verified_entry_for_scope(ws_scope, None);
+    }
+    if let Some(outcome) = verified_entry_for_scope(effective_project_dir, None) {
+        return Some(outcome);
+    }
+    if let Some(ws_root) = workspace_root {
+        let member_check = if lpm_workspace::is_same_directory(effective_project_dir, ws_root) {
+            None
+        } else {
+            Some(effective_project_dir)
+        };
+        return verified_entry_for_scope(ws_root, member_check);
+    }
+    None
+}
+
+fn outcome_satisfies_mode(outcome: VerifiedOutcome, mode: VerifyDepsMode) -> bool {
+    match outcome {
+        VerifiedOutcome::Fresh | VerifiedOutcome::Skipped => true,
+        VerifiedOutcome::Warned => mode == VerifyDepsMode::Warn,
+    }
+}
+
+pub(crate) fn is_already_verified_for_dev(project_dir: &Path) -> bool {
+    if running_inside_install_lifecycle() {
+        return true;
+    }
+    let effective_dir = find_bounded_project_root(project_dir);
+    let (workspace_root, _) = resolve_workspace_ownership(&effective_dir, false);
+    matches!(
+        recorded_outcome_for_project(&effective_dir, workspace_root.as_deref(), false),
+        Some(VerifiedOutcome::Fresh | VerifiedOutcome::Skipped)
+    )
+}
+
+pub(crate) fn record_verified_scope_with_outcome(scope_root: &Path, outcome: VerifiedOutcome) {
     let canonical = canonical_scope_root(scope_root);
     let root_str = canonical.to_string_lossy().into_owned();
-    let stamp = scope_freshness_stamp(&canonical);
-    let mut entries = current_verified_entries();
-    if let Some(existing) = entries.iter_mut().find(|e| e.root == root_str) {
-        existing.stamp = stamp;
+    let stamp = if outcome == VerifiedOutcome::Skipped {
+        String::new()
     } else {
-        entries.push(VerifiedScopeEntry {
-            root: root_str,
-            stamp,
-        });
+        scope_freshness_stamp(&canonical)
+    };
+    let verified_at_unix_secs = now_unix_secs();
+    let mut entries = current_verified_entries();
+    let updated = VerifiedScopeEntry {
+        root: root_str.clone(),
+        stamp,
+        outcome,
+        verified_at_unix_secs,
+    };
+    if let Some(existing) = entries.iter_mut().find(|e| e.root == root_str) {
+        *existing = updated;
+    } else {
+        entries.push(updated);
     }
     if let Ok(serialized) = serde_json::to_string(&entries) {
         lpm_runner::script::set_verified_deps_marker(serialized);
     }
 }
 
-pub(crate) fn record_verified_scope_for_project(project_dir: &Path) {
-    let effective_dir =
-        lpm_workspace::find_project_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf());
-    record_verified_scope(&effective_dir);
+pub(crate) fn record_fresh_scope_for_project(project_dir: &Path) {
+    let effective_dir = find_bounded_project_root(project_dir);
+    record_verified_scope_with_outcome(&effective_dir, VerifiedOutcome::Fresh);
+}
+
+pub(crate) fn record_warned_scope_for_project(project_dir: &Path) {
+    let effective_dir = find_bounded_project_root(project_dir);
+    record_verified_scope_with_outcome(&effective_dir, VerifiedOutcome::Warned);
+}
+
+pub(crate) fn record_skipped_scope_for_project(project_dir: &Path) {
+    let effective_dir = find_bounded_project_root(project_dir);
+    record_verified_scope_with_outcome(&effective_dir, VerifiedOutcome::Skipped);
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -163,11 +292,20 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn current_platform_key() -> String {
+    let p = lpm_store::v2::PlatformTuple::current();
+    format!("{}/{}/{}", p.os, p.cpu, p.libc.as_deref().unwrap_or("none"))
+}
+
 fn omit_install_state_path(project_dir: &Path) -> PathBuf {
     project_dir.join(".lpm").join(OMIT_INSTALL_STATE_FILENAME)
 }
 
-pub(crate) fn record_omit_install_state(project_dir: &Path, omit_policy: InstallOmitPolicy) {
+pub(crate) fn record_omit_install_state(
+    project_dir: &Path,
+    omit_policy: InstallOmitPolicy,
+    linker_mode: lpm_linker::LinkerMode,
+) {
     let Ok(pkg_content) = lpm_common::read_text_file_capped(
         &project_dir.join("package.json"),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
@@ -183,13 +321,20 @@ pub(crate) fn record_omit_install_state(project_dir: &Path, omit_policy: Install
         omit_dev: omit_policy.dev,
         omit_optional: omit_policy.optional,
         has_node_modules: project_dir.join("node_modules").is_dir(),
+        linker: linker_mode.as_str().to_string(),
+        store_version: lpm_store::StoreVersion::from_env().to_string(),
+        platform: current_platform_key(),
     };
     if let Ok(bytes) = serde_json::to_vec(&state) {
         let path = omit_install_state_path(project_dir);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(path, bytes);
+        let _ = lpm_common::write_file_atomic_with_options(
+            &path,
+            &bytes,
+            lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
+        );
     }
 }
 
@@ -201,6 +346,10 @@ pub(crate) fn remove_omit_install_state(project_dir: &Path) {
 fn check_omit_install_state(
     project_dir: &Path,
     pkg_content: &str,
+    package: Option<&PackageJson>,
+    global: &GlobalConfig,
+    workspace_detected: bool,
+    projected_lockfile: Option<&lpm_lockfile::ProjectLockfile>,
 ) -> Option<(bool, InstallOmitPolicy)> {
     let raw = lpm_common::read_file_capped(
         &omit_install_state_path(project_dir),
@@ -213,13 +362,64 @@ fn check_omit_install_state(
         optional: state.omit_optional,
     };
     let deps_bytes = crate::install_state::manifest_for_install_hash(pkg_content.as_bytes());
-    let lock_bytes =
-        crate::commands::install::workspace_lockfile::active_lockfile_content(project_dir);
-    let fresh = state.deps_hash == sha256_hex(deps_bytes.as_ref())
-        && state.lock_hash == sha256_hex(lock_bytes.as_bytes())
+    let lock_text_owned;
+    let lock_bytes: &[u8] = match projected_lockfile {
+        Some(project_lock) => {
+            lock_text_owned = project_lock.lockfile.to_toml().unwrap_or_default();
+            lock_text_owned.as_bytes()
+        }
+        None => {
+            lock_text_owned =
+                (*crate::commands::install::workspace_lockfile::active_lockfile_content(
+                    project_dir,
+                ))
+                .clone();
+            lock_text_owned.as_bytes()
+        }
+    };
+    let linker_ok = if state.linker.is_empty() {
+        true
+    } else if let Some(pkg) = package {
+        crate::linker_config::resolve_effective_linker_with_source_and_workspace(
+            None,
+            pkg,
+            global,
+            workspace_detected,
+        )
+        .is_ok_and(|(mode, _)| mode.as_str() == state.linker)
+    } else {
+        true
+    };
+    let env_ok = (state.store_version.is_empty()
+        || state.store_version == lpm_store::StoreVersion::from_env().to_string())
+        && (state.platform.is_empty() || state.platform == current_platform_key());
+    let fresh = linker_ok
+        && env_ok
+        && state.deps_hash == sha256_hex(deps_bytes.as_ref())
+        && state.lock_hash == sha256_hex(lock_bytes)
         && (!state.has_node_modules || project_dir.join("node_modules").is_dir())
         && !crate::install_recovery::pending(project_dir);
     Some((fresh, omit_policy))
+}
+
+/// Evaluate omit-state freshness for `lpm dev` when `.lpm/install-hash` is
+/// absent because the project was installed with `--prod` / `--omit`.
+pub(crate) fn check_project_omit_state(project_dir: &Path) -> Option<(bool, InstallOmitPolicy)> {
+    if project_dir.join(".lpm").join("install-hash").is_file() {
+        return None;
+    }
+    let content = read_optional_package_content(project_dir).ok()??;
+    let pkg = parse_package_json_content(&project_dir.join("package.json"), &content).ok();
+    let (ws_root, _) = resolve_workspace_ownership(project_dir, false);
+    let global = load_global_config_lenient();
+    check_omit_install_state(
+        project_dir,
+        &content,
+        pkg.as_ref(),
+        &global,
+        ws_root.is_some(),
+        None,
+    )
 }
 
 pub(crate) fn package_has_no_dependencies(package: &PackageJson) -> bool {
@@ -270,33 +470,107 @@ fn parse_package_json_content(path: &Path, content: &str) -> Result<PackageJson,
     })
 }
 
+fn importer_key_for_target(workspace_root: &Path, target_dir: &Path) -> String {
+    if lpm_workspace::is_same_directory(workspace_root, target_dir) {
+        return ".".to_string();
+    }
+    if let Ok(rel) = target_dir.strip_prefix(workspace_root) {
+        let key = rel.to_string_lossy().replace('\\', "/");
+        if !key.is_empty() {
+            return key;
+        }
+    }
+    if let (Ok(canon_root), Ok(canon_target)) = (
+        std::fs::canonicalize(workspace_root),
+        std::fs::canonicalize(target_dir),
+    ) && let Ok(rel) = canon_target.strip_prefix(&canon_root)
+    {
+        let key = rel.to_string_lossy().replace('\\', "/");
+        if !key.is_empty() {
+            return key;
+        }
+    }
+    ".".to_string()
+}
+
 fn check_target_content_fresh(
     target_dir: &Path,
+    workspace_root: Option<&Path>,
+    shared_workspace_lockfile: Option<&lpm_lockfile::Lockfile>,
     global: &GlobalConfig,
-    workspace_detected: bool,
-) -> bool {
+) -> (bool, InstallOmitPolicy) {
+    if crate::install_recovery::pending(target_dir) {
+        return (false, InstallOmitPolicy::default());
+    }
     let Ok(Some(content)) = read_optional_package_content(target_dir) else {
-        return false;
+        return (false, InstallOmitPolicy::default());
     };
     let Ok(pkg) = parse_package_json_content(&target_dir.join("package.json"), &content) else {
-        return false;
+        return (false, InstallOmitPolicy::default());
     };
-    if !target_dir.join(".lpm").join("install-hash").is_file()
-        && let Some((fresh, _)) = check_omit_install_state(target_dir, &content)
+    let workspace_detected = workspace_root.is_some();
+    if package_has_no_dependencies(&pkg)
+        && !target_dir.join(".lpm").join("install-hash").exists()
+        && !omit_install_state_path(target_dir).exists()
+        && !target_dir.join("node_modules").exists()
     {
-        return fresh;
+        if let Some(ws_root) = workspace_root {
+            let Some(ws_lock) = shared_workspace_lockfile else {
+                return (false, InstallOmitPolicy::default());
+            };
+            let importer = importer_key_for_target(ws_root, target_dir);
+            let importer_has_packages = if importer == "." && !ws_lock.has_workspace_projections() {
+                !ws_lock.root_resolutions.is_empty() || !ws_lock.ambient_peer_installs.is_empty()
+            } else {
+                ws_lock.importers.get(&importer).is_some_and(|snapshot| {
+                    !snapshot.root_resolutions.is_empty()
+                        || !snapshot.ambient_peer_installs.is_empty()
+                })
+            };
+            return (!importer_has_packages, InstallOmitPolicy::default());
+        }
+        return (
+            !target_dir.join(lpm_lockfile::LOCKFILE_NAME).exists(),
+            InstallOmitPolicy::default(),
+        );
     }
-    crate::install_state::check_install_state_with_parsed_manifest(
+    let projected = workspace_root
+        .zip(shared_workspace_lockfile)
+        .and_then(|(ws_root, ws_lock)| {
+            let importer = importer_key_for_target(ws_root, target_dir);
+            let projected_lock = ws_lock.project_importer(&importer).ok()?;
+            Some(lpm_lockfile::ProjectLockfile {
+                path: ws_root.join(lpm_lockfile::LOCKFILE_NAME),
+                importer,
+                lockfile: projected_lock,
+                workspace_root: None,
+                content: String::new(),
+            })
+        });
+    if !target_dir.join(".lpm").join("install-hash").is_file()
+        && let Some((fresh, omit_policy)) = check_omit_install_state(
+            target_dir,
+            &content,
+            Some(&pkg),
+            global,
+            workspace_detected,
+            projected.as_ref(),
+        )
+    {
+        return (fresh, omit_policy);
+    }
+    let state = crate::install_state::check_install_state_with_parsed_manifest_and_lockfile(
         target_dir,
         &content,
         &pkg,
         global,
         workspace_detected,
-    )
-    .up_to_date
+        projected.as_ref(),
+    );
+    (state.up_to_date, InstallOmitPolicy::default())
 }
 
-fn resolve_workspace_ownership(
+pub(crate) fn resolve_workspace_ownership(
     effective_project_dir: &Path,
     workspace_wide: bool,
 ) -> (Option<PathBuf>, Option<PackageJson>) {
@@ -319,20 +593,19 @@ fn evaluate_freshness(
     no_verify_deps: bool,
     preloaded: Option<(&str, &PackageJson)>,
 ) -> Result<FreshnessDecision, LpmError> {
-    if lpm_common::runs_inside_an_install() {
+    if running_inside_install_lifecycle() {
         return Ok(FreshnessDecision::AlreadyVerified);
     }
 
     if no_verify_deps {
-        let effective_dir = lpm_workspace::find_project_root(project_dir)
-            .unwrap_or_else(|| project_dir.to_path_buf());
+        let effective_dir = find_bounded_project_root(project_dir);
         let (ws_root, _) = resolve_workspace_ownership(&effective_dir, workspace_wide);
         let skip_scope = if workspace_wide {
             ws_root.as_deref().unwrap_or(&effective_dir)
         } else {
             &effective_dir
         };
-        record_verified_scope(skip_scope);
+        record_verified_scope_with_outcome(skip_scope, VerifiedOutcome::Skipped);
         return Ok(FreshnessDecision::Skip);
     }
 
@@ -344,41 +617,46 @@ fn evaluate_freshness(
     let effective_project_dir = if preloaded.is_some() {
         project_dir.to_path_buf()
     } else {
-        lpm_workspace::find_project_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf())
+        find_bounded_project_root(project_dir)
     };
 
     let (workspace_root, workspace_root_pkg) =
         resolve_workspace_ownership(&effective_project_dir, workspace_wide);
 
-    if workspace_wide {
-        let ws_scope = workspace_root.as_deref().unwrap_or(&effective_project_dir);
-        if is_already_verified_for_scope(ws_scope) {
-            return Ok(FreshnessDecision::AlreadyVerified);
-        }
-    } else {
-        if is_already_verified_for_scope(&effective_project_dir) {
-            return Ok(FreshnessDecision::AlreadyVerified);
-        }
-        if let Some(ws_root) = workspace_root.as_deref()
-            && is_already_verified_for_scope(ws_root)
-        {
-            return Ok(FreshnessDecision::AlreadyVerified);
-        }
+    let recorded_outcome = recorded_outcome_for_project(
+        &effective_project_dir,
+        workspace_root.as_deref(),
+        workspace_wide,
+    );
+    if matches!(
+        recorded_outcome,
+        Some(VerifiedOutcome::Fresh | VerifiedOutcome::Skipped)
+    ) {
+        return Ok(FreshnessDecision::AlreadyVerified);
     }
 
     let owned_pkg_content;
     let owned_pkg;
+    let mut manifest_parse_error: Option<LpmError> = None;
     let (pkg_content, project_package): (Option<&str>, Option<&PackageJson>) = match preloaded {
         Some((content, pkg)) => (Some(content), Some(pkg)),
         None => {
             owned_pkg_content = read_optional_package_content(&effective_project_dir)?;
             match owned_pkg_content.as_deref() {
                 Some(content) => {
-                    owned_pkg = parse_package_json_content(
+                    match parse_package_json_content(
                         &effective_project_dir.join("package.json"),
                         content,
-                    )?;
-                    (Some(content), Some(&owned_pkg))
+                    ) {
+                        Ok(pkg) => {
+                            owned_pkg = pkg;
+                            (Some(content), Some(&owned_pkg))
+                        }
+                        Err(error) => {
+                            manifest_parse_error = Some(error);
+                            (Some(content), None)
+                        }
+                    }
                 }
                 None => (None, None),
             }
@@ -413,9 +691,8 @@ fn evaluate_freshness(
             &format!("workspace > {VERIFY_DEPS_BEFORE_RUN_JSON_KEY}"),
         )?
     } else if workspace_root.is_none()
-        && let Some(value) =
+        && let Ok(Some(value)) =
             lpm_workspace::read_pnpm_workspace_verify_deps_before_run(&effective_project_dir)
-                .map_err(|error| LpmError::Workspace(error.to_string()))?
     {
         parse_verify_deps_json_value(
             &value,
@@ -429,6 +706,16 @@ fn evaluate_freshness(
 
     if mode == VerifyDepsMode::Off {
         return Ok(FreshnessDecision::Skip);
+    }
+
+    if let Some(outcome) = recorded_outcome
+        && outcome_satisfies_mode(outcome, mode)
+    {
+        return Ok(FreshnessDecision::AlreadyVerified);
+    }
+
+    if let Some(error) = manifest_parse_error {
+        return Err(error);
     }
 
     let global = match cached_global.as_ref() {
@@ -449,25 +736,41 @@ fn evaluate_freshness(
                     scope_root: ws_root.to_path_buf(),
                 });
             }
-            crate::commands::install::sync_noop::WorkspaceFastFreshness::NeedsContentCheck(
-                changed_targets,
-            ) => {
-                let all_fresh = changed_targets
-                    .iter()
-                    .all(|dir| check_target_content_fresh(dir, global, true));
-                return if all_fresh {
-                    Ok(FreshnessDecision::Fresh {
+            crate::commands::install::sync_noop::WorkspaceFastFreshness::NeedsContentCheck {
+                targets,
+                restamp,
+            } => {
+                let shared_lockfile = lpm_lockfile::Lockfile::read_full_for_project(ws_root).ok();
+                let mut all_fresh = true;
+                let mut omit_policy = InstallOmitPolicy::default();
+                for dir in &targets {
+                    let (target_fresh, target_omit) = check_target_content_fresh(
+                        dir,
+                        Some(ws_root),
+                        shared_lockfile.as_ref(),
+                        global,
+                    );
+                    if !target_fresh {
+                        all_fresh = false;
+                        omit_policy = target_omit;
+                        break;
+                    }
+                }
+                if all_fresh {
+                    if restamp {
+                        crate::commands::install::sync_noop::restamp_workspace_sync_noop(ws_root);
+                    }
+                    return Ok(FreshnessDecision::Fresh {
                         scope_root: ws_root.to_path_buf(),
-                    })
-                } else {
-                    Ok(FreshnessDecision::Stale {
-                        mode,
-                        scope_root: ws_root.to_path_buf(),
-                        workspace_root,
-                        project_dir: effective_project_dir,
-                        omit_policy: InstallOmitPolicy::default(),
-                    })
-                };
+                    });
+                }
+                return Ok(FreshnessDecision::Stale {
+                    mode,
+                    scope_root: ws_root.to_path_buf(),
+                    workspace_root,
+                    project_dir: effective_project_dir,
+                    omit_policy,
+                });
             }
             crate::commands::install::sync_noop::WorkspaceFastFreshness::Stale => {
                 return Ok(FreshnessDecision::Stale {
@@ -479,39 +782,72 @@ fn evaluate_freshness(
                 });
             }
             crate::commands::install::sync_noop::WorkspaceFastFreshness::Unavailable => {
-                let check_dir = if workspace_wide || pkg_content.is_none() {
-                    ws_root
-                } else {
-                    effective_project_dir.as_path()
-                };
-                let target_scope = check_dir.to_path_buf();
-                let check_content_owned;
-                let check_pkg_owned;
-                let (check_content, check_pkg) = if check_dir == effective_project_dir
-                    && let (Some(c), Some(p)) = (pkg_content, project_package)
+                if workspace_wide
+                    || lpm_workspace::is_same_directory(&effective_project_dir, ws_root)
                 {
-                    (c, p)
-                } else {
-                    check_content_owned =
-                        read_optional_package_content(check_dir)?.unwrap_or_default();
-                    if check_content_owned.is_empty() {
-                        return Ok(FreshnessDecision::Stale {
-                            mode,
-                            scope_root: target_scope,
-                            workspace_root,
-                            project_dir: effective_project_dir,
-                            omit_policy: InstallOmitPolicy::default(),
-                        });
+                    let shared_lockfile =
+                        lpm_lockfile::Lockfile::read_full_for_project(ws_root).ok();
+                    let target_dirs: Vec<PathBuf> = match lpm_workspace::discover_workspace(ws_root)
+                    {
+                        Ok(Some(ws)) => {
+                            let mut dirs = Vec::with_capacity(ws.members.len() + 1);
+                            dirs.push(ws_root.to_path_buf());
+                            dirs.extend(ws.members.into_iter().map(|m| m.path));
+                            dirs
+                        }
+                        _ => vec![ws_root.to_path_buf()],
+                    };
+                    for dir in &target_dirs {
+                        let (target_fresh, target_omit) = check_target_content_fresh(
+                            dir,
+                            Some(ws_root),
+                            shared_lockfile.as_ref(),
+                            global,
+                        );
+                        if !target_fresh {
+                            return Ok(FreshnessDecision::Stale {
+                                mode,
+                                scope_root: ws_root.to_path_buf(),
+                                workspace_root,
+                                project_dir: effective_project_dir,
+                                omit_policy: target_omit,
+                            });
+                        }
                     }
-                    check_pkg_owned = parse_package_json_content(
-                        &check_dir.join("package.json"),
-                        &check_content_owned,
-                    )?;
-                    (check_content_owned.as_str(), &check_pkg_owned)
+                    return Ok(FreshnessDecision::Fresh {
+                        scope_root: ws_root.to_path_buf(),
+                    });
+                }
+
+                let check_dir = effective_project_dir.as_path();
+                let target_scope = check_dir.to_path_buf();
+                if crate::install_recovery::pending(check_dir) {
+                    return Ok(FreshnessDecision::Stale {
+                        mode,
+                        scope_root: target_scope,
+                        workspace_root,
+                        project_dir: effective_project_dir,
+                        omit_policy: InstallOmitPolicy::default(),
+                    });
+                }
+                let (Some(check_content), Some(check_pkg)) = (pkg_content, project_package) else {
+                    return Ok(FreshnessDecision::Stale {
+                        mode,
+                        scope_root: target_scope,
+                        workspace_root,
+                        project_dir: effective_project_dir,
+                        omit_policy: InstallOmitPolicy::default(),
+                    });
                 };
                 if !check_dir.join(".lpm").join("install-hash").is_file()
-                    && let Some((fresh, omit_policy)) =
-                        check_omit_install_state(check_dir, check_content)
+                    && let Some((fresh, omit_policy)) = check_omit_install_state(
+                        check_dir,
+                        check_content,
+                        Some(check_pkg),
+                        global,
+                        true,
+                        None,
+                    )
                 {
                     return if fresh {
                         Ok(FreshnessDecision::Fresh {
@@ -554,6 +890,15 @@ fn evaluate_freshness(
     let (Some(content), Some(pkg)) = (pkg_content, project_package) else {
         return Ok(FreshnessDecision::Skip);
     };
+    if crate::install_recovery::pending(&effective_project_dir) {
+        return Ok(FreshnessDecision::Stale {
+            mode,
+            scope_root: effective_project_dir.clone(),
+            workspace_root: None,
+            project_dir: effective_project_dir,
+            omit_policy: InstallOmitPolicy::default(),
+        });
+    }
     if package_has_no_dependencies(pkg)
         && !effective_project_dir
             .join(lpm_lockfile::LOCKFILE_NAME)
@@ -574,8 +919,14 @@ fn evaluate_freshness(
         .join(".lpm")
         .join("install-hash")
         .is_file()
-        && let Some((fresh, omit_policy)) =
-            check_omit_install_state(&effective_project_dir, content)
+        && let Some((fresh, omit_policy)) = check_omit_install_state(
+            &effective_project_dir,
+            content,
+            Some(pkg),
+            global,
+            false,
+            None,
+        )
     {
         return if fresh {
             Ok(FreshnessDecision::Fresh {
@@ -676,7 +1027,7 @@ pub(crate) fn verify_deps_sync(
             Ok(VerifyDepsSyncOutcome::Continue)
         }
         FreshnessDecision::Fresh { scope_root } => {
-            record_verified_scope(&scope_root);
+            record_verified_scope_with_outcome(&scope_root, VerifiedOutcome::Fresh);
             Ok(VerifyDepsSyncOutcome::Continue)
         }
         FreshnessDecision::Stale {
@@ -684,7 +1035,7 @@ pub(crate) fn verify_deps_sync(
         } => match mode {
             VerifyDepsMode::Warn => {
                 emit_stale_warning();
-                record_verified_scope(&scope_root);
+                record_verified_scope_with_outcome(&scope_root, VerifiedOutcome::Warned);
                 Ok(VerifyDepsSyncOutcome::Continue)
             }
             VerifyDepsMode::Error => Err(stale_deps_error()),
@@ -730,7 +1081,7 @@ pub(crate) async fn verify_deps_async(
     match evaluate_freshness(command, project_dir, workspace_wide, no_verify_deps, None)? {
         FreshnessDecision::Skip | FreshnessDecision::AlreadyVerified => Ok(()),
         FreshnessDecision::Fresh { scope_root } => {
-            record_verified_scope(&scope_root);
+            record_verified_scope_with_outcome(&scope_root, VerifiedOutcome::Fresh);
             Ok(())
         }
         FreshnessDecision::Stale {
@@ -742,7 +1093,7 @@ pub(crate) async fn verify_deps_async(
         } => match mode {
             VerifyDepsMode::Warn => {
                 emit_stale_warning();
-                record_verified_scope(&scope_root);
+                record_verified_scope_with_outcome(&scope_root, VerifiedOutcome::Warned);
                 Ok(())
             }
             VerifyDepsMode::Error => Err(stale_deps_error()),
@@ -758,7 +1109,10 @@ pub(crate) async fn verify_deps_async(
                     json_output,
                 )
                 .await?;
-                record_verified_scope(workspace_root.as_deref().unwrap_or(&effective_project_dir));
+                record_verified_scope_with_outcome(
+                    workspace_root.as_deref().unwrap_or(&effective_project_dir),
+                    VerifiedOutcome::Fresh,
+                );
                 Ok(())
             }
             VerifyDepsMode::Install => {
@@ -770,7 +1124,10 @@ pub(crate) async fn verify_deps_async(
                     json_output,
                 )
                 .await?;
-                record_verified_scope(workspace_root.as_deref().unwrap_or(&effective_project_dir));
+                record_verified_scope_with_outcome(
+                    workspace_root.as_deref().unwrap_or(&effective_project_dir),
+                    VerifiedOutcome::Fresh,
+                );
                 Ok(())
             }
             VerifyDepsMode::Off => unreachable!("Off returns FreshnessDecision::Skip"),
@@ -898,9 +1255,12 @@ async fn run_auto_install(
                 &[],
                 true,
                 false,
-                Some(InstallCallerContext::reporting_firewall_bypasses(
-                    Arc::clone(&firewall_bypass_report),
-                )),
+                Some(
+                    InstallCallerContext::reporting_firewall_bypasses(Arc::clone(
+                        &firewall_bypass_report,
+                    ))
+                    .with_skip_root_lifecycle(true),
+                ),
                 lpm_common::LpmRoot::from_env()?,
             )
             .await
@@ -928,8 +1288,7 @@ pub(crate) fn resolve_dev_mode(
     if let Some(mode) = read_verify_deps_env()? {
         return Ok(mode);
     }
-    let effective_dir =
-        lpm_workspace::find_project_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf());
+    let effective_dir = find_bounded_project_root(project_dir);
     let (workspace_root, workspace_root_pkg) = resolve_workspace_ownership(&effective_dir, false);
     let project_package = match read_optional_package_content(&effective_dir)? {
         Some(content) => Some(parse_package_json_content(
@@ -959,9 +1318,8 @@ pub(crate) fn resolve_dev_mode(
         );
     }
     if workspace_root.is_none()
-        && let Some(value) =
+        && let Ok(Some(value)) =
             lpm_workspace::read_pnpm_workspace_verify_deps_before_run(&effective_dir)
-                .map_err(|error| LpmError::Workspace(error.to_string()))?
     {
         return parse_verify_deps_json_value(
             &value,
@@ -983,20 +1341,45 @@ mod tests {
         let repo_a = TempDir::new().unwrap();
         let repo_b = TempDir::new().unwrap();
         std::fs::write(repo_a.path().join("package.json"), r#"{"name":"a"}"#).unwrap();
+        let _env = ScopedEnv::update([
+            (lpm_runner::script::LPM_DEPS_VERIFIED_ENV, None),
+            (INSTALL_LIFECYCLE_ACTIVE_ENV, None),
+        ]);
         lpm_runner::script::clear_verified_deps_marker();
-        let _env = ScopedEnv::update([(lpm_runner::script::LPM_DEPS_VERIFIED_ENV, None)]);
 
-        record_verified_scope(repo_a.path());
-        assert!(is_already_verified_for_scope(repo_a.path()));
-        assert!(!is_already_verified_for_scope(repo_b.path()));
+        record_verified_scope_with_outcome(repo_a.path(), VerifiedOutcome::Fresh);
+        assert_eq!(
+            verified_entry_for_scope(repo_a.path(), None),
+            Some(VerifiedOutcome::Fresh)
+        );
+        assert_eq!(verified_entry_for_scope(repo_b.path(), None), None);
 
-        // Editing package.json changes size/mtime and expires the recursion guard.
         std::fs::write(
             repo_a.path().join("package.json"),
             r#"{"name":"a","dependencies":{"x":"^1.0.0"}}"#,
         )
         .unwrap();
-        assert!(!is_already_verified_for_scope(repo_a.path()));
+        assert_eq!(verified_entry_for_scope(repo_a.path(), None), None);
+    }
+
+    #[test]
+    fn verify_deps_warned_outcome_does_not_suppress_stricter_error_or_dev_modes() {
+        assert!(outcome_satisfies_mode(
+            VerifiedOutcome::Warned,
+            VerifyDepsMode::Warn
+        ));
+        assert!(!outcome_satisfies_mode(
+            VerifiedOutcome::Warned,
+            VerifyDepsMode::Error
+        ));
+        assert!(!outcome_satisfies_mode(
+            VerifiedOutcome::Warned,
+            VerifyDepsMode::Install
+        ));
+        assert!(outcome_satisfies_mode(
+            VerifiedOutcome::Skipped,
+            VerifyDepsMode::Error
+        ));
     }
 
     #[test]
@@ -1005,22 +1388,29 @@ mod tests {
         let repo_with_colon = parent.path().join("dir:with:colons");
         std::fs::create_dir_all(&repo_with_colon).unwrap();
         std::fs::write(repo_with_colon.join("package.json"), r#"{"name":"colon"}"#).unwrap();
+        let _env = ScopedEnv::update([
+            (lpm_runner::script::LPM_DEPS_VERIFIED_ENV, None),
+            (INSTALL_LIFECYCLE_ACTIVE_ENV, None),
+        ]);
         lpm_runner::script::clear_verified_deps_marker();
-        let _env = ScopedEnv::update([(lpm_runner::script::LPM_DEPS_VERIFIED_ENV, None)]);
 
-        record_verified_scope(&repo_with_colon);
-        assert!(is_already_verified_for_scope(&repo_with_colon));
+        record_verified_scope_with_outcome(&repo_with_colon, VerifiedOutcome::Fresh);
+        assert_eq!(
+            verified_entry_for_scope(&repo_with_colon, None),
+            Some(VerifiedOutcome::Fresh)
+        );
     }
 
     #[test]
     fn non_lpm_repo_with_no_install_hash_skips_verification_by_default() {
         let home = TempDir::new().unwrap();
-        lpm_runner::script::clear_verified_deps_marker();
         let _env = ScopedEnv::update([
             (VERIFY_DEPS_BEFORE_RUN_ENV, None),
             (lpm_runner::script::LPM_DEPS_VERIFIED_ENV, None),
+            (INSTALL_LIFECYCLE_ACTIVE_ENV, None),
             ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
         ]);
+        lpm_runner::script::clear_verified_deps_marker();
 
         let repo = TempDir::new().unwrap();
         std::fs::write(
@@ -1037,12 +1427,13 @@ mod tests {
     fn broken_global_config_does_not_fail_non_lpm_repo_run() {
         let home = TempDir::new().unwrap();
         std::fs::write(home.path().join("config.toml"), "not = [valid toml").unwrap();
-        lpm_runner::script::clear_verified_deps_marker();
         let _env = ScopedEnv::update([
             (VERIFY_DEPS_BEFORE_RUN_ENV, None),
             (lpm_runner::script::LPM_DEPS_VERIFIED_ENV, None),
+            (INSTALL_LIFECYCLE_ACTIVE_ENV, None),
             ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
         ]);
+        lpm_runner::script::clear_verified_deps_marker();
 
         let repo = TempDir::new().unwrap();
         std::fs::write(
@@ -1058,12 +1449,13 @@ mod tests {
     #[test]
     fn explicit_error_mode_rejects_stale_uninstalled_project_in_sync_path() {
         let home = TempDir::new().unwrap();
-        lpm_runner::script::clear_verified_deps_marker();
         let _env = ScopedEnv::update([
             (VERIFY_DEPS_BEFORE_RUN_ENV, None),
             (lpm_runner::script::LPM_DEPS_VERIFIED_ENV, None),
+            (INSTALL_LIFECYCLE_ACTIVE_ENV, None),
             ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
         ]);
+        lpm_runner::script::clear_verified_deps_marker();
 
         let repo = TempDir::new().unwrap();
         std::fs::write(
@@ -1079,12 +1471,13 @@ mod tests {
     #[test]
     fn explicit_install_mode_requests_async_fallback_when_stale() {
         let home = TempDir::new().unwrap();
-        lpm_runner::script::clear_verified_deps_marker();
         let _env = ScopedEnv::update([
             (VERIFY_DEPS_BEFORE_RUN_ENV, None),
             (lpm_runner::script::LPM_DEPS_VERIFIED_ENV, None),
+            (INSTALL_LIFECYCLE_ACTIVE_ENV, None),
             ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
         ]);
+        lpm_runner::script::clear_verified_deps_marker();
 
         let repo = TempDir::new().unwrap();
         std::fs::write(
@@ -1100,12 +1493,13 @@ mod tests {
     #[test]
     fn exec_from_subdirectory_enforces_root_error_mode() {
         let home = TempDir::new().unwrap();
-        lpm_runner::script::clear_verified_deps_marker();
         let _env = ScopedEnv::update([
             (VERIFY_DEPS_BEFORE_RUN_ENV, None),
             (lpm_runner::script::LPM_DEPS_VERIFIED_ENV, None),
+            (INSTALL_LIFECYCLE_ACTIVE_ENV, None),
             ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
         ]);
+        lpm_runner::script::clear_verified_deps_marker();
 
         let repo = TempDir::new().unwrap();
         let sub = repo.path().join("src/nested");

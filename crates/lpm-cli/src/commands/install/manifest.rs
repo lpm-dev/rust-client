@@ -2756,6 +2756,7 @@ pub async fn run_install_filtered_add(
                     no_sandbox,
                     verbose,
                     audit_after_install,
+                    skip_root_lifecycle: false,
                 };
                 super::member_closure::install_graph_linked_members(
                     active_client,

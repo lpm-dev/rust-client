@@ -1482,6 +1482,7 @@ async fn run_workspace_target_install(
         firewall_bypass_root: None,
         firewall_bypass_report: options.firewall_bypass_report.clone(),
         manifest_finalizer: None,
+        skip_root_lifecycle: options.skip_root_lifecycle,
     });
     let install = super::boxed_future(|| {
         assert_send(super::defer_dependency_skills(

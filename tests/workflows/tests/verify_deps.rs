@@ -755,3 +755,140 @@ async fn verify_deps_prod_install_remains_fresh_under_explicit_error_mode() {
         String::from_utf8_lossy(&start.stderr)
     );
 }
+
+#[tokio::test]
+async fn verify_deps_workspace_dist_and_vite_cache_and_lockfile_touch_stay_fresh() {
+    let mock = MockRegistry::start().await;
+    mount_simple_pkg(&mock, "ws-tool-pkg", "1.0.0", None).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-tool-root",
+            "private": true
+        }"#,
+    );
+    project.write_file(
+        "pnpm-workspace.yaml",
+        "packages:\n  - packages/*\nverifyDepsBeforeRun: error\n",
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "scripts": { "check": "node -e \"console.log('ok')\"" },
+            "dependencies": { "ws-tool-pkg": "^1.0.0" }
+        }"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "workspace install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    // Build output inside member dir + tool cache inside node_modules + touched lpm.lock.
+    std::fs::create_dir_all(project.path().join("packages/app/dist")).unwrap();
+    std::fs::create_dir_all(project.path().join("packages/app/node_modules/.vite")).unwrap();
+    let lock_path = project.path().join("lpm.lock");
+    let lock_bytes = std::fs::read(&lock_path).unwrap();
+    std::fs::write(&lock_path, &lock_bytes).unwrap();
+
+    let member_dir = project.path().join("packages/app");
+    let run = lpm(&project)
+        .current_dir(&member_dir)
+        .args(["run", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "workspace with dist/, node_modules/.vite, and touched lpm.lock must stay fresh: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[tokio::test]
+async fn verify_deps_single_project_postinstall_invoking_lpm_run_succeeds() {
+    let mock = MockRegistry::start().await;
+    mount_simple_pkg(&mock, "hook-dep", "1.0.0", None).await;
+    let lpm_path = lpm_binary();
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "single-hook-fixture",
+            "scripts": {
+                "gen": "node -e \"require('fs').writeFileSync('single-gen', 'ok')\"",
+                "preinstall": "node call_gen.js"
+            },
+            "dependencies": { "hook-dep": "^1.0.0" },
+            "lpm": { "verifyDepsBeforeRun": "error" }
+        }"#,
+    );
+    project.write_file(
+        "call_gen.js",
+        r#"
+const { execFileSync } = require('child_process');
+execFileSync(process.env.TEST_LPM_BIN, ['run', 'gen'], { stdio: 'inherit' });
+"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .env("TEST_LPM_BIN", &lpm_path)
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "single-project preinstall invoking lpm run must not fail under error mode: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert!(project.file_exists("single-gen"));
+}
+
+#[test]
+fn verify_deps_warn_parent_does_not_suppress_stricter_child_error_mode() {
+    let lpm_path = lpm_binary();
+    let project = TempProject::empty(
+        r#"{
+            "name": "warn-parent-root",
+            "private": true,
+            "scripts": { "outer": "node outer.js" },
+            "workspaces": ["packages/*"],
+            "lpm": { "verifyDepsBeforeRun": "warn" }
+        }"#,
+    );
+    project.write_file(
+        "packages/strict/package.json",
+        r#"{
+            "name": "@ws/strict",
+            "scripts": { "inner": "node -e \"require('fs').writeFileSync('strict-ran', 'yes')\"" },
+            "dependencies": { "missing-pkg": "^1.0.0" },
+            "lpm": { "verifyDepsBeforeRun": "error" }
+        }"#,
+    );
+    project.write_file(
+        "outer.js",
+        r#"
+const { execFileSync } = require('child_process');
+const path = require('path');
+execFileSync(process.env.TEST_LPM_BIN, ['run', 'inner'], {
+    cwd: path.join(process.cwd(), 'packages', 'strict'),
+    stdio: 'inherit'
+});
+"#,
+    );
+
+    let output = lpm(&project)
+        .env("TEST_LPM_BIN", &lpm_path)
+        .args(["run", "outer"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "warn-mode parent must not bypass member's stricter verifyDepsBeforeRun=error"
+    );
+    assert!(!project.file_exists("packages/strict/strict-ran"));
+}

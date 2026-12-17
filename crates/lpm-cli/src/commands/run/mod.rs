@@ -638,9 +638,15 @@ pub fn try_run_external_shortcut_sync(
 
     if !lpm_runner::script::local_bin_exists(project_dir, command_name) {
         if !command_name.starts_with('-')
-            && crate::verify_deps::shortcut_missing_bin_needs_install(project_dir, preloaded)?
+            && package
+                .as_ref()
+                .is_some_and(|pkg| !crate::verify_deps::package_has_no_dependencies(pkg))
+            && !project_dir.join("node_modules").join(".bin").is_dir()
         {
-            return Ok(None);
+            crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+            if crate::verify_deps::shortcut_missing_bin_needs_install(project_dir, preloaded)? {
+                return Ok(None);
+            }
         }
         return Err(missing_external_shortcut_error(command_name));
     }
@@ -724,20 +730,21 @@ pub async fn run_external_shortcut(
 
     let mut verified_for_bin = false;
     if !lpm_runner::script::local_bin_exists(project_dir, command_name) {
-        if !command_name.starts_with('-')
-            && crate::verify_deps::shortcut_missing_bin_needs_install(project_dir, None)?
+        if !command_name.starts_with('-') && !project_dir.join("node_modules").join(".bin").is_dir()
         {
             crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
-            crate::verify_deps::verify_deps_async(
-                client,
-                crate::verify_deps_config::VerifyDepsCommand::Exec,
-                project_dir,
-                false,
-                false,
-                json_output,
-            )
-            .await?;
-            verified_for_bin = true;
+            if crate::verify_deps::shortcut_missing_bin_needs_install(project_dir, None)? {
+                crate::verify_deps::verify_deps_async(
+                    client,
+                    crate::verify_deps_config::VerifyDepsCommand::Exec,
+                    project_dir,
+                    false,
+                    false,
+                    json_output,
+                )
+                .await?;
+                verified_for_bin = true;
+            }
         }
         if !lpm_runner::script::local_bin_exists(project_dir, command_name) {
             return Err(missing_external_shortcut_error(command_name));

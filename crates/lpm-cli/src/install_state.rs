@@ -1171,6 +1171,27 @@ pub(crate) fn check_install_state_with_parsed_manifest(
     cfg: &crate::commands::config::GlobalConfig,
     workspace_detected: bool,
 ) -> InstallState {
+    check_install_state_with_parsed_manifest_and_lockfile(
+        project_dir,
+        pkg_content,
+        package,
+        cfg,
+        workspace_detected,
+        None,
+    )
+}
+
+/// Same semantics as [`check_install_state_with_parsed_manifest`] while
+/// accepting an optional pre-projected [`lpm_lockfile::ProjectLockfile`] so
+/// workspace-wide verification parses `lpm.lock` once across all targets.
+pub(crate) fn check_install_state_with_parsed_manifest_and_lockfile(
+    project_dir: &Path,
+    pkg_content: &str,
+    package: &lpm_workspace::PackageJson,
+    cfg: &crate::commands::config::GlobalConfig,
+    workspace_detected: bool,
+    lockfile: Option<&lpm_lockfile::ProjectLockfile>,
+) -> InstallState {
     let linker_mode = match crate::linker_config::resolve_effective_linker_with_source_and_workspace(
         None,
         package,
@@ -1204,8 +1225,9 @@ pub(crate) fn check_install_state_with_parsed_manifest(
     check_install_state_with_paths(
         FreshnessPaths {
             project_dir,
-            lockfile: None,
+            lockfile,
             recorded_state: state.as_deref(),
+            enforce_node_modules_mtime: false,
         },
         pkg_content,
         linker_mode,
@@ -1215,7 +1237,7 @@ pub(crate) fn check_install_state_with_parsed_manifest(
             dependency_engine_key: &engine_key,
             security_analysis_policy,
         },
-        true,
+        lockfile.is_none(),
     )
 }
 
@@ -1262,6 +1284,7 @@ pub(crate) fn check_install_state_with_content_and_config(
             project_dir,
             lockfile: None,
             recorded_state: state.as_deref(),
+            enforce_node_modules_mtime: true,
         },
         pkg_content,
         linker_mode,
@@ -1408,6 +1431,7 @@ pub(crate) fn check_install_state_with_linker_integrity_dependency_engine_and_se
             recorded_state: None,
             project_dir,
             lockfile: None,
+            enforce_node_modules_mtime: true,
         },
         pkg_content,
         linker_mode,
@@ -1435,6 +1459,7 @@ pub(crate) fn check_install_state_with_lockfile(
             recorded_state: None,
             project_dir,
             lockfile: Some(lockfile),
+            enforce_node_modules_mtime: true,
         },
         pkg_content,
         linker_mode,
@@ -1632,13 +1657,17 @@ fn check_recorded_install_state(
         };
     }
 
-    // Shallow mtime check: node_modules modified after hash file → external change
-    let up_to_date = match (
-        std::fs::metadata(&nm).and_then(|m| m.modified()),
-        std::fs::metadata(&hash_file).and_then(|m| m.modified()),
-    ) {
-        (Ok(nm_t), Ok(hash_t)) => nm_t <= hash_t,
-        _ => false,
+    let up_to_date = if paths.enforce_node_modules_mtime {
+        // Shallow mtime check: node_modules modified after hash file → external change
+        match (
+            std::fs::metadata(&nm).and_then(|m| m.modified()),
+            std::fs::metadata(&hash_file).and_then(|m| m.modified()),
+        ) {
+            (Ok(nm_t), Ok(hash_t)) => nm_t <= hash_t,
+            _ => false,
+        }
+    } else {
+        nm.is_dir()
     };
 
     InstallState {
@@ -1724,6 +1753,7 @@ struct FreshnessPaths<'a> {
     recorded_state: Option<&'a str>,
     project_dir: &'a Path,
     lockfile: Option<&'a lpm_lockfile::ProjectLockfile>,
+    enforce_node_modules_mtime: bool,
 }
 
 impl<'a> FreshnessPaths<'a> {
@@ -2338,7 +2368,7 @@ fn try_mtime_fast_path(
     context: InstallHashContext<'_>,
 ) -> Option<InstallState> {
     let lock_path = paths.lockfile_path();
-    try_mtime_fast_path_with_cached_content(
+    try_mtime_fast_path_with_options(
         paths.project_dir,
         &lock_path,
         pkg_content,
@@ -2348,6 +2378,7 @@ fn try_mtime_fast_path(
         platform,
         store_version,
         context,
+        paths.enforce_node_modules_mtime,
     )
     .map(|(state, _)| state)
 }
@@ -2363,6 +2394,33 @@ fn try_mtime_fast_path_with_cached_content(
     platform: &PlatformTuple,
     store_version: lpm_store::StoreVersion,
     context: InstallHashContext<'_>,
+) -> Option<(InstallState, CachedMtimeMatch)> {
+    try_mtime_fast_path_with_options(
+        project_dir,
+        lock_path,
+        pkg_content,
+        cached_state,
+        linker_mode,
+        object_integrity_policy,
+        platform,
+        store_version,
+        context,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_mtime_fast_path_with_options(
+    project_dir: &Path,
+    lock_path: &Path,
+    pkg_content: &str,
+    cached_state: Option<&str>,
+    linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: ObjectIntegrityPolicy,
+    platform: &PlatformTuple,
+    store_version: lpm_store::StoreVersion,
+    context: InstallHashContext<'_>,
+    enforce_node_modules_mtime: bool,
 ) -> Option<(InstallState, CachedMtimeMatch)> {
     let nm = project_dir.join("node_modules");
     if !nm.exists() {
@@ -2550,10 +2608,6 @@ fn try_mtime_fast_path_with_cached_content(
         return None;
     }
 
-    // External-modification check: if anything under node_modules was
-    // touched more recently than the hash file, the recorded state
-    // cannot be trusted even with matching manifest mtimes.
-    let nm_ns = mtime_ns(&nm)?;
     let hash_lmeta = std::fs::symlink_metadata(&hash_file).ok()?;
     let (hash_ns, hash_is_regular) = if lpm_common::is_symlink_or_junction(&hash_lmeta) {
         (mtime_ns(&hash_file)?, false)
@@ -2562,7 +2616,15 @@ fn try_mtime_fast_path_with_cached_content(
     } else {
         return None;
     };
-    if nm_ns > hash_ns {
+    if enforce_node_modules_mtime {
+        // External-modification check: if anything under node_modules was
+        // touched more recently than the hash file, the recorded state
+        // cannot be trusted even with matching manifest mtimes.
+        let nm_ns = mtime_ns(&nm)?;
+        if nm_ns > hash_ns {
+            return None;
+        }
+    } else if !nm.is_dir() {
         return None;
     }
     let hash_stamp = if hash_is_regular {
@@ -4794,6 +4856,7 @@ mod tests {
                 recorded_state: None,
                 project_dir: p,
                 lockfile: None,
+                enforce_node_modules_mtime: true,
             },
             &pkg_content,
             lpm_linker::LinkerMode::Isolated,
@@ -4812,6 +4875,7 @@ mod tests {
                 recorded_state: None,
                 project_dir: p,
                 lockfile: None,
+                enforce_node_modules_mtime: true,
             },
             &pkg_content,
             lpm_linker::LinkerMode::Hoisted,
@@ -4850,6 +4914,7 @@ mod tests {
                 recorded_state: None,
                 project_dir: p,
                 lockfile: None,
+                enforce_node_modules_mtime: true,
             },
             &pkg_content,
             lpm_linker::LinkerMode::Hoisted,
@@ -4889,6 +4954,7 @@ mod tests {
                 recorded_state: None,
                 project_dir: p,
                 lockfile: None,
+                enforce_node_modules_mtime: true,
             },
             &pkg_content,
             lpm_linker::LinkerMode::Hoisted,

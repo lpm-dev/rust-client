@@ -798,29 +798,60 @@ fn workspace_sync_noop_state_path(workspace_root: &Path) -> std::path::PathBuf {
 pub(crate) enum WorkspaceFastFreshness {
     Fresh,
     Stale,
-    /// Manifest or lockfile mtime/size changed while layout and config stayed
-    /// intact; caller verifies dependency-only content hashes for the listed
-    /// targets to avoid false positives on `scripts`-only edits or `touch`.
-    NeedsContentCheck(Vec<std::path::PathBuf>),
+    /// Manifest, lockfile, or directory mtime/size changed while layout and
+    /// config stayed intact; caller verifies dependency-only content hashes
+    /// for the listed targets to avoid false positives on `scripts`-only edits,
+    /// `touch lpm.lock`, or routine build outputs like `dist/`.
+    NeedsContentCheck {
+        targets: Vec<std::path::PathBuf>,
+        restamp: bool,
+    },
     Unavailable,
+}
+
+fn workspace_member_set_matches_targets(
+    workspace_root: &Path,
+    targets: &[WorkspaceSyncNoopTarget],
+) -> bool {
+    let Ok(Some(workspace)) = lpm_workspace::discover_workspace(workspace_root) else {
+        return false;
+    };
+    let mut expected: Vec<String> = targets
+        .iter()
+        .filter(|target| target.rel_path != ".")
+        .map(|target| target.rel_path.replace('\\', "/"))
+        .collect();
+    expected.sort_unstable();
+    let mut actual: Vec<String> = workspace
+        .members
+        .iter()
+        .filter_map(|member| {
+            member
+                .path
+                .strip_prefix(&workspace.root)
+                .or_else(|_| member.path.strip_prefix(workspace_root))
+                .ok()
+        })
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .collect();
+    actual.sort_unstable();
+    expected == actual
 }
 
 /// Fast stamp-and-config workspace freshness check for `verifyDepsBeforeRun`.
 ///
 /// Reads `.lpm/workspace-sync-noop.json` once, validates recorded config
 /// dimensions (`linker`, `integrity`, `auto_install_peers`, `routes_fingerprint`,
-/// `store_version`, `platform`), checks `glob_parent_dirs`, `node_modules`
-/// integrity, and compares every workspace target's `package.json` stamp
-/// directly without `is_same_directory` scans.
+/// `install-time-source-analysis`, `store_version`, `platform`), checks member
+/// set only when `glob_parent_dirs` mtime drifted, verifies `node_modules`
+/// directory existence (without failing on tool caches like `.vite`/`.cache`),
+/// and compares every workspace target's `package.json` stamp.
 pub(crate) fn check_workspace_fresh_fast(
     workspace_root: &Path,
     root_package: &lpm_workspace::PackageJson,
     global: &crate::commands::config::GlobalConfig,
 ) -> WorkspaceFastFreshness {
     let state_path = workspace_sync_noop_state_path(workspace_root);
-    let state_mtime = std::fs::symlink_metadata(&state_path)
-        .ok()
-        .and_then(|meta| meta.modified().ok());
     let raw_state =
         match lpm_common::read_file_capped(&state_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES) {
             Ok(bytes) => bytes,
@@ -847,6 +878,12 @@ pub(crate) fn check_workspace_fresh_fast(
         return WorkspaceFastFreshness::Stale;
     }
 
+    if matches!(
+        crate::source_analysis_config::read_install_time_source_analysis(global),
+        Ok(true)
+    ) {
+        return WorkspaceFastFreshness::Stale;
+    }
     let Ok((linker, _)) = crate::linker_config::resolve_effective_linker_with_source_and_workspace(
         None,
         root_package,
@@ -880,11 +917,13 @@ pub(crate) fn check_workspace_fresh_fast(
         return WorkspaceFastFreshness::Stale;
     }
 
+    let mut dir_stamp_changed = false;
     for dir_stamp in &state.glob_parent_dirs {
         if DirStamp::from_path(workspace_root, Path::new(&dir_stamp.rel_path)).as_ref()
             != Some(dir_stamp)
         {
-            return WorkspaceFastFreshness::Stale;
+            dir_stamp_changed = true;
+            break;
         }
     }
 
@@ -909,12 +948,17 @@ pub(crate) fn check_workspace_fresh_fast(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return WorkspaceFastFreshness::Stale,
     };
-    if current_pnpm_yaml != state.pnpm_workspace_yaml {
+    let pnpm_yaml_changed = current_pnpm_yaml != state.pnpm_workspace_yaml;
+    if pnpm_yaml_changed && current_pnpm_yaml.is_some() != state.pnpm_workspace_yaml.is_some() {
+        return WorkspaceFastFreshness::Stale;
+    }
+    if (dir_stamp_changed || pnpm_yaml_changed)
+        && !workspace_member_set_matches_targets(workspace_root, &state.targets)
+    {
         return WorkspaceFastFreshness::Stale;
     }
 
     let mut changed_targets = Vec::new();
-    let mut all_targets = Vec::with_capacity(state.targets.len());
     for target in &state.targets {
         let dir = if target.rel_path == "." {
             workspace_root.to_path_buf()
@@ -922,38 +966,91 @@ pub(crate) fn check_workspace_fresh_fast(
             workspace_root.join(&target.rel_path)
         };
         if crate::install_recovery::pending(&dir)
+            || (target.has_node_modules && !dir.join("node_modules").is_dir())
             || (target.unbuilt_member_bins && !lpm_linker::v2::workspace_member_bins_ready(&dir))
         {
             return WorkspaceFastFreshness::Stale;
-        }
-        if target.has_node_modules {
-            let Ok(nm_meta) = std::fs::symlink_metadata(dir.join("node_modules")) else {
-                return WorkspaceFastFreshness::Stale;
-            };
-            if !nm_meta.is_dir() {
-                return WorkspaceFastFreshness::Stale;
-            }
-            if let (Some(recorded_mtime), Ok(nm_mtime)) = (state_mtime, nm_meta.modified())
-                && nm_mtime > recorded_mtime
-            {
-                return WorkspaceFastFreshness::Stale;
-            }
         }
         let Some(pkg_stamp) = FileStamp::from_path(&dir.join("package.json")) else {
             return WorkspaceFastFreshness::Stale;
         };
         if pkg_stamp != target.pkg_stamp {
-            changed_targets.push(dir.clone());
+            changed_targets.push(dir);
         }
-        all_targets.push(dir);
     }
 
     if lock_changed {
-        WorkspaceFastFreshness::NeedsContentCheck(all_targets)
+        let all_targets = state
+            .targets
+            .iter()
+            .map(|target| {
+                if target.rel_path == "." {
+                    workspace_root.to_path_buf()
+                } else {
+                    workspace_root.join(&target.rel_path)
+                }
+            })
+            .collect();
+        WorkspaceFastFreshness::NeedsContentCheck {
+            targets: all_targets,
+            restamp: true,
+        }
     } else if !changed_targets.is_empty() {
-        WorkspaceFastFreshness::NeedsContentCheck(changed_targets)
+        WorkspaceFastFreshness::NeedsContentCheck {
+            targets: changed_targets,
+            restamp: true,
+        }
+    } else if dir_stamp_changed || pnpm_yaml_changed {
+        restamp_workspace_sync_noop(workspace_root);
+        WorkspaceFastFreshness::Fresh
     } else {
         WorkspaceFastFreshness::Fresh
+    }
+}
+
+/// Refresh mtime/ctime stamps in `.lpm/workspace-sync-noop.json` after
+/// content-hash verification confirms the workspace is still fresh.
+pub(crate) fn restamp_workspace_sync_noop(workspace_root: &Path) {
+    let state_path = workspace_sync_noop_state_path(workspace_root);
+    let Ok(raw_state) =
+        lpm_common::read_file_capped(&state_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+    else {
+        return;
+    };
+    let Ok(mut state) = serde_json::from_slice::<WorkspaceSyncNoopState>(&raw_state) else {
+        return;
+    };
+    let Some(lock_stamp) = FileStamp::from_path(&workspace_root.join(lpm_lockfile::LOCKFILE_NAME))
+    else {
+        return;
+    };
+    state.lockfile_stamp = lock_stamp;
+
+    let pnpm_yaml_path = workspace_root.join("pnpm-workspace.yaml");
+    state.pnpm_workspace_yaml = FileStamp::from_path(&pnpm_yaml_path);
+
+    for dir_stamp in &mut state.glob_parent_dirs {
+        if let Some(updated) = DirStamp::from_path(workspace_root, Path::new(&dir_stamp.rel_path)) {
+            *dir_stamp = updated;
+        }
+    }
+    for target in &mut state.targets {
+        let dir = if target.rel_path == "." {
+            workspace_root.to_path_buf()
+        } else {
+            workspace_root.join(&target.rel_path)
+        };
+        if let Some(updated) = FileStamp::from_path(&dir.join("package.json")) {
+            target.pkg_stamp = updated;
+        }
+    }
+
+    if let Ok(bytes) = serde_json::to_vec(&state) {
+        let _ = lpm_common::write_file_atomic_with_options(
+            &state_path,
+            &bytes,
+            lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
+        );
     }
 }
 

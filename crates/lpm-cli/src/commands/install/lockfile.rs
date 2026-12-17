@@ -1762,6 +1762,9 @@ pub(super) async fn run_empty_dependency_install_phase(
             security_analysis_policy,
             dependency_engine_policy,
         );
+        crate::verify_deps::remove_omit_install_state(project_dir);
+    } else {
+        crate::verify_deps::record_omit_install_state(project_dir, omit_policy, linker_mode);
     }
     Ok(())
 }
@@ -2405,13 +2408,24 @@ pub(super) async fn run_offline_install_phase(
             // A withheld replay leaves no earlier record claiming the tree
             // is current.
             super::workspace::withhold_install_record(project_dir);
-        } else if let Some(refresh) = refresh.as_ref() {
-            // Recorded with the settings the replay used, while the install
-            // lock it holds keeps any other install out.
-            refresh
-                .planned
-                .record_again(project_dir, dependency_engine_policy)
-                .map_err(LpmError::Io)?;
+        } else {
+            if let Some(refresh) = refresh.as_ref() {
+                // Recorded with the settings the replay used, while the install
+                // lock it holds keeps any other install out.
+                refresh
+                    .planned
+                    .record_again(project_dir, dependency_engine_policy)
+                    .map_err(LpmError::Io)?;
+            }
+            if omit_policy.is_default() {
+                crate::verify_deps::remove_omit_install_state(project_dir);
+            } else {
+                crate::verify_deps::record_omit_install_state(
+                    project_dir,
+                    omit_policy,
+                    linker_mode,
+                );
+            }
         }
     }
     linked
