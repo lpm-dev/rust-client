@@ -38,7 +38,6 @@ pub async fn run(
         clear_cached_profile(&root);
         let bytes_freed = summary
             .observed_physical_bytes_freed
-            .filter(|&bytes| bytes > 0)
             .unwrap_or(summary.bytes_freed_or_eligible);
         let removed_count = summary
             .link_entries_orphaned
@@ -85,22 +84,38 @@ pub async fn run(
         return Ok(());
     }
 
-    let gen_before = lpm_sessions::cache_check::generation(&root);
-    let (snapshot, cacheable) = collect_profile_snapshot(
-        client,
-        &root,
-        gen_before.as_deref().unwrap_or(""),
-        skip_store,
-    )
-    .await;
-    let gen_after = lpm_sessions::cache_check::generation(&root);
-    if gen_before != gen_after {
-        // An external login or logout changed account state while this fetch was
-        // in flight; fail closed so stale identity data is never cached or shown.
-        return Err(LpmError::Sessions(
-            "Account state changed while refreshing profile; refresh again.".into(),
-        ));
-    }
+    // Retry once if an external login or logout rotated the account generation
+    // mid-fetch so the Profile tab self-heals immediately without showing stale data.
+    let (gen_before, snapshot, cacheable) = {
+        let first_gen = lpm_sessions::cache_check::generation(&root);
+        let (first_snap, first_cacheable) = collect_profile_snapshot(
+            client,
+            &root,
+            first_gen.as_deref().unwrap_or(""),
+            skip_store,
+        )
+        .await;
+        let after_first = lpm_sessions::cache_check::generation(&root);
+        if first_gen == after_first {
+            (first_gen, first_snap, first_cacheable)
+        } else {
+            let second_gen = after_first;
+            let (second_snap, second_cacheable) = collect_profile_snapshot(
+                client,
+                &root,
+                second_gen.as_deref().unwrap_or(""),
+                skip_store,
+            )
+            .await;
+            let after_second = lpm_sessions::cache_check::generation(&root);
+            if second_gen != after_second {
+                return Err(LpmError::Sessions(
+                    "Account state changed while refreshing profile; refresh again.".into(),
+                ));
+            }
+            (second_gen, second_snap, second_cacheable)
+        }
+    };
     if cacheable
         && !skip_store
         && let Some(ref current_gen) = gen_before
@@ -163,7 +178,7 @@ async fn verify_connection(client: &RegistryClient, target_id: &str) -> Connecti
             }
             Err(error) => {
                 let text = error.to_string();
-                let (status, severity) = if is_auth_rejection(&error, &text) {
+                let (status, severity) = if is_auth_rejection(&error) {
                     (
                         "Session expired — run `lpm login`".to_string(),
                         ConnectionSeverity::Error,
@@ -190,29 +205,8 @@ async fn verify_connection(client: &RegistryClient, target_id: &str) -> Connecti
     }
 }
 
-fn is_auth_rejection(error: &LpmError, text: &str) -> bool {
-    if matches!(
-        error,
-        LpmError::AuthRequired
-            | LpmError::CredentialRequired(_)
-            | LpmError::CiReadExchangeFailed(_)
-            | LpmError::EnvTokenRejected
-            | LpmError::Http { status: 401, .. }
-    ) {
-        return true;
-    }
-    if let LpmError::RegistryHttp(reg_err) = error
-        && reg_err.status == 401
-    {
-        return true;
-    }
-    let lower = text.to_ascii_lowercase();
-    lower.contains("401")
-        || lower.contains("unauthorized")
-        || lower.contains("session expired")
-        || lower.contains("token expired")
-        || lower.contains("not logged in")
-        || lower.contains("authentication required")
+fn is_auth_rejection(error: &LpmError) -> bool {
+    error.is_credential_failure() || matches!(error, LpmError::Http { status: 401, .. })
 }
 
 async fn collect_profile_snapshot(
@@ -360,7 +354,7 @@ async fn collect_profile_snapshot(
                 }
                 Err(err) => {
                     let text = lpm_common::sanitize_server_text(&err.to_string(), 180);
-                    let auth_failed = is_auth_rejection(&err, &text);
+                    let auth_failed = is_auth_rejection(&err);
                     if auth_failed {
                         lpm_connection = ProfileConnection {
                             id: "lpm.dev".to_string(),
@@ -408,9 +402,8 @@ async fn collect_profile_snapshot(
                     usage.remote_cache_status =
                         status.map(|s| lpm_common::sanitize_server_text(&s, 32));
                 }
-                Ok(Err(_)) => {}
-                Err(_) => {
-                    // Timeout: avoid caching incomplete remote-cache usage for the full TTL.
+                Ok(Err(_)) | Err(_) => {
+                    // Timeout or fetch error: avoid caching incomplete remote-cache usage.
                     cacheable = false;
                 }
             }
@@ -682,6 +675,13 @@ pub(crate) fn measure_deduped_store_bytes(store_dir: &Path) -> (u64, bool) {
                 continue;
             }
             if ft.is_dir() {
+                #[cfg(windows)]
+                if entry
+                    .metadata()
+                    .is_ok_and(|meta| lpm_common::is_symlink_or_junction(&meta))
+                {
+                    continue;
+                }
                 stack.push(entry.path());
             } else if ft.is_file() {
                 let Ok(meta) = entry.metadata() else {
@@ -766,19 +766,18 @@ mod tests {
     }
 
     #[test]
-    fn is_auth_rejection_classifies_auth_required_and_env_token_rejected_variants() {
-        assert!(is_auth_rejection(
-            &LpmError::AuthRequired,
-            &LpmError::AuthRequired.to_string()
-        ));
-        assert!(is_auth_rejection(
-            &LpmError::EnvTokenRejected,
-            &LpmError::EnvTokenRejected.to_string()
-        ));
+    fn is_auth_rejection_classifies_credential_failure_variants_only() {
+        assert!(is_auth_rejection(&LpmError::AuthRequired));
+        assert!(is_auth_rejection(&LpmError::SessionExpired));
+        assert!(is_auth_rejection(&LpmError::EnvTokenRejected));
+        assert!(is_auth_rejection(&LpmError::Http {
+            status: 401,
+            message: "unauthorized".to_string(),
+        }));
         let transient = LpmError::Http {
             status: 503,
             message: "service unavailable".to_string(),
         };
-        assert!(!is_auth_rejection(&transient, &transient.to_string()));
+        assert!(!is_auth_rejection(&transient));
     }
 }

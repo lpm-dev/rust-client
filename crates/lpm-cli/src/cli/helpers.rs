@@ -1411,6 +1411,15 @@ mod tests {
         assert!(command_needs_global_state(&parse(&[
             "lpm", "cache", "prune", "--apply"
         ])));
+        assert!(!command_needs_global_state(&parse(&[
+            "lpm",
+            "internal-profile-snapshot"
+        ])));
+        assert!(command_needs_global_state(&parse(&[
+            "lpm",
+            "internal-profile-snapshot",
+            "--prune-store"
+        ])));
     }
 
     #[test]

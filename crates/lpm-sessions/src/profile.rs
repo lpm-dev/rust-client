@@ -484,7 +484,9 @@ pub fn parse_logout_output(status_success: bool, stdout: &str, stderr: &str) -> 
         return LogoutOutcome {
             ok: false,
             local_cleared,
-            should_refresh: local_cleared,
+            // Refresh even on partial failure because LPM credentials may already
+            // have been removed before a secondary cleanup step failed.
+            should_refresh: true,
             message: detail,
         };
     }

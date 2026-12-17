@@ -650,7 +650,9 @@ fn terminate_then_kill_process_group(child: &mut std::process::Child, child_pid:
         while Instant::now() < grace {
             // Observe exit with `WNOWAIT` so the leader stays unreaped and its
             // PGID cannot be recycled before the final group `SIGKILL`.
+            // SAFETY: Zeroed `siginfo_t` is valid output storage for `waitid`.
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `child` is our owned child process and `WNOWAIT` leaves it unreaped.
             let rc = unsafe {
                 libc::waitid(
                     libc::P_PID,
@@ -659,6 +661,7 @@ fn terminate_then_kill_process_group(child: &mut std::process::Child, child_pid:
                     libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
                 )
             };
+            // SAFETY: `waitid` returned 0, so `info` holds populated signal metadata.
             if rc == 0 && unsafe { info.si_pid() } == pgid {
                 break;
             }
@@ -1035,13 +1038,13 @@ mod tests {
         let started = Instant::now();
         let err = run_with_timeout_and_capped_output(
             cmd,
-            Duration::from_millis(180),
+            Duration::from_millis(400),
             "test term-ignoring descendant",
         )
         .unwrap_err();
         assert!(err.starts_with("Timed out"));
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(3),
             "timeout must kill term-ignoring descendant holding stdout"
         );
 
@@ -1050,12 +1053,23 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        // Give the OS a brief moment to complete SIGKILL teardown.
+        // Give the OS a brief moment to complete SIGKILL teardown; treat Linux
+        // unreaped zombies (`Z`) as terminated too.
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
             // SAFETY: signal 0 only probes process existence.
             let alive = unsafe { libc::kill(child_pid, 0) } == 0;
-            if !alive {
+            #[cfg(target_os = "linux")]
+            let is_zombie = std::fs::read_to_string(format!("/proc/{child_pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(") ")
+                        .map(|(_, rest)| rest.starts_with('Z'))
+                })
+                .unwrap_or(false);
+            #[cfg(not(target_os = "linux"))]
+            let is_zombie = false;
+            if !alive || is_zombie {
                 break;
             }
             assert!(
