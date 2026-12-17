@@ -141,16 +141,16 @@ pub(super) fn versions_by_policy_preference<'a>(
     range: &'a NpmRange,
     policy: &'a ResolverPolicy,
 ) -> impl Iterator<Item = &'a NpmVersion> {
-    let is_dist_tag = range.dist_tag().is_some();
-    let allow_preferred = !is_dist_tag || policy.prefer_locked_dist_tags();
-    let preferred_locked = allow_preferred
+    let preferred_locked = range
+        .dist_tag()
+        .is_none()
         .then(|| policy.preferred_versions_for(canonical))
         .flatten();
     let preferred_iter = preferred_locked
         .into_iter()
         .flatten()
         .filter(move |version| {
-            info.contains_version(version) && (is_dist_tag || info.range_satisfies(range, version))
+            info.contains_version(version) && info.range_satisfies(range, version)
         });
     preferred_iter.chain(
         versions_by_npm_preference(info, range)

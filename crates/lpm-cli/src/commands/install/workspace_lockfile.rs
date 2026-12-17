@@ -2198,18 +2198,26 @@ pub(crate) fn exists(fallback_path: &Path) -> bool {
         .unwrap_or_else(|_| lpm_lockfile::Lockfile::exists(fallback_path))
 }
 
-pub(super) fn read_existing_projection_shared(
+pub(super) fn with_existing_projection_packages<R>(
     fallback_path: &Path,
-) -> Option<Arc<lpm_lockfile::Lockfile>> {
-    if let Ok(existing) = ACTIVE_TARGET.try_with(|target| {
+    inspect: impl FnOnce(&lpm_lockfile::Lockfile, &[&lpm_lockfile::LockedPackage]) -> R,
+) -> Option<R> {
+    let mut inspect = Some(inspect);
+    if let Ok(result) = ACTIVE_TARGET.try_with(|target| {
+        let inspect = inspect.take().expect("inspect closure available");
         target
             .coordinator
-            .projection_metadata_shared(&target.importer)
+            .with_projection_packages(&target.importer, |metadata, packages| {
+                inspect(&metadata, packages)
+            })
             .ok()
     }) {
-        return existing;
+        return result;
     }
-    lpm_lockfile::Lockfile::read_shared(fallback_path).ok()
+    let inspect = inspect.take().expect("inspect closure available");
+    let lockfile = lpm_lockfile::Lockfile::read_shared(fallback_path).ok()?;
+    let packages: Vec<&lpm_lockfile::LockedPackage> = lockfile.packages.iter().collect();
+    Some(inspect(&lockfile, &packages))
 }
 
 pub(super) fn stage(lockfile: &lpm_lockfile::Lockfile) -> bool {

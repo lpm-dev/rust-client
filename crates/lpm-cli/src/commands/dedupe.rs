@@ -55,6 +55,7 @@ impl DedupeSummary {
             "removed_instances": self.removed_instances,
             "duplicate_packages_before": self.duplicate_packages_before,
             "duplicate_packages_after": self.duplicate_packages_after,
+            "collapsed_count": self.collapsed.len(),
             "collapsed": self.collapsed,
             "updated_lockfile": self.updated_lockfile,
             "linked_node_modules": self.linked_node_modules,
@@ -83,13 +84,9 @@ fn mode_str(args: &DedupeArgs) -> &'static str {
 }
 
 fn is_registry_locked_package(pkg: &lpm_lockfile::LockedPackage) -> bool {
-    match pkg.source.as_deref() {
-        None => true,
-        Some(raw) => matches!(
-            lpm_lockfile::Source::parse(raw),
-            Ok(lpm_lockfile::Source::Registry { .. })
-        ),
-    }
+    pkg.source
+        .as_deref()
+        .is_none_or(|raw| raw.starts_with("registry+"))
 }
 
 fn lockfile_package_iter(
@@ -436,7 +433,12 @@ fn print_human_summary(summary: &DedupeSummary) {
         } else {
             item.to_versions.join(", ")
         };
-        eprintln!("  {} : {} -> {}", item.name, from, to);
+        eprintln!(
+            "  {} : {} -> {}",
+            lpm_common::sanitize_for_terminal(&item.name),
+            lpm_common::sanitize_for_terminal(&from),
+            lpm_common::sanitize_for_terminal(&to),
+        );
     }
     if summary.mode == "check" {
         output::warn("Run `lpm dedupe` to update lpm.lock.");
@@ -540,6 +542,7 @@ pub(crate) async fn run(
         let linked_node_modules_flag = Arc::new(AtomicBool::new(false));
         let dedupe_options = DedupeInstallOptions {
             bypass_lockfile_reuse: true,
+            pin_unchanged_locked_roots: args.strategy == DedupeStrategyCli::Locked,
             preferred_versions,
             output_mode,
             captured_lockfile: Some(Arc::clone(&captured_slot)),
@@ -604,7 +607,11 @@ pub(crate) async fn run(
             })
         } else {
             let lpm_root = lpm_common::LpmRoot::from_env()?;
-            crate::commands::install::run_with_options_with_lpm_root(
+            if output_mode == InstallOutputMode::Full {
+                crate::commands::root_lifecycle::RootProjectLifecycle::load(&target_root)?
+                    .run_before_install(&target_root, json_output)?;
+            }
+            let install_outcome = crate::commands::install::run_with_options_with_lpm_root(
                 client,
                 &target_root,
                 true,
@@ -643,7 +650,13 @@ pub(crate) async fn run(
             .await
             .and_then(|completion| {
                 completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
-            })
+            });
+            install_outcome?;
+            if output_mode == InstallOutputMode::Full {
+                crate::commands::root_lifecycle::RootProjectLifecycle::load(&target_root)?
+                    .run_after_successful_install(&target_root, json_output)?;
+            }
+            Ok(())
         };
         run_result?;
 

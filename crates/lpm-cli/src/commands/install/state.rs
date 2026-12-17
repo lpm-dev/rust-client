@@ -1336,20 +1336,28 @@ fn decide_dependency_engine_freshness(
 pub(super) fn materialize_empty_install_artifacts(
     project_dir: &Path,
     current_importer_snapshot: &lpm_lockfile::ImporterSnapshot,
-) -> Result<(), LpmError> {
+) -> Result<bool, LpmError> {
     let lockfile_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
     let mut lockfile = lpm_lockfile::Lockfile::default();
     lockfile
         .importers
         .insert(".".to_string(), current_importer_snapshot.clone());
-    if !workspace_lockfile::stage(&lockfile) {
+    let wrote_lockfile = if workspace_lockfile::stage(&lockfile)
+        || lpm_lockfile::Lockfile::read_shared(&lockfile_path)
+            .ok()
+            .as_deref()
+            == Some(&lockfile)
+    {
+        false
+    } else {
         lockfile
             .write_all(&lockfile_path)
             .map_err(|e| LpmError::Lockfile(format!("failed to write empty lockfile: {e}")))?;
-    }
+        true
+    };
 
     std::fs::create_dir_all(project_dir.join("node_modules")).map_err(LpmError::Io)?;
-    Ok(())
+    Ok(wrote_lockfile)
 }
 
 #[cfg(test)]

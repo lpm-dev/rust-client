@@ -533,17 +533,24 @@ async fn run_selected_workspace_install(
                     && target.resolve_ahead_eligible
             });
         let script_waits = targets_waiting_for_scripts(&workspace, &targets);
-        let mut waits_for_scripts: Vec<bool> =
-            script_waits.iter().map(|wait| wait.waits()).collect();
+        let mut waits_for_scripts: Vec<bool> = if dedupe_skip_workspace_mutation {
+            vec![false; targets.len()]
+        } else {
+            script_waits.iter().map(|wait| wait.waits()).collect()
+        };
         // The scripted targets a deferring root links still hold up what
         // waits on the root: a replay starts them first all the same.
         let awaited_scripts = waits_for_scripts.clone();
         // A target's links leave out the projects placed after it in its own
         // cycle, so a scripted one there counts for the root as well.
-        let root_deferring_member_bins = root_target_index.filter(|&index| {
-            root_defers_member_bins(&targets[index], script_waits[index])
-                && (waits_for_scripts[index] || cycle_has_other_scripted_target(&targets, index))
-        });
+        let root_deferring_member_bins = (!dedupe_skip_workspace_mutation)
+            .then_some(root_target_index)
+            .flatten()
+            .filter(|&index| {
+                root_defers_member_bins(&targets[index], script_waits[index])
+                    && (waits_for_scripts[index]
+                        || cycle_has_other_scripted_target(&targets, index))
+            });
         if let Some(index) = root_deferring_member_bins {
             waits_for_scripts[index] = false;
         }
@@ -764,7 +771,11 @@ async fn run_selected_workspace_install(
             // A target followed in its cycle by a scripted one installs before
             // that one builds its bins: its shims go in again as each scripted
             // project of its cycle finishes.
-            let later_scripted = later_scripted_cycle_mates(&targets);
+            let later_scripted = if dedupe_skip_workspace_mutation {
+                vec![false; target_count]
+            } else {
+                later_scripted_cycle_mates(&targets)
+            };
             let scripted: Vec<bool> = targets
                 .iter()
                 .map(|target| target.lifecycle.has_scripts())
@@ -830,7 +841,8 @@ async fn run_selected_workspace_install(
                                 return root_target_index == Some(index);
                             }
                             // Only hooks read a deferring root's shims.
-                            let runs_hooks = runs_hooks_in_task(plan);
+                            let runs_hooks =
+                                !dedupe_skip_workspace_mutation && runs_hooks_in_task(plan);
                             let complete = |dep: &usize| {
                                 if runs_hooks { finished[*dep] } else { done[*dep] }
                             };
@@ -848,7 +860,8 @@ async fn run_selected_workspace_install(
                             continue;
                         }
                         let plan = plans[index].take().expect("ready target plan present");
-                        let defer_after_install = plan.kind == "root"
+                        let defer_after_install = !dedupe_skip_workspace_mutation
+                            && plan.kind == "root"
                             && !plan.has_workspace_dependents
                             && plan.lifecycle.has_scripts()
                             && !plan.schedule_after.iter().all(|dep| finished[*dep]);

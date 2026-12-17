@@ -256,18 +256,10 @@ pub type PreferredVersionMap = ahash::AHashMap<CanonicalKey, Vec<NpmVersion>>;
 pub struct PreferredVersionSet {
     versions: PreferredVersionMap,
     fingerprint: String,
-    prefer_locked_dist_tags: bool,
 }
 
 impl PreferredVersionSet {
     pub fn new(versions: PreferredVersionMap) -> Self {
-        Self::with_dist_tag_preference(versions, true)
-    }
-
-    pub fn with_dist_tag_preference(
-        versions: PreferredVersionMap,
-        prefer_locked_dist_tags: bool,
-    ) -> Self {
         use sha2::{Digest, Sha256};
 
         let mut entries: Vec<(String, &[NpmVersion])> = versions
@@ -277,7 +269,6 @@ impl PreferredVersionSet {
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
         let mut hasher = Sha256::new();
-        hasher.update([u8::from(prefer_locked_dist_tags)]);
         for (name, list) in entries {
             hasher.update(name.as_bytes());
             hasher.update(b"=");
@@ -298,7 +289,6 @@ impl PreferredVersionSet {
         Self {
             versions,
             fingerprint,
-            prefer_locked_dist_tags,
         }
     }
 
@@ -317,17 +307,23 @@ impl PreferredVersionSet {
         &self.fingerprint
     }
 
-    #[inline]
-    pub fn prefer_locked_dist_tags(&self) -> bool {
-        self.prefer_locked_dist_tags
-    }
-
-    /// Return a copy that prioritizes the specified `(canonical, version)` pairs
-    /// ahead of other locked versions for this importer without altering the
-    /// shared base map.
-    pub fn with_prioritized_versions(&self, prioritized: &[(CanonicalKey, NpmVersion)]) -> Self {
+    /// Return a new set that prioritizes the specified `(canonical, version)`
+    /// pairs ahead of other locked versions for this importer, or `None` when
+    /// every matching version is already at the front (avoiding a map clone).
+    pub fn with_prioritized_versions(
+        &self,
+        prioritized: &[(CanonicalKey, NpmVersion)],
+    ) -> Option<Self> {
+        let needs_reorder = prioritized.iter().any(|(canonical, target)| {
+            self.versions
+                .get(canonical)
+                .and_then(|list| list.iter().position(|v| v == target))
+                .is_some_and(|pos| pos > 0)
+        });
+        if !needs_reorder {
+            return None;
+        }
         let mut versions = self.versions.clone();
-        let mut changed = false;
         for (canonical, target) in prioritized {
             if let Some(list) = versions.get_mut(canonical)
                 && let Some(pos) = list.iter().position(|v| v == target)
@@ -335,13 +331,9 @@ impl PreferredVersionSet {
             {
                 let item = list.remove(pos);
                 list.insert(0, item);
-                changed = true;
             }
         }
-        if !changed {
-            return self.clone();
-        }
-        Self::with_dist_tag_preference(versions, self.prefer_locked_dist_tags)
+        Some(Self::new(versions))
     }
 }
 
@@ -625,13 +617,6 @@ impl ResolverPolicy {
     #[inline]
     pub fn has_preferred_versions(&self) -> bool {
         self.preferred_versions.is_some()
-    }
-
-    #[inline]
-    pub fn prefer_locked_dist_tags(&self) -> bool {
-        self.preferred_versions
-            .as_deref()
-            .is_some_and(PreferredVersionSet::prefer_locked_dist_tags)
     }
 
     #[inline]

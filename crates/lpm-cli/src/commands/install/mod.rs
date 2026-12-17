@@ -446,6 +446,7 @@ pub(crate) enum InstallOutputMode {
 #[derive(Clone, Debug)]
 pub(crate) struct DedupeInstallOptions {
     pub(crate) bypass_lockfile_reuse: bool,
+    pub(crate) pin_unchanged_locked_roots: bool,
     pub(crate) preferred_versions: Option<Arc<lpm_resolver::PreferredVersionSet>>,
     pub(crate) output_mode: InstallOutputMode,
     pub(crate) captured_lockfile:
@@ -1530,8 +1531,14 @@ async fn run_install_pipeline(
     }
     crate::release_plan::ensure_no_pending_release_transaction(&transaction_root)?;
     validation::validate_project_layout(project_dir)?;
-    workspace_project_state::sweep_stale_rollback_dirs(project_dir);
-    crate::install_state::forget_copied_local_folders(project_dir);
+    if expectations
+        .dedupe_options
+        .as_ref()
+        .is_none_or(|opts| opts.output_mode != InstallOutputMode::CaptureOnly)
+    {
+        workspace_project_state::sweep_stale_rollback_dirs(project_dir);
+        crate::install_state::forget_copied_local_folders(project_dir);
+    }
     // `--force` probes Node again, so a reinstall can always refresh the version.
     let node_versions = if force {
         crate::engine_check::NodeVersionReuse::refreshing()
@@ -2358,7 +2365,10 @@ async fn run_with_options_under_store_lock(
             if workspace_lockfile::active() || output_mode == InstallOutputMode::LockfileOnly {
                 let wrote =
                     lockfile::persist_lockfile_without_linking(&empty_lockfile, &lockfile_path)?;
-                if wrote && let Some(opts) = expectations.dedupe_options.as_ref() {
+                if wrote
+                    && !workspace_lockfile::active()
+                    && let Some(opts) = expectations.dedupe_options.as_ref()
+                {
                     opts.updated_lockfile
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -2389,38 +2399,41 @@ async fn run_with_options_under_store_lock(
             json_output,
         })
         .await;
-        run_empty_dependency_install_phase(EmptyDependencyInstallInput {
-            project_dir,
-            lpm_root,
-            store_version,
-            policy_extension_configs: &policy_extension_configs,
-            cleanup_catalogs_in_pipeline,
-            json_output,
-            start,
-            timing_detail_mode,
-            setup_install_state_ms: wf_setup_install_state_ms,
-            setup_route_table_ms: wf_setup_route_table_ms,
-            emit_timing,
-            target_set,
-            emit_install_report,
-            force_security_floor,
-            override_set: &override_set,
-            linker_mode,
-            object_integrity_policy,
-            security_analysis_policy,
-            dependency_engine_policy: dependency_engine_policy.as_ref(),
-            current_importer_snapshot: &current_importer_snapshot,
-            warnings: &warnings,
-            project_name: pkg.name.as_deref(),
-            own_workspace_peers: &own_workspace_peers,
-            omit_policy,
-        })
-        .await?;
+        let wrote_empty_lockfile =
+            run_empty_dependency_install_phase(EmptyDependencyInstallInput {
+                project_dir,
+                lpm_root,
+                store_version,
+                policy_extension_configs: &policy_extension_configs,
+                cleanup_catalogs_in_pipeline,
+                json_output,
+                start,
+                timing_detail_mode,
+                setup_install_state_ms: wf_setup_install_state_ms,
+                setup_route_table_ms: wf_setup_route_table_ms,
+                emit_timing,
+                target_set,
+                emit_install_report,
+                force_security_floor,
+                override_set: &override_set,
+                linker_mode,
+                object_integrity_policy,
+                security_analysis_policy,
+                dependency_engine_policy: dependency_engine_policy.as_ref(),
+                current_importer_snapshot: &current_importer_snapshot,
+                warnings: &warnings,
+                project_name: pkg.name.as_deref(),
+                own_workspace_peers: &own_workspace_peers,
+                omit_policy,
+            })
+            .await?;
         if let Some(opts) = expectations.dedupe_options.as_ref() {
             opts.linked_node_modules
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            opts.updated_lockfile
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            if wrote_empty_lockfile && !workspace_lockfile::active() {
+                opts.updated_lockfile
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             if !workspace_lockfile::active()
                 && let Some(slot) = opts.captured_lockfile.as_ref()
             {
@@ -2530,7 +2543,7 @@ async fn run_with_options_under_store_lock(
         if current_patches.is_empty() {
             resolver_policy.with_preferred_versions(Arc::clone(preferred_versions))
         } else {
-            let importer_patches: Vec<(lpm_resolver::CanonicalKey, lpm_resolver::NpmVersion)> =
+            let mut importer_patches: Vec<(lpm_resolver::CanonicalKey, lpm_resolver::NpmVersion)> =
                 current_patches
                     .keys()
                     .filter_map(|key| {
@@ -2542,12 +2555,18 @@ async fn run_with_options_under_store_lock(
                         Some((lpm_resolver::CanonicalKey::from_dep_name(name), parsed))
                     })
                     .collect();
-            if importer_patches.is_empty() {
-                resolver_policy.with_preferred_versions(Arc::clone(preferred_versions))
+            // Sort deterministically ascending so the highest patched version
+            // per package is moved to index 0 last and wins priority.
+            importer_patches.sort_by(|a, b| {
+                a.0.to_string()
+                    .cmp(&b.0.to_string())
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            if let Some(reordered) = preferred_versions.with_prioritized_versions(&importer_patches)
+            {
+                resolver_policy.with_preferred_versions(Arc::new(reordered))
             } else {
-                resolver_policy.with_preferred_versions(Arc::new(
-                    preferred_versions.with_prioritized_versions(&importer_patches),
-                ))
+                resolver_policy.with_preferred_versions(Arc::clone(preferred_versions))
             }
         }
     } else {
@@ -2976,6 +2995,10 @@ async fn run_with_options_under_store_lock(
         tarball_prefetch_held: expectations.hold_tarball_prefetch(&policy_extension_configs),
         force,
         bypass_lockfile_reuse,
+        pin_unchanged_locked_roots: expectations
+            .dedupe_options
+            .as_ref()
+            .is_some_and(|opts| opts.pin_unchanged_locked_roots),
         skip_tarball_prefetch: skip_node_modules_mutation,
         offline,
         omit_policy,
@@ -3219,34 +3242,56 @@ async fn run_with_options_under_store_lock(
                 dependency_engine_policy.warn(&warning);
             }
         }
-        let mut lockfile_pkgs = packages_for_lockfile
-            .as_deref()
-            .unwrap_or(&packages)
-            .to_vec();
-        let prior_projection = workspace_lockfile::read_existing_projection_shared(&lockfile_path);
-        if let Some(prior) = prior_projection.as_deref() {
-            for pkg in &mut lockfile_pkgs {
-                if let Some(locked) = prior.packages.iter().find(|existing| {
-                    existing.name == pkg.name
-                        && existing.version == pkg.version
-                        && existing.source.as_deref() == Some(pkg.source.as_str())
-                }) {
-                    if let Some(locked_sri) = locked.integrity.as_deref()
-                        && locked_integrity::sri_is_strictly_stronger(
-                            locked_sri,
-                            pkg.integrity.as_deref(),
-                        )
-                    {
-                        pkg.integrity = Some(locked_sri.to_string());
-                    }
-                    if pkg.tarball_url.is_none()
-                        && let Some(resolved_url) = locked.tarball.as_deref()
-                    {
-                        pkg.tarball_url = Some(resolved_url.to_string());
+        let mut lockfile_pkgs = packages_for_lockfile.unwrap_or(packages);
+        workspace_lockfile::with_existing_projection_packages(
+            &lockfile_path,
+            |_prior_meta, prior_packages| {
+                let mut prior_index: HashMap<
+                    (&str, &str, Option<&str>),
+                    &lpm_lockfile::LockedPackage,
+                > = HashMap::with_capacity(prior_packages.len());
+                for existing in prior_packages {
+                    prior_index
+                        .entry((
+                            existing.name.as_str(),
+                            existing.version.as_str(),
+                            existing.source.as_deref(),
+                        ))
+                        .and_modify(|current| {
+                            if let Some(candidate_sri) = existing.integrity.as_deref()
+                                && locked_integrity::sri_is_strictly_stronger(
+                                    candidate_sri,
+                                    current.integrity.as_deref(),
+                                )
+                            {
+                                *current = existing;
+                            }
+                        })
+                        .or_insert(existing);
+                }
+                for pkg in &mut lockfile_pkgs {
+                    if let Some(locked) = prior_index.get(&(
+                        pkg.name.as_str(),
+                        pkg.version.as_str(),
+                        Some(pkg.source.as_str()),
+                    )) {
+                        if let Some(locked_sri) = locked.integrity.as_deref()
+                            && locked_integrity::sri_is_strictly_stronger(
+                                locked_sri,
+                                pkg.integrity.as_deref(),
+                            )
+                        {
+                            pkg.integrity = Some(locked_sri.to_string());
+                        }
+                        if pkg.tarball_url.is_none()
+                            && let Some(resolved_url) = locked.tarball.as_deref()
+                        {
+                            pkg.tarball_url = Some(resolved_url.to_string());
+                        }
                     }
                 }
-            }
-        }
+            },
+        );
         if let Some(locked_integrities) = expectations.locked_integrities.as_deref() {
             for pkg in &mut lockfile_pkgs {
                 if let Some(held) = locked_integrities.held_integrity(pkg)? {
@@ -3302,11 +3347,15 @@ async fn run_with_options_under_store_lock(
                 .query_string
                 .load(std::sync::atomic::Ordering::Relaxed),
             obsolete_binary_lockfile,
+            skip_write_when_unchanged: true,
             json_output,
         })?;
         if workspace_lockfile::active() || output_mode == InstallOutputMode::LockfileOnly {
             let wrote = lockfile::persist_lockfile_without_linking(&lockfile, &lockfile_path)?;
-            if wrote && let Some(opts) = expectations.dedupe_options.as_ref() {
+            if wrote
+                && !workspace_lockfile::active()
+                && let Some(opts) = expectations.dedupe_options.as_ref()
+            {
                 opts.updated_lockfile
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -3874,6 +3923,7 @@ async fn run_with_options_under_store_lock(
             .query_string
             .load(std::sync::atomic::Ordering::Relaxed),
         obsolete_binary_lockfile,
+        skip_write_when_unchanged: expectations.dedupe_options.is_some(),
         json_output,
     })?;
     drop(packages_for_lockfile);
@@ -3882,7 +3932,7 @@ async fn run_with_options_under_store_lock(
     if let Some(opts) = expectations.dedupe_options.as_ref() {
         opts.linked_node_modules
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        if lockfile_write_result.write_count > 0 {
+        if lockfile_write_result.write_count > 0 && !workspace_lockfile::active() {
             opts.updated_lockfile
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }

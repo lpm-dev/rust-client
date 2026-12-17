@@ -915,6 +915,7 @@ pub(super) struct OnlineLockfileWritePhaseInput<'a> {
     /// query or a fragment.
     pub(super) unrecordable_tarball_hints: u64,
     pub(super) obsolete_binary_lockfile: bool,
+    pub(super) skip_write_when_unchanged: bool,
     pub(super) json_output: bool,
 }
 
@@ -969,7 +970,8 @@ pub(super) fn run_online_lockfile_write_phase(
 
     if !input.used_lockfile {
         let lockfile = fresh_resolved_lockfile(&input)?;
-        if !workspace_lockfile::active()
+        if input.skip_write_when_unchanged
+            && !workspace_lockfile::active()
             && !input.obsolete_binary_lockfile
             && lpm_lockfile::Lockfile::read_shared(input.lockfile_path)
                 .ok()
@@ -1674,7 +1676,7 @@ pub(super) struct EmptyDependencyInstallInput<'a> {
 
 pub(super) async fn run_empty_dependency_install_phase(
     input: EmptyDependencyInstallInput<'_>,
-) -> Result<(), LpmError> {
+) -> Result<bool, LpmError> {
     let EmptyDependencyInstallInput {
         project_dir,
         lpm_root,
@@ -1800,7 +1802,8 @@ pub(super) async fn run_empty_dependency_install_phase(
     {
         tracing::warn!("failed to delete stale overrides-state.json: {e}");
     }
-    materialize_empty_install_artifacts(project_dir, current_importer_snapshot)?;
+    let wrote_lockfile =
+        materialize_empty_install_artifacts(project_dir, current_importer_snapshot)?;
     // An install that left something out never records the project as up to
     // date, so the next default install links what it omitted.
     if omit_policy.is_default() {
@@ -1821,7 +1824,7 @@ pub(super) async fn run_empty_dependency_install_phase(
             security_analysis_policy,
         );
     }
-    Ok(())
+    Ok(wrote_lockfile)
 }
 
 pub(super) struct LockfileDriftInput<'a> {

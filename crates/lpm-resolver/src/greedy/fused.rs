@@ -3100,7 +3100,6 @@ fn adjust_worker_specs_for_preferred_versions(
     if !policy.has_preferred_versions() {
         return;
     }
-    let prefer_dist_tags = policy.prefer_locked_dist_tags();
     for (name, range) in specs.iter_mut() {
         let canonical = CanonicalKey::from_dep_name(name);
         let Some(preferred) = policy.preferred_versions_for(&canonical) else {
@@ -3114,15 +3113,10 @@ fn adjust_worker_specs_for_preferred_versions(
         let Ok(parsed) = NpmRange::parse(range) else {
             continue;
         };
-        if parsed.exact_version().is_some() {
+        if parsed.exact_version().is_some() || parsed.dist_tag().is_some() {
             continue;
         }
-        let target = if parsed.dist_tag().is_some() {
-            prefer_dist_tags.then(|| preferred.first()).flatten()
-        } else {
-            preferred.iter().find(|v| parsed.satisfies(v))
-        };
-        if let Some(version) = target {
+        if let Some(version) = preferred.iter().find(|v| parsed.satisfies(v)) {
             *range = version.to_string();
         }
     }
@@ -4117,39 +4111,36 @@ pub(super) async fn resolve_fused_pass(
                     && state
                         .overrides
                         .may_match_package(&edge.canonical.to_string());
-                let preferred_locked = if policy.has_preferred_versions()
-                    && (edge.range.dist_tag().is_none() || policy.prefer_locked_dist_tags())
-                {
-                    policy.preferred_versions_for(&edge.canonical)
-                } else {
-                    None
-                };
-                let preferred_locked_edge = preferred_locked.is_some();
-                let preferred_locked_covered = preferred_locked.is_some_and(|list| {
-                    let top_candidate = if edge.range.dist_tag().is_some() {
-                        list.first()
+                let preferred_candidate =
+                    if policy.has_preferred_versions() && edge.range.dist_tag().is_none() {
+                        policy
+                            .preferred_versions_for(&edge.canonical)
+                            .and_then(|list| list.iter().find(|v| edge.range.satisfies(v)))
                     } else {
-                        list.iter().find(|v| edge.range.satisfies(v))
+                        None
                     };
-                    top_candidate.is_some_and(|candidate| {
-                        info_arc.contains_version(candidate)
-                            && !info_arc.needs_release_time_metadata(&edge.canonical, &policy)
-                            && !info_arc.needs_trust_metadata(&edge.canonical, &policy)
-                            && crate::provider::release_age_status_for_version_unprofiled(
-                                &edge.canonical,
-                                &info_arc,
-                                candidate,
-                                &policy,
-                            ) == crate::ReleaseTimeStatus::Allowed
-                            && crate::provider::trust_downgrade_violation_unprofiled(
-                                &edge.canonical,
-                                &info_arc,
-                                candidate,
-                                &policy,
-                            )
-                            .is_none()
-                    })
+                let preferred_locked_edge = preferred_candidate.is_some();
+                let preferred_locked_covered = preferred_candidate.is_some_and(|candidate| {
+                    info_arc.contains_version(candidate)
+                        && !info_arc.needs_release_time_metadata(&edge.canonical, &policy)
+                        && !info_arc.needs_trust_metadata(&edge.canonical, &policy)
+                        && crate::provider::release_age_status_for_version_unprofiled(
+                            &edge.canonical,
+                            &info_arc,
+                            candidate,
+                            &policy,
+                        ) == crate::ReleaseTimeStatus::Allowed
+                        && crate::provider::trust_downgrade_violation_unprofiled(
+                            &edge.canonical,
+                            &info_arc,
+                            candidate,
+                            &policy,
+                        )
+                        .is_none()
                 });
+                let preferred_locked_settles = preferred_locked_covered
+                    && !overrides_match
+                    && info_arc.workspace_versions.is_empty();
                 let override_needs_history = !info_arc.versions_complete && overrides_match;
                 let preferred_locked_needs_history = !info_arc.versions_complete
                     && preferred_locked_edge
@@ -4164,7 +4155,9 @@ pub(super) async fn resolve_fused_pass(
                         &policy,
                     )
                     && info_arc.preferred_latest_satisfies(&edge.range);
-                if (info_arc.needs_metadata_for_range(&edge.range) && !preferred_covers_range)
+                if (info_arc.needs_metadata_for_range(&edge.range)
+                    && !preferred_covers_range
+                    && !preferred_locked_settles)
                     || override_needs_history
                     || preferred_locked_needs_history
                 {
@@ -4201,6 +4194,8 @@ pub(super) async fn resolve_fused_pass(
                     let worker_name = match &canonical {
                         CanonicalKey::Npm { name }
                             if range_aware_worker_batch
+                                && !override_needs_history
+                                && !preferred_locked_needs_history
                                 && !worker_batch_disabled.load(Ordering::Relaxed)
                                 && matches!(
                                     route_table.route_for_package(name),
@@ -4405,7 +4400,7 @@ pub(super) async fn resolve_fused_pass(
                 }
             }
             let preferred_locked_edge = policy.has_preferred_versions()
-                && (edge.range.dist_tag().is_none() || policy.prefer_locked_dist_tags())
+                && edge.range.dist_tag().is_none()
                 && policy.preferred_versions_for(&canonical).is_some();
             let preferred_range = (exact_version.is_none()
                 && !overrides_match
@@ -4815,8 +4810,12 @@ pub(super) async fn resolve_fused_pass(
                             .iter()
                             .map(|(_, name)| name.clone())
                             .collect();
-                        let worker_package_specs =
+                        let mut worker_package_specs =
                             worker_package_specs_from_parked_edges(&waiting_candidates, &parked);
+                        adjust_worker_specs_for_preferred_versions(
+                            &mut worker_package_specs,
+                            &policy,
+                        );
                         if !worker_package_specs.is_empty() {
                             record_pending_high_water(
                                 &mut pending_high_water,
@@ -5600,6 +5599,156 @@ mod range_aware_worker_batch_tests {
                 ("shared".to_string(), "^2.0.0".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn adjust_worker_specs_rewrites_range_to_preferred_version_and_skips_dist_tags() {
+        let mut preferred = crate::PreferredVersionMap::new();
+        preferred.insert(
+            CanonicalKey::npm("shared"),
+            vec![
+                NpmVersion::parse("1.2.3").unwrap(),
+                NpmVersion::parse("1.1.0").unwrap(),
+            ],
+        );
+        let policy = ResolverPolicy::default()
+            .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)));
+
+        let mut specs = vec![
+            ("shared".to_string(), "^1.0.0".to_string()),
+            ("shared".to_string(), "legacy".to_string()),
+            ("shared".to_string(), "1.1.0".to_string()),
+            ("other".to_string(), "^1.0.0".to_string()),
+        ];
+        adjust_worker_specs_for_preferred_versions(&mut specs, &policy);
+
+        assert_eq!(
+            specs,
+            vec![
+                ("shared".to_string(), "1.2.3".to_string()),
+                ("shared".to_string(), "legacy".to_string()),
+                ("shared".to_string(), "1.1.0".to_string()),
+                ("other".to_string(), "^1.0.0".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn preferred_locked_partial_metadata_settles_without_refetching_and_falls_back_when_missing()
+     {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Covered case: partial metadata has preferred 1.2.3 in `covered_ranges = {"1.2.3"}`
+        // (matching what range-aware Worker batching produces after rewriting "^1.0.0" -> "1.2.3").
+        // Resolution must settle from cache with zero HTTP fetches instead of looping.
+        let mut preferred = crate::PreferredVersionMap::new();
+        preferred.insert(
+            CanonicalKey::npm("covered"),
+            vec![NpmVersion::parse("1.2.3").unwrap()],
+        );
+        preferred.insert(
+            CanonicalKey::npm("missing-preferred"),
+            vec![
+                NpmVersion::parse("1.2.3").unwrap(),
+                NpmVersion::parse("1.1.0").unwrap(),
+            ],
+        );
+        let policy = ResolverPolicy::default()
+            .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)));
+
+        let partial_covered = parse_partial_fetched_metadata(
+            serde_json::from_value(serde_json::json!({
+                "name": "covered",
+                "dist-tags": { "latest": "1.5.0" },
+                "versions": {
+                    "1.2.3": { "name": "covered", "version": "1.2.3", "dependencies": {} }
+                }
+            }))
+            .unwrap(),
+            false,
+            false,
+            vec!["1.2.3".to_string()],
+        );
+        let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+        shared_cache.insert(CanonicalKey::npm("covered"), partial_covered.info);
+
+        let client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        );
+        let route_table = RouteTable::from_mode_only(RouteMode::Direct);
+        let root_deps = HashMap::from_iter([("covered".to_string(), "^1.0.0".to_string())]);
+        let resolved = resolve_greedy_fused_with_cache_options_and_policy(
+            Arc::clone(&client),
+            root_deps,
+            crate::OverrideSet::empty(),
+            route_table.clone(),
+            4,
+            None,
+            Arc::clone(&shared_cache),
+            false,
+            true,
+            policy.clone(),
+        )
+        .await
+        .expect("covered preferred partial metadata must settle without HTTP fetches");
+        assert_eq!(resolved.packages.len(), 1);
+        assert_eq!(resolved.packages[0].version.to_string(), "1.2.3");
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "covered preferred partial metadata must not trigger follow-up HTTP requests"
+        );
+
+        // Uncovered case: partial metadata lacks preferred 1.2.3, so the resolver must fetch
+        // the full packument once and fall back to the next locked version 1.1.0.
+        Mock::given(method("GET"))
+            .and(path("/missing-preferred"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "missing-preferred",
+                "dist-tags": { "latest": "1.5.0" },
+                "versions": {
+                    "1.1.0": { "name": "missing-preferred", "version": "1.1.0", "dependencies": {} },
+                    "1.5.0": { "name": "missing-preferred", "version": "1.5.0", "dependencies": {} }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let partial_missing = parse_partial_fetched_metadata(
+            serde_json::from_value(serde_json::json!({
+                "name": "missing-preferred",
+                "dist-tags": { "latest": "1.5.0" },
+                "versions": {
+                    "1.5.0": { "name": "missing-preferred", "version": "1.5.0", "dependencies": {} }
+                }
+            }))
+            .unwrap(),
+            false,
+            false,
+            vec!["1.5.0".to_string()],
+        );
+        shared_cache.insert(CanonicalKey::npm("missing-preferred"), partial_missing.info);
+        let root_deps_missing =
+            HashMap::from_iter([("missing-preferred".to_string(), "^1.0.0".to_string())]);
+        let resolved_missing = resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            root_deps_missing,
+            crate::OverrideSet::empty(),
+            route_table,
+            4,
+            None,
+            shared_cache,
+            false,
+            true,
+            policy,
+        )
+        .await
+        .expect("missing preferred version must fall back to full packument once");
+        assert_eq!(resolved_missing.packages.len(), 1);
+        assert_eq!(resolved_missing.packages[0].version.to_string(), "1.1.0");
     }
 }
 

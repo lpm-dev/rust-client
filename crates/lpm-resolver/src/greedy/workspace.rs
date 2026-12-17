@@ -1950,11 +1950,10 @@ fn select_union_peer_candidate<'a>(
     });
     // Versions known from partial metadata can be chosen only where nothing
     // the history holds could rank above them or change what's allowed.
-    let known_versions_settle = !partial
-        || (preferred_locked.is_none()
-            && !policy.trust_policy_applies_to_package(&canonical_key)
-            && !policy.release_age_applies_to_package(&canonical_key)
-            && (overrides.is_empty() || !overrides.may_match_package(canonical)));
+    let policy_allows_partial = !policy.trust_policy_applies_to_package(&canonical_key)
+        && !policy.release_age_applies_to_package(&canonical_key)
+        && (overrides.is_empty() || !overrides.may_match_package(canonical));
+    let known_versions_settle = !partial || (preferred_locked.is_none() && policy_allows_partial);
     let selected = |version: &crate::NpmVersion| UnionPeerCandidate::Selected {
         version: version.to_string(),
         unsatisfied: Vec::new(),
@@ -1966,11 +1965,20 @@ fn select_union_peer_candidate<'a>(
         if let Some(version) = workspace_version {
             return selected(version);
         }
+        let preferred_settles_tier = partial
+            && policy_allows_partial
+            && preferred_locked.is_some_and(|list| {
+                list.iter()
+                    .find(|version| satisfies(reqs, version) && accept(version))
+                    .is_some_and(|top| info.contains_version(top) && usable(top))
+            });
         let registry_version =
             find_union_registry_version(info, preferred_locked, preferred_latest, |version| {
                 satisfies(reqs, version) && usable(version) && accept(version)
             });
-        if partial && (!known_versions_settle || registry_version.is_none()) {
+        if partial
+            && ((!known_versions_settle && !preferred_settles_tier) || registry_version.is_none())
+        {
             return UnionPeerCandidate::NeedsHistory;
         }
         if let Some(version) = registry_version {

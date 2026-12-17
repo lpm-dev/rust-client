@@ -648,6 +648,7 @@ async fn assert_online_phase_cancellation(pubgrub_opt_out: bool) {
         tarball_prefetch_held: false,
         force: false,
         bypass_lockfile_reuse: false,
+        pin_unchanged_locked_roots: false,
         skip_tarball_prefetch: false,
         offline: false,
         omit_policy: Default::default(),
