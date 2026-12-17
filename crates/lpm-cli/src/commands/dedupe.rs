@@ -1,12 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use lpm_common::LpmError;
 use lpm_lockfile::Lockfile;
 use lpm_registry::RegistryClient;
-use lpm_resolver::{CanonicalKey, NpmVersion, PreferredVersionMap};
+use lpm_resolver::{CanonicalKey, NpmVersion, PreferredVersionMap, PreferredVersionSet};
 use serde::Serialize;
 
 use crate::cli::args::{DedupeArgs, DedupeStrategyCli};
@@ -24,8 +25,7 @@ struct CollapsedPackage {
     to_versions: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct DedupeEnvelope {
+struct DedupeSummary {
     success: bool,
     strategy: &'static str,
     mode: &'static str,
@@ -40,6 +40,27 @@ struct DedupeEnvelope {
     updated_lockfile: bool,
     linked_node_modules: bool,
     duration_ms: u64,
+}
+
+impl DedupeSummary {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "success": self.success,
+            "strategy": self.strategy,
+            "mode": self.mode,
+            "changed": self.changed,
+            "already_deduplicated": self.already_deduplicated,
+            "packages_before": self.packages_before,
+            "packages_after": self.packages_after,
+            "removed_instances": self.removed_instances,
+            "duplicate_packages_before": self.duplicate_packages_before,
+            "duplicate_packages_after": self.duplicate_packages_after,
+            "collapsed": self.collapsed,
+            "updated_lockfile": self.updated_lockfile,
+            "linked_node_modules": self.linked_node_modules,
+            "duration_ms": self.duration_ms,
+        })
+    }
 }
 
 fn strategy_str(strategy: DedupeStrategyCli) -> &'static str {
@@ -71,18 +92,50 @@ fn is_registry_locked_package(pkg: &lpm_lockfile::LockedPackage) -> bool {
     }
 }
 
-fn lockfile_package_rows(lockfile: &Lockfile) -> Vec<&lpm_lockfile::LockedPackage> {
-    if !lockfile.workspace_packages.is_empty() {
-        lockfile.workspace_packages.values().collect()
-    } else {
-        lockfile.packages.iter().collect()
+fn lockfile_package_iter(
+    lockfile: &Lockfile,
+) -> impl Iterator<Item = &lpm_lockfile::LockedPackage> {
+    let use_workspace = !lockfile.workspace_packages.is_empty();
+    lockfile
+        .workspace_packages
+        .values()
+        .filter(move |_| use_workspace)
+        .chain(lockfile.packages.iter().filter(move |_| !use_workspace))
+}
+
+fn distinct_package_version_count(lockfile: &Lockfile) -> usize {
+    let mut seen: HashSet<(&str, &str, Option<&str>)> = HashSet::new();
+    for pkg in lockfile_package_iter(lockfile) {
+        seen.insert((
+            pkg.name.as_str(),
+            pkg.version.as_str(),
+            pkg.source.as_deref(),
+        ));
     }
+    seen.len()
+}
+
+fn has_registry_duplicates(lockfile: &Lockfile) -> bool {
+    let mut first_version_by_name: HashMap<&str, &str> = HashMap::new();
+    for pkg in lockfile_package_iter(lockfile) {
+        if !is_registry_locked_package(pkg) {
+            continue;
+        }
+        if let Some(&prev) = first_version_by_name.get(pkg.name.as_str()) {
+            if prev != pkg.version.as_str() {
+                return true;
+            }
+        } else {
+            first_version_by_name.insert(pkg.name.as_str(), pkg.version.as_str());
+        }
+    }
+    false
 }
 
 fn registry_versions_by_name(lockfile: &Lockfile) -> BTreeMap<String, Vec<String>> {
     let mut by_name: BTreeMap<String, BTreeSet<NpmVersion>> = BTreeMap::new();
     let mut raw_fallback: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for pkg in lockfile_package_rows(lockfile) {
+    for pkg in lockfile_package_iter(lockfile) {
         if !is_registry_locked_package(pkg) {
             continue;
         }
@@ -106,78 +159,44 @@ fn registry_versions_by_name(lockfile: &Lockfile) -> BTreeMap<String, Vec<String
     out
 }
 
-fn build_preferred_versions(
-    lockfile: &Lockfile,
-    patched_keys: &BTreeSet<(String, String)>,
-) -> PreferredVersionMap {
-    let mut by_canonical: HashMap<CanonicalKey, BTreeSet<NpmVersion>> = HashMap::new();
-    for pkg in lockfile_package_rows(lockfile) {
+fn build_preferred_versions(lockfile: &Lockfile) -> PreferredVersionSet {
+    let mut preferred: PreferredVersionMap = PreferredVersionMap::default();
+    for pkg in lockfile_package_iter(lockfile) {
         if !is_registry_locked_package(pkg) {
             continue;
         }
         if let Ok(parsed) = NpmVersion::parse(&pkg.version) {
-            by_canonical
+            preferred
                 .entry(CanonicalKey::from_dep_name(&pkg.name))
                 .or_default()
-                .insert(parsed);
+                .push(parsed);
         }
     }
-
-    let mut preferred: PreferredVersionMap = HashMap::with_capacity(by_canonical.len());
-    for (canonical, versions) in by_canonical {
-        let name = canonical.to_string();
-        let mut descending: Vec<NpmVersion> = versions.into_iter().rev().collect();
-        // Prioritize exact-pinned patched versions so compatible duplicates
-        // collapse onto the patched version instead of dropping it.
-        if patched_keys.iter().any(|(pkg_name, _)| pkg_name == &name) {
-            let mut patched_first = Vec::with_capacity(descending.len());
-            let mut unpatched = Vec::with_capacity(descending.len());
-            for version in descending {
-                if patched_keys.contains(&(name.clone(), version.to_string())) {
-                    patched_first.push(version);
-                } else {
-                    unpatched.push(version);
-                }
-            }
-            patched_first.extend(unpatched);
-            descending = patched_first;
-        }
-        preferred.insert(canonical, descending);
+    for versions in preferred.values_mut() {
+        versions.sort_unstable_by(|a, b| b.cmp(a));
+        versions.dedup();
     }
-    preferred
+    PreferredVersionSet::new(preferred)
 }
 
-fn collect_patched_package_versions(
-    project_dir: &Path,
-    workspace: Option<&lpm_workspace::Workspace>,
-) -> BTreeSet<(String, String)> {
-    let mut patched = BTreeSet::new();
-    let mut collect_from = |pkg: &lpm_workspace::PackageJson| {
-        if let Some(lpm) = &pkg.lpm {
-            for key in lpm.patched_dependencies.keys() {
-                if let Some((name, version)) = key.rsplit_once('@')
-                    && !name.is_empty()
-                    && !version.is_empty()
-                {
-                    patched.insert((name.to_string(), version.to_string()));
-                }
-            }
-        }
-    };
-    if let Some(ws) = workspace {
-        collect_from(&ws.root_package);
-        for member in &ws.members {
-            collect_from(&member.package);
-        }
-    } else if let Ok(pkg) = lpm_workspace::read_package_json(&project_dir.join("package.json")) {
-        collect_from(&pkg);
+fn package_has_patches_or_local_file_deps(pkg: &lpm_workspace::PackageJson) -> bool {
+    if pkg
+        .lpm
+        .as_ref()
+        .is_some_and(|lpm| !lpm.patched_dependencies.is_empty())
+    {
+        return true;
     }
-    patched
+    pkg.dependencies
+        .values()
+        .chain(pkg.dev_dependencies.values())
+        .chain(pkg.optional_dependencies.values())
+        .any(|spec| spec.starts_with("file:"))
 }
 
 fn lockfile_matches_current_manifests(
-    project_dir: &Path,
     workspace: Option<&lpm_workspace::Workspace>,
+    standalone_pkg: Option<&lpm_workspace::PackageJson>,
     lockfile: &Lockfile,
     global: &GlobalConfig,
 ) -> bool {
@@ -186,6 +205,9 @@ fn lockfile_matches_current_manifests(
     }
     let global_auto_install_peers = global.get_bool("auto-install-peers");
     if let Some(ws) = workspace {
+        if package_has_patches_or_local_file_deps(&ws.root_package) {
+            return false;
+        }
         let mut expected_importers = BTreeSet::new();
         expected_importers.insert(".".to_string());
         let Some(root_locked) = lockfile.importers.get(".") else {
@@ -201,6 +223,9 @@ fn lockfile_matches_current_manifests(
             return false;
         }
         for member in &ws.members {
+            if package_has_patches_or_local_file_deps(&member.package) {
+                return false;
+            }
             let importer = member
                 .path
                 .strip_prefix(&ws.root)
@@ -226,60 +251,108 @@ fn lockfile_matches_current_manifests(
         }
         lockfile.importers.len() == expected_importers.len()
     } else {
-        let Ok(pkg) = lpm_workspace::read_package_json(&project_dir.join("package.json")) else {
+        let Some(pkg) = standalone_pkg else {
             return false;
         };
+        if package_has_patches_or_local_file_deps(pkg) {
+            return false;
+        }
         let Some(locked) = lockfile.importers.get(".") else {
             return false;
         };
         lockfile.importers.len() == 1
             && crate::commands::install::importer_matches_manifest_preflight(
                 ".",
-                &pkg,
-                &pkg,
+                pkg,
+                pkg,
                 locked,
                 global_auto_install_peers,
             )
     }
 }
 
-fn has_active_release_age_or_trust_policy(
+fn has_active_policy_requiring_full_check(
     project_dir: &Path,
     workspace: Option<&lpm_workspace::Workspace>,
+    standalone_pkg: Option<&lpm_workspace::PackageJson>,
     global: &GlobalConfig,
 ) -> bool {
-    let pkg = workspace
-        .map(|ws| ws.root_package.clone())
-        .or_else(|| lpm_workspace::read_package_json(&project_dir.join("package.json")).ok());
-    let policy_dir = workspace.map_or(project_dir, |ws| ws.root.as_path());
-    let release_age = crate::release_age_config::ReleaseAgeResolver::resolve_config_with_context(
-        global,
-        pkg.as_ref(),
-        policy_dir,
-        None,
-        &[],
-        true,
-    );
-    if release_age.is_err()
-        || release_age.is_ok_and(|resolved| resolved.minimum_release_age_secs > 0)
-    {
+    let check_release_age = |dir: &Path, pkg: Option<&lpm_workspace::PackageJson>| {
+        let resolved = crate::release_age_config::ReleaseAgeResolver::resolve_config_with_context(
+            global,
+            pkg,
+            dir,
+            None,
+            &[],
+            true,
+        );
+        resolved.is_err() || resolved.is_ok_and(|cfg| cfg.minimum_release_age_secs > 0)
+    };
+    let check_strict_peers = |pkg: Option<&lpm_workspace::PackageJson>| {
+        pkg.and_then(|p| p.lpm.as_ref())
+            .and_then(|lpm| lpm.strict_peer_dependencies)
+            .or_else(|| global.get_bool("strict-peer-dependencies"))
+            .unwrap_or(false)
+    };
+
+    if let Some(ws) = workspace {
+        if check_release_age(&ws.root, Some(&ws.root_package))
+            || check_strict_peers(Some(&ws.root_package))
+        {
+            return true;
+        }
+        for member in &ws.members {
+            if check_release_age(&member.path, Some(&member.package))
+                || check_strict_peers(Some(&member.package))
+            {
+                return true;
+            }
+        }
+    } else if check_release_age(project_dir, standalone_pkg) || check_strict_peers(standalone_pkg) {
         return true;
     }
-    let trust = crate::trust_policy_config::read_trust_policy(global);
-    trust.is_err() || trust.is_ok_and(|mode| mode.is_no_downgrade())
+
+    let policy_dir = workspace.map_or(project_dir, |ws| ws.root.as_path());
+    let Ok(effective_posture) = crate::security_approval::load_effective_authorized_posture()
+    else {
+        return true;
+    };
+    let trust = crate::trust_policy_config::resolve_runtime_trust_policy_config_with_effective(
+        &effective_posture,
+        global,
+        policy_dir,
+        true,
+    );
+    if trust.is_err() || trust.is_ok_and(|cfg| cfg.mode.is_no_downgrade()) {
+        return true;
+    }
+    let exotic = crate::exotic_subdeps_config::resolve_runtime_block_exotic_subdeps_with_effective(
+        &effective_posture,
+        global,
+        policy_dir,
+        true,
+    );
+    if exotic.is_err() {
+        return true;
+    }
+    !matches!(
+        crate::commands::install::policy_extensions::load_policy_extension_configs(global),
+        Ok(configs) if configs.is_empty()
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn summarize_diff(
     old_lockfile: &Lockfile,
     new_lockfile: &Lockfile,
     strategy: DedupeStrategyCli,
     args: &DedupeArgs,
+    updated_lockfile: bool,
+    linked_node_modules: bool,
     duration_ms: u64,
-) -> DedupeEnvelope {
-    let old_rows = lockfile_package_rows(old_lockfile);
-    let new_rows = lockfile_package_rows(new_lockfile);
-    let packages_before = old_rows.len();
-    let packages_after = new_rows.len();
+) -> DedupeSummary {
+    let packages_before = distinct_package_version_count(old_lockfile);
+    let packages_after = distinct_package_version_count(new_lockfile);
 
     let old_versions = registry_versions_by_name(old_lockfile);
     let new_versions = registry_versions_by_name(new_lockfile);
@@ -288,12 +361,12 @@ fn summarize_diff(
 
     let mut collapsed = Vec::new();
     for (name, from_versions) in &old_versions {
-        let to_versions = new_versions.get(name).cloned().unwrap_or_default();
-        if from_versions != &to_versions {
+        let to_slice = new_versions.get(name).map_or(&[][..], Vec::as_slice);
+        if from_versions.as_slice() != to_slice {
             collapsed.push(CollapsedPackage {
                 name: name.clone(),
                 from_versions: from_versions.clone(),
-                to_versions,
+                to_versions: to_slice.to_vec(),
             });
         }
     }
@@ -310,11 +383,9 @@ fn summarize_diff(
 
     let changed = old_lockfile != new_lockfile;
     let removed_instances = packages_before.saturating_sub(packages_after);
-    let updated_lockfile = changed && !args.check && !args.dry_run;
-    let linked_node_modules = updated_lockfile && !args.lockfile_only;
     let check_failed = args.check && changed;
 
-    DedupeEnvelope {
+    DedupeSummary {
         success: !check_failed,
         strategy: strategy_str(strategy),
         mode: mode_str(args),
@@ -332,16 +403,16 @@ fn summarize_diff(
     }
 }
 
-fn print_human_summary(envelope: &DedupeEnvelope) {
-    if !envelope.changed {
+fn print_human_summary(summary: &DedupeSummary) {
+    if !summary.changed {
         output::success(&format!(
             "Already deduplicated ({} packages, {} duplicates, {}ms)",
-            envelope.packages_after, envelope.duplicate_packages_after, envelope.duration_ms
+            summary.packages_after, summary.duplicate_packages_after, summary.duration_ms
         ));
         return;
     }
 
-    let action = match envelope.mode {
+    let action = match summary.mode {
         "check" => "Deduplication needed",
         "dry-run" => "Would deduplicate",
         "lockfile-only" => "Deduplicated lockfile",
@@ -349,12 +420,12 @@ fn print_human_summary(envelope: &DedupeEnvelope) {
     };
     output::info(&format!(
         "{action} ({} -> {} packages, {} removed, strategy: {})",
-        envelope.packages_before,
-        envelope.packages_after,
-        envelope.removed_instances,
-        envelope.strategy
+        summary.packages_before,
+        summary.packages_after,
+        summary.removed_instances,
+        summary.strategy
     ));
-    for item in &envelope.collapsed {
+    for item in &summary.collapsed {
         let from = if item.from_versions.is_empty() {
             "(none)".to_string()
         } else {
@@ -365,9 +436,9 @@ fn print_human_summary(envelope: &DedupeEnvelope) {
         } else {
             item.to_versions.join(", ")
         };
-        println!("  {} : {} -> {}", item.name, from, to);
+        eprintln!("  {} : {} -> {}", item.name, from, to);
     }
-    if envelope.mode == "check" {
+    if summary.mode == "check" {
         output::warn("Run `lpm dedupe` to update lpm.lock.");
     }
 }
@@ -380,83 +451,11 @@ pub(crate) async fn run(
 ) -> Result<(), LpmError> {
     let started = Instant::now();
     let workspace = lpm_workspace::discover_workspace(project_dir)
-        .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?;
+        .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?
+        .map(Arc::new);
     let target_root = workspace
         .as_ref()
         .map_or_else(|| project_dir.to_path_buf(), |ws| ws.root.clone());
-    let lockfile_path = target_root.join(lpm_lockfile::LOCKFILE_NAME);
-    if !lockfile_path.is_file() {
-        return Err(LpmError::Lockfile(format!(
-            "no {} found in {}; run `lpm install` first",
-            lpm_lockfile::LOCKFILE_NAME,
-            target_root.display()
-        )));
-    }
-    let old_lockfile_raw = lpm_common::read_text_file_capped(
-        &lockfile_path,
-        lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
-    )
-    .map_err(|error| {
-        LpmError::Lockfile(format!(
-            "failed to read {}: {error}",
-            lockfile_path.display()
-        ))
-    })?;
-    let old_lockfile = Lockfile::from_toml(&old_lockfile_raw).map_err(|error| {
-        LpmError::Lockfile(format!(
-            "failed to parse {}: {error}",
-            lockfile_path.display()
-        ))
-    })?;
-
-    let global = GlobalConfig::load();
-    let old_versions = registry_versions_by_name(&old_lockfile);
-    let duplicate_packages_before = old_versions.values().filter(|v| v.len() > 1).count();
-
-    if args.strategy == DedupeStrategyCli::Locked
-        && duplicate_packages_before == 0
-        && !has_active_release_age_or_trust_policy(&target_root, workspace.as_ref(), &global)
-        && lockfile_matches_current_manifests(
-            &target_root,
-            workspace.as_ref(),
-            &old_lockfile,
-            &global,
-        )
-    {
-        let count = lockfile_package_rows(&old_lockfile).len();
-        let envelope = DedupeEnvelope {
-            success: true,
-            strategy: strategy_str(args.strategy),
-            mode: mode_str(&args),
-            changed: false,
-            already_deduplicated: true,
-            packages_before: count,
-            packages_after: count,
-            removed_instances: 0,
-            duplicate_packages_before: 0,
-            duplicate_packages_after: 0,
-            collapsed: Vec::new(),
-            updated_lockfile: false,
-            linked_node_modules: false,
-            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        };
-        if json_output {
-            println!("{}", serde_json::to_string_pretty(&envelope)?);
-        } else {
-            print_human_summary(&envelope);
-        }
-        return Ok(());
-    }
-
-    let preferred_versions = match args.strategy {
-        DedupeStrategyCli::Locked => {
-            let patched_keys = collect_patched_package_versions(&target_root, workspace.as_ref());
-            let map = build_preferred_versions(&old_lockfile, &patched_keys);
-            (!map.is_empty()).then(|| Arc::new(map))
-        }
-        DedupeStrategyCli::Highest => None,
-    };
-
     let output_mode = if args.check || args.dry_run {
         InstallOutputMode::CaptureOnly
     } else if args.lockfile_only {
@@ -465,136 +464,240 @@ pub(crate) async fn run(
         InstallOutputMode::Full
     };
 
-    let captured_slot = Arc::new(Mutex::new(None));
-    let dedupe_options = DedupeInstallOptions {
-        bypass_lockfile_reuse: true,
-        preferred_versions,
-        output_mode,
-        captured_lockfile: Some(Arc::clone(&captured_slot)),
-    };
+    let execute = async {
+        let lockfile_path = target_root.join(lpm_lockfile::LOCKFILE_NAME);
+        if !lockfile_path.is_file() {
+            return Err(LpmError::Lockfile(format!(
+                "no {} found in {}; run `lpm install` first",
+                lpm_lockfile::LOCKFILE_NAME,
+                target_root.display()
+            )));
+        }
+        let old_lockfile = Lockfile::read_shared(&lockfile_path).map_err(|error| {
+            LpmError::Lockfile(format!(
+                "failed to read {}: {error}",
+                lockfile_path.display()
+            ))
+        })?;
 
-    let lpm_skills_preference = crate::lpm_skills_config::LpmSkillsPreference::Disabled;
-    let no_security_summary = true;
-
-    let run_result = if let Some(ws) = workspace.as_ref() {
-        let options = RecursiveInstallOptions {
-            json_output: true,
-            emit_summary: false,
-            offline: false,
-            frozen_lockfile: FrozenLockfileMode::Never,
-            force: false,
-            allow_new: false,
-            strict_integrity: false,
-            no_engine_strict: false,
-            strict_peer_dependencies_override: None,
-            linker_override: None,
-            lpm_skills_preference,
-            no_security_summary,
-            auto_build: false,
-            script_policy_override: None,
-            advisor_override: None,
-            min_release_age_override: None,
-            min_release_age_exclude: Vec::new(),
-            drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::EnforceAll,
-            verify_policy: crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
-            omit_policy: InstallOmitPolicy::default(),
-            strict_sandbox: false,
-            no_sandbox: false,
-            verbose: false,
-            audit_after_install: false,
-            timing: false,
-            workspace_concurrency: None,
-            firewall_bypass_report: None,
-            skip_root_lifecycle: output_mode != InstallOutputMode::Full,
-            dedupe_options: Some(dedupe_options),
+        let global = GlobalConfig::load();
+        let standalone_pkg = if workspace.is_none() {
+            lpm_workspace::read_package_json(&target_root.join("package.json")).ok()
+        } else {
+            None
         };
-        crate::commands::install::run_recursive_workspace_install(
-            client,
-            &ws.root,
-            &[],
-            &[],
-            &[],
-            &[],
-            false,
-            options,
-        )
-        .await
-        .and_then(|completion| {
-            completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
-        })
-    } else {
-        let lpm_root = lpm_common::LpmRoot::from_env()?;
-        crate::commands::install::run_with_options_with_lpm_root(
-            client,
-            &target_root,
-            true,
-            false,
-            FrozenLockfileMode::Never,
-            false,
-            false,
-            false,
-            false,
-            None,
-            None,
-            lpm_skills_preference,
-            no_security_summary,
-            false,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            &[],
-            crate::provenance_fetch::DriftIgnorePolicy::EnforceAll,
-            crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
-            InstallOmitPolicy::default(),
-            false,
-            false,
-            false,
-            false,
-            false,
-            &[],
-            false,
-            false,
-            Some(InstallCallerContext::for_dedupe(dedupe_options)),
-            lpm_root,
-        )
-        .await
-        .and_then(|completion| {
-            completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
-        })
-    };
-    run_result?;
 
-    let new_lockfile = captured_slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-        .or_else(|| {
-            lpm_common::read_text_file_capped(
-                &lockfile_path,
-                lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
+        if args.strategy == DedupeStrategyCli::Locked
+            && !has_registry_duplicates(&old_lockfile)
+            && !has_active_policy_requiring_full_check(
+                &target_root,
+                workspace.as_deref(),
+                standalone_pkg.as_ref(),
+                &global,
             )
-            .ok()
-            .and_then(|raw| Lockfile::from_toml(&raw).ok())
-        })
-        .unwrap_or_else(|| old_lockfile.clone());
+            && lockfile_matches_current_manifests(
+                workspace.as_deref(),
+                standalone_pkg.as_ref(),
+                &old_lockfile,
+                &global,
+            )
+        {
+            let count = distinct_package_version_count(&old_lockfile);
+            let summary = DedupeSummary {
+                success: true,
+                strategy: strategy_str(args.strategy),
+                mode: mode_str(&args),
+                changed: false,
+                already_deduplicated: true,
+                packages_before: count,
+                packages_after: count,
+                removed_instances: 0,
+                duplicate_packages_before: 0,
+                duplicate_packages_after: 0,
+                collapsed: Vec::new(),
+                updated_lockfile: false,
+                linked_node_modules: false,
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            };
+            if json_output {
+                println!("{}", serde_json::to_string_pretty(&summary.to_json())?);
+            } else {
+                print_human_summary(&summary);
+            }
+            return Ok(());
+        }
 
-    let envelope = summarize_diff(
-        &old_lockfile,
-        &new_lockfile,
-        args.strategy,
-        &args,
-        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    );
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&envelope)?);
+        let preferred_versions = match args.strategy {
+            DedupeStrategyCli::Locked => {
+                let set = build_preferred_versions(&old_lockfile);
+                (!set.is_empty()).then(|| Arc::new(set))
+            }
+            DedupeStrategyCli::Highest => None,
+        };
+
+        let captured_slot = Arc::new(Mutex::new(None));
+        let updated_lockfile_flag = Arc::new(AtomicBool::new(false));
+        let linked_node_modules_flag = Arc::new(AtomicBool::new(false));
+        let dedupe_options = DedupeInstallOptions {
+            bypass_lockfile_reuse: true,
+            preferred_versions,
+            output_mode,
+            captured_lockfile: Some(Arc::clone(&captured_slot)),
+            updated_lockfile: Arc::clone(&updated_lockfile_flag),
+            linked_node_modules: Arc::clone(&linked_node_modules_flag),
+        };
+
+        let lpm_skills_preference = crate::lpm_skills_config::LpmSkillsPreference::Disabled;
+        let no_security_summary = true;
+        let auto_build =
+            output_mode == InstallOutputMode::Full && global.get_bool("autoBuild").unwrap_or(false);
+
+        let run_result = if let Some(ws) = workspace.as_ref() {
+            let options = RecursiveInstallOptions {
+                json_output: true,
+                emit_summary: false,
+                offline: false,
+                frozen_lockfile: FrozenLockfileMode::Never,
+                force: false,
+                allow_new: false,
+                strict_integrity: false,
+                no_engine_strict: false,
+                strict_peer_dependencies_override: None,
+                linker_override: None,
+                lpm_skills_preference,
+                no_security_summary,
+                auto_build,
+                script_policy_override: None,
+                advisor_override: None,
+                min_release_age_override: None,
+                min_release_age_exclude: Vec::new(),
+                drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::EnforceAll,
+                verify_policy: crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
+                omit_policy: InstallOmitPolicy::default(),
+                strict_sandbox: false,
+                no_sandbox: false,
+                verbose: false,
+                audit_after_install: false,
+                timing: false,
+                workspace_concurrency: None,
+                firewall_bypass_report: None,
+                skip_root_lifecycle: output_mode != InstallOutputMode::Full,
+                dedupe_options: Some(dedupe_options),
+            };
+            crate::workspace_discovery_cache::scope_discovery(
+                &ws.root,
+                Some(Arc::clone(ws)),
+                crate::commands::install::run_recursive_workspace_install(
+                    client,
+                    &ws.root,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    false,
+                    options,
+                ),
+            )
+            .await
+            .and_then(|completion| {
+                completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+            })
+        } else {
+            let lpm_root = lpm_common::LpmRoot::from_env()?;
+            crate::commands::install::run_with_options_with_lpm_root(
+                client,
+                &target_root,
+                true,
+                false,
+                FrozenLockfileMode::Never,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+                lpm_skills_preference,
+                no_security_summary,
+                auto_build,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                crate::provenance_fetch::DriftIgnorePolicy::EnforceAll,
+                crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
+                InstallOmitPolicy::default(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                false,
+                false,
+                Some(InstallCallerContext::for_dedupe(dedupe_options)),
+                lpm_root,
+            )
+            .await
+            .and_then(|completion| {
+                completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+            })
+        };
+        run_result?;
+
+        let captured = captured_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let new_lockfile = match captured {
+            Some(lockfile) => lockfile,
+            None if output_mode == InstallOutputMode::CaptureOnly => {
+                return Err(LpmError::Internal(
+                    "dedupe capture mode completed without producing a lockfile snapshot"
+                        .to_string(),
+                ));
+            }
+            None => Lockfile::read_shared(&lockfile_path).map_err(|error| {
+                LpmError::Lockfile(format!(
+                    "failed to read updated {}: {error}",
+                    lockfile_path.display()
+                ))
+            })?,
+        };
+
+        let summary = summarize_diff(
+            &old_lockfile,
+            &new_lockfile,
+            args.strategy,
+            &args,
+            updated_lockfile_flag.load(Ordering::Relaxed),
+            linked_node_modules_flag.load(Ordering::Relaxed),
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&summary.to_json())?);
+        } else {
+            print_human_summary(&summary);
+        }
+        if !summary.success {
+            return Err(LpmError::ExitCode(1));
+        }
+        Ok(())
+    };
+
+    if output_mode == InstallOutputMode::CaptureOnly {
+        crate::commands::install::workspace_lockfile::with_read_only_project_scope(
+            &target_root,
+            execute,
+        )
+        .await
     } else {
-        print_human_summary(&envelope);
+        crate::commands::install::workspace_lockfile::with_project_install_lock(
+            &target_root,
+            execute,
+        )
+        .await
     }
-    if !envelope.success {
-        return Err(LpmError::ExitCode(1));
-    }
-    Ok(())
 }

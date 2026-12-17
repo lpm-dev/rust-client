@@ -246,7 +246,104 @@ const RELEASE_AGE_CACHE_CLOCK_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// Ordered version preferences per package (for example locked versions sorted
 /// descending with exact-pinned patched versions prioritized) used by
 /// lockfile-guided deduplication.
-pub type PreferredVersionMap = HashMap<CanonicalKey, Vec<NpmVersion>>;
+pub type PreferredVersionMap = ahash::AHashMap<CanonicalKey, Vec<NpmVersion>>;
+
+/// Pre-fingerprinted set of preferred package versions for `ResolverPolicy`.
+///
+/// Precomputes its workspace grouping digest once at construction so
+/// `ResolverPolicy::workspace_resolution_key` borrows `&str` in O(1).
+#[derive(Debug, Clone)]
+pub struct PreferredVersionSet {
+    versions: PreferredVersionMap,
+    fingerprint: String,
+    prefer_locked_dist_tags: bool,
+}
+
+impl PreferredVersionSet {
+    pub fn new(versions: PreferredVersionMap) -> Self {
+        Self::with_dist_tag_preference(versions, true)
+    }
+
+    pub fn with_dist_tag_preference(
+        versions: PreferredVersionMap,
+        prefer_locked_dist_tags: bool,
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let mut entries: Vec<(String, &[NpmVersion])> = versions
+            .iter()
+            .map(|(canonical, list)| (canonical.to_string(), list.as_slice()))
+            .collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let mut hasher = Sha256::new();
+        hasher.update([u8::from(prefer_locked_dist_tags)]);
+        for (name, list) in entries {
+            hasher.update(name.as_bytes());
+            hasher.update(b"=");
+            for (idx, version) in list.iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                hasher.update(version.to_string().as_bytes());
+            }
+            hasher.update(b"\0");
+        }
+        let digest = hasher.finalize();
+        let mut fingerprint = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut fingerprint, "{byte:02x}");
+        }
+        Self {
+            versions,
+            fingerprint,
+            prefer_locked_dist_tags,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.versions.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, package: &CanonicalKey) -> Option<&[NpmVersion]> {
+        self.versions.get(package).map(Vec::as_slice)
+    }
+
+    #[inline]
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    #[inline]
+    pub fn prefer_locked_dist_tags(&self) -> bool {
+        self.prefer_locked_dist_tags
+    }
+
+    /// Return a copy that prioritizes the specified `(canonical, version)` pairs
+    /// ahead of other locked versions for this importer without altering the
+    /// shared base map.
+    pub fn with_prioritized_versions(&self, prioritized: &[(CanonicalKey, NpmVersion)]) -> Self {
+        let mut versions = self.versions.clone();
+        let mut changed = false;
+        for (canonical, target) in prioritized {
+            if let Some(list) = versions.get_mut(canonical)
+                && let Some(pos) = list.iter().position(|v| v == target)
+                && pos > 0
+            {
+                let item = list.remove(pos);
+                list.insert(0, item);
+                changed = true;
+            }
+        }
+        if !changed {
+            return self.clone();
+        }
+        Self::with_dist_tag_preference(versions, self.prefer_locked_dist_tags)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolverPolicy {
@@ -268,7 +365,7 @@ pub struct ResolverPolicy {
     /// Whether [`Self::cached_metadata_window`] may grant a window.
     cached_metadata_reuse: bool,
     package_extensions: Option<Arc<crate::package_extensions::PackageExtensionSet>>,
-    preferred_versions: Option<Arc<PreferredVersionMap>>,
+    preferred_versions: Option<Arc<PreferredVersionSet>>,
 }
 
 impl Default for ResolverPolicy {
@@ -317,25 +414,7 @@ impl ResolverPolicy {
             "direct"
         };
         let package_extensions_key = self.package_extensions_fingerprint().unwrap_or("");
-        let preferred_versions_key = self
-            .preferred_versions
-            .as_deref()
-            .map(|map| {
-                let mut entries: Vec<String> = map
-                    .iter()
-                    .map(|(canonical, versions)| {
-                        let joined = versions
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        format!("{canonical}={joined}")
-                    })
-                    .collect();
-                entries.sort();
-                entries.join(";")
-            })
-            .unwrap_or_default();
+        let preferred_versions_key = self.preferred_versions_fingerprint().unwrap_or("");
         format!(
             "{}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}",
             self.minimum_release_age_secs,
@@ -538,7 +617,7 @@ impl ResolverPolicy {
     }
 
     #[must_use]
-    pub fn with_preferred_versions(mut self, versions: Arc<PreferredVersionMap>) -> Self {
+    pub fn with_preferred_versions(mut self, versions: Arc<PreferredVersionSet>) -> Self {
         self.preferred_versions = (!versions.is_empty()).then_some(versions);
         self
     }
@@ -549,10 +628,24 @@ impl ResolverPolicy {
     }
 
     #[inline]
+    pub fn prefer_locked_dist_tags(&self) -> bool {
+        self.preferred_versions
+            .as_deref()
+            .is_some_and(PreferredVersionSet::prefer_locked_dist_tags)
+    }
+
+    #[inline]
+    pub fn preferred_versions_fingerprint(&self) -> Option<&str> {
+        self.preferred_versions
+            .as_deref()
+            .map(PreferredVersionSet::fingerprint)
+    }
+
+    #[inline]
     pub fn preferred_versions_for(&self, package: &CanonicalKey) -> Option<&[NpmVersion]> {
         self.preferred_versions
             .as_deref()
-            .and_then(|map| map.get(package).map(Vec::as_slice))
+            .and_then(|set| set.get(package))
     }
 
     #[cfg(test)]

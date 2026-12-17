@@ -2805,6 +2805,11 @@ impl ValidatedLockfile {
         &self.0
     }
 
+    /// Cheaply clone the shared [`Arc`] handle to the validated lockfile.
+    pub fn as_arc(&self) -> Arc<Lockfile> {
+        Arc::clone(&self.0)
+    }
+
     /// Add a validated standalone importer while preserving union invariants.
     pub fn absorb_importer(
         &mut self,

@@ -62,9 +62,34 @@ fn find_best_version_with_policy_impl(
     policy: &ResolverPolicy,
     record_policy_profile: bool,
 ) -> VersionPick {
+    if !policy.has_preferred_versions() {
+        return select_version_from_candidates(
+            canonical,
+            info,
+            policy,
+            record_policy_profile,
+            versions_by_npm_preference(info, range),
+        );
+    }
+    select_version_from_candidates(
+        canonical,
+        info,
+        policy,
+        record_policy_profile,
+        versions_by_policy_preference(canonical, info, range, policy),
+    )
+}
+
+fn select_version_from_candidates<'a>(
+    canonical: &CanonicalKey,
+    info: &CachedPackageInfo,
+    policy: &ResolverPolicy,
+    record_policy_profile: bool,
+    candidates: impl Iterator<Item = &'a NpmVersion>,
+) -> VersionPick {
     let mut first_policy_block: Option<VersionPick> = None;
     let check_trust = !info.trust_is_empty() && policy.trust_policy_applies_to_package(canonical);
-    for v in versions_by_policy_preference(canonical, info, range, policy) {
+    for v in candidates {
         let release_age_status = if record_policy_profile {
             release_age_status_for_version(canonical, info, v, policy)
         } else {
@@ -116,16 +141,16 @@ pub(super) fn versions_by_policy_preference<'a>(
     range: &'a NpmRange,
     policy: &'a ResolverPolicy,
 ) -> impl Iterator<Item = &'a NpmVersion> {
-    let preferred_locked = range
-        .dist_tag()
-        .is_none()
+    let is_dist_tag = range.dist_tag().is_some();
+    let allow_preferred = !is_dist_tag || policy.prefer_locked_dist_tags();
+    let preferred_locked = allow_preferred
         .then(|| policy.preferred_versions_for(canonical))
         .flatten();
     let preferred_iter = preferred_locked
         .into_iter()
         .flatten()
         .filter(move |version| {
-            info.contains_version(version) && info.range_satisfies(range, version)
+            info.contains_version(version) && (is_dist_tag || info.range_satisfies(range, version))
         });
     preferred_iter.chain(
         versions_by_npm_preference(info, range)

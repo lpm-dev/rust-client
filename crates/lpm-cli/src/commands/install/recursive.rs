@@ -514,7 +514,9 @@ async fn run_selected_workspace_install(
         // Decided from every target's planned scripts before any of them runs
         // a pre-install hook that could rewrite its manifest. Each install
         // pass also checks the whole workspace before it links.
-        if targets.iter().any(|target| target.lifecycle.has_scripts()) {
+        if !dedupe_skip_workspace_mutation
+            && targets.iter().any(|target| target.lifecycle.has_scripts())
+        {
             lpm_store::v2::distrust_clone_guards();
         }
         let automatic_parallel_replay = automatic_policy.parallel_replay();
@@ -526,9 +528,10 @@ async fn run_selected_workspace_install(
             && !explicit_concurrency
             && !automatic_parallel_fresh
             && targets.len() > 1
-            && targets
-                .iter()
-                .all(|target| !target.lifecycle.has_scripts() && target.resolve_ahead_eligible);
+            && targets.iter().all(|target| {
+                (dedupe_skip_workspace_mutation || !target.lifecycle.has_scripts())
+                    && target.resolve_ahead_eligible
+            });
         let script_waits = targets_waiting_for_scripts(&workspace, &targets);
         let mut waits_for_scripts: Vec<bool> =
             script_waits.iter().map(|wait| wait.waits()).collect();
@@ -547,10 +550,11 @@ async fn run_selected_workspace_install(
         let mut workspace_union_participants = if !lockfile_replay_ready
             && !options.offline
             && !options.force
-            && !workspace.root.join(lpm_lockfile::LOCKFILE_NAME).exists()
-            && targets
-                .iter()
-                .all(|target| !target.path.join(lpm_lockfile::LOCKFILE_NAME).exists())
+            && (dedupe_bypasses_lockfile
+                || (!workspace.root.join(lpm_lockfile::LOCKFILE_NAME).exists()
+                    && targets
+                        .iter()
+                        .all(|target| !target.path.join(lpm_lockfile::LOCKFILE_NAME).exists())))
         {
             targets
                 .iter()
@@ -558,15 +562,15 @@ async fn run_selected_workspace_install(
                 .filter_map(|(index, target)| {
                     // The root's hooks wait for every target, unless a
                     // member links it and needs them first.
-                    let scripts_allow_union =
-                        if target.kind == "root" && !target.has_workspace_dependents {
+                    let scripts_allow_union = dedupe_skip_workspace_mutation
+                        || if target.kind == "root" && !target.has_workspace_dependents {
                             !target.lifecycle.has_dev_preinstall()
                         } else {
                             !target.lifecycle.has_scripts()
                         };
                     (target.has_registry_resolution_roots
                         && scripts_allow_union
-                        && !waits_for_scripts[index]
+                        && (dedupe_skip_workspace_mutation || !waits_for_scripts[index])
                         && target.resolve_ahead_eligible)
                         .then_some(index)
                 })
@@ -1088,31 +1092,50 @@ async fn run_selected_workspace_install(
             .iter()
             .map(|outcome| outcome.importer.clone())
             .collect::<Vec<_>>();
-        let (lockfile_committed, captured_workspace_lockfile) =
-            if frozen_commit_validated || !commits_lockfile {
-                (false, None)
-            } else {
-                match workspace_lockfile_coordinator
-                    .commit_with_capture(&required_importers, !dedupe_capture_only)
-                {
-                    Ok(result) => result,
-                    Err(error) => {
-                        return Err(rollback_workspace_project_state(
-                            &workspace_project_state_coordinator,
-                            error,
-                        ));
-                    }
-                }
-            };
-        if let Some(slot) = options
+        let commit_mode = if dedupe_capture_only {
+            workspace_lockfile::WorkspaceCommitMode::CaptureOnly
+        } else if options
             .dedupe_options
             .as_ref()
             .and_then(|opts| opts.captured_lockfile.as_ref())
-            && let Some(lockfile) = captured_workspace_lockfile
+            .is_some()
         {
-            *slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lockfile);
+            workspace_lockfile::WorkspaceCommitMode::WriteAndCapture
+        } else {
+            workspace_lockfile::WorkspaceCommitMode::WriteOnly
+        };
+        let commit_outcome = if frozen_commit_validated || !commits_lockfile {
+            workspace_lockfile::WorkspaceCommitOutcome {
+                committed: false,
+                wrote_lockfile: false,
+                captured: None,
+            }
+        } else {
+            match workspace_lockfile_coordinator
+                .commit_with_capture(&required_importers, commit_mode)
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    return Err(rollback_workspace_project_state(
+                        &workspace_project_state_coordinator,
+                        error,
+                    ));
+                }
+            }
+        };
+        let lockfile_committed = commit_outcome.committed;
+        if let Some(opts) = options.dedupe_options.as_ref() {
+            if commit_outcome.wrote_lockfile {
+                opts.updated_lockfile
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(slot) = opts.captured_lockfile.as_ref()
+                && let Some(lockfile) = commit_outcome.captured
+            {
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lockfile);
+            }
         }
         let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
         workspace_project_state_coordinator.commit();

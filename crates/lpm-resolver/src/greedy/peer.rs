@@ -237,30 +237,59 @@ fn find_version_satisfying_most<'a>(
     Some((chosen.clone(), misses))
 }
 
+enum PeerCandidateIter<A, B> {
+    Standard(A),
+    Preferred(B),
+}
+
+impl<A, B, T> Iterator for PeerCandidateIter<A, B>
+where
+    A: Iterator<Item = T>,
+    B: Iterator<Item = T>,
+{
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        match self {
+            Self::Standard(iter) => iter.next(),
+            Self::Preferred(iter) => iter.next(),
+        }
+    }
+}
+
 fn peer_versions_by_policy_preference<'a>(
     canonical: &CanonicalKey,
     info: &'a CachedPackageInfo,
     reqs: &'a [&PeerRequirement],
     policy: &'a ResolverPolicy,
 ) -> impl Iterator<Item = &'a NpmVersion> {
-    let preferred_locked = policy.preferred_versions_for(canonical);
     let preferred_latest = info.latest_version.as_ref().filter(|latest| {
         reqs.iter()
             .any(|requirement| info.range_satisfies(&requirement.range, latest))
     });
-    preferred_locked
-        .into_iter()
-        .flatten()
-        .filter(move |version| info.contains_version(version))
-        .chain(
-            preferred_latest
-                .into_iter()
-                .filter(move |latest| !preferred_locked.is_some_and(|list| list.contains(*latest)))
-                .chain(info.versions.iter().filter(move |version| {
-                    preferred_latest != Some(*version)
-                        && !preferred_locked.is_some_and(|list| list.contains(*version))
-                })),
-        )
+    let Some(preferred) = policy.preferred_versions_for(canonical) else {
+        return PeerCandidateIter::Standard(
+            preferred_latest.into_iter().chain(
+                info.versions
+                    .iter()
+                    .filter(move |v| preferred_latest != Some(*v)),
+            ),
+        );
+    };
+    PeerCandidateIter::Preferred(
+        preferred
+            .iter()
+            .filter(move |version| info.contains_version(version))
+            .chain(
+                preferred_latest
+                    .into_iter()
+                    .filter(move |latest| !preferred.contains(*latest))
+                    .chain(info.versions.iter().filter(move |version| {
+                        preferred_latest != Some(*version) && !preferred.contains(*version)
+                    })),
+            ),
+    )
 }
 
 fn newest_existing_version_for_requirement(

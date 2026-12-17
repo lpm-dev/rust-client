@@ -237,6 +237,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
             socket_precheck: None,
         }
     } else {
+        if bypass_lockfile_reuse
+            && resolver_policy.has_preferred_versions()
+            && let Some(pinned) = pin_unchanged_non_registry_deps_from_lockfile(lockfile_path, deps)
+        {
+            *deps = pinned;
+        }
         pre_resolve_non_registry_deps_with_optional_registry_roots(
             &arc_client,
             &store,
@@ -1790,6 +1796,76 @@ fn top_registry_packages_present_in_store_v2(
         }
     }
     true
+}
+
+fn pin_unchanged_non_registry_deps_from_lockfile(
+    lockfile_path: &Path,
+    deps: &HashMap<String, String>,
+) -> Option<HashMap<String, String>> {
+    let prior = workspace_lockfile::read_existing_projection_shared(lockfile_path)?;
+    let importer = prior.importers.get(".")?;
+    let mut pinned: Option<HashMap<String, String>> = None;
+
+    for (local_name, raw_spec) in deps {
+        let declared = importer
+            .dependencies
+            .get(local_name)
+            .or_else(|| importer.dev_dependencies.get(local_name))
+            .or_else(|| importer.optional_dependencies.get(local_name));
+        if declared.map(String::as_str) != Some(raw_spec.as_str()) {
+            continue;
+        }
+        let Ok(parsed) = lpm_resolver::Specifier::parse(raw_spec) else {
+            continue;
+        };
+        let replacement = match parsed {
+            lpm_resolver::Specifier::Git { url, .. } => {
+                let locked = locked_root_package_for_name(&prior, local_name);
+                locked.and_then(|pkg| {
+                    let source = pkg.source.as_deref()?;
+                    let (locked_url, commit) = source.rsplit_once('#')?;
+                    if locked_url == url
+                        && commit.len() == 40
+                        && commit.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        Some(format!("{locked_url}#{commit}"))
+                    } else {
+                        None
+                    }
+                })
+            }
+            lpm_resolver::Specifier::Tarball {
+                url,
+                integrity: None,
+            } => {
+                let locked = locked_root_package_for_name(&prior, local_name);
+                locked.and_then(|pkg| {
+                    let source_url = pkg.source.as_deref()?.strip_prefix("tarball+")?;
+                    let sri = pkg.integrity.as_deref()?;
+                    (source_url == url && !sri.is_empty()).then(|| format!("{url}#{sri}"))
+                })
+            }
+            _ => None,
+        };
+        if let Some(replacement) = replacement {
+            pinned
+                .get_or_insert_with(|| deps.clone())
+                .insert(local_name.clone(), replacement);
+        }
+    }
+    pinned
+}
+
+fn locked_root_package_for_name<'a>(
+    lockfile: &'a lpm_lockfile::Lockfile,
+    local_name: &str,
+) -> Option<&'a lpm_lockfile::LockedPackage> {
+    let root = lockfile.root_resolutions.get(local_name)?;
+    lockfile.packages.iter().find(|pkg| {
+        pkg.name == root.package
+            && pkg.version == root.version
+            && (root.instance_id.is_none() || pkg.instance_id == root.instance_id)
+    })
 }
 
 #[cfg(test)]

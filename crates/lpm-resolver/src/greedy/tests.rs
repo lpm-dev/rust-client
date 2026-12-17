@@ -563,7 +563,8 @@ fn find_best_version_preferred_versions_pins_locked_and_collapses_compatible_dup
             NpmVersion::parse("4.17.20").unwrap(),
         ],
     );
-    let policy = ResolverPolicy::default().with_preferred_versions(Arc::new(preferred));
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)));
 
     assert_eq!(
         picked(find_best_version_with_policy(
@@ -617,7 +618,7 @@ fn find_best_version_preferred_versions_still_enforces_release_age_policy() {
         ],
     );
     let policy = ResolverPolicy::with_cutoff_unix(86_400, 1_735_776_000, Default::default())
-        .with_preferred_versions(Arc::new(preferred));
+        .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)));
 
     assert_eq!(
         picked(find_best_version_with_policy(

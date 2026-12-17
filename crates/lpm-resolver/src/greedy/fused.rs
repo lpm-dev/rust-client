@@ -3032,6 +3032,8 @@ fn prefetch_children_of_blocked_manifest(
             }
             let child_exact = parsed_range.exact_version_ref().map(|v| v.to_string());
             let child_preferred = (child_exact.is_none()
+                && !(policy.has_preferred_versions()
+                    && policy.preferred_versions_for(&child_canonical).is_some())
                 && exact_metadata_fast_path_eligible(
                     dispatch.client,
                     dispatch.route_table,
@@ -3089,6 +3091,41 @@ fn worker_range_aware_batch_enabled() -> bool {
 
 fn worker_streaming_batch_enabled() -> bool {
     std::env::var("LPM_WORKER_STREAMING_BATCH").as_deref() == Ok("1")
+}
+
+fn adjust_worker_specs_for_preferred_versions(
+    specs: &mut [(String, String)],
+    policy: &ResolverPolicy,
+) {
+    if !policy.has_preferred_versions() {
+        return;
+    }
+    let prefer_dist_tags = policy.prefer_locked_dist_tags();
+    for (name, range) in specs.iter_mut() {
+        let canonical = CanonicalKey::from_dep_name(name);
+        let Some(preferred) = policy.preferred_versions_for(&canonical) else {
+            continue;
+        };
+        if policy.release_age_applies_to_package(&canonical)
+            || policy.trust_policy_applies_to_package(&canonical)
+        {
+            continue;
+        }
+        let Ok(parsed) = NpmRange::parse(range) else {
+            continue;
+        };
+        if parsed.exact_version().is_some() {
+            continue;
+        }
+        let target = if parsed.dist_tag().is_some() {
+            prefer_dist_tags.then(|| preferred.first()).flatten()
+        } else {
+            preferred.iter().find(|v| parsed.satisfies(v))
+        };
+        if let Some(version) = target {
+            *range = version.to_string();
+        }
+    }
 }
 
 fn worker_package_specs_from_root_deps(
@@ -3739,8 +3776,7 @@ pub(super) async fn resolve_fused_pass(
     crate::profile::reset_all();
     lpm_registry::timing::reset();
     let trace_metadata_fetches = lpm_registry::timing::metadata_fetch_detail_enabled();
-    let range_aware_worker_batch =
-        worker_range_aware_batch_enabled() && !policy.has_preferred_versions();
+    let range_aware_worker_batch = worker_range_aware_batch_enabled();
 
     let mut state = ResolveState::new_with_root_dependencies_and_policy(
         root_dependencies,
@@ -3907,10 +3943,13 @@ pub(super) async fn resolve_fused_pass(
     //     let the main loop refetch it.
     let prefer_offline = client.prefer_offline();
     let mut worker_root_package_specs = if range_aware_worker_batch {
-        worker_package_specs_from_root_deps(&state.root_deps, &route_table)
-            .into_iter()
-            .filter(|(name, _)| !shared_cache.contains_key(&CanonicalKey::from_dep_name(name)))
-            .collect()
+        let mut specs: Vec<(String, String)> =
+            worker_package_specs_from_root_deps(&state.root_deps, &route_table)
+                .into_iter()
+                .filter(|(name, _)| !shared_cache.contains_key(&CanonicalKey::from_dep_name(name)))
+                .collect();
+        adjust_worker_specs_for_preferred_versions(&mut specs, &policy);
+        specs
     } else {
         Vec::new()
     };
@@ -4078,11 +4117,43 @@ pub(super) async fn resolve_fused_pass(
                     && state
                         .overrides
                         .may_match_package(&edge.canonical.to_string());
-                let preferred_locked_edge = edge.range.dist_tag().is_none()
-                    && policy.preferred_versions_for(&edge.canonical).is_some();
+                let preferred_locked = if policy.has_preferred_versions()
+                    && (edge.range.dist_tag().is_none() || policy.prefer_locked_dist_tags())
+                {
+                    policy.preferred_versions_for(&edge.canonical)
+                } else {
+                    None
+                };
+                let preferred_locked_edge = preferred_locked.is_some();
+                let preferred_locked_covered = preferred_locked.is_some_and(|list| {
+                    let top_candidate = if edge.range.dist_tag().is_some() {
+                        list.first()
+                    } else {
+                        list.iter().find(|v| edge.range.satisfies(v))
+                    };
+                    top_candidate.is_some_and(|candidate| {
+                        info_arc.contains_version(candidate)
+                            && !info_arc.needs_release_time_metadata(&edge.canonical, &policy)
+                            && !info_arc.needs_trust_metadata(&edge.canonical, &policy)
+                            && crate::provider::release_age_status_for_version_unprofiled(
+                                &edge.canonical,
+                                &info_arc,
+                                candidate,
+                                &policy,
+                            ) == crate::ReleaseTimeStatus::Allowed
+                            && crate::provider::trust_downgrade_violation_unprofiled(
+                                &edge.canonical,
+                                &info_arc,
+                                candidate,
+                                &policy,
+                            )
+                            .is_none()
+                    })
+                });
                 let override_needs_history = !info_arc.versions_complete && overrides_match;
                 let preferred_locked_needs_history = !info_arc.versions_complete
                     && preferred_locked_edge
+                    && !preferred_locked_covered
                     && edge.range.exact_version().is_none();
                 let preferred_covers_range = !overrides_match
                     && !preferred_locked_edge
@@ -4333,7 +4404,8 @@ pub(super) async fn resolve_fused_pass(
                     counted_metadata_edge_misses.insert(request.clone());
                 }
             }
-            let preferred_locked_edge = edge.range.dist_tag().is_none()
+            let preferred_locked_edge = policy.has_preferred_versions()
+                && (edge.range.dist_tag().is_none() || policy.prefer_locked_dist_tags())
                 && policy.preferred_versions_for(&canonical).is_some();
             let preferred_range = (exact_version.is_none()
                 && !overrides_match
@@ -4396,7 +4468,10 @@ pub(super) async fn resolve_fused_pass(
                 .map(|(_, name)| name.clone())
                 .collect();
             let worker_package_specs = if range_aware_worker_batch {
-                worker_package_specs_from_parked_edges(&worker_batch_candidates, &parked)
+                let mut specs =
+                    worker_package_specs_from_parked_edges(&worker_batch_candidates, &parked);
+                adjust_worker_specs_for_preferred_versions(&mut specs, &policy);
+                specs
             } else {
                 Vec::new()
             };

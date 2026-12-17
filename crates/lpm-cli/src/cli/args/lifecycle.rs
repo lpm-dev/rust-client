@@ -1272,8 +1272,8 @@ pub(crate) struct DedupeArgs {
     pub(crate) lockfile_only: bool,
 
     /// Deduplication strategy: `locked` (default, collapses duplicates among currently
-    /// locked versions without bumping unrelated packages) or `highest` (fresh re-resolution
-    /// picking highest satisfying versions).
+    /// locked versions without bumping unrelated packages) or `highest` (re-resolves
+    /// using standard npm highest/latest preference without lockfile version pins).
     #[arg(long, value_enum, default_value_t = DedupeStrategyCli::Locked)]
     pub(crate) strategy: DedupeStrategyCli,
 

@@ -95,7 +95,7 @@ fn assert_ok(output: &std::process::Output, context: &str) {
 /// later) plus a single-version `pinned-lib@1.0.0`, while the registry later publishes
 /// `shared@4.17.22` and `pinned-lib@1.2.0`.
 async fn setup_duplicated_standalone_project() -> (TempProject, MockRegistry) {
-    // Phase 1: create an authentic v15 lpm.lock + node_modules containing both
+    // Build an authentic v15 lpm.lock + node_modules containing both
     // shared@4.17.20 (under pkg-a) and shared@4.17.21 (under pkg-b), plus single-version
     // pinned-lib@1.0.0.
     let mock = MockRegistry::start().await;
@@ -147,7 +147,7 @@ async fn setup_duplicated_standalone_project() -> (TempProject, MockRegistry) {
         "fixture must start with duplicated shared@4.17.20 and shared@4.17.21"
     );
 
-    // Phase 2: clear ephemeral HTTP metadata cache (simulating a fresh checkout / expired cache)
+    // Clear ephemeral HTTP metadata cache (simulating a fresh checkout / expired cache)
     // and serve pkg-a with compatible range (^4.17.0) plus newer upstream releases
     // shared@4.17.22 and pinned-lib@1.2.0.
     let _ = std::fs::remove_dir_all(project.cache_dir());
@@ -392,7 +392,7 @@ async fn dedupe_zero_duplicates_fast_exits_without_hitting_registry() {
 
 #[tokio::test]
 async fn dedupe_workspace_recursive_collapses_duplicates_across_members() {
-    // Phase 1: member-a installed with shared@4.17.20.
+    // First install: member-a installed with shared@4.17.20.
     let mock1 = MockRegistry::start().await;
     mount_npm_package(
         &mock1,
@@ -431,7 +431,7 @@ async fn dedupe_workspace_recursive_collapses_duplicates_across_members() {
         .expect("workspace initial install");
     assert_ok(&out1, "workspace initial install");
 
-    // Phase 2: publish shared@4.17.21 and lib-b@^1.0.0 (needs shared@^4.17.21), install only member-b.
+    // Next, publish shared@4.17.21 and lib-b@^1.0.0 (needs shared@^4.17.21), install only member-b.
     let mock2 = MockRegistry::start().await;
     mount_npm_package(
         &mock2,
@@ -480,7 +480,7 @@ async fn dedupe_workspace_recursive_collapses_duplicates_across_members() {
         "workspace root lpm.lock must contain both 4.17.20 and 4.17.21 before dedupe"
     );
 
-    // Phase 3: upstream publishes shared@4.17.22. Workspace dedupe --strategy locked
+    // Finally, upstream publishes shared@4.17.22. Workspace dedupe --strategy locked
     // collapses member-a and member-b onto 4.17.21 without jumping to 4.17.22.
     let mock3 = MockRegistry::start().await;
     mount_npm_package(
@@ -509,6 +509,43 @@ async fn dedupe_workspace_recursive_collapses_duplicates_across_members() {
     )
     .await;
 
+    // Remove root node_modules and .lpm/install-hash to verify that workspace --check
+    // and --dry-run do not mutate dependency-free workspace roots or members.
+    let _ = std::fs::remove_dir_all(project.path().join("node_modules"));
+    let _ = std::fs::remove_file(project.path().join(".lpm/install-hash"));
+    let lock_before = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+
+    let ws_check = lpm_with_registry(&project, &mock3.url())
+        .args(["dedupe", "--check", "--json"])
+        .output()
+        .expect("workspace dedupe --check");
+    assert_eq!(ws_check.status.code(), Some(1));
+    let ws_check_json: serde_json::Value = serde_json::from_slice(&ws_check.stdout).unwrap();
+    assert_eq!(ws_check_json["changed"], true);
+    assert_eq!(ws_check_json["packages_before"], 4);
+    assert_eq!(ws_check_json["packages_after"], 3);
+    assert_eq!(ws_check_json["removed_instances"], 1);
+    assert_eq!(ws_check_json["updated_lockfile"], false);
+    assert_eq!(ws_check_json["linked_node_modules"], false);
+    assert!(!project.path().join("node_modules").exists());
+    assert!(!project.path().join(".lpm/install-hash").exists());
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("lpm.lock")).unwrap(),
+        lock_before
+    );
+
+    let ws_dry = lpm_with_registry(&project, &mock3.url())
+        .args(["dedupe", "--dry-run", "--json"])
+        .output()
+        .expect("workspace dedupe --dry-run");
+    assert_ok(&ws_dry, "workspace dedupe --dry-run");
+    assert!(!project.path().join("node_modules").exists());
+    assert!(!project.path().join(".lpm/install-hash").exists());
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("lpm.lock")).unwrap(),
+        lock_before
+    );
+
     let dedupe = lpm_with_registry(&project, &mock3.url())
         .args(["dedupe", "--json"])
         .output()
@@ -517,12 +554,257 @@ async fn dedupe_workspace_recursive_collapses_duplicates_across_members() {
     let json: serde_json::Value = serde_json::from_slice(&dedupe.stdout).unwrap();
     assert_eq!(json["success"], true);
     assert_eq!(json["changed"], true);
+    assert_eq!(json["packages_before"], 4);
+    assert_eq!(json["packages_after"], 3);
+    assert_eq!(json["removed_instances"], 1);
     assert_eq!(json["duplicate_packages_before"], 1);
     assert_eq!(json["duplicate_packages_after"], 0);
+    assert_eq!(json["updated_lockfile"], true);
+    assert_eq!(json["linked_node_modules"], true);
 
     assert_eq!(
         locked_versions_by_name(&project).get("shared").unwrap(),
         &BTreeSet::from(["4.17.21".to_string()]),
         "workspace dedupe must collapse shared across members onto locked 4.17.21"
+    );
+}
+
+#[tokio::test]
+async fn dedupe_empty_dependency_dry_run_and_check_make_zero_writes() {
+    let (project, mock) = setup_duplicated_standalone_project().await;
+    project.write_file(
+        "package.json",
+        r#"{"name":"dedupe-app","version":"1.0.0","dependencies":{}}"#,
+    );
+    let lock_before = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    let hash_before = std::fs::read_to_string(project.path().join(".lpm/install-hash")).unwrap();
+    let nm_marker = project.path().join("node_modules/.keep-me");
+    std::fs::write(&nm_marker, "present").unwrap();
+
+    let dry = lpm_with_registry(&project, &mock.url())
+        .args(["dedupe", "--dry-run", "--json"])
+        .output()
+        .expect("empty-dep dedupe --dry-run");
+    assert_ok(&dry, "empty-dep dedupe --dry-run");
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["changed"], true);
+    assert_eq!(dry_json["packages_after"], 0);
+    assert_eq!(dry_json["updated_lockfile"], false);
+    assert_eq!(dry_json["linked_node_modules"], false);
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("lpm.lock")).unwrap(),
+        lock_before,
+        "empty-dep --dry-run must not rewrite lpm.lock"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join(".lpm/install-hash")).unwrap(),
+        hash_before,
+        "empty-dep --dry-run must not rewrite .lpm/install-hash"
+    );
+    assert!(
+        nm_marker.is_file(),
+        "empty-dep --dry-run must not modify node_modules"
+    );
+}
+
+#[tokio::test]
+async fn dedupe_pubgrub_fallback_honors_strategy_locked() {
+    let (project, mock) = setup_duplicated_standalone_project().await;
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .env("LPM_RESOLVER", "pubgrub")
+        .args(["dedupe", "--json"])
+        .output()
+        .expect("pubgrub dedupe");
+    assert_ok(&out, "pubgrub dedupe");
+
+    let after = locked_versions_by_name(&project);
+    assert_eq!(
+        after.get("shared").unwrap(),
+        &BTreeSet::from(["4.17.21".to_string()]),
+        "LPM_RESOLVER=pubgrub must collapse shared to locked 4.17.21"
+    );
+    assert_eq!(
+        after.get("pinned-lib").unwrap(),
+        &BTreeSet::from(["1.0.0".to_string()]),
+        "LPM_RESOLVER=pubgrub must keep pinned-lib at locked 1.0.0"
+    );
+}
+
+#[tokio::test]
+async fn dedupe_skip_mode_preserves_sha512_integrity_for_shasum_only_packuments() {
+    let mock = MockRegistry::start().await;
+    let tarball = make_tarball_from_pkg_json(
+        serde_json::json!({ "name": "shasum-only", "version": "1.0.0" }),
+        &[],
+    );
+    let single = mock.package_metadata("shasum-only", "1.0.0", &tarball);
+    let mut version_doc = single["versions"]["1.0.0"].clone();
+    // Strip integrity so the packument only publishes legacy shasum.
+    version_doc["dist"]
+        .as_object_mut()
+        .unwrap()
+        .remove("integrity");
+    Mock::given(method("GET"))
+        .and(path(MockRegistry::tarball_path("shasum-only", "1.0.0")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tarball)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(mock.server())
+        .await;
+    let metadata = serde_json::json!({
+        "name": "shasum-only",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": { "1.0.0": version_doc },
+        "time": { "1.0.0": "2025-01-01T00:00:00.000Z" },
+    });
+    mock.with_npm_package_documents(
+        &metadata,
+        "2025-01-01T00:00:00.000Z",
+        PackumentRanges::Ignored,
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"sri-app","version":"1.0.0","dependencies":{"shasum-only":"^1.0.0"}}"#,
+    );
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("initial install");
+    assert_ok(&install, "initial install");
+    let locked_sri = read_lockfile(&project).packages[0]
+        .integrity
+        .clone()
+        .expect("install must compute sha512 integrity");
+    assert!(locked_sri.starts_with("sha512-"));
+
+    // --strategy highest --check must report unchanged (not downgrade sha512 to sha1).
+    let check = lpm_with_registry(&project, &mock.url())
+        .args(["dedupe", "--strategy", "highest", "--check", "--json"])
+        .output()
+        .expect("dedupe --strategy highest --check");
+    assert_ok(&check, "dedupe --strategy highest --check");
+    let check_json: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(check_json["changed"], false);
+
+    // --strategy highest --lockfile-only must preserve the sha512 pin.
+    let lock_only = lpm_with_registry(&project, &mock.url())
+        .args([
+            "dedupe",
+            "--strategy",
+            "highest",
+            "--lockfile-only",
+            "--json",
+        ])
+        .output()
+        .expect("dedupe --strategy highest --lockfile-only");
+    assert_ok(&lock_only, "dedupe --strategy highest --lockfile-only");
+    let after_sri = read_lockfile(&project).packages[0]
+        .integrity
+        .clone()
+        .unwrap();
+    assert_eq!(after_sri, locked_sri);
+}
+
+#[tokio::test]
+async fn dedupe_locked_holds_dist_tag_dependency_when_upstream_tag_moves() {
+    let mock = MockRegistry::start().await;
+    mount_npm_package(
+        &mock,
+        "tagged-lib",
+        &[("1.0.0", serde_json::json!({}))],
+        "1.0.0",
+    )
+    .await;
+    mount_npm_package(
+        &mock,
+        "shared",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("1.1.0", serde_json::json!({})),
+        ],
+        "1.1.0",
+    )
+    .await;
+    mount_npm_package(
+        &mock,
+        "holder-a",
+        &[("1.0.0", serde_json::json!({ "shared": "1.0.0" }))],
+        "1.0.0",
+    )
+    .await;
+    mount_npm_package(
+        &mock,
+        "holder-b",
+        &[("1.0.0", serde_json::json!({ "shared": "^1.1.0" }))],
+        "1.0.0",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"tag-app","version":"1.0.0","dependencies":{"tagged-lib":"latest","holder-a":"^1.0.0","holder-b":"^1.0.0"}}"#,
+    );
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("initial install");
+    assert_ok(&install, "initial install");
+
+    // Upstream moves tagged-lib@latest to 2.0.0 and relaxes holder-a to shared@^1.0.0.
+    let _ = std::fs::remove_dir_all(project.cache_dir());
+    mock.server().reset().await;
+    mount_npm_package(
+        &mock,
+        "tagged-lib",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+        "2.0.0",
+    )
+    .await;
+    mount_npm_package(
+        &mock,
+        "shared",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("1.1.0", serde_json::json!({})),
+        ],
+        "1.1.0",
+    )
+    .await;
+    mount_npm_package(
+        &mock,
+        "holder-a",
+        &[("1.0.0", serde_json::json!({ "shared": "^1.0.0" }))],
+        "1.0.0",
+    )
+    .await;
+    mount_npm_package(
+        &mock,
+        "holder-b",
+        &[("1.0.0", serde_json::json!({ "shared": "^1.1.0" }))],
+        "1.0.0",
+    )
+    .await;
+
+    let dedupe = lpm_with_registry(&project, &mock.url())
+        .args(["dedupe", "--json"])
+        .output()
+        .expect("dedupe with moved dist-tag");
+    assert_ok(&dedupe, "dedupe with moved dist-tag");
+
+    let after = locked_versions_by_name(&project);
+    assert_eq!(
+        after.get("shared").unwrap(),
+        &BTreeSet::from(["1.1.0".to_string()])
+    );
+    assert_eq!(
+        after.get("tagged-lib").unwrap(),
+        &BTreeSet::from(["1.0.0".to_string()]),
+        "--strategy locked must hold tagged-lib at locked 1.0.0 when latest moves to 2.0.0"
     );
 }

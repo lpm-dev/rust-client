@@ -233,8 +233,31 @@ pub(crate) fn select_override_target(
             ..
         } => {
             let tagged_version = info.tagged_version_for_range(target_range.inner());
+            let prefer_dist_tag =
+                target_range.inner().dist_tag().is_some() && policy.prefer_locked_dist_tags();
             let mut first_rejection = None;
+            let preferred_locked = policy.preferred_versions_for(package);
+            if let Some(preferred) = preferred_locked {
+                for version in preferred {
+                    if !info.contains_version(version) {
+                        continue;
+                    }
+                    if !prefer_dist_tag
+                        && !target_range.satisfies_with_dist_tag(version, tagged_version)
+                    {
+                        continue;
+                    }
+                    if let Some(rejection) = candidate_rejection(version) {
+                        first_rejection.get_or_insert(rejection);
+                        continue;
+                    }
+                    return Ok(version.clone());
+                }
+            }
             for version in info.versions.iter() {
+                if preferred_locked.is_some_and(|list| list.contains(version)) {
+                    continue;
+                }
                 if !target_range.satisfies_with_dist_tag(version, tagged_version) {
                     continue;
                 }

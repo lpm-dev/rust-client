@@ -54,8 +54,8 @@ pub use overrides::{
 pub use package::{CanonicalKey, ResolverPackage};
 pub use package_extensions::{PackageExtensionError, PackageExtensionInput, PackageExtensionSet};
 pub use policy::{
-    PackagePolicyExclusion, PreferredVersionMap, ReleaseAgeExclusion, ReleaseTimeStatus,
-    ResolverPolicy, TrustEvidence, TrustPolicyExclusion, TrustPolicyMode,
+    PackagePolicyExclusion, PreferredVersionMap, PreferredVersionSet, ReleaseAgeExclusion,
+    ReleaseTimeStatus, ResolverPolicy, TrustEvidence, TrustPolicyExclusion, TrustPolicyMode,
 };
 pub use provider::{
     CachedDistInfo, CachedPackageInfo, ManifestDependency, ManifestDependencyIter,

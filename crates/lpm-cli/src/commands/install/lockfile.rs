@@ -947,9 +947,19 @@ pub(super) fn build_fresh_resolved_lockfile(
 pub(super) fn persist_lockfile_without_linking(
     lockfile: &lpm_lockfile::Lockfile,
     lockfile_path: &Path,
-) -> Result<(), LpmError> {
+) -> Result<bool, LpmError> {
+    if workspace_lockfile::stage(lockfile) {
+        return Ok(false);
+    }
+    if lpm_lockfile::Lockfile::read_shared(lockfile_path)
+        .ok()
+        .as_deref()
+        == Some(lockfile)
+    {
+        return Ok(false);
+    }
     let _ = write_lockfile_and_measure(lockfile, lockfile_path, "write")?;
-    Ok(())
+    Ok(true)
 }
 
 pub(super) fn run_online_lockfile_write_phase(
@@ -959,6 +969,17 @@ pub(super) fn run_online_lockfile_write_phase(
 
     if !input.used_lockfile {
         let lockfile = fresh_resolved_lockfile(&input)?;
+        if !workspace_lockfile::active()
+            && !input.obsolete_binary_lockfile
+            && lpm_lockfile::Lockfile::read_shared(input.lockfile_path)
+                .ok()
+                .as_deref()
+                == Some(&lockfile)
+        {
+            result.committed_stamp = lockfile_stamp(input.lockfile_path);
+            result.committed_lockfile = Some(Arc::new(lockfile));
+            return Ok(result);
+        }
         result.record_write(write_lockfile_and_measure(
             &lockfile,
             input.lockfile_path,

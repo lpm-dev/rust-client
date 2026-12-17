@@ -934,15 +934,17 @@ impl WorkspaceLockfileCoordinator {
     }
 
     pub(super) fn commit(&self, required_importers: &[String]) -> Result<bool, LpmError> {
-        self.commit_with_capture(required_importers, true)
-            .map(|(committed, _)| committed)
+        self.commit_with_capture(required_importers, WorkspaceCommitMode::WriteOnly)
+            .map(|outcome| outcome.committed)
     }
 
     pub(super) fn commit_with_capture(
         &self,
         required_importers: &[String],
-        write_to_disk: bool,
-    ) -> Result<(bool, Option<lpm_lockfile::Lockfile>), LpmError> {
+        mode: WorkspaceCommitMode,
+    ) -> Result<WorkspaceCommitOutcome, LpmError> {
+        let write_to_disk = mode != WorkspaceCommitMode::CaptureOnly;
+        let capture = mode != WorkspaceCommitMode::WriteOnly;
         let staged = self
             .staged
             .lock()
@@ -957,7 +959,11 @@ impl WorkspaceLockfileCoordinator {
                 &staged,
                 &non_persisting_importers,
             )?;
-            return Ok((false, None));
+            return Ok(WorkspaceCommitOutcome {
+                committed: false,
+                wrote_lockfile: false,
+                captured: None,
+            });
         }
         // Read at commit, once this install's libc answers are in.
         let relabel = self.existing.as_ref().is_some_and(|existing| {
@@ -979,7 +985,11 @@ impl WorkspaceLockfileCoordinator {
                     || non_persisting_importers.contains(importer)
             })
         {
-            return Ok((true, Some(existing.as_lockfile().clone())));
+            return Ok(WorkspaceCommitOutcome {
+                committed: true,
+                wrote_lockfile: false,
+                captured: capture.then(|| existing.as_arc()),
+            });
         }
         for importer in staged.keys() {
             if !self.valid_importers.contains(importer) {
@@ -1045,7 +1055,11 @@ impl WorkspaceLockfileCoordinator {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(lockfile_sync_noop_flags(existing.as_lockfile()));
             }
-            return Ok((true, Some(existing.as_lockfile().clone())));
+            return Ok(WorkspaceCommitOutcome {
+                committed: true,
+                wrote_lockfile: false,
+                captured: capture.then(|| existing.as_arc()),
+            });
         }
 
         let union = if let Some(existing) = &self.existing
@@ -1087,7 +1101,11 @@ impl WorkspaceLockfileCoordinator {
                 projections.insert(importer.clone(), lockfile.as_ref().clone());
             }
             if projections.is_empty() {
-                return Ok((false, None));
+                return Ok(WorkspaceCommitOutcome {
+                    committed: false,
+                    wrote_lockfile: false,
+                    captured: None,
+                });
             }
             let resolver = projections
                 .values()
@@ -1108,7 +1126,11 @@ impl WorkspaceLockfileCoordinator {
         let flags = lockfile_sync_noop_flags(&union);
         let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);
         if !write_to_disk {
-            return Ok((true, Some(union)));
+            return Ok(WorkspaceCommitOutcome {
+                committed: true,
+                wrote_lockfile: false,
+                captured: capture.then(|| Arc::new(union)),
+            });
         }
         if !self.migration_pending
             && self
@@ -1121,15 +1143,36 @@ impl WorkspaceLockfileCoordinator {
                 .committed_sync_noop_flags
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(flags);
-            return Ok((true, Some(union)));
+            return Ok(WorkspaceCommitOutcome {
+                committed: true,
+                wrote_lockfile: false,
+                captured: capture.then(|| Arc::new(union)),
+            });
         }
         union.write_all(&path).map_err(lockfile_error)?;
         *self
             .committed_sync_noop_flags
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(flags);
-        Ok((true, Some(union)))
+        Ok(WorkspaceCommitOutcome {
+            committed: true,
+            wrote_lockfile: true,
+            captured: capture.then(|| Arc::new(union)),
+        })
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WorkspaceCommitMode {
+    WriteOnly,
+    WriteAndCapture,
+    CaptureOnly,
+}
+
+pub(super) struct WorkspaceCommitOutcome {
+    pub(super) committed: bool,
+    pub(super) wrote_lockfile: bool,
+    pub(super) captured: Option<Arc<lpm_lockfile::Lockfile>>,
 }
 
 /// Whether every staged projection is exactly what `existing` already
@@ -1326,6 +1369,29 @@ pub(crate) fn active_install_root() -> Option<PathBuf> {
                 .try_with(|transaction| transaction.root.clone())
                 .ok()
         })
+}
+
+/// Run a read-only command (such as `lpm dedupe --check` / `--dry-run`) scoped
+/// to `project_root` without creating `.lpm/` or `.install.lock` on disk.
+pub(crate) async fn with_read_only_project_scope<F, T>(
+    project_root: &Path,
+    future: F,
+) -> Result<T, LpmError>
+where
+    F: Future<Output = Result<T, LpmError>>,
+{
+    let canonical_root = project_root.canonicalize().map_err(|error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "failed to resolve project scope root {}: {error}",
+                project_root.display()
+            ),
+        ))
+    })?;
+    ACTIVE_PROJECT_INSTALL_ROOT
+        .scope(canonical_root, future)
+        .await
 }
 
 pub(crate) async fn with_project_install_lock<F, T>(
@@ -2130,6 +2196,20 @@ pub(crate) fn exists(fallback_path: &Path) -> bool {
                 .is_ok()
         })
         .unwrap_or_else(|_| lpm_lockfile::Lockfile::exists(fallback_path))
+}
+
+pub(super) fn read_existing_projection_shared(
+    fallback_path: &Path,
+) -> Option<Arc<lpm_lockfile::Lockfile>> {
+    if let Ok(existing) = ACTIVE_TARGET.try_with(|target| {
+        target
+            .coordinator
+            .projection_metadata_shared(&target.importer)
+            .ok()
+    }) {
+        return existing;
+    }
+    lpm_lockfile::Lockfile::read_shared(fallback_path).ok()
 }
 
 pub(super) fn stage(lockfile: &lpm_lockfile::Lockfile) -> bool {
