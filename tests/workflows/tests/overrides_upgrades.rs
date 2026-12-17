@@ -1881,6 +1881,13 @@ async fn file_peer_consumer_alongside_file_dep_path_override_resolves_single_pro
         "file peer consumer must not fail with ambiguous providers:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let lock = std::fs::read_to_string(project.path().join("lpm.lock")).expect("read lpm.lock");
+    assert!(
+        lock.contains("name = \"child\"")
+            && lock.contains("version = \"1.0.0\"")
+            && !lock.contains("version = \"2.0.0\""),
+        "only child@1.0.0 should be installed:\n{lock}"
+    );
 }
 
 #[tokio::test]
@@ -2009,8 +2016,376 @@ async fn root_override_hit_does_not_mask_changed_dollar_ref_on_transitive_edge_d
         ])
         .output()
         .expect("install anchor with root child@1 override and broad child: $anchor");
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !out.status.success(),
-        "root override hit must not mask host-q's changed child: $anchor override during finalization"
+        !out.status.success() && stderr.contains("finalized override"),
+        "root override hit must not mask host-q's changed child: $anchor override during finalization:\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn ranged_removal_across_two_file_parents_does_not_reattach_surviving_host_version() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+    publish_versions(
+        &mock,
+        "host-v2",
+        &[(
+            "1.0.0",
+            serde_json::json!({ "dependencies": { "child": "^2.0.0" } }),
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "two-file-ranged-removal",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-a": "file:./local-a",
+                "local-b": "file:./local-b",
+                "host-v2": "1.0.0"
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "-"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-a/package.json",
+        r#"{ "name": "local-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    project.write_file(
+        "local-b/package.json",
+        r#"{ "name": "local-b", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install two file parents with child@1 removal");
+    assert!(
+        out.status.success(),
+        "install must succeed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for local in ["local-a", "local-b"] {
+        let dir = std::fs::canonicalize(project.path().join(format!("node_modules/{local}")))
+            .expect("canonicalize local");
+        assert!(
+            !dir.parent().expect("parent").join("child").exists(),
+            "{local} must not have child@2.0.0 reattached after child@1 removal"
+        );
+    }
+}
+
+#[tokio::test]
+async fn split_file_removal_rebuilds_surviving_range_and_handles_peer_co_consumer() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    // 1. local-a requires ^1, local-b requires ^2, local-a>child: "-" -> local-b must get 2.0.0.
+    let range_project = TempProject::empty(
+        r#"{
+            "name": "split-range-rebuild",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-a": "file:./local-a",
+                "local-b": "file:./local-b"
+            },
+            "lpm": {
+                "overrides": {
+                    "local-a>child": "-"
+                }
+            }
+        }"#,
+    );
+    range_project.write_file(
+        "local-a/package.json",
+        r#"{ "name": "local-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    range_project.write_file(
+        "local-b/package.json",
+        r#"{ "name": "local-b", "version": "1.0.0", "dependencies": { "child": "^2.0.0" } }"#,
+    );
+    let out = lpm_with_registry(&range_project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install split range rebuild");
+    assert!(
+        out.status.success(),
+        "install must succeed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let local_a = std::fs::canonicalize(range_project.path().join("node_modules/local-a"))
+        .expect("canonicalize local-a");
+    let local_b = std::fs::canonicalize(range_project.path().join("node_modules/local-b"))
+        .expect("canonicalize local-b");
+    assert!(!local_a.parent().unwrap().join("child").exists());
+    let local_b_child =
+        std::fs::read_to_string(local_b.parent().unwrap().join("child/package.json"))
+            .expect("read local-b child");
+    assert!(
+        local_b_child.contains("\"2.0.0\""),
+        "local-b must resolve its own ^2.0.0 range:\n{local_b_child}"
+    );
+
+    // 2. local-dep has dep on child, local-peer has peer on child, local-dep>child: "-".
+    let peer_project = TempProject::empty(
+        r#"{
+            "name": "split-peer-removal",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-dep": "file:./local-dep",
+                "local-peer": "file:./local-peer"
+            },
+            "lpm": {
+                "overrides": {
+                    "local-dep>child": "-"
+                }
+            }
+        }"#,
+    );
+    peer_project.write_file(
+        "local-dep/package.json",
+        r#"{ "name": "local-dep", "version": "1.0.0", "dependencies": { "child": "*" } }"#,
+    );
+    peer_project.write_file(
+        "local-peer/package.json",
+        r#"{ "name": "local-peer", "version": "1.0.0", "peerDependencies": { "child": "*" } }"#,
+    );
+    let peer_out = lpm_with_registry(&peer_project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install split peer removal");
+    assert!(
+        peer_out.status.success(),
+        "install must succeed:\n{}",
+        String::from_utf8_lossy(&peer_out.stderr)
+    );
+    let local_dep = std::fs::canonicalize(peer_project.path().join("node_modules/local-dep"))
+        .expect("canonicalize local-dep");
+    assert!(
+        !local_dep.parent().unwrap().join("child").exists(),
+        "local-dep must have child removed even when local-peer declares child as a peer"
+    );
+}
+
+#[tokio::test]
+async fn optional_root_dep_restores_optionality_when_required_file_parent_splits() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    // Root optionally depends on an unpublished range of `child` (`^9.0.0`), while
+    // required `local-a` depends on `child: ^1.0.0` with a matching path override
+    // `local-a>child: "2.0.0"`. After splitting `local-a` off, root's own `child`
+    // must remain optional rather than failing the install.
+    let project = TempProject::empty(
+        r#"{
+            "name": "optional-root-after-split",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-a": "file:./local-a"
+            },
+            "optionalDependencies": {
+                "child": "^9.0.0"
+            },
+            "lpm": {
+                "overrides": {
+                    "local-a>child": "2.0.0"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-a/package.json",
+        r#"{ "name": "local-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install optional root dep with split required file parent");
+    assert!(
+        out.status.success(),
+        "splitting required file parent must restore optionality on root's optionalDependency:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let local_a = std::fs::canonicalize(project.path().join("node_modules/local-a"))
+        .expect("canonicalize local-a");
+    let local_a_child =
+        std::fs::read_to_string(local_a.parent().unwrap().join("child/package.json"))
+            .expect("read local-a child");
+    assert!(
+        local_a_child.contains("\"2.0.0\""),
+        "local-a must receive overridden child@2.0.0:\n{local_a_child}"
+    );
+}
+
+#[tokio::test]
+async fn finalize_validation_isolates_multi_version_parents_and_injected_workspace_members() {
+    let mock = MockRegistry::start().await;
+    publish_versions(&mock, "anchor", &[("1.0.0", serde_json::json!({}))]).await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+    publish_versions(
+        &mock,
+        "host-mv",
+        &[
+            (
+                "1.0.0",
+                serde_json::json!({ "dependencies": { "child": "^1.0.0" } }),
+            ),
+            (
+                "2.0.0",
+                serde_json::json!({ "dependencies": { "child": "^2.0.0" } }),
+            ),
+        ],
+    )
+    .await;
+
+    // 1. Multi-version parent: host-mv@1 -> child@1 (overridden 1->2), host-mv@2 -> child@2 (natural).
+    //    Adding anchor@1 with child: "$anchor" must reject stale host-mv@2 -> child@2.
+    let mv_project = TempProject::empty(
+        r#"{
+            "name": "multi-version-parent-finalize",
+            "version": "1.0.0",
+            "dependencies": {
+                "h1": "npm:host-mv@1.0.0",
+                "h2": "npm:host-mv@2.0.0"
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "2.0.0",
+                    "child": "$anchor"
+                }
+            }
+        }"#,
+    );
+    let mv_out = lpm_with_registry(&mv_project, &mock.url())
+        .args([
+            "install",
+            "anchor",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install anchor with multi-version parent");
+    let mv_stderr = String::from_utf8_lossy(&mv_out.stderr);
+    assert!(
+        !mv_out.status.success() && mv_stderr.contains("finalized override"),
+        "host-mv@1 hit must not mask stale host-mv@2 -> child@2 during finalize:\n{mv_stderr}"
+    );
+
+    // 2. Injected workspace member with child@1: "$anchor" must reject stale child@2.0.0.
+    let ws_stale = TempProject::empty(
+        r#"{
+            "name": "ws-injected-stale",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "member-a": "workspace:*"
+            },
+            "dependenciesMeta": {
+                "member-a": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "$anchor"
+                }
+            }
+        }"#,
+    );
+    ws_stale.write_file(
+        "packages/member-a/package.json",
+        r#"{ "name": "member-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    let ws_stale_out = lpm_with_registry(&ws_stale, &mock.url())
+        .args([
+            "install",
+            "anchor",
+            "-w",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install anchor -w with injected member stale override");
+    let ws_stale_stderr = String::from_utf8_lossy(&ws_stale_out.stderr);
+    assert!(
+        !ws_stale_out.status.success() && ws_stale_stderr.contains("finalized override"),
+        "injected workspace member must reject stale finalized child@1: $anchor:\n{ws_stale_stderr}"
+    );
+
+    // 3. Injected workspace member with { child@1: "2.0.0", child: "$anchor" } must succeed.
+    let ws_valid = TempProject::empty(
+        r#"{
+            "name": "ws-injected-valid",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "member-a": "workspace:*"
+            },
+            "dependenciesMeta": {
+                "member-a": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "2.0.0",
+                    "child": "$anchor"
+                }
+            }
+        }"#,
+    );
+    ws_valid.write_file(
+        "packages/member-a/package.json",
+        r#"{ "name": "member-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    let ws_valid_out = lpm_with_registry(&ws_valid, &mock.url())
+        .args([
+            "install",
+            "anchor",
+            "-w",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install anchor -w with valid injected member override");
+    assert!(
+        ws_valid_out.status.success(),
+        "valid injected workspace member override must survive finalize:\n{}",
+        String::from_utf8_lossy(&ws_valid_out.stderr)
     );
 }

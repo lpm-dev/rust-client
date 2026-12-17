@@ -3178,7 +3178,7 @@ async fn validate_installed_packages_against_finalized_overrides(
         .entries()
         .map(|entry| ((entry.source, entry.raw_key.as_str()), entry.target.raw()))
         .collect();
-    type ParentEdge<'a> = (&'a str, Option<lpm_resolver::NpmVersion>);
+    type ParentEdge<'a> = (&'a str, &'a str, Option<lpm_resolver::NpmVersion>, bool);
     let mut parents_by_instance: HashMap<lpm_common::PackageInstanceId, Vec<ParentEdge<'_>>> =
         HashMap::new();
     let mut parents_by_name_ver: HashMap<(&str, &str), Vec<ParentEdge<'_>>> = HashMap::new();
@@ -3191,16 +3191,25 @@ async fn validate_installed_packages_against_finalized_overrides(
     }
     for candidate_parent in packages {
         let parent_ver = lpm_resolver::NpmVersion::parse(&candidate_parent.version).ok();
-        let parent_info = (candidate_parent.name.as_str(), parent_ver);
+        let is_local_source = matches!(
+            candidate_parent.source_kind(),
+            Ok(lpm_lockfile::Source::Directory { .. } | lpm_lockfile::Source::Link { .. })
+        );
+        let parent_info = (
+            candidate_parent.name.as_str(),
+            candidate_parent.version.as_str(),
+            parent_ver,
+            is_local_source,
+        );
         for &target_id in candidate_parent
             .dependency_targets
             .values()
             .chain(candidate_parent.peer_targets.values())
         {
-            parents_by_instance
-                .entry(target_id)
-                .or_default()
-                .push(parent_info.clone());
+            let entry = parents_by_instance.entry(target_id).or_default();
+            if !entry.contains(&parent_info) {
+                entry.push(parent_info.clone());
+            }
         }
         if needs_name_ver_index {
             for (local, ver) in &candidate_parent.dependencies {
@@ -3208,10 +3217,12 @@ async fn validate_installed_packages_against_finalized_overrides(
                     .aliases
                     .get(local)
                     .map_or(local.as_str(), String::as_str);
-                parents_by_name_ver
+                let entry = parents_by_name_ver
                     .entry((target_name, ver.as_str()))
-                    .or_default()
-                    .push(parent_info.clone());
+                    .or_default();
+                if !entry.contains(&parent_info) {
+                    entry.push(parent_info.clone());
+                }
             }
         }
     }
@@ -3226,38 +3237,62 @@ async fn validate_installed_packages_against_finalized_overrides(
             continue;
         };
 
-        let mut edges: Vec<(Option<&str>, Option<lpm_resolver::NpmVersion>)> = Vec::new();
+        type CandidateEdge<'a> = (
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<lpm_resolver::NpmVersion>,
+            bool,
+        );
+        let mut edges: Vec<CandidateEdge<'_>> = Vec::new();
         if let Some(id) = pkg.instance_id {
             if let Some(parents) = parents_by_instance.get(&id) {
-                for (name, ver) in parents {
-                    edges.push((Some(*name), ver.clone()));
+                for (name, ver_str, ver, is_local_source) in parents {
+                    edges.push((Some(*name), Some(*ver_str), ver.clone(), *is_local_source));
                 }
             }
         } else if let Some(parents) =
             parents_by_name_ver.get(&(pkg.name.as_str(), pkg.version.as_str()))
         {
-            for (name, ver) in parents {
-                edges.push((Some(*name), ver.clone()));
+            for (name, ver_str, ver, is_local_source) in parents {
+                edges.push((Some(*name), Some(*ver_str), ver.clone(), *is_local_source));
             }
         }
         if pkg.is_direct || edges.is_empty() {
-            edges.push((None, None));
+            edges.push((None, None, None, false));
         }
 
         let is_registry_pkg =
             matches!(pkg.source_kind(), Ok(lpm_lockfile::Source::Registry { .. }));
 
-        for (parent_name, parent_ver) in edges {
+        for (parent_name, parent_ver_str, parent_ver, is_local_source) in edges {
             let mut natural_candidates: Vec<lpm_resolver::NpmVersion> = applied_overrides
                 .iter()
                 .filter(|hit| {
                     hit.package == pkg.name
                         && hit.to_version == pkg.version
                         && hit.via_parent.as_deref() == parent_name
+                        && (parent_ver_str.is_none()
+                            || hit.via_parent_versions.is_empty()
+                            || hit
+                                .via_parent_versions
+                                .iter()
+                                .any(|v| Some(v.as_str()) == parent_ver_str))
                 })
                 .filter_map(|hit| hit.from_version.as_deref())
                 .filter_map(|v| lpm_resolver::NpmVersion::parse(v).ok())
                 .collect();
+            if natural_candidates.is_empty() && is_local_source && !pkg.is_direct {
+                natural_candidates = applied_overrides
+                    .iter()
+                    .filter(|hit| {
+                        hit.package == pkg.name
+                            && hit.to_version == pkg.version
+                            && hit.via_parent.is_none()
+                    })
+                    .filter_map(|hit| hit.from_version.as_deref())
+                    .filter_map(|v| lpm_resolver::NpmVersion::parse(v).ok())
+                    .collect();
+            }
             if natural_candidates.is_empty() {
                 natural_candidates.push(installed_ver.clone());
             } else {

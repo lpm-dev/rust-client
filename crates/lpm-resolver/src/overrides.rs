@@ -354,7 +354,7 @@ fn needs_bracket_quoting(key: &str) -> bool {
 /// One observed override application, recorded by the resolver during
 /// `choose_version`. Drained at the end of resolution and surfaced to
 /// the install summary, JSON output, and `.lpm/overrides-state.json`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverrideHit {
     /// The original key as written in package.json (e.g. `"baz>qar@1"`).
     pub raw_key: String,
@@ -369,7 +369,24 @@ pub struct OverrideHit {
     /// For path selectors, the immediate parent through which the
     /// override applied (e.g. `"baz"`). `None` for `Name` / `NameRange`.
     pub via_parent: Option<String>,
+    /// Exact resolved versions of `via_parent` for which this hit fired during
+    /// the current resolution (in-memory only; omitted from serialized JSON).
+    #[serde(skip, default)]
+    pub via_parent_versions: Vec<String>,
 }
+
+impl PartialEq for OverrideHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw_key == other.raw_key
+            && self.source == other.source
+            && self.package == other.package
+            && self.from_version == other.from_version
+            && self.to_version == other.to_version
+            && self.via_parent == other.via_parent
+    }
+}
+
+impl Eq for OverrideHit {}
 
 impl OverrideHit {
     pub(crate) fn changed_selection(
@@ -386,6 +403,7 @@ impl OverrideHit {
             from_version: natural.map(ToString::to_string),
             to_version: forced.to_string(),
             via_parent: parent.map(str::to_string),
+            via_parent_versions: Vec::new(),
         })
     }
 
@@ -402,7 +420,15 @@ impl OverrideHit {
             from_version: natural.map(ToString::to_string),
             to_version: "-".to_string(),
             via_parent: parent.map(str::to_string),
+            via_parent_versions: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_parent_version(mut self, version: Option<&NpmVersion>) -> Self {
+        if let Some(v) = version {
+            self.via_parent_versions.push(v.to_string());
+        }
+        self
     }
 
     /// Pretty source reference (matches `OverrideEntry::source_display`).
@@ -885,7 +911,14 @@ impl OverrideSet {
             return;
         }
         let mut hits = self.hits.lock();
-        if !hits.contains(&hit) {
+        if let Some(existing) = hits.iter_mut().find(|existing| *existing == &hit) {
+            for ver in hit.via_parent_versions {
+                if !existing.via_parent_versions.contains(&ver) {
+                    existing.via_parent_versions.push(ver);
+                }
+            }
+            existing.via_parent_versions.sort();
+        } else {
             hits.push(hit);
         }
     }
@@ -1699,6 +1732,7 @@ mod tests {
             from_version: Some("1.5.3".into()),
             to_version: "2.0.0".into(),
             via_parent: None,
+            via_parent_versions: Vec::new(),
         };
         set.record_hit(hit.clone());
         set.record_hit(hit);
@@ -1716,6 +1750,7 @@ mod tests {
             from_version: Some("2.0.0".into()),
             to_version: "2.0.0".into(),
             via_parent: Some("consumer".into()),
+            via_parent_versions: Vec::new(),
         });
 
         assert!(set.take_hits().is_empty());
@@ -1736,6 +1771,7 @@ mod tests {
             from_version: Some("1.0.0".into()),
             to_version: "2.0.0".into(),
             via_parent: None,
+            via_parent_versions: Vec::new(),
         });
         set.record_hit(OverrideHit {
             raw_key: "bar".into(),
@@ -1744,6 +1780,7 @@ mod tests {
             from_version: Some("1.0.0".into()),
             to_version: "3.0.0".into(),
             via_parent: None,
+            via_parent_versions: Vec::new(),
         });
         let hits = set.take_hits();
         assert_eq!(hits[0].package, "bar");

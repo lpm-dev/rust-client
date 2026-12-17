@@ -311,7 +311,8 @@ where
                         canonical_name.as_ref().to_owned(),
                         None,
                         parent.as_deref(),
-                    );
+                    )
+                    .with_parent_version(parent_version);
                     state.overrides.record_hit(hit);
                     state.removed_peers.insert((
                         lpm_common::ResolutionNodeId::new(requirement.consumer),
@@ -386,7 +387,9 @@ where
             &forced,
             parent.as_deref(),
         ) {
-            state.overrides.record_hit(hit);
+            state
+                .overrides
+                .record_hit(hit.with_parent_version(parent_version));
         }
         kept.push(requirement);
     }

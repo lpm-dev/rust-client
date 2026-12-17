@@ -763,13 +763,32 @@ impl ResolveState {
                         &canonical_name,
                         parents,
                     ) {
-                        let hit = OverrideHit::removed(
-                            entry,
-                            canonical_name.into_owned(),
-                            None,
-                            parent_name,
-                        );
-                        self.overrides.record_hit(hit);
+                        if parents.is_empty() {
+                            let hit = OverrideHit::removed(
+                                entry,
+                                canonical_name.into_owned(),
+                                None,
+                                parent_name,
+                            );
+                            self.overrides.record_hit(hit);
+                        } else {
+                            for (p_name, p_ver) in parents {
+                                if let Some(p_entry) = self.overrides.find_unconditional_removal(
+                                    &canonical_name,
+                                    Some(p_name.as_str()),
+                                    p_ver.as_ref(),
+                                ) {
+                                    let hit = OverrideHit::removed(
+                                        p_entry,
+                                        canonical_name.as_ref().to_owned(),
+                                        None,
+                                        Some(p_name.as_str()),
+                                    )
+                                    .with_parent_version(p_ver.as_ref());
+                                    self.overrides.record_hit(hit);
+                                }
+                            }
+                        }
                         continue;
                     }
                 } else if self.undeclared_root_names.contains(name) {

@@ -2688,7 +2688,8 @@ pub(super) fn propagate_fetch_error(
                 Some(parent_version),
             ) && entry.target.is_remove()
             {
-                let hit = OverrideHit::removed(entry, canonical.into_owned(), None, Some(&parent));
+                let hit = OverrideHit::removed(entry, canonical.into_owned(), None, Some(&parent))
+                    .with_parent_version(Some(parent_version));
                 state.overrides.record_hit(hit);
                 return Ok(());
             }
@@ -2697,13 +2698,35 @@ pub(super) fn propagate_fetch_error(
                 super::edge::match_promoted_override(&state.overrides, &canonical, None, parents)
             && entry.target.is_remove()
         {
-            let hit = OverrideHit::removed(entry, canonical.into_owned(), None, hit_parent);
-            state.overrides.record_hit(hit);
+            if parents.is_empty() {
+                let hit = OverrideHit::removed(entry, canonical.into_owned(), None, hit_parent);
+                state.overrides.record_hit(hit);
+            } else {
+                for (p_name, p_ver) in parents {
+                    if let Some(p_entry) = state.overrides.find_match_with_parent_version(
+                        &canonical,
+                        None,
+                        Some(p_name.as_str()),
+                        p_ver.as_ref(),
+                    ) && p_entry.target.is_remove()
+                    {
+                        let hit = OverrideHit::removed(
+                            p_entry,
+                            canonical.as_ref().to_owned(),
+                            None,
+                            Some(p_name.as_str()),
+                        )
+                        .with_parent_version(p_ver.as_ref());
+                        state.overrides.record_hit(hit);
+                    }
+                }
+            }
             return Ok(());
         } else if state.undeclared_root_names.contains(&edge.local_name)
             && let Some(entry) = state
                 .overrides
-                .find_unconditional_removal(&canonical, None, None)
+                .find_match_with_parent_version(&canonical, None, None, None)
+            && entry.target.is_remove()
         {
             let hit = OverrideHit::removed(entry, canonical.into_owned(), None, None);
             state.overrides.record_hit(hit);

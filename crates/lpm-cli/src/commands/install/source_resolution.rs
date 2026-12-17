@@ -4973,20 +4973,14 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
                         .map_or(spec.local_name.as_str(), |a| a.target.as_str());
                     match spec.role {
                         SourceDepRole::Dependency => {
-                            let root_selection = select_local_source_registry_root(
-                                &registry_roots,
-                                spec.registry_root.as_deref().unwrap_or(&spec.local_name),
-                                lookup_name,
-                                &p.name,
-                                &p.version,
-                            )?;
-                            let removed_by_override = applied_overrides.iter().any(|hit| {
+                            let parent_ver = lpm_resolver::NpmVersion::parse(&p.version).ok();
+                            let removed_for_this_parent = applied_overrides.iter().any(|hit| {
                                 hit.package == lookup_name
                                     && hit.to_version == "-"
-                                    && (hit.via_parent.is_none()
-                                        || hit.via_parent.as_deref() == Some(p.name.as_str()))
+                                    && hit.via_parent.as_deref() == Some(p.name.as_str())
+                                    && (hit.via_parent_versions.is_empty()
+                                        || hit.via_parent_versions.iter().any(|v| v == &p.version))
                             }) || overrides.is_some_and(|set| {
-                                let parent_ver = lpm_resolver::NpmVersion::parse(&p.version).ok();
                                 set.find_unconditional_removal(
                                     lookup_name,
                                     Some(&p.name),
@@ -4994,11 +4988,34 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
                                 )
                                 .is_some()
                             });
+                            if removed_for_this_parent {
+                                continue;
+                            }
+                            let root_selection = select_local_source_registry_root(
+                                &registry_roots,
+                                spec.registry_root.as_deref().unwrap_or(&spec.local_name),
+                                lookup_name,
+                                &p.name,
+                                &p.version,
+                            )?;
+                            let removed_unscoped = applied_overrides.iter().any(|hit| {
+                                hit.package == lookup_name
+                                    && hit.to_version == "-"
+                                    && hit.via_parent.is_none()
+                            }) && !overrides.is_some_and(|set| {
+                                set.find_match_with_parent_version(
+                                    lookup_name,
+                                    None,
+                                    Some(&p.name),
+                                    parent_ver.as_ref(),
+                                )
+                                .is_some_and(|e| !e.target.is_remove())
+                            });
                             let version = root_selection
                                 .as_ref()
                                 .map(|(version, _)| version)
                                 .or_else(|| {
-                                    if spec.registry_root.is_some() || removed_by_override {
+                                    if spec.registry_root.is_some() || removed_unscoped {
                                         None
                                     } else {
                                         name_to_version.get(lookup_name)
