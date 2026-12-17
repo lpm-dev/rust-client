@@ -485,14 +485,16 @@ async fn prepare_runner_runtime(
     } else {
         let selected = lpm_runtime::detect::detect_runtime_versions(project_dir)?;
         let member_has_local_lock = project_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file();
+        let mut cached_root_selectors = None;
         if selected.is_empty() {
             if member_has_local_lock {
                 let member_locked = super::run::load_locked_runtimes_for_project(project_dir)?;
                 super::run::verify_runtime_hint_against_locked(
-                    project_dir,
+                    boundary,
                     &[],
                     root_hint,
                     &member_locked,
+                    &mut cached_root_selectors,
                 )?;
             }
             root_hint.clone()
@@ -512,11 +514,13 @@ async fn prepare_runner_runtime(
             };
             super::run::ensure_member_runtimes_with_root(
                 project_dir,
+                boundary,
                 selected,
                 root_hint,
                 locked_runtimes,
                 Some(root_dev_engine_constraints),
                 Some(boundary),
+                &mut cached_root_selectors,
                 node_versions,
                 bun_versions,
             )

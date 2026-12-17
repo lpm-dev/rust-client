@@ -1229,4 +1229,156 @@ fn dev_engines_runtime_workspace_member_override_succeeds_when_root_lockfile_pin
             String::from_utf8_lossy(&out.stdout)
         );
     }
+
+    // Member overriding the root via a `devEngines.runtime` download selector
+    // with its own matching local `lpm.lock` must also succeed under `--filter`
+    // and `--all` (never falsely rejected against the root's resolved version).
+    let override_ver = "22.16.0";
+    let override_sha = "b".repeat(64);
+    let override_dir = lpm_home.path().join("runtimes/node").join(override_ver);
+    let override_bin_dir = override_dir.join("bin");
+    std::fs::create_dir_all(&override_bin_dir).unwrap();
+    let override_node = override_bin_dir.join("node");
+    std::fs::write(&override_node, format!("#!/bin/sh\necho v{override_ver}\n")).unwrap();
+    std::fs::set_permissions(&override_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        override_dir.join(".lpm-archive.json"),
+        format!(
+            "{{\"filename\":\"node-v{override_ver}-darwin-arm64.tar.gz\",\"sha256\":\"{override_sha}\"}}"
+        ),
+    )
+    .unwrap();
+    ws.write_file(
+        "packages/b/package.json",
+        r#"{
+            "name": "pkg-b",
+            "version": "1.0.0",
+            "scripts": { "check": "node -v" },
+            "devEngines": {
+                "runtime": { "name": "node", "version": ">=22.16.0", "onFail": "download" }
+            }
+        }"#,
+    );
+    ws.write_file(
+        "packages/b/lpm.lock",
+        &format!(
+            "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n\n[runtimes.node]\nversion = \"{override_ver}\"\n\n[runtimes.node.checksums]\n\"node-v{override_ver}-darwin-arm64.tar.gz\" = \"sha256-{override_sha}\"\n"
+        ),
+    );
+    let dev_engine_filter = lpm(&ws)
+        .env("LPM_HOME", lpm_home.path())
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .args(["run", "check", "--filter", "pkg-b"])
+        .output()
+        .expect("spawn workspace filter for devEngines override member");
+    assert!(
+        dev_engine_filter.status.success(),
+        "member `devEngines.runtime` override with matching local lock must succeed under --filter: {}",
+        String::from_utf8_lossy(&dev_engine_filter.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dev_engine_filter.stdout).contains("v22.16.0"),
+        "expected v22.16.0 for devEngines override member, got: {}",
+        String::from_utf8_lossy(&dev_engine_filter.stdout)
+    );
+
+    // Direct sync run on a member with an unsatisfied download-then-warn array
+    // and `LPM_NO_AUTO_INSTALL=1` must inherit the installed workspace root
+    // Node 22.14.0 rather than dropping back to an older system Node on PATH.
+    let fake_sys_bin = tempfile::tempdir().unwrap();
+    let sys_node = fake_sys_bin.path().join("node");
+    std::fs::write(&sys_node, "#!/bin/sh\necho v18.19.0\n").unwrap();
+    std::fs::set_permissions(&sys_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let test_path = format!(
+        "{}:{}",
+        fake_sys_bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    ws.write_file(
+        "packages/w/package.json",
+        r#"{
+            "name": "pkg-w",
+            "version": "1.0.0",
+            "scripts": { "check": "node -v" },
+            "devEngines": {
+                "runtime": [
+                    { "name": "node", "version": ">=99.0.0", "onFail": "download" },
+                    { "name": "bun", "version": ">=99.0.0", "onFail": "warn" }
+                ]
+            }
+        }"#,
+    );
+    let warn_direct = lpm(&ws)
+        .current_dir(ws.path().join("packages/w"))
+        .env("LPM_HOME", lpm_home.path())
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .env("PATH", &test_path)
+        .args(["run", "check"])
+        .output()
+        .expect("spawn direct run with warn fallback");
+    assert!(
+        warn_direct.status.success(),
+        "direct warn-fallback run must succeed: {}",
+        String::from_utf8_lossy(&warn_direct.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&warn_direct.stdout).contains("v22.14.0"),
+        "direct sync run with warn-skipped download selector must inherit root Node 22.14.0 instead of system Node 18.19.0, got stdout={} stderr={}",
+        String::from_utf8_lossy(&warn_direct.stdout),
+        String::from_utf8_lossy(&warn_direct.stderr)
+    );
+
+    // Cold incompatible root `.nvmrc` (`18`, NOT installed) with system Node 22
+    // and managed Node 22 installed must NOT drop the member's `>=22` download
+    // selector in favor of incompatible root `18`.
+    let cold_ws = TempProject::empty(
+        r#"{
+            "name": "ws-cold-incompatible",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    cold_ws.write_file(".nvmrc", "18\n");
+    cold_ws.write_file(
+        "packages/a/package.json",
+        r#"{
+            "name": "pkg-a",
+            "version": "1.0.0",
+            "scripts": { "check": "node -v" },
+            "devEngines": {
+                "runtime": [
+                    { "name": "node", "version": ">=22.0.0", "onFail": "download" },
+                    { "name": "bun", "version": ">=99.0.0", "onFail": "error" }
+                ]
+            }
+        }"#,
+    );
+    let fake_sys_22 = tempfile::tempdir().unwrap();
+    let sys_node_22 = fake_sys_22.path().join("node");
+    std::fs::write(&sys_node_22, "#!/bin/sh\necho v22.0.0\n").unwrap();
+    std::fs::set_permissions(&sys_node_22, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let test_path_22 = format!(
+        "{}:{}",
+        fake_sys_22.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let cold_incompat = lpm(&cold_ws)
+        .current_dir(cold_ws.path().join("packages/a"))
+        .env("LPM_HOME", lpm_home.path())
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .env("PATH", &test_path_22)
+        .args(["run", "check"])
+        .output()
+        .expect("spawn direct run with cold incompatible root .nvmrc");
+    assert!(
+        cold_incompat.status.success(),
+        "cold incompatible root .nvmrc must not break satisfied member >=22 array: {}",
+        String::from_utf8_lossy(&cold_incompat.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&cold_incompat.stdout).contains("v22.16.0"),
+        "expected managed Node 22.16.0 (from kept devEngines selector) rather than falling back to incompatible root 18, got stdout={} stderr={}",
+        String::from_utf8_lossy(&cold_incompat.stdout),
+        String::from_utf8_lossy(&cold_incompat.stderr)
+    );
 }

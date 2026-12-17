@@ -116,9 +116,31 @@ fn matching_locked_pin<'a>(
     find_matching_installed(runtime, spec, &single).map(|_| (normalized, pin))
 }
 
+/// Verify archive checksums and sidecar for an installed managed runtime ONLY
+/// when `locked_runtimes` explicitly pins that exact version. Used before
+/// probing a candidate inherited runtime with `--version` so a member's own
+/// `devEngines` override is never falsely rejected on version mismatch while
+/// tampered/missing checksum sidecars still fail closed prior to execution.
+pub fn verify_managed_runtime_checksums_if_pinned(
+    runtime: detect::RuntimeKind,
+    version: &str,
+    locked_runtimes: &std::collections::BTreeMap<detect::RuntimeKind, LockedRuntimePin>,
+) -> Result<(), lpm_common::LpmError> {
+    let Some(pin) = locked_runtimes.get(&runtime) else {
+        return Ok(());
+    };
+    let locked_ver = normalize_locked_runtime_version(runtime, &pin.version);
+    let actual_ver = normalize_locked_runtime_version(runtime, version);
+    if !locked_ver.is_empty() && locked_ver != actual_ver {
+        return Ok(());
+    }
+    verify_installed_runtime_against_lock(runtime, &actual_ver, Some(pin))
+        .map_err(lpm_common::LpmError::Runtime)
+}
+
 /// Verify an already-selected managed runtime version against `locked_runtimes`.
-/// Used when a workspace member with its own local `lpm.lock` inherits a
-/// workspace root's managed runtime hint.
+/// Used when a workspace member or `lpm dev` service with its own local
+/// `lpm.lock` inherits a root's managed runtime hint.
 ///
 /// Mirrors [`matching_locked_pin`] semantics: when the lockfile pins the same
 /// version, its archive checksums and sidecar are verified fail-closed; when

@@ -1070,6 +1070,7 @@ async fn prepare_service_runtime_hints(
     })?;
     hints_by_directory.insert(project_root.clone(), root_hint.clone());
     let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
+    let mut cached_root_selectors = None;
     let mut ordered_names: Vec<_> = services.keys().cloned().collect();
     ordered_names.sort_unstable();
     for name in ordered_names {
@@ -1090,10 +1091,11 @@ async fn prepare_service_runtime_hints(
                     let service_locked =
                         super::run::load_locked_runtimes_for_project(&service_dir)?;
                     super::run::verify_runtime_hint_against_locked(
-                        &service_dir,
+                        &project_root,
                         &[],
                         root_hint,
                         &service_locked,
+                        &mut cached_root_selectors,
                     )?;
                 }
                 root_hint.clone()
@@ -1101,11 +1103,13 @@ async fn prepare_service_runtime_hints(
                 let locked_runtimes = super::run::load_locked_runtimes_for_project(&service_dir)?;
                 super::run::ensure_member_runtimes_with_root(
                     &service_dir,
+                    &project_root,
                     selectors,
                     root_hint,
                     &locked_runtimes,
                     None,
                     None,
+                    &mut cached_root_selectors,
                     &mut node_versions,
                     &mut bun_versions,
                 )

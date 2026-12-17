@@ -526,6 +526,7 @@ pub async fn run_workspace(
     let mut cached_locked_runtimes: Option<
         std::collections::BTreeMap<lpm_runtime::detect::RuntimeKind, lpm_runtime::LockedRuntimePin>,
     > = None;
+    let mut cached_root_selectors: Option<Vec<lpm_runtime::detect::DetectedRuntimeVersion>> = None;
     for idx in levels
         .iter()
         .flatten()
@@ -551,11 +552,13 @@ pub async fn run_workspace(
             };
             let member_hint = super::ensure_member_runtimes_with_root(
                 member_dir,
+                &workspace.root,
                 member_selectors,
                 root_hint.as_ref(),
                 locked_runtimes,
                 Some(&root_dev_engine_constraints),
                 None,
+                &mut cached_root_selectors,
                 &mut node_versions,
                 &mut bun_versions,
             )
@@ -574,10 +577,11 @@ pub async fn run_workspace(
             if member_has_local_lock {
                 let member_locked = super::load_locked_runtimes_for_project(member_dir)?;
                 super::verify_runtime_hint_against_locked(
-                    member_dir,
+                    &workspace.root,
                     &[],
                     root_hint.as_ref(),
                     &member_locked,
+                    &mut cached_root_selectors,
                 )?;
             }
             validate_runtime_requirements_with_cache_and_root_constraints(
