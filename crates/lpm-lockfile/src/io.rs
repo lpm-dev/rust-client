@@ -92,27 +92,56 @@ impl Lockfile {
         project_dir: &Path,
     ) -> Result<crate::LockfileRuntimes, LockfileError> {
         let project_root = project_view_root(project_dir);
-        let path = if let Ok(Some(ws_root)) = lpm_workspace::find_workspace_root(project_root)
+        let local_lock = project_root.join(LOCKFILE_NAME);
+        let content = if let Ok(Some(ws_root)) = lpm_workspace::find_workspace_root(project_root)
             && ws_root.join(LOCKFILE_NAME).is_file()
         {
-            ws_root.join(LOCKFILE_NAME)
-        } else if project_root.join(LOCKFILE_NAME).is_file() {
-            project_root.join(LOCKFILE_NAME)
+            if lpm_workspace::is_same_directory(&ws_root, project_root) {
+                read_authoritative_toml(&ws_root.join(LOCKFILE_NAME))?
+            } else {
+                let ws_path = ws_root.join(LOCKFILE_NAME);
+                let ws_content = read_authoritative_toml(&ws_path)?;
+                let relative = project_root.strip_prefix(&ws_root).ok();
+                let importer = relative.and_then(importer_path);
+                let ws_declares_importer = importer.as_deref().is_some_and(|imp| {
+                    let exact_header = format!("[importers.\"{imp}\"]");
+                    let bare_header = format!("[importers.{imp}]");
+                    ws_content.contains(&exact_header)
+                        || ws_content.contains(&bare_header)
+                        || (ws_content.contains("importers")
+                            && Self::from_toml_shared(&ws_content)
+                                .is_ok_and(|lf| lf.importers.contains_key(imp)))
+                });
+                if ws_declares_importer {
+                    ws_content
+                } else if local_lock.is_file() {
+                    read_authoritative_toml(&local_lock)?
+                } else {
+                    return Err(LockfileError::NotFound(format!(
+                        "no {LOCKFILE_NAME} found for {}",
+                        project_root.display()
+                    )));
+                }
+            }
+        } else if local_lock.is_file() {
+            read_authoritative_toml(&local_lock)?
         } else {
             return Err(LockfileError::NotFound(format!(
                 "no {LOCKFILE_NAME} found for {}",
                 project_root.display()
             )));
         };
-        let content = read_authoritative_toml(&path)?;
         if !content.contains("runtimes") {
             return Ok(crate::LockfileRuntimes::new());
         }
         let mut section = String::new();
         let mut in_runtimes = false;
+        let mut seen_any_table = false;
+        let mut saw_non_canonical = false;
         for line in content.lines() {
             let trimmed = line.trim_start();
             if trimmed.starts_with('[') {
+                seen_any_table = true;
                 let header = trimmed.split('#').next().unwrap_or(trimmed).trim();
                 let inner = header
                     .strip_prefix('[')
@@ -120,11 +149,31 @@ impl Lockfile {
                     .map(str::trim);
                 in_runtimes =
                     inner.is_some_and(|key| key == "runtimes" || key.starts_with("runtimes."));
+                if !in_runtimes {
+                    let first_seg = inner
+                        .map(|key| key.trim_start_matches('[').trim())
+                        .and_then(|key| key.split(['.', ' ', '\t', ']']).next())
+                        .map(|seg| seg.trim_matches(['"', '\'']));
+                    if first_seg == Some("runtimes") {
+                        saw_non_canonical = true;
+                    }
+                }
+            } else if !seen_any_table && !trimmed.is_empty() && !trimmed.starts_with('#') {
+                let first_seg = trimmed
+                    .split(['=', '.', ' ', '\t'])
+                    .next()
+                    .map(|seg| seg.trim_matches(['"', '\'']));
+                if first_seg == Some("runtimes") {
+                    saw_non_canonical = true;
+                }
             }
             if in_runtimes {
                 section.push_str(line);
                 section.push('\n');
             }
+        }
+        if section.is_empty() && !saw_non_canonical {
+            return Ok(crate::LockfileRuntimes::new());
         }
         #[derive(serde::Deserialize)]
         struct RuntimesSection {
@@ -132,12 +181,14 @@ impl Lockfile {
             runtimes: crate::LockfileRuntimes,
         }
         if !section.is_empty()
+            && !saw_non_canonical
             && let Ok(parsed) = toml::from_str::<RuntimesSection>(&section)
         {
             return Ok(parsed.runtimes);
         }
-        // Handles non-canonical valid TOML spellings such as `["runtimes".node]`
-        // or dotted `runtimes.node.version = ...` without re-reading disk.
+        // Handles non-canonical or mixed valid TOML spellings such as
+        // `["runtimes".node.checksums]` or dotted `runtimes.node.version = ...`
+        // without re-reading disk.
         let shared = Self::from_toml_shared(&content)?;
         Ok(shared.runtimes.clone())
     }

@@ -286,6 +286,13 @@ fn read_cached_index(allow_stale: bool) -> Option<Vec<NodeRelease>> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Returns true when a cached Node.js release index is present on disk
+/// (even if stale), allowing channel specs such as `lts/*` to be evaluated
+/// offline.
+pub fn has_cached_index() -> bool {
+    read_cached_index(true).is_some()
+}
+
 pub(crate) fn find_matching_cached_channel(spec: &str, installed: &[String]) -> Option<String> {
     if spec.trim().eq_ignore_ascii_case("latest") {
         return find_matching_installed("*", installed);

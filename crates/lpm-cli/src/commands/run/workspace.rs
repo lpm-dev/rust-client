@@ -546,9 +546,15 @@ pub async fn run_workspace(
                     cached_locked_runtimes.insert(loaded)
                 }
             };
-            let member_hint =
-                super::ensure_detected_runtimes_with_locked(member_selectors, locked_runtimes)
-                    .await?;
+            let member_hint = super::ensure_detected_runtimes_with_locked(
+                member_dir,
+                member_selectors,
+                locked_runtimes,
+                None,
+                Some(&mut node_versions),
+                Some(&mut bun_versions),
+            )
+            .await?;
             member_runtime_hints[idx] = Arc::new(
                 member_hint.inherit_unselected_from(root_hint.as_ref(), &selected_runtimes),
             );

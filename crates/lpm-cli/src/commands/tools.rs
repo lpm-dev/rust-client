@@ -498,9 +498,16 @@ async fn prepare_runner_runtime(
                     cached_locked_runtimes.insert(loaded)
                 }
             };
-            super::run::ensure_detected_runtimes_with_locked(selected, locked_runtimes)
-                .await?
-                .inherit_unselected_from(root_hint, &runtimes)
+            super::run::ensure_detected_runtimes_with_locked(
+                project_dir,
+                selected,
+                locked_runtimes,
+                None,
+                Some(node_versions),
+                Some(bun_versions),
+            )
+            .await?
+            .inherit_unselected_from(root_hint, &runtimes)
         }
     };
     let requirements =
@@ -516,12 +523,22 @@ async fn prepare_runner_runtime(
     } else {
         &own_constraints
     };
-    if requirements.is_empty() && constraints.is_empty() {
+    let active_constraints: &[lpm_runtime::detect::DetectedRuntimeVersion] = if !constraints
+        .is_empty()
+        && !constraints
+            .last()
+            .is_some_and(|e| e.on_fail == Some(lpm_runtime::detect::RuntimeOnFail::Ignore))
+    {
+        constraints
+    } else {
+        &[]
+    };
+    if requirements.is_empty() && active_constraints.is_empty() {
         return Ok(hint);
     }
     let path = lpm_runner::bin_path::build_path_with_bins_bounded(project_dir, boundary, &hint)?;
     let needs_node = !requirements.is_empty()
-        || constraints
+        || active_constraints
             .iter()
             .any(|entry| entry.runtime == lpm_runtime::detect::RuntimeKind::Node);
     let node = needs_node.then(|| node_versions.resolve(project_dir, std::ffi::OsStr::new(&path)));
@@ -541,7 +558,7 @@ async fn prepare_runner_runtime(
         std::ffi::OsStr::new(&path),
         node.as_ref(),
         bun_versions,
-        constraints,
+        active_constraints,
         json_output,
     )?;
     Ok(hint)

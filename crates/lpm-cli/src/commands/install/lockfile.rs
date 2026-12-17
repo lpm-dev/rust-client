@@ -1175,6 +1175,9 @@ pub(super) fn record_locked_runtimes(
         let prior_matches_spec = prior.is_some_and(|r| {
             let single = [r.version.clone()];
             lpm_runtime::find_matching_installed(entry.runtime, &entry.spec, &single).is_some()
+                || (entry.runtime == lpm_runtime::detect::RuntimeKind::Node
+                    && lpm_runtime::node::is_channel_spec(&entry.spec)
+                    && !lpm_runtime::node::has_cached_index())
         });
 
         // Prefer the prior locked version if it still satisfies the spec so
@@ -1205,15 +1208,24 @@ pub(super) fn record_locked_runtimes(
         if let Some(meta) =
             lpm_runtime::download::read_installed_runtime_checksums(entry.runtime, &version)
         {
+            fn normalize_sha256_hex(raw: &str) -> &str {
+                let trimmed = raw.trim();
+                trimmed
+                    .strip_prefix("sha256-")
+                    .or_else(|| trimmed.strip_prefix("sha256:"))
+                    .unwrap_or(trimmed)
+            }
             let mut merge_checksum = |filename: String, sha: String| -> Result<(), LpmError> {
                 if !lpm_runtime::download::is_valid_runtime_checksum_entry(&filename, &sha) {
                     return Ok(());
                 }
                 if let Some(existing) = checksums.get(&filename) {
-                    if !existing.eq_ignore_ascii_case(&sha) {
+                    if !normalize_sha256_hex(existing)
+                        .eq_ignore_ascii_case(normalize_sha256_hex(&sha))
+                    {
                         return Err(LpmError::Runtime(format!(
-                            "installed {}@{version} checksum for {filename} ({sha}) conflicts with lpm.lock ({existing}); reinstall with `lpm use {}@{version} --force`",
-                            entry.runtime, entry.runtime
+                            "installed {}@{version} checksum for {filename} ({sha}) conflicts with lpm.lock ({existing}); reinstall with `lpm use --remove {}@{version}` then `lpm use {}@{version}`",
+                            entry.runtime, entry.runtime, entry.runtime
                         )));
                     }
                 } else {

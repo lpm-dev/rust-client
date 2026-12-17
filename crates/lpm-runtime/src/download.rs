@@ -213,10 +213,15 @@ pub(crate) fn verify_installed_sidecar_against_expected_sha256(
     };
     let sidecar = read_installed_runtime_checksums(runtime, version).ok_or_else(|| {
         LpmError::Runtime(format!(
-            "lpm.lock pins {runtime}@{version} with checksums, but the installed runtime is missing a valid .lpm-archive.json checksum record — reinstall with `lpm use {runtime}@{version} --force`"
+            "lpm.lock pins {runtime}@{version} with checksums, but the installed runtime is missing a valid .lpm-archive.json checksum record — reinstall with `lpm use --remove {runtime}@{version}` then `lpm use {runtime}@{version}`"
         ))
     })?;
     verify_locked_expected_sha256(Some(expected), &sidecar.sha256, &sidecar.filename)
+}
+
+pub(crate) fn is_locked_checksum_or_sidecar_error(error: &LpmError) -> bool {
+    let msg = error.to_string();
+    msg.contains("checksum mismatch") || msg.contains(".lpm-archive.json")
 }
 
 fn write_runtime_archive_metadata(

@@ -127,7 +127,7 @@ fn verify_installed_runtime_against_lock(
     }
     let sidecar = download::read_installed_runtime_checksums(runtime, version).ok_or_else(|| {
         format!(
-            "lpm.lock pins {runtime}@{version} with checksums, but the installed runtime is missing a valid .lpm-archive.json checksum record — reinstall with `lpm use {runtime}@{version} --force`"
+            "lpm.lock pins {runtime}@{version} with checksums, but the installed runtime is missing a valid .lpm-archive.json checksum record — reinstall with `lpm use --remove {runtime}@{version}` then `lpm use {runtime}@{version}`"
         )
     })?;
     let expected = download::expected_locked_sha256_for_archive(
@@ -637,7 +637,7 @@ async fn ensure_node_installed(
                 release.version_bare()
             );
             let reason = format!("failed to install Node.js {}: {e}", release.version_bare());
-            if expected_sha256.is_some() && e.to_string().contains("checksum mismatch") {
+            if expected_sha256.is_some() && download::is_locked_checksum_or_sidecar_error(&e) {
                 RuntimeStatus::Failed {
                     runtime,
                     spec: clean_spec,
@@ -749,7 +749,7 @@ async fn ensure_bun_installed(
         Err(e) => {
             tracing::warn!("failed to auto-install bun {}: {e}", release.version_bare());
             let reason = format!("failed to install Bun {}: {e}", release.version_bare());
-            if expected_sha256.is_some() && e.to_string().contains("checksum mismatch") {
+            if expected_sha256.is_some() && download::is_locked_checksum_or_sidecar_error(&e) {
                 RuntimeStatus::Failed {
                     runtime,
                     spec: clean_spec,

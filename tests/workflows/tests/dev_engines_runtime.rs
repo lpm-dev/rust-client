@@ -136,8 +136,8 @@ fn dev_engines_runtime_on_fail_download_fails_closed_when_auto_download_disabled
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("runtime-auto-download") || stderr.contains("auto-download failed"),
-        "expected fail-closed auto-download diagnostic, got: {stderr}"
+        stderr.contains("runtime-auto-download"),
+        "expected fail-closed auto-download diagnostic naming runtime-auto-download, got: {stderr}"
     );
     assert!(!String::from_utf8_lossy(&out.stdout).contains("should-not-run"));
 }
@@ -457,9 +457,82 @@ fn dev_engines_runtime_array_honors_ignore_and_last_on_fail_and_skips_download_w
         .expect("spawn lpm run check ignore");
     assert!(
         ignore_out.status.success(),
-        "array with an onFail=ignore alternative must pass: {}",
+        "array whose last entry is onFail=ignore must pass: {}",
         String::from_utf8_lossy(&ignore_out.stderr)
     );
+
+    // Array where `onFail: "ignore"` is NOT last must still apply the last
+    // failing entry's policy (`error`) — matching npm's `checkDevEngines`.
+    dir.write_file(
+        "package.json",
+        r#"{
+            "name": "dev-engines-npm-array-semantics",
+            "version": "1.0.0",
+            "scripts": { "check": "echo should-not-run-ignore-first" },
+            "devEngines": {
+                "runtime": [
+                    { "name": "node", "version": ">=99.0.0", "onFail": "ignore" },
+                    { "name": "bun", "version": ">=99.0.0", "onFail": "error" }
+                ]
+            }
+        }"#,
+    );
+    let ignore_first_out = lpm(&dir)
+        .args(["run", "check"])
+        .output()
+        .expect("spawn lpm run check ignore-first");
+    assert!(
+        !ignore_first_out.status.success(),
+        "array with onFail=ignore before a failing onFail=error entry must fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&ignore_first_out.stdout),
+        String::from_utf8_lossy(&ignore_first_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&ignore_first_out.stdout).contains("should-not-run-ignore-first")
+    );
+}
+
+#[test]
+fn dev_engines_runtime_workspace_run_skips_redundant_bun_download_when_node_satisfies_array() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-dev-engines-redundant-download",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "devEngines": {
+                "runtime": [
+                    { "name": "node", "version": ">=1.0.0", "onFail": "error" },
+                    { "name": "bun", "version": ">=99.0.0", "onFail": "download" }
+                ]
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+            "name": "pkg-a",
+            "version": "1.0.0",
+            "scripts": { "check": "echo ws-member-ok" },
+            "devEngines": {
+                "runtime": [
+                    { "name": "node", "version": ">=1.0.0", "onFail": "error" },
+                    { "name": "bun", "version": ">=99.0.0", "onFail": "download" }
+                ]
+            }
+        }"#,
+    );
+
+    let ws_run = lpm(&project)
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .args(["run", "check", "--all"])
+        .output()
+        .expect("spawn lpm run check --all");
+    assert!(
+        ws_run.status.success(),
+        "workspace run must skip redundant Bun download when Node satisfies devEngines.runtime array: stderr={}",
+        String::from_utf8_lossy(&ws_run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ws_run.stdout).contains("ws-member-ok"));
 }
 
 #[test]
@@ -500,7 +573,8 @@ fn dev_engines_runtime_locked_checksum_conflict_refuses_overwrite_and_missing_si
     );
     project.write_file("lpm.lock", &lock_text);
 
-    // 1. Missing .lpm-archive.json sidecar must fail closed on `lpm run`.
+    // 1. Missing .lpm-archive.json sidecar must fail closed on `lpm run` with
+    // a real remediation command (never a nonexistent `--force` flag).
     let missing_sidecar = lpm(&project)
         .env("LPM_HOME", lpm_home.path())
         .args(["run", "check"])
@@ -510,6 +584,32 @@ fn dev_engines_runtime_locked_checksum_conflict_refuses_overwrite_and_missing_si
         !missing_sidecar.status.success(),
         "missing .lpm-archive.json sidecar must fail closed when lockfile pins checksums"
     );
+    let missing_stderr = String::from_utf8_lossy(&missing_sidecar.stderr);
+    assert!(
+        missing_stderr.contains(".lpm-archive.json") && missing_stderr.contains("lpm use --remove"),
+        "expected missing-sidecar diagnostic with `lpm use --remove` hint, got: {missing_stderr}"
+    );
+    assert!(
+        !missing_stderr.contains("--force"),
+        "diagnostic must not suggest nonexistent `--force` flag: {missing_stderr}"
+    );
+
+    // 1b. Mixed TOML header styles (`[runtimes.node]` + `["runtimes".node.checksums]`)
+    // must still enforce the locked checksums rather than silently skipping them.
+    let mixed_lock_text = format!(
+        "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n\n[runtimes.node]\nversion = \"{version}\"\n\n[\"runtimes\".node.checksums]\n\"node-v{version}-darwin-arm64.tar.gz\" = \"{locked_sha}\"\n"
+    );
+    project.write_file("lpm.lock", &mixed_lock_text);
+    let mixed_missing = lpm(&project)
+        .env("LPM_HOME", lpm_home.path())
+        .args(["run", "check"])
+        .output()
+        .expect("spawn lpm run mixed toml headers");
+    assert!(
+        !mixed_missing.status.success(),
+        "mixed TOML header styles in lpm.lock must still enforce runtime checksums"
+    );
+    project.write_file("lpm.lock", &lock_text);
 
     // 2. Conflicting sidecar must NOT be silently overwritten by `lpm install`.
     let wrong_hex = "b".repeat(64);
@@ -535,10 +635,47 @@ fn dev_engines_runtime_locked_checksum_conflict_refuses_overwrite_and_missing_si
         !install_out.status.success(),
         "lpm install must refuse to silently overwrite committed runtime checksums with conflicting local sidecar"
     );
+    let install_stderr = String::from_utf8_lossy(&install_out.stderr);
+    assert!(
+        install_stderr.contains("conflicts with lpm.lock")
+            && install_stderr.contains("lpm use --remove")
+            && !install_stderr.contains("--force"),
+        "expected checksum conflict diagnostic with `lpm use --remove` and without `--force`, got: {install_stderr}"
+    );
     let lock_after = project.read_file("lpm.lock");
     assert!(
         lock_after.contains(&locked_sha),
         "lpm.lock committed checksum must remain unchanged after rejected install"
+    );
+
+    // 3. Equivalent bare hex in `lpm.lock` vs `sha256-` in sidecar must NOT
+    // trigger a false checksum conflict on `lpm install`.
+    let bare_hex = "a".repeat(64);
+    let matching_sidecar = serde_json::json!({
+        "filename": format!("node-v{version}-darwin-arm64.tar.gz"),
+        "sha256": bare_hex,
+        "platform_checksums": {
+            format!("node-v{version}-darwin-arm64.tar.gz"): format!("sha256-{bare_hex}")
+        }
+    });
+    std::fs::write(
+        version_dir.join(".lpm-archive.json"),
+        serde_json::to_string(&matching_sidecar).unwrap(),
+    )
+    .unwrap();
+    let bare_lock_text = format!(
+        "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n\n[runtimes.node]\nversion = \"{version}\"\n\n[runtimes.node.checksums]\n\"node-v{version}-darwin-arm64.tar.gz\" = \"{bare_hex}\"\n"
+    );
+    project.write_file("lpm.lock", &bare_lock_text);
+    let matching_install = lpm(&project)
+        .env("LPM_HOME", lpm_home.path())
+        .args(["install", "--no-skills", "--no-audit-after-install"])
+        .output()
+        .expect("spawn lpm install with matching bare hex");
+    assert!(
+        matching_install.status.success(),
+        "equivalent bare hex and sha256- prefixed checksum must not conflict: stderr={}",
+        String::from_utf8_lossy(&matching_install.stderr)
     );
 }
 
@@ -569,6 +706,75 @@ fn dev_engines_runtime_ignores_unrelated_broken_ancestor_lockfile() {
     assert!(
         out.status.success(),
         "unrelated broken ancestor lpm.lock must not break standalone lpm run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn dev_engines_runtime_empty_workspace_lockfile_does_not_override_member_local_runtime_pin() {
+    let lpm_home = tempfile::tempdir().unwrap();
+    let version = "22.14.0";
+    let version_dir = lpm_home.path().join("runtimes/node").join(version);
+    let bin_dir = if cfg!(windows) {
+        version_dir.clone()
+    } else {
+        version_dir.join("bin")
+    };
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let node_bin = if cfg!(windows) {
+        bin_dir.join("node.exe")
+    } else {
+        bin_dir.join("node")
+    };
+    std::fs::write(&node_bin, "#!/bin/sh\necho v22.14.0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let ws = TempProject::empty(
+        r#"{
+            "name": "ws-root",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    // Workspace root lockfile has no matching importer for packages/a.
+    ws.write_file(
+        "lpm.lock",
+        "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n",
+    );
+    ws.write_file(
+        "packages/a/package.json",
+        r#"{
+            "name": "pkg-a",
+            "version": "1.0.0",
+            "scripts": { "check": "echo should-not-run" }
+        }"#,
+    );
+    ws.write_file("packages/a/.nvmrc", "22\n");
+    let locked_sha = format!("sha256-{}", "a".repeat(64));
+    ws.write_file(
+        "packages/a/lpm.lock",
+        &format!(
+            "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n\n[runtimes.node]\nversion = \"{version}\"\n\n[runtimes.node.checksums]\n\"node-v{version}-darwin-arm64.tar.gz\" = \"{locked_sha}\"\n"
+        ),
+    );
+
+    let out = lpm(&ws)
+        .current_dir(ws.path().join("packages/a"))
+        .env("LPM_HOME", lpm_home.path())
+        .args(["run", "check"])
+        .output()
+        .expect("spawn lpm run in workspace member");
+    assert!(
+        !out.status.success(),
+        "empty workspace lockfile without member importer must not shadow member local lpm.lock runtime checksums"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(".lpm-archive.json"),
+        "expected missing sidecar failure from member local lockfile, got: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
