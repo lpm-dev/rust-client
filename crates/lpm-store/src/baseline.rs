@@ -1024,7 +1024,27 @@ pub fn find_v2_baseline_for_package_dir(
 /// into in place. Dropping it releases them.
 #[must_use = "the link entries are only protected while this is held"]
 pub struct V2LinkWrites {
+    entries: Vec<(PathBuf, String)>,
     _locks: Vec<lpm_common::SingleFileExclusiveLockHandle>,
+}
+
+impl V2LinkWrites {
+    /// Atomically mark every locked virtual-store link entry as having its
+    /// graph-keyed patch applied so subsequent installs reuse the patched
+    /// directory instead of overwriting it with pristine object bytes.
+    pub fn mark_patch_applied(&self) -> Result<(), lpm_common::LpmError> {
+        for (link_dir, graph_key_digest_hex) in &self.entries {
+            let marker = link_dir.join(crate::v2::store::LINK_PATCH_APPLIED_MARKER);
+            lpm_common::atomic_write::write_file_atomic(&marker, graph_key_digest_hex.as_bytes())
+                .map_err(|error| {
+                lpm_common::LpmError::Store(format!(
+                    "failed to record applied patch marker at {}: {error}",
+                    marker.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1074,8 +1094,28 @@ pub fn begin_v2_link_writes<'a>(
             )));
         }
         crate::v2::integrity::forget_link_tree_snapshot(&entry.link_dir)?;
+        let patch_marker = entry
+            .link_dir
+            .join(crate::v2::store::LINK_PATCH_APPLIED_MARKER);
+        match std::fs::remove_file(&patch_marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(lpm_common::LpmError::Store(format!(
+                    "failed to clear patch marker {}: {error}",
+                    patch_marker.display()
+                )));
+            }
+        }
     }
-    Ok(V2LinkWrites { _locks: locks })
+    let marked_entries = entries
+        .into_iter()
+        .map(|entry| (entry.link_dir, entry.meta.graph_key_digest_hex))
+        .collect();
+    Ok(V2LinkWrites {
+        entries: marked_entries,
+        _locks: locks,
+    })
 }
 
 /// Drop the shallow guard of the virtual-store link entry holding

@@ -682,7 +682,10 @@ pub(super) fn apply_patches_for_install(
             version,
         )?;
         applied.selector = key.to_string();
-        drop(link_writes);
+        if let Some(writes) = link_writes {
+            writes.mark_patch_applied()?;
+            drop(writes);
+        }
         tracing::debug!(
             "patch applied: {key} ({name}@{version}) to {} locations",
             applied.locations_patched.len()

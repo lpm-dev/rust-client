@@ -3237,6 +3237,16 @@ async fn run_with_options_under_store_lock(
         json_output,
     )?;
 
+    let omitted_patch_targets = if let Some(all_packages) = packages_for_lockfile.as_deref()
+        && all_packages.len() != packages.len()
+    {
+        let mut targets = registered_patch_targets(&current_patches, all_packages.iter())?;
+        retain_omitted_patch_targets(&mut targets, packages.iter());
+        targets
+    } else {
+        HashMap::new()
+    };
+
     let link_phase = run_online_link_phase(OnlineLinkPhaseInput {
         start,
         project_dir,
@@ -3258,6 +3268,7 @@ async fn run_with_options_under_store_lock(
         force,
         compatibility_bin_names,
         store_version,
+        authoritative_peer_context: !used_lockfile || lockfile_peer_context_authoritative,
         current_patches: &current_patches,
         current_lockfile_patches: &current_lockfile_patches,
         require_locked_applied_patches: frozen_lockfile_active || offline,
@@ -3306,15 +3317,6 @@ async fn run_with_options_under_store_lock(
     //
     // Apply is unconditional even on the lockfile fast path: see the
     // module-level comment in `patch_engine.rs` for why.
-    let omitted_patch_targets = if let Some(all_packages) = packages_for_lockfile.as_deref()
-        && all_packages.len() != packages.len()
-    {
-        let mut targets = registered_patch_targets(&current_patches, all_packages.iter())?;
-        retain_omitted_patch_targets(&mut targets, packages.iter());
-        targets
-    } else {
-        HashMap::new()
-    };
     let ApplyPatchesOutcome {
         applied: applied_patches,
         unused: unused_patches,

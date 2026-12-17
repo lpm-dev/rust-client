@@ -553,6 +553,7 @@ pub(super) struct OnlineLinkPhaseInput<'a> {
     pub(super) force: bool,
     pub(super) compatibility_bin_names: &'a [String],
     pub(super) store_version: lpm_store::StoreVersion,
+    pub(super) authoritative_peer_context: bool,
     pub(super) current_patches: &'a HashMap<String, PatchedDependencyEntry>,
     pub(super) current_lockfile_patches: &'a lpm_lockfile::LockfilePatches,
     pub(super) require_locked_applied_patches: bool,
@@ -642,6 +643,7 @@ pub(super) async fn run_online_link_phase(
         force,
         compatibility_bin_names,
         store_version,
+        authoritative_peer_context,
         current_patches,
         current_lockfile_patches,
         require_locked_applied_patches,
@@ -735,14 +737,25 @@ pub(super) async fn run_online_link_phase(
                 store_v2,
                 &v2_targets,
             )?;
-            lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
-                project_dir,
-                v2_targets,
-                store_v2,
-                linker_mode,
-                package_name,
-                compatibility_bin_names,
-            )?
+            if authoritative_peer_context {
+                lpm_linker::v2::link_packages_v2_with_authoritative_peer_context_and_compatibility_bin_names(
+                    project_dir,
+                    v2_targets,
+                    store_v2,
+                    linker_mode,
+                    package_name,
+                    compatibility_bin_names,
+                )?
+            } else {
+                lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
+                    project_dir,
+                    v2_targets,
+                    store_v2,
+                    linker_mode,
+                    package_name,
+                    compatibility_bin_names,
+                )?
+            }
         }
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();

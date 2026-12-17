@@ -1224,7 +1224,7 @@ fn link_experimental_targets(
             store_v2,
             &v2_targets,
         )?;
-        return lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
+        return lpm_linker::v2::link_packages_v2_with_authoritative_peer_context_and_compatibility_bin_names(
             project_dir,
             v2_targets,
             store_v2,

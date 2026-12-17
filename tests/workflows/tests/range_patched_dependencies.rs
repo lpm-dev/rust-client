@@ -1491,7 +1491,7 @@ async fn patch_commit_and_patch_remove_keep_allow_unused_patches_snapshot_valid_
 }
 
 #[tokio::test]
-async fn unchanged_patched_project_uses_warm_fast_path_and_empty_install_clears_patch_state() {
+async fn warm_install_heals_reverted_patch_output_and_empty_install_clears_patch_state() {
     let mock = MockRegistry::start().await;
     publish_custom_versions(
         &mock,
@@ -1506,7 +1506,7 @@ async fn unchanged_patched_project_uses_warm_fast_path_and_empty_install_clears_
 
     let project = TempProject::empty(
         r#"{
-            "name": "warm-fast-path-and-empty-cleanup",
+            "name": "warm-heal-and-empty-cleanup",
             "version": "1.0.0",
             "dependencies": { "demo-lib": "1.2.0" },
             "lpm": {
@@ -1523,12 +1523,16 @@ async fn unchanged_patched_project_uses_warm_fast_path_and_empty_install_clears_
     assert!(run_install(&project, &mock, &[]).status.success());
     assert!(project.path().join(".lpm/patch-state.json").is_file());
 
+    // Revert the installed patched file back to original bytes and verify a warm install heals it.
+    let installed_lib =
+        std::fs::canonicalize(project.path().join("node_modules/demo-lib/lib.js")).unwrap();
+    std::fs::write(&installed_lib, "module.exports = 'original';\n").unwrap();
     let warm = run_install(&project, &mock, &["--json"]);
     assert!(warm.status.success());
-    let warm_json: serde_json::Value = serde_json::from_slice(&warm.stdout).unwrap();
     assert_eq!(
-        warm_json["up_to_date"], true,
-        "unchanged patched project must keep the warm up_to_date fast path: {warm_json}"
+        std::fs::read_to_string(project.path().join("node_modules/demo-lib/lib.js")).unwrap(),
+        "module.exports = 'patched';\n",
+        "warm install must re-apply and heal externally reverted patch output"
     );
 
     // Remove the sole patch registration via patch-remove and remove the sole dependency, then install.
@@ -1544,7 +1548,7 @@ async fn unchanged_patched_project_uses_warm_fast_path_and_empty_install_clears_
     project.write_file(
         "package.json",
         r#"{
-            "name": "warm-fast-path-and-empty-cleanup",
+            "name": "warm-heal-and-empty-cleanup",
             "version": "1.0.0"
         }"#,
     );
@@ -1557,5 +1561,203 @@ async fn unchanged_patched_project_uses_warm_fast_path_and_empty_install_clears_
     assert!(
         !project.path().join(".lpm/patch-state.json").exists(),
         "empty install after removing last patch must delete stale patch-state.json"
+    );
+}
+
+#[tokio::test]
+async fn omit_dev_overlap_and_readonly_node_modules_preserve_other_projects_shared_v2_patch() {
+    let mock = MockRegistry::start().await;
+    publish_custom_versions(
+        &mock,
+        "demo-lib",
+        &[(
+            "1.2.0",
+            serde_json::json!({}),
+            &[("lib.js", b"module.exports = 'demo-original';\n")],
+        )],
+    )
+    .await;
+    publish_custom_versions(
+        &mock,
+        "dev-only",
+        &[(
+            "1.2.0",
+            serde_json::json!({}),
+            &[("lib.js", b"module.exports = 'dev-original';\n")],
+        )],
+    )
+    .await;
+
+    let shared_lpm_home = tempfile::tempdir().unwrap();
+    let project_a = TempProject::empty(
+        r#"{
+            "name": "shared-a",
+            "version": "1.0.0",
+            "dependencies": { "demo-lib": "1.2.0" },
+            "lpm": {
+                "patchedDependencies": {
+                    "demo-lib@^1.0.0": { "path": "patches/demo.patch" }
+                }
+            }
+        }"#,
+    );
+    project_a.write_file(
+        "patches/demo.patch",
+        "--- a/lib.js\n+++ b/lib.js\n@@ -1 +1 @@\n-module.exports = 'demo-original';\n+module.exports = 'demo-patched';\n",
+    );
+    let out_a = lpm_with_registry(&project_a, &mock.url())
+        .env("LPM_HOME", shared_lpm_home.path())
+        .args(["install"])
+        .output()
+        .expect("install project A");
+    assert!(out_a.status.success());
+
+    // Case 1: Project B runs mutable `--omit=dev` with overlapping range patches on omitted dev-only.
+    let project_b = TempProject::empty(
+        r#"{
+            "name": "shared-b-omit",
+            "version": "1.0.0",
+            "dependencies": { "demo-lib": "1.2.0" },
+            "devDependencies": { "dev-only": "1.2.0" },
+            "lpm": {
+                "patchedDependencies": {
+                    "demo-lib@^1.0.0": { "path": "patches/demo.patch" },
+                    "dev-only@^1.0.0": { "path": "patches/dev.patch" },
+                    "dev-only@>=1.1.0": { "path": "patches/dev.patch" }
+                }
+            }
+        }"#,
+    );
+    project_b.write_file(
+        "patches/demo.patch",
+        &project_a.read_file("patches/demo.patch"),
+    );
+    project_b.write_file(
+        "patches/dev.patch",
+        "--- a/lib.js\n+++ b/lib.js\n@@ -1 +1 @@\n-module.exports = 'dev-original';\n+module.exports = 'dev-patched';\n",
+    );
+    let out_b = lpm_with_registry(&project_b, &mock.url())
+        .env("LPM_HOME", shared_lpm_home.path())
+        .args(["install", "--omit=dev"])
+        .output()
+        .expect("install project B omit dev overlap");
+    assert!(
+        !out_b.status.success(),
+        "overlapping omitted dev range patch must fail"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project_a.path().join("node_modules/demo-lib/lib.js")).unwrap(),
+        "module.exports = 'demo-patched';\n",
+        "project A's shared patched demo-lib must remain patched after project B --omit=dev failure"
+    );
+
+    // Case 2: Project C fails creating root symlinks in a read-only node_modules.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let project_c = TempProject::empty(&project_a.read_file("package.json"));
+        project_c.write_file(
+            "patches/demo.patch",
+            &project_a.read_file("patches/demo.patch"),
+        );
+        std::fs::copy(
+            project_a.path().join("lpm.lock"),
+            project_c.path().join("lpm.lock"),
+        )
+        .unwrap();
+        let ro_nm = project_c.path().join("node_modules");
+        std::fs::create_dir_all(&ro_nm).unwrap();
+        std::fs::set_permissions(&ro_nm, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let out_c = lpm_with_registry(&project_c, &mock.url())
+            .env("LPM_HOME", shared_lpm_home.path())
+            .args(["install", "--frozen-lockfile"])
+            .output()
+            .expect("install project C read-only node_modules");
+        let _ = std::fs::set_permissions(&ro_nm, std::fs::Permissions::from_mode(0o755));
+        assert!(
+            !out_c.status.success(),
+            "frozen install into read-only node_modules must fail"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project_a.path().join("node_modules/demo-lib/lib.js")).unwrap(),
+            "module.exports = 'demo-patched';\n",
+            "project A's shared patched demo-lib must remain patched after project C read-only node_modules failure"
+        );
+    }
+}
+
+#[tokio::test]
+async fn patched_project_with_out_of_range_optional_peer_and_two_peer_versions_keeps_authoritative_peers()
+ {
+    let mock = MockRegistry::start().await;
+    publish_custom_versions(
+        &mock,
+        "peer-pkg",
+        &[
+            ("1.0.0", serde_json::json!({}), &[("index.js", b"1\n")]),
+            ("2.0.0", serde_json::json!({}), &[("index.js", b"2\n")]),
+        ],
+    )
+    .await;
+    publish_custom_versions(
+        &mock,
+        "holder-two",
+        &[(
+            "1.0.0",
+            serde_json::json!({ "dependencies": { "peer-pkg": "2.0.0" } }),
+            &[("index.js", b"module.exports = 2;\n")],
+        )],
+    )
+    .await;
+    publish_custom_versions(
+        &mock,
+        "optional-peer-consumer",
+        &[(
+            "1.0.0",
+            serde_json::json!({
+                "peerDependencies": { "peer-pkg": "^3.0.0" },
+                "peerDependenciesMeta": { "peer-pkg": { "optional": true } }
+            }),
+            &[("lib.js", b"module.exports = 'original';\n")],
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "patched-authoritative-peers",
+            "version": "1.0.0",
+            "dependencies": {
+                "peer-pkg": "1.0.0",
+                "holder-two": "1.0.0",
+                "optional-peer-consumer": "1.0.0"
+            },
+            "lpm": {
+                "patchedDependencies": {
+                    "optional-peer-consumer@^1.0.0": { "path": "patches/consumer.patch" }
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "patches/consumer.patch",
+        "--- a/lib.js\n+++ b/lib.js\n@@ -1 +1 @@\n-module.exports = 'original';\n+module.exports = 'patched';\n",
+    );
+
+    let out = run_install(&project, &mock, &[]);
+    assert!(
+        out.status.success(),
+        "patched install with unmatched optional peer and two installed versions must succeed using authoritative peer context: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            project
+                .path()
+                .join("node_modules/optional-peer-consumer/lib.js")
+        )
+        .unwrap(),
+        "module.exports = 'patched';\n"
     );
 }

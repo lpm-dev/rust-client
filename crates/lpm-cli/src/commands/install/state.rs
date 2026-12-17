@@ -630,15 +630,13 @@ pub(super) async fn run_install_freshness_phase(
                 crate::install_state::parse_libc_answers_line(&state) == Some(expected.as_str())
             })
         });
-    let declared_patches_current = input
+    let has_patched_dependencies = input
         .package
         .lpm
         .as_ref()
-        .map(|lpm| &lpm.patched_dependencies)
-        .filter(|patches| !patches.is_empty())
-        .is_none_or(|patches| declared_patches_match_lockfile_on_disk(input.project_dir, patches));
+        .is_some_and(|lpm| !lpm.patched_dependencies.is_empty());
     let fast_path_base_eligible = install_state.up_to_date
-        && declared_patches_current
+        && !has_patched_dependencies
         && compatibility_bins_ready
         && libc_answers_current;
     let route_table = fast_path_base_eligible
@@ -1361,40 +1359,6 @@ pub(super) fn materialize_empty_install_artifacts(
 
     std::fs::create_dir_all(project_dir.join("node_modules")).map_err(LpmError::Io)?;
     Ok(())
-}
-
-/// Stream-hash each unique declared patch file on disk and verify it still
-/// matches its recorded `lpm.lock` SHA-256 so unchanged patched projects can
-/// stay on the warm up-to-date fast path while tampered or missing patch files
-/// immediately fall through to a full install.
-fn declared_patches_match_lockfile_on_disk(
-    project_dir: &Path,
-    patches: &HashMap<String, PatchedDependencyEntry>,
-) -> bool {
-    let Ok(lockfile) = workspace_lockfile::read_project_metadata_shared(project_dir) else {
-        return false;
-    };
-    let mut verified_by_path: HashMap<&str, String> = HashMap::new();
-    for (key, entry) in patches {
-        let Some(record) = lockfile.patches.get(key) else {
-            return false;
-        };
-        let actual_sha256 = match verified_by_path.get(entry.path.as_str()) {
-            Some(sha256) => sha256.as_str(),
-            None => {
-                let Ok(computed) = crate::patch_fs::patch_artifact_sha256(project_dir, &entry.path)
-                else {
-                    return false;
-                };
-                verified_by_path.insert(entry.path.as_str(), computed);
-                verified_by_path[entry.path.as_str()].as_str()
-            }
-        };
-        if actual_sha256 != record.sha256 {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(test)]
