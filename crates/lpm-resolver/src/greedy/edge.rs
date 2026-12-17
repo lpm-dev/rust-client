@@ -28,8 +28,13 @@ pub(super) fn match_promoted_override<'a>(
             .map(|entry| (entry, None));
     }
     let mut all_removed = true;
-    let mut first_removed = None;
-    let mut first_non_removed = None;
+    let mut best_removed: Option<((bool, u8, u8), &'a crate::overrides::OverrideEntry, &'a str)> =
+        None;
+    let mut best_non_removed: Option<(
+        (bool, u8, u8),
+        &'a crate::overrides::OverrideEntry,
+        &'a str,
+    )> = None;
     for (parent_name, parent_version) in parents {
         match overrides.find_match_with_parent_version(
             canonical_name,
@@ -38,14 +43,16 @@ pub(super) fn match_promoted_override<'a>(
             parent_version.as_ref(),
         ) {
             Some(entry) if entry.target.is_remove() => {
-                if first_removed.is_none() {
-                    first_removed = Some((entry, Some(parent_name.as_str())));
+                let key = entry.precedence_key();
+                if best_removed.is_none_or(|(best_key, _, _)| key > best_key) {
+                    best_removed = Some((key, entry, parent_name.as_str()));
                 }
             }
             Some(entry) => {
                 all_removed = false;
-                if first_non_removed.is_none() {
-                    first_non_removed = Some((entry, Some(parent_name.as_str())));
+                let key = entry.precedence_key();
+                if best_non_removed.is_none_or(|(best_key, _, _)| key > best_key) {
+                    best_non_removed = Some((key, entry, parent_name.as_str()));
                 }
             }
             None => {
@@ -54,9 +61,9 @@ pub(super) fn match_promoted_override<'a>(
         }
     }
     if all_removed {
-        first_removed
+        best_removed.map(|(_, entry, parent)| (entry, Some(parent)))
     } else {
-        first_non_removed
+        best_non_removed.map(|(_, entry, parent)| (entry, Some(parent)))
     }
 }
 
@@ -221,7 +228,10 @@ pub(super) fn process_edge_with_preferred(
     };
     if let Some((entry, hit_parent)) = matched {
         if entry.target.is_remove() {
-            if edge.parent == 0 && promoted_parents.is_none() {
+            if edge.parent == 0
+                && promoted_parents.is_none()
+                && !state.undeclared_root_names.contains(&edge.local_name)
+            {
                 return Err(ResolveError::Resolution(Box::new(
                     state.edge_resolution_context(
                         edge,

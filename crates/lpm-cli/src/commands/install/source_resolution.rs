@@ -4819,6 +4819,14 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
     packages: &mut [InstallPackage],
     source_deps: &HashMap<String, Vec<SourceDep>>,
 ) -> Result<(), LpmError> {
+    apply_post_resolve_directory_link_fixup_with_overrides(packages, source_deps, None)
+}
+
+pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
+    packages: &mut [InstallPackage],
+    source_deps: &HashMap<String, Vec<SourceDep>>,
+    overrides: Option<&lpm_resolver::OverrideSet>,
+) -> Result<(), LpmError> {
     ensure_install_package_instance_ids(packages);
 
     // Build indexes over the merged list. Registry/tarball entries
@@ -4992,17 +5000,65 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
                                         lpm_resolver::NpmVersion::parse(version),
                                     ) && !range.satisfies(&resolved_version)
                                     {
-                                        if spec.optional {
-                                            continue;
+                                        let parent_ver =
+                                            lpm_resolver::NpmVersion::parse(&p.version).ok();
+                                        let allowed_by_override = overrides.is_some_and(|set| {
+                                            set.entries().any(|entry| {
+                                                let selector_matches = match &entry.selector {
+                                                    lpm_resolver::OverrideSelector::Name { name }
+                                                    | lpm_resolver::OverrideSelector::NameRange {
+                                                        name,
+                                                        ..
+                                                    } => name == lookup_name,
+                                                    lpm_resolver::OverrideSelector::Path {
+                                                        parent,
+                                                        parent_range,
+                                                        name,
+                                                        ..
+                                                    } => {
+                                                        name == lookup_name
+                                                            && *parent == p.name
+                                                            && parent_range.as_ref().is_none_or(
+                                                                |pr| {
+                                                                    parent_ver
+                                                                        .as_ref()
+                                                                        .is_some_and(|pv| {
+                                                                            pr.satisfies(pv)
+                                                                        })
+                                                                },
+                                                            )
+                                                    }
+                                                };
+                                                selector_matches
+                                                    && match &entry.target {
+                                                        lpm_resolver::OverrideTarget::PinnedVersion {
+                                                            version: pin,
+                                                            ..
+                                                        } => *pin == resolved_version,
+                                                        lpm_resolver::OverrideTarget::Range {
+                                                            range: target_range,
+                                                            ..
+                                                        } => target_range
+                                                            .satisfies(&resolved_version),
+                                                        lpm_resolver::OverrideTarget::Remove => {
+                                                            false
+                                                        }
+                                                    }
+                                            })
+                                        });
+                                        if !allowed_by_override {
+                                            if spec.optional {
+                                                continue;
+                                            }
+                                            return Err(LpmError::DependencySource(format!(
+                                                "archive {}@{} requires {}@{}, but resolved {}",
+                                                p.name,
+                                                p.version,
+                                                spec.local_name,
+                                                requested_range,
+                                                version
+                                            )));
                                         }
-                                        return Err(LpmError::DependencySource(format!(
-                                            "archive {}@{} requires {}@{}, but resolved {}",
-                                            p.name,
-                                            p.version,
-                                            spec.local_name,
-                                            requested_range,
-                                            version
-                                        )));
                                     }
                                 }
                                 deps_out.push((spec.local_name.clone(), version.clone()));

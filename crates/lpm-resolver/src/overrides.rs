@@ -326,6 +326,22 @@ impl OverrideEntry {
             format!("{source}.{}", self.raw_key)
         }
     }
+
+    pub(crate) fn precedence_key(&self) -> (bool, u8, u8) {
+        match &self.selector {
+            OverrideSelector::Path {
+                parent_range,
+                range,
+                ..
+            } => (
+                true,
+                self.source.priority(),
+                u8::from(parent_range.is_some()) * 2 + u8::from(range.is_some()),
+            ),
+            OverrideSelector::NameRange { .. } => (false, self.source.priority(), 1),
+            OverrideSelector::Name { .. } => (false, self.source.priority(), 0),
+        }
+    }
 }
 
 fn needs_bracket_quoting(key: &str) -> bool {
@@ -780,8 +796,9 @@ impl OverrideSet {
     }
 
     /// True if any declared `"-"` override rule could apply to `(canonical_name,
-    /// parent_canonical, parent_version)`, ignoring leaf version filters (which
-    /// cannot be re-evaluated offline once the peer has been removed).
+    /// parent_canonical, parent_version)` without being unconditionally shadowed
+    /// by a higher-precedence non-removal rule, ignoring leaf version filters
+    /// (which cannot be re-evaluated offline once the peer has been removed).
     pub fn has_any_removal_matching(
         &self,
         canonical_name: &str,
@@ -791,25 +808,69 @@ impl OverrideSet {
         if !self.has_removals || !self.may_match_package(canonical_name) {
             return false;
         }
-        self.entries.iter().any(|entry| {
-            entry.target.is_remove()
-                && match &entry.selector {
-                    OverrideSelector::Name { name } | OverrideSelector::NameRange { name, .. } => {
-                        name == canonical_name
-                    }
-                    OverrideSelector::Path {
-                        parent,
-                        parent_range,
-                        name,
-                        ..
-                    } => {
-                        name == canonical_name
-                            && parent_canonical.is_some_and(|p| p == parent)
-                            && parent_range
-                                .as_ref()
-                                .is_none_or(|pr| parent_version.is_some_and(|pv| pr.satisfies(pv)))
+        let mut best_unranged_non_removal_path: Option<(u8, u8)> = None;
+        let mut best_removal_path: Option<(u8, u8)> = None;
+        let mut best_unranged_non_removal_name: Option<u8> = None;
+        let mut best_removal_name: Option<(u8, u8)> = None;
+
+        for entry in &self.entries {
+            match &entry.selector {
+                OverrideSelector::Path {
+                    parent,
+                    parent_range,
+                    name,
+                    range,
+                } if name == canonical_name
+                    && parent_canonical.is_some_and(|p| p == parent)
+                    && parent_range
+                        .as_ref()
+                        .is_none_or(|pr| parent_version.is_some_and(|pv| pr.satisfies(pv))) =>
+                {
+                    let key = (
+                        entry.source.priority(),
+                        u8::from(parent_range.is_some()) * 2 + u8::from(range.is_some()),
+                    );
+                    if entry.target.is_remove() {
+                        if best_removal_path.is_none_or(|best| key > best) {
+                            best_removal_path = Some(key);
+                        }
+                    } else if range.is_none()
+                        && best_unranged_non_removal_path.is_none_or(|best| key > best)
+                    {
+                        best_unranged_non_removal_path = Some(key);
                     }
                 }
+                OverrideSelector::NameRange { name, .. } if name == canonical_name => {
+                    if entry.target.is_remove() {
+                        let key = (entry.source.priority(), 1);
+                        if best_removal_name.is_none_or(|best| key > best) {
+                            best_removal_name = Some(key);
+                        }
+                    }
+                }
+                OverrideSelector::Name { name } if name == canonical_name => {
+                    let prio = entry.source.priority();
+                    if entry.target.is_remove() {
+                        let key = (prio, 0);
+                        if best_removal_name.is_none_or(|best| key > best) {
+                            best_removal_name = Some(key);
+                        }
+                    } else if best_unranged_non_removal_name.is_none_or(|best| prio > best) {
+                        best_unranged_non_removal_name = Some(prio);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(keep_key) = best_unranged_non_removal_path {
+            return best_removal_path.is_some_and(|rem_key| rem_key > keep_key);
+        }
+        if best_removal_path.is_some() {
+            return true;
+        }
+        best_removal_name.is_some_and(|rem_key| {
+            best_unranged_non_removal_name.is_none_or(|keep_prio| rem_key > (keep_prio, 0))
         })
     }
 
@@ -913,46 +974,51 @@ pub enum OverrideError {
 /// Normalize loose npm range tokens (`V1.0.0`, `02.0.0`) so `StrictVersionReq`
 /// can evaluate contradictory conjunctions without falling back to `node_semver`'s `*`.
 fn normalize_loose_range_for_strict(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for (idx, token) in input.split_whitespace().enumerate() {
-        if idx > 0 {
-            out.push(' ');
+    let mut out = String::with_capacity(input.len() + 4);
+    for (branch_idx, branch) in input.split("||").enumerate() {
+        if branch_idx > 0 {
+            out.push_str(" || ");
         }
-        if matches!(token, "||" | "-") {
-            out.push_str(token);
-            continue;
-        }
-        let prefix_len = token
-            .bytes()
-            .take_while(|b| matches!(b, b'>' | b'<' | b'=' | b'~' | b'^'))
-            .count();
-        let (op, rest) = token.split_at(prefix_len);
-        out.push_str(op);
-        let rest = rest.strip_prefix(['v', 'V']).unwrap_or(rest);
-        let (without_build, build) = rest
-            .split_once('+')
-            .map_or((rest, None), |(a, b)| (a, Some(b)));
-        let (core, pre) = without_build
-            .split_once('-')
-            .map_or((without_build, None), |(a, b)| (a, Some(b)));
-        for (p_idx, part) in core.split('.').enumerate() {
-            if p_idx > 0 {
-                out.push('.');
+        for (idx, token) in branch.split_whitespace().enumerate() {
+            if idx > 0 {
+                out.push(' ');
             }
-            if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
-                let trimmed = part.trim_start_matches('0');
-                out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
-            } else {
-                out.push_str(part);
+            if token == "-" {
+                out.push('-');
+                continue;
             }
-        }
-        if let Some(pre) = pre {
-            out.push('-');
-            out.push_str(pre);
-        }
-        if let Some(build) = build {
-            out.push('+');
-            out.push_str(build);
+            let prefix_len = token
+                .bytes()
+                .take_while(|b| matches!(b, b'>' | b'<' | b'=' | b'~' | b'^'))
+                .count();
+            let (op, rest) = token.split_at(prefix_len);
+            out.push_str(op);
+            let rest = rest.strip_prefix(['v', 'V']).unwrap_or(rest);
+            let (without_build, build) = rest
+                .split_once('+')
+                .map_or((rest, None), |(a, b)| (a, Some(b)));
+            let (core, pre) = without_build
+                .split_once('-')
+                .map_or((without_build, None), |(a, b)| (a, Some(b)));
+            for (p_idx, part) in core.split('.').enumerate() {
+                if p_idx > 0 {
+                    out.push('.');
+                }
+                if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+                    let trimmed = part.trim_start_matches('0');
+                    out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
+                } else {
+                    out.push_str(part);
+                }
+            }
+            if let Some(pre) = pre {
+                out.push('-');
+                out.push_str(pre);
+            }
+            if let Some(build) = build {
+                out.push('+');
+                out.push_str(build);
+            }
         }
     }
     out
@@ -2010,6 +2076,53 @@ mod tests {
                     Some(&v("1.2.0")),
                 )
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn has_any_removal_matching_respects_higher_precedence_keep_rule() {
+        let path_keep = OverrideSet::parse(
+            &map(&[("host>peer", "^2.0.0")]),
+            &map(&[("peer@1", "-")]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(!path_keep.has_any_removal_matching("peer", Some("host"), Some(&v("1.0.0"))));
+        assert!(path_keep.has_any_removal_matching("peer", Some("other"), Some(&v("1.0.0"))));
+
+        let name_keep = OverrideSet::parse(
+            &map(&[("react", "18.3.1")]),
+            &map(&[("react", "-")]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(!name_keep.has_any_removal_matching("react", Some("host"), Some(&v("1.0.0"))));
+
+        let ranged_removal_wins = OverrideSet::parse(
+            &map(&[("react@1", "-"), ("react", "18.3.1")]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(ranged_removal_wins.has_any_removal_matching(
+            "react",
+            Some("host"),
+            Some(&v("1.0.0")),
+        ));
+    }
+
+    #[test]
+    fn normalize_loose_range_handles_unspaced_or_branches() {
+        let set = OverrideSet::parse(
+            &map(&[("foo@>=02.0.0 <02.0.0||>=V1.0.0 <V1.0.0", "3.0.0")]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(
+            set.find_match_with_parent_version("foo", Some(&v("1.5.0")), None, None)
+                .is_none(),
+            "contradictory unspaced || branches must not match any version"
         );
     }
 }

@@ -1,6 +1,8 @@
 mod support;
 
-use support::mock_registry::{MockRegistry, compute_integrity, make_tarball};
+use support::mock_registry::{
+    MockRegistry, compute_integrity, make_tarball, make_tarball_from_pkg_json,
+};
 use support::{TempProject, lpm, lpm_with_registry};
 
 const INSTALL_ARGS: &[&str] = &["install", "--no-skills", "--no-audit-after-install"];
@@ -1288,5 +1290,449 @@ async fn upgrade_dry_run_supports_pnpm_workspace_yaml_catalog_overrides() {
         upgrade_out.status.success(),
         "upgrade --dry-run must read pnpm-workspace.yaml catalogs:\n{}",
         String::from_utf8_lossy(&upgrade_out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn two_file_parents_with_distinct_path_overrides_install_both_versions_deterministically() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "two-file-parents-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-a": "file:./local-a",
+                "local-b": "file:./local-b"
+            },
+            "lpm": {
+                "overrides": {
+                    "local-a@1>child": "1.0.0",
+                    "local-b@1>child": "2.0.0"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-a/package.json",
+        r#"{
+            "name": "local-a",
+            "version": "1.0.0",
+            "dependencies": { "child": "*" }
+        }"#,
+    );
+    project.write_file(
+        "local-b/package.json",
+        r#"{
+            "name": "local-b",
+            "version": "1.0.0",
+            "dependencies": { "child": "*" }
+        }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install two file parents with distinct path overrides");
+    assert!(
+        out.status.success(),
+        "install must succeed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lock = std::fs::read_to_string(project.path().join("lpm.lock")).expect("read lpm.lock");
+    assert!(
+        lock.contains("name = \"child\"")
+            && lock.contains("version = \"1.0.0\"")
+            && lock.contains("version = \"2.0.0\""),
+        "both child@1.0.0 and child@2.0.0 must be installed in lpm.lock:\n{lock}"
+    );
+    let local_a_dir = std::fs::canonicalize(project.path().join("node_modules/local-a"))
+        .expect("canonicalize node_modules/local-a");
+    let local_b_dir = std::fs::canonicalize(project.path().join("node_modules/local-b"))
+        .expect("canonicalize node_modules/local-b");
+    let a_child_ver = std::fs::read_to_string(
+        local_a_dir
+            .parent()
+            .expect("local-a parent dir")
+            .join("child/package.json"),
+    )
+    .expect("read local-a sibling child package.json");
+    let b_child_ver = std::fs::read_to_string(
+        local_b_dir
+            .parent()
+            .expect("local-b parent dir")
+            .join("child/package.json"),
+    )
+    .expect("read local-b sibling child package.json");
+    assert!(
+        a_child_ver.contains("\"1.0.0\""),
+        "local-a must receive child@1.0.0:\n{a_child_ver}"
+    );
+    assert!(
+        b_child_ver.contains("\"2.0.0\""),
+        "local-b must receive child@2.0.0:\n{b_child_ver}"
+    );
+}
+
+#[tokio::test]
+async fn scoped_removal_on_one_file_parent_keeps_other_file_parent_dependency() {
+    let mock = MockRegistry::start().await;
+    publish_versions(&mock, "shared-child", &[("1.0.0", serde_json::json!({}))]).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "scoped-file-removal-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-a": "file:./local-a",
+                "local-b": "file:./local-b"
+            },
+            "lpm": {
+                "overrides": {
+                    "local-a@1>shared-child": "-"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-a/package.json",
+        r#"{
+            "name": "local-a",
+            "version": "1.0.0",
+            "dependencies": { "shared-child": "^1.0.0" }
+        }"#,
+    );
+    project.write_file(
+        "local-b/package.json",
+        r#"{
+            "name": "local-b",
+            "version": "1.0.0",
+            "dependencies": { "shared-child": "^1.0.0" }
+        }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install scoped file removal");
+    assert!(
+        out.status.success(),
+        "install must succeed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let local_a_dir = std::fs::canonicalize(project.path().join("node_modules/local-a"))
+        .expect("canonicalize node_modules/local-a");
+    let local_b_dir = std::fs::canonicalize(project.path().join("node_modules/local-b"))
+        .expect("canonicalize node_modules/local-b");
+    assert!(
+        !local_a_dir
+            .parent()
+            .expect("local-a parent dir")
+            .join("shared-child")
+            .exists(),
+        "local-a must have shared-child removed"
+    );
+    assert!(
+        local_b_dir
+            .parent()
+            .expect("local-b parent dir")
+            .join("shared-child/package.json")
+            .exists(),
+        "local-b must retain shared-child"
+    );
+}
+
+#[tokio::test]
+async fn archive_dependency_honors_parent_ranged_path_removal() {
+    let mock = MockRegistry::start().await;
+    publish_versions(&mock, "kept-child", &[("1.0.0", serde_json::json!({}))]).await;
+    publish_versions(&mock, "dead-child", &[("1.0.0", serde_json::json!({}))]).await;
+
+    let archive_bytes = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "archive-pkg",
+            "version": "1.0.0",
+            "dependencies": {
+                "kept-child": "^1.0.0",
+                "dead-child": "^1.0.0"
+            }
+        }),
+        &[],
+    );
+    let project = TempProject::empty(
+        r#"{
+            "name": "archive-removal-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "archive-pkg": "file:./archive-pkg.tgz"
+            },
+            "lpm": {
+                "overrides": {
+                    "archive-pkg@1>dead-child": "-"
+                }
+            }
+        }"#,
+    );
+    std::fs::write(project.path().join("archive-pkg.tgz"), archive_bytes)
+        .expect("write archive-pkg.tgz");
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install archive with parent-ranged removal");
+    assert!(
+        out.status.success(),
+        "archive install must succeed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lock = std::fs::read_to_string(project.path().join("lpm.lock")).expect("read lpm.lock");
+    assert!(
+        lock.contains("name = \"kept-child\""),
+        "kept-child must remain installed:\n{lock}"
+    );
+    assert!(
+        !lock.contains("name = \"dead-child\""),
+        "dead-child must be removed from archive dependency:\n{lock}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_member_promoted_dependency_can_be_removed_without_direct_root_error() {
+    let mock = MockRegistry::start().await;
+    publish_versions(&mock, "kept-dep", &[("1.0.0", serde_json::json!({}))]).await;
+    publish_versions(&mock, "dead-dep", &[("1.0.0", serde_json::json!({}))]).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-root-removal",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/member-a/package.json",
+        r#"{
+            "name": "member-a",
+            "version": "1.0.0",
+            "dependencies": {
+                "kept-dep": "^1.0.0",
+                "dead-dep": "^1.0.0"
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": {
+                "member-a": "workspace:*"
+            },
+            "dependenciesMeta": {
+                "member-a": {
+                    "injected": true
+                }
+            },
+            "lpm": {
+                "overrides": {
+                    "dead-dep": "-"
+                }
+            }
+        }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--filter",
+            "app",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install workspace consumer with removal on sibling member dep");
+    assert!(
+        out.status.success(),
+        "removing a workspace-member dependency promoted into consumer root must succeed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let overrides_state = std::fs::read_to_string(
+        project
+            .path()
+            .join("packages/app/.lpm/overrides-state.json"),
+    )
+    .expect("read packages/app/.lpm/overrides-state.json");
+    assert!(
+        overrides_state.contains("\"package\": \"dead-dep\"")
+            && overrides_state.contains("\"to_version\": \"-\""),
+        "app overrides-state.json must record dead-dep removal:\n{overrides_state}"
+    );
+    let injected_member_dir =
+        std::fs::canonicalize(project.path().join("packages/app/node_modules/member-a"))
+            .expect("canonicalize injected packages/app/node_modules/member-a");
+    let injected_siblings = injected_member_dir
+        .parent()
+        .expect("injected member-a parent dir");
+    assert!(
+        injected_siblings.join("kept-dep/package.json").exists(),
+        "kept-dep must remain linked alongside injected member-a"
+    );
+    assert!(
+        !injected_siblings.join("dead-dep").exists(),
+        "dead-dep must be removed from injected member-a"
+    );
+}
+
+#[tokio::test]
+async fn finalized_dollar_ref_rejects_range_qualified_stale_override_while_allowing_exceptions_and_fallback()
+ {
+    let mock = MockRegistry::start().await;
+    publish_versions(&mock, "anchor", &[("1.0.0", serde_json::json!({}))]).await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+    publish_versions(
+        &mock,
+        "host-child",
+        &[(
+            "1.0.0",
+            serde_json::json!({ "dependencies": { "child": "^1.0.0" } }),
+        )],
+    )
+    .await;
+
+    // 1. Range-qualified $anchor (`child@1: "$anchor"`) must NOT write stale child@2.0.0.
+    let stale_project = TempProject::empty(
+        r#"{
+            "name": "range-qualified-finalize",
+            "version": "1.0.0",
+            "dependencies": {
+                "host-child": "1.0.0"
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "$anchor"
+                }
+            }
+        }"#,
+    );
+    let stale_out = lpm_with_registry(&stale_project, &mock.url())
+        .args([
+            "install",
+            "anchor",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install anchor with child@1: $anchor");
+    assert!(
+        !stale_out.status.success(),
+        "finalizing child@1: $anchor with stale child@2.0.0 must fail closed"
+    );
+
+    // 2. Higher-priority path exception (`host-child>child: "1.0.0"`) must NOT be falsely
+    //    rejected when broad `child: "$child"` finalizes to `^2.0.0`.
+    let exception_project = TempProject::empty(
+        r#"{
+            "name": "exception-finalize",
+            "version": "1.0.0",
+            "dependencies": {
+                "host-child": "1.0.0"
+            },
+            "lpm": {
+                "overrides": {
+                    "child": "$child",
+                    "host-child>child": "1.0.0"
+                }
+            }
+        }"#,
+    );
+    let exc_out = lpm_with_registry(&exception_project, &mock.url())
+        .args([
+            "install",
+            "child",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install child with higher-priority path exception");
+    assert!(
+        exc_out.status.success(),
+        "higher-priority path exception must survive $child finalization:\n{}",
+        String::from_utf8_lossy(&exc_out.stderr)
+    );
+
+    // 3. Unmatched override target fallback (no published bar satisfies ^2.0.0) must succeed
+    //    when bar stays at its natural version (3.0.0).
+    publish_versions(
+        &mock,
+        "foo-tag",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+    publish_versions(
+        &mock,
+        "bar-gap",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("3.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+    publish_versions(
+        &mock,
+        "host-gap",
+        &[(
+            "1.0.0",
+            serde_json::json!({ "dependencies": { "bar-gap": "*" } }),
+        )],
+    )
+    .await;
+    let fallback_project = TempProject::empty(
+        r#"{
+            "name": "unmatched-fallback-finalize",
+            "version": "1.0.0",
+            "dependencies": {
+                "foo-tag": "^1.0.0",
+                "host-gap": "1.0.0"
+            },
+            "lpm": {
+                "overrides": {
+                    "bar-gap": "$foo-tag"
+                }
+            }
+        }"#,
+    );
+    let fb_out = lpm_with_registry(&fallback_project, &mock.url())
+        .args([
+            "install",
+            "foo-tag@latest",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install foo-tag@latest with unmatched bar-gap override");
+    assert!(
+        fb_out.status.success(),
+        "unmatched finalized override target must allow natural fallback version:\n{}",
+        String::from_utf8_lossy(&fb_out.stderr)
     );
 }

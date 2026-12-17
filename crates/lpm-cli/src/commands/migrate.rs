@@ -278,10 +278,14 @@ async fn migrate_and_install(
     let pkg_json_path = cwd.join("package.json");
     let pkg = lpm_workspace::read_package_json(&pkg_json_path)
         .map_err(|e| LpmError::Workspace(format!("failed to read package.json: {e}")))?;
-    let effective_root_pkg = lpm_workspace::read_workspace_root_package(cwd).ok();
-    let workspace_root_pkg = effective_root_pkg
+    let standalone_root_pkg = workspace
+        .is_none()
+        .then(|| lpm_workspace::read_workspace_root_package(cwd).ok())
+        .flatten();
+    let workspace_root_pkg = workspace
         .as_ref()
-        .or(workspace.as_ref().map(|ws| &ws.root_package));
+        .map(|ws| &ws.root_package)
+        .or(standalone_root_pkg.as_ref());
     let overrides_plan = super::migrate_overrides::build_plan_with_root(&pkg, workspace_root_pkg)?;
     let patches_plan = super::migrate_patches::build_plan(&pkg, cwd, &result.lockfile)?;
     let peer_rules_plan = super::migrate_peer_rules::build_plan(&pkg)?;

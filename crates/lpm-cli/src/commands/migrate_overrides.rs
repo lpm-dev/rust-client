@@ -209,10 +209,6 @@ pub fn build_plan_with_root(
             });
             continue;
         }
-        if let Some(expanded_target) = expanded.get(key) {
-            validated_expanded.insert(key.clone(), expanded_target.clone());
-        }
-
         // Conflict check at the raw key level.
         if let Some(existing) = lpm_overrides.get(key) {
             if existing != &target {
@@ -227,6 +223,9 @@ pub fn build_plan_with_root(
             continue;
         }
 
+        if let Some(expanded_target) = expanded.get(key) {
+            validated_expanded.insert(key.clone(), expanded_target.clone());
+        }
         plan.to_apply.insert(key.clone(), target);
     }
 
@@ -236,21 +235,63 @@ pub fn build_plan_with_root(
     // rather than producing a manifest `lpm install` will reject.
     if !validated_expanded.is_empty() {
         let mut combined = validated_expanded;
-        if let Ok(expanded_existing) = crate::commands::install::expand_override_map_references(
+        match crate::commands::install::expand_override_map_references(
             &lpm_overrides,
             root_manifest,
             catalogs,
         ) {
-            for (k, v) in expanded_existing.as_ref() {
-                combined.entry(k.clone()).or_insert_with(|| v.clone());
+            Ok(expanded_existing) => {
+                for (k, v) in expanded_existing.as_ref() {
+                    combined.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            Err(e) => {
+                plan.parse_errors.push(OverridesParseError {
+                    key: "lpm.overrides".to_string(),
+                    target: String::new(),
+                    error: e.to_string(),
+                });
+                return Ok(plan);
             }
         }
         let empty = HashMap::new();
         if let Err(e) = OverrideSet::parse(&combined, &empty, &empty) {
-            let (conflict_key, conflict_target) = plan.to_apply.iter().next().map_or_else(
-                || ("pnpm.overrides".to_string(), String::new()),
-                |(k, v)| (k.clone(), v.clone()),
-            );
+            let (conflict_key, conflict_target) = match &e {
+                lpm_resolver::OverrideError::ConflictingSelectors {
+                    first_key,
+                    second_key,
+                    ..
+                } => {
+                    let mut migrated_keys: Vec<&String> = [first_key, second_key]
+                        .into_iter()
+                        .filter(|k| plan.to_apply.contains_key(*k))
+                        .collect();
+                    migrated_keys.sort();
+                    if let Some(key) = migrated_keys.first() {
+                        (
+                            (*key).clone(),
+                            plan.to_apply.get(*key).cloned().unwrap_or_default(),
+                        )
+                    } else {
+                        let key = first_key.min(second_key).clone();
+                        let target = combined.get(&key).cloned().unwrap_or_default();
+                        (key, target)
+                    }
+                }
+                _ => {
+                    let mut keys: Vec<&String> = plan.to_apply.keys().collect();
+                    keys.sort();
+                    keys.first().map_or_else(
+                        || ("pnpm.overrides".to_string(), String::new()),
+                        |k| {
+                            (
+                                (*k).clone(),
+                                plan.to_apply.get(*k).cloned().unwrap_or_default(),
+                            )
+                        },
+                    )
+                }
+            };
             plan.parse_errors.push(OverridesParseError {
                 key: conflict_key,
                 target: conflict_target,

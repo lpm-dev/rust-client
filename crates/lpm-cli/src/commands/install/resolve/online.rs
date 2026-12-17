@@ -201,9 +201,9 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
 
     let NonRegistryPreResolveResult {
         install_pkgs: tarball_url_install_pkgs,
-        source_deps: non_registry_source_deps,
+        source_deps: mut non_registry_source_deps,
         additional_workspace_links,
-        optional_registry_roots,
+        mut optional_registry_roots,
         resolved_git_sources,
         fresh_non_registry_materialized,
         socket_precheck,
@@ -331,7 +331,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                     registry_resolver_roots_are_eligible(deps),
                     "non-registry dependency reached the resolver-root boundary"
                 );
-                let constrained_deps = root_versions::constrain(project_dir, deps)?;
+                let mut constrained_deps = root_versions::constrain(project_dir, deps)?;
                 let speculation_enabled = !(resolve_ahead
                     || force
                     || omit_policy.optional
@@ -463,6 +463,85 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             Vec<(String, Option<lpm_resolver::NpmVersion>)>,
                         > = HashMap::new();
                         if !tarball_url_install_pkgs.is_empty() && !override_set.is_empty() {
+                            if !override_set.split_targets().is_empty() {
+                                let mut split_shared_names: HashSet<String> = HashSet::new();
+                                let mut sorted_sources: Vec<String> =
+                                    non_registry_source_deps.keys().cloned().collect();
+                                sorted_sources.sort();
+                                for source in sorted_sources {
+                                    if let Some(sdeps) = non_registry_source_deps.get_mut(&source) {
+                                        for sdep in sdeps.iter_mut() {
+                                            if !matches!(sdep.kind, DepKind::Registry)
+                                                || !matches!(sdep.role, SourceDepRole::Dependency)
+                                                || sdep.registry_root.is_some()
+                                            {
+                                                continue;
+                                            }
+                                            let alias = lpm_resolver::ranges::parse_npm_alias(
+                                                &sdep.raw_spec,
+                                            );
+                                            let target_name = alias
+                                                .as_ref()
+                                                .map_or(sdep.local_name.as_str(), |a| {
+                                                    a.target.as_str()
+                                                });
+                                            if !override_set.split_targets().contains(target_name) {
+                                                continue;
+                                            }
+                                            use sha2::{Digest, Sha256};
+                                            let digest = Sha256::digest(
+                                                format!(
+                                                    "{source}\0{}\0{}",
+                                                    sdep.local_name, sdep.raw_spec
+                                                )
+                                                .as_bytes(),
+                                            );
+                                            let base = format!(
+                                                "lpm-source-override-{}",
+                                                hex::encode(digest)
+                                            );
+                                            let mut key = base.clone();
+                                            let mut suffix = 0usize;
+                                            while constrained_deps.contains_key(&key) {
+                                                suffix += 1;
+                                                key = format!("{base}-{suffix}");
+                                            }
+                                            let request = if alias.is_some() {
+                                                sdep.raw_spec.clone()
+                                            } else {
+                                                format!("npm:{}@{}", sdep.local_name, sdep.raw_spec)
+                                            };
+                                            deps.insert(key.clone(), request.clone());
+                                            constrained_deps.insert(key.clone(), request);
+                                            if sdep.optional {
+                                                optional_registry_roots.insert(key.clone());
+                                            }
+                                            split_shared_names.insert(sdep.local_name.clone());
+                                            sdep.registry_root = Some(key);
+                                        }
+                                    }
+                                }
+                                for shared_name in split_shared_names {
+                                    let declared_at_root = pkg
+                                        .dependencies
+                                        .contains_key(&shared_name)
+                                        || pkg.dev_dependencies.contains_key(&shared_name)
+                                        || pkg.optional_dependencies.contains_key(&shared_name)
+                                        || promoted_workspace_registry_roots.contains(&shared_name);
+                                    let still_used_unsplit =
+                                        non_registry_source_deps.values().flatten().any(|sdep| {
+                                            sdep.registry_root.is_none()
+                                                && sdep.local_name == shared_name
+                                                && matches!(sdep.kind, DepKind::Registry)
+                                                && sdep.auto_install
+                                        });
+                                    if !declared_at_root && !still_used_unsplit {
+                                        deps.remove(&shared_name);
+                                        constrained_deps.remove(&shared_name);
+                                        optional_registry_roots.remove(&shared_name);
+                                    }
+                                }
+                            }
                             let source_pkg_by_source: HashMap<
                                 &str,
                                 (&str, Option<lpm_resolver::NpmVersion>),
@@ -483,17 +562,18 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                     source_pkg_by_source.get(source.as_str())
                                 {
                                     for sdep in sdeps {
-                                        if !pkg.dependencies.contains_key(&sdep.local_name)
-                                            && !pkg.dev_dependencies.contains_key(&sdep.local_name)
-                                            && !pkg
-                                                .optional_dependencies
-                                                .contains_key(&sdep.local_name)
-                                            && !promoted_workspace_registry_roots
-                                                .contains(&sdep.local_name)
-                                            && constrained_deps.contains_key(&sdep.local_name)
+                                        let dep_key = sdep
+                                            .registry_root
+                                            .as_deref()
+                                            .unwrap_or(&sdep.local_name);
+                                        if !pkg.dependencies.contains_key(dep_key)
+                                            && !pkg.dev_dependencies.contains_key(dep_key)
+                                            && !pkg.optional_dependencies.contains_key(dep_key)
+                                            && !promoted_workspace_registry_roots.contains(dep_key)
+                                            && constrained_deps.contains_key(dep_key)
                                         {
                                             let entry = promoted_source_parents
-                                                .entry(sdep.local_name.clone())
+                                                .entry(dep_key.to_string())
                                                 .or_default();
                                             let pair =
                                                 (parent_name.to_string(), parent_ver.clone());
@@ -512,6 +592,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 {
                                     promoted_source_parents.entry(name.clone()).or_default();
                                 }
+                            }
+                            for parents in promoted_source_parents.values_mut() {
+                                parents.sort();
+                                parents.dedup();
                             }
                         }
                         let resolver_root_dependencies =
@@ -1075,9 +1159,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                         let latest = build_latest_versions(&resolve_result.cache);
                         drop(held_resolution);
                         packages.extend(tarball_url_install_pkgs.iter().cloned());
-                        apply_post_resolve_directory_link_fixup(
+                        apply_post_resolve_directory_link_fixup_with_overrides(
                             &mut packages,
                             &non_registry_source_deps,
+                            (!override_set.is_empty()).then_some(&override_set),
                         )?;
                         (packages, ms, false, platform_skipped, latest)
                     }

@@ -772,6 +772,16 @@ impl ResolveState {
                         self.overrides.record_hit(hit);
                         continue;
                     }
+                } else if self.undeclared_root_names.contains(name) {
+                    if let Some(entry) =
+                        self.overrides
+                            .find_unconditional_removal(&canonical_name, None, None)
+                    {
+                        let hit =
+                            OverrideHit::removed(entry, canonical_name.into_owned(), None, None);
+                        self.overrides.record_hit(hit);
+                        continue;
+                    }
                 } else if let Some(entry) =
                     self.overrides
                         .find_unconditional_removal(&canonical_name, None, None)
@@ -816,18 +826,19 @@ impl ResolveState {
                 .find_unconditional_removal(canonical_name, None, None)
                 .map(|entry| (entry, None));
         }
-        let mut first = None;
+        let mut best: Option<((bool, u8, u8), &'a crate::overrides::OverrideEntry, &'a str)> = None;
         for (parent_name, parent_version) in parents {
             let entry = overrides.find_unconditional_removal(
                 canonical_name,
                 Some(parent_name.as_str()),
                 parent_version.as_ref(),
             )?;
-            if first.is_none() {
-                first = Some((entry, Some(parent_name.as_str())));
+            let key = entry.precedence_key();
+            if best.is_none_or(|(best_key, _, _)| key > best_key) {
+                best = Some((key, entry, parent_name.as_str()));
             }
         }
-        first
+        best.map(|(_, entry, parent)| (entry, Some(parent)))
     }
 
     pub(super) fn root_resolutions(&self) -> HashMap<String, RootResolution> {

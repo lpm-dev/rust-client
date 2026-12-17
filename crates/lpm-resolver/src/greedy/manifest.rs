@@ -2700,6 +2700,15 @@ pub(super) fn propagate_fetch_error(
             let hit = OverrideHit::removed(entry, canonical.into_owned(), None, hit_parent);
             state.overrides.record_hit(hit);
             return Ok(());
+        } else if state.undeclared_root_names.contains(&edge.local_name)
+            && let Some(entry) = state
+                .overrides
+                .find_match_with_parent_version(&canonical, None, None, None)
+            && entry.target.is_remove()
+        {
+            let hit = OverrideHit::removed(entry, canonical.into_owned(), None, None);
+            state.overrides.record_hit(hit);
+            return Ok(());
         }
     }
     if super::edge::edge_is_optional_in_context(edge, state) {
