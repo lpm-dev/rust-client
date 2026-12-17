@@ -3,16 +3,23 @@
 //! transactional rollback, and resolution-neutral lockfile snapshot updates.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use lpm_common::{
-    CONFIG_FILE_SIZE_CAP_BYTES, JsonDocument, LpmError, read_text_file_capped_nofollow,
+    CONFIG_FILE_SIZE_CAP_BYTES, JsonDocument, LpmError, ProjectLockDirectory, ProjectLockKind,
+    read_text_file_capped_nofollow, with_project_exclusive_lock,
 };
 use lpm_semver::{CompactRange, Version};
 use serde::Serialize;
 
 use crate::manifest_tx::ManifestTransaction;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CatalogWriteTarget {
+    #[value(name = "package.json")]
+    PackageJson,
+}
 
 #[derive(Clone, Debug, Args)]
 pub struct CatalogMigrateArgs {
@@ -28,18 +35,18 @@ pub struct CatalogMigrateArgs {
     /// Target catalog name (defaults to `default`, referenced as `catalog:`).
     #[arg(long, default_value = "default", value_name = "NAME")]
     pub catalog: String,
-    /// Unify conflicting semver ranges across workspaces on the highest range instead of skipping.
+    /// Unify conflicting non-prerelease semver ranges across workspaces on the highest range instead of skipping.
     #[arg(long, conflicts_with = "skip_conflicts")]
     pub allow_conflict_latest: bool,
     /// Skip dependencies that have differing specifiers across workspaces (default).
     #[arg(long, conflicts_with = "allow_conflict_latest")]
     pub skip_conflicts: bool,
-    /// Include `peerDependencies` when scanning for shared dependencies (excluded by default).
+    /// Include `peerDependencies` when scanning for shared dependencies (excluded by default; never narrowed by `--allow-conflict-latest`).
     #[arg(long)]
     pub include_peer: bool,
     /// Explicitly select where to write catalog definitions (`package.json`) when `pnpm-workspace.yaml` already defines catalogs.
-    #[arg(long, value_name = "TARGET")]
-    pub to: Option<String>,
+    #[arg(long, value_enum, value_name = "TARGET")]
+    pub to: Option<CatalogWriteTarget>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -62,12 +69,11 @@ impl DepSection {
 }
 
 #[derive(Debug, Clone)]
-struct WorkspaceManifest {
+struct WorkspaceTarget<'a> {
     importer: String,
     rel_manifest_path: String,
     abs_manifest_path: PathBuf,
-    raw_content: String,
-    package: lpm_workspace::PackageJson,
+    package: &'a lpm_workspace::PackageJson,
 }
 
 #[derive(Debug, Clone)]
@@ -80,10 +86,12 @@ struct Occurrence {
 #[derive(Debug, Default)]
 struct PackageScan {
     raw_occurrences: Vec<Occurrence>,
+    peer_occurrences: Vec<Occurrence>,
     distinct_raw_workspaces: BTreeSet<String>,
+    distinct_peer_workspaces: BTreeSet<String>,
     existing_catalog_workspaces: BTreeSet<String>,
     distinct_specifiers: BTreeMap<String, BTreeSet<String>>,
-    skipped_non_registry: usize,
+    peer_specifiers: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,6 +122,8 @@ struct CatalogMigrateEnvelope {
     min_workspaces: usize,
     resolution_neutral: bool,
     lockfile_updated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lockfile_skipped_reason: Option<&'static str>,
     changed: bool,
     migrated_count: usize,
     rewritten_occurrences: usize,
@@ -122,6 +132,16 @@ struct CatalogMigrateEnvelope {
     migrated: Vec<MigratedCatalogEntry>,
     conflicts: Vec<CatalogConflictReport>,
     files_modified: Vec<String>,
+}
+
+enum LockfilePlan {
+    NoLockfile,
+    WouldUpdate,
+    Update {
+        original_bytes: Vec<u8>,
+        updated_toml: String,
+    },
+    Skipped(&'static str),
 }
 
 pub(super) fn run_migrate(
@@ -138,14 +158,47 @@ pub(super) fn run_migrate(
     let target_catalog = normalize_and_validate_catalog_name(&args.catalog)?;
     let catalog_ref = catalog_reference_string(&target_catalog);
 
-    if let Some(target) = args.to.as_deref()
-        && target.trim() != "package.json"
-    {
-        return Err(LpmError::Config(format!(
-            "unsupported `--to` target `{target}`; only `package.json` is supported (LPM does not rewrite `pnpm-workspace.yaml` to preserve comments)"
-        )));
+    let apply_writes = !args.dry_run && !args.check;
+    if apply_writes {
+        let workspace_root = lpm_workspace::find_workspace_root(cwd)
+            .map_err(|error| LpmError::Workspace(format!("failed to discover workspace: {error}")))?
+            .ok_or_else(|| {
+                LpmError::Workspace(
+                    "`lpm catalog migrate` requires a workspace (no `workspaces` field in package.json or `pnpm-workspace.yaml` found)".to_string(),
+                )
+            })?;
+        let canonical_root =
+            std::fs::canonicalize(&workspace_root).unwrap_or_else(|_| workspace_root.clone());
+        let project_directory =
+            cap_std::fs::Dir::open_ambient_dir(&canonical_root, cap_std::ambient_authority())
+                .map_err(|error| {
+                    LpmError::Workspace(format!(
+                        "failed to open workspace root {}: {error}",
+                        canonical_root.display()
+                    ))
+                })?;
+        let lock_dir = ProjectLockDirectory::open_or_create(&project_directory, &canonical_root)?;
+        with_project_exclusive_lock(lock_dir, ProjectLockKind::Install, || {
+            run_migrate_inner(
+                &canonical_root,
+                &args,
+                &target_catalog,
+                &catalog_ref,
+                json_output,
+            )
+        })
+    } else {
+        run_migrate_inner(cwd, &args, &target_catalog, &catalog_ref, json_output)
     }
+}
 
+fn run_migrate_inner(
+    cwd: &Path,
+    args: &CatalogMigrateArgs,
+    target_catalog: &str,
+    catalog_ref: &str,
+    json_output: bool,
+) -> Result<(), LpmError> {
     let workspace = lpm_workspace::discover_workspace(cwd)
         .map_err(|error| LpmError::Workspace(format!("failed to discover workspace: {error}")))?
         .ok_or_else(|| {
@@ -158,17 +211,22 @@ pub(super) fn run_migrate(
         .map_err(|error| {
             LpmError::Workspace(format!("failed to inspect pnpm-workspace.yaml: {error}"))
         })?;
-    if pnpm_defines_catalogs && args.to.as_deref().map(str::trim) != Some("package.json") {
+    if pnpm_defines_catalogs && args.to != Some(CatalogWriteTarget::PackageJson) {
         return Err(LpmError::Workspace(
             "catalogs are currently defined in `pnpm-workspace.yaml`; LPM will not rewrite YAML files to avoid stripping comments. Re-run with `--to package.json` to write migrated catalog entries to the root `package.json` instead.".to_string(),
         ));
     }
 
-    let manifests = load_workspace_manifests(&workspace)?;
+    let targets = collect_workspace_targets(&workspace)?;
+    let workspace_member_names: BTreeSet<&str> = workspace
+        .members
+        .iter()
+        .filter_map(|member| member.package.name.as_deref())
+        .collect();
     let existing_target_catalog: HashMap<String, String> = workspace
         .root_package
         .catalogs
-        .get(&target_catalog)
+        .get(target_catalog)
         .cloned()
         .unwrap_or_default();
 
@@ -176,37 +234,47 @@ pub(super) fn run_migrate(
     let mut scans: BTreeMap<String, PackageScan> = BTreeMap::new();
     let mut skipped_non_registry_total = 0usize;
 
-    for manifest in &manifests {
+    for target in &targets {
         for &section in &sections {
-            for (pkg_name, raw_spec) in section_map(&manifest.package, section) {
+            for (pkg_name, raw_spec) in section_map(target.package, section) {
                 if let Some(referenced_catalog) = catalog_name_from_ref(raw_spec) {
                     if referenced_catalog == target_catalog {
                         let scan = scans.entry(pkg_name.clone()).or_default();
                         scan.existing_catalog_workspaces
-                            .insert(manifest.importer.clone());
+                            .insert(target.importer.clone());
                     } else {
                         skipped_non_registry_total += 1;
                     }
                     continue;
                 }
-                if !is_migratable_registry_spec(raw_spec) {
-                    let scan = scans.entry(pkg_name.clone()).or_default();
-                    scan.skipped_non_registry += 1;
+                if workspace_member_names.contains(pkg_name.as_str())
+                    || !is_migratable_registry_spec(raw_spec)
+                {
                     skipped_non_registry_total += 1;
                     continue;
                 }
                 let scan = scans.entry(pkg_name.clone()).or_default();
-                scan.distinct_raw_workspaces
-                    .insert(manifest.importer.clone());
-                scan.distinct_specifiers
-                    .entry(raw_spec.clone())
-                    .or_default()
-                    .insert(manifest.importer.clone());
-                scan.raw_occurrences.push(Occurrence {
-                    importer: manifest.importer.clone(),
+                let occ = Occurrence {
+                    importer: target.importer.clone(),
                     section,
                     specifier: raw_spec.clone(),
-                });
+                };
+                if section == DepSection::PeerDependencies {
+                    scan.distinct_peer_workspaces
+                        .insert(target.importer.clone());
+                    scan.peer_specifiers
+                        .entry(raw_spec.clone())
+                        .or_default()
+                        .insert(target.importer.clone());
+                    scan.peer_occurrences.push(occ);
+                } else {
+                    scan.distinct_raw_workspaces.insert(target.importer.clone());
+                    scan.distinct_specifiers
+                        .entry(raw_spec.clone())
+                        .or_default()
+                        .insert(target.importer.clone());
+                    scan.raw_occurrences.push(occ);
+                }
             }
         }
     }
@@ -219,181 +287,265 @@ pub(super) fn run_migrate(
     let mut rewritten_occurrences = 0usize;
 
     for (pkg_name, scan) in scans {
-        if scan.raw_occurrences.is_empty() {
+        if scan.raw_occurrences.is_empty() && scan.peer_occurrences.is_empty() {
             continue;
         }
-        let mut all_distinct_workspaces = scan.distinct_raw_workspaces.clone();
-        all_distinct_workspaces.extend(scan.existing_catalog_workspaces.iter().cloned());
-        if all_distinct_workspaces.len() < args.min_workspaces {
-            continue;
-        }
-
-        let mut specifier_map = scan.distinct_specifiers.clone();
         let existing_catalog_spec = existing_target_catalog.get(&pkg_name).cloned();
-        if let Some(ref existing_spec) = existing_catalog_spec {
-            specifier_map
-                .entry(existing_spec.clone())
-                .or_default()
-                .insert(format!("catalog:{target_catalog}"));
-        }
 
-        let (chosen_spec, conflict_resolved, previous_specifiers) = if specifier_map.len() == 1 {
-            let only_spec = specifier_map.keys().next().expect("len == 1").clone();
-            (only_spec, false, Vec::new())
-        } else if args.allow_conflict_latest {
-            let distinct_specs: Vec<String> = specifier_map.keys().cloned().collect();
-            match select_latest_semver_spec(&distinct_specs) {
-                Some(winner) => {
-                    let prev: Vec<String> = distinct_specs
-                        .into_iter()
-                        .filter(|spec| spec != &winner)
-                        .collect();
-                    if !prev.is_empty() {
-                        resolution_neutral = false;
-                    }
-                    (winner, true, prev)
-                }
-                None => {
-                    conflicts.push(CatalogConflictReport {
-                        package: pkg_name,
-                        reason: "non_comparable_specifiers",
-                        specifiers: specifier_map
-                            .into_iter()
-                            .map(|(spec, ws)| (spec, ws.into_iter().collect()))
-                            .collect(),
-                    });
-                    continue;
+        // Peer dependencies are never narrowed by `--allow-conflict-latest`:
+        // - If non-peer occurrences exist, choose the catalog specifier from non-peer
+        //   occurrences + existing catalog, and only also rewrite peer occurrences
+        //   whose specifier already equals the chosen specifier.
+        // - If only peer occurrences exist (with `--include-peer`), only migrate when
+        //   every peer occurrence (and existing catalog, if any) shares one exact specifier.
+        let (
+            chosen_spec,
+            conflict_resolved,
+            previous_specifiers,
+            selected_occurrences,
+            selected_workspaces,
+        ) = if !scan.raw_occurrences.is_empty() {
+            let mut specifier_map = scan.distinct_specifiers.clone();
+            if let Some(ref existing_spec) = existing_catalog_spec {
+                specifier_map
+                    .entry(existing_spec.clone())
+                    .or_default()
+                    .insert(format!("catalog:{target_catalog}"));
+            }
+
+            let mut candidate_workspaces = scan.distinct_raw_workspaces.clone();
+            candidate_workspaces.extend(scan.existing_catalog_workspaces.iter().cloned());
+            // Matching peer workspaces also count when their specifier matches the single candidate.
+            if specifier_map.len() == 1 {
+                let only_spec = specifier_map.keys().next().expect("len == 1");
+                if let Some(matching_peer_ws) = scan.peer_specifiers.get(only_spec) {
+                    candidate_workspaces.extend(matching_peer_ws.iter().cloned());
                 }
             }
-        } else {
-            let reason = if existing_catalog_spec.is_some() {
-                "existing_catalog_conflict"
+            if candidate_workspaces.len() < args.min_workspaces {
+                continue;
+            }
+
+            let (chosen, resolved, prev) = if specifier_map.len() == 1 {
+                let only_spec = specifier_map.keys().next().expect("len == 1").clone();
+                (only_spec, false, Vec::new())
+            } else if args.allow_conflict_latest {
+                let distinct_specs: Vec<String> = specifier_map.keys().cloned().collect();
+                match select_latest_semver_spec(&distinct_specs) {
+                    Some(winner) => {
+                        let prev: Vec<String> = distinct_specs
+                            .into_iter()
+                            .filter(|spec| spec != &winner)
+                            .collect();
+                        if !prev.is_empty() {
+                            resolution_neutral = false;
+                        }
+                        (winner, true, prev)
+                    }
+                    None => {
+                        conflicts.push(CatalogConflictReport {
+                            package: pkg_name,
+                            reason: "non_comparable_specifiers",
+                            specifiers: redact_conflict_specifiers(specifier_map),
+                        });
+                        continue;
+                    }
+                }
             } else {
-                "version_conflict"
+                let reason = if existing_catalog_spec.is_some() {
+                    "existing_catalog_conflict"
+                } else {
+                    "version_conflict"
+                };
+                conflicts.push(CatalogConflictReport {
+                    package: pkg_name,
+                    reason,
+                    specifiers: redact_conflict_specifiers(specifier_map),
+                });
+                continue;
             };
-            conflicts.push(CatalogConflictReport {
-                package: pkg_name,
-                reason,
-                specifiers: specifier_map
-                    .into_iter()
-                    .map(|(spec, ws)| (spec, ws.into_iter().collect()))
-                    .collect(),
-            });
-            continue;
+
+            let mut occs = scan.raw_occurrences;
+            let mut ws_set = scan.distinct_raw_workspaces;
+            for peer_occ in scan.peer_occurrences {
+                if peer_occ.specifier == chosen {
+                    ws_set.insert(peer_occ.importer.clone());
+                    occs.push(peer_occ);
+                }
+            }
+            (chosen, resolved, prev, occs, ws_set)
+        } else {
+            let mut peer_spec_map = scan.peer_specifiers.clone();
+            if let Some(ref existing_spec) = existing_catalog_spec {
+                peer_spec_map
+                    .entry(existing_spec.clone())
+                    .or_default()
+                    .insert(format!("catalog:{target_catalog}"));
+            }
+            let mut all_ws = scan.distinct_peer_workspaces.clone();
+            all_ws.extend(scan.existing_catalog_workspaces.iter().cloned());
+            if all_ws.len() < args.min_workspaces {
+                continue;
+            }
+            if peer_spec_map.len() != 1 {
+                let reason = if existing_catalog_spec.is_some() {
+                    "existing_catalog_conflict"
+                } else {
+                    "version_conflict"
+                };
+                conflicts.push(CatalogConflictReport {
+                    package: pkg_name,
+                    reason,
+                    specifiers: redact_conflict_specifiers(peer_spec_map),
+                });
+                continue;
+            }
+            let only_spec = peer_spec_map.keys().next().expect("len == 1").clone();
+            (
+                only_spec,
+                false,
+                Vec::new(),
+                scan.peer_occurrences,
+                scan.distinct_peer_workspaces,
+            )
         };
 
-        let needs_catalog_write = existing_catalog_spec.as_deref() != Some(chosen_spec.as_str())
-            || workspace
-                .root_package
-                .catalogs
-                .get(&target_catalog)
-                .and_then(|cat| cat.get(&pkg_name))
-                .map(String::as_str)
-                != Some(chosen_spec.as_str());
-        if needs_catalog_write
-            || !root_package_json_has_catalog_entry(
-                &manifests[0],
-                &target_catalog,
-                &pkg_name,
-                &chosen_spec,
-            )
-        {
+        if existing_catalog_spec.as_deref() != Some(chosen_spec.as_str()) {
             planned_catalog_writes.insert(pkg_name.clone(), chosen_spec.clone());
         }
 
-        for occ in &scan.raw_occurrences {
-            planned_rewrites
-                .entry(occ.importer.clone())
-                .or_default()
-                .push((occ.section, pkg_name.clone(), occ.specifier.clone()));
+        let occ_count = selected_occurrences.len();
+        for occ in selected_occurrences {
+            planned_rewrites.entry(occ.importer).or_default().push((
+                occ.section,
+                pkg_name.clone(),
+                occ.specifier,
+            ));
             rewritten_occurrences += 1;
         }
 
-        let mut workspaces: Vec<String> = scan.distinct_raw_workspaces.into_iter().collect();
-        workspaces.sort_unstable();
+        let workspaces: Vec<String> = selected_workspaces.into_iter().collect();
         migrated_entries.push(MigratedCatalogEntry {
             package: pkg_name,
             specifier: chosen_spec,
-            catalog: target_catalog.clone(),
-            reference: catalog_ref.clone(),
+            catalog: target_catalog.to_string(),
+            reference: catalog_ref.to_string(),
             workspaces,
-            occurrences: scan.raw_occurrences.len(),
+            occurrences: occ_count,
             conflict_resolved,
             previous_specifiers,
         });
     }
 
-    let mut edited_manifests: Vec<(&WorkspaceManifest, String)> = Vec::new();
-    for manifest in &manifests {
-        let mut doc = JsonDocument::parse(&manifest.raw_content).map_err(|error| {
+    // Validate root `package.json` raw catalogs structure and prepare batched
+    // format-preserving edits ONLY for manifests that actually need changes.
+    let mut edited_manifests: Vec<(&WorkspaceTarget<'_>, String, String)> = Vec::new();
+    for target in &targets {
+        let is_root = target.importer == ".";
+        let has_catalog_writes = is_root && !planned_catalog_writes.is_empty();
+        let rewrites = planned_rewrites.get(&target.importer);
+        if !has_catalog_writes && rewrites.is_none() {
+            continue;
+        }
+
+        let raw_content =
+            read_text_file_capped_nofollow(&target.abs_manifest_path, CONFIG_FILE_SIZE_CAP_BYTES)
+                .map_err(|error| {
+                LpmError::PackageJson(format!(
+                    "failed to read {}: {error}",
+                    target.abs_manifest_path.display()
+                ))
+            })?;
+        let mut doc = JsonDocument::parse(&raw_content).map_err(|error| {
             LpmError::PackageJson(format!(
                 "failed to prepare format-preserving edit for {}: {error}",
-                manifest.abs_manifest_path.display()
+                target.abs_manifest_path.display()
             ))
         })?;
-        let mut modified = false;
+        if is_root {
+            doc.ensure_unique_keys_at_path(&["catalogs", target_catalog])
+                .map_err(|error| {
+                    LpmError::PackageJson(format!(
+                        "invalid catalogs object in {}: {error}",
+                        target.abs_manifest_path.display()
+                    ))
+                })?;
+        }
 
-        if manifest.importer == "." {
+        let mut owned_paths: Vec<(Vec<&str>, &str)> = Vec::new();
+        if has_catalog_writes {
             for (pkg_name, spec) in &planned_catalog_writes {
-                modified |= doc
-                    .set_string_at_path(&["catalogs", &target_catalog, pkg_name], spec)
-                    .map_err(|error| {
-                        LpmError::PackageJson(format!(
-                            "failed to write catalog entry `{pkg_name}` in {}: {error}",
-                            manifest.abs_manifest_path.display()
-                        ))
-                    })?;
+                owned_paths.push((vec!["catalogs", target_catalog, pkg_name.as_str()], spec));
             }
         }
-
-        if let Some(rewrites) = planned_rewrites.get(&manifest.importer) {
+        if let Some(rewrites) = rewrites {
             for (section, pkg_name, _old_spec) in rewrites {
-                modified |= doc
-                    .set_string_at_path(&[section.json_key(), pkg_name], &catalog_ref)
-                    .map_err(|error| {
-                        LpmError::PackageJson(format!(
-                            "failed to rewrite `{pkg_name}` in {}: {error}",
-                            manifest.abs_manifest_path.display()
-                        ))
-                    })?;
+                owned_paths.push((vec![section.json_key(), pkg_name.as_str()], catalog_ref));
             }
         }
-
+        let batch: Vec<(&[&str], &str)> = owned_paths
+            .iter()
+            .map(|(path, val)| (path.as_slice(), *val))
+            .collect();
+        let modified = doc.set_strings_at_paths(&batch).map_err(|error| {
+            LpmError::PackageJson(format!(
+                "failed to apply catalog edits in {}: {error}",
+                target.abs_manifest_path.display()
+            ))
+        })?;
         if modified {
-            edited_manifests.push((manifest, doc.into_string()));
+            let updated_text = doc.into_string();
+            if updated_text.len() as u64 > CONFIG_FILE_SIZE_CAP_BYTES {
+                return Err(LpmError::PackageJson(format!(
+                    "edited manifest {} exceeds the {} byte size limit",
+                    target.rel_manifest_path, CONFIG_FILE_SIZE_CAP_BYTES
+                )));
+            }
+            edited_manifests.push((target, raw_content, updated_text));
         }
     }
 
     // Verify every edited manifest parses cleanly and resolves identically
-    // before touching any file on disk.
+    // (using the ACTUAL parsed root `package.json > catalogs`!) before touching disk.
     verify_edited_manifests_resolution(
         &workspace,
-        &manifests,
         &edited_manifests,
         &planned_catalog_writes,
-        &target_catalog,
+        target_catalog,
         resolution_neutral,
     )?;
 
     let lock_path = workspace.root.join(lpm_lockfile::LOCKFILE_NAME);
-    let edited_lockfile_toml = if !edited_manifests.is_empty() && resolution_neutral {
-        prepare_updated_lockfile_toml(
+    let serialize_lockfile = !args.dry_run && !args.check;
+    let lockfile_plan = if edited_manifests.is_empty() {
+        LockfilePlan::NoLockfile
+    } else if !resolution_neutral {
+        if lock_path.is_file() {
+            LockfilePlan::Skipped("non_resolution_neutral")
+        } else {
+            LockfilePlan::NoLockfile
+        }
+    } else {
+        prepare_lockfile_plan(
             &workspace,
+            &targets,
             &lock_path,
-            &target_catalog,
-            &catalog_ref,
+            target_catalog,
+            catalog_ref,
             &planned_catalog_writes,
             &planned_rewrites,
-        )?
-    } else {
-        None
+            serialize_lockfile,
+        )
     };
 
     let mut files_modified: Vec<String> = edited_manifests
         .iter()
-        .map(|(manifest, _)| manifest.rel_manifest_path.clone())
+        .map(|(target, _, _)| target.rel_manifest_path.clone())
         .collect();
-    if edited_lockfile_toml.is_some() {
+    if matches!(
+        lockfile_plan,
+        LockfilePlan::WouldUpdate | LockfilePlan::Update { .. }
+    ) {
         files_modified.push(lpm_lockfile::LOCKFILE_NAME.to_string());
     }
     files_modified.sort_unstable();
@@ -407,34 +559,39 @@ pub(super) fn run_migrate(
         "apply"
     };
 
+    let lockfile_skipped_reason = match &lockfile_plan {
+        LockfilePlan::Skipped(reason) => Some(*reason),
+        _ => None,
+    };
+
     let mut lockfile_updated = false;
     if changed && !args.dry_run && !args.check {
-        let required: Vec<(&Path, &[u8])> = edited_manifests
+        let mut required: Vec<(&Path, &[u8])> = edited_manifests
             .iter()
-            .map(|(manifest, _)| {
-                (
-                    manifest.abs_manifest_path.as_path(),
-                    manifest.raw_content.as_bytes(),
-                )
+            .map(|(target, raw_content, _)| {
+                (target.abs_manifest_path.as_path(), raw_content.as_bytes())
             })
             .collect();
-        let optional_lock: Vec<&Path> = if edited_lockfile_toml.is_some() {
-            vec![lock_path.as_path()]
-        } else {
-            Vec::new()
-        };
-        let sync_noop_path = workspace.root.join(".lpm").join("workspace-sync-noop.json");
-        let mut invalidate_paths: Vec<PathBuf> = vec![sync_noop_path];
-        for (manifest, _) in &edited_manifests {
-            if let Some(dir) = manifest.abs_manifest_path.parent() {
+        if let LockfilePlan::Update { original_bytes, .. } = &lockfile_plan {
+            required.push((lock_path.as_path(), original_bytes.as_slice()));
+        }
+
+        let mut invalidate_paths: Vec<PathBuf> = vec![
+            workspace.root.join(".lpm").join("workspace-sync-noop.json"),
+            workspace.root.join(".lpm").join("install-hash"),
+        ];
+        for (target, _, _) in &edited_manifests {
+            if let Some(dir) = target.abs_manifest_path.parent() {
                 invalidate_paths.push(dir.join(".lpm").join("install-hash"));
             }
         }
+        invalidate_paths.sort();
+        invalidate_paths.dedup();
         let invalidate_refs: Vec<&Path> = invalidate_paths.iter().map(PathBuf::as_path).collect();
 
-        let tx = ManifestTransaction::snapshot_install_state_if_unchanged(
+        let mut tx = ManifestTransaction::snapshot_install_state_if_unchanged(
             &required,
-            &optional_lock,
+            &[],
             &invalidate_refs,
         )
         .map_err(|error| {
@@ -443,37 +600,72 @@ pub(super) fn run_migrate(
             ))
         })?;
 
-        for (manifest, updated_text) in &edited_manifests {
-            lpm_common::write_file_atomic(&manifest.abs_manifest_path, updated_text.as_bytes())
+        // Arm restore guards with original bytes first so rollback never clobbers
+        // files this transaction has not yet written.
+        for &(path, orig_bytes) in &required {
+            tx.restore_only_if_unchanged(path, orig_bytes)
                 .map_err(|error| {
                     LpmError::PackageJson(format!(
-                        "failed to write {}: {error}",
-                        manifest.abs_manifest_path.display()
+                        "failed to guard transaction path {}: {error}",
+                        path.display()
                     ))
                 })?;
         }
-        if let Some(updated_lock) = &edited_lockfile_toml {
-            lpm_common::write_file_atomic(&lock_path, updated_lock.as_bytes()).map_err(
+
+        for (target, _, updated_text) in &edited_manifests {
+            tx.restore_only_if_unchanged(&target.abs_manifest_path, updated_text.as_bytes())
+                .map_err(|error| {
+                    LpmError::PackageJson(format!(
+                        "failed to update rollback guard for {}: {error}",
+                        target.abs_manifest_path.display()
+                    ))
+                })?;
+            lpm_common::write_file_atomic(&target.abs_manifest_path, updated_text.as_bytes())
+                .map_err(|error| {
+                    LpmError::PackageJson(format!(
+                        "failed to write {}: {error}",
+                        target.abs_manifest_path.display()
+                    ))
+                })?;
+        }
+        if let LockfilePlan::Update { updated_toml, .. } = &lockfile_plan {
+            tx.restore_only_if_unchanged(&lock_path, updated_toml.as_bytes())
+                .map_err(|error| {
+                    LpmError::Lockfile(format!(
+                        "failed to update rollback guard for {}: {error}",
+                        lock_path.display()
+                    ))
+                })?;
+            lpm_common::write_file_atomic(&lock_path, updated_toml.as_bytes()).map_err(
                 |error| {
                     LpmError::Lockfile(format!("failed to update {}: {error}", lock_path.display()))
                 },
             )?;
             lockfile_updated = true;
         }
+        tx.verify_guarded_paths().map_err(|error| {
+            LpmError::PackageJson(format!(
+                "concurrent modification detected during catalog migrate: {error}"
+            ))
+        })?;
         tx.commit();
-    } else if edited_lockfile_toml.is_some() {
-        lockfile_updated = false;
+
+        // Explicitly invalidate stale fast-lane caches now that manifests/lockfile changed.
+        for path in &invalidate_paths {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     let check_failed = args.check && changed;
     let envelope = CatalogMigrateEnvelope {
         success: !check_failed,
         mode,
-        catalog: target_catalog,
-        reference: catalog_ref,
+        catalog: target_catalog.to_string(),
+        reference: catalog_ref.to_string(),
         min_workspaces: args.min_workspaces,
         resolution_neutral,
         lockfile_updated,
+        lockfile_skipped_reason,
         changed,
         migrated_count: migrated_entries.len(),
         rewritten_occurrences,
@@ -495,6 +687,20 @@ pub(super) fn run_migrate(
         return Err(LpmError::ExitCode(1));
     }
     Ok(())
+}
+
+fn redact_conflict_specifiers(
+    raw_map: BTreeMap<String, BTreeSet<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut redacted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (spec, workspaces) in raw_map {
+        let safe_spec = lpm_resolver::spec_without_url_secrets(&spec).into_owned();
+        redacted.entry(safe_spec).or_default().extend(workspaces);
+    }
+    redacted
+        .into_iter()
+        .map(|(spec, ws)| (spec, ws.into_iter().collect()))
+        .collect()
 }
 
 fn normalize_and_validate_catalog_name(raw: &str) -> Result<String, LpmError> {
@@ -539,57 +745,68 @@ fn catalog_name_from_ref(spec: &str) -> Option<&str> {
 
 fn is_migratable_registry_spec(spec: &str) -> bool {
     let trimmed = spec.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    for prefix in [
-        "workspace:",
-        "catalog:",
-        "file:",
-        "link:",
-        "portal:",
-        "patch:",
-        "npm:",
-        "jsr:",
-        "github:",
-        "gitlab:",
-        "bitbucket:",
-        "git+",
-        "git://",
-        "http://",
-        "https://",
-        "ssh://",
-        "gist:",
-        "exec:",
-    ] {
-        if lower.starts_with(prefix) {
-            return false;
-        }
-    }
-    if trimmed.starts_with("./")
-        || trimmed.starts_with("../")
-        || trimmed.starts_with('/')
-        || trimmed.starts_with("~/")
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains(':')
         || trimmed.contains('/')
-        || lower.ends_with(".tgz")
-        || lower.ends_with(".tar.gz")
+        || trimmed.contains('\\')
     {
         return false;
     }
-    true
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".tgz") || lower.ends_with(".tar.gz") {
+        return false;
+    }
+    matches!(
+        lpm_resolver::Specifier::parse(trimmed),
+        Ok(lpm_resolver::Specifier::SemverRange(_))
+    )
 }
 
 fn select_latest_semver_spec(specs: &[String]) -> Option<String> {
     let mut ranked: Vec<(Version, u8, &String)> = Vec::with_capacity(specs.len());
     for spec in specs {
         let trimmed = spec.trim();
-        if matches!(trimmed, "" | "*" | "x" | "X") {
+        if trimmed.is_empty()
+            || trimmed.contains("||")
+            || trimmed.starts_with('<')
+            || matches!(trimmed, "*" | "x" | "X")
+        {
             return None;
         }
         let req = CompactRange::parse(trimmed).ok()?;
         let min_version = req.min_version()?;
-        let kind_rank = if trimmed.starts_with('^') {
+        // Never silently unify workspaces onto a prerelease range.
+        if min_version.is_prerelease() {
+            return None;
+        }
+        // Only unify plain caret (`^`), tilde (`~`), or exact non-prerelease ranges.
+        let is_plain_simple =
+            trimmed.starts_with('^') || trimmed.starts_with('~') || req.exact_version().is_some();
+        if !is_plain_simple {
+            return None;
+        }
+        // Reject wildcard / upper-only ranges whose minimum collapses to 0.0.0
+        // unless the specifier explicitly names 0.0.0.
+        if min_version.major() == 0
+            && min_version.minor() == 0
+            && min_version.patch() == 0
+            && !trimmed.contains("0.0.0")
+        {
+            return None;
+        }
+        let kind_rank = if min_version.major() == 0 && min_version.minor() == 0 {
+            // For 0.0.x, `~0.0.3` (>=0.0.3 <0.1.0) is wider than `^0.0.3` (=0.0.3).
+            if trimmed.starts_with('~') {
+                3
+            } else if trimmed.starts_with('^') {
+                2
+            } else if req.exact_version().is_some() {
+                1
+            } else {
+                0
+            }
+        } else if trimmed.starts_with('^') {
             3
         } else if trimmed.starts_with('~') {
             2
@@ -625,124 +842,121 @@ fn section_map(pkg: &lpm_workspace::PackageJson, section: DepSection) -> &HashMa
     }
 }
 
-fn root_package_json_has_catalog_entry(
-    root_manifest: &WorkspaceManifest,
-    catalog: &str,
-    package: &str,
-    expected_spec: &str,
-) -> bool {
-    root_manifest
-        .package
-        .catalogs
-        .get(catalog)
-        .and_then(|entries| entries.get(package))
-        .map(String::as_str)
-        == Some(expected_spec)
+fn strict_importer_key(root: &Path, target: &Path) -> Result<String, LpmError> {
+    let relative = target.strip_prefix(root).map_err(|_| {
+        LpmError::Workspace(format!(
+            "workspace member '{}' is outside workspace root '{}'",
+            target.display(),
+            root.display()
+        ))
+    })?;
+    let mut importer = String::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                let value = part.to_str().ok_or_else(|| {
+                    LpmError::Workspace(format!(
+                        "workspace member path '{}' is not valid UTF-8",
+                        target.display()
+                    ))
+                })?;
+                if !importer.is_empty() {
+                    importer.push('/');
+                }
+                importer.push_str(value);
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(LpmError::Workspace(format!(
+                    "workspace member path '{}' contains unsupported path component",
+                    target.display()
+                )));
+            }
+        }
+    }
+    if importer.is_empty() {
+        importer.push('.');
+    }
+    Ok(importer)
 }
 
-fn load_workspace_manifests(
+fn collect_workspace_targets(
     workspace: &lpm_workspace::Workspace,
-) -> Result<Vec<WorkspaceManifest>, LpmError> {
-    let mut manifests = Vec::with_capacity(workspace.members.len() + 1);
-
-    let root_path = workspace.root.join("package.json");
-    let root_raw = read_text_file_capped_nofollow(&root_path, CONFIG_FILE_SIZE_CAP_BYTES).map_err(
-        |error| {
-            LpmError::PackageJson(format!(
-                "failed to read root manifest {}: {error}",
-                root_path.display()
-            ))
-        },
-    )?;
-    let root_pkg: lpm_workspace::PackageJson =
-        serde_json::from_str(lpm_common::strip_utf8_bom_str(&root_raw)).map_err(|error| {
-            LpmError::PackageJson(format!(
-                "failed to parse root manifest {}: {error}",
-                root_path.display()
-            ))
-        })?;
-    manifests.push(WorkspaceManifest {
+) -> Result<Vec<WorkspaceTarget<'_>>, LpmError> {
+    let mut targets = Vec::with_capacity(workspace.members.len() + 1);
+    targets.push(WorkspaceTarget {
         importer: ".".to_string(),
         rel_manifest_path: "package.json".to_string(),
-        abs_manifest_path: root_path,
-        raw_content: root_raw,
-        package: root_pkg,
+        abs_manifest_path: workspace.root.join("package.json"),
+        package: &workspace.root_package,
     });
 
-    let mut members: Vec<(String, PathBuf)> = Vec::with_capacity(workspace.members.len());
+    let mut seen_importers = BTreeSet::from([".".to_string()]);
+    let mut members: Vec<WorkspaceTarget<'_>> = Vec::with_capacity(workspace.members.len());
     for member in &workspace.members {
-        let rel = member.path.strip_prefix(&workspace.root).map_err(|_| {
-            LpmError::Workspace(format!(
-                "workspace member '{}' is outside workspace root '{}'",
-                member.path.display(),
-                workspace.root.display()
-            ))
-        })?;
-        let importer = rel.to_string_lossy().replace('\\', "/");
-        members.push((importer, member.path.clone()));
-    }
-    members.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (importer, member_dir) in members {
-        let abs_path = member_dir.join("package.json");
-        let raw = read_text_file_capped_nofollow(&abs_path, CONFIG_FILE_SIZE_CAP_BYTES).map_err(
-            |error| {
-                LpmError::PackageJson(format!(
-                    "failed to read member manifest {}: {error}",
-                    abs_path.display()
-                ))
-            },
-        )?;
-        let pkg: lpm_workspace::PackageJson =
-            serde_json::from_str(lpm_common::strip_utf8_bom_str(&raw)).map_err(|error| {
-                LpmError::PackageJson(format!(
-                    "failed to parse member manifest {}: {error}",
-                    abs_path.display()
-                ))
-            })?;
+        let importer = strict_importer_key(&workspace.root, &member.path)?;
+        if !seen_importers.insert(importer.clone()) {
+            return Err(LpmError::Workspace(format!(
+                "duplicate workspace importer path `{importer}`"
+            )));
+        }
         let rel_manifest_path = format!("{importer}/package.json");
-        manifests.push(WorkspaceManifest {
+        members.push(WorkspaceTarget {
             importer,
             rel_manifest_path,
-            abs_manifest_path: abs_path,
-            raw_content: raw,
-            package: pkg,
+            abs_manifest_path: member.path.join("package.json"),
+            package: &member.package,
         });
     }
-
-    Ok(manifests)
+    members.sort_by(|a, b| a.importer.cmp(&b.importer));
+    targets.extend(members);
+    Ok(targets)
 }
 
 fn verify_edited_manifests_resolution(
     workspace: &lpm_workspace::Workspace,
-    manifests: &[WorkspaceManifest],
-    edited: &[(&WorkspaceManifest, String)],
+    edited: &[(&WorkspaceTarget<'_>, String, String)],
     planned_catalog_writes: &BTreeMap<String, String>,
     target_catalog: &str,
     resolution_neutral: bool,
 ) -> Result<(), LpmError> {
-    let edited_by_importer: HashMap<&str, &str> = edited
-        .iter()
-        .map(|(manifest, text)| (manifest.importer.as_str(), text.as_str()))
-        .collect();
-
+    // Parse edited root package.json first so post_catalogs comes from the ACTUAL
+    // serialized root JSON (overlayed onto pnpm-workspace.yaml fallbacks), not an
+    // in-memory synthesis.
     let mut post_catalogs = workspace.root_package.catalogs.clone();
-    let target_entries = post_catalogs.entry(target_catalog.to_string()).or_default();
-    for (pkg, spec) in planned_catalog_writes {
-        target_entries.insert(pkg.clone(), spec.clone());
+    if let Some((root_target, _, updated_root_text)) =
+        edited.iter().find(|(target, _, _)| target.importer == ".")
+    {
+        let parsed_root: lpm_workspace::PackageJson = serde_json::from_str(
+            lpm_common::strip_utf8_bom_str(updated_root_text),
+        )
+        .map_err(|error| {
+            LpmError::PackageJson(format!(
+                "post-migration validation failed to parse {}: {error}",
+                root_target.rel_manifest_path
+            ))
+        })?;
+        let parsed_target_cat = parsed_root.catalogs.get(target_catalog);
+        for (pkg, expected_spec) in planned_catalog_writes {
+            if parsed_target_cat.and_then(|m| m.get(pkg)) != Some(expected_spec) {
+                return Err(LpmError::Workspace(format!(
+                    "aborting catalog migration: written root catalog entry `{target_catalog}.{pkg}` did not match expected specifier"
+                )));
+            }
+        }
+        for (cat_name, entries) in parsed_root.catalogs {
+            post_catalogs.entry(cat_name).or_default().extend(entries);
+        }
     }
 
-    for manifest in manifests {
-        let Some(updated_text) = edited_by_importer.get(manifest.importer.as_str()) else {
-            continue;
-        };
+    for (target, _, updated_text) in edited {
         let post_pkg: lpm_workspace::PackageJson = serde_json::from_str(
             lpm_common::strip_utf8_bom_str(updated_text),
         )
         .map_err(|error| {
             LpmError::PackageJson(format!(
                 "post-migration validation failed to parse {}: {error}",
-                manifest.rel_manifest_path
+                target.rel_manifest_path
             ))
         })?;
 
@@ -756,24 +970,31 @@ fn verify_edited_manifests_resolution(
             DepSection::OptionalDependencies,
             DepSection::PeerDependencies,
         ] {
-            let mut pre_resolved = section_map(&manifest.package, section).clone();
+            let pre_section = section_map(target.package, section);
+            let post_section = section_map(&post_pkg, section);
+            if pre_section == post_section {
+                continue;
+            }
+            let mut pre_resolved = pre_section.clone();
             lpm_workspace::resolve_catalog_protocol(
                 &mut pre_resolved,
                 &workspace.root_package.catalogs,
             )
             .map_err(|error| {
                 LpmError::Workspace(format!(
-                    "pre-migration catalog resolution check failed for {}: {error}",
-                    manifest.rel_manifest_path
+                    "pre-migration catalog resolution check failed in {} (`{}`): {error}",
+                    target.rel_manifest_path,
+                    section.json_key(),
                 ))
             })?;
 
-            let mut post_resolved = section_map(&post_pkg, section).clone();
+            let mut post_resolved = post_section.clone();
             lpm_workspace::resolve_catalog_protocol(&mut post_resolved, &post_catalogs).map_err(
                 |error| {
                     LpmError::Workspace(format!(
-                        "post-migration catalog resolution check failed for {}: {error}",
-                        manifest.rel_manifest_path
+                        "post-migration catalog resolution check failed in {} (`{}`): {error}",
+                        target.rel_manifest_path,
+                        section.json_key(),
                     ))
                 },
             )?;
@@ -782,7 +1003,7 @@ fn verify_edited_manifests_resolution(
                 return Err(LpmError::Workspace(format!(
                     "aborting catalog migration: resolved `{}` in {} changed unexpectedly",
                     section.json_key(),
-                    manifest.rel_manifest_path
+                    target.rel_manifest_path
                 )));
             }
         }
@@ -791,26 +1012,44 @@ fn verify_edited_manifests_resolution(
     Ok(())
 }
 
-fn prepare_updated_lockfile_toml(
+/// Winning non-peer dependency section for `pkg_name` matching LPM's install
+/// precedence (`optionalDependencies` > `dependencies` > `devDependencies`).
+fn winning_install_section(pkg: &lpm_workspace::PackageJson, pkg_name: &str) -> Option<DepSection> {
+    if pkg.optional_dependencies.contains_key(pkg_name) {
+        Some(DepSection::OptionalDependencies)
+    } else if pkg.dependencies.contains_key(pkg_name) {
+        Some(DepSection::Dependencies)
+    } else if pkg.dev_dependencies.contains_key(pkg_name) {
+        Some(DepSection::DevDependencies)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_lockfile_plan(
     workspace: &lpm_workspace::Workspace,
+    targets: &[WorkspaceTarget<'_>],
     lock_path: &Path,
     target_catalog: &str,
     catalog_ref: &str,
     planned_catalog_writes: &BTreeMap<String, String>,
     planned_rewrites: &BTreeMap<String, Vec<(DepSection, String, String)>>,
-) -> Result<Option<String>, LpmError> {
-    let Ok(meta) = std::fs::symlink_metadata(lock_path) else {
-        return Ok(None);
-    };
-    if lpm_common::is_symlink_or_junction(&meta) || !meta.is_file() {
-        return Ok(None);
-    }
+    serialize: bool,
+) -> LockfilePlan {
+    let raw_lock =
+        match read_text_file_capped_nofollow(lock_path, lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES)
+        {
+            Ok(content) => content,
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => return LockfilePlan::NoLockfile,
+            Err(_) => return LockfilePlan::Skipped("lockfile_unreadable"),
+        };
 
-    let Ok(mut lockfile) = lpm_lockfile::Lockfile::read_full_for_project(&workspace.root) else {
-        return Ok(None);
+    let Ok(mut lockfile) = lpm_lockfile::Lockfile::from_toml(&raw_lock) else {
+        return LockfilePlan::Skipped("lockfile_parse_error");
     };
 
-    let mut updated_root_catalogs: BTreeMap<String, BTreeMap<String, String>> = workspace
+    let pre_root_catalogs: BTreeMap<String, BTreeMap<String, String>> = workspace
         .root_package
         .catalogs
         .iter()
@@ -824,20 +1063,41 @@ fn prepare_updated_lockfile_toml(
             )
         })
         .collect();
-    let target_cat_map = updated_root_catalogs
-        .entry(target_catalog.to_string())
-        .or_default();
-    for (pkg, spec) in planned_catalog_writes {
-        target_cat_map.insert(pkg.clone(), spec.clone());
-    }
 
-    let mut changed = false;
+    let target_by_importer: HashMap<&str, &lpm_workspace::PackageJson> = targets
+        .iter()
+        .map(|t| (t.importer.as_str(), t.package))
+        .collect();
+
     if lockfile.has_workspace_projections() {
-        // Only synchronize lpm.lock when every migrated occurrence matches the
-        // pre-migration specifier currently recorded in the lockfile.
-        for (importer_key, rewrites) in planned_rewrites {
-            let Some(snapshot) = lockfile.importers.get(importer_key) else {
-                return Ok(None);
+        // 1. Verify existing lockfile catalogs match pre-migration catalogs across all importers.
+        for snapshot in lockfile.importers.values() {
+            if snapshot.catalogs != pre_root_catalogs {
+                return LockfilePlan::Skipped("stale_catalogs");
+            }
+        }
+
+        // 2. Verify rewritten occurrences match pre-migration lockfile state,
+        //    required winning deps have locked root resolutions, and all importers
+        //    agree on the locked version for each migrated catalog package.
+        let mut agreed_versions: HashMap<&str, String> = HashMap::new();
+        for (importer_key, snapshot) in &lockfile.importers {
+            if let Some(existing_cat) = snapshot.catalog_resolutions.get(target_catalog) {
+                for (pkg_name, entry) in existing_cat {
+                    if let Some(prev_ver) = agreed_versions.get(pkg_name.as_str()) {
+                        if prev_ver != &entry.version {
+                            return LockfilePlan::Skipped("divergent_locked_versions");
+                        }
+                    } else {
+                        agreed_versions.insert(pkg_name.as_str(), entry.version.clone());
+                    }
+                }
+            }
+            let Some(rewrites) = planned_rewrites.get(importer_key) else {
+                continue;
+            };
+            let Some(pkg) = target_by_importer.get(importer_key.as_str()) else {
+                return LockfilePlan::Skipped("stale_importers");
             };
             for (section, pkg_name, old_spec) in rewrites {
                 let locked_map = match section {
@@ -847,18 +1107,60 @@ fn prepare_updated_lockfile_toml(
                     DepSection::PeerDependencies => &snapshot.peer_dependencies,
                 };
                 if locked_map.get(pkg_name).map(String::as_str) != Some(old_spec.as_str()) {
-                    return Ok(None);
+                    return LockfilePlan::Skipped("stale_importers");
+                }
+                if winning_install_section(pkg, pkg_name) != Some(*section) {
+                    continue;
+                }
+                let is_optional = matches!(section, DepSection::OptionalDependencies);
+                let resolved_root = snapshot
+                    .root_resolutions
+                    .get(pkg_name)
+                    .filter(|_| !snapshot.ambient_peer_installs.contains(pkg_name));
+                match resolved_root {
+                    Some(root_res) => {
+                        if let Some(prev_ver) = agreed_versions.get(pkg_name.as_str()) {
+                            if prev_ver != &root_res.version {
+                                return LockfilePlan::Skipped("divergent_locked_versions");
+                            }
+                        } else {
+                            agreed_versions.insert(pkg_name.as_str(), root_res.version.clone());
+                        }
+                    }
+                    None if is_optional => {}
+                    None => return LockfilePlan::Skipped("missing_root_resolution"),
                 }
             }
         }
+        // Also ensure every rewritten importer exists in the lockfile.
+        for importer_key in planned_rewrites.keys() {
+            if !lockfile.importers.contains_key(importer_key) {
+                return LockfilePlan::Skipped("stale_importers");
+            }
+        }
+
+        if !serialize {
+            return LockfilePlan::WouldUpdate;
+        }
+
+        let mut changed = false;
         for (importer_key, snapshot) in &mut lockfile.importers {
-            if snapshot.catalogs != updated_root_catalogs {
-                snapshot.catalogs = updated_root_catalogs.clone();
-                changed = true;
+            if !planned_catalog_writes.is_empty() {
+                let cat_map = snapshot
+                    .catalogs
+                    .entry(target_catalog.to_string())
+                    .or_default();
+                for (pkg, spec) in planned_catalog_writes {
+                    if cat_map.get(pkg) != Some(spec) {
+                        cat_map.insert(pkg.clone(), spec.clone());
+                        changed = true;
+                    }
+                }
             }
             let Some(rewrites) = planned_rewrites.get(importer_key) else {
                 continue;
             };
+            let pkg = target_by_importer[importer_key.as_str()];
             for (section, pkg_name, old_spec) in rewrites {
                 let target_map = match section {
                     DepSection::Dependencies => &mut snapshot.dependencies,
@@ -870,7 +1172,7 @@ fn prepare_updated_lockfile_toml(
                     target_map.insert(pkg_name.clone(), catalog_ref.to_string());
                     changed = true;
                 }
-                if !matches!(section, DepSection::PeerDependencies)
+                if winning_install_section(pkg, pkg_name) == Some(*section)
                     && let Some(root_res) = snapshot.root_resolutions.get(pkg_name)
                     && !snapshot.ambient_peer_installs.contains(pkg_name)
                 {
@@ -890,10 +1192,22 @@ fn prepare_updated_lockfile_toml(
                 }
             }
         }
-    } else if let Some(snapshot) = lockfile.importers.get_mut(".") {
-        if planned_rewrites.keys().any(|key| key != ".") {
-            return Ok(None);
+        if !changed {
+            return LockfilePlan::NoLockfile;
         }
+    } else {
+        let Some(snapshot) = lockfile.importers.get_mut(".") else {
+            return LockfilePlan::Skipped("stale_importers");
+        };
+        if planned_rewrites.keys().any(|key| key != ".") {
+            return LockfilePlan::Skipped("stale_importers");
+        }
+        if snapshot.catalogs != pre_root_catalogs {
+            return LockfilePlan::Skipped("stale_catalogs");
+        }
+        let Some(root_pkg) = target_by_importer.get(".") else {
+            return LockfilePlan::Skipped("stale_importers");
+        };
         if let Some(rewrites) = planned_rewrites.get(".") {
             for (section, pkg_name, old_spec) in rewrites {
                 let locked_map = match section {
@@ -903,13 +1217,34 @@ fn prepare_updated_lockfile_toml(
                     DepSection::PeerDependencies => &snapshot.peer_dependencies,
                 };
                 if locked_map.get(pkg_name).map(String::as_str) != Some(old_spec.as_str()) {
-                    return Ok(None);
+                    return LockfilePlan::Skipped("stale_importers");
+                }
+                if winning_install_section(root_pkg, pkg_name) == Some(*section)
+                    && !matches!(section, DepSection::OptionalDependencies)
+                    && (!lockfile.root_resolutions.contains_key(pkg_name)
+                        || lockfile.ambient_peer_installs.contains(pkg_name))
+                {
+                    return LockfilePlan::Skipped("missing_root_resolution");
                 }
             }
         }
-        if snapshot.catalogs != updated_root_catalogs {
-            snapshot.catalogs = updated_root_catalogs.clone();
-            changed = true;
+
+        if !serialize {
+            return LockfilePlan::WouldUpdate;
+        }
+
+        let mut changed = false;
+        if !planned_catalog_writes.is_empty() {
+            let cat_map = snapshot
+                .catalogs
+                .entry(target_catalog.to_string())
+                .or_default();
+            for (pkg, spec) in planned_catalog_writes {
+                if cat_map.get(pkg) != Some(spec) {
+                    cat_map.insert(pkg.clone(), spec.clone());
+                    changed = true;
+                }
+            }
         }
         if let Some(rewrites) = planned_rewrites.get(".") {
             for (section, pkg_name, old_spec) in rewrites {
@@ -923,7 +1258,7 @@ fn prepare_updated_lockfile_toml(
                     target_map.insert(pkg_name.clone(), catalog_ref.to_string());
                     changed = true;
                 }
-                if !matches!(section, DepSection::PeerDependencies)
+                if winning_install_section(root_pkg, pkg_name) == Some(*section)
                     && let Some(root_res) = lockfile.root_resolutions.get(pkg_name)
                     && !lockfile.ambient_peer_installs.contains(pkg_name)
                 {
@@ -943,19 +1278,21 @@ fn prepare_updated_lockfile_toml(
                 }
             }
         }
+        if !changed {
+            return LockfilePlan::NoLockfile;
+        }
     }
 
-    if !changed {
-        return Ok(None);
+    let Ok(updated_toml) = lockfile.to_toml() else {
+        return LockfilePlan::Skipped("lockfile_serialize_error");
+    };
+    if updated_toml.len() as u64 > lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES {
+        return LockfilePlan::Skipped("size_cap_exceeded");
     }
-
-    let serialized = lockfile.to_toml().map_err(|error| {
-        LpmError::Lockfile(format!(
-            "failed to serialize updated {}: {error}",
-            lock_path.display()
-        ))
-    })?;
-    Ok(Some(serialized))
+    LockfilePlan::Update {
+        original_bytes: raw_lock.into_bytes(),
+        updated_toml,
+    }
 }
 
 fn print_human_report(report: &CatalogMigrateEnvelope) {
@@ -1006,9 +1343,9 @@ fn print_human_report(report: &CatalogMigrateEnvelope) {
                     "Updated {} file(s) including lpm.lock (resolution-neutral).",
                     report.files_modified.len()
                 );
-            } else if !report.resolution_neutral {
+            } else if let Some(reason) = report.lockfile_skipped_reason {
                 println!(
-                    "Updated {} manifest(s). Run `lpm install` to reconcile lpm.lock with unified specifiers.",
+                    "Updated {} manifest(s). lpm.lock was not updated ({reason}); run `lpm install` to reconcile.",
                     report.files_modified.len()
                 );
             } else {
@@ -1065,6 +1402,9 @@ mod tests {
             "https://example.com/pkg.tgz",
             "./local.tgz",
             "../local.tar.gz",
+            "..\\local",
+            "C:\\local\\pkg",
+            "unknown:package",
             "user/repo#main",
         ] {
             assert!(
@@ -1089,7 +1429,7 @@ mod tests {
     }
 
     #[test]
-    fn conflict_latest_picks_highest_semver_and_rejects_wildcards_or_tags() {
+    fn conflict_latest_picks_highest_semver_and_rejects_incomparable_ranges() {
         assert_eq!(
             select_latest_semver_spec(&["^18.2.0".into(), "^18.3.1".into()]),
             Some("^18.3.1".into())
@@ -1098,8 +1438,30 @@ mod tests {
             select_latest_semver_spec(&["~1.2.0".into(), "^1.2.0".into()]),
             Some("^1.2.0".into())
         );
+        // For 0.0.x, ~0.0.3 (>=0.0.3 <0.1.0) is wider than ^0.0.3 (=0.0.3).
+        assert_eq!(
+            select_latest_semver_spec(&["^0.0.3".into(), "~0.0.3".into()]),
+            Some("~0.0.3".into())
+        );
+        // Reject wildcards, upper-only ranges, disjunctions, and dist-tags.
         assert_eq!(
             select_latest_semver_spec(&["^1.0.0".into(), "*".into()]),
+            None
+        );
+        assert_eq!(
+            select_latest_semver_spec(&["^1.0.0".into(), "*.*.*".into()]),
+            None
+        );
+        assert_eq!(
+            select_latest_semver_spec(&["<10.0.0".into(), "<2.0.0".into()]),
+            None
+        );
+        assert_eq!(
+            select_latest_semver_spec(&["^1.0.0 || ^2.0.0".into(), "^1.5.0".into()]),
+            None
+        );
+        assert_eq!(
+            select_latest_semver_spec(&["^1.0.0".into(), "^2.0.0-beta.1".into()]),
             None
         );
         assert_eq!(
@@ -1109,7 +1471,25 @@ mod tests {
     }
 
     #[test]
-    fn catalog_name_normalization_and_validation() {
+    fn conflict_report_redacts_embedded_url_secrets() {
+        let map = BTreeMap::from([
+            (
+                "https://user:supersecret@example.com/pkg.tgz".to_string(),
+                BTreeSet::from(["catalog:default".to_string()]),
+            ),
+            (
+                "^1.0.0".to_string(),
+                BTreeSet::from(["packages/a".to_string(), "packages/b".to_string()]),
+            ),
+        ]);
+        let redacted = redact_conflict_specifiers(map);
+        let serialized = serde_json::to_string(&redacted).unwrap();
+        assert!(!serialized.contains("supersecret"));
+        assert!(!serialized.contains("user:"));
+    }
+
+    #[test]
+    fn catalog_name_validation_normalizes_default_and_rejects_whitespace_or_prefix() {
         assert_eq!(
             normalize_and_validate_catalog_name("default").unwrap(),
             "default"

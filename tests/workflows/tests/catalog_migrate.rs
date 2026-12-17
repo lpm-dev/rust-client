@@ -475,3 +475,358 @@ fn catalog_migrate_rejects_non_workspace_and_invalid_arguments() {
     let bad_cat_json: serde_json::Value = serde_json::from_slice(&bad_cat.stdout).unwrap();
     assert_eq!(bad_cat_json["error_code"], "config");
 }
+
+#[tokio::test]
+async fn catalog_migrate_skips_workspace_members_declared_with_plain_semver_ranges() {
+    let mock = MockRegistry::start().await;
+    mount_pkg(&mock, "ext-shared", "1.0.0").await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "npm-ws-member-range",
+  "private": true,
+  "workspaces": ["packages/*"]
+}
+"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "dependencies": {
+    "@ws/shared-lib": "^1.0.0",
+    "ext-shared": "^1.0.0"
+  }
+}
+"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+  "name": "@ws/b",
+  "dependencies": {
+    "@ws/shared-lib": "^1.0.0",
+    "ext-shared": "^1.0.0"
+  }
+}
+"#,
+    );
+    project.write_file(
+        "packages/shared-lib/package.json",
+        r#"{
+  "name": "@ws/shared-lib",
+  "version": "1.0.0"
+}
+"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "initial install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let migrated = lpm(&project)
+        .args(["--json", "catalog", "migrate"])
+        .output()
+        .unwrap();
+    assert!(
+        migrated.status.success(),
+        "migrate failed: {}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&migrated.stdout).unwrap();
+    assert_eq!(json["migrated_count"], 1);
+    assert_eq!(json["migrated"][0]["package"], "ext-shared");
+    assert_eq!(json["lockfile_updated"], true);
+
+    // `catalog show --resolved` must succeed cleanly because @ws/shared-lib was not hoisted.
+    let resolved = lpm(&project)
+        .args(["--json", "catalog", "show", "--resolved"])
+        .output()
+        .unwrap();
+    assert!(
+        resolved.status.success(),
+        "catalog show --resolved failed: {}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    let resolved_json: serde_json::Value = serde_json::from_slice(&resolved.stdout).unwrap();
+    assert_eq!(resolved_json["count"], 1);
+    assert_eq!(resolved_json["entries"][0]["package"], "ext-shared");
+}
+
+#[tokio::test]
+async fn catalog_migrate_skips_lockfile_update_when_root_catalogs_drifted_before_migration() {
+    let mock = MockRegistry::start().await;
+    mount_pkg(&mock, "existing-cat-pkg", "1.0.0").await;
+    mount_pkg(&mock, "new-shared-pkg", "1.0.0").await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "stale-cat-ws",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalogs": {
+    "default": {
+      "existing-cat-pkg": "^1.0.0"
+    }
+  }
+}
+"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "dependencies": {
+    "existing-cat-pkg": "catalog:",
+    "new-shared-pkg": "^1.0.0"
+  }
+}
+"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+  "name": "@ws/b",
+  "dependencies": {
+    "new-shared-pkg": "^1.0.0"
+  }
+}
+"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(install.status.success());
+
+    // Hand-edit an unrelated catalog entry without re-running `lpm install`.
+    project.write_file(
+        "package.json",
+        r#"{
+  "name": "stale-cat-ws",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalogs": {
+    "default": {
+      "existing-cat-pkg": "~1.0.0"
+    }
+  }
+}
+"#,
+    );
+    let lock_before = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+
+    let migrated = lpm(&project)
+        .args(["--json", "catalog", "migrate"])
+        .output()
+        .unwrap();
+    assert!(migrated.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&migrated.stdout).unwrap();
+    assert_eq!(json["migrated_count"], 1);
+    assert_eq!(json["lockfile_updated"], false);
+    assert_eq!(json["lockfile_skipped_reason"], "stale_catalogs");
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("lpm.lock")).unwrap(),
+        lock_before,
+        "stale lpm.lock must remain untouched so catalog drift is not concealed"
+    );
+}
+
+#[tokio::test]
+async fn catalog_migrate_skips_lockfile_update_when_importers_lock_different_versions() {
+    let mock = MockRegistry::start().await;
+    let tarball_1 = make_tarball_from_pkg_json(
+        serde_json::json!({ "name": "drift-pkg", "version": "1.0.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = '1.0.0';\n")],
+    );
+    let tarball_2 = make_tarball_from_pkg_json(
+        serde_json::json!({ "name": "drift-pkg", "version": "1.1.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = '1.1.0';\n")],
+    );
+    let mut packument = mock.package_metadata("drift-pkg", "1.0.0", &tarball_1);
+    let packument_2 = mock.package_metadata("drift-pkg", "1.1.0", &tarball_2);
+    packument["dist-tags"]["latest"] = serde_json::json!("1.1.0");
+    packument["versions"]["1.1.0"] = packument_2["versions"]["1.1.0"].clone();
+    Mock::given(method("GET"))
+        .and(path("/drift-pkg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&packument))
+        .mount(mock.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(MockRegistry::tarball_path("drift-pkg", "1.0.0")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tarball_1)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(mock.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(MockRegistry::tarball_path("drift-pkg", "1.1.0")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tarball_2)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(mock.server())
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "divergent-lock-ws",
+  "private": true,
+  "workspaces": ["packages/*"]
+}
+"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "dependencies": { "drift-pkg": "1.0.0" }
+}
+"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+  "name": "@ws/b",
+  "dependencies": { "drift-pkg": "^1.0.0" }
+}
+"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(install.status.success());
+
+    // Now make packages/a declare "^1.0.0" and update its importer snapshot in lpm.lock
+    // to simulate staggered installs where a locked 1.0.0 and b locked 1.1.0 under "^1.0.0".
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "dependencies": { "drift-pkg": "^1.0.0" }
+}
+"#,
+    );
+    let lock_path = project.path().join("lpm.lock");
+    let mut lock_text = std::fs::read_to_string(&lock_path).unwrap();
+    lock_text = lock_text.replace("drift-pkg = \"1.0.0\"", "drift-pkg = \"^1.0.0\"");
+    std::fs::write(&lock_path, &lock_text).unwrap();
+
+    let migrated = lpm(&project)
+        .args(["--json", "catalog", "migrate"])
+        .output()
+        .unwrap();
+    assert!(migrated.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&migrated.stdout).unwrap();
+    assert_eq!(json["migrated_count"], 1);
+    assert_eq!(json["lockfile_updated"], false);
+    assert_eq!(json["lockfile_skipped_reason"], "divergent_locked_versions");
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), lock_text);
+}
+
+#[test]
+fn catalog_migrate_include_peer_never_narrows_peer_ranges_and_skips_prereleases() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "peer-safe-ws",
+  "private": true,
+  "workspaces": ["packages/*"]
+}
+"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "devDependencies": { "react": "^18.2.0", "beta-lib": "^1.0.0" },
+  "peerDependencies": { "react": ">=18" }
+}
+"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+  "name": "@ws/b",
+  "devDependencies": { "react": "^19.0.0", "beta-lib": "^2.0.0-beta.1" },
+  "peerDependencies": { "react": ">=18" }
+}
+"#,
+    );
+
+    let output = lpm(&project)
+        .args([
+            "--json",
+            "catalog",
+            "migrate",
+            "--include-peer",
+            "--allow-conflict-latest",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["migrated_count"], 1);
+    assert_eq!(json["migrated"][0]["package"], "react");
+    assert_eq!(json["migrated"][0]["specifier"], "^19.0.0");
+    assert_eq!(json["conflict_count"], 1);
+    assert_eq!(json["conflicts"][0]["package"], "beta-lib");
+
+    let pkg_a: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(project.path().join("packages/a/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pkg_a["devDependencies"]["react"], "catalog:");
+    assert_eq!(
+        pkg_a["peerDependencies"]["react"], ">=18",
+        "peerDependencies range must never be narrowed by --allow-conflict-latest"
+    );
+}
+
+#[test]
+fn catalog_migrate_refuses_non_string_existing_catalog_entry_without_mutating() {
+    let root_initial = r#"{
+  "name": "bad-cat-ws",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalogs": {
+    "default": {
+      "shared-dep": { "version": "^1.0.0" }
+    }
+  }
+}
+"#;
+    let project = TempProject::empty(root_initial);
+    project.write_file(
+        "packages/a/package.json",
+        r#"{ "name": "@ws/a", "dependencies": { "shared-dep": "^1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{ "name": "@ws/b", "dependencies": { "shared-dep": "^1.0.0" } }"#,
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "catalog", "migrate"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "must refuse to overwrite non-string catalog entry"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("package.json")).unwrap(),
+        root_initial
+    );
+}

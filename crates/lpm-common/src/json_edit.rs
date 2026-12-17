@@ -3,9 +3,10 @@
 //! Edits string entries (and creates missing intermediate objects) by locating
 //! exact byte spans in the original JSON source, preserving indentation
 //! (spaces/tabs), line endings (`\r\n` vs `\n`), key ordering, UTF-8 BOM,
-//! trailing newline presence, and untouched entries byte-for-byte.
+//! trailing newline presence, compact spacing, and untouched entries
+//! byte-for-byte.
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::utf8_bom::strip_utf8_bom_str;
@@ -57,128 +58,274 @@ impl JsonDocument {
         self.raw
     }
 
+    /// Reject duplicate keys inside the object located at `path` (if present).
+    /// Returns `Ok(())` when the path does not exist or has unique keys.
+    pub fn ensure_unique_keys_at_path(&self, path: &[&str]) -> Result<(), JsonEditError> {
+        let bom_len = self.raw.len() - strip_utf8_bom_str(&self.raw).len();
+        let root = parse_root_object(&self.raw, bom_len)?;
+        let mut current = &root;
+        ensure_object_has_unique_keys(current)?;
+        for &segment in path {
+            let Some(entry) = current.entries.iter().find(|entry| entry.key == segment) else {
+                return Ok(());
+            };
+            match &entry.value {
+                JsonNode::Object(child) => {
+                    ensure_object_has_unique_keys(child)?;
+                    current = child;
+                }
+                _ => {
+                    return Err(JsonEditError::new(format!(
+                        "expected JSON object at `{segment}`"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Set the string value at `path` (e.g. `["dependencies", "react"]` or
     /// `["catalogs", "default", "react"]`), creating missing intermediate
     /// objects if needed.
     ///
     /// Returns `Ok(true)` if the document was modified, or `Ok(false)` if the
-    /// key already held the exact same string value.
+    /// key already held the exact same string value. Leaves the document
+    /// untouched on any error.
     pub fn set_string_at_path(
         &mut self,
         path: &[&str],
         value: &str,
     ) -> Result<bool, JsonEditError> {
-        if path.is_empty() {
-            return Err(JsonEditError::new("JSON edit path must not be empty"));
+        self.set_strings_at_paths(&[(path, value)])
+    }
+
+    /// Apply a batch of string edits in a single parse and single linear string
+    /// rewrite pass, validating the resulting document once before committing.
+    ///
+    /// Rejects non-object intermediates, existing non-string leaf values, and
+    /// duplicate keys in traversed objects without mutating `self`.
+    pub fn set_strings_at_paths(
+        &mut self,
+        edits: &[(&[&str], &str)],
+    ) -> Result<bool, JsonEditError> {
+        if edits.is_empty() {
+            return Ok(false);
         }
 
         let bom_len = self.raw.len() - strip_utf8_bom_str(&self.raw).len();
         let root = parse_root_object(&self.raw, bom_len)?;
         let eol = detect_eol(&self.raw);
         let indent_unit = detect_indent_unit(&self.raw, &root);
+        let root_is_compact = is_single_line_non_empty(&self.raw, &root);
 
-        let mut current = &root;
-        let mut depth = 0usize;
-        while depth + 1 < path.len() {
-            let segment = path[depth];
-            ensure_no_duplicate_keys(current, segment)?;
-            if let Some(entry) = current.entries.iter().find(|entry| entry.key == segment) {
+        let mut replacements: BTreeMap<(usize, usize), String> = BTreeMap::new();
+        let mut insertions: BTreeMap<usize, ObjectInsertion<'_>> = BTreeMap::new();
+
+        for &(path, value) in edits {
+            if path.is_empty() {
+                return Err(JsonEditError::new("JSON edit path must not be empty"));
+            }
+
+            let mut current = &root;
+            ensure_object_has_unique_keys(current)?;
+            let mut depth = 0usize;
+            while depth + 1 < path.len() {
+                let segment = path[depth];
+                if let Some(entry) = current.entries.iter().find(|entry| entry.key == segment) {
+                    match &entry.value {
+                        JsonNode::Object(child) => {
+                            ensure_object_has_unique_keys(child)?;
+                            current = child;
+                            depth += 1;
+                        }
+                        _ => {
+                            return Err(JsonEditError::new(format!(
+                                "cannot traverse non-object JSON key `{segment}`"
+                            )));
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            let leaf_key = path[depth];
+            if depth + 1 == path.len()
+                && let Some(entry) = current.entries.iter().find(|entry| entry.key == leaf_key)
+            {
                 match &entry.value {
-                    JsonNode::Object(child) => {
-                        current = child;
-                        depth += 1;
+                    JsonNode::String(existing) => {
+                        if existing == value {
+                            continue;
+                        }
+                        let encoded = encode_json_string(value)?;
+                        replacements.insert(entry.value_span, encoded);
+                        continue;
                     }
                     _ => {
                         return Err(JsonEditError::new(format!(
-                            "cannot traverse non-object JSON key `{segment}`"
+                            "refusing to overwrite non-string JSON value at `{leaf_key}`"
                         )));
                     }
                 }
+            }
+
+            let remaining = &path[depth..];
+            let entry_ins =
+                insertions
+                    .entry(current.open_brace)
+                    .or_insert_with(|| ObjectInsertion {
+                        object: current,
+                        depth,
+                        tree: BTreeMap::new(),
+                    });
+            insert_into_tree(&mut entry_ins.tree, remaining, value)?;
+        }
+
+        if replacements.is_empty() && insertions.is_empty() {
+            return Ok(false);
+        }
+
+        let mut spans: Vec<(usize, usize, String)> =
+            Vec::with_capacity(replacements.len() + insertions.len());
+        for ((start, end), replacement) in replacements {
+            spans.push((start, end, replacement));
+        }
+
+        for ins in insertions.into_values() {
+            let obj = ins.object;
+            let colon_sep = detect_colon_sep(&self.raw, obj);
+            let compact = is_single_line_non_empty(&self.raw, obj)
+                || (obj.entries.is_empty() && root_is_compact);
+
+            if obj.entries.is_empty() {
+                if compact {
+                    let comma_sep = detect_compact_comma_sep(&self.raw, &root);
+                    let formatted = format_compact_tree(&ins.tree, colon_sep, comma_sep)?;
+                    spans.push((
+                        obj.open_brace,
+                        obj.close_brace + 1,
+                        format!("{{{formatted}}}"),
+                    ));
+                } else {
+                    let parent_indent = if ins.depth == 0 {
+                        String::new()
+                    } else {
+                        line_indent_at(&self.raw, obj.open_brace)
+                    };
+                    let entry_indent = format!("{parent_indent}{indent_unit}");
+                    let formatted = format_multiline_tree(
+                        &ins.tree,
+                        &entry_indent,
+                        indent_unit,
+                        colon_sep,
+                        eol,
+                    )?;
+                    spans.push((
+                        obj.open_brace,
+                        obj.close_brace + 1,
+                        format!("{{{eol}{entry_indent}{formatted}{eol}{parent_indent}}}"),
+                    ));
+                }
+            } else if compact {
+                let last = obj.entries.last().expect("checked non-empty");
+                let comma_sep = detect_compact_comma_sep(&self.raw, obj);
+                let formatted = format_compact_tree(&ins.tree, colon_sep, comma_sep)?;
+                spans.push((
+                    last.value_span.1,
+                    last.value_span.1,
+                    format!("{comma_sep}{formatted}"),
+                ));
             } else {
-                break;
+                let last = obj.entries.last().expect("checked non-empty");
+                let entry_indent = line_indent_at(&self.raw, last.key_span.0);
+                let formatted =
+                    format_multiline_tree(&ins.tree, &entry_indent, indent_unit, colon_sep, eol)?;
+                spans.push((
+                    last.value_span.1,
+                    last.value_span.1,
+                    format!(",{eol}{entry_indent}{formatted}"),
+                ));
             }
         }
 
-        let leaf_key = path[depth];
-        ensure_no_duplicate_keys(current, leaf_key)?;
-        if depth + 1 == path.len()
-            && let Some(entry) = current.entries.iter().find(|entry| entry.key == leaf_key)
-        {
-            if let JsonNode::String(existing) = &entry.value
-                && existing == value
-            {
-                return Ok(false);
+        spans.sort_by_key(|(start, end, _)| (*start, *end));
+        let mut candidate = String::with_capacity(self.raw.len() + 256);
+        let mut cursor = 0usize;
+        for (start, end, text) in spans {
+            if start < cursor || end < start || end > self.raw.len() {
+                return Err(JsonEditError::new(
+                    "overlapping or out-of-bounds JSON edit span".to_string(),
+                ));
             }
-            let encoded = encode_json_string(value)?;
-            self.raw
-                .replace_range(entry.value_span.0..entry.value_span.1, &encoded);
-            self.validate_post_edit()?;
-            return Ok(true);
+            candidate.push_str(&self.raw[cursor..start]);
+            candidate.push_str(&text);
+            cursor = end;
         }
+        candidate.push_str(&self.raw[cursor..]);
 
-        let remaining = &path[depth..];
-        let encoded_leaf = encode_json_string(value)?;
-        let colon_sep = detect_colon_sep(&self.raw, current);
-        let closing_indent = line_indent_at(&self.raw, current.close_brace);
-        let compact = is_single_line_non_empty(&self.raw, current);
-
-        if current.entries.is_empty() {
-            let parent_indent = if depth == 0 {
-                String::new()
-            } else {
-                line_indent_at(&self.raw, current.open_brace)
-            };
-            let entry_indent = format!("{parent_indent}{indent_unit}");
-            let formatted = format_nested_entry(
-                remaining,
-                &encoded_leaf,
-                &entry_indent,
-                indent_unit,
-                colon_sep,
-                eol,
-            )?;
-            let replacement = format!("{{{eol}{entry_indent}{formatted}{eol}{parent_indent}}}");
-            self.raw
-                .replace_range(current.open_brace..=current.close_brace, &replacement);
-        } else if compact {
-            let last = current.entries.last().expect("checked non-empty");
-            let formatted = format_compact_nested_entry(remaining, &encoded_leaf, colon_sep)?;
-            let insertion = format!(", {formatted}");
-            self.raw.insert_str(last.value_span.1, &insertion);
-        } else {
-            let last = current.entries.last().expect("checked non-empty");
-            let entry_indent = line_indent_at(&self.raw, last.key_span.0);
-            let formatted = format_nested_entry(
-                remaining,
-                &encoded_leaf,
-                &entry_indent,
-                indent_unit,
-                colon_sep,
-                eol,
-            )?;
-            let insertion = format!(",{eol}{entry_indent}{formatted}");
-            let _ = closing_indent;
-            self.raw.insert_str(last.value_span.1, &insertion);
-        }
-
-        self.validate_post_edit()?;
+        validate_json_document(&candidate)?;
+        self.raw = candidate;
         Ok(true)
-    }
-
-    fn validate_post_edit(&self) -> Result<(), JsonEditError> {
-        serde_json::from_str::<serde_json::Value>(strip_utf8_bom_str(&self.raw)).map_err(
-            |error| JsonEditError::new(format!("edited JSON failed validation: {error}")),
-        )?;
-        Ok(())
     }
 }
 
-fn ensure_no_duplicate_keys(object: &JsonObject, target_key: &str) -> Result<(), JsonEditError> {
-    let mut seen = HashSet::with_capacity(object.entries.len());
-    for entry in &object.entries {
-        if !seen.insert(entry.key.as_str()) && entry.key == target_key {
+struct ObjectInsertion<'a> {
+    object: &'a JsonObject,
+    depth: usize,
+    tree: BTreeMap<String, InsertNode>,
+}
+
+enum InsertNode {
+    Leaf(String),
+    Object(BTreeMap<String, InsertNode>),
+}
+
+fn insert_into_tree(
+    tree: &mut BTreeMap<String, InsertNode>,
+    path: &[&str],
+    value: &str,
+) -> Result<(), JsonEditError> {
+    let key = path[0].to_string();
+    if path.len() == 1 {
+        match tree.get(&key) {
+            Some(InsertNode::Object(_)) => {
+                return Err(JsonEditError::new(format!(
+                    "conflicting JSON batch edit at `{key}`"
+                )));
+            }
+            _ => {
+                tree.insert(key, InsertNode::Leaf(value.to_string()));
+                return Ok(());
+            }
+        }
+    }
+    let child = tree
+        .entry(key.clone())
+        .or_insert_with(|| InsertNode::Object(BTreeMap::new()));
+    match child {
+        InsertNode::Object(map) => insert_into_tree(map, &path[1..], value),
+        InsertNode::Leaf(_) => Err(JsonEditError::new(format!(
+            "conflicting JSON batch edit at `{key}`"
+        ))),
+    }
+}
+
+fn validate_json_document(raw: &str) -> Result<(), JsonEditError> {
+    serde_json::from_str::<serde_json::Value>(strip_utf8_bom_str(raw))
+        .map_err(|error| JsonEditError::new(format!("edited JSON failed validation: {error}")))?;
+    Ok(())
+}
+
+fn ensure_object_has_unique_keys(object: &JsonObject) -> Result<(), JsonEditError> {
+    for (idx, entry) in object.entries.iter().enumerate() {
+        if object.entries[idx + 1..]
+            .iter()
+            .any(|other| other.key == entry.key)
+        {
             return Err(JsonEditError::new(format!(
-                "duplicate JSON key `{target_key}` prevents unambiguous editing"
+                "duplicate JSON key `{}` prevents unambiguous editing",
+                entry.key
             )));
         }
     }
@@ -214,6 +361,22 @@ fn detect_colon_sep<'a>(raw: &'a str, object: &JsonObject) -> &'a str {
     ": "
 }
 
+fn detect_compact_comma_sep<'a>(raw: &'a str, object: &JsonObject) -> &'a str {
+    if object.entries.len() >= 2 {
+        let prev = &object.entries[object.entries.len() - 2];
+        let next = &object.entries[object.entries.len() - 1];
+        let gap = &raw[prev.value_span.1..next.key_span.0];
+        if !gap.contains('\n') && !gap.contains('\r') && gap.starts_with(',') {
+            return gap;
+        }
+    }
+    if detect_colon_sep(raw, object) == ":" {
+        ","
+    } else {
+        ", "
+    }
+}
+
 fn is_single_line_non_empty(raw: &str, object: &JsonObject) -> bool {
     !object.entries.is_empty() && !raw[object.open_brace..=object.close_brace].contains('\n')
 }
@@ -233,43 +396,54 @@ fn line_indent_at(raw: &str, byte_pos: usize) -> String {
     line_indent_slice(raw, byte_pos).to_string()
 }
 
-fn format_nested_entry(
-    remaining: &[&str],
-    encoded_leaf: &str,
+fn format_multiline_tree(
+    tree: &BTreeMap<String, InsertNode>,
     entry_indent: &str,
     indent_unit: &str,
     colon_sep: &str,
     eol: &str,
 ) -> Result<String, JsonEditError> {
-    let encoded_key = encode_json_string(remaining[0])?;
-    if remaining.len() == 1 {
-        return Ok(format!("{encoded_key}{colon_sep}{encoded_leaf}"));
+    let mut parts = Vec::with_capacity(tree.len());
+    for (key, node) in tree {
+        let encoded_key = encode_json_string(key)?;
+        match node {
+            InsertNode::Leaf(value) => {
+                let encoded_val = encode_json_string(value)?;
+                parts.push(format!("{encoded_key}{colon_sep}{encoded_val}"));
+            }
+            InsertNode::Object(children) => {
+                let child_indent = format!("{entry_indent}{indent_unit}");
+                let inner =
+                    format_multiline_tree(children, &child_indent, indent_unit, colon_sep, eol)?;
+                parts.push(format!(
+                    "{encoded_key}{colon_sep}{{{eol}{child_indent}{inner}{eol}{entry_indent}}}"
+                ));
+            }
+        }
     }
-    let child_indent = format!("{entry_indent}{indent_unit}");
-    let inner = format_nested_entry(
-        &remaining[1..],
-        encoded_leaf,
-        &child_indent,
-        indent_unit,
-        colon_sep,
-        eol,
-    )?;
-    Ok(format!(
-        "{encoded_key}{colon_sep}{{{eol}{child_indent}{inner}{eol}{entry_indent}}}"
-    ))
+    Ok(parts.join(&format!(",{eol}{entry_indent}")))
 }
 
-fn format_compact_nested_entry(
-    remaining: &[&str],
-    encoded_leaf: &str,
+fn format_compact_tree(
+    tree: &BTreeMap<String, InsertNode>,
     colon_sep: &str,
+    comma_sep: &str,
 ) -> Result<String, JsonEditError> {
-    let encoded_key = encode_json_string(remaining[0])?;
-    if remaining.len() == 1 {
-        return Ok(format!("{encoded_key}{colon_sep}{encoded_leaf}"));
+    let mut parts = Vec::with_capacity(tree.len());
+    for (key, node) in tree {
+        let encoded_key = encode_json_string(key)?;
+        match node {
+            InsertNode::Leaf(value) => {
+                let encoded_val = encode_json_string(value)?;
+                parts.push(format!("{encoded_key}{colon_sep}{encoded_val}"));
+            }
+            InsertNode::Object(children) => {
+                let inner = format_compact_tree(children, colon_sep, comma_sep)?;
+                parts.push(format!("{encoded_key}{colon_sep}{{{inner}}}"));
+            }
+        }
     }
-    let inner = format_compact_nested_entry(&remaining[1..], encoded_leaf, colon_sep)?;
-    Ok(format!("{encoded_key}{colon_sep}{{{inner}}}"))
+    Ok(parts.join(comma_sep))
 }
 
 #[derive(Debug)]
@@ -393,7 +567,7 @@ impl<'a> Parser<'a> {
                 Ok(JsonNode::String(decoded))
             }
             Some(b'[') => {
-                self.parse_array()?;
+                self.skip_array()?;
                 Ok(JsonNode::Other)
             }
             Some(_) => {
@@ -406,7 +580,52 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_array(&mut self) -> Result<(), JsonEditError> {
+    fn skip_value(&mut self) -> Result<(), JsonEditError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.skip_object(),
+            Some(b'[') => self.skip_array(),
+            Some(b'"') => self.skip_string(),
+            Some(_) => self.parse_primitive(),
+            None => Err(JsonEditError::new(
+                "unexpected EOF while parsing JSON value",
+            )),
+        }
+    }
+
+    fn skip_object(&mut self) -> Result<(), JsonEditError> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_ws();
+            self.skip_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(JsonEditError::new("expected `:` after JSON object key"));
+            }
+            self.pos += 1;
+            self.skip_value()?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => {
+                    return Err(JsonEditError::new(
+                        "expected `,` or `}` in JSON object".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn skip_array(&mut self) -> Result<(), JsonEditError> {
         self.pos += 1; // '['
         self.skip_ws();
         if self.peek() == Some(b']') {
@@ -414,8 +633,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         loop {
-            self.skip_ws();
-            let _ = self.parse_value()?;
+            self.skip_value()?;
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -432,8 +650,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_string(&mut self) -> Result<((usize, usize), String), JsonEditError> {
-        let start = self.pos;
+    fn skip_string(&mut self) -> Result<(), JsonEditError> {
         if self.peek() != Some(b'"') {
             return Err(JsonEditError::new("expected `\"` to start JSON string"));
         }
@@ -448,11 +665,40 @@ impl<'a> Parser<'a> {
                 }
                 b'"' => {
                     self.pos += 1;
+                    return Ok(());
+                }
+                _ => self.pos += 1,
+            }
+        }
+        Err(JsonEditError::new("unterminated JSON string literal"))
+    }
+
+    fn parse_string(&mut self) -> Result<((usize, usize), String), JsonEditError> {
+        let start = self.pos;
+        if self.peek() != Some(b'"') {
+            return Err(JsonEditError::new("expected `\"` to start JSON string"));
+        }
+        self.pos += 1;
+        let mut saw_escape = false;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'\\' => {
+                    saw_escape = true;
+                    self.pos += 2;
+                    if self.pos > self.bytes.len() {
+                        return Err(JsonEditError::new("unterminated escape in JSON string"));
+                    }
+                }
+                b'"' => {
+                    self.pos += 1;
                     let end = self.pos;
-                    let decoded: String =
-                        serde_json::from_str(&self.src[start..end]).map_err(|error| {
+                    let decoded = if saw_escape {
+                        serde_json::from_str::<String>(&self.src[start..end]).map_err(|error| {
                             JsonEditError::new(format!("invalid JSON string literal: {error}"))
-                        })?;
+                        })?
+                    } else {
+                        self.src[start + 1..end - 1].to_string()
+                    };
                     return Ok(((start, end), decoded));
                 }
                 _ => self.pos += 1,
@@ -502,7 +748,6 @@ mod tests {
         );
         let expected = "{\r\n    \"z\": 1,\r\n    \"dependencies\": {\r\n        \"react\": \"catalog:\",\r\n        \"lodash\": \"^4.17.21\"\r\n    },\r\n    \"a\": true\r\n}";
         assert_eq!(doc.as_str(), expected);
-        // Second call is an exact no-op.
         assert!(
             !doc.set_string_at_path(&["dependencies", "react"], "catalog:")
                 .unwrap()
@@ -515,12 +760,11 @@ mod tests {
         let input = "\u{FEFF}{\n\t\"name\": \"monorepo\",\n\t\"private\": true\n}\n";
         let mut doc = JsonDocument::parse(input).unwrap();
         assert!(
-            doc.set_string_at_path(&["catalogs", "default", "@scope/pkg"], "^2.1.0")
-                .unwrap()
-        );
-        assert!(
-            doc.set_string_at_path(&["catalogs", "default", "zod"], "^3.23.0")
-                .unwrap()
+            doc.set_strings_at_paths(&[
+                (&["catalogs", "default", "@scope/pkg"], "^2.1.0"),
+                (&["catalogs", "default", "zod"], "^3.23.0"),
+            ])
+            .unwrap()
         );
         let expected = "\u{FEFF}{\n\t\"name\": \"monorepo\",\n\t\"private\": true,\n\t\"catalogs\": {\n\t\t\"default\": {\n\t\t\t\"@scope/pkg\": \"^2.1.0\",\n\t\t\t\"zod\": \"^3.23.0\"\n\t\t}\n\t}\n}\n";
         assert_eq!(doc.as_str(), expected);
@@ -539,20 +783,19 @@ mod tests {
     }
 
     #[test]
-    fn edits_compact_single_line_object_without_reformatting() {
+    fn edits_compact_single_line_object_preserving_tight_commas() {
         let input = "{\"name\":\"app\",\"dependencies\":{\"react\":\"^18.2.0\"}}";
         let mut doc = JsonDocument::parse(input).unwrap();
         assert!(
-            doc.set_string_at_path(&["dependencies", "react"], "catalog:")
-                .unwrap()
-        );
-        assert!(
-            doc.set_string_at_path(&["catalogs", "default", "react"], "^18.2.0")
-                .unwrap()
+            doc.set_strings_at_paths(&[
+                (&["dependencies", "react"], "catalog:"),
+                (&["catalogs", "default", "react"], "^18.2.0"),
+            ])
+            .unwrap()
         );
         assert_eq!(
             doc.as_str(),
-            "{\"name\":\"app\",\"dependencies\":{\"react\":\"catalog:\"}, \"catalogs\":{\"default\":{\"react\":\"^18.2.0\"}}}"
+            "{\"name\":\"app\",\"dependencies\":{\"react\":\"catalog:\"},\"catalogs\":{\"default\":{\"react\":\"^18.2.0\"}}}"
         );
     }
 
@@ -568,8 +811,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_keys_in_edited_object() {
-        let input = "{\n  \"dependencies\": {\n    \"react\": \"^18.0.0\",\n    \"react\": \"^19.0.0\"\n  }\n}\n";
+    fn rejects_non_string_leaf_value_without_mutating() {
+        let input = "{\n  \"catalogs\": {\n    \"default\": {\n      \"react\": { \"version\": \"^18.0.0\" }\n    }\n  }\n}\n";
+        let mut doc = JsonDocument::parse(input).unwrap();
+        let err = doc
+            .set_string_at_path(&["catalogs", "default", "react"], "^19.0.0")
+            .unwrap_err();
+        assert!(err.to_string().contains("non-string"));
+        assert_eq!(doc.as_str(), input);
+    }
+
+    #[test]
+    fn rejects_duplicate_keys_including_unicode_escapes_without_mutating() {
+        let input = "{\n  \"dependencies\": {\n    \"react\": \"^18.0.0\",\n    \"\\u0072eact\": \"^19.0.0\"\n  }\n}\n";
         let mut doc = JsonDocument::parse(input).unwrap();
         let err = doc
             .set_string_at_path(&["dependencies", "react"], "catalog:")
