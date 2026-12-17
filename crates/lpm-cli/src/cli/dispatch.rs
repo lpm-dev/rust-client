@@ -469,10 +469,6 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
     init_tracing_once(command, cli.verbose);
     check_lpm_home_guard(command, cli.json);
     if let Err(error) = provenance_fetch::EnforceMode::validate_from_env() {
-        if matches!(command, Commands::InternalSessionTunnel(_)) {
-            commands::tunnel::emit_internal_tunnel_error(&error);
-            exit_with_lpm_error(&lpm_common::LpmError::ExitCode(1), false);
-        }
         exit_with_lpm_error(&error, cli.json);
     }
 
@@ -3923,36 +3919,18 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Commands::InternalSessionTunnel(args) => {
             let relay_url = lpm_tunnel::resolve_relay_url();
-            let auth_requirement = if lpm_tunnel::client::relay_url_is_loopback(&relay_url) {
-                lpm_auth::AuthRequirement::TokenRequired
+            let code = commands::tunnel::run_internal_session_tunnel(
+                &client,
+                &relay_url,
+                &args.session_id,
+                args.generation,
+                args.public,
+            )
+            .await;
+            if code == 0 {
+                Ok(())
             } else {
-                lpm_auth::AuthRequirement::SessionRequired
-            };
-            let bearer_result = match client.session() {
-                Some(session) => session.bearer_string_for(auth_requirement).await,
-                None => Err(lpm_common::LpmError::AuthRequired),
-            };
-            match bearer_result {
-                Ok(token) => {
-                    let code = commands::tunnel::run_internal_session_tunnel(
-                        &client,
-                        Some(token.as_str()),
-                        &relay_url,
-                        &args.session_id,
-                        args.generation,
-                        args.public,
-                    )
-                    .await;
-                    if code == 0 {
-                        Ok(())
-                    } else {
-                        Err(lpm_common::LpmError::ExitCode(code))
-                    }
-                }
-                Err(error) => {
-                    commands::tunnel::emit_internal_tunnel_error(&error);
-                    Err(lpm_common::LpmError::ExitCode(1))
-                }
+                Err(lpm_common::LpmError::ExitCode(code))
             }
         }
         Commands::InternalTsTransform(_)

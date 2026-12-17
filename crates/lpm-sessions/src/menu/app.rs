@@ -31,10 +31,10 @@ use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSBezelStyle, NSBox, NSBoxType, NSButton, NSColor, NSControlSize, NSEvent,
     NSEventModifierFlags, NSFont, NSImage, NSImageScaling, NSImageView, NSLayoutAttribute,
-    NSLineBreakMode, NSPasteboard, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSScrollView,
-    NSScroller, NSScrollerStyle, NSStackView, NSStatusBar, NSStatusItem, NSTextAlignment,
-    NSTextField, NSUserInterfaceLayoutOrientation, NSVariableStatusItemLength, NSView,
-    NSViewController, NSWorkspace,
+    NSLineBreakMode, NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPopover,
+    NSPopoverBehavior, NSPopoverDelegate, NSScrollView, NSScroller, NSScrollerStyle, NSStackView,
+    NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation,
+    NSVariableStatusItemLength, NSView, NSViewController, NSWorkspace,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{
@@ -204,6 +204,7 @@ enum RowAction {
     },
     OpenExternalUrl(&'static str),
     OpenInspectorUrl(String),
+    OpenLatestTunnelError(DevSessionId),
     ToggleTunnelPrompt {
         id: DevSessionId,
         generation: u64,
@@ -306,11 +307,16 @@ struct ViewState {
     saved_scroll_origin: Option<NSPoint>,
     /// Menubar-managed tunnels keyed by `DevSessionId` with their `run_id`.
     managed_tunnels: HashMap<DevSessionId, (u64, ManagedTunnel)>,
+    /// Explicitly stopped `(session_id, run_id)` pairs awaiting terminal events so
+    /// capture-cleanup errors can still surface as notices.
+    stopping_tunnels: HashSet<(DevSessionId, u64)>,
     /// Session `(id, generation)` currently showing the inline Start Protected / Public chooser.
     tunnel_prompt_for: Option<(DevSessionId, u64)>,
     /// Sessions whose live tunnel card (or upgrade/failure card) is expanded.
     expanded_tunnel_cards: HashSet<DevSessionId>,
     notice: Option<String>,
+    /// Notice recorded while the popover was closed, promoted on next open.
+    pending_closed_notice: Option<String>,
     expanded: HashSet<String>,
     actions: Vec<RowAction>,
     /// Counts renders. A button's tag carries the render that made it, so a
@@ -1097,7 +1103,10 @@ impl Controller {
 
     fn show_popover(&self) {
         let mtm = self.mtm();
-        self.ivars().state.borrow_mut().notice = None;
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            state.notice = state.pending_closed_notice.take();
+        }
         self.rebuild();
         let ui = self.ivars().ui.borrow();
         let Some(ui) = ui.as_ref() else {
@@ -1270,6 +1279,7 @@ impl Controller {
                         );
                         phone_invalidated = true;
                     } else if state.refresh.snapshot.is_some() {
+                        let popover_shown = state.phase == PopoverPhase::Shown;
                         let ViewState {
                             refresh,
                             expanded,
@@ -1277,6 +1287,7 @@ impl Controller {
                             expanded_tunnel_cards,
                             tunnel_prompt_for,
                             notice,
+                            pending_closed_notice,
                             ..
                         } = &mut *state;
                         if let Some(snapshot) = refresh.snapshot.as_ref() {
@@ -1288,7 +1299,7 @@ impl Controller {
                             if finished.accepted_snapshot {
                                 let discovery_complete = snapshot.discovery.complete();
                                 let mut dead_live: Vec<DevSessionId> = Vec::new();
-                                let mut stale_failed: Vec<DevSessionId> = Vec::new();
+                                let mut stale_failed: Vec<(DevSessionId, bool)> = Vec::new();
                                 for (sid, (_, managed)) in managed_tunnels.iter() {
                                     let matching = snapshot
                                         .sessions
@@ -1297,6 +1308,8 @@ impl Controller {
                                     let ended = match matching {
                                         Some(session) => {
                                             session.generation != Some(managed.generation)
+                                                || (managed.is_live()
+                                                    && session.state == SessionState::NotListening)
                                         }
                                         None => discovery_complete,
                                     };
@@ -1304,10 +1317,11 @@ impl Controller {
                                         if managed.is_live() {
                                             dead_live.push(sid.clone());
                                         } else {
-                                            stale_failed.push(sid.clone());
+                                            stale_failed.push((sid.clone(), managed.was_active));
                                         }
                                     }
                                 }
+                                let mut notify_stopped = false;
                                 if !dead_live.is_empty() {
                                     let mut supervisor = self.ivars().tunnels.borrow_mut();
                                     for sid in dead_live {
@@ -1315,18 +1329,27 @@ impl Controller {
                                         managed_tunnels.remove(&sid);
                                         expanded_tunnel_cards.remove(&sid);
                                     }
-                                    *notice = Some(
-                                        "A dev session ended, so its tunnel was stopped."
-                                            .to_string(),
-                                    );
+                                    notify_stopped = true;
                                     tunnels_pruned = true;
                                 }
                                 if !stale_failed.is_empty() {
-                                    for sid in stale_failed {
+                                    for (sid, was_active) in stale_failed {
+                                        if was_active {
+                                            notify_stopped = true;
+                                        }
                                         managed_tunnels.remove(&sid);
                                         expanded_tunnel_cards.remove(&sid);
                                     }
                                     tunnels_pruned = true;
+                                }
+                                if notify_stopped {
+                                    let msg = "A dev session ended, so its tunnel was stopped."
+                                        .to_string();
+                                    if popover_shown {
+                                        *notice = Some(msg);
+                                    } else {
+                                        *pending_closed_notice = Some(msg);
+                                    }
                                 }
                                 if let Some((prompt_id, prompt_gen)) = tunnel_prompt_for.as_ref() {
                                     let still_valid = match snapshot
@@ -1518,6 +1541,7 @@ impl Controller {
                         open_websockets: u64,
                     },
                 }
+                let is_stats = matches!(event, SessionTunnelEvent::Stats { .. });
                 let update = {
                     let mut state = self.ivars().state.borrow_mut();
                     let matches_run = state
@@ -1525,7 +1549,32 @@ impl Controller {
                         .get(&session_id)
                         .is_some_and(|(active_run, _)| *active_run == run_id);
                     if !matches_run {
-                        TunnelUiUpdate::None
+                        let stop_key = (session_id.clone(), run_id);
+                        if state.stopping_tunnels.contains(&stop_key) {
+                            match event {
+                                SessionTunnelEvent::Error { message, .. } => {
+                                    state.stopping_tunnels.remove(&stop_key);
+                                    let msg = format!(
+                                        "Tunnel stopped with cleanup warning: {}",
+                                        lpm_common::sanitize_server_text(&message, 180)
+                                    );
+                                    if state.phase == PopoverPhase::Shown {
+                                        state.notice = Some(msg);
+                                        TunnelUiUpdate::Rebuild
+                                    } else {
+                                        state.pending_closed_notice = Some(msg);
+                                        TunnelUiUpdate::None
+                                    }
+                                }
+                                SessionTunnelEvent::Stopped => {
+                                    state.stopping_tunnels.remove(&stop_key);
+                                    TunnelUiUpdate::None
+                                }
+                                _ => TunnelUiUpdate::None,
+                            }
+                        } else {
+                            TunnelUiUpdate::None
+                        }
                     } else {
                         let outcome = state.managed_tunnels.get_mut(&session_id).map_or(
                             crate::tunnel::ApplyOutcome {
@@ -1581,17 +1630,32 @@ impl Controller {
 
                         if !outcome.changed {
                             TunnelUiUpdate::None
+                        } else if state.phone.is_some() {
+                            // Never rebuild or re-encode an open phone QR view for
+                            // stats events or for a different session's tunnel.
+                            if is_stats || !phone_for_session {
+                                TunnelUiUpdate::None
+                            } else {
+                                TunnelUiUpdate::Rebuild
+                            }
+                        } else if is_stats {
+                            if !state.expanded_tunnel_cards.contains(&session_id) {
+                                TunnelUiUpdate::None
+                            } else if outcome.structural {
+                                TunnelUiUpdate::Rebuild
+                            } else if let Some((_, managed)) =
+                                state.managed_tunnels.get(&session_id)
+                            {
+                                TunnelUiUpdate::InPlaceMetrics {
+                                    requests: managed.requests,
+                                    server_errors: managed.server_errors,
+                                    open_websockets: managed.open_websockets,
+                                }
+                            } else {
+                                TunnelUiUpdate::None
+                            }
                         } else if outcome.structural {
                             TunnelUiUpdate::Rebuild
-                        } else if state.phone.is_none()
-                            && state.expanded_tunnel_cards.contains(&session_id)
-                            && let Some((_, managed)) = state.managed_tunnels.get(&session_id)
-                        {
-                            TunnelUiUpdate::InPlaceMetrics {
-                                requests: managed.requests,
-                                server_errors: managed.server_errors,
-                                open_websockets: managed.open_websockets,
-                            }
                         } else {
                             TunnelUiUpdate::None
                         }
@@ -1686,6 +1750,9 @@ impl Controller {
                 },
                 Some(RowAction::OpenExternalUrl(url)) => RowAction::OpenExternalUrl(url),
                 Some(RowAction::OpenInspectorUrl(url)) => RowAction::OpenInspectorUrl(url.clone()),
+                Some(RowAction::OpenLatestTunnelError(id)) => {
+                    RowAction::OpenLatestTunnelError(id.clone())
+                }
                 Some(RowAction::ToggleTunnelPrompt { id, generation }) => {
                     RowAction::ToggleTunnelPrompt {
                         id: id.clone(),
@@ -1831,6 +1898,20 @@ impl Controller {
                     self.render();
                 }
             }
+            RowAction::OpenLatestTunnelError(id) => {
+                let url = self
+                    .ivars()
+                    .state
+                    .borrow()
+                    .managed_tunnels
+                    .get(&id)
+                    .and_then(|(_, managed)| managed.error_inspector_url());
+                if !url.as_deref().is_some_and(open_url) {
+                    self.ivars().state.borrow_mut().notice =
+                        Some("Could not open the local Inspector.".to_string());
+                    self.render();
+                }
+            }
             RowAction::ToggleTunnelPrompt { id, generation } => {
                 {
                     let mut state = self.ivars().state.borrow_mut();
@@ -1887,7 +1968,11 @@ impl Controller {
                 self.ivars().tunnels.borrow_mut().stop(&id);
                 {
                     let mut state = self.ivars().state.borrow_mut();
-                    state.managed_tunnels.remove(&id);
+                    if let Some((run_id, _)) = state.managed_tunnels.remove(&id)
+                        && run_id != 0
+                    {
+                        state.stopping_tunnels.insert((id.clone(), run_id));
+                    }
                     state.expanded_tunnel_cards.remove(&id);
                     state.phone_reveal_token = false;
                     QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
@@ -2547,11 +2632,11 @@ impl ViewBuilder<'_> {
                 let mut error_label: Option<Retained<NSTextField>> = None;
                 if tunnel.server_errors > 0 {
                     let err_text = format_error_count(tunnel.server_errors);
-                    if let Some(err_url) = tunnel.error_inspector_url() {
+                    if tunnel.error_inspector_url().is_some() {
                         let err_btn = self.pill(
                             &err_text,
                             "Open the latest 5xx server error in the local Inspector",
-                            RowAction::OpenInspectorUrl(err_url),
+                            RowAction::OpenLatestTunnelError(tunnel.session_id.clone()),
                         );
                         err_btn.setBezelColor(Some(&NSColor::systemRedColor()));
                         metrics.push(as_view(&err_btn));
@@ -2794,9 +2879,14 @@ impl ViewBuilder<'_> {
             };
             container.addArrangedSubview(&wrapping(mtm, headline, Tone::Primary));
 
-            match managed_entry.map(|t| &t.phase) {
-                Some(ManagedTunnelPhase::Starting) => {
-                    let status = label(mtm, "Starting protected tunnel…", Tone::Secondary);
+            match managed_entry.map(|t| (&t.phase, t.protected)) {
+                Some((ManagedTunnelPhase::Starting, protected)) => {
+                    let msg = if protected {
+                        "Starting protected tunnel…"
+                    } else {
+                        "Starting public tunnel…"
+                    };
+                    let status = label(mtm, msg, Tone::Secondary);
                     let cancel = self.action_button(
                         "Cancel",
                         RowAction::StopManagedTunnel(phone.plan.session_id.clone()),
@@ -2808,7 +2898,7 @@ impl ViewBuilder<'_> {
                         &[&status, &spacer(mtm), &cancel],
                     )));
                 }
-                Some(ManagedTunnelPhase::Reconnecting(_)) => {
+                Some((ManagedTunnelPhase::Reconnecting(_), _)) => {
                     let status = label(mtm, "Tunnel is reconnecting…", Tone::Warning);
                     let stop = self.action_button(
                         "Stop tunnel",
@@ -3860,28 +3950,33 @@ fn copy_text(text: &str) -> bool {
     )
 }
 
-/// Copies a secret link with `org.nspasteboard.ConcealedType` and
-/// `org.nspasteboard.TransientType` markers so clipboard managers and
-/// Universal Clipboard avoid persisting or syncing it.
+/// Copies a secret link restricted to this Mac (`CurrentHostOnly` prevents
+/// Universal Clipboard sync) and publishes `org.nspasteboard.ConcealedType`
+/// and `org.nspasteboard.TransientType` atomically on one `NSPasteboardItem`
+/// so clipboard managers avoid persisting it.
 fn copy_secret_text(text: &str) -> bool {
     let pasteboard = NSPasteboard::generalPasteboard();
-    pasteboard.clearContents();
-    let ok = pasteboard.setString_forType(
+    pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+    let item = NSPasteboardItem::new();
+    let ok = item.setString_forType(
         &NSString::from_str(text),
         &NSString::from_str(PASTEBOARD_STRING_TYPE),
     );
-    if ok {
-        let empty = NSData::new();
-        let _ = pasteboard.setData_forType(
-            Some(&empty),
-            &NSString::from_str("org.nspasteboard.ConcealedType"),
-        );
-        let _ = pasteboard.setData_forType(
-            Some(&empty),
-            &NSString::from_str("org.nspasteboard.TransientType"),
-        );
+    if !ok {
+        return false;
     }
-    ok
+    let empty = NSData::new();
+    let _ = item.setData_forType(
+        &empty,
+        &NSString::from_str("org.nspasteboard.ConcealedType"),
+    );
+    let _ = item.setData_forType(
+        &empty,
+        &NSString::from_str("org.nspasteboard.TransientType"),
+    );
+    let objects: Retained<NSArray<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>> =
+        NSArray::from_slice(&[ProtocolObject::from_ref(&*item)]);
+    pasteboard.writeObjects(&objects)
 }
 
 fn reveal_in_finder(path: &std::path::Path) {

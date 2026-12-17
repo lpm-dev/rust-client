@@ -17,12 +17,15 @@ use lpm_sessions::tunnel::{
 };
 use std::collections::HashSet;
 use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const STATS_DEBOUNCE: Duration = Duration::from_millis(500);
 const SESSION_LIVENESS_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_CONSECUTIVE_INCONCLUSIVE_CHECKS: u8 = 3;
+const MAX_CONSECUTIVE_NOT_LISTENING_CHECKS: u8 = 2;
 const MAX_TRACKED_WEBSOCKETS: usize = 4096;
 
 fn emit_event(event: &SessionTunnelEvent) {
@@ -237,9 +240,13 @@ fn verify_session_for_start(
                     "contested_port",
                     format!("Another process may also answer on port {port}; refusing to forward."),
                 ),
+                OpenError::Unverified => BridgeError::coded(
+                    "listener_unverified",
+                    "Could not verify the session's local listener right now. Try again.",
+                ),
                 _ => BridgeError::coded(
                     "session_not_running",
-                    "Could not verify the session's local listener.",
+                    "The session's server is not listening right now.",
                 ),
             },
         )?;
@@ -259,25 +266,103 @@ fn verify_session_for_start(
     })
 }
 
+enum LivenessVerdict {
+    Alive,
+    NotListeningUncontested,
+    Inconclusive,
+    Fatal(BridgeError),
+}
+
 fn check_session_still_alive(
     root: &LpmRoot,
     session_id: &DevSessionId,
     generation: u64,
-) -> Result<(), BridgeError> {
-    let observation = lpm_runner::dev_session::observe_sessions_with_id(root, session_id.as_str())?;
+    pinned_ip: IpAddr,
+    port: u16,
+) -> LivenessVerdict {
+    let Ok(observation) =
+        lpm_runner::dev_session::observe_sessions_with_id(root, session_id.as_str())
+    else {
+        return LivenessVerdict::Inconclusive;
+    };
     let complete = !observation.truncated()
         && observation.skipped().is_empty()
         && observation.unreadable_entries() == 0;
-    match find_unique_session(observation.sessions(), session_id, generation) {
-        Ok(_) => Ok(()),
+    let observed = match find_unique_session(observation.sessions(), session_id, generation) {
+        Ok(observed) => observed,
         Err(BridgeError::Coded {
             code: "session_not_running",
             ..
-        }) if !complete => Ok(()),
-        Err(_) => Err(BridgeError::coded(
-            "session_ended",
-            "The dev session ended, so the tunnel was stopped.",
+        }) if !complete => return LivenessVerdict::Inconclusive,
+        Err(BridgeError::Coded {
+            code: "session_changed",
+            ..
+        }) => {
+            return LivenessVerdict::Fatal(BridgeError::coded(
+                "session_changed",
+                "The dev session restarted, so the tunnel was stopped.",
+            ));
+        }
+        Err(BridgeError::Coded {
+            code: "duplicate_session",
+            ..
+        }) => {
+            return LivenessVerdict::Fatal(BridgeError::coded(
+                "duplicate_session",
+                "More than one session record matches this ID, so the tunnel was stopped.",
+            ));
+        }
+        Err(_) => {
+            return LivenessVerdict::Fatal(BridgeError::coded(
+                "session_ended",
+                "The dev session ended, so the tunnel was stopped.",
+            ));
+        }
+    };
+
+    let session = observed.session();
+    if session.target.port != port {
+        return LivenessVerdict::Fatal(BridgeError::coded(
+            "session_changed",
+            "The dev session changed ports, so the tunnel was stopped.",
+        ));
+    }
+
+    let owners: Vec<u32> = std::iter::once(session.lpm_pid)
+        .chain(session.owner_pid)
+        .collect();
+    match lpm_sessions::open::verified_loopback_ip(&owners, port, Some(pinned_ip)) {
+        Ok(_) => LivenessVerdict::Alive,
+        Err(OpenError::Contested { port }) => LivenessVerdict::Fatal(BridgeError::coded(
+            "contested_port",
+            format!("Another process took over port {port}, so the tunnel was stopped."),
         )),
+        Err(OpenError::Unverified) => LivenessVerdict::Inconclusive,
+        Err(OpenError::NotListening) => {
+            // Confirm nothing else answered on the pinned socket before tolerating a brief reload.
+            let probe = lpm_runner::ports::probe_connection(
+                SocketAddr::new(pinned_ip, port),
+                Duration::from_millis(150),
+            );
+            if probe == lpm_runner::ports::ConnectProbe::Refused {
+                LivenessVerdict::NotListeningUncontested
+            } else {
+                LivenessVerdict::Fatal(BridgeError::coded(
+                    "contested_port",
+                    format!(
+                        "Another process may now answer on port {port}, so the tunnel was stopped."
+                    ),
+                ))
+            }
+        }
+        Err(_) => LivenessVerdict::Inconclusive,
+    }
+}
+
+fn record_fatal_error(slot: &Mutex<Option<BridgeError>>, error: BridgeError) {
+    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        *guard = Some(error);
     }
 }
 
@@ -285,14 +370,13 @@ fn check_session_still_alive(
 /// SIGTERM/SIGINT, stdin EOF, session exit, or relay disconnect.
 pub(crate) async fn run_internal_session_tunnel(
     client: &RegistryClient,
-    token: Option<&str>,
     relay_url: &str,
     session_id_raw: &str,
     generation: u64,
     public: bool,
 ) -> i32 {
     emit_event(&SessionTunnelEvent::Connecting);
-    match run_inner(client, token, relay_url, session_id_raw, generation, public).await {
+    match run_inner(client, relay_url, session_id_raw, generation, public).await {
         Ok(()) => {
             emit_event(&SessionTunnelEvent::Stopped);
             0
@@ -306,7 +390,6 @@ pub(crate) async fn run_internal_session_tunnel(
 
 async fn run_inner(
     client: &RegistryClient,
-    token: Option<&str>,
     relay_url: &str,
     session_id_raw: &str,
     generation: u64,
@@ -320,8 +403,8 @@ async fn run_inner(
     ]);
     let tunnel_cancel = tokio_util::sync::CancellationToken::new();
 
-    // Establish parent-death supervision immediately before any blocking or
-    // network startup work, aborting if the watcher thread cannot start.
+    // Establish parent-death supervision immediately before auth, session
+    // observation, or network work, aborting if the watcher thread cannot start.
     let eof_cancel = tunnel_cancel.clone();
     lpm_sessions::tunnel::watch_stdin_eof(move || {
         eof_cancel.cancel();
@@ -345,7 +428,6 @@ async fn run_inner(
 
     let result = run_supervised(
         client,
-        token,
         relay_url,
         session_id_raw,
         generation,
@@ -361,14 +443,28 @@ async fn run_inner(
 
 async fn run_supervised(
     client: &RegistryClient,
-    token: Option<&str>,
     relay_url: &str,
     session_id_raw: &str,
     generation: u64,
     public: bool,
     tunnel_cancel: tokio_util::sync::CancellationToken,
 ) -> Result<(), BridgeError> {
-    let token = token.ok_or(LpmError::AuthRequired)?;
+    let auth_requirement = if lpm_tunnel::client::relay_url_is_loopback(relay_url) {
+        lpm_auth::AuthRequirement::TokenRequired
+    } else {
+        lpm_auth::AuthRequirement::SessionRequired
+    };
+    let token = {
+        let Some(session) = client.session() else {
+            return Err(BridgeError::Lpm(LpmError::AuthRequired));
+        };
+        tokio::select! {
+            () = tunnel_cancel.cancelled() => return Ok(()),
+            res = session.bearer_string_for(auth_requirement) => res?,
+        }
+    };
+    let token_provider = crate::tunnel_session_auth::refresh_backed_provider(client, relay_url)?;
+
     let session_id = DevSessionId::try_from(session_id_raw.to_string())
         .map_err(|_| BridgeError::coded("invalid_session_id", "Invalid session ID."))?;
 
@@ -393,6 +489,8 @@ async fn run_supervised(
 
     let project_dir = verified.project_dir;
     let local_target = verified.local_target;
+    let pinned_ip = local_target.address;
+    let pinned_port = local_target.port;
 
     let tunnel_auth_token = if public {
         None
@@ -426,17 +524,23 @@ async fn run_supervised(
     }
 
     let actionable_capture_warnings = {
-        let git_state = capture_git_state(&project_dir).await;
+        let git_state = tokio::select! {
+            () = tunnel_cancel.cancelled() => return Ok(()),
+            state = capture_git_state(&project_dir) => state,
+        };
         let all_warnings = capture_warnings(
             git_state.as_ref(),
             ignore_file_git_skips(&project_dir),
             capture_store,
         );
         let safe_default = capture_store == CaptureStore::OwnerOnly
-            && git_state.as_ref().is_some_and(|s| s.kept_out())
+            && git_state.as_ref().is_none_or(|s| s.kept_out())
             && all_warnings.len() <= 1;
         if safe_default {
             Vec::new()
+        } else if capture_store == CaptureStore::OwnerOnly && all_warnings.len() > 1 {
+            // Skip the generic baseline persistence line so actionable git commands fit.
+            all_warnings.into_iter().skip(1).collect()
         } else {
             all_warnings
         }
@@ -509,18 +613,34 @@ async fn run_supervised(
     let stats_flusher = tokio::spawn(async move {
         loop {
             tokio::select! {
-                () = flusher_cancel.cancelled() => break,
+                () = flusher_cancel.cancelled() => {
+                    let pending = counters_flush
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take_snapshot();
+                    if let Some(event) = pending {
+                        emit_event(&event);
+                    }
+                    break;
+                }
                 () = notify_flush.notified() => {
                     tokio::select! {
-                        () = flusher_cancel.cancelled() => break,
+                        () = flusher_cancel.cancelled() => {
+                            let pending = counters_flush
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .take_snapshot();
+                            if let Some(event) = pending {
+                                emit_event(&event);
+                            }
+                            break;
+                        }
                         () = tokio::time::sleep(STATS_DEBOUNCE) => {}
                     }
-                    let pending = {
-                        let mut state = counters_flush
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.take_snapshot()
-                    };
+                    let pending = counters_flush
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take_snapshot();
                     if let Some(event) = pending {
                         emit_event(&event);
                     }
@@ -529,14 +649,16 @@ async fn run_supervised(
         }
     });
 
-    // Continuously enforce that the tunnel never outlives its verified session
-    // and generation, even while the macOS popover is closed.
-    let liveness_error: Arc<Mutex<Option<BridgeError>>> = Arc::new(Mutex::new(None));
+    // Continuously enforce that the tunnel never outlives its verified session,
+    // generation, or listener ownership on the pinned loopback endpoint.
+    let fatal_error: Arc<Mutex<Option<BridgeError>>> = Arc::new(Mutex::new(None));
     let liveness_cancel = tunnel_cancel.clone();
-    let liveness_err_slot = Arc::clone(&liveness_error);
+    let liveness_err_slot = Arc::clone(&fatal_error);
     let liveness_root = root.clone();
     let liveness_session_id = session_id.clone();
     let session_liveness_task = tokio::spawn(async move {
+        let mut inconclusive_streak: u8 = 0;
+        let mut not_listening_streak: u8 = 0;
         loop {
             tokio::select! {
                 () = liveness_cancel.cancelled() => break,
@@ -544,25 +666,71 @@ async fn run_supervised(
             }
             let check_root = liveness_root.clone();
             let check_id = liveness_session_id.clone();
-            let check = tokio::task::spawn_blocking(move || {
-                check_session_still_alive(&check_root, &check_id, generation)
-            })
-            .await;
-            if let Ok(Err(err)) = check {
-                *liveness_err_slot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(err);
-                liveness_cancel.cancel();
+            let handle = tokio::task::spawn_blocking(move || {
+                check_session_still_alive(
+                    &check_root,
+                    &check_id,
+                    generation,
+                    pinned_ip,
+                    pinned_port,
+                )
+            });
+            let verdict = tokio::select! {
+                () = liveness_cancel.cancelled() => break,
+                joined = handle => match joined {
+                    Ok(v) => v,
+                    Err(_) => LivenessVerdict::Inconclusive,
+                },
+            };
+            if liveness_cancel.is_cancelled() {
                 break;
+            }
+            match verdict {
+                LivenessVerdict::Alive => {
+                    inconclusive_streak = 0;
+                    not_listening_streak = 0;
+                }
+                LivenessVerdict::NotListeningUncontested => {
+                    inconclusive_streak = 0;
+                    not_listening_streak = not_listening_streak.saturating_add(1);
+                    if not_listening_streak >= MAX_CONSECUTIVE_NOT_LISTENING_CHECKS {
+                        record_fatal_error(
+                            &liveness_err_slot,
+                            BridgeError::coded(
+                                "session_ended",
+                                "The dev server stopped listening, so the tunnel was stopped.",
+                            ),
+                        );
+                        liveness_cancel.cancel();
+                        break;
+                    }
+                }
+                LivenessVerdict::Inconclusive => {
+                    inconclusive_streak = inconclusive_streak.saturating_add(1);
+                    if inconclusive_streak >= MAX_CONSECUTIVE_INCONCLUSIVE_CHECKS {
+                        record_fatal_error(
+                            &liveness_err_slot,
+                            BridgeError::coded(
+                                "listener_unverified",
+                                "Could not verify the dev session's listener, so the tunnel was stopped.",
+                            ),
+                        );
+                        liveness_cancel.cancel();
+                        break;
+                    }
+                }
+                LivenessVerdict::Fatal(err) => {
+                    record_fatal_error(&liveness_err_slot, err);
+                    liveness_cancel.cancel();
+                    break;
+                }
             }
         }
     });
 
-    let token_provider = crate::tunnel_session_auth::refresh_backed_provider(client, relay_url)?;
-
     let options = lpm_tunnel::client::TunnelOptions {
         relay_url: relay_url.to_string(),
-        token: token.to_string(),
+        token,
         token_provider,
         pin_provider: Some(crate::relay_trust::pin_provider()),
         local_target,
@@ -583,36 +751,78 @@ async fn run_supervised(
     let warnings_for_connect = actionable_capture_warnings;
     let connect_root = root.clone();
     let connect_session_id = session_id.clone();
+    let connect_fatal = Arc::clone(&fatal_error);
     let counters_reconnect = Arc::clone(&counters);
 
     let connect_result = {
         let connect = lpm_tunnel::client::connect_with_usage_fallible(
             &options,
             move |session| {
-                // Re-verify session ownership before accepting initial or reconnected forwarding.
-                check_session_still_alive(&connect_root, &connect_session_id, generation).map_err(
-                    |_| {
-                        LpmError::Tunnel(
-                            "The dev session ended, so the tunnel was stopped.".to_string(),
-                        )
-                    },
-                )?;
+                // Re-verify session identity and pinned-port ownership before accepting forwarding.
+                let verdict = tokio::task::block_in_place(|| {
+                    check_session_still_alive(
+                        &connect_root,
+                        &connect_session_id,
+                        generation,
+                        pinned_ip,
+                        pinned_port,
+                    )
+                });
+                match verdict {
+                    LivenessVerdict::Alive | LivenessVerdict::Inconclusive => {}
+                    LivenessVerdict::NotListeningUncontested => {
+                        record_fatal_error(
+                            &connect_fatal,
+                            BridgeError::coded(
+                                "session_ended",
+                                "The dev server stopped listening, so the tunnel was stopped.",
+                            ),
+                        );
+                        return Err(LpmError::Tunnel(
+                            "The dev server stopped listening, so the tunnel was stopped."
+                                .to_string(),
+                        ));
+                    }
+                    LivenessVerdict::Fatal(err) => {
+                        let summary = match &err {
+                            BridgeError::Coded { message, .. } => message.clone(),
+                            BridgeError::Lpm(e) => e.to_string(),
+                        };
+                        record_fatal_error(&connect_fatal, err);
+                        return Err(LpmError::Tunnel(summary));
+                    }
+                }
 
-                let (safe_domain, canonical_url) = canonical_tunnel_origin(
-                    &session.domain,
-                    &session.tunnel_url,
-                )
-                .ok_or_else(|| {
-                    LpmError::Tunnel("The relay returned an invalid tunnel URL.".to_string())
-                })?;
+                let Some((safe_domain, canonical_url)) =
+                    canonical_tunnel_origin(&session.domain, &session.tunnel_url)
+                else {
+                    record_fatal_error(
+                        &connect_fatal,
+                        BridgeError::coded(
+                            "invalid_relay_url",
+                            "The relay returned an invalid tunnel URL.",
+                        ),
+                    );
+                    return Err(LpmError::Tunnel(
+                        "The relay returned an invalid tunnel URL.".to_string(),
+                    ));
+                };
                 let access_url = match auth_for_connect.as_deref() {
-                    Some(auth) => Some(
-                        build_protected_access_url(&canonical_url, auth).ok_or_else(|| {
-                            LpmError::Tunnel(
+                    Some(auth) => match build_protected_access_url(&canonical_url, auth) {
+                        Some(url) => Some(url),
+                        None => {
+                            record_fatal_error(
+                                &connect_fatal,
+                                BridgeError::coded(
+                                    "invalid_relay_url",
+                                    "Could not build a valid protected access link.",
+                                ),
+                            );
+                            return Err(LpmError::Tunnel(
                                 "Could not build a valid protected access link.".to_string(),
-                            )
-                        })?,
-                    ),
+                            ));
+                        }
+                    },
                     None => None,
                 };
 
@@ -677,12 +887,12 @@ async fn run_supervised(
         .and(flush_result)
         .and(inspector_result);
 
-    if let Some(ended) = liveness_error
+    if let Some(fatal) = fatal_error
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take()
     {
-        return Err(ended);
+        return Err(fatal);
     }
 
     match (connect_result, cleanup_result) {
@@ -699,7 +909,7 @@ async fn run_supervised(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::Ipv4Addr;
 
     #[test]
     fn classify_lpm_error_preserves_auth_and_plan_codes() {

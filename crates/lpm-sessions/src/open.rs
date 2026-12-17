@@ -141,7 +141,7 @@ pub fn verified_loopback_ip(
     let Some(listeners) =
         lpm_runner::ports::list_listening_ports_on_port(port, owners, LISTENER_TABLE_TIMEOUT)
     else {
-        return Err(OpenError::Contested { port });
+        return Err(OpenError::Unverified);
     };
     verified_loopback_ip_checked(
         &listeners,

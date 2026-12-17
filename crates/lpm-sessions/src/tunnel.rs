@@ -414,7 +414,7 @@ impl ManagedTunnel {
                 self.capture_warnings = capture_warnings
                     .into_iter()
                     .take(MAX_CAPTURE_WARNINGS)
-                    .map(|w| lpm_common::sanitize_server_text(&w, 240))
+                    .map(|w| lpm_common::sanitize_server_text(&w, 400))
                     .filter(|w| !w.is_empty())
                     .collect();
                 self.phase = ManagedTunnelPhase::Active;
@@ -446,8 +446,7 @@ impl ManagedTunnel {
                     };
                 }
                 let structural = (self.server_errors == 0) != (server_errors == 0)
-                    || (self.open_websockets == 0) != (open_websockets == 0)
-                    || (server_errors > 0 && self.latest_error_id != next_error_id);
+                    || (self.open_websockets == 0) != (open_websockets == 0);
                 self.requests = requests;
                 self.server_errors = server_errors;
                 self.open_websockets = open_websockets;
@@ -566,6 +565,7 @@ pub fn build_protected_access_url(canonical_origin: &str, token_hex: &str) -> Op
 
 /// Validates that `raw` is strictly `https://<safe_domain>/?__tunnel_auth=<ascii-hex>`.
 pub fn validate_access_url(safe_domain: &str, raw: &str) -> Option<String> {
+    let safe_domain = crate::qr::safe_public_domain(safe_domain)?;
     let expected_prefix = format!(
         "https://{}/?{}=",
         safe_domain.to_ascii_lowercase(),
@@ -703,10 +703,14 @@ impl ManagedTunnelSupervisor {
         self.stop(&session_id);
 
         let exe = match &self.exe {
-            Some(path) => path.clone(),
-            None => std::env::current_exe()
-                .and_then(std::fs::canonicalize)
-                .map_err(|error| format!("could not locate the lpm executable: {error}"))?,
+            Some(path) if path.exists() => path.clone(),
+            _ => {
+                let resolved = std::env::current_exe()
+                    .and_then(std::fs::canonicalize)
+                    .map_err(|error| format!("could not locate the lpm executable: {error}"))?;
+                self.exe = Some(resolved.clone());
+                resolved
+            }
         };
 
         let mut command = Command::new(&exe);
@@ -723,6 +727,7 @@ impl ManagedTunnelSupervisor {
             .current_dir("/")
             .env("LPM_HOME", self.root.root())
             .env_remove("LPM_SESSIONS_READY_FD")
+            .env_remove("LPM_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -830,7 +835,7 @@ impl ManagedTunnelSupervisor {
         if active.is_empty() {
             return;
         }
-        let stdin_deadline = Instant::now() + Duration::from_millis(600);
+        let stdin_deadline = Instant::now() + Duration::from_millis(1_000);
         wait_children_until(&mut active, stdin_deadline);
         if active.is_empty() {
             return;
@@ -838,7 +843,7 @@ impl ManagedTunnelSupervisor {
         for child in &active {
             send_sigterm(child);
         }
-        let term_deadline = Instant::now() + Duration::from_millis(900);
+        let term_deadline = Instant::now() + Duration::from_millis(1_500);
         wait_children_until(&mut active, term_deadline);
         for mut child in active {
             let _ = child.kill();
@@ -1252,13 +1257,15 @@ mod tests {
             Some("http://127.0.0.1:54321/#token=0123456789abcdef")
         );
 
+        // Subsequent 5xx updates the error ID in place without a structural rebuild.
         let valid_err = managed.apply(SessionTunnelEvent::Stats {
             requests: 7,
             server_errors: 2,
             open_websockets: 0,
             latest_error_id: Some("cap_2".to_string()),
         });
-        assert!(valid_err.structural);
+        assert!(valid_err.changed);
+        assert!(!valid_err.structural);
         assert_eq!(
             managed.error_inspector_url().as_deref(),
             Some("http://127.0.0.1:54321/#token=0123456789abcdef&request=cap_2")
