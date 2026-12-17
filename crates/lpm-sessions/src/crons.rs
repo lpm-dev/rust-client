@@ -5,15 +5,18 @@ use crate::label::LabelCache;
 use jiff::tz::TimeZone;
 use lpm_common::LpmRoot;
 use lpm_cron::{CronStore, JobHealthState, JobScope, RunStatus};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_PID_FILE_BYTES: u64 = 64;
 const MAX_LOG_READ_BYTES: u64 = 64 * 1024;
 const MAX_CLI_PIPE_BYTES: u64 = 64 * 1024;
-const CRON_TOGGLE_TIMEOUT: Duration = Duration::from_secs(10);
+const CRON_TOGGLE_TIMEOUT: Duration = Duration::from_secs(30);
+const PIPE_DRAIN_AFTER_KILL_TIMEOUT: Duration = Duration::from_millis(200);
+const PID_START_MTIME_TOLERANCE_SECS: u64 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronLastRun {
@@ -49,6 +52,12 @@ pub struct CronTabSnapshot {
 impl CronTabSnapshot {
     pub fn active_count(&self) -> usize {
         self.jobs.iter().filter(|job| job.enabled).count()
+    }
+
+    /// Compares visible job state while ignoring `observed_at_utc`, so routine
+    /// heartbeat ticks do not trigger needless UI view-tree rebuilds.
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.jobs == other.jobs && self.dispatcher_stalled == other.dispatcher_stalled
     }
 }
 
@@ -112,14 +121,18 @@ pub fn load_crons_snapshot(
     })
 }
 
-/// Non-contending running probe: checks whether `<locks_dir>/<job_id>.pid`
-/// exists as a regular file and its recorded PID is still alive.
+/// Non-contending running probe: reads `<locks_dir>/<job_id>.pid` without
+/// following symlinks or blocking on FIFOs, then verifies the recorded PID
+/// belongs to a live, non-zombie process owned by the current user that started
+/// no later than the PID file's modification time.
 fn is_job_running(locks_dir: &Path, job_id: &str) -> bool {
     if !is_safe_single_component(job_id) {
         return false;
     }
     let pid_path = locks_dir.join(format!("{job_id}.pid"));
-    let Ok(Some(bytes)) = lpm_common::read_capped_state_file(&pid_path, MAX_PID_FILE_BYTES) else {
+    let Ok((bytes, metadata)) =
+        lpm_common::read_file_capped_unlinked(&pid_path, MAX_PID_FILE_BYTES)
+    else {
         return false;
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
@@ -131,72 +144,271 @@ fn is_job_running(locks_dir: &Path, job_id: &str) -> bool {
     if pid <= 1 {
         return false;
     }
+    let pid_mtime_secs = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    is_owned_live_pid(pid, pid_mtime_secs)
+}
+
+#[cfg(target_os = "macos")]
+fn is_owned_live_pid(pid: u32, pid_mtime_secs: Option<u64>) -> bool {
+    const MACOS_SZOMB: u32 = 5;
+
+    let Ok(raw_pid) = libc::c_int::try_from(pid) else {
+        return false;
+    };
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let expected = match libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) {
+        Ok(size) => size,
+        Err(_) => return false,
+    };
+    // SAFETY: `info` points to writable memory of exactly `expected` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            expected,
+        )
+    };
+    if written != expected {
+        return false;
+    }
+    // SAFETY: `proc_pidinfo` initialized the full `proc_bsdinfo` struct.
+    let info = unsafe { info.assume_init() };
+    if info.pbi_status == MACOS_SZOMB {
+        return false;
+    }
+    // SAFETY: `geteuid` has no preconditions.
+    let current_uid = unsafe { libc::geteuid() };
+    if info.pbi_uid != current_uid {
+        return false;
+    }
+    if let Some(mtime_secs) = pid_mtime_secs
+        && info.pbi_start_tvsec > mtime_secs.saturating_add(PID_START_MTIME_TOLERANCE_SECS)
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn is_owned_live_pid(pid: u32, _pid_mtime_secs: Option<u64>) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks existence and permission; `EPERM` means a
+    // foreign-UID process recycled the PID and is explicitly treated as false.
+    unsafe { libc::kill(raw, 0) == 0 }
+}
+
+#[cfg(not(unix))]
+fn is_owned_live_pid(pid: u32, _pid_mtime_secs: Option<u64>) -> bool {
     lpm_runner::ports::process_liveness(pid) == Some(true)
 }
 
-/// Safely reads up to the final `MAX_LOG_READ_BYTES` from a job's log file,
-/// rejecting symlinks, non-regular files, and path traversal components.
+/// Safely reads up to the final `MAX_LOG_READ_BYTES` from a job's log file
+/// using descriptor-relative `openat` with `O_NOFOLLOW` on every segment
+/// (`cron` → `logs` → `job_id` → `log_file`).
 pub fn read_cron_log_content(
     root: &LpmRoot,
     job_id: &str,
     log_file: &str,
 ) -> Result<(String, PathBuf), String> {
-    if !is_safe_single_component(job_id) || !is_safe_single_component(log_file) {
-        return Err("Invalid cron log path.".to_string());
-    }
-    let store = CronStore::new(root.root());
-    let logs_root = store.logs_dir();
-    let job_dir = store.job_logs_dir(job_id);
-    let path = job_dir.join(log_file);
-
-    let canonical_logs_root = std::fs::canonicalize(&logs_root)
-        .map_err(|_| "The log file for this run is no longer on disk.".to_string())?;
-    let canonical_job_dir = std::fs::canonicalize(&job_dir)
-        .map_err(|_| "The log file for this run is no longer on disk.".to_string())?;
-    if !canonical_job_dir.starts_with(&canonical_logs_root) {
-        return Err("Invalid cron log path.".to_string());
-    }
-
-    let mut open_opts = std::fs::OpenOptions::new();
-    open_opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let mut file = match open_opts.open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err("The log file for this run is no longer on disk.".to_string());
-        }
-        Err(error) => return Err(format!("Could not read cron log: {error}")),
-    };
+    let (mut file, verified_path) = open_cron_log_strict(root, job_id, log_file)?;
     let meta = file
         .metadata()
         .map_err(|error| format!("Could not read cron log: {error}"))?;
     if !meta.is_file() {
         return Err("Cron log path is not a regular file.".to_string());
     }
+
     let total_len = meta.len();
-    let truncated_head = total_len > MAX_LOG_READ_BYTES;
+    let mut truncated_head = total_len > MAX_LOG_READ_BYTES;
     if truncated_head {
         let _ = file.seek(SeekFrom::Start(total_len - MAX_LOG_READ_BYTES));
     }
     let mut bytes = Vec::with_capacity(total_len.min(MAX_LOG_READ_BYTES) as usize);
-    file.take(MAX_LOG_READ_BYTES)
+    (&mut file)
+        .take(MAX_LOG_READ_BYTES)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Could not read cron log: {error}"))?;
-    let raw = String::from_utf8_lossy(&bytes);
+    if bytes.is_empty() && truncated_head {
+        // File was truncated or rotated between metadata and seek; read from start.
+        truncated_head = false;
+        let _ = file.seek(SeekFrom::Start(0));
+        (&mut file)
+            .take(MAX_LOG_READ_BYTES)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("Could not read cron log: {error}"))?;
+    }
+
+    let slice = if truncated_head {
+        trim_partial_utf8_and_first_line(&bytes)
+    } else {
+        &bytes[..]
+    };
+    let raw = String::from_utf8_lossy(slice);
     let mut cleaned = sanitize_multiline_log(&raw, 12_000);
     if truncated_head && !cleaned.starts_with("…\n") {
         cleaned = format!("…\n{cleaned}");
     }
-    Ok((cleaned, path))
+    Ok((cleaned, verified_path))
+}
+
+/// Verifies that `cron/logs/<job_id>/<log_file>` is a non-symlink regular file
+/// strictly inside `root`'s cron logs hierarchy before revealing it in Finder.
+pub fn verify_cron_log_for_reveal(
+    root: &LpmRoot,
+    job_id: &str,
+    log_file: &str,
+) -> Result<PathBuf, String> {
+    let (file, path) = open_cron_log_strict(root, job_id, log_file)?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "The log file no longer exists.".to_string())?;
+    if !meta.is_file() {
+        return Err("The log file is not a regular file.".to_string());
+    }
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn open_cron_log_strict(
+    root: &LpmRoot,
+    job_id: &str,
+    log_file: &str,
+) -> Result<(std::fs::File, PathBuf), String> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+
+    if !is_safe_single_component(job_id) || !is_safe_single_component(log_file) {
+        return Err("Invalid cron log path.".to_string());
+    }
+
+    struct RawFdGuard(libc::c_int);
+    impl Drop for RawFdGuard {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                // SAFETY: owns an open file descriptor.
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+    }
+
+    fn open_dir_at(dirfd: libc::c_int, name: &str) -> Result<RawFdGuard, io::Error> {
+        let c_name = CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path component"))?;
+        let flags = libc::O_RDONLY
+            | libc::O_DIRECTORY
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | libc::O_CLOEXEC;
+        // SAFETY: `c_name` is a valid NUL-terminated string and `dirfd` is a live directory fd.
+        let fd = unsafe { libc::openat(dirfd, c_name.as_ptr(), flags) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(RawFdGuard(fd))
+        }
+    }
+
+    let root_c = CString::new(root.root().as_os_str().as_encoded_bytes())
+        .map_err(|_| "Invalid LPM home path.".to_string())?;
+    // SAFETY: `root_c` is a valid NUL-terminated path string.
+    let root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err("The log file for this run is no longer on disk.".to_string());
+    }
+    let root_guard = RawFdGuard(root_fd);
+
+    let map_step_err = |error: io::Error| -> String {
+        if error.kind() == io::ErrorKind::NotFound {
+            "The log file for this run is no longer on disk.".to_string()
+        } else if error.raw_os_error() == Some(libc::ELOOP)
+            || error.raw_os_error() == Some(libc::ENOTDIR)
+        {
+            "Invalid cron log path.".to_string()
+        } else {
+            format!("Could not read cron log: {error}")
+        }
+    };
+
+    let cron_fd = open_dir_at(root_guard.0, "cron").map_err(map_step_err)?;
+    let logs_fd = open_dir_at(cron_fd.0, "logs").map_err(map_step_err)?;
+    let job_fd = open_dir_at(logs_fd.0, job_id).map_err(map_step_err)?;
+
+    let c_leaf = CString::new(log_file).map_err(|_| "Invalid cron log path.".to_string())?;
+    // SAFETY: `job_fd.0` is an open directory descriptor verified step-by-step without symlinks.
+    let file_fd = unsafe {
+        libc::openat(
+            job_fd.0,
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if file_fd < 0 {
+        return Err(map_step_err(io::Error::last_os_error()));
+    }
+    // SAFETY: `file_fd` is a newly opened descriptor exclusively owned by `File`.
+    let file = unsafe { std::fs::File::from_raw_fd(file_fd) };
+    let verified_path = CronStore::new(root.root())
+        .job_logs_dir(job_id)
+        .join(log_file);
+    Ok((file, verified_path))
+}
+
+#[cfg(not(unix))]
+fn open_cron_log_strict(
+    root: &LpmRoot,
+    job_id: &str,
+    log_file: &str,
+) -> Result<(std::fs::File, PathBuf), String> {
+    if !is_safe_single_component(job_id) || !is_safe_single_component(log_file) {
+        return Err("Invalid cron log path.".to_string());
+    }
+    let path = CronStore::new(root.root())
+        .job_logs_dir(job_id)
+        .join(log_file);
+    let file = lpm_common::open_nofollow(&path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            "The log file for this run is no longer on disk.".to_string()
+        } else {
+            format!("Could not read cron log: {error}")
+        }
+    })?;
+    Ok((file, path))
+}
+
+fn trim_partial_utf8_and_first_line(bytes: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    while start < bytes.len() && start < 4 && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    let tail = &bytes[start..];
+    if let Some(nl) = tail.iter().take(256).position(|&b| b == b'\n')
+        && nl + 1 < tail.len()
+    {
+        return &tail[nl + 1..];
+    }
+    tail
 }
 
 fn sanitize_multiline_log(raw: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for ch in raw.chars() {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let stripped = lpm_common::sanitize_terminal_multiline(&normalized);
+    let mut out = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
         if ch == '\n' || ch == '\t' || (!ch.is_control() && !is_bidi_control(ch)) {
             out.push(ch);
         }
@@ -228,8 +440,31 @@ pub fn is_safe_single_component(value: &str) -> bool {
         && !value.bytes().any(|b| b == 0 || b.is_ascii_control())
 }
 
-/// Pauses or resumes a cron job by spawning `<lpm> cron pause|resume <job_id> --json`
-/// off the main thread.
+fn stable_launcher_path(root: &LpmRoot) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = vec![
+        root.root().join("bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".cargo/bin"));
+        dirs.push(home.join(".volta/bin"));
+        dirs.push(home.join("Library/pnpm"));
+    }
+    dirs.extend([
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+        PathBuf::from("/usr/sbin"),
+        PathBuf::from("/sbin"),
+    ]);
+    std::env::join_paths(dirs).unwrap_or_else(|_| {
+        std::ffi::OsString::from("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+    })
+}
+
+/// Pauses or resumes a cron job by spawning `<lpm> cron pause|resume -- <job_id> --json`
+/// off the main and shared scan-worker threads.
 pub fn toggle_cron_enabled(root: &LpmRoot, job_id: &str, enable: bool) -> Result<(), String> {
     if !is_safe_single_component(job_id) {
         return Err("Invalid cron job ID.".to_string());
@@ -242,26 +477,31 @@ pub fn toggle_cron_enabled(root: &LpmRoot, job_id: &str, enable: bool) -> Result
     command
         .arg("cron")
         .arg(if enable { "resume" } else { "pause" })
-        .arg(job_id)
         .arg("--json")
+        .arg("--")
+        .arg(job_id)
         .current_dir("/")
+        .env("PATH", stable_launcher_path(root))
         .env("LPM_HOME", root.root())
         .env_remove("LPM_SESSIONS_READY_FD")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let (status, stdout_bytes, stderr_bytes) =
-        run_with_timeout_and_capped_output(command, CRON_TOGGLE_TIMEOUT, "updating cron job state")?;
+    let (status, stdout_bytes, stderr_bytes) = run_with_timeout_and_capped_output(
+        command,
+        CRON_TOGGLE_TIMEOUT,
+        "updating cron job state",
+    )?;
 
     if status.success() {
         return Ok(());
     }
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     if let Ok(json) = serde_json::from_str::<serde_json::Value>(stdout.trim())
-        && let Some(err) = json.get("error").and_then(|v| v.as_str())
+        && let Some(err) = crate::update::extract_json_error(&json)
     {
-        return Err(lpm_common::sanitize_server_text(err, 200));
+        return Err(err);
     }
     let stderr = String::from_utf8_lossy(&stderr_bytes);
     if !stderr.trim().is_empty() {
@@ -270,45 +510,79 @@ pub fn toggle_cron_enabled(root: &LpmRoot, job_id: &str, enable: bool) -> Result
     Err("Could not update cron job state.".to_string())
 }
 
-/// Runs `command` with piped stdout/stderr drained concurrently (so verbose
-/// output can never fill OS pipe buffers and deadlock before `timeout`).
+/// Runs `command` in its own process group with piped stdout/stderr drained
+/// concurrently. On timeout, kills the entire process group and bounds the
+/// pipe-reader wait so a leaked descendant FD can never hang the caller.
 pub(crate) fn run_with_timeout_and_capped_output(
     mut command: Command,
     timeout: Duration,
     action_label: &str,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
     let mut child = command
         .spawn()
         .map_err(|error| format!("Could not start {action_label}: {error}"))?;
+    let child_pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_reader = std::thread::spawn(move || drain_capped(stdout_pipe, MAX_CLI_PIPE_BYTES));
-    let stderr_reader = std::thread::spawn(move || drain_capped(stderr_pipe, MAX_CLI_PIPE_BYTES));
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = stdout_tx.send(drain_capped(stdout_pipe, MAX_CLI_PIPE_BYTES));
+    });
+    std::thread::spawn(move || {
+        let _ = stderr_tx.send(drain_capped(stderr_pipe, MAX_CLI_PIPE_BYTES));
+    });
 
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
+                kill_process_group_or_child(&mut child, child_pid);
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                let _ = stdout_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL_TIMEOUT);
+                let _ = stderr_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL_TIMEOUT);
                 return Err(format!("Timed out {action_label}."));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(error) => {
-                let _ = child.kill();
+                kill_process_group_or_child(&mut child, child_pid);
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                let _ = stdout_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL_TIMEOUT);
+                let _ = stderr_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL_TIMEOUT);
                 return Err(format!("Failed waiting while {action_label}: {error}"));
             }
         }
     };
-    let stdout_bytes = stdout_reader.join().unwrap_or_default();
-    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(PIPE_DRAIN_AFTER_KILL_TIMEOUT);
+    let stdout_bytes = stdout_rx.recv_timeout(remaining).unwrap_or_default();
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(PIPE_DRAIN_AFTER_KILL_TIMEOUT);
+    let stderr_bytes = stderr_rx.recv_timeout(remaining).unwrap_or_default();
     Ok((status, stdout_bytes, stderr_bytes))
+}
+
+fn kill_process_group_or_child(child: &mut std::process::Child, child_pid: u32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = libc::pid_t::try_from(child_pid)
+        && pgid > 1
+    {
+        // SAFETY: `child` was spawned with `process_group(0)`, so `-pgid`
+        // addresses only its own process group.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
 }
 
 fn drain_capped(pipe: Option<impl Read>, cap: u64) -> Vec<u8> {
@@ -316,21 +590,33 @@ fn drain_capped(pipe: Option<impl Read>, cap: u64) -> Vec<u8> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    let _ = (&mut pipe).take(cap).read_to_end(&mut out);
-    // Keep draining any remaining bytes into a tiny scratch buffer so a child
-    // writing past `cap` never blocks on SIGPIPE/EPIPE or a full pipe.
-    let mut sink = [0u8; 4096];
-    while let Ok(n) = pipe.read(&mut sink) {
-        if n == 0 {
-            break;
+    let mut buf = [0u8; 4096];
+    let cap = cap as usize;
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < cap {
+                    let take = (cap - out.len()).min(n);
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
     out
 }
 
 /// Spawns a detached manual cron execution (`lpm internal-cron-run`) without
-/// blocking the menubar process.
-pub fn trigger_cron_run_detached(root: &LpmRoot, job_id: &str, now_utc: i64) -> Result<(), String> {
+/// blocking the menubar process, and reaps the child asynchronously so manual
+/// runs never accumulate zombie processes. Calls `on_exit` once the child exits.
+pub fn trigger_cron_run_detached(
+    root: &LpmRoot,
+    job_id: &str,
+    now_utc: i64,
+    on_exit: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
     if !is_safe_single_component(job_id) {
         return Err("Invalid cron job ID.".to_string());
     }
@@ -363,16 +649,28 @@ pub fn trigger_cron_run_detached(root: &LpmRoot, job_id: &str, now_utc: i64) -> 
         // from the menubar session so it survives menu exit cleanly.
         unsafe {
             command.pre_exec(|| {
-                libc::setsid();
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
     }
 
-    command
+    let child = command
         .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Could not start cron run: {error}"))
+        .map_err(|error| format!("Could not start cron run: {error}"))?;
+    spawn_child_reaper(child, on_exit);
+    Ok(())
+}
+
+fn spawn_child_reaper(mut child: std::process::Child, on_exit: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new()
+        .name("lpm-sessions-cron-reap".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+            on_exit();
+        });
 }
 
 /// Formats a future scheduled fire timestamp as `"Next in 11 min"`, `"Next in 2 h"`, etc.
@@ -422,17 +720,32 @@ mod tests {
     fn format_future_relative_formats_due_minutes_hours_and_days() {
         assert_eq!(format_future_relative(1000, 1000), "Due now");
         assert_eq!(format_future_relative(1030, 1000), "Next in <1 min");
-        assert_eq!(format_future_relative(1000 + 11 * 60, 1000), "Next in 11 min");
+        assert_eq!(
+            format_future_relative(1000 + 11 * 60, 1000),
+            "Next in 11 min"
+        );
         assert_eq!(format_future_relative(1000 + 3 * 3600, 1000), "Next in 3 h");
-        assert_eq!(format_future_relative(1000 + 3 * 86_400, 1000), "Next in 3 d");
+        assert_eq!(
+            format_future_relative(1000 + 3 * 86_400, 1000),
+            "Next in 3 d"
+        );
     }
 
     #[test]
     fn format_failed_relative_formats_just_now_minutes_hours_and_days() {
         assert_eq!(format_failed_relative(1000, 1030), "Failed just now");
-        assert_eq!(format_failed_relative(1000, 1000 + 5 * 60), "Failed 5 min ago");
-        assert_eq!(format_failed_relative(1000, 1000 + 16 * 3600), "Failed 16 h ago");
-        assert_eq!(format_failed_relative(1000, 1000 + 3 * 86_400), "Failed 3 d ago");
+        assert_eq!(
+            format_failed_relative(1000, 1000 + 5 * 60),
+            "Failed 5 min ago"
+        );
+        assert_eq!(
+            format_failed_relative(1000, 1000 + 16 * 3600),
+            "Failed 16 h ago"
+        );
+        assert_eq!(
+            format_failed_relative(1000, 1000 + 3 * 86_400),
+            "Failed 3 d ago"
+        );
     }
 
     #[test]
@@ -466,30 +779,66 @@ mod tests {
     }
 
     #[test]
-    fn read_cron_log_content_tails_large_files_and_rejects_symlinks() {
+    fn read_cron_log_content_rejects_symlinked_intermediate_directories_and_leaf_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("job123")).unwrap();
+        std::fs::write(outside.join("job123").join("secret.log"), "secret-data").unwrap();
+
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join("cron")).unwrap();
+        let root = LpmRoot::from_dir(home.clone());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, home.join("cron").join("logs")).unwrap();
+            assert!(
+                read_cron_log_content(&root, "job123", "secret.log").is_err(),
+                "symlinked cron/logs directory must not escape containment"
+            );
+
+            std::fs::remove_file(home.join("cron").join("logs")).unwrap();
+            let job_dir = home.join("cron").join("logs").join("job123");
+            std::fs::create_dir_all(&job_dir).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("job123").join("secret.log"),
+                job_dir.join("link.log"),
+            )
+            .unwrap();
+            assert!(read_cron_log_content(&root, "job123", "link.log").is_err());
+        }
+    }
+
+    #[test]
+    fn read_cron_log_content_strips_ansi_sequences_and_tails_multibyte_utf8_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let root = LpmRoot::from_dir(dir.path().to_path_buf());
         let store = CronStore::new(root.root());
         let job_dir = store.job_logs_dir("job123");
         std::fs::create_dir_all(&job_dir).unwrap();
 
-        let big_log = format!("{}FINAL_MARKER\n", "a".repeat(80 * 1024));
+        std::fs::write(
+            job_dir.join("ansi.log"),
+            "\x1b[31mError\x1b[0m\r\n\x1b]8;;https://example.com\x07link\x1b]8;;\x07\n",
+        )
+        .unwrap();
+        let (cleaned, _) = read_cron_log_content(&root, "job123", "ansi.log").unwrap();
+        assert_eq!(cleaned, "Error\nlink\n");
+
+        let mut big_log = String::new();
+        for _ in 0..2500 {
+            big_log.push_str("héllo world line with utf8 🚀\n");
+        }
+        big_log.push_str("FINAL_MARKER\n");
         std::fs::write(job_dir.join("big.log"), big_log).unwrap();
         let (content, _) = read_cron_log_content(&root, "job123", "big.log").unwrap();
         assert!(content.starts_with("…\n"));
+        assert!(!content.contains('\u{FFFD}'));
         assert!(content.ends_with("FINAL_MARKER\n"));
-
-        #[cfg(unix)]
-        {
-            let outside = dir.path().join("secret.txt");
-            std::fs::write(&outside, "top-secret").unwrap();
-            std::os::unix::fs::symlink(&outside, job_dir.join("link.log")).unwrap();
-            assert!(read_cron_log_content(&root, "job123", "link.log").is_err());
-        }
     }
 
     #[test]
-    fn is_job_running_checks_live_pid_and_ignores_stale_or_invalid_pid_files() {
+    fn is_job_running_checks_live_pid_and_ignores_stale_invalid_and_fifo_pid_files() {
         let dir = tempfile::tempdir().unwrap();
         let locks = dir.path();
 
@@ -500,5 +849,72 @@ mod tests {
 
         std::fs::write(locks.join("self.pid"), std::process::id().to_string()).unwrap();
         assert!(is_job_running(locks, "self"));
+
+        #[cfg(unix)]
+        {
+            let fifo = locks.join("fifo.pid");
+            let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            // SAFETY: creating a temporary FIFO inside tempdir.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            assert!(!is_job_running(locks, "fifo"));
+        }
+    }
+
+    #[test]
+    fn cron_tab_snapshot_same_content_ignores_observed_at_timestamp() {
+        let a = CronTabSnapshot {
+            jobs: Vec::new(),
+            dispatcher_stalled: false,
+            observed_at_utc: 100,
+        };
+        let b = CronTabSnapshot {
+            jobs: Vec::new(),
+            dispatcher_stalled: false,
+            observed_at_utc: 200,
+        };
+        assert!(a.same_content(&b));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_process_group_and_does_not_block_on_descendant_pipes() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("sleep 5 & echo started; wait")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let started = Instant::now();
+        let err = run_with_timeout_and_capped_output(
+            cmd,
+            Duration::from_millis(120),
+            "test descendant command",
+        )
+        .unwrap_err();
+        assert!(err.starts_with("Timed out"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must not block waiting on grandchild holding stdout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_child_reaper_reaps_child_and_notifies_on_exit() {
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        spawn_child_reaper(child, move || {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("reaper thread must notify after child exits");
     }
 }

@@ -9,7 +9,7 @@ use crate::control::{ControlServer, MenuIdentity, Operation};
 use crate::crons::{
     CronJobItem, CronTabSnapshot, format_failed_relative, format_future_relative,
     load_crons_snapshot, now_utc_secs, read_cron_log_content, toggle_cron_enabled,
-    trigger_cron_run_detached,
+    trigger_cron_run_detached, verify_cron_log_for_reveal,
 };
 use crate::favicon::{FaviconCache, project_monogram};
 use crate::label::LabelCache;
@@ -24,7 +24,10 @@ use crate::tunnel::{
     ManagedTunnel, ManagedTunnelPhase, ManagedTunnelSupervisor, SessionTunnelEvent, TunnelFailure,
     validate_loopback_inspector_url,
 };
-use crate::update::{UpdateAvailable, cached_update_for_current_version, run_self_update};
+use crate::update::{
+    SelfUpdateOutcome, UpdateAvailable, cached_update_for_current_version, format_header_version,
+    is_version_newer, run_self_update,
+};
 use lpm_common::LpmRoot;
 use lpm_cron::{JobHealthState, RunStatus};
 use lpm_runner::dev_session::{DevSessionId, ReadinessEvidence, TunnelAccess};
@@ -77,13 +80,6 @@ enum WorkerRequest {
     Refresh,
     CheckUpdate,
     RefreshCrons,
-    ToggleCron {
-        job_id: String,
-        enable: bool,
-    },
-    RunCronNow {
-        job_id: String,
-    },
     OpenCronLog {
         job_id: String,
         name: String,
@@ -107,7 +103,10 @@ enum WorkerRequest {
         is_refresh: bool,
     },
     RevealFolder(PathBuf),
-    RevealFile(PathBuf),
+    RevealCronLog {
+        job_id: String,
+        log_file: String,
+    },
 }
 
 struct SnapshotWithIcons {
@@ -123,9 +122,10 @@ struct CronsWithIcons {
 }
 
 struct CronLogViewState {
+    job_id: String,
     name: String,
     content: String,
-    log_path: Option<PathBuf>,
+    log_file: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -208,13 +208,13 @@ fn after_resolution(
 /// What the worker or the control socket hands back.
 enum MainMessage {
     Snapshot(Result<SnapshotWithIcons, String>),
+    WorkerStopped,
     UpdateChecked(Option<UpdateAvailable>),
-    SelfUpdateFinished(Result<String, String>, Option<UpdateAvailable>),
+    SelfUpdateFinished(SelfUpdateOutcome, Option<UpdateAvailable>),
     CronsLoaded(Result<CronsWithIcons, String>),
     CronActionFinished {
         job_id: String,
         result: Result<(), String>,
-        refreshed: Option<Result<CronsWithIcons, String>>,
     },
     CronLogLoaded {
         request_id: u64,
@@ -234,6 +234,7 @@ enum MainMessage {
     Quit(Ticket),
     RecordsChanged,
     CronsChanged,
+    HomeChanged,
     /// The LPM home the menu locked was replaced.
     Orphaned,
 }
@@ -256,7 +257,10 @@ enum RowAction {
         fallback_message: Option<String>,
     },
     CloseCronLog,
-    RevealFile(PathBuf),
+    RevealCronLog {
+        job_id: String,
+        log_file: String,
+    },
     Resolve {
         id: DevSessionId,
         generation: u64,
@@ -374,6 +378,7 @@ struct Ui {
 struct ViewState {
     active_tab: ActiveTab,
     update_available: Option<UpdateAvailable>,
+    installed_update_version: Option<String>,
     updating: bool,
     refresh: RefreshState,
     favicons: HashMap<PathBuf, Arc<[u8]>>,
@@ -505,6 +510,7 @@ fn split_action_tag(tag: isize) -> (u32, usize) {
 }
 
 pub(super) struct Ivars {
+    root: LpmRoot,
     worker: mpsc::Sender<WorkerRequest>,
     tunnels: RefCell<ManagedTunnelSupervisor>,
     control: RefCell<Option<std::sync::Arc<crate::control::ServedControl>>>,
@@ -789,7 +795,11 @@ pub(super) fn run(
         }
     }
     super::watch::watch(sessions_dir, || post(MainMessage::RecordsChanged));
-    super::watch::watch_cron(cron_dir, || post(MainMessage::CronsChanged));
+    super::watch::watch_cron(
+        cron_dir,
+        || post(MainMessage::CronsChanged),
+        || post(MainMessage::HomeChanged),
+    );
     // SAFETY: the controller implements the selector, and the observer is
     // never removed because it lives as long as the process.
     unsafe {
@@ -985,9 +995,7 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
             // A refresh in progress would otherwise wait for an answer that
             // never comes; later requests then find the worker gone.
             let report = || {
-                post(MainMessage::Snapshot(Err(
-                    "The background scan stopped.".to_string()
-                )));
+                post(MainMessage::WorkerStopped);
             };
             run_guarded(receiver, report, |receiver| {
                 let mut labels = LabelCache::default();
@@ -1055,33 +1063,6 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             );
                             post(MainMessage::CronsLoaded(loaded));
                         }
-                        WorkerRequest::ToggleCron { job_id, enable } => {
-                            let result = toggle_cron_enabled(&root, &job_id, enable);
-                            let refreshed = Some(load_crons_with_icons(
-                                &root,
-                                &mut cron_labels,
-                                &mut cron_favicons,
-                            ));
-                            post(MainMessage::CronActionFinished {
-                                job_id,
-                                result,
-                                refreshed,
-                            });
-                        }
-                        WorkerRequest::RunCronNow { job_id } => {
-                            let result =
-                                trigger_cron_run_detached(&root, &job_id, now_utc_secs());
-                            let refreshed = Some(load_crons_with_icons(
-                                &root,
-                                &mut cron_labels,
-                                &mut cron_favicons,
-                            ));
-                            post(MainMessage::CronActionFinished {
-                                job_id,
-                                result,
-                                refreshed,
-                            });
-                        }
                         WorkerRequest::OpenCronLog {
                             job_id,
                             name,
@@ -1092,20 +1073,22 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             let result = match log_file {
                                 Some(file) => {
                                     read_cron_log_content(&root, &job_id, &file).map(
-                                        |(content, log_path)| CronLogViewState {
+                                        |(content, _)| CronLogViewState {
+                                            job_id: job_id.clone(),
                                             name: name.clone(),
                                             content,
-                                            log_path: Some(log_path),
+                                            log_file: Some(file),
                                         },
                                     )
                                 }
                                 None => Ok(CronLogViewState {
+                                    job_id: job_id.clone(),
                                     name: name.clone(),
                                     content: fallback_message.unwrap_or_else(|| {
                                         "No log file was saved for the last run (log policy may be metadata_only)."
                                             .to_string()
                                     }),
-                                    log_path: None,
+                                    log_file: None,
                                 }),
                             };
                             post(MainMessage::CronLogLoaded { request_id, result });
@@ -1200,12 +1183,8 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             };
                             post(MainMessage::FolderChecked(checked));
                         }
-                        WorkerRequest::RevealFile(path) => {
-                            let checked = if path.is_file() {
-                                Ok(path)
-                            } else {
-                                Err("The log file no longer exists.".to_string())
-                            };
+                        WorkerRequest::RevealCronLog { job_id, log_file } => {
+                            let checked = verify_cron_log_for_reveal(&root, &job_id, &log_file);
                             post(MainMessage::FolderChecked(checked));
                         }
                     }
@@ -1253,6 +1232,7 @@ impl Controller {
         ready: ReadySignal,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
+            root: tunnel_root.clone(),
             worker,
             tunnels: RefCell::new(ManagedTunnelSupervisor::new(tunnel_root)),
             control: RefCell::new(None),
@@ -1355,7 +1335,13 @@ impl Controller {
                 true
             }
         };
-        if should_start && self.ivars().worker.send(WorkerRequest::RefreshCrons).is_err() {
+        if should_start
+            && self
+                .ivars()
+                .worker
+                .send(WorkerRequest::RefreshCrons)
+                .is_err()
+        {
             let mut state = self.ivars().state.borrow_mut();
             state.crons_loading = false;
             state.crons_error = Some("The background scan stopped.".to_string());
@@ -1540,11 +1526,8 @@ impl Controller {
                         Err(error) => (Err(error), None, None),
                     };
                     let mut update_changed = false;
-                    if let Some(new_update) = new_update
-                        && state.update_available != new_update
-                    {
-                        state.update_available = new_update;
-                        update_changed = true;
+                    if let Some(new_update) = new_update {
+                        update_changed = apply_update_candidate(&mut state, new_update);
                     }
                     let finished = state.refresh.finished(
                         snapshot_result
@@ -1733,15 +1716,24 @@ impl Controller {
                     self.start_scan();
                 }
             }
+            MainMessage::WorkerStopped => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state
+                        .refresh
+                        .finished(Err("The background scan stopped.".to_string()));
+                    state.crons_loading = false;
+                    state.crons_error = Some("The background scan stopped.".to_string());
+                    state.cron_busy_ids.clear();
+                }
+                if self.popover_shown() {
+                    self.render();
+                }
+            }
             MainMessage::UpdateChecked(update) => {
                 let changed = {
                     let mut state = self.ivars().state.borrow_mut();
-                    if state.update_available != update {
-                        state.update_available = update;
-                        true
-                    } else {
-                        false
-                    }
+                    apply_update_candidate(&mut state, update)
                 };
                 if changed {
                     self.update_status_dot();
@@ -1750,15 +1742,35 @@ impl Controller {
                     }
                 }
             }
-            MainMessage::SelfUpdateFinished(result, updated_cache) => {
-                let msg = match result {
-                    Ok(ok) => ok,
-                    Err(err) => err,
-                };
+            MainMessage::SelfUpdateFinished(outcome, updated_cache) => {
                 {
                     let mut state = self.ivars().state.borrow_mut();
                     state.updating = false;
-                    state.update_available = updated_cache;
+                    let msg = match outcome {
+                        SelfUpdateOutcome::Updated { latest, message } => {
+                            let installed = latest.or_else(|| {
+                                state.update_available.as_ref().map(|u| u.latest.clone())
+                            });
+                            if let Some(ver) = installed {
+                                state.installed_update_version = Some(ver);
+                            }
+                            apply_update_candidate(&mut state, updated_cache);
+                            message
+                        }
+                        SelfUpdateOutcome::UpToDate { message } => {
+                            state.update_available = None;
+                            message
+                        }
+                        SelfUpdateOutcome::ManualCommand { command, message } => {
+                            let _ = copy_text(&command);
+                            apply_update_candidate(&mut state, updated_cache);
+                            format!("{message} (command copied)")
+                        }
+                        SelfUpdateOutcome::Failed(err) => {
+                            apply_update_candidate(&mut state, updated_cache);
+                            err
+                        }
+                    };
                     if state.phase == PopoverPhase::Shown {
                         state.notice = Some(msg);
                     } else {
@@ -1778,15 +1790,17 @@ impl Controller {
                     let mut changed = false;
                     match result {
                         Ok(loaded) => {
-                            if state.update_available != loaded.update_available {
-                                state.update_available = loaded.update_available;
-                                update_changed = true;
-                            }
+                            update_changed =
+                                apply_update_candidate(&mut state, loaded.update_available);
                             if state.crons_error.take().is_some() {
                                 changed = true;
                             }
-                            if state.crons.as_ref() != Some(&loaded.snapshot) {
-                                state.crons = Some(loaded.snapshot);
+                            let content_changed = state
+                                .crons
+                                .as_ref()
+                                .is_none_or(|prev| !prev.same_content(&loaded.snapshot));
+                            state.crons = Some(loaded.snapshot);
+                            if content_changed {
                                 changed = true;
                             }
                             if state.cron_favicons != loaded.favicons {
@@ -1803,9 +1817,15 @@ impl Controller {
                             }
                         }
                     }
-                    let rescan = std::mem::take(&mut state.crons_stale)
-                        && state.phase == PopoverPhase::Shown
-                        && state.active_tab == ActiveTab::Crons;
+                    // Preserve `crons_stale` when the popover is closed or showing
+                    // another tab so returning to Crons still picks up changes.
+                    let can_rescan_now =
+                        state.phase == PopoverPhase::Shown && state.active_tab == ActiveTab::Crons;
+                    let rescan = if can_rescan_now {
+                        std::mem::take(&mut state.crons_stale)
+                    } else {
+                        false
+                    };
                     let should_render = update_changed
                         || (state.active_tab == ActiveTab::Crons
                             && state.cron_log.is_none()
@@ -1826,37 +1846,26 @@ impl Controller {
                     self.request_refresh_crons();
                 }
             }
-            MainMessage::CronActionFinished {
-                job_id,
-                result,
-                refreshed,
-            } => {
-                let update_changed = {
+            MainMessage::CronActionFinished { job_id, result } => {
+                let should_refresh = {
                     let mut state = self.ivars().state.borrow_mut();
                     state.cron_busy_ids.remove(&job_id);
                     if let Err(error) = result {
-                        state.notice = Some(lpm_common::sanitize_server_text(&error, 200));
-                    }
-                    let mut update_changed = false;
-                    if let Some(Ok(loaded)) = refreshed {
-                        if state.update_available != loaded.update_available {
-                            state.update_available = loaded.update_available;
-                            update_changed = true;
-                        }
-                        state.crons_error = None;
-                        state.crons = Some(loaded.snapshot);
-                        if state.cron_favicons != loaded.favicons {
-                            state.cron_favicons = loaded.favicons;
-                            prune_favicon_image_cache(&state.favicons, &state.cron_favicons);
+                        let msg = lpm_common::sanitize_server_text(&error, 200);
+                        if state.phase == PopoverPhase::Shown {
+                            state.notice = Some(msg);
+                        } else {
+                            state.pending_closed_notice = Some(msg);
                         }
                     }
-                    update_changed
+                    state.crons_stale = true;
+                    state.phase == PopoverPhase::Shown && state.active_tab == ActiveTab::Crons
                 };
-                if update_changed {
-                    self.update_status_dot();
-                }
                 if self.popover_shown() {
                     self.render();
+                }
+                if should_refresh {
+                    self.request_refresh_crons();
                 }
             }
             MainMessage::CronLogLoaded { request_id, result } => {
@@ -2148,6 +2157,9 @@ impl Controller {
             }
             MainMessage::RecordsChanged => self.records_changed(),
             MainMessage::CronsChanged => self.crons_changed(),
+            MainMessage::HomeChanged => {
+                let _ = self.ivars().worker.send(WorkerRequest::CheckUpdate);
+            }
             MainMessage::Orphaned => {
                 NSApplication::sharedApplication(self.mtm()).terminate(None);
             }
@@ -2179,7 +2191,10 @@ impl Controller {
                     fallback_message: fallback_message.clone(),
                 },
                 Some(RowAction::CloseCronLog) => RowAction::CloseCronLog,
-                Some(RowAction::RevealFile(path)) => RowAction::RevealFile(path.clone()),
+                Some(RowAction::RevealCronLog { job_id, log_file }) => RowAction::RevealCronLog {
+                    job_id: job_id.clone(),
+                    log_file: log_file.clone(),
+                },
                 Some(RowAction::Resolve {
                     id,
                     generation,
@@ -2247,28 +2262,28 @@ impl Controller {
         };
         match action {
             RowAction::SelectTab(tab) => {
-                let (changed, needs_refresh) = {
+                let (changed, had_drilldown, should_refresh) = {
                     let mut state = self.ivars().state.borrow_mut();
                     let changed = state.active_tab != tab;
                     state.active_tab = tab;
-                    state.close_phone(false);
-                    state.close_cron_log(false);
-                    state.tunnel_prompt_for = None;
-                    state.notice = None;
-                    let needs_refresh = match tab {
-                        ActiveTab::Sessions => state.refresh.snapshot.is_none() || state.refresh.stale,
-                        ActiveTab::Crons => state.crons.is_none() || state.crons_stale,
-                        ActiveTab::Profile => false,
-                    };
-                    (changed, needs_refresh)
+                    let had_phone = state.close_phone(false);
+                    let had_log = state.close_cron_log(false);
+                    let had_prompt = state.tunnel_prompt_for.take().is_some();
+                    let had_notice = state.notice.take().is_some();
+                    let had_drilldown = had_phone || had_log || had_prompt || had_notice;
+                    // Always rescan Sessions and Crons on tab switch so liveness
+                    // and relative timestamps ("Next in X min") stay current.
+                    let should_refresh =
+                        changed && matches!(tab, ActiveTab::Sessions | ActiveTab::Crons);
+                    (changed, had_drilldown, should_refresh)
                 };
-                if changed {
-                    if let Some(ui) = self.ivars().ui.borrow().as_ref() {
+                if changed || had_drilldown {
+                    if changed && let Some(ui) = self.ivars().ui.borrow().as_ref() {
                         *ui.scroll.borrow_mut() = None;
                     }
                     self.render();
                 }
-                if needs_refresh {
+                if should_refresh {
                     self.refresh_active_tab();
                 }
             }
@@ -2285,15 +2300,17 @@ impl Controller {
                 let spawned = std::thread::Builder::new()
                     .name("lpm-sessions-self-update".to_string())
                     .spawn(|| {
-                        let result = run_self_update();
+                        let outcome = run_self_update();
                         let updated_cache = cached_update_for_current_version(super::VERSION);
-                        post(MainMessage::SelfUpdateFinished(result, updated_cache));
+                        post(MainMessage::SelfUpdateFinished(outcome, updated_cache));
                     });
                 if spawned.is_err() {
                     let mut state = self.ivars().state.borrow_mut();
                     state.updating = false;
-                    state.notice =
-                        Some("Could not start update thread. Run `lpm self-update` in your terminal.".to_string());
+                    state.notice = Some(
+                        "Could not start update thread. Run `lpm self-update` in your terminal."
+                            .to_string(),
+                    );
                     drop(state);
                     self.render();
                 }
@@ -2307,18 +2324,21 @@ impl Controller {
                     state.notice = None;
                 }
                 self.render();
-                if self
-                    .ivars()
-                    .worker
-                    .send(WorkerRequest::ToggleCron {
-                        job_id: job_id.clone(),
-                        enable,
-                    })
-                    .is_err()
-                {
+                let root = self.ivars().root.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-cron-toggle".to_string())
+                    .spawn({
+                        let job_id = job_id.clone();
+                        move || {
+                            let result = toggle_cron_enabled(&root, &job_id, enable);
+                            post(MainMessage::CronActionFinished { job_id, result });
+                        }
+                    });
+                if spawned.is_err() {
                     let mut state = self.ivars().state.borrow_mut();
                     state.cron_busy_ids.remove(&job_id);
-                    state.notice = Some("The background scan stopped.".to_string());
+                    state.notice =
+                        Some("Could not start background thread for cron toggle.".to_string());
                     drop(state);
                     self.render();
                 }
@@ -2332,17 +2352,30 @@ impl Controller {
                     state.notice = None;
                 }
                 self.render();
-                if self
-                    .ivars()
-                    .worker
-                    .send(WorkerRequest::RunCronNow {
-                        job_id: job_id.clone(),
-                    })
-                    .is_err()
-                {
+                let root = self.ivars().root.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-cron-run".to_string())
+                    .spawn({
+                        let job_id = job_id.clone();
+                        move || {
+                            let result =
+                                trigger_cron_run_detached(&root, &job_id, now_utc_secs(), || {
+                                    post(MainMessage::CronsChanged)
+                                });
+                            if result.is_ok() {
+                                // Brief settle window so immediate `.pid` creation
+                                // or instant failure is visible on the next refresh
+                                // and double-clicks cannot launch overlapping runs.
+                                std::thread::sleep(std::time::Duration::from_millis(250));
+                            }
+                            post(MainMessage::CronActionFinished { job_id, result });
+                        }
+                    });
+                if spawned.is_err() {
                     let mut state = self.ivars().state.borrow_mut();
                     state.cron_busy_ids.remove(&job_id);
-                    state.notice = Some("The background scan stopped.".to_string());
+                    state.notice =
+                        Some("Could not start background thread for cron run.".to_string());
                     drop(state);
                     self.render();
                 }
@@ -2390,11 +2423,11 @@ impl Controller {
                 }
                 self.render();
             }
-            RowAction::RevealFile(path) => {
+            RowAction::RevealCronLog { job_id, log_file } => {
                 if self
                     .ivars()
                     .worker
-                    .send(WorkerRequest::RevealFile(path))
+                    .send(WorkerRequest::RevealCronLog { job_id, log_file })
                     .is_err()
                 {
                     self.ivars().state.borrow_mut().notice =
@@ -2685,6 +2718,7 @@ impl Controller {
             summary: None,
             refresh_button: None,
             scroll: None,
+            scroll_to_bottom: false,
             live_tunnels: HashMap::new(),
             scroller_style: NSScroller::preferredScrollerStyle(mtm),
             row_width: LINE_WIDTH,
@@ -2709,7 +2743,9 @@ impl Controller {
         ui.popover.setAnimates(false);
         ui.popover.setContentSize(size);
         ui.popover.setAnimates(animates);
-        if let (Some(scroll), Some(mut origin)) = (builder.scroll.as_ref(), scrolled_to) {
+        if let Some(scroll) = builder.scroll.as_ref()
+            && (scrolled_to.is_some() || builder.scroll_to_bottom)
+        {
             // The resize can invalidate the layout the clamp reads; a clean
             // layout makes this a no-op.
             content.layoutSubtreeIfNeeded();
@@ -2720,6 +2756,11 @@ impl Controller {
                 .documentView()
                 .map_or(0.0, |document| document.frame().size.height);
             let bottom = (document_height - clip.bounds().size.height).max(0.0);
+            let mut origin = if builder.scroll_to_bottom {
+                NSPoint::new(0.0, bottom)
+            } else {
+                scrolled_to.unwrap_or(NSPoint::new(0.0, 0.0))
+            };
             origin.y = origin.y.clamp(0.0, bottom);
             clip.scrollToPoint(origin);
             scroll.reflectScrolledClipView(&clip);
@@ -2741,6 +2782,7 @@ struct ViewBuilder<'a> {
     summary: Option<Retained<NSTextField>>,
     refresh_button: Option<Retained<NSButton>>,
     scroll: Option<Retained<NSScrollView>>,
+    scroll_to_bottom: bool,
     live_tunnels: HashMap<DevSessionId, LiveTunnelWidgets>,
     /// How a scrolling list shows its scroller: an always-shown one takes
     /// its width from the rows.
@@ -2853,22 +2895,24 @@ impl ViewBuilder<'_> {
         let brand = lpm_brand_icon(mtm);
         let title = label(mtm, "LPM CLI", Tone::Title);
         holds(&title);
-        let version = label(mtm, &format!("v{}", super::VERSION), Tone::Secondary);
-        holds(&version);
+        let version_short = format_header_version(super::VERSION);
+        let version = label(mtm, &version_short, Tone::Secondary);
+        version.setToolTip(Some(&NSString::from_str(&format!("v{}", super::VERSION))));
+        gives_way(&version, VERSION_GIVES_WAY);
 
-        let mut left_views: Vec<Retained<NSView>> =
-            vec![brand, as_view(&title), as_view(&version)];
+        let mut left_views: Vec<Retained<NSView>> = vec![brand, as_view(&title), as_view(&version)];
         if let Some(update) = state.update_available.as_ref() {
             if state.updating {
                 let busy = label(mtm, "Updating…", Tone::Secondary);
-                holds(&busy);
+                gives_way(&busy, VERSION_GIVES_WAY);
                 left_views.push(as_view(&busy));
             } else {
                 let tip = format!(
                     "Update available: v{} ({}). Click to run lpm self-update.",
                     update.latest, update.channel
                 );
-                let update_btn = self.update_arrow_button(&tip, &format!("Update LPM to v{}", update.latest));
+                let update_btn =
+                    self.update_arrow_button(&tip, &format!("Update LPM to v{}", update.latest));
                 left_views.push(as_view(&update_btn));
             }
         }
@@ -2919,7 +2963,7 @@ impl ViewBuilder<'_> {
             (ActiveTab::Crons, "Crons", "clock"),
             (ActiveTab::Profile, "Profile", "person"),
         ];
-        let mut buttons: Vec<Retained<NSView>> = Vec::with_capacity(entries.len());
+        let mut items: Vec<Retained<NSView>> = Vec::with_capacity(entries.len());
         for (tab, title, sym) in entries {
             let selected = tab == active;
             let tag = self.register(RowAction::SelectTab(tab));
@@ -2933,6 +2977,7 @@ impl ViewBuilder<'_> {
                 )
             };
             button.setTag(tag);
+            button.setBordered(false);
             let tab_font = if selected {
                 NSFont::boldSystemFontOfSize(12.0)
             } else {
@@ -2945,27 +2990,60 @@ impl ViewBuilder<'_> {
                 button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
             if selected {
-                button.setBordered(true);
-                button.setBezelStyle(NSBezelStyle::AccessoryBarAction);
-                button.setBezelColor(Some(&NSColor::controlBackgroundColor()));
                 button.setContentTintColor(Some(&NSColor::labelColor()));
             } else {
-                button.setBordered(false);
                 button.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
             }
             button.setAccessibilityLabel(Some(&NSString::from_str(&format!("{title} tab"))));
             holds(&button);
-            buttons.push(as_view(&button));
+            let btn_size = button.fittingSize();
+
+            let tab_box = NSBox::new(mtm);
+            tab_box.setBoxType(NSBoxType::Custom);
+            tab_box.setCornerRadius(6.0);
+            if selected {
+                tab_box.setFillColor(&NSColor::windowBackgroundColor());
+                tab_box.setBorderWidth(0.5);
+                tab_box.setBorderColor(&NSColor::separatorColor());
+            } else {
+                tab_box.setFillColor(&NSColor::clearColor());
+                tab_box.setBorderWidth(0.0);
+            }
+            tab_box.setContentViewMargins(NSSize::new(7.0, 3.0));
+            tab_box.setContentView(Some(&button));
+            tab_box.setTranslatesAutoresizingMaskIntoConstraints(false);
+            tab_box
+                .widthAnchor()
+                .constraintEqualToConstant((btn_size.width + 14.0).ceil())
+                .setActive(true);
+            tab_box
+                .heightAnchor()
+                .constraintEqualToConstant((btn_size.height + 6.0).ceil())
+                .setActive(true);
+            holds(&tab_box);
+            items.push(as_view(&tab_box));
         }
-        let refs: Vec<&NSView> = buttons.iter().map(|v| &**v).collect();
+        let refs: Vec<&NSView> = items.iter().map(|v| &**v).collect();
         let row = horizontal(mtm, 2.0, &refs);
+        row.layoutSubtreeIfNeeded();
+        let row_size = row.fittingSize();
+
         let pill_box = NSBox::new(mtm);
         pill_box.setBoxType(NSBoxType::Custom);
         pill_box.setCornerRadius(8.0);
         pill_box.setBorderWidth(0.0);
         pill_box.setFillColor(&NSColor::quaternaryLabelColor());
-        pill_box.setContentViewMargins(NSSize::new(4.0, 2.0));
+        pill_box.setContentViewMargins(NSSize::new(3.0, 2.0));
         pill_box.setContentView(Some(&row));
+        pill_box.setTranslatesAutoresizingMaskIntoConstraints(false);
+        pill_box
+            .widthAnchor()
+            .constraintEqualToConstant((row_size.width + 6.0).ceil())
+            .setActive(true);
+        pill_box
+            .heightAnchor()
+            .constraintEqualToConstant((row_size.height + 4.0).ceil())
+            .setActive(true);
         holds(&pill_box);
         as_view(&pill_box)
     }
@@ -3015,7 +3093,11 @@ impl ViewBuilder<'_> {
         root.addArrangedSubview(&self.scrolling(&rows, scrolls));
     }
 
-    fn cron_rows(&mut self, snapshot: &CronTabSnapshot, state: &ViewState) -> Retained<NSStackView> {
+    fn cron_rows(
+        &mut self,
+        snapshot: &CronTabSnapshot,
+        state: &ViewState,
+    ) -> Retained<NSStackView> {
         let rows = vertical(self.mtm, 12.0);
         for (index, job) in snapshot.jobs.iter().enumerate() {
             if index > 0 {
@@ -3035,10 +3117,12 @@ impl ViewBuilder<'_> {
         let mtm = self.mtm;
         let busy = state.cron_busy_ids.contains(&job.id);
 
-        let favicon = job
-            .project_dir
-            .as_ref()
-            .and_then(|dir| state.cron_favicons.get(dir).or_else(|| state.favicons.get(dir)));
+        let favicon = job.project_dir.as_ref().and_then(|dir| {
+            state
+                .cron_favicons
+                .get(dir)
+                .or_else(|| state.favicons.get(dir))
+        });
         let icon = cron_icon_tile(mtm, &job.project_label, job.project_dir.is_none(), favicon);
 
         let name = label(mtm, &job.name, Tone::Strong);
@@ -3086,7 +3170,11 @@ impl ViewBuilder<'_> {
         holds(&controls);
 
         fixed_width(
-            horizontal(mtm, PROJECT_TILE_GAP, &[&icon, &middle, &spacer(mtm), &controls]),
+            horizontal(
+                mtm,
+                PROJECT_TILE_GAP,
+                &[&icon, &middle, &spacer(mtm), &controls],
+            ),
             self.row_width,
         )
     }
@@ -3215,8 +3303,18 @@ impl ViewBuilder<'_> {
             &[&back, &heading, &spacer(mtm)],
         )));
 
-        let log_width = LINE_WIDTH - 28.0;
-        let text_field = NSTextField::wrappingLabelWithString(&NSString::from_str(&log.content), mtm);
+        let scroller_w = if self.scroller_style == NSScrollerStyle::Legacy {
+            NSScroller::scrollerWidthForControlSize_scrollerStyle(
+                NSControlSize::Regular,
+                NSScrollerStyle::Legacy,
+                mtm,
+            )
+        } else {
+            0.0
+        };
+        let log_width = (LINE_WIDTH - 28.0 - scroller_w).max(200.0);
+        let text_field =
+            NSTextField::wrappingLabelWithString(&NSString::from_str(&log.content), mtm);
         let mono_font = NSFont::userFixedPitchFontOfSize(11.0)
             .unwrap_or_else(|| NSFont::systemFontOfSize(11.0));
         text_field.setFont(Some(&mono_font));
@@ -3276,6 +3374,8 @@ impl ViewBuilder<'_> {
             .widthAnchor()
             .constraintEqualToConstant(LINE_WIDTH - 24.0)
             .setActive(true);
+        self.scroll = Some(scroll.clone());
+        self.scroll_to_bottom = true;
 
         let box_stack = vertical(mtm, 0.0);
         box_stack.addArrangedSubview(&scroll);
@@ -3286,13 +3386,20 @@ impl ViewBuilder<'_> {
             RowAction::CopyDirect {
                 text: log.content.clone(),
                 notice: Some("Copied cron log".to_string()),
-                secret: false,
+                secret: true,
             },
             None,
         );
         let mut actions_row: Vec<Retained<NSView>> = vec![as_view(&copy)];
-        if let Some(path) = log.log_path.clone() {
-            let reveal = self.action_button("Reveal in Finder", RowAction::RevealFile(path), None);
+        if let Some(log_file) = log.log_file.clone() {
+            let reveal = self.action_button(
+                "Reveal in Finder",
+                RowAction::RevealCronLog {
+                    job_id: log.job_id.clone(),
+                    log_file,
+                },
+                None,
+            );
             actions_row.push(as_view(&reveal));
         }
         actions_row.push(spacer(mtm));
@@ -4750,8 +4857,12 @@ fn status_bar_update_dot(mtm: MainThreadMarker, button: &NSView) -> Retained<NSV
     dot.topAnchor()
         .constraintEqualToAnchor_constant(&button.topAnchor(), 2.0)
         .setActive(true);
-    dot.widthAnchor().constraintEqualToConstant(6.0).setActive(true);
-    dot.heightAnchor().constraintEqualToConstant(6.0).setActive(true);
+    dot.widthAnchor()
+        .constraintEqualToConstant(6.0)
+        .setActive(true);
+    dot.heightAnchor()
+        .constraintEqualToConstant(6.0)
+        .setActive(true);
     as_view(&dot)
 }
 
@@ -4763,8 +4874,14 @@ fn lpm_brand_icon(mtm: MainThreadMarker) -> Retained<NSView> {
     outer.setFillColor(&NSColor::systemBlueColor());
     outer.setContentViewMargins(NSSize::new(0.0, 0.0));
     outer.setTranslatesAutoresizingMaskIntoConstraints(false);
-    outer.widthAnchor().constraintEqualToConstant(22.0).setActive(true);
-    outer.heightAnchor().constraintEqualToConstant(22.0).setActive(true);
+    outer
+        .widthAnchor()
+        .constraintEqualToConstant(22.0)
+        .setActive(true);
+    outer
+        .heightAnchor()
+        .constraintEqualToConstant(22.0)
+        .setActive(true);
 
     let inner = NSBox::new(mtm);
     inner.setBoxType(NSBoxType::Custom);
@@ -4784,8 +4901,14 @@ fn lpm_brand_icon(mtm: MainThreadMarker) -> Retained<NSView> {
         .centerYAnchor()
         .constraintEqualToAnchor(&content.centerYAnchor())
         .setActive(true);
-    inner.widthAnchor().constraintEqualToConstant(10.0).setActive(true);
-    inner.heightAnchor().constraintEqualToConstant(10.0).setActive(true);
+    inner
+        .widthAnchor()
+        .constraintEqualToConstant(10.0)
+        .setActive(true);
+    inner
+        .heightAnchor()
+        .constraintEqualToConstant(10.0)
+        .setActive(true);
     outer.setContentView(Some(&content));
     holds(&outer);
     as_view(&outer)
@@ -4905,12 +5028,19 @@ fn static_cron_badge(
         let iv = NSImageView::imageViewWithImage(&sym, mtm);
         iv.setContentTintColor(Some(&fg));
         iv.setTranslatesAutoresizingMaskIntoConstraints(false);
-        iv.widthAnchor().constraintEqualToConstant(11.0).setActive(true);
-        iv.heightAnchor().constraintEqualToConstant(11.0).setActive(true);
+        iv.widthAnchor()
+            .constraintEqualToConstant(11.0)
+            .setActive(true);
+        iv.heightAnchor()
+            .constraintEqualToConstant(11.0)
+            .setActive(true);
         horizontal(mtm, 3.0, &[&iv, &field])
     } else {
         horizontal(mtm, 0.0, &[&field])
     };
+
+    inner.layoutSubtreeIfNeeded();
+    let inner_size = inner.fittingSize();
 
     let pill = NSBox::new(mtm);
     pill.setBoxType(NSBoxType::Custom);
@@ -4919,6 +5049,13 @@ fn static_cron_badge(
     pill.setFillColor(&bg);
     pill.setContentViewMargins(NSSize::new(5.0, 2.0));
     pill.setContentView(Some(&inner));
+    pill.setTranslatesAutoresizingMaskIntoConstraints(false);
+    pill.widthAnchor()
+        .constraintEqualToConstant((inner_size.width + 10.0).ceil())
+        .setActive(true);
+    pill.heightAnchor()
+        .constraintEqualToConstant((inner_size.height + 4.0).ceil())
+        .setActive(true);
     holds(&pill);
     as_view(&pill)
 }
@@ -5194,6 +5331,28 @@ const ADDRESS_GIVES_WAY: GivesWay = GivesWay {
     min_width: 96.0,
     min_priority: 998.0,
 };
+const VERSION_GIVES_WAY: GivesWay = GivesWay {
+    resistance: 200.0,
+    min_width: 36.0,
+    min_priority: 995.0,
+};
+
+/// Updates `state.update_available` from a freshly checked cache entry while
+/// suppressing versions already installed in this process lifetime.
+fn apply_update_candidate(state: &mut ViewState, candidate: Option<UpdateAvailable>) -> bool {
+    let effective = candidate.filter(|update| {
+        state
+            .installed_update_version
+            .as_deref()
+            .is_none_or(|installed| is_version_newer(&update.latest, installed))
+    });
+    if state.update_available != effective {
+        state.update_available = effective;
+        true
+    } else {
+        false
+    }
+}
 
 /// What keeps a badge, button or state from being squeezed: above every
 /// text's minimum, so a crowded row truncates texts instead.
@@ -5351,6 +5510,7 @@ pub(super) fn render_png(
         summary: None,
         refresh_button: None,
         scroll: None,
+        scroll_to_bottom: false,
         live_tunnels: HashMap::new(),
         scroller_style: if legacy_scrollers {
             NSScrollerStyle::Legacy
@@ -6017,5 +6177,66 @@ mod tests {
                 .any(|line| line == "Preview: http://localhost:4321/docs"),
             "missing preview URL in detail lines: {lines:?}"
         );
+    }
+
+    #[test]
+    fn apply_update_candidate_suppresses_already_installed_version_and_accepts_newer() {
+        let mut state = ViewState::default();
+        let v91 = UpdateAvailable {
+            latest: "0.91.0".to_string(),
+            channel: "stable",
+        };
+        assert!(apply_update_candidate(&mut state, Some(v91.clone())));
+        assert_eq!(state.update_available, Some(v91.clone()));
+
+        state.installed_update_version = Some("0.91.0".to_string());
+        assert!(apply_update_candidate(&mut state, Some(v91)));
+        assert_eq!(state.update_available, None);
+
+        let v92 = UpdateAvailable {
+            latest: "0.92.0".to_string(),
+            channel: "stable",
+        };
+        assert!(apply_update_candidate(&mut state, Some(v92.clone())));
+        assert_eq!(state.update_available, Some(v92));
+    }
+
+    #[test]
+    fn crons_tab_summary_counts_total_and_active_jobs() {
+        let state = ViewState {
+            active_tab: ActiveTab::Crons,
+            crons: Some(CronTabSnapshot {
+                jobs: vec![
+                    CronJobItem {
+                        id: "j1".to_string(),
+                        name: "sync".to_string(),
+                        project_label: "Storefront".to_string(),
+                        project_dir: None,
+                        schedule_description: "Every 15 minutes".to_string(),
+                        enabled: true,
+                        state: JobHealthState::Active,
+                        is_running: false,
+                        next_fire_utc: Some(2000),
+                        last_run: None,
+                    },
+                    CronJobItem {
+                        id: "j2".to_string(),
+                        name: "rebuild".to_string(),
+                        project_label: "Docs".to_string(),
+                        project_dir: None,
+                        schedule_description: "Daily at 03:00".to_string(),
+                        enabled: false,
+                        state: JobHealthState::Paused,
+                        is_running: false,
+                        next_fire_utc: None,
+                        last_run: None,
+                    },
+                ],
+                dispatcher_stalled: false,
+                observed_at_utc: 1000,
+            }),
+            ..ViewState::default()
+        };
+        assert_eq!(tab_summary_text(&state), "2 jobs · 1 active");
     }
 }

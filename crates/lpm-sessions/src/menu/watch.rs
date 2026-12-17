@@ -21,16 +21,56 @@ pub(super) fn watch(sessions_dir: PathBuf, changed: impl Fn() + Send + 'static) 
         .is_ok()
 }
 
-/// Watches `$LPM_HOME/cron` (plus its `runs/` and `locks/` subdirectories) on
-/// a background kqueue thread and calls `changed` after each burst of changes.
-pub(super) fn watch_cron(cron_dir: PathBuf, changed: impl Fn() + Send + 'static) -> bool {
+const MAX_WATCHED_RUN_FILES: usize = 64;
+
+/// Watches `$LPM_HOME/cron` (plus its `runs/`, `runs/*.jsonl`, and `locks/`
+/// entries) on a background kqueue thread and calls `changed` after each burst
+/// of cron changes. Also calls `home_changed` when `$LPM_HOME` itself changes
+/// (e.g. when `update-check.json` is written).
+pub(super) fn watch_cron(
+    cron_dir: PathBuf,
+    changed: impl Fn() + Send + 'static,
+    home_changed: impl Fn() + Send + 'static,
+) -> bool {
     std::thread::Builder::new()
         .name("lpm-sessions-cron-watch".to_string())
-        .spawn(move || run_cron(&cron_dir, &changed))
+        .spawn(move || run_cron(&cron_dir, &changed, &home_changed))
         .is_ok()
 }
 
-fn run_cron(cron_dir: &Path, changed: &dyn Fn()) {
+fn open_run_history_watches(runs_dir: &Path) -> Vec<Fd> {
+    let Ok(entries) = std::fs::read_dir(runs_dir) else {
+        return Vec::new();
+    };
+    let mut watched = Vec::new();
+    for entry in entries.flatten() {
+        if watched.len() >= MAX_WATCHED_RUN_FILES {
+            break;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            && let Some(fd) = open_file_for_events(&path)
+        {
+            watched.push(fd);
+        }
+    }
+    watched
+}
+
+fn open_file_for_events(path: &Path) -> Option<Fd> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    let descriptor = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_EVTONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    (descriptor >= 0).then_some(Fd(descriptor))
+}
+
+fn run_cron(cron_dir: &Path, changed: &dyn Fn(), home_changed: &dyn Fn()) {
     let Some(home) = cron_dir.parent() else {
         return;
     };
@@ -48,22 +88,38 @@ fn run_cron(cron_dir: &Path, changed: &dyn Fn()) {
     }
     let mut first_arm = true;
     let mut mismatched = false;
+    let mut lost = false;
     loop {
         let Some(home_watch) = open_for_events(home) else {
+            if std::mem::take(&mut lost) {
+                changed();
+                home_changed();
+            }
             std::thread::sleep(RETRY);
             continue;
         };
         let cron_watch = open_for_events(cron_dir);
         let runs_watch = open_for_events(&runs_dir);
         let locks_watch = open_for_events(&locks_dir);
+        let run_file_watches = if runs_watch.is_some() {
+            open_run_history_watches(&runs_dir)
+        } else {
+            Vec::new()
+        };
         let armed = arm(&queue, &home_watch)
             && cron_watch.as_ref().is_none_or(|fd| arm(&queue, fd))
             && runs_watch.as_ref().is_none_or(|fd| arm(&queue, fd))
-            && locks_watch.as_ref().is_none_or(|fd| arm(&queue, fd));
+            && locks_watch.as_ref().is_none_or(|fd| arm(&queue, fd))
+            && run_file_watches.iter().all(|fd| arm(&queue, fd));
         if !armed {
+            if std::mem::take(&mut lost) {
+                changed();
+                home_changed();
+            }
             std::thread::sleep(RETRY);
             continue;
         }
+        lost = false;
         let cron_id = cron_watch.as_ref().and_then(Fd::identity);
         let runs_id = runs_watch.as_ref().and_then(Fd::identity);
         let locks_id = locks_watch.as_ref().and_then(Fd::identity);
@@ -87,11 +143,14 @@ fn run_cron(cron_dir: &Path, changed: &dyn Fn()) {
             };
             let mut went = false;
             let mut cron_dirty = false;
+            let mut home_dirty = false;
+            let mut rearm_runs = false;
             let mut home_or_cron_changed = false;
             let mut record_event = |(ident, flags): (libc::uintptr_t, u32)| {
                 let is_gone = flags & (libc::NOTE_DELETE | libc::NOTE_RENAME) != 0;
                 went |= is_gone;
                 if ident == home_watch.0 as libc::uintptr_t {
+                    home_dirty = true;
                     home_or_cron_changed = true;
                 } else if cron_watch
                     .as_ref()
@@ -102,11 +161,24 @@ fn run_cron(cron_dir: &Path, changed: &dyn Fn()) {
                 } else if runs_watch
                     .as_ref()
                     .is_some_and(|fd| ident == fd.0 as libc::uintptr_t)
-                    || locks_watch
-                        .as_ref()
-                        .is_some_and(|fd| ident == fd.0 as libc::uintptr_t)
                 {
                     cron_dirty = true;
+                    // A new `.jsonl` file may have been added or replaced; re-arm
+                    // so future in-place appends to it are observed too.
+                    rearm_runs = true;
+                } else if locks_watch
+                    .as_ref()
+                    .is_some_and(|fd| ident == fd.0 as libc::uintptr_t)
+                {
+                    cron_dirty = true;
+                } else if run_file_watches
+                    .iter()
+                    .any(|fd| ident == fd.0 as libc::uintptr_t)
+                {
+                    cron_dirty = true;
+                    if is_gone {
+                        rearm_runs = true;
+                    }
                 }
             };
             record_event(first);
@@ -121,12 +193,17 @@ fn run_cron(cron_dir: &Path, changed: &dyn Fn()) {
                     None => break,
                 }
             }
+            if home_dirty {
+                home_changed();
+            }
             if went
+                || rearm_runs
                 || (home_or_cron_changed
                     && (cron_id != path_identity(cron_dir)
                         || runs_id != path_identity(&runs_dir)
                         || locks_id != path_identity(&locks_dir)))
             {
+                lost = went;
                 break;
             }
             if cron_dirty {
@@ -503,6 +580,51 @@ mod tests {
         assert!(
             received.recv_timeout(RETRY * 2).is_ok(),
             "a record in the new home's sessions folder went unnoticed"
+        );
+    }
+
+    #[test]
+    fn watch_cron_notifies_on_in_place_run_history_appends_and_home_changes() {
+        use std::io::Write as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("lpm");
+        let cron_dir = home.join("cron");
+        let runs_dir = cron_dir.join("runs");
+        std::fs::create_dir_all(&runs_dir).unwrap();
+        let history = runs_dir.join("job1.jsonl");
+        std::fs::write(&history, b"{\"run\":1}\n").unwrap();
+
+        let (cron_tx, cron_rx) = std::sync::mpsc::channel();
+        let (home_tx, home_rx) = std::sync::mpsc::channel();
+        assert!(watch_cron(
+            cron_dir,
+            move || {
+                let _ = cron_tx.send(());
+            },
+            move || {
+                let _ = home_tx.send(());
+            },
+        ));
+        std::thread::sleep(Duration::from_millis(200));
+        while cron_rx.try_recv().is_ok() {}
+        while home_rx.try_recv().is_ok() {}
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&history)
+            .unwrap();
+        writeln!(file, "{{\"run\":2}}").unwrap();
+        drop(file);
+        assert!(
+            wait_for(&cron_rx),
+            "in-place append to existing runs/job1.jsonl was missed by watch_cron"
+        );
+
+        std::fs::write(home.join("update-check.json"), b"{\"latest\":\"0.99.0\"}").unwrap();
+        assert!(
+            wait_for(&home_rx),
+            "writing update-check.json in home was missed by watch_cron"
         );
     }
 }

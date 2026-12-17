@@ -123,11 +123,22 @@ pub fn read_recent_runs(
     job_id: &str,
     limit: usize,
 ) -> Result<Vec<RunRecord>, CronError> {
+    const MAX_RUN_HISTORY_BYTES: u64 = 2 * 1024 * 1024;
+    if job_id.is_empty()
+        || job_id == "."
+        || job_id == ".."
+        || job_id.contains('/')
+        || job_id.contains('\\')
+        || job_id.bytes().any(|b| b == 0 || b.is_ascii_control())
+    {
+        return Ok(Vec::new());
+    }
     let path = runs_dir.join(format!("{job_id}.jsonl"));
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(CronError::Io(error)),
+    let bytes = match lpm_common::read_file_capped_unlinked(&path, MAX_RUN_HISTORY_BYTES) {
+        Ok((bytes, _)) => bytes,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(Vec::new()),
+        Err(lpm_common::BoundedReadError::Io { source, .. }) => return Err(CronError::Io(source)),
+        Err(error) => return Err(CronError::RegistryCorrupt(error.to_string())),
     };
     let content = String::from_utf8_lossy(&bytes);
     let mut records = Vec::new();
