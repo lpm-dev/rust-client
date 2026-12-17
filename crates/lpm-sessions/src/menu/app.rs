@@ -1284,6 +1284,7 @@ impl Controller {
                             refresh,
                             expanded,
                             managed_tunnels,
+                            stopping_tunnels,
                             expanded_tunnel_cards,
                             tunnel_prompt_for,
                             notice,
@@ -1298,9 +1299,9 @@ impl Controller {
                             }
                             if finished.accepted_snapshot {
                                 let discovery_complete = snapshot.discovery.complete();
-                                let mut dead_live: Vec<DevSessionId> = Vec::new();
-                                let mut stale_failed: Vec<(DevSessionId, bool)> = Vec::new();
-                                for (sid, (_, managed)) in managed_tunnels.iter() {
+                                let mut dead_live: Vec<(DevSessionId, u64)> = Vec::new();
+                                let mut stale_failed: Vec<DevSessionId> = Vec::new();
+                                for (sid, (run_id, managed)) in managed_tunnels.iter() {
                                     let matching = snapshot
                                         .sessions
                                         .iter()
@@ -1308,41 +1309,27 @@ impl Controller {
                                     let ended = match matching {
                                         Some(session) => {
                                             session.generation != Some(managed.generation)
-                                                || (managed.is_live()
-                                                    && session.state == SessionState::NotListening)
                                         }
                                         None => discovery_complete,
                                     };
                                     if ended {
                                         if managed.is_live() {
-                                            dead_live.push(sid.clone());
+                                            dead_live.push((sid.clone(), *run_id));
                                         } else {
-                                            stale_failed.push((sid.clone(), managed.was_active));
+                                            stale_failed.push(sid.clone());
                                         }
                                     }
                                 }
-                                let mut notify_stopped = false;
                                 if !dead_live.is_empty() {
                                     let mut supervisor = self.ivars().tunnels.borrow_mut();
-                                    for sid in dead_live {
+                                    for (sid, run_id) in dead_live {
                                         supervisor.stop(&sid);
-                                        managed_tunnels.remove(&sid);
-                                        expanded_tunnel_cards.remove(&sid);
-                                    }
-                                    notify_stopped = true;
-                                    tunnels_pruned = true;
-                                }
-                                if !stale_failed.is_empty() {
-                                    for (sid, was_active) in stale_failed {
-                                        if was_active {
-                                            notify_stopped = true;
+                                        if run_id != 0 {
+                                            stopping_tunnels.insert((sid.clone(), run_id));
                                         }
                                         managed_tunnels.remove(&sid);
                                         expanded_tunnel_cards.remove(&sid);
                                     }
-                                    tunnels_pruned = true;
-                                }
-                                if notify_stopped {
                                     let msg = "A dev session ended, so its tunnel was stopped."
                                         .to_string();
                                     if popover_shown {
@@ -1350,6 +1337,14 @@ impl Controller {
                                     } else {
                                         *pending_closed_notice = Some(msg);
                                     }
+                                    tunnels_pruned = true;
+                                }
+                                if !stale_failed.is_empty() {
+                                    for sid in stale_failed {
+                                        managed_tunnels.remove(&sid);
+                                        expanded_tunnel_cards.remove(&sid);
+                                    }
+                                    tunnels_pruned = true;
                                 }
                                 if let Some((prompt_id, prompt_gen)) = tunnel_prompt_for.as_ref() {
                                     let still_valid = match snapshot
@@ -3966,14 +3961,17 @@ fn copy_secret_text(text: &str) -> bool {
         return false;
     }
     let empty = NSData::new();
-    let _ = item.setData_forType(
+    let concealed_ok = item.setData_forType(
         &empty,
         &NSString::from_str("org.nspasteboard.ConcealedType"),
     );
-    let _ = item.setData_forType(
+    let transient_ok = item.setData_forType(
         &empty,
         &NSString::from_str("org.nspasteboard.TransientType"),
     );
+    if !concealed_ok || !transient_ok {
+        return false;
+    }
     let objects: Retained<NSArray<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>> =
         NSArray::from_slice(&[ProtocolObject::from_ref(&*item)]);
     pasteboard.writeObjects(&objects)

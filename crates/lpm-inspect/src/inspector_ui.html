@@ -304,12 +304,17 @@ let allTags = new Set()
 // ── SSE ────────────────────────────────────────────────
 let es = null
 let inFlightLoadAll = null
+let loadAllSeq = 0
+let sseConnectedOnce = false
 let initialRequestConsumed = false
 function connectSSE() {
 	es = new EventSource("/api/stream")
 	es.addEventListener("request", e => {
 		const req = JSON.parse(e.data)
-		if (inFlightLoadAll) inFlightLoadAll.unshift(req)
+		if (inFlightLoadAll) {
+			inFlightLoadAll.unshift(req)
+			if (inFlightLoadAll.length > 1000) inFlightLoadAll.length = 1000
+		}
 		requests.unshift(req)
 		if (requests.length > 1000) requests.length = 1000
 		countSessionRequest(req.session_id)
@@ -317,24 +322,33 @@ function connectSSE() {
 	})
 	es.addEventListener("lagged", e => {
 		const { missed } = JSON.parse(e.data)
-		toast(`Missed ${missed} events`); loadAll()
+		toast(`Missed ${missed} events`); applyFilters()
 	})
-	es.addEventListener("refresh", () => { loadAll(); loadSessions() })
+	es.addEventListener("refresh", () => { applyFilters(); loadSessions() })
 	es.addEventListener("storage_error", () => {
 		toast("Inspector database could not be read. Check .lpm/inspector.db.")
 	})
-	es.onopen = () => { $("#sse-dot").classList.remove("off"); $("#sb-sse").textContent = "SSE: connected"; $("#reconnect-banner").classList.remove("show"); loadAll() }
+	es.onopen = () => {
+		$("#sse-dot").classList.remove("off")
+		$("#sb-sse").textContent = "SSE: connected"
+		$("#reconnect-banner").classList.remove("show")
+		if (sseConnectedOnce) { applyFilters(); loadSessions() }
+		sseConnectedOnce = true
+	}
 	es.onerror = () => { $("#sse-dot").classList.add("off"); $("#sb-sse").textContent = "SSE: reconnecting..."; $("#reconnect-banner").classList.add("show") }
 }
 
 // ── API ────────────────────────────────────────────────
 async function loadAll() {
+	const seq = ++loadAllSeq
 	const arrivedDuringFetch = []
 	inFlightLoadAll = arrivedDuringFetch
 	try {
 		const resp = await fetch("/api/requests")
+		if (seq !== loadAllSeq) return
 		if (!resp.ok) { toast("Inspector database could not be read. Check .lpm/inspector.db."); return }
 		const data = await resp.json()
+		if (seq !== loadAllSeq) return
 		const fetched = data.items || []
 		const seen = new Set(fetched.map(r => r.id))
 		const merged = []
@@ -347,7 +361,7 @@ async function loadAll() {
 		requests = [...merged, ...fetched].slice(0, 1000)
 		renderList(); updateCount()
 	} catch {
-		toast("Inspector database could not be read. Check .lpm/inspector.db.")
+		if (seq === loadAllSeq) toast("Inspector database could not be read. Check .lpm/inspector.db.")
 	} finally {
 		if (inFlightLoadAll === arrivedDuringFetch) inFlightLoadAll = null
 	}
@@ -370,7 +384,13 @@ async function loadSessions() {
 	try { const resp = await fetch("/api/sessions"); if (resp.ok) { sessions = await resp.json(); renderSessions() } } catch {}
 }
 async function loadWsConnections() {
-	try { const resp = await fetch("/api/ws/connections"); if (resp.ok) { wsConns = await resp.json(); renderWsList() } } catch {}
+	try {
+		const resp = await fetch("/api/ws/connections")
+		if (resp.ok) {
+			wsConns = await resp.json()
+			if (currentView === "ws") renderWsList()
+		}
+	} catch {}
 }
 async function searchRequests(q, provider, status, method) {
 	const params = new URLSearchParams()
@@ -384,19 +404,25 @@ async function searchRequests(q, provider, status, method) {
 }
 async function loadDetail(id) {
 	const resp = await fetch(`/api/requests/${enc(id)}`)
-	if (selectedId !== id) return
+	if (currentView !== "http" || selectedId !== id) return
 	if (resp.status === 404) { toast("That capture is no longer in the inspector history."); return }
 	if (!resp.ok) return
 	const data = await resp.json()
-	if (selectedId !== id) return
+	if (currentView !== "http" || selectedId !== id) return
 	currentDetailTags = data.tags || []; renderDetail(data)
 	const dResp = await fetch(`/api/requests/${enc(id)}/diagnose`)
-	if (selectedId !== id) return
-	if (dResp.status === 200) renderDiagnosis(await dResp.json())
+	if (currentView !== "http" || selectedId !== id) return
+	if (dResp.status === 200) {
+		const diag = await dResp.json()
+		if (currentView !== "http" || selectedId !== id) return
+		renderDiagnosis(diag)
+	}
 }
 async function loadWsDetail(connId) {
 	const resp = await fetch(`/api/ws/connections/${enc(connId)}`); if (!resp.ok) return
-	renderWsDetail(connId, await resp.json())
+	const data = await resp.json()
+	if (currentView !== "ws" || selectedWsId !== connId) return
+	renderWsDetail(connId, data)
 }
 async function copyCurl(id) { const r = await fetch(`/api/requests/${enc(id)}/curl`); if (r.ok) { await navigator.clipboard.writeText(await r.text()); toast("cURL copied") } }
 async function copyFixture(id) { const r = await fetch(`/api/requests/${enc(id)}/fixture`); if (r.ok) { await navigator.clipboard.writeText(await r.text()); toast("Test fixture copied") } }

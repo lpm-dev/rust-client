@@ -37,7 +37,7 @@ pub enum OpenError {
     /// The preview host does not resolve to this computer only.
     NotLocal(String),
     /// Another process may answer at every address that would reach the
-    /// session, or the listening ports couldn't be read to rule it out.
+    /// session.
     Contested { port: u16 },
 }
 

@@ -1030,6 +1030,10 @@ mod tests {
             .is_none(),
             "mismatched host in access_url must be rejected"
         );
+        assert!(
+            validate_access_url("localhost", "https://localhost/?__tunnel_auth=deadbeef").is_none(),
+            "unsafe domain passed directly to validate_access_url must be rejected"
+        );
     }
 
     #[test]

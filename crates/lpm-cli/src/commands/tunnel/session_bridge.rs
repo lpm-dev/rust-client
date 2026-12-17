@@ -273,6 +273,62 @@ enum LivenessVerdict {
     Fatal(BridgeError),
 }
 
+#[derive(Default)]
+struct LivenessTracker {
+    inconclusive_streak: u8,
+    not_listening_streak: u8,
+}
+
+impl LivenessTracker {
+    fn advance(&mut self, verdict: LivenessVerdict) -> Option<BridgeError> {
+        match verdict {
+            LivenessVerdict::Alive => {
+                self.inconclusive_streak = 0;
+                self.not_listening_streak = 0;
+                None
+            }
+            LivenessVerdict::NotListeningUncontested => {
+                self.inconclusive_streak = 0;
+                self.not_listening_streak = self.not_listening_streak.saturating_add(1);
+                (self.not_listening_streak >= MAX_CONSECUTIVE_NOT_LISTENING_CHECKS).then(|| {
+                    BridgeError::coded(
+                        "session_ended",
+                        "The dev server stopped listening, so the tunnel was stopped.",
+                    )
+                })
+            }
+            LivenessVerdict::Inconclusive => {
+                self.not_listening_streak = 0;
+                self.inconclusive_streak = self.inconclusive_streak.saturating_add(1);
+                (self.inconclusive_streak >= MAX_CONSECUTIVE_INCONCLUSIVE_CHECKS).then(|| {
+                    BridgeError::coded(
+                        "listener_unverified",
+                        "Could not verify the dev session's listener, so the tunnel was stopped.",
+                    )
+                })
+            }
+            LivenessVerdict::Fatal(err) => Some(err),
+        }
+    }
+}
+
+fn select_actionable_capture_warnings(
+    capture_store: CaptureStore,
+    git_kept_out_or_non_git: bool,
+    all_warnings: Vec<String>,
+) -> Vec<String> {
+    let safe_default = capture_store == CaptureStore::OwnerOnly
+        && git_kept_out_or_non_git
+        && all_warnings.len() <= 1;
+    if safe_default {
+        Vec::new()
+    } else if capture_store == CaptureStore::OwnerOnly && all_warnings.len() > 1 {
+        all_warnings.into_iter().skip(1).collect()
+    } else {
+        all_warnings
+    }
+}
+
 fn check_session_still_alive(
     root: &LpmRoot,
     session_id: &DevSessionId,
@@ -328,34 +384,82 @@ fn check_session_still_alive(
         ));
     }
 
+    // Require verified process identity from `observe_sessions_with_id` before
+    // trusting numeric PIDs in the listener table (prevents PID-reuse bypass).
     let owners: Vec<u32> = std::iter::once(session.lpm_pid)
         .chain(session.owner_pid)
         .collect();
-    match lpm_sessions::open::verified_loopback_ip(&owners, port, Some(pinned_ip)) {
-        Ok(_) => LivenessVerdict::Alive,
-        Err(OpenError::Contested { port }) => LivenessVerdict::Fatal(BridgeError::coded(
-            "contested_port",
-            format!("Another process took over port {port}, so the tunnel was stopped."),
-        )),
-        Err(OpenError::Unverified) => LivenessVerdict::Inconclusive,
-        Err(OpenError::NotListening) => {
-            // Confirm nothing else answered on the pinned socket before tolerating a brief reload.
-            let probe = lpm_runner::ports::probe_connection(
-                SocketAddr::new(pinned_ip, port),
-                Duration::from_millis(150),
-            );
-            if probe == lpm_runner::ports::ConnectProbe::Refused {
-                LivenessVerdict::NotListeningUncontested
+    match observed.state() {
+        DevSessionState::Unverified => LivenessVerdict::Inconclusive,
+        DevSessionState::NotListening => {
+            if lpm_runner::ports::PORT_TABLE_LISTS_EVERY_USER {
+                match lpm_sessions::open::verified_loopback_ip(&owners, port, Some(pinned_ip)) {
+                    Err(OpenError::Contested { port }) => {
+                        LivenessVerdict::Fatal(BridgeError::coded(
+                            "contested_port",
+                            format!(
+                                "Another process took over port {port}, so the tunnel was stopped."
+                            ),
+                        ))
+                    }
+                    Err(OpenError::Unverified) => LivenessVerdict::Inconclusive,
+                    _ => LivenessVerdict::NotListeningUncontested,
+                }
             } else {
-                LivenessVerdict::Fatal(BridgeError::coded(
-                    "contested_port",
-                    format!(
-                        "Another process may now answer on port {port}, so the tunnel was stopped."
-                    ),
-                ))
+                let probe = lpm_runner::ports::probe_connection(
+                    SocketAddr::new(pinned_ip, port),
+                    Duration::from_millis(150),
+                );
+                if probe == lpm_runner::ports::ConnectProbe::Refused {
+                    LivenessVerdict::NotListeningUncontested
+                } else {
+                    LivenessVerdict::Fatal(BridgeError::coded(
+                        "contested_port",
+                        format!(
+                            "Another process may now answer on port {port}, so the tunnel was stopped."
+                        ),
+                    ))
+                }
             }
         }
-        Err(_) => LivenessVerdict::Inconclusive,
+        DevSessionState::Active => {
+            match lpm_sessions::open::verified_loopback_ip(&owners, port, Some(pinned_ip)) {
+                Ok(_) => LivenessVerdict::Alive,
+                Err(OpenError::Contested { port }) => LivenessVerdict::Fatal(BridgeError::coded(
+                    "contested_port",
+                    format!("Another process took over port {port}, so the tunnel was stopped."),
+                )),
+                Err(OpenError::Unverified) => LivenessVerdict::Inconclusive,
+                Err(OpenError::NotListening) => {
+                    if lpm_runner::ports::PORT_TABLE_LISTS_EVERY_USER {
+                        return LivenessVerdict::NotListeningUncontested;
+                    }
+                    let probe = lpm_runner::ports::probe_connection(
+                        SocketAddr::new(pinned_ip, port),
+                        Duration::from_millis(150),
+                    );
+                    if probe == lpm_runner::ports::ConnectProbe::Refused {
+                        LivenessVerdict::NotListeningUncontested
+                    } else if lpm_sessions::open::verified_loopback_ip(
+                        &owners,
+                        port,
+                        Some(pinned_ip),
+                    )
+                    .is_ok()
+                    {
+                        LivenessVerdict::Alive
+                    } else {
+                        LivenessVerdict::Fatal(BridgeError::coded(
+                            "contested_port",
+                            format!(
+                                "Another process may now answer on port {port}, so the tunnel was stopped."
+                            ),
+                        ))
+                    }
+                }
+                Err(_) => LivenessVerdict::Inconclusive,
+            }
+        }
     }
 }
 
@@ -533,17 +637,11 @@ async fn run_supervised(
             ignore_file_git_skips(&project_dir),
             capture_store,
         );
-        let safe_default = capture_store == CaptureStore::OwnerOnly
-            && git_state.as_ref().is_none_or(|s| s.kept_out())
-            && all_warnings.len() <= 1;
-        if safe_default {
-            Vec::new()
-        } else if capture_store == CaptureStore::OwnerOnly && all_warnings.len() > 1 {
-            // Skip the generic baseline persistence line so actionable git commands fit.
-            all_warnings.into_iter().skip(1).collect()
-        } else {
-            all_warnings
-        }
+        select_actionable_capture_warnings(
+            capture_store,
+            git_state.as_ref().is_none_or(|s| s.kept_out()),
+            all_warnings,
+        )
     };
 
     if tunnel_cancel.is_cancelled() {
@@ -606,44 +704,36 @@ async fn run_supervised(
     });
 
     // Serialize all `Stats` emissions through a single debounced task so stdout
-    // lines never race out of order and shutdown never blocks on a timer sleep.
-    let flusher_cancel = tunnel_cancel.clone();
+    // lines never race out of order and shutdown flushes after capture drains.
+    let flusher_cancel = tokio_util::sync::CancellationToken::new();
+    let flusher_stop = flusher_cancel.clone();
     let counters_flush = Arc::clone(&counters);
     let notify_flush = Arc::clone(&stats_notify);
     let stats_flusher = tokio::spawn(async move {
+        let flush_once = |counters: &Mutex<LiveCounters>| {
+            let pending = counters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take_snapshot();
+            if let Some(event) = pending {
+                emit_event(&event);
+            }
+        };
         loop {
             tokio::select! {
-                () = flusher_cancel.cancelled() => {
-                    let pending = counters_flush
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .take_snapshot();
-                    if let Some(event) = pending {
-                        emit_event(&event);
-                    }
+                () = flusher_stop.cancelled() => {
+                    flush_once(&counters_flush);
                     break;
                 }
                 () = notify_flush.notified() => {
                     tokio::select! {
-                        () = flusher_cancel.cancelled() => {
-                            let pending = counters_flush
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .take_snapshot();
-                            if let Some(event) = pending {
-                                emit_event(&event);
-                            }
+                        () = flusher_stop.cancelled() => {
+                            flush_once(&counters_flush);
                             break;
                         }
                         () = tokio::time::sleep(STATS_DEBOUNCE) => {}
                     }
-                    let pending = counters_flush
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .take_snapshot();
-                    if let Some(event) = pending {
-                        emit_event(&event);
-                    }
+                    flush_once(&counters_flush);
                 }
             }
         }
@@ -657,8 +747,7 @@ async fn run_supervised(
     let liveness_root = root.clone();
     let liveness_session_id = session_id.clone();
     let session_liveness_task = tokio::spawn(async move {
-        let mut inconclusive_streak: u8 = 0;
-        let mut not_listening_streak: u8 = 0;
+        let mut tracker = LivenessTracker::default();
         loop {
             tokio::select! {
                 () = liveness_cancel.cancelled() => break,
@@ -685,45 +774,10 @@ async fn run_supervised(
             if liveness_cancel.is_cancelled() {
                 break;
             }
-            match verdict {
-                LivenessVerdict::Alive => {
-                    inconclusive_streak = 0;
-                    not_listening_streak = 0;
-                }
-                LivenessVerdict::NotListeningUncontested => {
-                    inconclusive_streak = 0;
-                    not_listening_streak = not_listening_streak.saturating_add(1);
-                    if not_listening_streak >= MAX_CONSECUTIVE_NOT_LISTENING_CHECKS {
-                        record_fatal_error(
-                            &liveness_err_slot,
-                            BridgeError::coded(
-                                "session_ended",
-                                "The dev server stopped listening, so the tunnel was stopped.",
-                            ),
-                        );
-                        liveness_cancel.cancel();
-                        break;
-                    }
-                }
-                LivenessVerdict::Inconclusive => {
-                    inconclusive_streak = inconclusive_streak.saturating_add(1);
-                    if inconclusive_streak >= MAX_CONSECUTIVE_INCONCLUSIVE_CHECKS {
-                        record_fatal_error(
-                            &liveness_err_slot,
-                            BridgeError::coded(
-                                "listener_unverified",
-                                "Could not verify the dev session's listener, so the tunnel was stopped.",
-                            ),
-                        );
-                        liveness_cancel.cancel();
-                        break;
-                    }
-                }
-                LivenessVerdict::Fatal(err) => {
-                    record_fatal_error(&liveness_err_slot, err);
-                    liveness_cancel.cancel();
-                    break;
-                }
+            if let Some(err) = tracker.advance(verdict) {
+                record_fatal_error(&liveness_err_slot, err);
+                liveness_cancel.cancel();
+                break;
             }
         }
     });
@@ -769,18 +823,30 @@ async fn run_supervised(
                     )
                 });
                 match verdict {
-                    LivenessVerdict::Alive | LivenessVerdict::Inconclusive => {}
+                    LivenessVerdict::Alive => {}
+                    LivenessVerdict::Inconclusive => {
+                        record_fatal_error(
+                            &connect_fatal,
+                            BridgeError::coded(
+                                "listener_unverified",
+                                "Could not verify the dev session's listener right now. Try again.",
+                            ),
+                        );
+                        return Err(LpmError::Tunnel(
+                            "Could not verify the dev session's listener right now. Try again."
+                                .to_string(),
+                        ));
+                    }
                     LivenessVerdict::NotListeningUncontested => {
                         record_fatal_error(
                             &connect_fatal,
                             BridgeError::coded(
-                                "session_ended",
-                                "The dev server stopped listening, so the tunnel was stopped.",
+                                "listener_unverified",
+                                "The dev server is not listening right now. Try again.",
                             ),
                         );
                         return Err(LpmError::Tunnel(
-                            "The dev server stopped listening, so the tunnel was stopped."
-                                .to_string(),
+                            "The dev server is not listening right now. Try again.".to_string(),
                         ));
                     }
                     LivenessVerdict::Fatal(err) => {
@@ -873,6 +939,7 @@ async fn run_supervised(
     let websocket_result = ws_consumer
         .await
         .map_err(|error| LpmError::Tunnel(format!("WebSocket capture task failed: {error}")));
+    flusher_cancel.cancel();
     let _ = stats_flusher.await;
     let _ = session_liveness_task.await;
     let (session_result, flush_result) = finish_capture_session(&inspector_state).await;
@@ -892,6 +959,9 @@ async fn run_supervised(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take()
     {
+        if let Err(cleanup_error) = cleanup_result {
+            tracing::warn!("tunnel capture cleanup failed: {cleanup_error}");
+        }
         return Err(fatal);
     }
 
@@ -1002,6 +1072,72 @@ mod tests {
                 open_websockets: 0,
                 latest_error_id: Some("req_2".to_string()),
             })
+        );
+    }
+
+    #[test]
+    fn liveness_tracker_tolerates_single_not_listening_and_two_inconclusive_checks() {
+        let mut tracker = LivenessTracker::default();
+        assert!(
+            tracker
+                .advance(LivenessVerdict::NotListeningUncontested)
+                .is_none()
+        );
+        assert!(tracker.advance(LivenessVerdict::Alive).is_none());
+        assert!(
+            tracker
+                .advance(LivenessVerdict::NotListeningUncontested)
+                .is_none()
+        );
+        assert!(matches!(
+            tracker.advance(LivenessVerdict::NotListeningUncontested),
+            Some(BridgeError::Coded {
+                code: "session_ended",
+                ..
+            })
+        ));
+
+        let mut inc = LivenessTracker::default();
+        assert!(
+            inc.advance(LivenessVerdict::NotListeningUncontested)
+                .is_none()
+        );
+        assert!(inc.advance(LivenessVerdict::Inconclusive).is_none());
+        assert!(
+            inc.advance(LivenessVerdict::NotListeningUncontested)
+                .is_none()
+        );
+        assert!(inc.advance(LivenessVerdict::Inconclusive).is_none());
+        assert!(inc.advance(LivenessVerdict::Inconclusive).is_none());
+        assert!(matches!(
+            inc.advance(LivenessVerdict::Inconclusive),
+            Some(BridgeError::Coded {
+                code: "listener_unverified",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn actionable_capture_warnings_suppresses_baseline_for_owner_only_non_git_and_keeps_git_risks()
+    {
+        let baseline = vec!["baseline persistence notice".to_string()];
+        assert!(
+            select_actionable_capture_warnings(CaptureStore::OwnerOnly, true, baseline.clone())
+                .is_empty()
+        );
+        assert_eq!(
+            select_actionable_capture_warnings(CaptureStore::OpenToOthers, true, baseline),
+            vec!["baseline persistence notice".to_string()]
+        );
+
+        let with_tracked = vec![
+            "baseline persistence notice".to_string(),
+            "git tracks .lpm/inspector.db".to_string(),
+        ];
+        assert_eq!(
+            select_actionable_capture_warnings(CaptureStore::OwnerOnly, false, with_tracked),
+            vec!["git tracks .lpm/inspector.db".to_string()]
         );
     }
 }
