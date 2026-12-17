@@ -4476,6 +4476,7 @@ dependencies = [
  "hex",
  "libc",
  "lpm-common",
+ "lpm-network",
  "lpm-runner",
  "objc2",
  "objc2-app-kit",

@@ -436,6 +436,22 @@ impl SessionView {
         }
     }
 
+    /// The compact address shown on a menu row: prefers the first validated
+    /// `*.localhost` proxy hostname when ready and listening, falling back to
+    /// [`Self::address_line`].
+    pub fn display_address(&self) -> String {
+        if self.state == SessionState::Ready
+            && self
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.listening)
+            && let Some(host) = self.proxy_hosts.first()
+        {
+            return host.clone();
+        }
+        self.address_line()
+    }
+
     /// What can be done with the session now.
     pub fn actions(&self) -> Vec<Action> {
         let mut actions = Vec::with_capacity(3);
@@ -1745,5 +1761,32 @@ mod tests {
             mixed[0].show_folder && mixed[1].show_folder,
             "service and script with the same visible label should disambiguate by folder"
         );
+    }
+
+    #[test]
+    fn display_address_prefers_proxy_host_only_when_ready_and_listening() {
+        let mut session = row("/code/shop", SessionState::Ready, None);
+        session.preview = Some(Preview {
+            url: "http://localhost:4321/".to_string(),
+            host: "localhost".to_string(),
+            scheme: LocalScheme::Http,
+            port: 4321,
+            base_path: "/".to_string(),
+            listening: true,
+            listeners: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            owners: vec![1],
+        });
+        session.proxy_hosts = vec!["shop.localhost".to_string()];
+        assert_eq!(session.display_address(), "shop.localhost");
+
+        session.preview.as_mut().unwrap().listening = false;
+        assert_eq!(
+            session.display_address(),
+            "http://localhost:4321/ (not listening)"
+        );
+
+        session.preview.as_mut().unwrap().listening = true;
+        session.state = SessionState::NotListening;
+        assert_eq!(session.display_address(), "http://localhost:4321/");
     }
 }
