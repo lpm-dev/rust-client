@@ -1073,9 +1073,15 @@ fn validate_frozen_project_install(
     }
     // A manifest or global config the install can't read fails the install
     // itself, with its own message.
-    let Ok(package) = lpm_workspace::read_package_json(&project_dir.join("package.json")) else {
+    let Ok(mut package) = lpm_workspace::read_package_json(&project_dir.join("package.json"))
+    else {
         return Ok(());
     };
+    if workspace.is_none()
+        && lpm_workspace::merge_standalone_pnpm_workspace_config(project_dir, &mut package).is_err()
+    {
+        return Ok(());
+    }
     let Ok(global_config) = crate::commands::config::GlobalConfig::load_checked() else {
         return Ok(());
     };

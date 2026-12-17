@@ -724,7 +724,7 @@ async fn cleanup_unused_catalogs_preserves_catalog_referenced_only_by_yaml_packa
 async fn standalone_project_honors_pnpm_workspace_yaml_package_extensions_and_rejects_malformed_yaml()
  {
     let mock = MockRegistry::start().await;
-    for name in ["consumer-pkg", "helper-pkg"] {
+    for name in ["consumer-pkg", "helper-pkg", "extra-pkg"] {
         mock.with_manifest_package(serde_json::json!({ "name": name, "version": "1.0.0" }), &[])
             .await;
     }
@@ -735,12 +735,21 @@ async fn standalone_project_honors_pnpm_workspace_yaml_package_extensions_and_re
             "version": "1.0.0",
             "dependencies": {
                 "consumer-pkg": "^1.0.0"
+            },
+            "pnpm": {
+                "packageExtensions": {
+                    "consumer-pkg": {
+                        "dependencies": {
+                            "helper-pkg": "^1.0.0"
+                        }
+                    }
+                }
             }
         }"#,
     );
     project.write_file(
         "pnpm-workspace.yaml",
-        "packageExtensions:\n  consumer-pkg:\n    dependencies:\n      helper-pkg: '^1.0.0'\n",
+        "catalog:\n  helper-pkg: '^1.0.0'\npackageExtensions:\n  consumer-pkg:\n    dependencies:\n      helper-pkg: 'catalog:'\n",
     );
 
     let ok_out = lpm_with_registry(&project, &mock.url())
@@ -750,11 +759,87 @@ async fn standalone_project_honors_pnpm_workspace_yaml_package_extensions_and_re
         .expect("standalone install with pnpm-workspace.yaml");
     assert!(
         ok_out.status.success(),
-        "standalone install must honor pnpm-workspace.yaml packageExtensions:\n{}",
+        "standalone install must honor pnpm-workspace.yaml packageExtensions and catalog:\n{}",
         String::from_utf8_lossy(&ok_out.stderr)
     );
     let lockfile = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
     assert!(lockfile.contains("name = \"helper-pkg\""));
+    assert!(
+        lockfile.contains("package-extensions-fingerprint ="),
+        "standalone YAML install must record package-extensions-fingerprint:\n{lockfile}"
+    );
+
+    // Adding a package to a standalone YAML project must preserve `package-extensions-fingerprint`
+    // so subsequent `--frozen-lockfile` succeeds.
+    let add_out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["extra-pkg", "--linker", "isolated"])
+        .output()
+        .expect("standalone add-install with pnpm-workspace.yaml");
+    assert!(
+        add_out.status.success(),
+        "standalone add-install must succeed:\n{}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let lockfile_after_add = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(
+        lockfile_after_add.contains("package-extensions-fingerprint ="),
+        "standalone add-install must preserve package-extensions-fingerprint:\n{lockfile_after_add}"
+    );
+    let frozen_out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--frozen-lockfile", "--offline", "--linker", "isolated"])
+        .output()
+        .expect("standalone frozen install after add");
+    assert!(
+        frozen_out.status.success(),
+        "standalone frozen install after add-install must succeed:\n{}",
+        String::from_utf8_lossy(&frozen_out.stderr)
+    );
+
+    // When pnpm-workspace.yaml already covers `pnpm.packageExtensions` with the same literal range,
+    // neither install nor `lpm doctor --all --json` should emit a false drift warning.
+    project.write_file(
+        "pnpm-workspace.yaml",
+        "packageExtensions:\n  consumer-pkg:\n    dependencies:\n      helper-pkg: '^1.0.0'\n",
+    );
+    let covered_install = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated"])
+        .output()
+        .expect("covered standalone install");
+    assert!(covered_install.status.success());
+    let covered_stderr = String::from_utf8_lossy(&covered_install.stderr);
+    assert!(
+        !covered_stderr.contains("pnpm.packageExtensions"),
+        "standalone YAML covering pnpm.packageExtensions must not emit install drift warning:\n{covered_stderr}"
+    );
+    let doctor_out = lpm(&project)
+        .args(["doctor", "--all", "--json"])
+        .output()
+        .expect("standalone doctor json");
+    let doctor_json: serde_json::Value = serde_json::from_slice(&doctor_out.stdout).unwrap();
+    assert!(
+        !doctor_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["code"] == "pnpm_package_extensions_drift"),
+        "standalone YAML covering pnpm.packageExtensions must not emit doctor drift:\n{doctor_json:#}"
+    );
+
+    // A bare `packageExtensions:` block (YAML null) is treated as absent, not a parse error.
+    project.write_file("pnpm-workspace.yaml", "packageExtensions:\n  # commented\n");
+    let bare_yaml_out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated"])
+        .output()
+        .expect("standalone install with bare YAML packageExtensions");
+    assert!(
+        bare_yaml_out.status.success(),
+        "bare YAML `packageExtensions:` must be treated as absent:\n{}",
+        String::from_utf8_lossy(&bare_yaml_out.stderr)
+    );
 
     // Malformed YAML packageExtensions must fail closed even when package.json also sets valid extensions.
     project.write_file(
@@ -884,4 +969,91 @@ fn package_extensions_json_contracts_for_migrate_and_doctor_drift() {
         .unwrap_or_else(|e| panic!("expected JSON error envelope on stderr ({e}):\n{err_stderr}"));
     assert_eq!(err_json["error"], "pnpm-package-extensions-translation");
     insta::assert_json_snapshot!("migrate_error_package_extensions", err_json);
+    let err_stdout = String::from_utf8_lossy(&err_out.stdout);
+    let err_stdout_json: serde_json::Value = serde_json::from_str(err_stdout.trim())
+        .unwrap_or_else(|e| panic!("expected JSON error envelope on stdout ({e}):\n{err_stdout}"));
+    assert_eq!(err_stdout_json["success"], false);
+    assert!(
+        err_stdout_json["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("pnpm.packageExtensions")),
+        "stdout JSON error envelope must explain the packageExtensions conflict: {err_stdout_json:#}"
+    );
+}
+
+#[tokio::test]
+async fn legacy_v3_install_proof_without_extension_fingerprint_re_resolves_instead_of_noop() {
+    let mock = MockRegistry::start().await;
+    for name in ["consumer-pkg", "helper-pkg"] {
+        mock.with_manifest_package(serde_json::json!({ "name": name, "version": "1.0.0" }), &[])
+            .await;
+    }
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "legacy-v3-proof-ext",
+            "version": "1.0.0",
+            "dependencies": {
+                "consumer-pkg": "^1.0.0"
+            },
+            "lpm": {
+                "packageExtensions": {
+                    "consumer-pkg": {
+                        "dependencies": {
+                            "helper-pkg": "^1.0.0"
+                        }
+                    }
+                }
+            }
+        }"#,
+    );
+
+    let first = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated"])
+        .output()
+        .expect("initial install");
+    assert!(
+        first.status.success(),
+        "initial install must succeed:\n{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    // Strip `package-extensions-fingerprint` from `lpm.lock` and downgrade the
+    // cached proof line to `f:v3:` to simulate a pre-extensions install state.
+    let lock_path = project.path().join("lpm.lock");
+    let lock_text = std::fs::read_to_string(&lock_path).unwrap();
+    assert!(lock_text.contains("package-extensions-fingerprint ="));
+    let stripped_lock: String = lock_text
+        .lines()
+        .filter(|line| {
+            !line
+                .trim_start()
+                .starts_with("package-extensions-fingerprint")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&lock_path, stripped_lock).unwrap();
+
+    let hash_path = project.path().join(".lpm/install-hash");
+    if let Ok(hash_text) = std::fs::read_to_string(&hash_path) {
+        let downgraded = hash_text.replace("f:v4:", "f:v3:");
+        std::fs::write(&hash_path, downgraded).unwrap();
+    }
+
+    let second = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated"])
+        .output()
+        .expect("re-install after legacy state");
+    assert!(
+        second.status.success(),
+        "re-install must succeed:\n{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let restored_lock = std::fs::read_to_string(&lock_path).unwrap();
+    assert!(
+        restored_lock.contains("package-extensions-fingerprint ="),
+        "re-install must re-resolve and restore package-extensions-fingerprint:\n{restored_lock}"
+    );
 }

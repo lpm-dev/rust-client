@@ -1360,9 +1360,26 @@ impl CachedPackageInfo {
             return None;
         }
 
-        let mut data = String::from(self.core.strings.data.as_ref());
-        let mut spans = self.core.strings.spans.to_vec();
-        let mut added_strings: ahash::AHashMap<String, StringId> = ahash::AHashMap::new();
+        let mut extra_string_bytes = 0usize;
+        let mut extra_spans = 0usize;
+        for rule in rules {
+            for dep in &rule.dependencies {
+                extra_string_bytes +=
+                    dep.name.len() + dep.range.len() + dep.alias.as_deref().map_or(0, str::len);
+                extra_spans += 2 + usize::from(dep.alias.is_some());
+            }
+            for peer in &rule.peer_dependencies {
+                extra_string_bytes +=
+                    peer.name.len() + peer.range.len() + peer.alias.as_deref().map_or(0, str::len);
+                extra_spans += 2 + usize::from(peer.alias.is_some());
+            }
+        }
+        let mut data = String::with_capacity(self.core.strings.data.len() + extra_string_bytes);
+        data.push_str(self.core.strings.data.as_ref());
+        let mut spans = Vec::with_capacity(self.core.strings.spans.len() + extra_spans);
+        spans.extend_from_slice(&self.core.strings.spans);
+        let mut added_strings: ahash::AHashMap<String, StringId> =
+            ahash::AHashMap::with_capacity(extra_spans);
 
         struct PreInternedDep<'a> {
             name: &'a str,
@@ -1458,6 +1475,7 @@ impl CachedPackageInfo {
         let mut dependencies = self.core.dependencies.to_vec();
         let mut peers = self.core.peers.to_vec();
         let mut extension_conflicts = Vec::new();
+        let mut any_modified = false;
 
         let mut matched_indices: Vec<usize> = Vec::with_capacity(rules.len());
         let mut scratch_deps: Vec<DependencyRecord> = Vec::new();
@@ -1503,6 +1521,8 @@ impl CachedPackageInfo {
             }
 
             let mut conflict: Option<String> = None;
+            let mut deps_changed = false;
+            let mut peers_changed = false;
 
             for &rule_idx in &matched_indices {
                 let rule = &pre_rules[rule_idx];
@@ -1590,6 +1610,7 @@ impl CachedPackageInfo {
                     });
                     dep_index.insert(ext_dep.name, idx);
                     dep_rule_source.insert(ext_dep.name, rule.selector);
+                    deps_changed = true;
                 }
 
                 for ext_peer in &rule.peers {
@@ -1658,6 +1679,7 @@ impl CachedPackageInfo {
                     });
                     peer_index.insert(ext_peer.name, idx);
                     peer_rule_source.insert(ext_peer.name, rule.selector);
+                    peers_changed = true;
                 }
             }
 
@@ -1682,8 +1704,11 @@ impl CachedPackageInfo {
                             }
                             meta_rule_source.insert(peer_name, (optional, rule.selector));
                         }
-                        if let Some(&idx) = peer_index.get(peer_name) {
+                        if let Some(&idx) = peer_index.get(peer_name)
+                            && scratch_peers[idx].optional != optional
+                        {
                             scratch_peers[idx].optional = optional;
+                            peers_changed = true;
                         }
                     }
                     if conflict.is_some() {
@@ -1697,22 +1722,31 @@ impl CachedPackageInfo {
                 extension_conflicts.push((version_id as u32, msg_id));
             }
 
-            scratch_deps.sort_unstable_by(|left, right| {
-                pool_slice(&data, &spans, left.name).cmp(pool_slice(&data, &spans, right.name))
-            });
-            scratch_peers.sort_unstable_by(|left, right| {
-                pool_slice(&data, &spans, left.name).cmp(pool_slice(&data, &spans, right.name))
-            });
+            if deps_changed {
+                scratch_deps.sort_unstable_by(|left, right| {
+                    pool_slice(&data, &spans, left.name).cmp(pool_slice(&data, &spans, right.name))
+                });
+                let dep_start = dependencies.len();
+                dependencies.extend_from_slice(&scratch_deps);
+                version_records[version_id].dependencies =
+                    RecordSpan::from_start_and_end(dep_start, dependencies.len());
+                any_modified = true;
+            }
 
-            let dep_start = dependencies.len();
-            dependencies.extend_from_slice(&scratch_deps);
-            version_records[version_id].dependencies =
-                RecordSpan::from_start_and_end(dep_start, dependencies.len());
+            if peers_changed {
+                scratch_peers.sort_unstable_by(|left, right| {
+                    pool_slice(&data, &spans, left.name).cmp(pool_slice(&data, &spans, right.name))
+                });
+                let peer_start = peers.len();
+                peers.extend_from_slice(&scratch_peers);
+                version_records[version_id].peers =
+                    RecordSpan::from_start_and_end(peer_start, peers.len());
+                any_modified = true;
+            }
+        }
 
-            let peer_start = peers.len();
-            peers.extend_from_slice(&scratch_peers);
-            version_records[version_id].peers =
-                RecordSpan::from_start_and_end(peer_start, peers.len());
+        if !any_modified && extension_conflicts.is_empty() {
+            return None;
         }
 
         Some(Arc::new(ManifestCore {

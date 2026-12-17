@@ -137,12 +137,12 @@ pub(super) fn prepare_install_setup_context(
 
     let mut pkg = lpm_workspace::read_package_json(&pkg_json_path)
         .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
-    if let Some(yaml_ext) = lpm_workspace::read_pnpm_workspace_package_extensions(input.project_dir)
-        .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?
+    if crate::workspace_discovery_cache::find_workspace_root_package(input.project_dir)
+        .map_err(|e| LpmError::Workspace(format!("failed to inspect workspace: {e}")))?
+        .is_none()
     {
-        pkg.lpm
-            .get_or_insert_with(lpm_workspace::LpmConfig::default)
-            .workspace_yaml_package_extensions = Some(yaml_ext);
+        lpm_workspace::merge_standalone_pnpm_workspace_config(input.project_dir, &mut pkg)
+            .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
     }
 
     let crate::npm_firewall_config::RuntimeFirewall {

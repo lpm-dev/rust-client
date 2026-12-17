@@ -94,22 +94,24 @@ pub(in crate::commands::install) async fn enforce_replayed_peer_dependencies(
         let bytes = lpm_common::strip_utf8_bom_bytes(&bytes);
         let mut manifest: PeerManifest =
             serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
-        let mut optional_meta: BTreeMap<String, bool> = manifest
-            .metadata
-            .into_iter()
-            .map(|(name, entry)| (name, entry.optional))
-            .collect();
+        let mut optional_meta: Option<BTreeMap<String, bool>> = None;
         if !source_backed
             && !context.package_extensions.is_empty()
             && let Ok(version) = NpmVersion::parse(&consumer.version)
         {
+            let mut meta: BTreeMap<String, bool> = manifest
+                .metadata
+                .iter()
+                .map(|(name, entry)| (name.clone(), entry.optional))
+                .collect();
             let canonical = lpm_resolver::CanonicalKey::from_dep_name(&consumer.name);
             context.package_extensions.apply_to_peer_manifest(
                 &canonical,
                 &version,
                 &mut manifest.requirements,
-                &mut optional_meta,
+                &mut meta,
             );
+            optional_meta = Some(meta);
         }
         let source_specs = if source_backed {
             let value =
@@ -123,7 +125,15 @@ pub(in crate::commands::install) async fn enforce_replayed_peer_dependencies(
             HashMap::new()
         };
         for (local_name, raw_spec) in manifest.requirements {
-            let optional = optional_meta.get(&local_name).copied().unwrap_or(false);
+            let optional = optional_meta.as_ref().map_or_else(
+                || {
+                    manifest
+                        .metadata
+                        .get(&local_name)
+                        .is_some_and(|entry| entry.optional)
+                },
+                |meta| meta.get(&local_name).copied().unwrap_or(false),
+            );
             let source_spec = source_specs.get(&local_name);
             let spec = source_spec.map_or(raw_spec.as_str(), |spec| spec.raw_spec.as_str());
             let normalized =

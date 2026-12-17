@@ -2613,10 +2613,14 @@ fn resolve_effective_package_extensions(
     let root_json_raw = workspace_root
         .and_then(|root| root.lpm.as_ref())
         .and_then(|lpm| lpm.package_extensions.as_ref());
-    let pkg_yaml_raw = package
-        .lpm
-        .as_ref()
-        .and_then(|lpm| lpm.workspace_yaml_package_extensions.as_ref());
+    let pkg_yaml_raw = if workspace_root.is_none() {
+        package
+            .lpm
+            .as_ref()
+            .and_then(|lpm| lpm.workspace_yaml_package_extensions.as_ref())
+    } else {
+        None
+    };
     let pkg_json_raw = package
         .lpm
         .as_ref()
@@ -2647,18 +2651,25 @@ fn resolve_effective_package_extensions(
                 "invalid packageExtensions in workspace root package.json: {error}"
             ))
         })?;
+        if root_yaml_raw.is_some() {
+            for selector in cfg.entries.keys() {
+                if merged.entries.contains_key(selector) {
+                    tracing::warn!(
+                        selector = %selector,
+                        "package.json lpm.packageExtensions entry takes precedence over pnpm-workspace.yaml packageExtensions entry",
+                    );
+                }
+            }
+        }
         merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
     }
     if let Some(raw) = pkg_yaml_raw {
-        // Skip duplicate parse when `package` is itself the workspace root.
-        if root_yaml_raw != Some(raw) {
-            let cfg = lpm_workspace::parse_package_extensions(Some(raw)).map_err(|error| {
-                LpmError::PackageJson(format!(
-                    "invalid packageExtensions in pnpm-workspace.yaml: {error}"
-                ))
-            })?;
-            merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
-        }
+        let cfg = lpm_workspace::parse_package_extensions(Some(raw)).map_err(|error| {
+            LpmError::PackageJson(format!(
+                "invalid packageExtensions in pnpm-workspace.yaml: {error}"
+            ))
+        })?;
+        merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
     }
     if let Some(raw) = pkg_json_raw {
         let cfg = lpm_workspace::parse_package_extensions(Some(raw)).map_err(|error| {
@@ -2666,6 +2677,16 @@ fn resolve_effective_package_extensions(
                 "invalid packageExtensions in package.json: {error}"
             ))
         })?;
+        if pkg_yaml_raw.is_some() {
+            for selector in cfg.entries.keys() {
+                if merged.entries.contains_key(selector) {
+                    tracing::warn!(
+                        selector = %selector,
+                        "package.json lpm.packageExtensions entry takes precedence over pnpm-workspace.yaml packageExtensions entry",
+                    );
+                }
+            }
+        }
         merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
     }
 

@@ -408,7 +408,17 @@ async fn run_inner(
         }
     });
     let package_manifest = match cached_package_manifest.map_or_else(
-        || lpm_workspace::read_package_json(&pkg_json_path).map(Cow::Owned),
+        || {
+            lpm_workspace::read_package_json(&pkg_json_path).map(|mut pkg| {
+                if workspace.is_none() {
+                    let _ = lpm_workspace::merge_standalone_pnpm_workspace_config(
+                        project_dir,
+                        &mut pkg,
+                    );
+                }
+                Cow::Owned(pkg)
+            })
+        },
         |package| Ok(Cow::Borrowed(package)),
     ) {
         Ok(package) => {

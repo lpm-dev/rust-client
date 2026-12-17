@@ -72,6 +72,15 @@ pub enum PackageExtensionError {
         selector: String,
         dependency: String,
     },
+
+    #[error(
+        "packageExtensions `{selector}` declares `{dependency}` in both `{section}` and `peerDependencies`"
+    )]
+    ConflictingDependencyAndPeer {
+        selector: String,
+        section: &'static str,
+        dependency: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +176,22 @@ impl PackageExtensionSet {
                 if input.optional_dependencies.contains_key(dep_name) {
                     return Err(PackageExtensionError::DuplicateOptionality {
                         selector: selector.clone(),
+                        dependency: dep_name.clone(),
+                    });
+                }
+                if input.peer_dependencies.contains_key(dep_name) {
+                    return Err(PackageExtensionError::ConflictingDependencyAndPeer {
+                        selector: selector.clone(),
+                        section: "dependencies",
+                        dependency: dep_name.clone(),
+                    });
+                }
+            }
+            for dep_name in input.optional_dependencies.keys() {
+                if input.peer_dependencies.contains_key(dep_name) {
+                    return Err(PackageExtensionError::ConflictingDependencyAndPeer {
+                        selector: selector.clone(),
+                        section: "optionalDependencies",
                         dependency: dep_name.clone(),
                     });
                 }
@@ -287,12 +312,18 @@ impl PackageExtensionSet {
         }
         for rule in &matched {
             for ext_peer in &rule.peer_dependencies {
-                requirements
-                    .entry(ext_peer.name.clone())
-                    .or_insert_with(|| match ext_peer.alias.as_deref() {
-                        Some(target) => format!("npm:{target}@{}", ext_peer.range),
-                        None => ext_peer.range.clone(),
-                    });
+                if !requirements.contains_key(&ext_peer.name) {
+                    requirements.insert(
+                        ext_peer.name.clone(),
+                        match ext_peer.alias.as_deref() {
+                            Some(target) => format!("npm:{target}@{}", ext_peer.range),
+                            None => ext_peer.range.clone(),
+                        },
+                    );
+                    // Newly introduced peers default to required regardless of any
+                    // orphan `peerDependenciesMeta` entry in the raw manifest.
+                    optional_meta.insert(ext_peer.name.clone(), false);
+                }
             }
         }
         for rule in &matched {
@@ -309,6 +340,8 @@ struct CachedExtendedCore {
     base_core: Arc<ManifestCore>,
     workspace_versions: HashSet<NpmVersion>,
     extended_core: Option<Arc<ManifestCore>>,
+    last_base: Arc<CachedPackageInfo>,
+    last_result: Arc<CachedPackageInfo>,
 }
 
 type ExtendedManifestCache = AHashMap<CanonicalKey, CachedExtendedCore>;
@@ -344,15 +377,21 @@ impl ExtendedManifestOverlay {
 
         let base_core = base.core_arc();
         {
-            let guard = self.cache.lock();
-            if let Some(entry) = guard.get(canonical)
+            let mut guard = self.cache.lock();
+            if let Some(entry) = guard.get_mut(canonical)
                 && Arc::ptr_eq(&entry.base_core, base_core)
                 && entry.workspace_versions == base.workspace_versions
             {
-                return match entry.extended_core.as_ref() {
+                if Arc::ptr_eq(&entry.last_base, &base) {
+                    return Arc::clone(&entry.last_result);
+                }
+                let result = match entry.extended_core.as_ref() {
                     Some(core) => Arc::new(base.with_core(Arc::clone(core))),
-                    None => base,
+                    None => Arc::clone(&base),
                 };
+                entry.last_base = base;
+                entry.last_result = Arc::clone(&result);
+                return result;
             }
         }
 
@@ -369,6 +408,8 @@ impl ExtendedManifestOverlay {
                 base_core: Arc::clone(base_core),
                 workspace_versions: base.workspace_versions.clone(),
                 extended_core,
+                last_base: base,
+                last_result: Arc::clone(&result),
             },
         );
         result
@@ -866,6 +907,90 @@ mod tests {
         assert_ne!(
             policy_a.workspace_resolution_key(),
             policy_b.workspace_resolution_key()
+        );
+    }
+
+    #[test]
+    fn compile_rejects_same_package_in_dependencies_and_peer_dependencies() {
+        let dep_and_peer = PackageExtensionSet::compile(&BTreeMap::from([(
+            "foo".to_owned(),
+            PackageExtensionInput {
+                dependencies: BTreeMap::from([("react".to_owned(), "^18.0.0".to_owned())]),
+                peer_dependencies: BTreeMap::from([("react".to_owned(), "^18.0.0".to_owned())]),
+                ..Default::default()
+            },
+        )]));
+        assert!(matches!(
+            dep_and_peer,
+            Err(PackageExtensionError::ConflictingDependencyAndPeer {
+                section: "dependencies",
+                ..
+            })
+        ));
+
+        let opt_and_peer = PackageExtensionSet::compile(&BTreeMap::from([(
+            "foo".to_owned(),
+            PackageExtensionInput {
+                optional_dependencies: BTreeMap::from([("react".to_owned(), "^18.0.0".to_owned())]),
+                peer_dependencies: BTreeMap::from([("react".to_owned(), "^18.0.0".to_owned())]),
+                ..Default::default()
+            },
+        )]));
+        assert!(matches!(
+            opt_and_peer,
+            Err(PackageExtensionError::ConflictingDependencyAndPeer {
+                section: "optionalDependencies",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn apply_to_peer_manifest_ignores_orphan_raw_optional_meta_for_new_extension_peer() {
+        let rules = PackageExtensionSet::compile(&BTreeMap::from([(
+            "foo".to_owned(),
+            PackageExtensionInput {
+                peer_dependencies: BTreeMap::from([("react".to_owned(), "^18.0.0".to_owned())]),
+                ..Default::default()
+            },
+        )]))
+        .unwrap();
+        let pkg = CanonicalKey::from_dep_name("foo");
+        let version = NpmVersion::new(1, 0, 0);
+        let mut requirements = BTreeMap::new();
+        let mut optional_meta = BTreeMap::from([("react".to_owned(), true)]);
+        rules.apply_to_peer_manifest(&pkg, &version, &mut requirements, &mut optional_meta);
+        assert_eq!(
+            requirements.get("react").map(String::as_str),
+            Some("^18.0.0")
+        );
+        assert_eq!(
+            optional_meta.get("react").copied(),
+            Some(false),
+            "newly introduced extension peer must default to required despite orphan raw meta"
+        );
+    }
+
+    #[test]
+    fn overlay_reuses_cached_arc_for_identical_base_info() {
+        let base = sample_info();
+        let rules = Arc::new(
+            PackageExtensionSet::compile(&BTreeMap::from([(
+                "foo".to_owned(),
+                PackageExtensionInput {
+                    dependencies: BTreeMap::from([("bar".to_owned(), "^1.0.0".to_owned())]),
+                    ..Default::default()
+                },
+            )]))
+            .unwrap(),
+        );
+        let overlay = ExtendedManifestOverlay::new(Some(rules));
+        let pkg = CanonicalKey::from_dep_name("foo");
+        let first = overlay.apply(&pkg, Arc::clone(&base));
+        let second = overlay.apply(&pkg, Arc::clone(&base));
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated overlay hits on the same base Arc must reuse the cached result Arc"
         );
     }
 }

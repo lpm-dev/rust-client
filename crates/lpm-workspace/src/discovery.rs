@@ -1360,7 +1360,9 @@ fn read_pnpm_workspace_from_open_dir(
                 display_path.display()
             ))
         })?;
-    Ok(Some(manifest.unwrap_or_default().into_config()))
+    Ok(Some(
+        manifest.unwrap_or_default().into_config(display_path)?,
+    ))
 }
 
 fn read_text_from_open_dir(
@@ -1652,7 +1654,7 @@ struct PnpmWorkspaceConfig {
 }
 
 impl PnpmWorkspaceManifest {
-    fn into_config(self) -> PnpmWorkspaceConfig {
+    fn into_config(self, path: &Path) -> Result<PnpmWorkspaceConfig, WorkspaceError> {
         let mut catalogs = self.catalogs;
         if !self.catalog.is_empty() {
             let default_catalog = catalogs.entry("default".to_string()).or_default();
@@ -1672,11 +1674,19 @@ impl PnpmWorkspaceManifest {
         }
         unsupported_override_values.sort_unstable();
 
-        let package_extensions = self
-            .package_extensions
-            .map(|value| serde_json::to_value(value).unwrap_or(serde_json::Value::Null));
+        // A bare `packageExtensions:` block in YAML (e.g., all entries commented out)
+        // parses as YAML null and matches pnpm's behavior of treating it as absent.
+        let package_extensions = match self.package_extensions {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => Some(serde_json::to_value(value).map_err(|e| {
+                WorkspaceError::Parse(format!(
+                    "failed to convert packageExtensions in {}: {e}",
+                    path.display()
+                ))
+            })?),
+        };
 
-        PnpmWorkspaceConfig {
+        Ok(PnpmWorkspaceConfig {
             packages: self.packages,
             catalogs,
             cleanup_unused_catalogs: self.cleanup_unused_catalogs,
@@ -1685,7 +1695,7 @@ impl PnpmWorkspaceManifest {
             overrides,
             unsupported_override_values,
             package_extensions,
-        }
+        })
     }
 }
 
@@ -1709,7 +1719,7 @@ fn read_pnpm_workspace(path: &Path) -> Result<Option<PnpmWorkspaceConfig>, Works
         ))
     })?;
 
-    Ok(Some(manifest.unwrap_or_default().into_config()))
+    Ok(Some(manifest.unwrap_or_default().into_config(path)?))
 }
 
 fn merge_pnpm_workspace_config(root_package: &mut PackageJson, config: &PnpmWorkspaceConfig) {
@@ -1776,16 +1786,20 @@ fn merge_pnpm_workspace_config(root_package: &mut PackageJson, config: &PnpmWork
     }
 }
 
-/// Read only `packageExtensions` from `<dir>/pnpm-workspace.yaml` if present.
-/// Used by standalone (non-workspace) projects so `pnpm-workspace.yaml > packageExtensions`
-/// still applies even when `packages:` globs are absent.
-pub fn read_pnpm_workspace_package_extensions(
+/// Merge settings from `<dir>/pnpm-workspace.yaml` (`catalog`/`catalogs`, `overrides`,
+/// `packageExtensions`, etc.) into `package` for a standalone (non-workspace) project.
+///
+/// Callers inside a discovered workspace should read root configuration from
+/// `workspace.root_package` rather than calling this on workspace member directories.
+pub fn merge_standalone_pnpm_workspace_config(
     dir: &Path,
-) -> Result<Option<serde_json::Value>, WorkspaceError> {
+    package: &mut PackageJson,
+) -> Result<(), WorkspaceError> {
     let Some(config) = read_pnpm_workspace(&dir.join("pnpm-workspace.yaml"))? else {
-        return Ok(None);
+        return Ok(());
     };
-    Ok(config.package_extensions)
+    merge_pnpm_workspace_config(package, &config);
+    Ok(())
 }
 
 /// validate that a workspace glob pattern is a relative path
@@ -4453,6 +4467,35 @@ overrides:
         assert!(
             matches!(literal_result, Err(WorkspaceError::Io(_))),
             "literal discover_workspace must surface WorkspaceError::Io for unreadable member, got {literal_result:?}"
+        );
+    }
+
+    #[test]
+    fn bare_yaml_package_extensions_key_is_treated_as_absent_and_standalone_merges_catalogs() {
+        let dir = tempfile::tempdir().unwrap();
+        create_package_json(dir.path(), r#"{"name":"standalone","version":"1.0.0"}"#);
+        fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "catalog:\n  helper-pkg: '^1.0.0'\npackageExtensions:\n  # commented out\n",
+        )
+        .unwrap();
+
+        let mut pkg = read_package_json(&dir.path().join("package.json")).unwrap();
+        merge_standalone_pnpm_workspace_config(dir.path(), &mut pkg).unwrap();
+        assert_eq!(
+            pkg.catalogs
+                .get("default")
+                .and_then(|c| c.get("helper-pkg"))
+                .map(String::as_str),
+            Some("^1.0.0"),
+            "standalone merge must pull YAML catalogs"
+        );
+        assert!(
+            pkg.lpm
+                .as_ref()
+                .and_then(|l| l.workspace_yaml_package_extensions.as_ref())
+                .is_none(),
+            "bare `packageExtensions:` in YAML must be treated as absent, not null error"
         );
     }
 }

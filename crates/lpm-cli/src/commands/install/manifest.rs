@@ -2872,12 +2872,13 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
             package_json_path.display(),
         ))
     })?;
-    let package: lpm_workspace::PackageJson = serde_json::from_str(&package_json).map_err(|e| {
-        LpmError::PackageJson(format!(
-            "failed to parse finalized {}: {e}",
-            package_json_path.display(),
-        ))
-    })?;
+    let mut package: lpm_workspace::PackageJson =
+        serde_json::from_str(&package_json).map_err(|e| {
+            LpmError::PackageJson(format!(
+                "failed to parse finalized {}: {e}",
+                package_json_path.display(),
+            ))
+        })?;
 
     let rediscovered_workspace = if catalogs_cleaned {
         crate::workspace_discovery_cache::discover_workspace(project_dir).map_err(|e| {
@@ -2893,6 +2894,10 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
     } else {
         workspace
     };
+    if effective_workspace.is_none() {
+        lpm_workspace::merge_standalone_pnpm_workspace_config(project_dir, &mut package)
+            .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
+    }
     let catalogs = match effective_workspace {
         Some(ws) if !catalogs_cleaned && ws.root == project_dir && !package.catalogs.is_empty() => {
             &package.catalogs
@@ -2991,12 +2996,13 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
             package_json_path.display(),
         ))
     })?;
-    let package: lpm_workspace::PackageJson = serde_json::from_str(&package_json).map_err(|e| {
-        LpmError::PackageJson(format!(
-            "failed to parse finalized {}: {e}",
-            package_json_path.display(),
-        ))
-    })?;
+    let mut package: lpm_workspace::PackageJson =
+        serde_json::from_str(&package_json).map_err(|e| {
+            LpmError::PackageJson(format!(
+                "failed to parse finalized {}: {e}",
+                package_json_path.display(),
+            ))
+        })?;
 
     let mut lockfile = workspace_lockfile::read_project(project_dir).map_err(|e| {
         LpmError::Lockfile(format!(
@@ -3015,6 +3021,10 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
                 "failed to rediscover workspace after finalizing package.json: {e}"
             ))
         })?;
+    if workspace.is_none() {
+        lpm_workspace::merge_standalone_pnpm_workspace_config(project_dir, &mut package)
+            .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
+    }
     let catalogs = workspace.as_ref().map_or(&package.catalogs, |workspace| {
         &workspace.root_package.catalogs
     });
