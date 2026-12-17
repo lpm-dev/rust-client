@@ -498,6 +498,12 @@ pub struct PnpmRaw {
     /// aren't mirrored under `lpm.peerDependencyRules`.
     #[serde(default, rename = "peerDependencyRules")]
     pub peer_dependency_rules: serde_json::Value,
+
+    /// `pnpm.auditConfig` — captured raw so `lpm doctor` drift detection
+    /// and `lpm migrate` can translate `ignoreGhsas` / `ignoreCves` into
+    /// `lpm.audit.ignore`.
+    #[serde(default, rename = "auditConfig")]
+    pub audit_config: serde_json::Value,
 }
 
 /// The `"bin"` field in package.json can be a string or an object.
@@ -753,6 +759,12 @@ pub struct LpmConfig {
     /// the strict schema when queries are evaluated.
     #[serde(default, deserialize_with = "deserialize_present_json_value")]
     pub queries: Option<serde_json::Value>,
+
+    /// Advisory ignore configuration evaluated by `lpm audit`, `lpm audit fix`,
+    /// and `lpm doctor`. Kept as raw JSON so malformed entries fail closed when
+    /// audited without breaking unrelated commands.
+    #[serde(default, deserialize_with = "deserialize_present_json_value")]
+    pub audit: Option<serde_json::Value>,
 }
 
 fn deserialize_present_json_value<'de, D>(

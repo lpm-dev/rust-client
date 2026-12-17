@@ -600,6 +600,225 @@ async fn run_inner(
         checks.push(sync_check);
     }
 
+    // 6c-audit. `lpm.audit` ignore rules (project + inherited workspace root).
+    // Evaluated after `lockfile_task` completes so we reuse the parsed
+    // `DiagnosticLockfile` (and avoid blocking the Tokio runtime thread).
+    if package_manifest_valid {
+        let local_raw = package_manifest
+            .as_deref()
+            .and_then(|pkg| pkg.lpm.as_ref())
+            .and_then(|lpm| lpm.audit.as_ref());
+        let workspace_root_raw = workspace
+            .as_ref()
+            .filter(|ws| !lpm_workspace::is_same_directory(&ws.root, project_dir))
+            .and_then(|ws| ws.root_package.lpm.as_ref())
+            .and_then(|lpm| lpm.audit.as_ref());
+        let is_workspace_root = workspace
+            .as_ref()
+            .is_some_and(|ws| lpm_workspace::is_same_directory(&ws.root, project_dir));
+
+        let local_parsed = local_raw.map(|raw| lpm_workspace::parse_audit_config(Some(raw)));
+        let root_parsed =
+            workspace_root_raw.map(|raw| lpm_workspace::parse_audit_config(Some(raw)));
+
+        let mut parse_failed = false;
+        if let Some(Err(error)) = &local_parsed {
+            parse_failed = true;
+            checks.push(Check::fail(
+                &doctor_catalog::AUDIT_IGNORE_CONFIG_INVALID,
+                error,
+            ));
+        }
+        if let Some(Err(error)) = &root_parsed {
+            parse_failed = true;
+            checks.push(Check::fail(
+                &doctor_catalog::AUDIT_IGNORE_CONFIG_INVALID,
+                &format!("workspace root: {error}"),
+            ));
+        }
+
+        if !parse_failed {
+            let local_cfg = match local_parsed {
+                Some(Ok(cfg)) => Some(cfg),
+                _ => None,
+            };
+            let root_cfg = match root_parsed {
+                Some(Ok(cfg)) => Some(cfg),
+                _ => None,
+            };
+            let combined_cfg = match (root_cfg, local_cfg) {
+                (Some(root), Some(local)) => {
+                    match lpm_workspace::merge_audit_configs(root, local) {
+                        Ok(merged) => Some(merged),
+                        Err(error) => {
+                            checks.push(Check::fail(
+                                &doctor_catalog::AUDIT_IGNORE_CONFIG_INVALID,
+                                &error,
+                            ));
+                            None
+                        }
+                    }
+                }
+                (Some(mut root), None) => {
+                    for rule in &mut root.ignore {
+                        rule.origin = lpm_workspace::AuditIgnoreOrigin::WorkspaceRoot;
+                    }
+                    Some(root)
+                }
+                (None, Some(local)) => Some(local),
+                (None, None) => None,
+            };
+
+            if let Some(audit_cfg) = combined_cfg {
+                let now_unix = lpm_common::Timestamp::now().unix_seconds();
+                let expired: Vec<&str> = audit_cfg
+                    .ignore
+                    .iter()
+                    .filter(|rule| rule.is_expired_at(now_unix))
+                    .map(|rule| rule.id.as_str())
+                    .collect();
+                if !expired.is_empty() {
+                    checks.push(Check::warn(
+                        &doctor_catalog::AUDIT_IGNORE_EXPIRED,
+                        &format!(
+                            "{} expired audit ignore rule(s): {}",
+                            expired.len(),
+                            expired.join(", ")
+                        ),
+                    ));
+                }
+                let missing_meta: Vec<&str> = audit_cfg
+                    .ignore
+                    .iter()
+                    .filter(|rule| rule.missing_metadata())
+                    .map(|rule| rule.id.as_str())
+                    .collect();
+                if !missing_meta.is_empty() {
+                    checks.push(Check::warn(
+                        &doctor_catalog::AUDIT_IGNORE_MISSING_METADATA,
+                        &format!(
+                            "{} audit ignore rule(s) missing `reason` or `expires`: {}",
+                            missing_meta.len(),
+                            missing_meta.join(", ")
+                        ),
+                    ));
+                }
+
+                let scoped_selectors: Vec<(
+                    &str,
+                    &lpm_workspace::AuditIgnorePackageSelector,
+                    lpm_workspace::AuditIgnoreOrigin,
+                )> = audit_cfg
+                    .ignore
+                    .iter()
+                    .flat_map(|rule| {
+                        rule.packages
+                            .iter()
+                            .map(move |sel| (rule.id.as_str(), sel, rule.origin))
+                    })
+                    .collect();
+
+                if !scoped_selectors.is_empty()
+                    && let DiagnosticLockfile::Loaded(project_lockfile) = &diagnostic_lockfile
+                {
+                    let needs_workspace_union = is_workspace_root
+                        || scoped_selectors.iter().any(|(_, _, origin)| {
+                            *origin == lpm_workspace::AuditIgnoreOrigin::WorkspaceRoot
+                        });
+                    let full_workspace_lockfile = if needs_workspace_union && workspace.is_some() {
+                        let root_dir = workspace
+                            .as_ref()
+                            .map_or_else(|| project_dir.to_path_buf(), |ws| ws.root.clone());
+                        tokio::task::spawn_blocking(move || {
+                            lpm_lockfile::Lockfile::read_full_for_project(&root_dir).ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+
+                    let needs_local_index = !is_workspace_root || full_workspace_lockfile.is_none();
+                    let local_names: std::collections::HashSet<&str> = if needs_local_index {
+                        project_lockfile
+                            .lockfile
+                            .packages
+                            .iter()
+                            .map(|pkg| pkg.name.as_str())
+                            .collect()
+                    } else {
+                        std::collections::HashSet::new()
+                    };
+                    let local_exact: std::collections::HashSet<(&str, &str)> = if needs_local_index
+                    {
+                        project_lockfile
+                            .lockfile
+                            .packages
+                            .iter()
+                            .map(|pkg| (pkg.name.as_str(), pkg.version.as_str()))
+                            .collect()
+                    } else {
+                        std::collections::HashSet::new()
+                    };
+
+                    let union_names: Option<std::collections::HashSet<&str>> =
+                        full_workspace_lockfile.as_ref().map(|lf| {
+                            lf.packages
+                                .iter()
+                                .chain(lf.workspace_packages.values())
+                                .map(|pkg| pkg.name.as_str())
+                                .collect()
+                        });
+                    let union_exact: Option<std::collections::HashSet<(&str, &str)>> =
+                        full_workspace_lockfile.as_ref().map(|lf| {
+                            lf.packages
+                                .iter()
+                                .chain(lf.workspace_packages.values())
+                                .map(|pkg| (pkg.name.as_str(), pkg.version.as_str()))
+                                .collect()
+                        });
+
+                    let unmatched: Vec<String> = scoped_selectors
+                        .into_iter()
+                        .filter(|(_, sel, origin)| {
+                            let use_union = is_workspace_root
+                                || *origin == lpm_workspace::AuditIgnoreOrigin::WorkspaceRoot;
+                            let (names, exact) = if use_union
+                                && let (Some(u_names), Some(u_exact)) =
+                                    (union_names.as_ref(), union_exact.as_ref())
+                            {
+                                (u_names, u_exact)
+                            } else {
+                                (&local_names, &local_exact)
+                            };
+                            match sel {
+                                lpm_workspace::AuditIgnorePackageSelector::Name(name) => {
+                                    !names.contains(name.as_str())
+                                }
+                                lpm_workspace::AuditIgnorePackageSelector::Exact {
+                                    name,
+                                    version,
+                                } => !exact.contains(&(name.as_str(), version.as_str())),
+                            }
+                        })
+                        .map(|(id, sel, _)| format!("{id} ({})", sel.raw()))
+                        .collect();
+                    if !unmatched.is_empty() {
+                        checks.push(Check::warn(
+                            &doctor_catalog::AUDIT_IGNORE_PACKAGE_UNMATCHED,
+                            &format!(
+                                "{} scoped audit ignore package selector(s) not present in lpm.lock: {}",
+                                unmatched.len(),
+                                unmatched.join(", ")
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     // 6d. file:/link: source health.
     // Reports broken paths, missing package.json, exotic file types
     // — anything that would cause a runtime install error users

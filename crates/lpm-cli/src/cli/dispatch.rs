@@ -2198,12 +2198,19 @@ async fn async_main(cli: Cli) -> Result<()> {
                 fix,
                 dry_run,
                 query,
+                no_ignores,
+                strict_ignores,
+                fail_on_ignored,
             } = args;
             let cwd = package_root_for(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
                 cli.json,
             );
-            if let Some(commands::audit::AuditCmd::Fix { dry_run }) = action.as_ref() {
+            if let Some(commands::audit::AuditCmd::Fix {
+                dry_run,
+                no_ignores: fix_no_ignores,
+            }) = action.as_ref()
+            {
                 if fix {
                     return Err(lpm_common::LpmError::Usage {
                         kind: lpm_common::UsageKind::ArgumentConflict,
@@ -2222,7 +2229,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                         message: "`lpm audit fix` cannot be combined with `--query`".into(),
                     });
                 }
-                commands::audit::run_fix(&client, &cwd, cli.json, *dry_run).await
+                commands::audit::run_fix(&client, &cwd, cli.json, *dry_run, *fix_no_ignores).await
             } else if let Some(commands::audit::AuditCmd::Signatures) = action.as_ref() {
                 if fix {
                     return Err(lpm_common::LpmError::Usage {
@@ -2244,11 +2251,24 @@ async fn async_main(cli: Cli) -> Result<()> {
                 }
                 commands::audit::run_signatures(&client, &cwd, cli.json).await
             } else if fix {
-                commands::audit::run_fix(&client, &cwd, cli.json, dry_run).await
+                commands::audit::run_fix(&client, &cwd, cli.json, dry_run, no_ignores).await
             } else if secrets {
                 commands::audit::run_secrets(&cwd, cli.json, fail_on).await
             } else {
-                commands::audit::run(&client, &cwd, cli.json, level, fail_on, query.as_ref()).await
+                commands::audit::run(
+                    &client,
+                    &cwd,
+                    cli.json,
+                    level,
+                    fail_on,
+                    query.as_ref(),
+                    commands::audit::AuditIgnoreOptions {
+                        no_ignores,
+                        strict_ignores,
+                        fail_on_ignored,
+                    },
+                )
+                .await
             }
         }
         Commands::Query(args) => {

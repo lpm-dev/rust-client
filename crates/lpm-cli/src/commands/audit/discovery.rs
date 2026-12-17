@@ -532,6 +532,30 @@ enum InventorySource {
     NodeModules,
 }
 
+pub(super) struct AuditOwnerHint {
+    pub(super) lockfile_dir: PathBuf,
+    pub(super) allow_member_config: bool,
+}
+
+/// Locate the directory that owns the audited lockfile (or `start_dir` for
+/// `node_modules` fallback) without parsing lockfile contents.
+pub(super) fn locate_audit_owner_root(start_dir: &Path) -> Option<AuditOwnerHint> {
+    match locate_inventory(start_dir, None, false).ok()? {
+        InventorySource::LpmLock { project_root } => Some(AuditOwnerHint {
+            lockfile_dir: project_root,
+            allow_member_config: true,
+        }),
+        InventorySource::Foreign { root, .. } => Some(AuditOwnerHint {
+            lockfile_dir: root,
+            allow_member_config: false,
+        }),
+        InventorySource::NodeModules => Some(AuditOwnerHint {
+            lockfile_dir: start_dir.to_path_buf(),
+            allow_member_config: false,
+        }),
+    }
+}
+
 /// Walk up from `start_dir`, no further than `boundary`, to the closest
 /// lockfile, else fall back to `start_dir/node_modules`.
 fn locate_inventory(

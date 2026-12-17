@@ -109,7 +109,10 @@ pub(super) fn post_parse_error(cli: &Cli) -> Option<clap::Error> {
             || args.fail_on.is_some()
             || args.secrets
             || args.fix
-            || args.dry_run)
+            || args.dry_run
+            || args.no_ignores
+            || args.strict_ignores
+            || args.fail_on_ignored)
     {
         let mut command = Cli::command();
         let audit = command

@@ -1,0 +1,27 @@
+---
+source: tests/workflows/tests/audit.rs
+expression: envelope
+---
+{
+  "success": true,
+  "dry_run": false,
+  "fixed": 1,
+  "planned": 1,
+  "ignored_osv_vulnerabilities": 1,
+  "packages": [
+    {
+      "name": "vuln-pkg",
+      "from": "1.0.0",
+      "to": "1.0.2",
+      "current_range": "1.0.0",
+      "new_range": "1.0.2",
+      "is_dev": false,
+      "is_optional": false,
+      "vulnerabilities": [
+        "GHSA-active-fix-101"
+      ]
+    }
+  ],
+  "skipped": [],
+  "elapsed_ms": 0
+}

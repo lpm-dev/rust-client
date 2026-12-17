@@ -699,7 +699,7 @@ fn audit_subcommands_accept_global_options_in_their_global_positions() {
     assert!(matches!(
         cli.command,
         Some(Commands::Audit(security::AuditArgs {
-            action: Some(commands::audit::AuditCmd::Fix { dry_run: true }),
+            action: Some(commands::audit::AuditCmd::Fix { dry_run: true, .. }),
             ..
         }))
     ));

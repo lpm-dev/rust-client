@@ -10,6 +10,7 @@ use super::format::{
 };
 use crate::commands::audit::behavior::BehavioralSummary;
 use crate::commands::audit::discovery::DiscoveryResult;
+use crate::commands::audit::ignore::AuditIgnoreEvaluation;
 use crate::commands::audit::osv::OsvVulnerability;
 use crate::commands::audit::types::{AuditIssue, AuditResult};
 
@@ -151,6 +152,105 @@ pub(in crate::commands::audit) fn print_osv_results(osv_vulns: &[OsvVulnerabilit
             install_ui::cyan(&id_safe),
             format_osv_severity(&vuln.severity),
         );
+    }
+}
+
+/// Print ignored vulnerabilities, expired ignore rules, and unused ignore rules.
+pub(in crate::commands::audit) fn print_ignore_results(ignore_eval: &AuditIgnoreEvaluation) {
+    if !ignore_eval.ignored.is_empty() {
+        eprintln!();
+        eprintln!(
+            "  {}",
+            install_ui::section(&format!(
+                "Ignored vulnerabilities ({})",
+                ignore_eval.ignored.len()
+            ))
+        );
+        for item in &ignore_eval.ignored {
+            let package_safe = lpm_common::sanitize_for_terminal(&item.package);
+            let version_safe = lpm_common::sanitize_for_terminal(&item.version);
+            let id_safe = lpm_common::sanitize_for_terminal(&item.id);
+            let mut details = Vec::new();
+            if item.rule_id.as_ref() != item.id {
+                details.push(format!(
+                    "rule {}",
+                    lpm_common::sanitize_terminal_inline(&item.rule_id)
+                ));
+            }
+            if let Some(reason) = &item.reason {
+                details.push(lpm_common::sanitize_terminal_inline(reason).into_owned());
+            }
+            if let Some(expires) = &item.expires {
+                details.push(format!(
+                    "expires {}",
+                    lpm_common::sanitize_terminal_inline(expires)
+                ));
+            }
+            let suffix = if details.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "  {}",
+                    install_ui::dim(&format!("({})", details.join("; ")))
+                )
+            };
+            eprintln!(
+                "  {} {}@{}  {}  {}{}",
+                "·".dimmed(),
+                package_safe,
+                version_safe,
+                install_ui::cyan(&id_safe),
+                format_osv_severity(&item.severity),
+                suffix,
+            );
+        }
+    }
+
+    if !ignore_eval.expired_ignores.is_empty() {
+        eprintln!();
+        eprintln!(
+            "  {}",
+            install_ui::section(&format!(
+                "Expired audit ignores ({})",
+                ignore_eval.expired_ignores.len()
+            ))
+        );
+        for rule in &ignore_eval.expired_ignores {
+            let id_safe = lpm_common::sanitize_terminal_inline(&rule.id);
+            let exp_safe = rule
+                .expires
+                .as_deref()
+                .map(lpm_common::sanitize_terminal_inline)
+                .unwrap_or_default();
+            eprintln!(
+                "  {} {}  {}",
+                "!".yellow(),
+                install_ui::yellow(&id_safe),
+                install_ui::dim(&format!(
+                    "expired {exp_safe} — no longer suppressing advisories"
+                )),
+            );
+        }
+    }
+
+    if !ignore_eval.unused_ignores.is_empty() {
+        eprintln!();
+        eprintln!(
+            "  {}",
+            install_ui::section(&format!(
+                "Unused audit ignores ({})",
+                ignore_eval.unused_ignores.len()
+            ))
+        );
+        for rule in &ignore_eval.unused_ignores {
+            let id_safe = lpm_common::sanitize_terminal_inline(&rule.id);
+            eprintln!(
+                "  {} {}  {}",
+                "ℹ".blue(),
+                install_ui::cyan(&id_safe),
+                install_ui::dim("matched no installed vulnerabilities"),
+            );
+        }
     }
 }
 
@@ -318,6 +418,7 @@ pub(in crate::commands::audit) fn print_summary(
     discovery: &DiscoveryResult,
     checked_lpm: usize,
     osv_degraded: bool,
+    ignore_eval: &AuditIgnoreEvaluation,
 ) {
     eprintln!();
 
@@ -380,11 +481,28 @@ pub(in crate::commands::audit) fn print_summary(
                 "capabilities",
             ));
         }
-        install_ui::done_untrusted(&format!("No security issues found · {}", parts.join(" · ")));
+        if !ignore_eval.ignored.is_empty() {
+            parts.push(format!("{} ignored", ignore_eval.ignored.len()));
+        }
+        if !ignore_eval.policy_failures.is_empty() {
+            install_ui::warn_untrusted(&format!(
+                "Audit ignore policy failed · {} · {}",
+                ignore_eval.format_policy_failures(),
+                parts.join(" · ")
+            ));
+        } else {
+            install_ui::done_untrusted(&format!(
+                "No security issues found · {}",
+                parts.join(" · ")
+            ));
+        }
     } else {
         let mut parts = Vec::new();
         if vuln_count > 0 {
             parts.push(count_phrase(vuln_count, "vulnerability", "vulnerabilities"));
+        }
+        if !ignore_eval.ignored.is_empty() {
+            parts.push(format!("{} ignored", ignore_eval.ignored.len()));
         }
         if behavioral.packages_with_actionable_findings > 0 {
             parts.push(count_phrase(
@@ -398,6 +516,12 @@ pub(in crate::commands::audit) fn print_summary(
                 lpm_actionable_issues,
                 "LPM issue",
                 "LPM issues",
+            ));
+        }
+        if !ignore_eval.policy_failures.is_empty() {
+            parts.push(format!(
+                "ignore policy failed ({})",
+                ignore_eval.format_policy_failures()
             ));
         }
         parts.push(format!("{total_scanned} scanned"));

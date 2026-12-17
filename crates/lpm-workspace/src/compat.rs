@@ -135,6 +135,16 @@ pub const PNPM_PEER_RULES_DRIFT_META: ManifestCompatCatalogEntry = ManifestCompa
     possible_severities: &["warn"],
 };
 
+/// Catalog entry for `pnpm_audit_config_drift`.
+pub const PNPM_AUDIT_CONFIG_DRIFT_META: ManifestCompatCatalogEntry = ManifestCompatCatalogEntry {
+    code: "pnpm_audit_config_drift",
+    name: "Manifest compat: pnpm.auditConfig",
+    description: "Advisory ignores (`ignoreGhsas`, `ignoreCves`) declared under `pnpm.auditConfig` that LPM is not honoring via `lpm.audit.ignore`.",
+    when_fires: "Any `pnpm.auditConfig.ignoreGhsas` or `pnpm.auditConfig.ignoreCves` entry is missing from `lpm.audit.ignore`.",
+    remediation: "Run `lpm migrate` or add structured entries with `reason` and `expires` under `lpm.audit.ignore`.",
+    possible_severities: &["warn"],
+};
+
 /// Catalog entry for `engines_npm_ignored`.
 pub const ENGINES_NPM_IGNORED_META: ManifestCompatCatalogEntry = ManifestCompatCatalogEntry {
     code: "engines_npm_ignored",
@@ -188,6 +198,7 @@ pub static MANIFEST_COMPAT_CATALOG: &[ManifestCompatCatalogEntry] = &[
     PNPM_OVERRIDES_DRIFT_META,
     PNPM_PATCHES_DRIFT_META,
     PNPM_PEER_RULES_DRIFT_META,
+    PNPM_AUDIT_CONFIG_DRIFT_META,
     ENGINES_NPM_IGNORED_META,
     ENGINES_PNPM_IGNORED_META,
     ENGINES_YARN_IGNORED_META,
@@ -229,6 +240,9 @@ impl PackageJson {
             issues.push(i);
         }
         if let Some(i) = detect_pnpm_peer_rules_drift(self) {
+            issues.push(i);
+        }
+        if let Some(i) = detect_pnpm_audit_config_drift(self) {
             issues.push(i);
         }
         issues.extend(detect_engines_other_pm_ignored(self));
@@ -489,6 +503,56 @@ fn detect_pnpm_peer_rules_drift(pkg: &PackageJson) -> Option<ManifestCompatIssue
              across by hand. LPM reads `lpm.peerDependencyRules` (same shape as \
              `pnpm.peerDependencyRules`) — not the `pnpm.peerDependencyRules` namespace."
                 .into(),
+        entries,
+    })
+}
+
+fn detect_pnpm_audit_config_drift(pkg: &PackageJson) -> Option<ManifestCompatIssue> {
+    let pnpm_audit = pkg.pnpm.as_ref().map(|p| &p.audit_config)?;
+    let extracted = crate::audit_config::extract_pnpm_audit_config_ids(pnpm_audit);
+    if extracted.is_empty() {
+        return None;
+    }
+
+    let now_unix = lpm_common::Timestamp::now().unix_seconds();
+    let lpm_ids: std::collections::HashSet<String> = pkg
+        .lpm
+        .as_ref()
+        .and_then(|lpm| lpm.audit.as_ref())
+        .and_then(|val| crate::audit_config::parse_audit_config(Some(val)).ok())
+        .map(|cfg| {
+            cfg.ignore
+                .into_iter()
+                .filter(|r| r.is_unscoped_and_active_at(now_unix))
+                .map(|r| r.id.to_ascii_uppercase())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut entries: Vec<String> = extracted.invalid_shapes.clone();
+    for id in extracted.all_ids() {
+        if !lpm_ids.contains(&id.to_ascii_uppercase()) {
+            entries.push(id.to_owned());
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort();
+    entries.dedup();
+
+    Some(ManifestCompatIssue {
+        code: "pnpm_audit_config_drift",
+        severity: ManifestCompatSeverity::Warn,
+        detail: format!(
+            "package.json has {} `pnpm.auditConfig` entr{} that LPM doesn't honor: {}",
+            entries.len(),
+            if entries.len() == 1 { "y" } else { "ies" },
+            preview(&entries),
+        ),
+        remediation: "run `lpm migrate` to translate them to `lpm.audit.ignore`, or add structured \
+                      ignore entries with `reason` and `expires` under `package.json > lpm.audit.ignore`."
+            .into(),
         entries,
     })
 }
@@ -1169,5 +1233,51 @@ mod tests {
         let drift =
             issue_with_code(&issues, "pnpm_peer_rules_drift").expect("divergent ranges must drift");
         assert_eq!(drift.entries, vec!["allowedVersions:react".to_string()]);
+    }
+
+    #[test]
+    fn pnpm_audit_config_drift_flags_expired_and_package_scoped_lpm_ignores() {
+        let dir = tempfile::tempdir().unwrap();
+        create_package_json(
+            dir.path(),
+            r#"{
+                "name": "my-app",
+                "pnpm": {
+                    "auditConfig": {
+                        "ignoreGhsas": [
+                            "GHSA-global-active-1111",
+                            "GHSA-scoped-only-2222",
+                            "GHSA-expired-rule-3333"
+                        ]
+                    }
+                },
+                "lpm": {
+                    "audit": {
+                        "ignore": [
+                            "GHSA-global-active-1111",
+                            {
+                                "id": "GHSA-scoped-only-2222",
+                                "packages": ["minimatch@3.1.2"]
+                            },
+                            {
+                                "id": "GHSA-expired-rule-3333",
+                                "expires": "2020-01-01"
+                            }
+                        ]
+                    }
+                }
+            }"#,
+        );
+        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
+        let issues = pkg.manifest_compat_issues();
+        let drift = issue_with_code(&issues, "pnpm_audit_config_drift")
+            .expect("scoped or expired lpm rules must not silence global pnpm drift");
+        assert_eq!(
+            drift.entries,
+            vec![
+                "GHSA-expired-rule-3333".to_string(),
+                "GHSA-scoped-only-2222".to_string()
+            ]
+        );
     }
 }

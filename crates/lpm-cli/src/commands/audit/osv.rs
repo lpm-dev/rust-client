@@ -5,7 +5,7 @@ use lpm_common::LpmError;
 use lpm_semver::Version;
 
 use super::discovery::DiscoveredPackage;
-use super::policy::{AuditLevel, min_severity_level, severity_level};
+use super::policy::severity_level;
 
 /// Outcome of an OSV scan.
 ///
@@ -19,9 +19,8 @@ pub(super) struct OsvScanOutcome {
 pub(super) async fn run_osv_scan(
     packages: &[DiscoveredPackage],
     json_output: bool,
-    level: Option<AuditLevel>,
 ) -> OsvScanOutcome {
-    run_osv_queries(collect_osv_queries(packages), json_output, level).await
+    run_osv_queries(collect_osv_queries(packages), json_output).await
 }
 
 pub(super) fn collect_osv_queries(packages: &[DiscoveredPackage]) -> Vec<(String, String)> {
@@ -52,7 +51,6 @@ pub(super) fn collect_osv_queries(packages: &[DiscoveredPackage]) -> Vec<(String
 pub(super) async fn run_osv_queries(
     osv_queries: Vec<(String, String)>,
     json_output: bool,
-    level: Option<AuditLevel>,
 ) -> OsvScanOutcome {
     if osv_queries.is_empty() {
         return OsvScanOutcome {
@@ -79,17 +77,8 @@ pub(super) async fn run_osv_queries(
         }
     };
 
-    let filtered = if let Some(lvl) = level {
-        let min_lvl = min_severity_level(lvl);
-        vulns
-            .into_iter()
-            .filter(|v| severity_level(&v.severity) >= min_lvl)
-            .collect()
-    } else {
-        vulns
-    };
     OsvScanOutcome {
-        vulns: filtered,
+        vulns,
         degraded_reason: None,
     }
 }
@@ -124,9 +113,29 @@ struct OsvQueryResult {
     pub(super) vulns: Vec<OsvVuln>,
 }
 
+fn deserialize_lenient_string_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Array(items)) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                serde_json::Value::String(s) => Some(s),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 struct OsvVuln {
     pub(super) id: String,
+    #[serde(default, deserialize_with = "deserialize_lenient_string_vec")]
+    pub(super) aliases: Vec<String>,
     #[serde(default)]
     pub(super) summary: Option<String>,
     #[serde(default)]
@@ -185,6 +194,7 @@ pub(super) struct OsvVulnerability {
     pub(super) package: String,
     pub(super) version: String,
     pub(super) id: String,
+    pub(super) aliases: Vec<String>,
     pub(super) summary: String,
     pub(super) severity: String,
     affected: Vec<OsvAffected>,
@@ -199,10 +209,17 @@ impl OsvVulnerability {
             package: package.to_string(),
             version: version.to_string(),
             id: id.to_string(),
+            aliases: Vec::new(),
             summary: String::new(),
             severity: "high".to_string(),
             affected: Vec::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_aliases(mut self, aliases: Vec<String>) -> Self {
+        self.aliases = aliases;
+        self
     }
 
     /// The advisory affecting every version of its package before `fixed`.
@@ -447,6 +464,7 @@ async fn query_osv_batch_from_url(
                 package: package.clone(),
                 version: version.clone(),
                 id: vuln.id.clone(),
+                aliases: vuln.aliases.clone(),
                 summary: vuln.summary.clone().unwrap_or_default(),
                 severity: extract_severity(vuln),
                 affected: vuln.affected.clone(),
@@ -849,5 +867,25 @@ mod tests {
         .unwrap();
 
         assert!(osv_advisory_needs_hydration(&vulnerability));
+    }
+
+    #[test]
+    fn osv_vuln_leniently_deserializes_null_or_non_string_aliases() {
+        let null_aliases: OsvVuln = serde_json::from_value(serde_json::json!({
+            "id": "GHSA-null-aliases",
+            "aliases": null
+        }))
+        .unwrap();
+        assert!(null_aliases.aliases.is_empty());
+
+        let mixed_aliases: OsvVuln = serde_json::from_value(serde_json::json!({
+            "id": "GHSA-mixed-aliases",
+            "aliases": ["CVE-2026-0001", 42, null, "CVE-2026-0002"]
+        }))
+        .unwrap();
+        assert_eq!(
+            mixed_aliases.aliases,
+            vec!["CVE-2026-0001", "CVE-2026-0002"]
+        );
     }
 }

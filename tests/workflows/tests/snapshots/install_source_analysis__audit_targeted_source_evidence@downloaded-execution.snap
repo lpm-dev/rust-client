@@ -22,6 +22,7 @@ expression: envelope
   "total_issues": 3,
   "total_capabilities": 2,
   "osv_vulnerabilities": 0,
+  "ignored_osv_vulnerabilities": 0,
   "counts": {
     "critical": 0,
     "high": 1,
@@ -117,5 +118,8 @@ expression: envelope
       ]
     }
   ],
-  "vulnerabilities": []
+  "vulnerabilities": [],
+  "ignored_vulnerabilities": [],
+  "expired_ignores": [],
+  "unused_ignores": []
 }

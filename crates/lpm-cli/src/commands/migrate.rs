@@ -281,6 +281,7 @@ async fn migrate_and_install(
     let overrides_plan = super::migrate_overrides::build_plan(&pkg)?;
     let patches_plan = super::migrate_patches::build_plan(&pkg, cwd, &result.lockfile)?;
     let peer_rules_plan = super::migrate_peer_rules::build_plan(&pkg)?;
+    let audit_config_plan = super::migrate_audit_config::build_plan(&pkg);
 
     if overrides_plan.has_blocking_errors() {
         render_overrides_plan_errors(&overrides_plan, json);
@@ -309,6 +310,15 @@ async fn migrate_and_install(
         ));
     }
 
+    if audit_config_plan.has_blocking_errors() {
+        render_audit_config_plan_errors(&audit_config_plan, json);
+        return Err(LpmError::Migrate(
+            "cannot translate `pnpm.auditConfig` to `lpm.audit.ignore` — see errors above. \
+             No files were modified."
+                .to_string(),
+        ));
+    }
+
     // Dry-run: stop here
     if dry_run {
         if json {
@@ -328,6 +338,7 @@ async fn migrate_and_install(
                 "pnpm_peer_rules_to_translate": peer_rules_plan.ignore_missing_to_apply.len()
                     + peer_rules_plan.allow_any_to_apply.len()
                     + peer_rules_plan.allowed_versions_to_apply.len(),
+                "pnpm_audit_ignores_to_translate": audit_config_plan.ids_to_apply.len(),
             });
             println!("{}", serde_json::to_string_pretty(&output)?);
         } else {
@@ -375,6 +386,15 @@ async fn migrate_and_install(
                     if n == 1 { "y" } else { "ies" },
                 );
             }
+            if audit_config_plan.has_entries() {
+                let n = audit_config_plan.ids_to_apply.len();
+                eprintln!(
+                    "  {} {} `pnpm.auditConfig` entr{} would be translated to `lpm.audit.ignore`",
+                    "dry-run".cyan().bold(),
+                    n,
+                    if n == 1 { "y" } else { "ies" },
+                );
+            }
             eprintln!("  {} No files written.", "dry-run".cyan().bold());
         }
         return Ok(None);
@@ -406,7 +426,11 @@ async fn migrate_and_install(
         lockfile_path.as_path(),
         lockb_path.as_path(),
     ]);
-    if overrides_plan.has_entries() || patches_plan.has_entries() || peer_rules_plan.has_entries() {
+    if overrides_plan.has_entries()
+        || patches_plan.has_entries()
+        || peer_rules_plan.has_entries()
+        || audit_config_plan.has_entries()
+    {
         backup_paths.push(&pkg_json_path);
     }
     for translation in &patches_plan.to_apply {
@@ -439,12 +463,14 @@ async fn migrate_and_install(
         if overrides_plan.has_entries()
             || patches_plan.has_entries()
             || peer_rules_plan.has_entries()
+            || audit_config_plan.has_entries()
         {
             if let Err(e) = apply_package_json_translations(
                 &pkg_json_path,
                 &overrides_plan,
                 &patches_plan,
                 &peer_rules_plan,
+                &audit_config_plan,
             ) {
                 render_migration_failure_with_rollback(&e, &mut migration_backup);
                 return Err(e);
@@ -477,6 +503,13 @@ async fn migrate_and_install(
                         + peer_rules_plan.allowed_versions_to_apply.len();
                     install_ui::done_untrusted(&format!(
                         "Translated {n} `pnpm.peerDependencyRules` entr{} -> `lpm.peerDependencyRules`",
+                        if n == 1 { "y" } else { "ies" },
+                    ));
+                }
+                if audit_config_plan.has_entries() {
+                    let n = audit_config_plan.ids_to_apply.len();
+                    install_ui::done_untrusted(&format!(
+                        "Translated {n} `pnpm.auditConfig` entr{} -> `lpm.audit.ignore`",
                         if n == 1 { "y" } else { "ies" },
                     ));
                 }
@@ -1082,6 +1115,31 @@ fn run_rollback(cwd: &Path, force: bool, json: bool) -> Result<(), LpmError> {
     Ok(())
 }
 
+/// Render a structured `pnpm.auditConfig` translation-plan failure to stderr.
+fn render_audit_config_plan_errors(
+    plan: &super::migrate_audit_config::PnpmAuditConfigPlan,
+    json: bool,
+) {
+    if json {
+        let payload = serde_json::json!({
+            "success": false,
+            "error": "pnpm-audit-config-translation",
+            "errors": plan.errors,
+        });
+        eprintln!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+        return;
+    }
+
+    eprintln!();
+    install_ui::failed("Cannot translate `pnpm.auditConfig` to `lpm.audit.ignore`");
+    for err in &plan.errors {
+        install_ui::warn_untrusted(err);
+    }
+}
+
 /// Render a structured `pnpm.overrides` translation-plan failure to
 /// stderr. JSON mode prints a structured object; human mode groups by
 /// category. Either way, the message ends with "No files were modified"
@@ -1171,6 +1229,7 @@ fn apply_package_json_translations(
     overrides_plan: &super::migrate_overrides::PnpmOverridesPlan,
     patches_plan: &super::migrate_patches::PnpmPatchesPlan,
     peer_rules_plan: &super::migrate_peer_rules::PnpmPeerRulesPlan,
+    audit_config_plan: &super::migrate_audit_config::PnpmAuditConfigPlan,
 ) -> Result<(), LpmError> {
     let raw = lpm_common::read_text_file_capped(pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
         .map_err(|e| {
@@ -1188,6 +1247,9 @@ fn apply_package_json_translations(
     if peer_rules_plan.has_entries() {
         apply_peer_rules_into_value(&mut value, peer_rules_plan)?;
     }
+    if audit_config_plan.has_entries() {
+        apply_audit_config_into_value(&mut value, audit_config_plan)?;
+    }
 
     let mut output = serde_json::to_string_pretty(&value)
         .map_err(|e| LpmError::Internal(format!("failed to re-serialize package.json: {e}")))?;
@@ -1196,6 +1258,35 @@ fn apply_package_json_translations(
     }
 
     lpm_common::write_file_atomic(pkg_path, output.as_bytes()).map_err(LpmError::Io)
+}
+
+fn apply_audit_config_into_value(
+    value: &mut serde_json::Value,
+    plan: &super::migrate_audit_config::PnpmAuditConfigPlan,
+) -> Result<(), LpmError> {
+    let lpm_obj = value
+        .as_object_mut()
+        .ok_or_else(|| LpmError::Migrate("package.json root is not an object".into()))?
+        .entry("lpm".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| LpmError::Migrate("package.json `lpm` is not an object".into()))?;
+    let audit_obj = lpm_obj
+        .entry("audit".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| LpmError::Migrate("package.json `lpm.audit` is not an object".into()))?;
+    let ignore_arr = audit_obj
+        .entry("ignore".to_string())
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| {
+            LpmError::Migrate("package.json `lpm.audit.ignore` is not an array".into())
+        })?;
+    for id in &plan.ids_to_apply {
+        ignore_arr.push(serde_json::Value::String(id.clone()));
+    }
+    Ok(())
 }
 
 fn apply_overrides_into_value(

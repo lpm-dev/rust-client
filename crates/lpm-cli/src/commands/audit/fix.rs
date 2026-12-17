@@ -51,8 +51,9 @@ pub async fn run_fix(
     project_dir: &Path,
     json_output: bool,
     dry_run: bool,
+    no_ignores: bool,
 ) -> Result<(), LpmError> {
-    run_fix_inner(client, project_dir, json_output, dry_run).await
+    run_fix_inner(client, project_dir, json_output, dry_run, no_ignores).await
 }
 
 async fn run_fix_inner(
@@ -60,6 +61,7 @@ async fn run_fix_inner(
     project_dir: &Path,
     json_output: bool,
     dry_run: bool,
+    no_ignores: bool,
 ) -> Result<(), LpmError> {
     let started_at = std::time::Instant::now();
     let pkg_json_path = project_dir.join("package.json");
@@ -92,10 +94,23 @@ async fn run_fix_inner(
         }
     };
 
+    let lockfile_owner = discovery
+        .lockfile_path
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(discovery.project_root.as_path());
+    let audit_config = if no_ignores {
+        lpm_workspace::AuditConfig::default()
+    } else {
+        super::ignore::load_project_audit_config(project_dir, Some(lockfile_owner), true)?.config
+    };
+    let now_unix = lpm_common::Timestamp::now().unix_seconds();
+
     if discovery.packages.is_empty() {
         emit_audit_fix_report(
             &[],
             &[],
+            0,
             dry_run,
             json_output,
             started_at.elapsed(),
@@ -104,25 +119,45 @@ async fn run_fix_inner(
         return Ok(());
     }
 
-    let osv_outcome = run_osv_scan(&discovery.packages, true, None).await;
+    let osv_outcome = run_osv_scan(&discovery.packages, true).await;
     if let Some(reason) = osv_outcome.degraded_reason {
         return Err(LpmError::Network(format!(
             "`lpm audit fix` cannot safely choose patched versions because the OSV scan degraded: {reason}"
         )));
     }
+    let all_osv_vulns = osv_outcome.vulns;
+    let ignore_matcher = super::ignore::IgnoreMatcher::new(&audit_config, now_unix, no_ignores);
+    let mut ignored_count = 0usize;
+    let mut active_osv_vulns: Vec<&OsvVulnerability> = Vec::with_capacity(all_osv_vulns.len());
+    let mut active_vulns_by_instance: HashMap<(String, String), Vec<&OsvVulnerability>> =
+        HashMap::new();
+    let mut all_vulns_by_instance: HashMap<(String, String), Vec<&OsvVulnerability>> =
+        HashMap::new();
+    for vuln in &all_osv_vulns {
+        all_vulns_by_instance
+            .entry((vuln.package.clone(), vuln.version.clone()))
+            .or_default()
+            .push(vuln);
+        if ignore_matcher.is_ignored(&vuln.id, &vuln.aliases, &vuln.package, &vuln.version) {
+            ignored_count += 1;
+        } else {
+            active_osv_vulns.push(vuln);
+            active_vulns_by_instance
+                .entry((vuln.package.clone(), vuln.version.clone()))
+                .or_default()
+                .push(vuln);
+        }
+    }
     let lockfile = &snapshot.lockfile;
     let lockfile_content = &snapshot.content;
     let retained_lockfile_path = &snapshot.path;
 
-    let mut vulns_by_instance: HashMap<(String, String), Vec<&OsvVulnerability>> = HashMap::new();
-    for vuln in &osv_outcome.vulns {
-        vulns_by_instance
-            .entry((vuln.package.clone(), vuln.version.clone()))
-            .or_default()
-            .push(vuln);
-    }
-
-    let lpm_advisories = LpmDependencyAdvisories::new(&discovery.packages, &osv_outcome.vulns);
+    let all_lpm_advisories = LpmDependencyAdvisories::new(&discovery.packages, &all_osv_vulns);
+    let active_lpm_advisories_owned = (ignored_count > 0)
+        .then(|| LpmDependencyAdvisories::from_refs(&discovery.packages, &active_osv_vulns));
+    let active_lpm_advisories = active_lpm_advisories_owned
+        .as_ref()
+        .unwrap_or(&all_lpm_advisories);
     let mut dependency_metadata = DependencyCache::new();
     // A workspace member installs with the workspace's lockfile kept; a
     // single project's is removed first, so its install resolves afresh.
@@ -136,8 +171,8 @@ async fn run_fix_inner(
         &doc,
         lockfile,
         &root_index,
-        &vulns_by_instance,
-        &lpm_advisories,
+        &active_vulns_by_instance,
+        active_lpm_advisories,
         client,
     );
     let read_context = if reads.lpm || reads.npm {
@@ -176,8 +211,8 @@ async fn run_fix_inner(
         };
         let installed_version = &locked_package.version;
         let is_lpm_package = target_name.starts_with("@lpm.dev/");
-        let lpm_dependency_advisories = if is_lpm_package {
-            let advisories = lpm_advisories.of(locked_package);
+        let active_lpm_dependency_advisories = if is_lpm_package {
+            let advisories = active_lpm_advisories.of(locked_package);
             if advisories.is_empty() {
                 continue;
             }
@@ -185,11 +220,11 @@ async fn run_fix_inner(
         } else {
             &[]
         };
-        let npm_vulns = if is_lpm_package {
+        let npm_active_vulns = if is_lpm_package {
             None
         } else {
             let Some(vulns) =
-                vulns_by_instance.get(&(target_name.to_string(), installed_version.clone()))
+                active_vulns_by_instance.get(&(target_name.to_string(), installed_version.clone()))
             else {
                 continue;
             };
@@ -260,13 +295,14 @@ async fn run_fix_inner(
                 target_name,
                 installed_version,
                 &metadata,
-                lpm_dependency_advisories,
+                all_lpm_advisories.of(locked_package),
+                &ignore_matcher,
                 &mut dependency_metadata,
                 keeps_lockfile,
             )
             .await
             {
-                Ok(target) => (target, advisory_ids(lpm_dependency_advisories)),
+                Ok(target) => (target, advisory_ids(active_lpm_dependency_advisories)),
                 Err(reason) => {
                     skipped.push(AuditFixSkipped {
                         name: dep.local_name,
@@ -276,11 +312,20 @@ async fn run_fix_inner(
                 }
             }
         } else {
-            let vulns = npm_vulns.expect("set for npm packages");
-            match choose_audit_fix_target(target_name, installed_version, &metadata, vulns) {
+            let active_vulns = npm_active_vulns.expect("set for npm packages");
+            let candidate_vulns = all_vulns_by_instance
+                .get(&(target_name.to_string(), installed_version.clone()))
+                .map_or(active_vulns.as_slice(), Vec::as_slice);
+            match choose_audit_fix_target(
+                target_name,
+                installed_version,
+                &metadata,
+                candidate_vulns,
+                &ignore_matcher,
+            ) {
                 Ok(target) => (
                     target,
-                    vulns
+                    active_vulns
                         .iter()
                         .map(|vulnerability| vulnerability.id.clone())
                         .collect(),
@@ -325,6 +370,7 @@ async fn run_fix_inner(
         emit_audit_fix_report(
             &planned,
             &skipped,
+            ignored_count,
             dry_run,
             json_output,
             started_at.elapsed(),
@@ -400,7 +446,7 @@ async fn run_fix_inner(
                     }
                 };
                 let firewall_bypassed = install.firewall_bypassed;
-                verify_audit_fixes(client, project_dir, &planned).await?;
+                verify_audit_fixes(client, project_dir, &planned, &audit_config, now_unix, no_ignores).await?;
                 crate::commands::install::workspace_lockfile::commit_manifest_transaction(
                     transaction,
                 );
@@ -416,6 +462,7 @@ async fn run_fix_inner(
     emit_audit_fix_report(
         &planned,
         &skipped,
+        ignored_count,
         dry_run,
         json_output,
         started_at.elapsed(),
@@ -696,6 +743,7 @@ fn choose_audit_fix_target(
     installed_version: &str,
     metadata: &PackageMetadata,
     vulns: &[&OsvVulnerability],
+    ignore_matcher: &super::ignore::IgnoreMatcher<'_>,
 ) -> Result<String, String> {
     let installed = Version::parse(installed_version)
         .map_err(|error| format!("installed version '{installed_version}' is invalid: {error}"))?;
@@ -716,6 +764,28 @@ fn choose_audit_fix_target(
             .map_err(|error| error.to_string())?;
         let mut safe = true;
         for vulnerability in vulns {
+            let ignored_at_installed = ignore_matcher.is_ignored(
+                &vulnerability.id,
+                &vulnerability.aliases,
+                package,
+                installed_version,
+            );
+            // An advisory already ignored at the installed version stays
+            // ignored if the rule still matches the candidate (checked before
+            // `affects_version` so unevaluable OSV ranges on ignored advisories
+            // never block fixing an active one). An advisory that was active at
+            // the installed version must be fixed by the candidate itself so a
+            // candidate-only exception cannot mark an unpatched version fixed.
+            if ignored_at_installed
+                && ignore_matcher.is_ignored(
+                    &vulnerability.id,
+                    &vulnerability.aliases,
+                    package,
+                    &candidate_text,
+                )
+            {
+                continue;
+            }
             match vulnerability.affects_version(&candidate_text) {
                 Ok(false) => {}
                 Ok(true) => {
@@ -815,6 +885,7 @@ async fn choose_lpm_audit_fix_target(
     installed_version: &str,
     metadata: &PackageMetadata,
     advisories: &[DependencyAdvisory<'_>],
+    ignore_matcher: &super::ignore::IgnoreMatcher<'_>,
     cache: &mut DependencyCache,
     keeps_lockfile: bool,
 ) -> Result<String, String> {
@@ -871,6 +942,7 @@ async fn choose_lpm_audit_fix_target(
                 &locked_versions(lockfile, dependency),
                 &kept,
                 dependency_advisories,
+                ignore_matcher,
             )? {
                 continue 'candidates;
             }
@@ -974,6 +1046,7 @@ fn installs_no_affected_version(
     in_tree: &BTreeSet<&str>,
     kept: &[&str],
     advisories: &[&DependencyAdvisory<'_>],
+    ignore_matcher: &super::ignore::IgnoreMatcher<'_>,
 ) -> Result<bool, String> {
     for declared in ranges {
         let bound: Vec<String> = match declared.slot {
@@ -1001,6 +1074,22 @@ fn installs_no_affected_version(
         };
         for version in &installs {
             for advisory in advisories {
+                let ignored_at_installed = ignore_matcher.is_ignored(
+                    &advisory.vulnerability.id,
+                    &advisory.vulnerability.aliases,
+                    advisory.dependency,
+                    advisory.version,
+                );
+                if ignored_at_installed
+                    && ignore_matcher.is_ignored(
+                        &advisory.vulnerability.id,
+                        &advisory.vulnerability.aliases,
+                        advisory.dependency,
+                        version,
+                    )
+                {
+                    continue;
+                }
                 if advisory.vulnerability.affects_version(version)? {
                     return Ok(false);
                 }
@@ -1170,6 +1259,9 @@ async fn verify_audit_fixes(
     client: &RegistryClient,
     project_dir: &Path,
     fixes: &[AuditFixPlan],
+    audit_config: &lpm_workspace::AuditConfig,
+    now_unix: i64,
+    no_ignores: bool,
 ) -> Result<(), LpmError> {
     let lockfile = crate::commands::install::workspace_lockfile::read_project(project_dir)
         .map_err(|error| LpmError::Audit(format!("failed to verify updated lpm.lock: {error}")))?;
@@ -1200,14 +1292,19 @@ async fn verify_audit_fixes(
     }
 
     let discovery = discovery::discover_packages(project_dir)?;
-    let osv_outcome = run_osv_scan(&discovery.packages, true, None).await;
+    let osv_outcome = run_osv_scan(&discovery.packages, true).await;
     if let Some(reason) = osv_outcome.degraded_reason {
         return Err(LpmError::Network(format!(
             "audit fix verification could not query OSV: {reason}"
         )));
     }
-    let remaining_osv: HashSet<(&str, &str)> = osv_outcome
-        .vulns
+    let (active_osv, _) = super::ignore::filter_active_osv_vulns(
+        osv_outcome.vulns,
+        audit_config,
+        now_unix,
+        no_ignores,
+    );
+    let remaining_osv: HashSet<(&str, &str)> = active_osv
         .iter()
         .map(|vulnerability| {
             (
@@ -1216,7 +1313,7 @@ async fn verify_audit_fixes(
             )
         })
         .collect();
-    let lpm_advisories = LpmDependencyAdvisories::new(&discovery.packages, &osv_outcome.vulns);
+    let lpm_advisories = LpmDependencyAdvisories::new(&discovery.packages, &active_osv);
 
     for (fix, installed) in installed_fixes {
         if fix.target_name.starts_with("@lpm.dev/") {
@@ -1260,6 +1357,7 @@ async fn verify_audit_fixes(
 fn emit_audit_fix_report(
     fixes: &[AuditFixPlan],
     skipped: &[AuditFixSkipped],
+    ignored_vulnerabilities: usize,
     dry_run: bool,
     json_output: bool,
     elapsed: std::time::Duration,
@@ -1290,6 +1388,7 @@ fn emit_audit_fix_report(
             "dry_run": dry_run,
             "fixed": if dry_run { 0 } else { fixes.len() },
             "planned": fixes.len(),
+            "ignored_osv_vulnerabilities": ignored_vulnerabilities,
             "packages": packages,
             "skipped": skipped_json,
             "elapsed_ms": elapsed.as_millis(),
@@ -1304,7 +1403,18 @@ fn emit_audit_fix_report(
 
     if fixes.is_empty() {
         if skipped.is_empty() {
-            install_ui::done("No OSV vulnerabilities found in direct dependencies");
+            if ignored_vulnerabilities > 0 {
+                install_ui::done_untrusted(&format!(
+                    "No unignored OSV vulnerabilities found in direct dependencies ({ignored_vulnerabilities} OSV finding{} across project ignored via `lpm.audit.ignore`)",
+                    if ignored_vulnerabilities == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ));
+            } else {
+                install_ui::done("No OSV vulnerabilities found in direct dependencies");
+            }
         } else {
             install_ui::warn("No direct dependency fixes could be applied");
             for skip in skipped {
@@ -1523,6 +1633,8 @@ mod tests {
             version: "1.0.0",
             vulnerability: &advisory_on,
         };
+        let empty_cfg = lpm_workspace::AuditConfig::default();
+        let no_ignores = super::super::ignore::IgnoreMatcher::new(&empty_cfg, 0, false);
         let check = |ranges: &[DeclaredRange], in_tree: &[&'static str]| {
             installs_no_affected_version(
                 ranges,
@@ -1530,6 +1642,7 @@ mod tests {
                 &in_tree.iter().copied().collect(),
                 &[],
                 &[&advisory],
+                &no_ignores,
             )
             .unwrap()
         };
@@ -1703,5 +1816,61 @@ mod tests {
             "the parser's error must pass through without a second label"
         );
         assert!(lpm.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn choose_audit_fix_target_requires_active_advisories_to_be_fixed_and_skips_unevaluable_ignored_advisories()
+     {
+        let metadata: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "vuln-pkg",
+            "dist-tags": { "latest": "1.0.2" },
+            "versions": {
+                "1.0.0": { "name": "vuln-pkg", "version": "1.0.0" },
+                "1.0.1": { "name": "vuln-pkg", "version": "1.0.1" },
+                "1.0.2": { "name": "vuln-pkg", "version": "1.0.2" }
+            }
+        }))
+        .unwrap();
+
+        // Candidate-only exception on 1.0.1 must NOT turn unpatched 1.0.1 into
+        // a valid fix for an advisory that was active at 1.0.0 and fixed in 1.0.2.
+        let candidate_only_cfg = lpm_workspace::parse_audit_config(Some(&serde_json::json!({
+            "ignore": [{ "id": "GHSA-active-1111", "packages": ["vuln-pkg@1.0.1"] }]
+        })))
+        .unwrap();
+        let candidate_matcher =
+            super::super::ignore::IgnoreMatcher::new(&candidate_only_cfg, 0, false);
+        let active_adv =
+            OsvVulnerability::for_test("vuln-pkg", "1.0.0", "GHSA-active-1111").fixed_in("1.0.2");
+        let picked = choose_audit_fix_target(
+            "vuln-pkg",
+            "1.0.0",
+            &metadata,
+            &[&active_adv],
+            &candidate_matcher,
+        )
+        .expect("must skip unpatched 1.0.1 and pick 1.0.2");
+        assert_eq!(picked, "1.0.2");
+
+        // A globally-ignored advisory with unevaluable OSV affected ranges must
+        // not block fixing another active advisory on the same package.
+        let global_ignore_cfg = lpm_workspace::parse_audit_config(Some(&serde_json::json!({
+            "ignore": ["GHSA-ignored-unevaluable"]
+        })))
+        .unwrap();
+        let global_matcher = super::super::ignore::IgnoreMatcher::new(&global_ignore_cfg, 0, false);
+        let unevaluable_ignored =
+            OsvVulnerability::for_test("vuln-pkg", "1.0.0", "GHSA-ignored-unevaluable");
+        let fixable_active =
+            OsvVulnerability::for_test("vuln-pkg", "1.0.0", "GHSA-fixable-2222").fixed_in("1.0.1");
+        let picked = choose_audit_fix_target(
+            "vuln-pkg",
+            "1.0.0",
+            &metadata,
+            &[&unevaluable_ignored, &fixable_active],
+            &global_matcher,
+        )
+        .expect("globally ignored unevaluable advisory must not block active fix");
+        assert_eq!(picked, "1.0.1");
     }
 }

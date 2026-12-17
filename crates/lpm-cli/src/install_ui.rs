@@ -1166,6 +1166,7 @@ pub fn packages_word(count: usize) -> &'static str {
 pub fn format_audit_advisory(
     packages_audited: usize,
     vulnerabilities: usize,
+    ignored_vulnerabilities: usize,
     suspicious: usize,
     critical: usize,
     elapsed_ms: u128,
@@ -1182,6 +1183,11 @@ pub fn format_audit_advisory(
     } else {
         field(&format!("{vulnerabilities} {vuln_word}"))
     };
+    let ignored_segment = if ignored_vulnerabilities > 0 {
+        dim(&format!(" ({ignored_vulnerabilities} ignored)"))
+    } else {
+        field("")
+    };
     let critical_segment = if critical > 0 {
         red(&format!("{critical} critical"))
     } else {
@@ -1193,10 +1199,11 @@ pub fn format_audit_advisory(
         field("")
     };
     terminal_line!(
-        "Audited {} {}, {}, {} suspicious, {} in {}ms{}",
+        "Audited {} {}, {}{}, {} suspicious, {} in {}ms{}",
         packages_audited,
         pkg_word,
         vuln_segment,
+        ignored_segment,
         suspicious,
         critical_segment,
         elapsed_ms,

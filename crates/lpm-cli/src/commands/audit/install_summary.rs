@@ -21,6 +21,7 @@ pub fn summarize_registry_install(
         packages_audited: 1,
         // Vulnerabilities come from OSV, which a registry-only summary doesn't ask.
         vulnerabilities: 0,
+        ignored_vulnerabilities: 0,
         suspicious: 0,
         severity_counts,
         critical_findings,
@@ -32,6 +33,7 @@ pub fn print_install_summary(counts: &AuditCounts, show_audit_follow_up: bool) {
     crate::install_ui::warn_line(crate::install_ui::format_audit_advisory(
         counts.packages_audited,
         counts.vulnerabilities,
+        counts.ignored_vulnerabilities,
         counts.suspicious,
         counts.severity_counts.critical,
         counts.elapsed_ms,
@@ -95,13 +97,43 @@ pub async fn run_install_summary(
         ));
     }
 
-    let vulnerabilities = scan.osv_vulnerabilities.len();
-    let (severity_counts, critical_findings) =
-        summarize_findings(&scan.results, &scan.osv_vulnerabilities);
+    let (active_vulns, ignored_vulnerabilities) = if scan.osv_vulnerabilities.is_empty() {
+        (scan.osv_vulnerabilities, 0)
+    } else {
+        let lockfile_owner = scan
+            .discovery
+            .lockfile_path
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(scan.discovery.project_root.as_path());
+        let allow_member_config = scan.discovery.manager == super::discovery::ManagerKind::Lpm;
+        let audit_config = match super::ignore::load_project_audit_config(
+            project_dir,
+            Some(lockfile_owner),
+            allow_member_config,
+        ) {
+            Ok(loaded) => loaded.config,
+            Err(err) => {
+                tracing::warn!(
+                    "Ignoring invalid `lpm.audit` config during install summary ({err}); run `lpm doctor` for details"
+                );
+                lpm_workspace::AuditConfig::default()
+            }
+        };
+        super::ignore::filter_active_osv_vulns(
+            scan.osv_vulnerabilities,
+            &audit_config,
+            lpm_common::Timestamp::now().unix_seconds(),
+            false,
+        )
+    };
+    let vulnerabilities = active_vulns.len();
+    let (severity_counts, critical_findings) = summarize_findings(&scan.results, &active_vulns);
 
     Ok(Some(AuditCounts {
         packages_audited: scan.discovery.packages.len(),
         vulnerabilities,
+        ignored_vulnerabilities,
         suspicious: scan.behavioral.packages_with_actionable_findings,
         severity_counts,
         critical_findings,

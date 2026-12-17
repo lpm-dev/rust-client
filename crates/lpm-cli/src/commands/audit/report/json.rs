@@ -1,4 +1,5 @@
 use crate::commands::audit::discovery::DiscoveryResult;
+use crate::commands::audit::ignore::AuditIgnoreEvaluation;
 use crate::commands::audit::osv::OsvVulnerability;
 use crate::commands::audit::types::{AuditResult, summarize_findings};
 
@@ -10,10 +11,11 @@ pub(in crate::commands::audit) fn print_json_report(
     discovery: &DiscoveryResult,
     checked_lpm: usize,
     behavioral: &super::super::behavior::BehavioralSummary,
+    ignore_eval: &AuditIgnoreEvaluation,
 ) {
     let (counts, _) = summarize_findings(results, osv_vulns);
 
-    let json = serde_json::json!({
+    let mut json = serde_json::json!({
         "success": osv_degraded_reason.is_none() && behavioral.coverage.complete,
         "behavioral_coverage": behavioral.coverage,
         "manager": discovery.manager.to_string(),
@@ -32,6 +34,7 @@ pub(in crate::commands::audit) fn print_json_report(
         "total_issues": results.iter().flat_map(|r| &r.issues).filter(|i| !i.is_capability()).count(),
         "total_capabilities": results.iter().flat_map(|r| &r.issues).filter(|i| i.is_capability()).count(),
         "osv_vulnerabilities": osv_vulns.len(),
+        "ignored_osv_vulnerabilities": ignore_eval.ignored.len(),
         "counts": {
             "critical": counts.critical,
             "high": counts.high,
@@ -78,14 +81,30 @@ pub(in crate::commands::audit) fn print_json_report(
             })
         }).collect::<Vec<_>>(),
         "vulnerabilities": osv_vulns.iter().map(|v| {
-            serde_json::json!({
+            let mut entry = serde_json::json!({
                 "package": v.package,
                 "version": v.version,
                 "id": v.id,
                 "summary": v.summary,
                 "severity": v.severity,
-            })
+            });
+            if !v.aliases.is_empty() {
+                entry["aliases"] = serde_json::json!(v.aliases);
+            }
+            entry
         }).collect::<Vec<_>>(),
+        "ignored_vulnerabilities": ignore_eval.ignored,
+        "expired_ignores": ignore_eval.expired_ignores,
+        "unused_ignores": ignore_eval.unused_ignores,
     });
+    if ignore_eval.ignores_disabled {
+        json["ignores_disabled"] = serde_json::json!(true);
+    }
+    if !ignore_eval.unused_ignores_checked && !ignore_eval.ignores_disabled {
+        json["unused_ignores_checked"] = serde_json::json!(false);
+    }
+    if !ignore_eval.policy_failures.is_empty() {
+        json["ignore_policy_failures"] = serde_json::json!(ignore_eval.policy_failures);
+    }
     println!("{}", serde_json::to_string_pretty(&json).unwrap());
 }

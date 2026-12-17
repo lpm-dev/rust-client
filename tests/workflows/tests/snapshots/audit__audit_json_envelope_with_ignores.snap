@@ -1,0 +1,94 @@
+---
+source: tests/workflows/tests/audit.rs
+expression: envelope
+---
+{
+  "success": true,
+  "behavioral_coverage": {
+    "complete": true,
+    "scanned_packages": 1,
+    "partial_packages": 0,
+    "unavailable_packages": 0,
+    "not_installed_packages": 0,
+    "packages": []
+  },
+  "manager": "lpm",
+  "degraded": false,
+  "osv_degraded": false,
+  "osv_degraded_reason": null,
+  "scanned": 1,
+  "checked_lpm": 0,
+  "packages_with_issues": 1,
+  "total_issues": 1,
+  "total_capabilities": 0,
+  "osv_vulnerabilities": 1,
+  "ignored_osv_vulnerabilities": 1,
+  "counts": {
+    "critical": 0,
+    "high": 1,
+    "moderate": 0,
+    "low": 0,
+    "info": 1
+  },
+  "packages": [
+    {
+      "name": "snap-pkg",
+      "version": "1.0.0",
+      "instance_id": "[INSTANCE_ID]",
+      "path": "[PACKAGE_PATH]",
+      "quality_score": null,
+      "capabilities": [],
+      "issues": [
+        {
+          "severity": "info",
+          "category": "supply-chain",
+          "message": "trivial package",
+          "source": "local",
+          "rule_id": "trivial",
+          "evidence": []
+        }
+      ]
+    }
+  ],
+  "vulnerabilities": [
+    {
+      "package": "snap-pkg",
+      "version": "1.0.0",
+      "id": "GHSA-expired-1111",
+      "summary": "Expired ignore remains active",
+      "severity": "HIGH"
+    }
+  ],
+  "ignored_vulnerabilities": [
+    {
+      "package": "snap-pkg",
+      "version": "1.0.0",
+      "id": "GHSA-alias-match",
+      "aliases": [
+        "CVE-2026-4242"
+      ],
+      "summary": "Moderate issue with CVE alias",
+      "severity": "MEDIUM",
+      "rule_id": "CVE-2026-4242",
+      "reason": "Mitigated by input cap",
+      "expires": "2099-01-01"
+    }
+  ],
+  "expired_ignores": [
+    {
+      "id": "GHSA-expired-1111",
+      "reason": "Past deadline",
+      "expires": "2020-01-01"
+    }
+  ],
+  "unused_ignores": [
+    {
+      "id": "GHSA-unused-9999",
+      "reason": "Fixed upstream",
+      "expires": "2099-01-01"
+    }
+  ],
+  "ignore_policy_failures": [
+    "expired_ignores"
+  ]
+}
