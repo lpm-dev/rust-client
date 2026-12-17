@@ -4537,12 +4537,13 @@ pub(super) fn pick_speculative_version_with_policy(
             meta.info.modified.as_deref(),
             meta.info.modified_unix,
         );
+    let package_release_age_applies =
+        check_release_age && policy.release_age_applies_to_package(&canonical);
     let version_allowed_parsed = |parsed: &lpm_resolver::NpmVersion| -> bool {
         if !check_release_age {
             return true;
         }
-        let published_unix = meta.info.published_at_unix_for_version(parsed);
-        let published_raw = meta.info.published_at_for_version(parsed);
+        let (published_unix, published_raw) = meta.info.published_at_unix_and_raw_for(parsed);
         if published_unix.is_none() {
             if meta.info.undated_versions_postdate_release_times() {
                 return false;
@@ -4551,8 +4552,8 @@ pub(super) fn pick_speculative_version_with_policy(
                 return true;
             }
         }
-        let release_age_applies = policy.release_age_applies_to_package(&canonical)
-            && !policy.release_age_version_excluded(&canonical, parsed);
+        let release_age_applies =
+            package_release_age_applies && !policy.release_age_version_excluded(&canonical, parsed);
         matches!(
             policy.release_time_status_with_cached_and_raw(
                 published_unix,

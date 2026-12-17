@@ -18,13 +18,13 @@ pub(super) enum VersionPick {
     /// A satisfying version exists but is blocked by `--before`.
     BlockedByBeforeCutoff {
         version: NpmVersion,
-        before_cutoff_nanos: i128,
         published_unix: Option<i64>,
-        missing_time: bool,
     },
     /// The selected candidate would reduce publisher/provenance trust.
     BlockedByTrustPolicy { version: NpmVersion, reason: String },
 }
+
+const _: () = assert!(std::mem::size_of::<VersionPick>() <= 64);
 
 /// Detect a leaked `workspace:` specifier before [`NpmRange::parse`] gets
 /// to it. The implementation lives in [`crate::ranges::is_workspace_specifier`]
@@ -102,9 +102,7 @@ fn find_best_version_with_policy_impl(
                     if first_policy_block.is_none() {
                         first_policy_block = Some(VersionPick::BlockedByBeforeCutoff {
                             version: v.clone(),
-                            before_cutoff_nanos: policy.before_cutoff_nanos().unwrap_or_default(),
                             published_unix: None,
-                            missing_time: true,
                         });
                     }
                     continue;
@@ -113,9 +111,7 @@ fn find_best_version_with_policy_impl(
                     if first_policy_block.is_none() {
                         first_policy_block = Some(VersionPick::BlockedByBeforeCutoff {
                             version: v.clone(),
-                            before_cutoff_nanos: policy.before_cutoff_nanos().unwrap_or_default(),
                             published_unix: Some(published_unix),
-                            missing_time: false,
                         });
                     }
                     continue;

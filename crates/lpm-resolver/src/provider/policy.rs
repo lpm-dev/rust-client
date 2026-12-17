@@ -13,7 +13,7 @@ pub(crate) enum OverrideTargetRejection {
     MissingReleaseTime,
     BeforeCutoff {
         before_cutoff_nanos: i128,
-        published_unix: Option<i64>,
+        published_at: Option<String>,
     },
     BeforeMissingTime {
         before_cutoff_nanos: i128,
@@ -41,14 +41,13 @@ impl std::fmt::Display for OverrideTargetRejection {
             ),
             Self::BeforeCutoff {
                 before_cutoff_nanos,
-                published_unix,
+                published_at,
             } => {
                 let cutoff = crate::policy::format_before_cutoff_nanos_rfc3339(*before_cutoff_nanos);
-                match published_unix {
+                match published_at {
                     Some(ts) => write!(
                         formatter,
-                        "blocked by --before {cutoff} (published at {})",
-                        crate::policy::format_before_cutoff_rfc3339(*ts)
+                        "blocked by --before {cutoff} (published at {ts})"
                     ),
                     None => write!(formatter, "blocked by --before {cutoff}"),
                 }
@@ -103,14 +102,7 @@ pub(crate) fn release_age_status_for_version_unprofiled(
     if policy.before_cutoff_nanos().is_none() && !release_age_applies {
         return ReleaseTimeStatus::Allowed;
     }
-    let (published_unix, published_raw) = if info.release_records_empty() {
-        (None, None)
-    } else {
-        (
-            info.published_at_unix_for(version),
-            info.published_at_for_version(version),
-        )
-    };
+    let (published_unix, published_raw) = info.published_at_unix_and_raw_for(version);
     if published_unix.is_none()
         && policy.before_cutoff_nanos().is_none()
         && policy.metadata_modified_before_or_at_cutoff_for_package(
@@ -240,9 +232,17 @@ pub(crate) fn select_override_target(
                 return Some(OverrideTargetRejection::MissingReleaseTime);
             }
             ReleaseTimeStatus::AfterBefore { published_unix } => {
+                let published_at = info
+                    .published_at_unix_and_raw_for(version)
+                    .1
+                    .and_then(crate::policy::parse_npm_time_nanos)
+                    .map_or_else(
+                        || crate::policy::format_before_cutoff_rfc3339(published_unix),
+                        crate::policy::format_before_cutoff_nanos_rfc3339,
+                    );
                 return Some(OverrideTargetRejection::BeforeCutoff {
                     before_cutoff_nanos: policy.before_cutoff_nanos().unwrap_or_default(),
-                    published_unix: Some(published_unix),
+                    published_at: Some(published_at),
                 });
             }
             ReleaseTimeStatus::BeforeMissingTime => {

@@ -3755,6 +3755,49 @@ mod tests {
     }
 
     #[test]
+    fn fast_lane_mode_from_args_handles_before_flag() {
+        use crate::commands::install::FrozenLockfileMode;
+
+        assert_eq!(
+            fast_lane_mode_from_args(&["install", "--before=2026-01-01"]),
+            Some(FastLaneMode {
+                json: false,
+                timing: false,
+                frozen_lockfile: FrozenLockfileMode::Auto,
+                no_skills: false,
+                min_release_age: None,
+                min_release_age_exclude: Vec::new(),
+                before: Some("2026-01-01".to_string()),
+                linker: None,
+                no_engine_strict: false,
+            })
+        );
+        assert_eq!(
+            fast_lane_mode_from_args(&["ci", "--before", "2026-01-01T12:00:00Z"]),
+            Some(FastLaneMode {
+                json: false,
+                timing: false,
+                frozen_lockfile: FrozenLockfileMode::Always,
+                no_skills: false,
+                min_release_age: None,
+                min_release_age_exclude: Vec::new(),
+                before: Some("2026-01-01T12:00:00Z".to_string()),
+                linker: None,
+                no_engine_strict: false,
+            })
+        );
+        for rejected in [
+            &["--before=2026-01-01", "install"][..],
+            &["install", "--before"][..],
+            &["install", "--before", "--json"][..],
+            &["install", "--before=2026-01-01", "--before=2026-02-01"][..],
+            &["install", "--before", "2026-01-01", "--before=2026-02-01"][..],
+        ] {
+            assert_eq!(fast_lane_mode_from_args(rejected), None, "{rejected:?}");
+        }
+    }
+
+    #[test]
     fn fast_lane_mode_from_args_carries_the_frozen_lockfile_and_skills_flags() {
         use crate::commands::install::FrozenLockfileMode;
 

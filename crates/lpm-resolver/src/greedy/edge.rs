@@ -337,19 +337,27 @@ pub(super) fn process_edge_with_preferred(
         ),
         VersionPick::BlockedByBeforeCutoff {
             version,
-            before_cutoff_nanos,
             published_unix,
-            missing_time,
-        } => handle_policy_blocked(
-            edge,
-            PolicyBlock::BeforeCutoff {
-                version,
-                before_cutoff_nanos,
-                published_unix,
-                missing_time,
-            },
-            state,
-        ),
+        } => {
+            let published_at = published_unix.map(|secs| {
+                info.published_at_unix_and_raw_for(&version)
+                    .1
+                    .and_then(crate::policy::parse_npm_time_nanos)
+                    .map_or_else(
+                        || crate::policy::format_before_cutoff_rfc3339(secs),
+                        crate::policy::format_before_cutoff_nanos_rfc3339,
+                    )
+            });
+            handle_policy_blocked(
+                edge,
+                PolicyBlock::BeforeCutoff {
+                    version,
+                    before_cutoff_nanos: state.policy.before_cutoff_nanos().unwrap_or_default(),
+                    published_at,
+                },
+                state,
+            )
+        }
         VersionPick::BlockedByTrustPolicy { version, reason } => {
             handle_policy_blocked(edge, PolicyBlock::TrustPolicy { version, reason }, state)
         }
@@ -476,17 +484,26 @@ fn process_edge_inner(
                 }
                 VersionPick::BlockedByBeforeCutoff {
                     version,
-                    before_cutoff_nanos,
                     published_unix,
-                    missing_time,
                 } => {
+                    let published_at = published_unix.map(|secs| {
+                        info.published_at_unix_and_raw_for(&version)
+                            .1
+                            .and_then(crate::policy::parse_npm_time_nanos)
+                            .map_or_else(
+                                || crate::policy::format_before_cutoff_rfc3339(secs),
+                                crate::policy::format_before_cutoff_nanos_rfc3339,
+                            )
+                    });
                     return handle_policy_blocked(
                         edge,
                         PolicyBlock::BeforeCutoff {
                             version,
-                            before_cutoff_nanos,
-                            published_unix,
-                            missing_time,
+                            before_cutoff_nanos: state
+                                .policy
+                                .before_cutoff_nanos()
+                                .unwrap_or_default(),
+                            published_at,
                         },
                         state,
                     );
@@ -535,20 +552,26 @@ fn process_edge_inner(
                     PolicyBlock::BeforeCutoff {
                         version: target_version,
                         before_cutoff_nanos: state.policy.before_cutoff_nanos().unwrap_or_default(),
-                        published_unix: None,
-                        missing_time: true,
+                        published_at: None,
                     },
                     state,
                 );
             }
             ReleaseTimeStatus::AfterBefore { published_unix } => {
+                let published_at = info
+                    .published_at_unix_and_raw_for(&target_version)
+                    .1
+                    .and_then(crate::policy::parse_npm_time_nanos)
+                    .map_or_else(
+                        || crate::policy::format_before_cutoff_rfc3339(published_unix),
+                        crate::policy::format_before_cutoff_nanos_rfc3339,
+                    );
                 return handle_policy_blocked(
                     edge,
                     PolicyBlock::BeforeCutoff {
                         version: target_version,
                         before_cutoff_nanos: state.policy.before_cutoff_nanos().unwrap_or_default(),
-                        published_unix: Some(published_unix),
-                        missing_time: false,
+                        published_at: Some(published_at),
                     },
                     state,
                 );

@@ -7,6 +7,7 @@ pub(super) struct SwiftInstallOptions<'a> {
     pub(super) json_output: bool,
     pub(super) audit_after_install: bool,
     pub(super) client: &'a RegistryClient,
+    pub(super) before_cutoff_nanos: Option<i128>,
 }
 
 /// A finished Swift install: its JSON report, which the command prints only
@@ -630,6 +631,13 @@ async fn finish_swift_batch(
         .filter(|node| lpm_common::package_name::is_lpm_package(&node.name))
         .map(|node| lpm_registry::ManagedInstallRoot::new(&node.name, &node.version))
         .collect::<Vec<_>>();
+    if let Some(before_cutoff_nanos) =
+        crate::before_config::resolve_effective_before_cutoff_nanos(options.before_cutoff_nanos)?
+        && !coordinates.is_empty()
+    {
+        validate_swift_resolved_before_cutoff(options.client, &coordinates, before_cutoff_nanos)
+            .await?;
+    }
     let resolved_warnings = options.client.check_install_access(&coordinates).await?;
     if options.json_output {
         report_warnings.extend(resolved_warnings);
@@ -739,6 +747,81 @@ async fn finish_swift_batch(
         report["xcode_target"] = serde_json::json!(link.target_name);
     }
     Ok(SwiftInstalled { report, completion })
+}
+
+async fn validate_swift_resolved_before_cutoff(
+    client: &RegistryClient,
+    coordinates: &[lpm_registry::ManagedInstallRoot],
+    before_cutoff_nanos: i128,
+) -> Result<(), LpmError> {
+    let mut versions_by_package: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeSet<&str>,
+    > = std::collections::BTreeMap::new();
+    for coord in coordinates {
+        versions_by_package
+            .entry(coord.name.as_str())
+            .or_default()
+            .insert(coord.version.as_str());
+    }
+    let cutoff = lpm_resolver::format_before_cutoff_nanos_rfc3339(before_cutoff_nanos);
+    for (name, versions) in versions_by_package {
+        let package_name = lpm_common::PackageName::parse(name)?;
+        let mut metadata = client.get_package_metadata(&package_name).await?;
+        if versions
+            .iter()
+            .any(|version| !metadata.time.contains_key(*version))
+        {
+            metadata = client
+                .refetch_package_metadata_after_missing_version(&package_name)
+                .await?;
+        }
+        for version in versions {
+            let published_nanos = metadata
+                .time
+                .get(version)
+                .and_then(|raw| lpm_resolver::parse_npm_time_nanos(raw));
+            match published_nanos {
+                Some(published) if published <= before_cutoff_nanos => {}
+                Some(published) => {
+                    return Err(LpmError::Resolution(Box::new(
+                        lpm_common::ResolutionErrorContext {
+                            package: name.to_string(),
+                            requested: version.to_string(),
+                            dependency: name.to_string(),
+                            required_by: None,
+                            kind: lpm_common::ResolutionFailureKind::PolicyBlocked,
+                            reason: format!(
+                                "{name}@{version} published at {} after --before {cutoff}",
+                                lpm_resolver::format_before_cutoff_nanos_rfc3339(published),
+                            ),
+                            available_versions: None,
+                            newest_version: None,
+                            derivation: None,
+                        },
+                    )));
+                }
+                None => {
+                    return Err(LpmError::Resolution(Box::new(
+                        lpm_common::ResolutionErrorContext {
+                            package: name.to_string(),
+                            requested: version.to_string(),
+                            dependency: name.to_string(),
+                            required_by: None,
+                            kind: lpm_common::ResolutionFailureKind::PolicyBlocked,
+                            reason: format!(
+                                "{name}@{version} missing publish time for --before {cutoff}"
+                            ),
+                            available_versions: None,
+                            newest_version: None,
+                            derivation: None,
+                        },
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // the legacy `parse_package_spec` was deleted. Its replacement
@@ -1121,6 +1204,7 @@ exit 0
             json_output: true,
             audit_after_install: false,
             client: &client,
+            before_cutoff_nanos: None,
         };
 
         let installed = finish_swift_batch(
@@ -1316,6 +1400,77 @@ exit 0
                 .join(crate::swift_manifest::LPM_DEPS_REL_PATH)
                 .exists(),
             "cancelled Xcode preflight must finish before rollback and never scaffold Packages/LPMDependencies"
+        );
+    }
+
+    #[tokio::test]
+    async fn swift_resolved_before_cutoff_rejects_post_cutoff_and_undated_nodes() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_cache_dir(Some(cache_dir.path().to_path_buf()));
+
+        Mock::given(method("GET"))
+            .and(path("/api/registry/@lpm.dev/acme.swift-logger"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "@lpm.dev/acme.swift-logger",
+                "dist-tags": { "latest": "2.0.0" },
+                "versions": {
+                    "1.0.0": { "name": "@lpm.dev/acme.swift-logger", "version": "1.0.0", "ecosystem": "swift" },
+                    "2.0.0": { "name": "@lpm.dev/acme.swift-logger", "version": "2.0.0", "ecosystem": "swift" },
+                    "3.0.0": { "name": "@lpm.dev/acme.swift-logger", "version": "3.0.0", "ecosystem": "swift" }
+                },
+                "time": {
+                    "1.0.0": "2025-06-01T00:00:00.000Z",
+                    "2.0.0": "2026-06-01T00:00:00.000Z"
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let cutoff = lpm_resolver::parse_before_cutoff_nanos("2026-01-01").unwrap();
+        let allowed = [lpm_registry::ManagedInstallRoot::new(
+            "@lpm.dev/acme.swift-logger",
+            "1.0.0",
+        )];
+        validate_swift_resolved_before_cutoff(&client, &allowed, cutoff)
+            .await
+            .expect("pre-cutoff Swift package node should pass");
+
+        let post_cutoff = [lpm_registry::ManagedInstallRoot::new(
+            "@lpm.dev/acme.swift-logger",
+            "2.0.0",
+        )];
+        let err = validate_swift_resolved_before_cutoff(&client, &post_cutoff, cutoff)
+            .await
+            .expect_err("post-cutoff Swift package node must be rejected");
+        assert!(
+            matches!(
+                &err,
+                LpmError::Resolution(ctx)
+                    if ctx.kind == lpm_common::ResolutionFailureKind::PolicyBlocked
+            ),
+            "expected PolicyBlocked, got {err:?}"
+        );
+
+        let undated = [lpm_registry::ManagedInstallRoot::new(
+            "@lpm.dev/acme.swift-logger",
+            "3.0.0",
+        )];
+        let err = validate_swift_resolved_before_cutoff(&client, &undated, cutoff)
+            .await
+            .expect_err("undated Swift package node must fail closed");
+        assert!(
+            matches!(
+                &err,
+                LpmError::Resolution(ctx)
+                    if ctx.kind == lpm_common::ResolutionFailureKind::PolicyBlocked
+            ),
+            "expected PolicyBlocked for undated node, got {err:?}"
         );
     }
 }

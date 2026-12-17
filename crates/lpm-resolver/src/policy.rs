@@ -248,6 +248,7 @@ pub struct ResolverPolicy {
     minimum_release_age_secs: u64,
     cutoff_unix: Option<i64>,
     before_cutoff_nanos: Option<i128>,
+    before_cutoff_secs: Option<i64>,
     minimum_release_age_exclude: HashSet<ReleaseAgeExclusion>,
     minimum_release_age_packages: Option<HashSet<CanonicalKey>>,
     /// Packages whose release times the resolver loads although the release
@@ -272,6 +273,7 @@ impl Default for ResolverPolicy {
             minimum_release_age_secs: 0,
             cutoff_unix: None,
             before_cutoff_nanos: None,
+            before_cutoff_secs: None,
             minimum_release_age_exclude: HashSet::new(),
             minimum_release_age_packages: None,
             release_time_only_packages: None,
@@ -440,6 +442,7 @@ impl ResolverPolicy {
             minimum_release_age_secs,
             cutoff_unix,
             before_cutoff_nanos: None,
+            before_cutoff_secs: None,
             minimum_release_age_exclude: excludes.into_iter().collect(),
             minimum_release_age_packages: packages,
             release_time_only_packages: None,
@@ -457,6 +460,8 @@ impl ResolverPolicy {
     #[must_use]
     pub fn with_before_cutoff_nanos(mut self, before_cutoff_nanos: Option<i128>) -> Self {
         self.before_cutoff_nanos = before_cutoff_nanos;
+        self.before_cutoff_secs =
+            before_cutoff_nanos.map(|nanos| nanos.div_euclid(1_000_000_000) as i64);
         self
     }
 
@@ -529,6 +534,7 @@ impl ResolverPolicy {
             minimum_release_age_secs,
             cutoff_unix: (minimum_release_age_secs > 0).then_some(cutoff_unix),
             before_cutoff_nanos: None,
+            before_cutoff_secs: None,
             minimum_release_age_exclude: HashSet::new(),
             minimum_release_age_packages: None,
             release_time_only_packages: None,
@@ -554,6 +560,7 @@ impl ResolverPolicy {
             minimum_release_age_secs,
             cutoff_unix: (minimum_release_age_secs > 0).then_some(cutoff_unix),
             before_cutoff_nanos: None,
+            before_cutoff_secs: None,
             minimum_release_age_exclude: HashSet::new(),
             minimum_release_age_packages: Some(packages.into_iter().collect()),
             release_time_only_packages: None,
@@ -579,6 +586,7 @@ impl ResolverPolicy {
             minimum_release_age_secs,
             cutoff_unix: (minimum_release_age_secs > 0).then_some(cutoff_unix),
             before_cutoff_nanos: None,
+            before_cutoff_secs: None,
             minimum_release_age_exclude: excludes.into_iter().map(Into::into).collect(),
             minimum_release_age_packages: None,
             release_time_only_packages: None,
@@ -606,12 +614,6 @@ impl ResolverPolicy {
     #[inline]
     pub fn before_cutoff_nanos(&self) -> Option<i128> {
         self.before_cutoff_nanos
-    }
-
-    #[inline]
-    pub fn before_cutoff_unix(&self) -> Option<i64> {
-        self.before_cutoff_nanos
-            .map(|nanos| nanos.div_euclid(1_000_000_000) as i64)
     }
 
     #[inline]
@@ -919,7 +921,9 @@ impl ResolverPolicy {
                 let Some(pub_secs) = published_unix else {
                     return ReleaseTimeStatus::BeforeMissingTime;
                 };
-                let cutoff_secs = before_nanos.div_euclid(1_000_000_000) as i64;
+                let cutoff_secs = self
+                    .before_cutoff_secs
+                    .unwrap_or_else(|| before_nanos.div_euclid(1_000_000_000) as i64);
                 if pub_secs > cutoff_secs {
                     return ReleaseTimeStatus::AfterBefore {
                         published_unix: pub_secs,
@@ -1495,6 +1499,18 @@ mod tests {
             ResolverPolicy::default()
                 .with_before_cutoff_nanos(Some(before))
                 .workspace_resolution_key()
+        );
+
+        let subsec_before = parse_before_cutoff_nanos("2026-01-01T00:00:00.250Z").unwrap();
+        let whole_policy = ResolverPolicy::default().with_before_cutoff_nanos(Some(before));
+        let subsec_policy = ResolverPolicy::default().with_before_cutoff_nanos(Some(subsec_before));
+        assert_eq!(
+            whole_policy.effective_global_time_cutoff_unix(),
+            Some(before_secs)
+        );
+        assert_eq!(
+            subsec_policy.effective_global_time_cutoff_unix(),
+            Some(before_secs + 1)
         );
     }
 }

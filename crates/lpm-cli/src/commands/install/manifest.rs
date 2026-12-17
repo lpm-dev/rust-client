@@ -1319,9 +1319,27 @@ pub(super) async fn resolve_lpm_install_preflight(
     let before_policy = before_cutoff_nanos.map(|cutoff| {
         lpm_resolver::ResolverPolicy::default().with_before_cutoff_nanos(Some(cutoff))
     });
+    let scoped_name = package_name.scoped();
     let resolve_version = |metadata: &lpm_registry::PackageMetadata| match before_policy.as_ref() {
         Some(policy) => {
-            crate::release_age_selection::resolve_version_spec_with_policy(metadata, range, policy)
+            metadata
+                .latest_version_tag()
+                .ok_or_else(|| lpm_install_unavailable_error(metadata, &scoped_name))?;
+            let resolved_version = if range == "*" {
+                crate::release_age_selection::latest_allowed_version_or_policy_error(
+                    metadata, policy,
+                )?
+            } else {
+                crate::release_age_selection::resolve_version_spec_with_policy(
+                    metadata, range, policy,
+                )?
+            };
+            metadata.version(&resolved_version).ok_or_else(|| {
+                LpmError::NotFound(format!(
+                    "version {resolved_version} not found for {scoped_name}. Run `lpm info {scoped_name}` to see its published versions."
+                ))
+            })?;
+            Ok(resolved_version)
         }
         None => resolve_lpm_install_metadata_version(metadata, package_name, range),
     };
@@ -1333,6 +1351,11 @@ pub(super) async fn resolve_lpm_install_preflight(
                 || matches!(
                     error,
                     LpmError::InvalidVersionRange(_) | LpmError::PublicationUnavailable(_)
+                )
+                || matches!(
+                    &error,
+                    LpmError::Resolution(ctx)
+                        if ctx.kind == lpm_common::ResolutionFailureKind::NoMatchingVersion
                 ) =>
         {
             let metadata = client
@@ -1536,8 +1559,11 @@ async fn route_explicit_packages(
                     lpm_common::sanitize_terminal_inline(&name),
                 )));
             }
-            let requirement =
-                swift_requirement_from_intent(&intent, &resolved_version, save_flags)?;
+            let requirement = if before_cutoff_nanos.is_some() {
+                crate::swift_manifest::SwiftRequirement::Exact(resolved_version.clone())
+            } else {
+                swift_requirement_from_intent(&intent, &resolved_version, save_flags)?
+            };
             Ok((
                 index,
                 RoutedExplicitPackage::Swift(Box::new(RoutedSwiftPackage {
@@ -1733,6 +1759,7 @@ pub async fn run_add_packages(
                     json_output,
                     audit_after_install,
                     client,
+                    before_cutoff_nanos: effective_before_cutoff_nanos,
                 },
             )
             .await?;
@@ -2284,6 +2311,7 @@ pub async fn run_install_filtered_add(
             json_output,
             audit_after_install,
             client,
+            before_cutoff_nanos: effective_before_cutoff_nanos,
         };
         let mut completion = InstallCompletion::confirmed();
         let mut swift_reports = Vec::with_capacity(swift_locations.len());

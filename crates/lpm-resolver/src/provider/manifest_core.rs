@@ -561,11 +561,6 @@ impl CachedPackageInfo {
     }
 
     #[inline]
-    pub(crate) fn release_records_empty(&self) -> bool {
-        self.release.records.is_empty()
-    }
-
-    #[inline]
     pub(crate) fn trust_is_empty(&self) -> bool {
         self.trust.is_empty()
     }
@@ -778,20 +773,31 @@ impl CachedPackageInfo {
         Some(self.release.strings.get(record.published_at))
     }
 
-    pub fn published_at_for_version(&self, version: &NpmVersion) -> Option<&str> {
-        let version = self.version_id_for(version)? as u32;
-        let record = find_version_record(&self.release.records, version, |record| record.version)?;
-        Some(self.release.strings.get(record.published_at))
+    pub fn published_at_unix_and_raw_for(
+        &self,
+        version: &NpmVersion,
+    ) -> (Option<i64>, Option<&str>) {
+        if self.release.records.is_empty() {
+            return (None, None);
+        }
+        let Some(version_id) = self.version_id_for(version) else {
+            return (None, None);
+        };
+        let Some(record) =
+            find_version_record(&self.release.records, version_id as u32, |r| r.version)
+        else {
+            return (None, None);
+        };
+        (
+            record.published_at_unix,
+            Some(self.release.strings.get(record.published_at)),
+        )
     }
 
     pub fn published_at_unix(&self, version: &str) -> Option<i64> {
         let version = self.core.version_id(version)? as u32;
         find_version_record(&self.release.records, version, |record| record.version)?
             .published_at_unix
-    }
-
-    pub fn published_at_unix_for_version(&self, version: &NpmVersion) -> Option<i64> {
-        self.published_at_unix_for(version)
     }
 
     pub fn trust_evidence(&self, version: &str) -> Option<TrustEvidence> {

@@ -886,6 +886,18 @@ async fn run_locked(
         false,
         json_output,
     )?;
+    if let AddTarget::Npm { spec } = &target
+        && resolver_policy.has_time_cutoff()
+    {
+        let route = route_table.route_for_package(spec);
+        crate::release_age_selection::hydrate_release_times_if_needed(
+            client,
+            &mut metadata,
+            &resolver_policy,
+            crate::release_age_selection::ReleaseTimeMetadataSource::Routed(&route),
+        )
+        .await?;
+    }
     if let Some(requested) = &version_spec
         && metadata.resolve_version_spec(requested).is_err()
     {
@@ -898,7 +910,17 @@ async fn run_locked(
             AddTarget::Npm { spec } => {
                 let route = route_table.route_for_package(spec);
                 client.invalidate_routed_metadata_cache(&route, spec, None);
-                client.get_npm_metadata_routed(spec, route).await?
+                let mut meta = client.get_npm_metadata_routed(spec, route.clone()).await?;
+                if resolver_policy.has_time_cutoff() {
+                    crate::release_age_selection::hydrate_release_times_if_needed(
+                        client,
+                        &mut meta,
+                        &resolver_policy,
+                        crate::release_age_selection::ReleaseTimeMetadataSource::Routed(&route),
+                    )
+                    .await?;
+                }
+                meta
             }
         };
     }

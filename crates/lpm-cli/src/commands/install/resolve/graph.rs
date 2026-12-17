@@ -346,32 +346,33 @@ fn select_version_from_info(
         }
         lpm_resolver::ExperimentalVersionSelection::BlockedByBeforeCutoff {
             version,
-            before_cutoff_nanos,
             published_unix,
-            missing_time,
         } => {
             if request.optional {
                 Ok(None)
             } else {
-                let cutoff = lpm_resolver::format_before_cutoff_nanos_rfc3339(before_cutoff_nanos);
-                let reason = if missing_time {
-                    format!(
+                let cutoff = resolver_policy.before_cutoff_nanos().map_or_else(
+                    || "cutoff".to_string(),
+                    lpm_resolver::format_before_cutoff_nanos_rfc3339,
+                );
+                let (pub_unix, pub_raw) = info.published_at_unix_and_raw_for(&version);
+                let reason = match published_unix.or(pub_unix) {
+                    Some(published) => {
+                        let published_str = pub_raw
+                            .and_then(lpm_resolver::parse_npm_time_nanos)
+                            .map_or_else(
+                                || lpm_resolver::format_before_cutoff_rfc3339(published),
+                                lpm_resolver::format_before_cutoff_nanos_rfc3339,
+                            );
+                        format!(
+                            "experimental resolver: {}@{} published at {} after --before {cutoff}",
+                            request.target_name, version, published_str,
+                        )
+                    }
+                    None => format!(
                         "experimental resolver: {}@{} missing publish time for --before {cutoff}",
                         request.target_name, version,
-                    )
-                } else {
-                    match published_unix {
-                        Some(published) => format!(
-                            "experimental resolver: {}@{} published at {} after --before {cutoff}",
-                            request.target_name,
-                            version,
-                            lpm_resolver::format_before_cutoff_rfc3339(published),
-                        ),
-                        None => format!(
-                            "experimental resolver: {}@{} published after --before {cutoff}",
-                            request.target_name, version,
-                        ),
-                    }
+                    ),
                 };
                 Err(request_resolution_error(
                     request,

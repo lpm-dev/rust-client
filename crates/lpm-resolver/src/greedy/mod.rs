@@ -106,15 +106,15 @@ pub enum ExperimentalVersionSelection {
     },
     BlockedByBeforeCutoff {
         version: NpmVersion,
-        before_cutoff_nanos: i128,
         published_unix: Option<i64>,
-        missing_time: bool,
     },
     BlockedByTrustPolicy {
         version: NpmVersion,
         reason: String,
     },
 }
+
+const _: () = assert!(std::mem::size_of::<ExperimentalVersionSelection>() <= 64);
 
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,14 +167,10 @@ impl From<version::VersionPick> for ExperimentalVersionSelection {
             },
             version::VersionPick::BlockedByBeforeCutoff {
                 version,
-                before_cutoff_nanos,
                 published_unix,
-                missing_time,
             } => Self::BlockedByBeforeCutoff {
                 version,
-                before_cutoff_nanos,
                 published_unix,
-                missing_time,
             },
             version::VersionPick::BlockedByTrustPolicy { version, reason } => {
                 Self::BlockedByTrustPolicy { version, reason }

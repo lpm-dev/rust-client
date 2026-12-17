@@ -1009,3 +1009,255 @@ async fn resolve_with_pubgrub_and_before_honors_cutoff() {
         .collect();
     assert_eq!(versions, vec!["1.0.0"]);
 }
+
+#[tokio::test]
+async fn global_update_honors_lpm_before_env_without_upgrading_past_cutoff() {
+    let mock = MockRegistry::start().await;
+    let name = "global-update-tool";
+    let mut versions_map = serde_json::Map::new();
+    let mut time_map = serde_json::Map::new();
+    for (version, published_at) in [
+        ("1.0.0", "2025-01-01T00:00:00.000Z"),
+        ("1.1.0", "2025-06-01T00:00:00.000Z"),
+        ("1.2.0", "2026-06-01T00:00:00.000Z"),
+    ] {
+        let tarball = make_tarball_from_pkg_json(
+            serde_json::json!({
+                "name": name,
+                "version": version,
+                "bin": { "global-update-tool": "cli.js" },
+            }),
+            &[("cli.js", b"#!/usr/bin/env node\nconsole.log('ok');\n")],
+        );
+        let single = mock.package_metadata(name, version, &tarball);
+        let mut version_doc = single["versions"][version].clone();
+        version_doc["bin"] = serde_json::json!({ "global-update-tool": "cli.js" });
+        versions_map.insert(version.to_string(), version_doc);
+        time_map.insert(version.to_string(), serde_json::Value::from(published_at));
+        Mock::given(method("GET"))
+            .and(path(MockRegistry::tarball_path(name, version)))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(tarball)
+                    .insert_header("content-type", "application/octet-stream"),
+            )
+            .mount(mock.server())
+            .await;
+    }
+    let metadata = serde_json::json!({
+        "name": name,
+        "dist-tags": { "latest": "1.2.0" },
+        "versions": versions_map,
+        "time": time_map,
+    });
+    mock.with_npm_package_documents(
+        &metadata,
+        "2026-06-01T00:00:00.000Z",
+        PackumentRanges::Ignored,
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"global-update-host","version":"1.0.0"}"#);
+    let initial = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "-g",
+            "global-update-tool",
+            "--before",
+            "2025-03-01",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("install -g 1.0.0");
+    assert_ok(&initial, "initial install -g --before 2025-03-01");
+
+    let updated = lpm_with_registry(&project, &mock.url())
+        .env("LPM_BEFORE", "2026-01-01")
+        .args(["--json", "global", "update", "global-update-tool"])
+        .output()
+        .expect("global update under LPM_BEFORE");
+    assert_ok(&updated, "lpm global update under LPM_BEFORE=2026-01-01");
+    let json: serde_json::Value =
+        serde_json::from_slice(&updated.stdout).expect("global update JSON");
+    assert_eq!(json["results"][0]["action"].as_str(), Some("upgraded"));
+    assert_eq!(json["results"][0]["from"].as_str(), Some("1.0.0"));
+    assert_eq!(json["results"][0]["to"].as_str(), Some("1.1.0"));
+}
+
+#[tokio::test]
+async fn global_install_with_incomplete_time_map_selects_eligible_dated_version() {
+    let mock = MockRegistry::start().await;
+    let name = "global-partial-time";
+    let mut versions_map = serde_json::Map::new();
+    let mut time_map = serde_json::Map::new();
+    for (version, published_at) in [("1.0.0", Some("2025-06-01T00:00:00.000Z")), ("2.0.0", None)] {
+        let tarball = make_tarball_from_pkg_json(
+            serde_json::json!({
+                "name": name,
+                "version": version,
+                "bin": { "global-partial-time": "cli.js" },
+            }),
+            &[("cli.js", b"#!/usr/bin/env node\nconsole.log('ok');\n")],
+        );
+        let single = mock.package_metadata(name, version, &tarball);
+        let mut version_doc = single["versions"][version].clone();
+        version_doc["bin"] = serde_json::json!({ "global-partial-time": "cli.js" });
+        versions_map.insert(version.to_string(), version_doc);
+        if let Some(ts) = published_at {
+            time_map.insert(version.to_string(), serde_json::Value::from(ts));
+        }
+        Mock::given(method("GET"))
+            .and(path(MockRegistry::tarball_path(name, version)))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(tarball)
+                    .insert_header("content-type", "application/octet-stream"),
+            )
+            .mount(mock.server())
+            .await;
+    }
+    let metadata = serde_json::json!({
+        "name": name,
+        "dist-tags": { "latest": "2.0.0" },
+        "versions": versions_map,
+        "time": time_map,
+    });
+    mock.with_npm_package_documents(
+        &metadata,
+        "2026-06-01T00:00:00.000Z",
+        PackumentRanges::Ignored,
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"global-partial-host","version":"1.0.0"}"#);
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "--json",
+            "install",
+            "-g",
+            "global-partial-time",
+            "--before",
+            "2026-01-01",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("install -g with incomplete time map");
+    assert_ok(&out, "install -g with incomplete time map under --before");
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("install -g --json output");
+    assert_eq!(json["version"].as_str(), Some("1.0.0"));
+}
+
+#[tokio::test]
+async fn strict_catalog_install_preflight_honors_before_cutoff() {
+    let mock = MockRegistry::start().await;
+    mount_timed_npm_package(
+        &mock,
+        "cat-pkg",
+        &[
+            (
+                "1.5.0",
+                Some("2025-06-01T00:00:00.000Z"),
+                serde_json::json!({}),
+            ),
+            (
+                "2.0.0",
+                Some("2026-06-01T00:00:00.000Z"),
+                serde_json::json!({}),
+            ),
+        ],
+        "2026-06-01T00:00:00.000Z",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "cat-ws",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalogs": { "default": { "cat-pkg": "^1.0.0" } },
+  "lpm": { "catalogMode": "strict" }
+}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0"}"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "cat-pkg",
+            "--filter",
+            "@ws/app",
+            "--before",
+            "2026-01-01",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("catalog install with --before");
+    assert_ok(&out, "workspace install strict catalog --before 2026-01-01");
+    assert_eq!(
+        locked_versions(&project).get("cat-pkg").map(String::as_str),
+        Some("1.5.0")
+    );
+    let app_manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(project.path().join("packages/app/package.json"))
+            .expect("app package.json"),
+    )
+    .expect("parse app package.json");
+    assert_eq!(
+        app_manifest["dependencies"]["cat-pkg"].as_str(),
+        Some("catalog:")
+    );
+}
+
+#[tokio::test]
+async fn same_second_before_cutoff_error_reports_subsecond_publish_timestamp() {
+    let mock = MockRegistry::start().await;
+    mount_timed_npm_package(
+        &mock,
+        "subsec-diag-pkg",
+        &[(
+            "1.0.0",
+            Some("2026-01-01T00:00:00.900Z"),
+            serde_json::json!({}),
+        )],
+        "2026-01-01T00:00:00.900Z",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"subsec-diag-app","version":"1.0.0","dependencies":{"subsec-diag-pkg":"^1.0.0"}}"#,
+    );
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--before",
+            "2026-01-01T00:00:00.200Z",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("install blocked on same-second subsecond cutoff");
+    assert!(
+        !out.status.success(),
+        "same-second post-cutoff version must be blocked"
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("2026-01-01T00:00:00.9Z"),
+        "expected subsecond publish timestamp in diagnostic, got:\n{combined}"
+    );
+    assert!(
+        combined.contains("2026-01-01T00:00:00.2Z"),
+        "expected subsecond cutoff timestamp in diagnostic, got:\n{combined}"
+    );
+}

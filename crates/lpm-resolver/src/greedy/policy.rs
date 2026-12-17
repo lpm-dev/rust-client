@@ -31,8 +31,7 @@ pub(super) enum PolicyBlock {
     BeforeCutoff {
         version: NpmVersion,
         before_cutoff_nanos: i128,
-        published_unix: Option<i64>,
-        missing_time: bool,
+        published_at: Option<String>,
     },
     TrustPolicy {
         version: NpmVersion,
@@ -73,21 +72,16 @@ fn policy_blocked_error(edge: &Edge, block: PolicyBlock, state: &ResolveState) -
         PolicyBlock::BeforeCutoff {
             version,
             before_cutoff_nanos,
-            published_unix,
-            missing_time,
+            published_at,
         } => {
             let cutoff = crate::policy::format_before_cutoff_nanos_rfc3339(before_cutoff_nanos);
-            if missing_time {
-                format!(
+            match published_at {
+                Some(published) => {
+                    format!("{version} blocked by --before {cutoff} (published at {published})")
+                }
+                None => format!(
                     "{version} blocked by --before {cutoff}: registry metadata is missing publish timestamp"
-                )
-            } else if let Some(published) = published_unix {
-                format!(
-                    "{version} blocked by --before {cutoff} (published at {})",
-                    crate::policy::format_before_cutoff_rfc3339(published)
-                )
-            } else {
-                format!("{version} blocked by --before {cutoff}")
+                ),
             }
         }
         PolicyBlock::TrustPolicy { version, reason } => {

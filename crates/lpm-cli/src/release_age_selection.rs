@@ -35,6 +35,8 @@ pub(crate) fn resolver_policy_for_project_with_excludes_and_before(
     before_cutoff_nanos: Option<i128>,
     json_output: bool,
 ) -> Result<ResolverPolicy, LpmError> {
+    let effective_before =
+        crate::before_config::resolve_effective_before_cutoff_nanos(before_cutoff_nanos)?;
     let config = crate::release_age_config::ReleaseAgeResolver::resolve_config(
         project_dir,
         min_release_age_override,
@@ -55,7 +57,7 @@ pub(crate) fn resolver_policy_for_project_with_excludes_and_before(
         TrustPolicyMode::Off,
         excludes,
     )
-    .with_before_cutoff_nanos(before_cutoff_nanos))
+    .with_before_cutoff_nanos(effective_before))
 }
 
 #[cfg(test)]
@@ -475,10 +477,11 @@ pub(crate) async fn hydrate_release_times_if_needed(
             .map(|(k, v)| (k.clone(), v.clone())),
     );
 
-    if let Some(version) = metadata
-        .versions
-        .keys()
-        .find(|version| !metadata.time.contains_key(*version))
+    if policy.before_cutoff_nanos().is_none()
+        && let Some(version) = metadata
+            .versions
+            .keys()
+            .find(|version| !metadata.time.contains_key(*version))
     {
         return Err(LpmError::Registry(format!(
             "registry returned incomplete release-time metadata for '{}@{version}'",
@@ -605,13 +608,22 @@ fn policy_blocked_error(
                 policy.before_cutoff_nanos().unwrap_or_default()
             )
         ),
-        ReleaseTimeStatus::AfterBefore { published_unix } => format!(
-            "published at {} after --before {}",
-            lpm_resolver::format_before_cutoff_rfc3339(published_unix),
-            lpm_resolver::format_before_cutoff_nanos_rfc3339(
-                policy.before_cutoff_nanos().unwrap_or_default()
+        ReleaseTimeStatus::AfterBefore { published_unix } => {
+            let published_str = metadata
+                .time
+                .get(version)
+                .and_then(|raw| lpm_resolver::parse_npm_time_nanos(raw))
+                .map_or_else(
+                    || lpm_resolver::format_before_cutoff_rfc3339(published_unix),
+                    lpm_resolver::format_before_cutoff_nanos_rfc3339,
+                );
+            format!(
+                "published at {published_str} after --before {}",
+                lpm_resolver::format_before_cutoff_nanos_rfc3339(
+                    policy.before_cutoff_nanos().unwrap_or_default()
+                )
             )
-        ),
+        }
     };
     resolution_error(
         metadata,
