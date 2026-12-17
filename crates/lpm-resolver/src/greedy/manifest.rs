@@ -2703,8 +2703,7 @@ pub(super) fn propagate_fetch_error(
         } else if state.undeclared_root_names.contains(&edge.local_name)
             && let Some(entry) = state
                 .overrides
-                .find_match_with_parent_version(&canonical, None, None, None)
-            && entry.target.is_remove()
+                .find_unconditional_removal(&canonical, None, None)
         {
             let hit = OverrideHit::removed(entry, canonical.into_owned(), None, None);
             state.overrides.record_hit(hit);

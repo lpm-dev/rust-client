@@ -1736,3 +1736,281 @@ async fn finalized_dollar_ref_rejects_range_qualified_stale_override_while_allow
         String::from_utf8_lossy(&fb_out.stderr)
     );
 }
+
+#[tokio::test]
+async fn optional_file_parent_and_unrelated_path_override_preserve_optionality_and_shared_resolution()
+ {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    // 1. Optional file: parent with an unpublished child must still succeed even when
+    //    an unrelated path override targets that child name.
+    let optional_project = TempProject::empty(
+        r#"{
+            "name": "optional-file-parent-app",
+            "version": "1.0.0",
+            "optionalDependencies": {
+                "local-opt": "file:./local-opt"
+            },
+            "lpm": {
+                "overrides": {
+                    "nobody>ghost-child": "1.0.0"
+                }
+            }
+        }"#,
+    );
+    optional_project.write_file(
+        "local-opt/package.json",
+        r#"{
+            "name": "local-opt",
+            "version": "1.0.0",
+            "dependencies": { "ghost-child": "^1.0.0" }
+        }"#,
+    );
+    let opt_out = lpm_with_registry(&optional_project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install optional file parent with unrelated path override");
+    assert!(
+        opt_out.status.success(),
+        "optional file: parent must keep optionality under unrelated path override:\n{}",
+        String::from_utf8_lossy(&opt_out.stderr)
+    );
+
+    // 2. Unrelated path override (`local-b@1>child`) must NOT split `local-a` away from
+    //    the root's `child: ^1.0.0` constraint.
+    let shared_project = TempProject::empty(
+        r#"{
+            "name": "unrelated-split-guard",
+            "version": "1.0.0",
+            "dependencies": {
+                "child": "^1.0.0",
+                "local-a": "file:./local-a",
+                "local-b": "file:./local-b"
+            },
+            "lpm": {
+                "overrides": {
+                    "local-b@1>child": "2.0.0"
+                }
+            }
+        }"#,
+    );
+    shared_project.write_file(
+        "local-a/package.json",
+        r#"{ "name": "local-a", "version": "1.0.0", "dependencies": { "child": "*" } }"#,
+    );
+    shared_project.write_file(
+        "local-b/package.json",
+        r#"{ "name": "local-b", "version": "1.0.0", "dependencies": { "child": "*" } }"#,
+    );
+    let shared_out = lpm_with_registry(&shared_project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install shared root child with local-b path override");
+    assert!(
+        shared_out.status.success(),
+        "install must succeed:\n{}",
+        String::from_utf8_lossy(&shared_out.stderr)
+    );
+    let local_a_dir = std::fs::canonicalize(shared_project.path().join("node_modules/local-a"))
+        .expect("canonicalize local-a");
+    let local_a_child = std::fs::read_to_string(
+        local_a_dir
+            .parent()
+            .expect("local-a parent")
+            .join("child/package.json"),
+    )
+    .expect("read local-a sibling child");
+    assert!(
+        local_a_child.contains("\"1.0.0\""),
+        "local-a must stay on root's child@1.0.0 rather than splitting to 2.0.0:\n{local_a_child}"
+    );
+}
+
+#[tokio::test]
+async fn file_peer_consumer_alongside_file_dep_path_override_resolves_single_provider() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "file-peer-override-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-peer": "file:./local-peer",
+                "local-dep": "file:./local-dep"
+            },
+            "lpm": {
+                "overrides": {
+                    "local-dep>child": "1.0.0"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-peer/package.json",
+        r#"{ "name": "local-peer", "version": "1.0.0", "peerDependencies": { "child": "*" } }"#,
+    );
+    project.write_file(
+        "local-dep/package.json",
+        r#"{ "name": "local-dep", "version": "1.0.0", "dependencies": { "child": "*" } }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install file peer alongside file dep path override");
+    assert!(
+        out.status.success(),
+        "file peer consumer must not fail with ambiguous providers:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn removed_injected_workspace_dependency_is_not_reattached_from_surviving_path_exception() {
+    let mock = MockRegistry::start().await;
+    publish_versions(&mock, "child", &[("1.0.0", serde_json::json!({}))]).await;
+    publish_versions(
+        &mock,
+        "host-keep",
+        &[(
+            "1.0.0",
+            serde_json::json!({ "dependencies": { "child": "^1.0.0" } }),
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-reattach-guard",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/member-a/package.json",
+        r#"{
+            "name": "member-a",
+            "version": "1.0.0",
+            "dependencies": { "child": "^1.0.0" }
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": {
+                "member-a": "workspace:*",
+                "host-keep": "1.0.0"
+            },
+            "dependenciesMeta": {
+                "member-a": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "child": "-",
+                    "host-keep>child": "1.0.0"
+                }
+            }
+        }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--filter",
+            "app",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install app with injected member removal and surviving host exception");
+    assert!(
+        out.status.success(),
+        "install must succeed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let injected_member_dir =
+        std::fs::canonicalize(project.path().join("packages/app/node_modules/member-a"))
+            .expect("canonicalize injected member-a");
+    assert!(
+        !injected_member_dir
+            .parent()
+            .expect("injected member-a parent")
+            .join("child")
+            .exists(),
+        "removed child must not be silently reattached to injected member-a from host-keep"
+    );
+}
+
+#[tokio::test]
+async fn root_override_hit_does_not_mask_changed_dollar_ref_on_transitive_edge_during_finalize() {
+    let mock = MockRegistry::start().await;
+    publish_versions(&mock, "anchor", &[("1.0.0", serde_json::json!({}))]).await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+    publish_versions(
+        &mock,
+        "host-q",
+        &[(
+            "1.0.0",
+            serde_json::json!({ "dependencies": { "child": "^2.0.0" } }),
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "root-hit-isolation",
+            "version": "1.0.0",
+            "dependencies": {
+                "child": "^1.0.0",
+                "host-q": "1.0.0"
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "2.0.0",
+                    "child": "$anchor"
+                }
+            }
+        }"#,
+    );
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "anchor",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install anchor with root child@1 override and broad child: $anchor");
+    assert!(
+        !out.status.success(),
+        "root override hit must not mask host-q's changed child: $anchor override during finalization"
+    );
+}

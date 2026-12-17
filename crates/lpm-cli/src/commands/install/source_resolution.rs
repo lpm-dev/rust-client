@@ -612,7 +612,7 @@ pub(super) struct LocalSourceExpansionResult {
 }
 
 #[derive(Debug, Default)]
-struct RegistryRootOptionality {
+pub(super) struct RegistryRootOptionality {
     optional: HashSet<String>,
     required: HashSet<String>,
 }
@@ -4819,13 +4819,14 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
     packages: &mut [InstallPackage],
     source_deps: &HashMap<String, Vec<SourceDep>>,
 ) -> Result<(), LpmError> {
-    apply_post_resolve_directory_link_fixup_with_overrides(packages, source_deps, None)
+    apply_post_resolve_directory_link_fixup_with_overrides(packages, source_deps, None, &[])
 }
 
 pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
     packages: &mut [InstallPackage],
     source_deps: &HashMap<String, Vec<SourceDep>>,
     overrides: Option<&lpm_resolver::OverrideSet>,
+    applied_overrides: &[lpm_resolver::OverrideHit],
 ) -> Result<(), LpmError> {
     ensure_install_package_instance_ids(packages);
 
@@ -4979,11 +4980,25 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
                                 &p.name,
                                 &p.version,
                             )?;
+                            let removed_by_override = applied_overrides.iter().any(|hit| {
+                                hit.package == lookup_name
+                                    && hit.to_version == "-"
+                                    && (hit.via_parent.is_none()
+                                        || hit.via_parent.as_deref() == Some(p.name.as_str()))
+                            }) || overrides.is_some_and(|set| {
+                                let parent_ver = lpm_resolver::NpmVersion::parse(&p.version).ok();
+                                set.find_unconditional_removal(
+                                    lookup_name,
+                                    Some(&p.name),
+                                    parent_ver.as_ref(),
+                                )
+                                .is_some()
+                            });
                             let version = root_selection
                                 .as_ref()
                                 .map(|(version, _)| version)
                                 .or_else(|| {
-                                    if spec.registry_root.is_some() {
+                                    if spec.registry_root.is_some() || removed_by_override {
                                         None
                                     } else {
                                         name_to_version.get(lookup_name)
@@ -5000,52 +5015,14 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
                                         lpm_resolver::NpmVersion::parse(version),
                                     ) && !range.satisfies(&resolved_version)
                                     {
-                                        let parent_ver =
-                                            lpm_resolver::NpmVersion::parse(&p.version).ok();
-                                        let allowed_by_override = overrides.is_some_and(|set| {
-                                            set.entries().any(|entry| {
-                                                let selector_matches = match &entry.selector {
-                                                    lpm_resolver::OverrideSelector::Name { name }
-                                                    | lpm_resolver::OverrideSelector::NameRange {
-                                                        name,
-                                                        ..
-                                                    } => name == lookup_name,
-                                                    lpm_resolver::OverrideSelector::Path {
-                                                        parent,
-                                                        parent_range,
-                                                        name,
-                                                        ..
-                                                    } => {
-                                                        name == lookup_name
-                                                            && *parent == p.name
-                                                            && parent_range.as_ref().is_none_or(
-                                                                |pr| {
-                                                                    parent_ver
-                                                                        .as_ref()
-                                                                        .is_some_and(|pv| {
-                                                                            pr.satisfies(pv)
-                                                                        })
-                                                                },
-                                                            )
-                                                    }
-                                                };
-                                                selector_matches
-                                                    && match &entry.target {
-                                                        lpm_resolver::OverrideTarget::PinnedVersion {
-                                                            version: pin,
-                                                            ..
-                                                        } => *pin == resolved_version,
-                                                        lpm_resolver::OverrideTarget::Range {
-                                                            range: target_range,
-                                                            ..
-                                                        } => target_range
-                                                            .satisfies(&resolved_version),
-                                                        lpm_resolver::OverrideTarget::Remove => {
-                                                            false
-                                                        }
-                                                    }
-                                            })
-                                        });
+                                        let allowed_by_override =
+                                            applied_overrides.iter().any(|hit| {
+                                                hit.package == lookup_name
+                                                    && hit.to_version == *version
+                                                    && (hit.via_parent.is_none()
+                                                        || hit.via_parent.as_deref()
+                                                            == Some(p.name.as_str()))
+                                            });
                                         if !allowed_by_override {
                                             if spec.optional {
                                                 continue;
@@ -5410,7 +5387,7 @@ fn required_local_sources<'a>(
 /// Which roots the expansion promoted from local sources' dependencies
 /// (registry ranges, and Git sources, which the consumer fetches as its
 /// own) only optional edges reach, and which a required edge reaches.
-fn registry_root_optionality(
+pub(super) fn registry_root_optionality(
     packages: &[InstallPackage],
     source_deps: &HashMap<String, Vec<SourceDep>>,
 ) -> RegistryRootOptionality {
@@ -5444,7 +5421,7 @@ fn registry_root_optionality(
     optionality
 }
 
-fn merge_optional_registry_roots(
+pub(super) fn merge_optional_registry_roots(
     dependency_names_before_expansion: &HashSet<String>,
     inherited_optional: &HashSet<String>,
     source_optionality: RegistryRootOptionality,

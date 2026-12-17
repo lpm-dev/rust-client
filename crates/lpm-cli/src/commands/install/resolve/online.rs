@@ -463,12 +463,62 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             Vec<(String, Option<lpm_resolver::NpmVersion>)>,
                         > = HashMap::new();
                         if !tarball_url_install_pkgs.is_empty() && !override_set.is_empty() {
+                            let source_pkg_by_source: HashMap<
+                                String,
+                                (String, Option<lpm_resolver::NpmVersion>),
+                            > = tarball_url_install_pkgs
+                                .iter()
+                                .map(|p| {
+                                    (
+                                        p.source.clone(),
+                                        (
+                                            p.name.clone(),
+                                            lpm_resolver::NpmVersion::parse(&p.version).ok(),
+                                        ),
+                                    )
+                                })
+                                .collect();
+                            let root_declares_registry_dep = |name: &str| {
+                                let spec = pkg
+                                    .dependencies
+                                    .get(name)
+                                    .or_else(|| pkg.dev_dependencies.get(name))
+                                    .or_else(|| pkg.optional_dependencies.get(name));
+                                spec.is_some_and(|raw| {
+                                    let trimmed = raw.trim();
+                                    !trimmed.starts_with("file:")
+                                        && !trimmed.starts_with("link:")
+                                        && !trimmed.starts_with("git+")
+                                        && !trimmed.starts_with("git://")
+                                        && !trimmed.starts_with("github:")
+                                        && !trimmed.starts_with("workspace:")
+                                        && !trimmed.starts_with("http://")
+                                        && !trimmed.starts_with("https://")
+                                })
+                            };
                             if !override_set.split_targets().is_empty() {
+                                let mut source_dep_consumers: HashMap<String, usize> =
+                                    HashMap::new();
+                                for sdep in non_registry_source_deps.values().flatten() {
+                                    if matches!(sdep.kind, DepKind::Registry)
+                                        && matches!(sdep.role, SourceDepRole::Dependency)
+                                        && sdep.registry_root.is_none()
+                                    {
+                                        *source_dep_consumers
+                                            .entry(sdep.local_name.clone())
+                                            .or_insert(0) += 1;
+                                    }
+                                }
                                 let mut split_shared_names: HashSet<String> = HashSet::new();
                                 let mut sorted_sources: Vec<String> =
                                     non_registry_source_deps.keys().cloned().collect();
                                 sorted_sources.sort();
                                 for source in sorted_sources {
+                                    let Some((parent_name, parent_ver)) =
+                                        source_pkg_by_source.get(&source)
+                                    else {
+                                        continue;
+                                    };
                                     if let Some(sdeps) = non_registry_source_deps.get_mut(&source) {
                                         for sdep in sdeps.iter_mut() {
                                             if !matches!(sdep.kind, DepKind::Registry)
@@ -486,6 +536,43 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                                     a.target.as_str()
                                                 });
                                             if !override_set.split_targets().contains(target_name) {
+                                                continue;
+                                            }
+                                            let shared_consumer =
+                                                root_declares_registry_dep(&sdep.local_name)
+                                                    || promoted_workspace_registry_roots
+                                                        .contains(&sdep.local_name)
+                                                    || source_dep_consumers
+                                                        .get(&sdep.local_name)
+                                                        .copied()
+                                                        .unwrap_or(0)
+                                                        > 1;
+                                            if !shared_consumer {
+                                                continue;
+                                            }
+                                            let parent_matches_path_override =
+                                                override_set.entries().any(|entry| {
+                                                    matches!(
+                                                        &entry.selector,
+                                                        lpm_resolver::OverrideSelector::Path {
+                                                            parent,
+                                                            parent_range,
+                                                            name,
+                                                            ..
+                                                        } if name == target_name
+                                                            && parent == parent_name
+                                                            && parent_range.as_ref().is_none_or(
+                                                                |pr| {
+                                                                    parent_ver
+                                                                        .as_ref()
+                                                                        .is_some_and(|pv| {
+                                                                            pr.satisfies(pv)
+                                                                        })
+                                                                }
+                                                            )
+                                                    )
+                                                });
+                                            if !parent_matches_path_override {
                                                 continue;
                                             }
                                             use sha2::{Digest, Sha256};
@@ -513,52 +600,55 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                             };
                                             deps.insert(key.clone(), request.clone());
                                             constrained_deps.insert(key.clone(), request);
-                                            if sdep.optional {
-                                                optional_registry_roots.insert(key.clone());
-                                            }
                                             split_shared_names.insert(sdep.local_name.clone());
                                             sdep.registry_root = Some(key);
                                         }
                                     }
                                 }
-                                for shared_name in split_shared_names {
-                                    let declared_at_root = pkg
-                                        .dependencies
-                                        .contains_key(&shared_name)
-                                        || pkg.dev_dependencies.contains_key(&shared_name)
-                                        || pkg.optional_dependencies.contains_key(&shared_name)
-                                        || promoted_workspace_registry_roots.contains(&shared_name);
-                                    let still_used_unsplit =
-                                        non_registry_source_deps.values().flatten().any(|sdep| {
-                                            sdep.registry_root.is_none()
-                                                && sdep.local_name == shared_name
-                                                && matches!(sdep.kind, DepKind::Registry)
-                                                && sdep.auto_install
-                                        });
-                                    if !declared_at_root && !still_used_unsplit {
-                                        deps.remove(&shared_name);
-                                        constrained_deps.remove(&shared_name);
-                                        optional_registry_roots.remove(&shared_name);
+                                if !split_shared_names.is_empty() {
+                                    for shared_name in split_shared_names {
+                                        let declared_at_root =
+                                            root_declares_registry_dep(&shared_name)
+                                                || promoted_workspace_registry_roots
+                                                    .contains(&shared_name);
+                                        let still_used_unsplit = non_registry_source_deps
+                                            .values()
+                                            .flatten()
+                                            .any(|sdep| {
+                                                sdep.registry_root.is_none()
+                                                    && sdep.local_name == shared_name
+                                                    && matches!(sdep.kind, DepKind::Registry)
+                                                    && sdep.auto_install
+                                            });
+                                        if !declared_at_root && !still_used_unsplit {
+                                            deps.remove(&shared_name);
+                                            constrained_deps.remove(&shared_name);
+                                        }
                                     }
+                                    let dependency_names_before_expansion: HashSet<String> =
+                                        constrained_deps
+                                            .keys()
+                                            .filter(|name| {
+                                                root_declares_registry_dep(name)
+                                                    || promoted_workspace_registry_roots
+                                                        .contains(name.as_str())
+                                            })
+                                            .cloned()
+                                            .collect();
+                                    optional_registry_roots = merge_optional_registry_roots(
+                                        &dependency_names_before_expansion,
+                                        &v2_workspace_root_pre_resolve.optional_registry_roots,
+                                        registry_root_optionality(
+                                            &tarball_url_install_pkgs,
+                                            &non_registry_source_deps,
+                                        ),
+                                    );
+                                    optional_registry_roots
+                                        .retain(|name| constrained_deps.contains_key(name));
                                 }
                             }
-                            let source_pkg_by_source: HashMap<
-                                &str,
-                                (&str, Option<lpm_resolver::NpmVersion>),
-                            > = tarball_url_install_pkgs
-                                .iter()
-                                .map(|p| {
-                                    (
-                                        p.source.as_str(),
-                                        (
-                                            p.name.as_str(),
-                                            lpm_resolver::NpmVersion::parse(&p.version).ok(),
-                                        ),
-                                    )
-                                })
-                                .collect();
                             for (source, sdeps) in &non_registry_source_deps {
-                                if let Some(&(parent_name, ref parent_ver)) =
+                                if let Some((parent_name, parent_ver)) =
                                     source_pkg_by_source.get(source.as_str())
                                 {
                                     for sdep in sdeps {
@@ -566,17 +656,14 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                             .registry_root
                                             .as_deref()
                                             .unwrap_or(&sdep.local_name);
-                                        if !pkg.dependencies.contains_key(dep_key)
-                                            && !pkg.dev_dependencies.contains_key(dep_key)
-                                            && !pkg.optional_dependencies.contains_key(dep_key)
+                                        if !root_declares_registry_dep(dep_key)
                                             && !promoted_workspace_registry_roots.contains(dep_key)
                                             && constrained_deps.contains_key(dep_key)
                                         {
                                             let entry = promoted_source_parents
                                                 .entry(dep_key.to_string())
                                                 .or_default();
-                                            let pair =
-                                                (parent_name.to_string(), parent_ver.clone());
+                                            let pair = (parent_name.clone(), parent_ver.clone());
                                             if !entry.contains(&pair) {
                                                 entry.push(pair);
                                             }
@@ -585,9 +672,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 }
                             }
                             for name in constrained_deps.keys() {
-                                if !pkg.dependencies.contains_key(name)
-                                    && !pkg.dev_dependencies.contains_key(name)
-                                    && !pkg.optional_dependencies.contains_key(name)
+                                if !root_declares_registry_dep(name)
                                     && !promoted_workspace_registry_roots.contains(name)
                                 {
                                     promoted_source_parents.entry(name.clone()).or_default();
@@ -1163,6 +1248,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             &mut packages,
                             &non_registry_source_deps,
                             (!override_set.is_empty()).then_some(&override_set),
+                            &applied_overrides,
                         )?;
                         (packages, ms, false, platform_skipped, latest)
                     }
@@ -1174,7 +1260,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     if requested_v2_mode && !v2_workspace_root_pre_resolve.install_pkgs.is_empty() {
         packages.extend(v2_workspace_root_pre_resolve.install_pkgs.iter().cloned());
         dedupe_install_packages_by_identity(&mut packages)?;
-        apply_post_resolve_directory_link_fixup(&mut packages, v2_source_deps)?;
+        apply_post_resolve_directory_link_fixup_with_overrides(
+            &mut packages,
+            v2_source_deps,
+            (!override_set.is_empty()).then_some(&override_set),
+            &applied_overrides,
+        )?;
     }
     if requested_v2_mode && !used_lockfile && !promoted_workspace_registry_roots.is_empty() {
         // Workspace-member registry dependencies were promoted into `deps` so the

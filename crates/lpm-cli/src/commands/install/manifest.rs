@@ -2905,17 +2905,27 @@ pub(super) async fn refresh_finalized_manifest_lockfile_state(
         )
         .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
     }
-    let catalogs = match effective_workspace {
-        Some(ws) if !catalogs_cleaned && ws.root == project_dir && !package.catalogs.is_empty() => {
-            &package.catalogs
-        }
-        Some(ws) => &ws.root_package.catalogs,
-        None => &package.catalogs,
-    };
+    let catalogs: std::borrow::Cow<'_, HashMap<String, HashMap<String, String>>> =
+        match effective_workspace {
+            Some(ws)
+                if !catalogs_cleaned && ws.root == project_dir && !package.catalogs.is_empty() =>
+            {
+                let mut merged = ws.root_package.catalogs.clone();
+                for (catalog_name, entries) in &package.catalogs {
+                    merged
+                        .entry(catalog_name.clone())
+                        .or_default()
+                        .extend(entries.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                std::borrow::Cow::Owned(merged)
+            }
+            Some(ws) => std::borrow::Cow::Borrowed(&ws.root_package.catalogs),
+            None => std::borrow::Cow::Borrowed(&package.catalogs),
+        };
 
     let mut finalized_deps = manifest_install_deps(&package);
     let finalized_dep_catalogs =
-        lpm_workspace::resolve_catalog_protocol(&mut finalized_deps, catalogs)
+        lpm_workspace::resolve_catalog_protocol(&mut finalized_deps, catalogs.as_ref())
             .map_err(catalog_protocol_error_to_lpm)?;
 
     let root_resolutions = lockfile::root_resolutions_for_lockfile(packages_for_lockfile);
@@ -2954,7 +2964,7 @@ pub(super) async fn refresh_finalized_manifest_lockfile_state(
             project_dir,
             &package,
             effective_workspace,
-            catalogs,
+            catalogs.as_ref(),
             auto_install_peers,
         )?;
     if finalized_overrides.fingerprint() != override_set.fingerprint() {
@@ -3168,6 +3178,44 @@ async fn validate_installed_packages_against_finalized_overrides(
         .entries()
         .map(|entry| ((entry.source, entry.raw_key.as_str()), entry.target.raw()))
         .collect();
+    type ParentEdge<'a> = (&'a str, Option<lpm_resolver::NpmVersion>);
+    let mut parents_by_instance: HashMap<lpm_common::PackageInstanceId, Vec<ParentEdge<'_>>> =
+        HashMap::new();
+    let mut parents_by_name_ver: HashMap<(&str, &str), Vec<ParentEdge<'_>>> = HashMap::new();
+    let mut needs_name_ver_index = false;
+    for pkg in packages {
+        if finalized.may_match_package(&pkg.name) && pkg.instance_id.is_none() {
+            needs_name_ver_index = true;
+            break;
+        }
+    }
+    for candidate_parent in packages {
+        let parent_ver = lpm_resolver::NpmVersion::parse(&candidate_parent.version).ok();
+        let parent_info = (candidate_parent.name.as_str(), parent_ver);
+        for &target_id in candidate_parent
+            .dependency_targets
+            .values()
+            .chain(candidate_parent.peer_targets.values())
+        {
+            parents_by_instance
+                .entry(target_id)
+                .or_default()
+                .push(parent_info.clone());
+        }
+        if needs_name_ver_index {
+            for (local, ver) in &candidate_parent.dependencies {
+                let target_name = candidate_parent
+                    .aliases
+                    .get(local)
+                    .map_or(local.as_str(), String::as_str);
+                parents_by_name_ver
+                    .entry((target_name, ver.as_str()))
+                    .or_default()
+                    .push(parent_info.clone());
+            }
+        }
+    }
+
     let mut metadata_cache: HashMap<String, Option<Vec<lpm_resolver::NpmVersion>>> = HashMap::new();
 
     for pkg in packages {
@@ -3179,101 +3227,102 @@ async fn validate_installed_packages_against_finalized_overrides(
         };
 
         let mut edges: Vec<(Option<&str>, Option<lpm_resolver::NpmVersion>)> = Vec::new();
-        for candidate_parent in packages {
-            let parent_points_to_pkg = if let Some(id) = pkg.instance_id {
-                candidate_parent
-                    .dependency_targets
-                    .values()
-                    .chain(candidate_parent.peer_targets.values())
-                    .any(|target_id| *target_id == id)
-            } else {
-                candidate_parent.dependencies.iter().any(|(local, ver)| {
-                    candidate_parent
-                        .aliases
-                        .get(local)
-                        .map_or(local.as_str(), String::as_str)
-                        == pkg.name
-                        && ver == &pkg.version
-                })
-            };
-            if parent_points_to_pkg {
-                edges.push((
-                    Some(candidate_parent.name.as_str()),
-                    lpm_resolver::NpmVersion::parse(&candidate_parent.version).ok(),
-                ));
+        if let Some(id) = pkg.instance_id {
+            if let Some(parents) = parents_by_instance.get(&id) {
+                for (name, ver) in parents {
+                    edges.push((Some(*name), ver.clone()));
+                }
+            }
+        } else if let Some(parents) =
+            parents_by_name_ver.get(&(pkg.name.as_str(), pkg.version.as_str()))
+        {
+            for (name, ver) in parents {
+                edges.push((Some(*name), ver.clone()));
             }
         }
         if pkg.is_direct || edges.is_empty() {
             edges.push((None, None));
         }
 
+        let is_registry_pkg =
+            matches!(pkg.source_kind(), Ok(lpm_lockfile::Source::Registry { .. }));
+
         for (parent_name, parent_ver) in edges {
-            let natural_ver = applied_overrides
+            let mut natural_candidates: Vec<lpm_resolver::NpmVersion> = applied_overrides
                 .iter()
-                .find(|hit| {
+                .filter(|hit| {
                     hit.package == pkg.name
                         && hit.to_version == pkg.version
-                        && (hit.via_parent.as_deref() == parent_name || hit.via_parent.is_none())
+                        && hit.via_parent.as_deref() == parent_name
                 })
-                .and_then(|hit| hit.from_version.as_deref())
-                .and_then(|v| lpm_resolver::NpmVersion::parse(v).ok())
-                .unwrap_or_else(|| installed_ver.clone());
+                .filter_map(|hit| hit.from_version.as_deref())
+                .filter_map(|v| lpm_resolver::NpmVersion::parse(v).ok())
+                .collect();
+            if natural_candidates.is_empty() {
+                natural_candidates.push(installed_ver.clone());
+            } else {
+                natural_candidates.sort();
+                natural_candidates.dedup();
+            }
 
-            let Some(winning) = finalized.find_match_with_parent_version(
-                &pkg.name,
-                Some(&natural_ver),
-                parent_name,
-                parent_ver.as_ref(),
-            ) else {
-                continue;
-            };
-            if previous_targets.get(&(winning.source, winning.raw_key.as_str()))
-                == Some(&winning.target.raw())
-            {
-                continue;
-            }
-            if override_target_satisfies(&winning.target, &installed_ver) {
-                continue;
-            }
-            // When no published version satisfies the finalized target and the
-            // installed package is already at its natural version, a fresh install
-            // would fall back to the same version with a warning.
-            if installed_ver == natural_ver
-                && !winning.target.is_remove()
-                && !lpm_common::package_name::is_lpm_package(&pkg.name)
-            {
-                if !metadata_cache.contains_key(&pkg.name) {
-                    let versions = client
-                        .get_npm_metadata_routed(
-                            &pkg.name,
-                            route_table.route_for_package(&pkg.name),
-                        )
-                        .await
-                        .ok()
-                        .map(|meta| {
-                            meta.versions
-                                .keys()
-                                .filter_map(|v| lpm_resolver::NpmVersion::parse(v).ok())
-                                .collect::<Vec<_>>()
-                        });
-                    metadata_cache.insert(pkg.name.clone(), versions);
-                }
-                if let Some(Some(available)) = metadata_cache.get(&pkg.name)
-                    && !available
-                        .iter()
-                        .any(|v| override_target_satisfies(&winning.target, v))
+            for natural_ver in natural_candidates {
+                let Some(winning) = finalized.find_match_with_parent_version(
+                    &pkg.name,
+                    Some(&natural_ver),
+                    parent_name,
+                    parent_ver.as_ref(),
+                ) else {
+                    continue;
+                };
+                if previous_targets.get(&(winning.source, winning.raw_key.as_str()))
+                    == Some(&winning.target.raw())
                 {
                     continue;
                 }
-            }
+                if override_target_satisfies(&winning.target, &installed_ver) {
+                    continue;
+                }
+                // When no published version satisfies the finalized target and the
+                // installed package is already at its natural version, a fresh install
+                // would fall back to the same version with a warning.
+                if installed_ver == natural_ver
+                    && !winning.target.is_remove()
+                    && is_registry_pkg
+                    && !lpm_common::package_name::is_lpm_package(&pkg.name)
+                {
+                    if !metadata_cache.contains_key(&pkg.name) {
+                        let versions = client
+                            .get_npm_metadata_routed(
+                                &pkg.name,
+                                route_table.route_for_package(&pkg.name),
+                            )
+                            .await
+                            .ok()
+                            .map(|meta| {
+                                meta.versions
+                                    .keys()
+                                    .filter_map(|v| lpm_resolver::NpmVersion::parse(v).ok())
+                                    .collect::<Vec<_>>()
+                            });
+                        metadata_cache.insert(pkg.name.clone(), versions);
+                    }
+                    if let Some(Some(available)) = metadata_cache.get(&pkg.name)
+                        && !available
+                            .iter()
+                            .any(|v| override_target_satisfies(&winning.target, v))
+                    {
+                        continue;
+                    }
+                }
 
-            return Err(LpmError::PackageJson(format!(
-                "finalized override `{}` (`{}`) does not match installed `{}@{}`; run `lpm install` to re-resolve",
-                winning.raw_key,
-                winning.target.raw(),
-                pkg.name,
-                pkg.version,
-            )));
+                return Err(LpmError::PackageJson(format!(
+                    "finalized override `{}` (`{}`) does not match installed `{}@{}`; run `lpm install` to re-resolve",
+                    winning.raw_key,
+                    winning.target.raw(),
+                    pkg.name,
+                    pkg.version,
+                )));
+            }
         }
     }
     Ok(())

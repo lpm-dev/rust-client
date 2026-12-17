@@ -808,12 +808,12 @@ impl OverrideSet {
         if !self.has_removals || !self.may_match_package(canonical_name) {
             return false;
         }
-        let mut best_unranged_non_removal_path: Option<(u8, u8)> = None;
-        let mut best_removal_path: Option<(u8, u8)> = None;
-        let mut best_unranged_non_removal_name: Option<u8> = None;
-        let mut best_removal_name: Option<(u8, u8)> = None;
+        let mut best_unranged_non_removal_path: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
+        let mut best_removal_path: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
+        let mut best_unranged_non_removal_name: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
+        let mut best_removal_name: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
 
-        for entry in &self.entries {
+        for (idx, entry) in self.entries.iter().enumerate() {
             match &entry.selector {
                 OverrideSelector::Path {
                     parent,
@@ -829,6 +829,7 @@ impl OverrideSet {
                     let key = (
                         entry.source.priority(),
                         u8::from(parent_range.is_some()) * 2 + u8::from(range.is_some()),
+                        std::cmp::Reverse(idx),
                     );
                     if entry.target.is_remove() {
                         if best_removal_path.is_none_or(|best| key > best) {
@@ -842,7 +843,7 @@ impl OverrideSet {
                 }
                 OverrideSelector::NameRange { name, .. } if name == canonical_name => {
                     if entry.target.is_remove() {
-                        let key = (entry.source.priority(), 1);
+                        let key = (entry.source.priority(), 1, std::cmp::Reverse(idx));
                         if best_removal_name.is_none_or(|best| key > best) {
                             best_removal_name = Some(key);
                         }
@@ -850,13 +851,13 @@ impl OverrideSet {
                 }
                 OverrideSelector::Name { name } if name == canonical_name => {
                     let prio = entry.source.priority();
+                    let key = (prio, 0, std::cmp::Reverse(idx));
                     if entry.target.is_remove() {
-                        let key = (prio, 0);
                         if best_removal_name.is_none_or(|best| key > best) {
                             best_removal_name = Some(key);
                         }
-                    } else if best_unranged_non_removal_name.is_none_or(|best| prio > best) {
-                        best_unranged_non_removal_name = Some(prio);
+                    } else if best_unranged_non_removal_name.is_none_or(|best| key > best) {
+                        best_unranged_non_removal_name = Some(key);
                     }
                 }
                 _ => {}
@@ -870,7 +871,7 @@ impl OverrideSet {
             return true;
         }
         best_removal_name.is_some_and(|rem_key| {
-            best_unranged_non_removal_name.is_none_or(|keep_prio| rem_key > (keep_prio, 0))
+            best_unranged_non_removal_name.is_none_or(|keep_key| rem_key > keep_key)
         })
     }
 
@@ -2106,6 +2107,59 @@ mod tests {
         .unwrap();
         assert!(ranged_removal_wins.has_any_removal_matching(
             "react",
+            Some("host"),
+            Some(&v("1.0.0")),
+        ));
+
+        // Overlapping parent_range selectors with equal precedence break ties in
+        // `self.entries` order (matching `find_match_with_parent_version`).
+        let removal_sorts_first = OverrideSet::parse(
+            &map(&[
+                ("host@^1>peer", "-"),
+                ("host@1>peer", "1.0.0"),
+                ("host@1>peer@2", "2.0.0"),
+            ]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(
+            removal_sorts_first
+                .find_match_with_parent_version(
+                    "peer",
+                    Some(&v("1.0.0")),
+                    Some("host"),
+                    Some(&v("1.0.0"))
+                )
+                .unwrap()
+                .target
+                .is_remove()
+        );
+        assert!(removal_sorts_first.has_any_removal_matching(
+            "peer",
+            Some("host"),
+            Some(&v("1.0.0")),
+        ));
+        let keep_sorts_first = OverrideSet::parse(
+            &map(&[("host@^1>peer", "1.0.0"), ("host@1>peer", "-")]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(
+            !keep_sorts_first
+                .find_match_with_parent_version(
+                    "peer",
+                    Some(&v("1.0.0")),
+                    Some("host"),
+                    Some(&v("1.0.0"))
+                )
+                .unwrap()
+                .target
+                .is_remove()
+        );
+        assert!(!keep_sorts_first.has_any_removal_matching(
+            "peer",
             Some("host"),
             Some(&v("1.0.0")),
         ));
