@@ -2272,29 +2272,60 @@ pub(super) async fn run_online_fetch_phase(
                         futures::stream::iter(jobs.into_iter().map(|(job_idx, job)| async move {
                             let attestation_ref = if job.is_lpm {
                                 match lpm_common::PackageName::parse(&job.name) {
-                                    Ok(pkg_name) => lpm_registry::timing::with_metadata_purpose(
-                                        lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
-                                        arc_client_ref.get_package_metadata(&pkg_name),
-                                    )
-                                    .await
-                                    .ok()
-                                    .and_then(|meta| {
-                                        meta.versions
-                                            .get(&job.version)
-                                            .and_then(|v| v.dist.as_ref())
-                                            .and_then(|d| d.attestations.clone())
-                                    }),
+                                    Ok(pkg_name) => {
+                                        let mut meta = lpm_registry::timing::with_metadata_purpose(
+                                            lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
+                                            arc_client_ref.get_package_metadata(&pkg_name),
+                                        )
+                                        .await
+                                        .ok();
+                                        if arc_client_ref.prefer_offline()
+                                            && meta
+                                                .as_ref()
+                                                .is_some_and(|m| !m.versions.contains_key(&job.version))
+                                        {
+                                            meta = lpm_registry::timing::with_metadata_purpose(
+                                                lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
+                                                arc_client_ref
+                                                    .revalidate_package_metadata_with_timings(
+                                                        &pkg_name,
+                                                    ),
+                                            )
+                                            .await
+                                            .ok()
+                                            .map(|result| result.metadata);
+                                        }
+                                        meta.and_then(|meta| {
+                                            meta.versions
+                                                .get(&job.version)
+                                                .and_then(|v| v.dist.as_ref())
+                                                .and_then(|d| d.attestations.clone())
+                                        })
+                                    }
                                     Err(_) => None,
                                 }
                             } else {
                                 let route = route_table_ref.route_for_package(&job.name);
-                                lpm_registry::timing::with_metadata_purpose(
+                                let mut meta = lpm_registry::timing::with_metadata_purpose(
                                     lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
-                                    arc_client_ref.get_npm_metadata_routed(&job.name, route),
+                                    arc_client_ref.get_npm_metadata_routed(&job.name, route.clone()),
                                 )
                                 .await
-                                .ok()
-                                .and_then(|meta| {
+                                .ok();
+                                if arc_client_ref.prefer_offline()
+                                    && meta
+                                        .as_ref()
+                                        .is_some_and(|m| !m.versions.contains_key(&job.version))
+                                {
+                                    meta = lpm_registry::timing::with_metadata_purpose(
+                                        lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
+                                        arc_client_ref
+                                            .revalidate_npm_metadata_routed(&job.name, route),
+                                    )
+                                    .await
+                                    .ok();
+                                }
+                                meta.and_then(|meta| {
                                     meta.versions
                                         .get(&job.version)
                                         .and_then(|v| v.dist.as_ref())
@@ -5610,13 +5641,25 @@ pub(crate) async fn metadata_tarball_url_for_package(
     version: &str,
     is_lpm: bool,
 ) -> Result<(String, lpm_registry::PackageMetadata), LpmError> {
-    let metadata = if is_lpm {
+    let mut metadata = if is_lpm {
         let pkg = lpm_common::PackageName::parse(name)?;
         client.get_package_metadata(&pkg).await?
     } else {
         let route = route_table.route_for_package(name);
         client.get_npm_metadata_routed(name, route).await?
     };
+    if client.prefer_offline() && metadata.version(version).is_none() {
+        metadata = if is_lpm {
+            let pkg = lpm_common::PackageName::parse(name)?;
+            client
+                .revalidate_package_metadata_with_timings(&pkg)
+                .await?
+                .metadata
+        } else {
+            let route = route_table.route_for_package(name);
+            client.revalidate_npm_metadata_routed(name, route).await?
+        };
+    }
     let ver_meta = metadata
         .version(version)
         .ok_or_else(|| LpmError::NotFound(format!("{name}@{version} not found in metadata")))?;

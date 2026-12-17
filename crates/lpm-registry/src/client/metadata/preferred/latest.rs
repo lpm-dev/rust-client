@@ -599,6 +599,7 @@ impl RegistryClient {
                                 body,
                                 expires_at,
                                 etag: None,
+                                stale_reuse_allowed: true,
                             },
                         );
                     }
@@ -653,6 +654,8 @@ impl RegistryClient {
                     body,
                     expires_at,
                     etag: None,
+                    stale_reuse_allowed: directive.stale_reuse()
+                        != crate::client::cache::StaleReuse::Forbid,
                 },
             );
         }

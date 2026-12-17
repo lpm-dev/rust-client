@@ -786,6 +786,11 @@ impl TreeManifestProvider for FusedTreeProvider<'_> {
                 }
             }
 
+            let worker_names = if !worker_names.is_empty() && self.client.prefer_offline() {
+                self.client.filter_uncached_worker_names(worker_names).await
+            } else {
+                worker_names
+            };
             if !worker_names.is_empty() {
                 match self
                     .client
@@ -3886,19 +3891,27 @@ pub(super) async fn resolve_fused_pass(
     //     can't interpret as a CanonicalKey), skip that entry and
     //     let the main loop refetch it.
     let prefer_offline = client.prefer_offline();
-    let worker_root_package_specs = if range_aware_worker_batch {
+    let mut worker_root_package_specs = if range_aware_worker_batch {
         worker_package_specs_from_root_deps(&state.root_deps, &route_table)
             .into_iter()
-            .filter(|(name, _)| {
-                !shared_cache.contains_key(&CanonicalKey::from_dep_name(name))
-                    && !(prefer_offline && client.is_metadata_fresh(name))
-            })
+            .filter(|(name, _)| !shared_cache.contains_key(&CanonicalKey::from_dep_name(name)))
             .collect()
     } else {
         Vec::new()
     };
     let worker_root_names: Vec<String> = if range_aware_worker_batch {
-        worker_package_names_from_specs(&worker_root_package_specs)
+        let names = worker_package_names_from_specs(&worker_root_package_specs);
+        if prefer_offline && !names.is_empty() {
+            let uncached: AHashSet<String> = client
+                .filter_uncached_worker_names(names)
+                .await
+                .into_iter()
+                .collect();
+            worker_root_package_specs.retain(|(name, _)| uncached.contains(name));
+            worker_package_names_from_specs(&worker_root_package_specs)
+        } else {
+            names
+        }
     } else {
         let mut names: Vec<_> = state
             .root_deps
@@ -3909,7 +3922,6 @@ pub(super) async fn resolve_fused_pass(
             })
             .filter(|name| {
                 !shared_cache.contains_key(&CanonicalKey::from_dep_name(name))
-                    && !(prefer_offline && client.is_metadata_fresh(name))
                     && matches!(
                         route_table.route_for_package(name),
                         UpstreamRoute::LpmWorker
@@ -3918,7 +3930,11 @@ pub(super) async fn resolve_fused_pass(
             .collect();
         names.sort();
         names.dedup();
-        names
+        if prefer_offline && !names.is_empty() {
+            client.filter_uncached_worker_names(names).await
+        } else {
+            names
+        }
     };
     let streaming_worker_batch = range_aware_worker_batch
         && worker_streaming_batch_enabled()
@@ -4305,11 +4321,11 @@ pub(super) async fn resolve_fused_pass(
                 let worker_name = match &canonical {
                     CanonicalKey::Npm { name }
                         if !worker_batch_disabled.load(Ordering::Relaxed)
-                            && !(prefer_offline && client.is_metadata_fresh(name))
                             && matches!(
                                 route_table.route_for_package(name),
                                 UpstreamRoute::LpmWorker
-                            ) =>
+                            )
+                            && !(prefer_offline && client.is_metadata_fresh(name)) =>
                     {
                         Some(name.clone())
                     }
@@ -4806,6 +4822,20 @@ pub(super) async fn resolve_fused_pass(
                     .map(|requirement| requirement.canonical.clone())
                     .collect(),
             );
+            let peer_required_ranges: Arc<AHashMap<CanonicalKey, Vec<NpmRange>>> = if prefer_offline
+            {
+                let mut map: AHashMap<CanonicalKey, Vec<NpmRange>> = AHashMap::new();
+                for req in &state.peer_requirements {
+                    if !req.optional {
+                        map.entry(req.canonical.clone())
+                            .or_default()
+                            .push(req.range.clone());
+                    }
+                }
+                Arc::new(map)
+            } else {
+                Arc::new(AHashMap::new())
+            };
             if !state.peer_requirements.is_empty() {
                 let declared = declared_roots(&state);
                 let mut missing_peer_canonicals: Vec<CanonicalKey> = Vec::new();
@@ -4836,10 +4866,21 @@ pub(super) async fn resolve_fused_pass(
                         &req.canonical,
                     )
                     .is_some_and(|info| {
+                        let missing_required = prefer_offline
+                            && peer_required_ranges
+                                .get(&req.canonical)
+                                .is_some_and(|ranges| {
+                                    ranges.iter().any(|range| {
+                                        super::version::versions_by_npm_preference(&info, range)
+                                            .next()
+                                            .is_none()
+                                    })
+                                });
                         info.versions_complete
                             && !info.needs_policy_metadata(&req.canonical, &policy)
                             && !info.needs_platform_metadata()
                             && !(needs_dist_tag && info.expired_within_release_age_window)
+                            && !missing_required
                     });
                     if !already_ready {
                         missing_peer_canonicals.push(req.canonical.clone());
@@ -4858,6 +4899,7 @@ pub(super) async fn resolve_fused_pass(
                             let shared_fact_cache = shared_fact_cache.clone();
                             let policy = policy.clone();
                             let requirements_name_a_tag = peers_named_by_tag.contains(&canonical);
+                            let peer_required_ranges = Arc::clone(&peer_required_ranges);
                             async move {
                                 let res = if let Some(info_arc) =
                                     cached_manifest_from_importer_or_facts(
@@ -4920,6 +4962,9 @@ pub(super) async fn resolve_fused_pass(
                                     &canonical,
                                     res,
                                     requirements_name_a_tag,
+                                    peer_required_ranges
+                                        .get(&canonical)
+                                        .map_or(&[][..], Vec::as_slice),
                                     &client,
                                     &route_table,
                                     &shared_cache,
@@ -4957,6 +5002,7 @@ pub(super) async fn resolve_fused_pass(
                     let policy = policy_drain.clone();
                     let prefetched = Arc::clone(&prefetched_drain);
                     let requirements_name_a_tag = peers_named_by_tag.contains(&canonical);
+                    let peer_required_ranges = Arc::clone(&peer_required_ranges);
                     async move {
                         let fetched = async {
                             if let Some(result) = prefetched.lock().remove(&canonical) {
@@ -5021,6 +5067,9 @@ pub(super) async fn resolve_fused_pass(
                             &canonical,
                             fetched,
                             requirements_name_a_tag,
+                            peer_required_ranges
+                                .get(&canonical)
+                                .map_or(&[][..], Vec::as_slice),
                             &client,
                             &route_table,
                             &shared_cache,

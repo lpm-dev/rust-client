@@ -1654,17 +1654,27 @@ async fn revalidate_manifest(
 /// `fetched` as peer requirements on `canonical` can use it: a document the
 /// release-age window kept is fetched again when one of them names a
 /// dist-tag, since tags move without any version aging.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn peer_manifest_with_current_tags(
     canonical: &CanonicalKey,
     fetched: Result<Arc<CachedPackageInfo>, ResolveError>,
     requirements_name_a_tag: bool,
+    required_ranges: &[NpmRange],
     client: &RegistryClient,
     route_table: &RouteTable,
     shared_cache: &SharedCache,
     policy: &ResolverPolicy,
 ) -> Result<Arc<CachedPackageInfo>, ResolveError> {
     match fetched {
-        Ok(info) if requirements_name_a_tag && info.expired_within_release_age_window => {
+        Ok(info)
+            if (requirements_name_a_tag && info.expired_within_release_age_window)
+                || (client.prefer_offline()
+                    && required_ranges.iter().any(|range| {
+                        super::version::versions_by_npm_preference(&info, range)
+                            .next()
+                            .is_none()
+                    })) =>
+        {
             revalidate_manifest(canonical, client, route_table, shared_cache, policy).await
         }
         other => other,
@@ -1748,7 +1758,7 @@ async fn hydrate_cached_manifest_for_edge_inner(
             shared_fact: None,
         });
     }
-    if !needs_trust {
+    if !needs_trust && !revalidate_full_metadata {
         let mut merged = (*info).clone();
         let supplemental_start = trace_metadata_fetches.then(Instant::now);
         let npm_route = match canonical {

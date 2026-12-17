@@ -136,10 +136,8 @@ fn read_prefer_offline_from_global(
 }
 
 fn read_prefer_offline_from_toml(path: &Path) -> Result<Option<bool>, LpmError> {
-    let raw = match lpm_common::read_text_file_capped_nofollow(
-        path,
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    ) {
+    let raw = match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+    {
         Ok(raw) => raw,
         Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
         Err(error) => return Err(LpmError::Config(error.to_string())),
@@ -195,5 +193,17 @@ mod tests {
         assert!(!resolve_prefer_offline(dir.path(), true, false, true, Some(&empty)).unwrap());
         assert!(!resolve_prefer_offline(dir.path(), false, true, false, Some(&empty)).unwrap());
         assert!(resolve_prefer_offline(dir.path(), true, false, false, Some(&empty)).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_prefer_offline_follows_symlinked_project_lpm_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("shared-lpm.toml");
+        std::fs::write(&target, "prefer-offline = true\n").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("lpm.toml")).unwrap();
+        let empty = GlobalConfig::empty();
+
+        assert!(resolve_prefer_offline(dir.path(), false, false, false, Some(&empty)).unwrap());
     }
 }

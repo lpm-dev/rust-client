@@ -2075,11 +2075,30 @@ impl RegistryClient {
     ///
     /// Supports ETag conditional requests for both proxy and direct npm paths.
     pub async fn get_npm_package_metadata(&self, name: &str) -> Result<PackageMetadata, LpmError> {
+        self.get_npm_package_metadata_inner(name, true).await
+    }
+
+    /// Revalidate npm metadata through the Worker route with direct-npm
+    /// fallback, bypassing local cache freshness while preserving conditional
+    /// validators.
+    pub async fn revalidate_npm_package_metadata(
+        &self,
+        name: &str,
+    ) -> Result<PackageMetadata, LpmError> {
+        self.get_npm_package_metadata_inner(name, false).await
+    }
+
+    async fn get_npm_package_metadata_inner(
+        &self,
+        name: &str,
+        use_cache: bool,
+    ) -> Result<PackageMetadata, LpmError> {
         crate::timing::record_metadata_request(name);
         let cache_key = self.npm_worker_metadata_cache_key(name)?;
 
         // Tier 1: TTL-based cache hit
-        if let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
+        if use_cache
+            && let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
             && batch_metadata_entry_matches_name(name, &cached)
         {
             crate::timing::record_metadata_cache_hit();
@@ -2089,7 +2108,8 @@ impl RegistryClient {
         crate::timing::record_metadata_cache_miss();
 
         let _flight = metadata_fetch_flight_guard(&cache_key).await;
-        if let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
+        if use_cache
+            && let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
             && batch_metadata_entry_matches_name(name, &cached)
         {
             tracing::debug!("metadata cache hit (coalesced): npm:{name}");
@@ -2189,7 +2209,8 @@ impl RegistryClient {
         // Tier 3: Fall back to public npm registry (no auth needed)
         // Use abbreviated packument to reduce payload by 50-90%
         let direct_cache_key = self.npm_direct_metadata_cache_key(name, PublicNpmAccess::ANONYMOUS);
-        if let Some((cached, _etag)) = self.read_metadata_cache_async(&direct_cache_key).await
+        if use_cache
+            && let Some((cached, _etag)) = self.read_metadata_cache_async(&direct_cache_key).await
             && batch_metadata_entry_matches_name(name, &cached)
         {
             crate::timing::record_metadata_cache_hit();
@@ -2673,8 +2694,8 @@ impl RegistryClient {
                 let abbreviated_memory_key = self.direct_metadata_memory_cache_key(
                     &self.npm_direct_metadata_cache_key(name, access),
                 );
-                if let Some(abbreviated) =
-                    self.read_metadata_memory_cache_arc(&abbreviated_memory_key)
+                if let Some((abbreviated, remaining_ttl)) =
+                    self.read_metadata_memory_cache_arc_with_remaining(&abbreviated_memory_key)
                     && let Some(manifest) = abbreviated.versions.get(version)
                     && !manifest.libc_restriction_may_be_missing()
                     && let Ok(mut projected) =
@@ -2688,7 +2709,7 @@ impl RegistryClient {
                     self.remember_metadata_for_command(
                         &memory_cache_key,
                         &projected,
-                        super::cache::METADATA_CACHE_TTL,
+                        remaining_ttl,
                     );
                     timings.cache_read_ms = cache_read_start.elapsed().as_millis();
                     timings.cache_hit = true;
@@ -2711,87 +2732,21 @@ impl RegistryClient {
                     self.cache_path(&self.npm_direct_metadata_cache_key(name, access));
                 let target_name = name.to_owned();
                 let target_version = version.to_owned();
-                let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
-                let cached_hit =
-                    tokio::task::spawn_blocking(move || {
-                        let stale_exact_remaining =
-                            |entry: &super::cache::OpenedMetadataCacheEntry| {
-                                match prefer_offline_max_staleness {
-                                    Some(window) => {
-                                        entry.effective_remaining_freshness(Some(window))
-                                    }
-                                    None => entry
-                                        .header
-                                        .validated_at
-                                        .map(|_| super::cache::METADATA_CACHE_TTL),
-                                }
-                            };
-                        let mut stale_version_hit: Option<(
+                let cached_hit = tokio::task::spawn_blocking(move || {
+                    let mut stale_version_hit: Option<(
+                        PackageMetadata,
+                        bool,
+                        std::time::Duration,
+                    )> = None;
+                    if let Some(mut entry) = super::cache::open_metadata_cache_entry(&cache_path) {
+                        let remaining = entry.remaining_freshness();
+                        let is_fresh = remaining.is_some();
+                        if let Some(doc) = super::cache::decode_metadata_cache_payload::<
                             PackageMetadata,
-                            bool,
-                            std::time::Duration,
-                        )> = None;
-                        if let Some(mut entry) =
-                            super::cache::open_metadata_cache_entry(&cache_path)
+                        >(&mut entry.reader)
                         {
-                            let remaining = entry.remaining_freshness();
-                            let is_fresh = remaining.is_some();
-                            let stale_remaining = if is_fresh {
-                                None
-                            } else {
-                                stale_exact_remaining(&entry)
-                            };
-                            if (is_fresh || stale_remaining.is_some())
-                                && let Some(doc) =
-                                    super::cache::decode_metadata_cache_payload::<PackageMetadata>(
-                                        &mut entry.reader,
-                                    )
-                            {
-                                if is_fresh {
-                                    if batch_metadata_entry_matches_name(&target_name, &doc)
-                                        && package_metadata_matches_version_doc(
-                                            &target_name,
-                                            &target_version,
-                                            &doc,
-                                        )
-                                    {
-                                        return Some((
-                                            doc,
-                                            from_history,
-                                            remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
-                                        ));
-                                    }
-                                } else if let Some(stale_ttl) = stale_remaining
-                                    && batch_metadata_entry_matches_name(&target_name, &doc)
-                                    && version_doc_has_immutable_dist(
-                                        &target_name,
-                                        &target_version,
-                                        &doc,
-                                    )
-                                {
-                                    stale_version_hit = Some((doc, from_history, stale_ttl));
-                                }
-                            }
-                        }
-                        if let Some(secondary_path) = secondary_path
-                            && let Some(mut entry) =
-                                super::cache::open_metadata_cache_entry(&secondary_path)
-                        {
-                            let remaining = entry.remaining_freshness();
-                            let is_fresh = remaining.is_some();
-                            let stale_remaining = if is_fresh || stale_version_hit.is_some() {
-                                None
-                            } else {
-                                stale_exact_remaining(&entry)
-                            };
-                            if (is_fresh || stale_remaining.is_some())
-                                && let Some(doc) =
-                                    super::cache::decode_metadata_cache_payload::<PackageMetadata>(
-                                        &mut entry.reader,
-                                    )
-                            {
-                                if is_fresh
-                                    && batch_metadata_entry_matches_name(&target_name, &doc)
+                            if is_fresh {
+                                if batch_metadata_entry_matches_name(&target_name, &doc)
                                     && package_metadata_matches_version_doc(
                                         &target_name,
                                         &target_version,
@@ -2800,74 +2755,102 @@ impl RegistryClient {
                                 {
                                     return Some((
                                         doc,
-                                        !from_history,
+                                        from_history,
                                         remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
                                     ));
                                 }
-                                if let Some(stale_ttl) = stale_remaining
-                                    && stale_version_hit.is_none()
-                                    && batch_metadata_entry_matches_name(&target_name, &doc)
-                                    && version_doc_has_immutable_dist(
-                                        &target_name,
-                                        &target_version,
-                                        &doc,
-                                    )
-                                {
-                                    stale_version_hit = Some((doc, !from_history, stale_ttl));
-                                }
+                            } else if batch_metadata_entry_matches_name(&target_name, &doc)
+                                && version_doc_has_immutable_dist(
+                                    &target_name,
+                                    &target_version,
+                                    &doc,
+                                )
+                            {
+                                stale_version_hit =
+                                    Some((doc, from_history, super::cache::METADATA_CACHE_TTL));
                             }
                         }
-                        if let Some(abbreviated_path) = abbreviated_packument_path
-                            && let Some(mut entry) =
-                                super::cache::open_metadata_cache_entry(&abbreviated_path)
+                    }
+                    if let Some(secondary_path) = secondary_path
+                        && let Some(mut entry) =
+                            super::cache::open_metadata_cache_entry(&secondary_path)
+                    {
+                        let remaining = entry.remaining_freshness();
+                        let is_fresh = remaining.is_some();
+                        if (is_fresh || stale_version_hit.is_none())
+                            && let Some(doc) = super::cache::decode_metadata_cache_payload::<
+                                PackageMetadata,
+                            >(&mut entry.reader)
                         {
-                            let remaining = entry.remaining_freshness();
-                            let is_fresh = remaining.is_some();
-                            let stale_remaining = if is_fresh || stale_version_hit.is_some() {
-                                None
-                            } else {
-                                stale_exact_remaining(&entry)
-                            };
-                            if is_fresh || stale_remaining.is_some() {
-                                let seed = version_selection::SingleVersionPackumentSeed {
-                                    expected_name: target_name.clone(),
-                                    target_version: target_version.clone(),
-                                };
-                                if let Some(doc) =
-                                    super::cache::decode_metadata_cache_payload_with_seed(
-                                        &mut entry.reader,
-                                        seed,
-                                    )
-                                    && doc.versions.get(&target_version).is_some_and(|manifest| {
-                                        !manifest.libc_restriction_may_be_missing()
-                                    })
-                                {
-                                    if is_fresh {
-                                        return Some((
-                                            doc,
-                                            false,
-                                            remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
-                                        ));
-                                    }
-                                    if let Some(stale_ttl) = stale_remaining
-                                        && doc
-                                            .versions
-                                            .get(&target_version)
-                                            .and_then(|v| v.dist.as_ref())
-                                            .is_some_and(|d| {
-                                                d.integrity.is_some() && d.tarball.is_some()
-                                            })
-                                    {
-                                        return Some((doc, false, stale_ttl));
-                                    }
-                                }
+                            if is_fresh
+                                && batch_metadata_entry_matches_name(&target_name, &doc)
+                                && package_metadata_matches_version_doc(
+                                    &target_name,
+                                    &target_version,
+                                    &doc,
+                                )
+                            {
+                                return Some((
+                                    doc,
+                                    !from_history,
+                                    remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
+                                ));
+                            }
+                            if !is_fresh
+                                && stale_version_hit.is_none()
+                                && batch_metadata_entry_matches_name(&target_name, &doc)
+                                && version_doc_has_immutable_dist(
+                                    &target_name,
+                                    &target_version,
+                                    &doc,
+                                )
+                            {
+                                stale_version_hit =
+                                    Some((doc, !from_history, super::cache::METADATA_CACHE_TTL));
                             }
                         }
-                        stale_version_hit
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                    }
+                    if let Some(abbreviated_path) = abbreviated_packument_path
+                        && let Some(mut entry) =
+                            super::cache::open_metadata_cache_entry(&abbreviated_path)
+                        && (entry.remaining_freshness().is_some() || stale_version_hit.is_none())
+                    {
+                        let remaining = entry.remaining_freshness();
+                        let is_fresh = remaining.is_some();
+                        let seed = version_selection::SingleVersionPackumentSeed {
+                            expected_name: target_name.clone(),
+                            target_version: target_version.clone(),
+                        };
+                        if let Some(doc) = super::cache::decode_metadata_cache_payload_with_seed(
+                            &mut entry.reader,
+                            seed,
+                        ) && doc
+                            .versions
+                            .get(&target_version)
+                            .is_some_and(|manifest| !manifest.libc_restriction_may_be_missing())
+                        {
+                            if is_fresh {
+                                return Some((
+                                    doc,
+                                    false,
+                                    remaining.unwrap_or(super::cache::METADATA_CACHE_TTL),
+                                ));
+                            }
+                            if doc
+                                .versions
+                                .get(&target_version)
+                                .and_then(|v| v.dist.as_ref())
+                                .is_some_and(|d| d.integrity.is_some() && d.tarball.is_some())
+                            {
+                                return Some((doc, false, super::cache::METADATA_CACHE_TTL));
+                            }
+                        }
+                    }
+                    stale_version_hit
+                })
+                .await
+                .ok()
+                .flatten();
                 if let Some((cached, selected_from_history, fresh_for)) = cached_hit {
                     self.remember_metadata_for_command(&memory_cache_key, &cached, fresh_for);
                     timings.cache_read_ms = cache_read_start.elapsed().as_millis();
@@ -2899,7 +2882,7 @@ impl RegistryClient {
                 });
             }
             if let Some(cached) = self
-                .read_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
+                .read_fresh_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
                 .await
                 && package_metadata_matches_version_doc(name, version, &cached.value)
             {
@@ -2975,16 +2958,24 @@ impl RegistryClient {
                         metadata.time.insert(version.to_owned(), published_at);
                     }
                     let write_start = std::time::Instant::now();
+                    let derived_fresh_for = history
+                        .expires_at
+                        .saturating_duration_since(std::time::Instant::now());
+                    let derived_directive = if history.stale_reuse_allowed {
+                        MetadataCacheDirective::Store {
+                            fresh_for: derived_fresh_for,
+                        }
+                    } else {
+                        MetadataCacheDirective::StoreUntilStale {
+                            fresh_for: derived_fresh_for,
+                        }
+                    };
                     let (metadata, _written) = self
                         .write_metadata_cache_entry_async(
                             &cache_key,
                             metadata,
                             history.etag.as_deref(),
-                            MetadataCacheDirective::Store {
-                                fresh_for: history
-                                    .expires_at
-                                    .saturating_duration_since(std::time::Instant::now()),
-                            },
+                            derived_directive,
                             Some(history_generation),
                         )
                         .await?;
@@ -3190,6 +3181,8 @@ impl RegistryClient {
                                 etag.len() <= super::cache::METADATA_CACHE_ETAG_LINE_CAP as usize
                             })
                             .cloned(),
+                        stale_reuse_allowed: cache_directive.stale_reuse()
+                            != super::cache::StaleReuse::Forbid,
                     },
                 );
             }
@@ -3360,7 +3353,8 @@ impl RegistryClient {
         }
 
         let direct_cache_key = self.npm_direct_full_metadata_cache_key(name);
-        if let Some((cached, _etag)) = self.read_metadata_cache_async(&direct_cache_key).await
+        if use_cache
+            && let Some((cached, _etag)) = self.read_metadata_cache_async(&direct_cache_key).await
             && batch_metadata_entry_matches_name(name, &cached)
         {
             crate::timing::record_metadata_cache_hit();
@@ -3510,7 +3504,7 @@ impl RegistryClient {
             Ok(r) => r,
             Err(e) => return finish!(Err(e)),
         };
-        if use_cache && response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if use_validator && response.status() == reqwest::StatusCode::NOT_MODIFIED {
             if let Some(cached) = self
                 .cached_metadata_after_304(
                     &cache_key,
@@ -3698,7 +3692,6 @@ impl RegistryClient {
         }
     }
 
-    /// Fetch full npm metadata honoring the same routing policy as
     /// Revalidate abbreviated npm metadata through the route table, bypassing
     /// local cache freshness while retaining conditional validators.
     pub async fn revalidate_npm_metadata_routed(
@@ -3707,9 +3700,7 @@ impl RegistryClient {
         route: crate::UpstreamRoute,
     ) -> Result<PackageMetadata, LpmError> {
         match route {
-            crate::UpstreamRoute::LpmWorker => {
-                self.revalidate_npm_package_metadata_proxy_only(name).await
-            }
+            crate::UpstreamRoute::LpmWorker => self.revalidate_npm_package_metadata(name).await,
             crate::UpstreamRoute::NpmDirect => self
                 .revalidate_npm_metadata_direct_with_timings(name)
                 .await
@@ -3721,6 +3712,7 @@ impl RegistryClient {
         }
     }
 
+    /// Fetch full npm metadata honoring the same routing policy as
     /// [`Self::get_npm_metadata_routed`].
     pub async fn get_npm_metadata_routed_full(
         &self,
@@ -5224,9 +5216,12 @@ impl RegistryClient {
         crate::timing::record_metadata_cache_miss();
 
         // Cache miss or custom route: behavioral tags and dist records stay
-        // fresh-only even under `--prefer-offline`.
+        // fresh-only even under `--prefer-offline`, while still preserving
+        // normal fresh-TTL hits on custom routes and Worker->direct fallback.
         let full = if self.prefer_offline() {
-            self.revalidate_npm_metadata_routed(name, route)
+            self.clone_with_config()
+                .with_prefer_offline(false)
+                .get_npm_metadata_routed(name, route)
                 .await
                 .ok()?
         } else {

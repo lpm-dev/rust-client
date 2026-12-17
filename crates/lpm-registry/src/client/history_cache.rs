@@ -79,6 +79,7 @@ pub(super) struct HistoryEntry {
     pub(super) body: Arc<HistoryBody>,
     pub(super) expires_at: Instant,
     pub(super) etag: Option<String>,
+    pub(super) stale_reuse_allowed: bool,
 }
 
 #[derive(Default)]
@@ -293,6 +294,7 @@ mod tests {
             body,
             expires_at: Instant::now() + Duration::from_secs(30),
             etag: None,
+            stale_reuse_allowed: true,
         }
     }
 
@@ -322,6 +324,7 @@ mod tests {
             body,
             expires_at: Instant::now() - Duration::from_secs(1),
             etag: None,
+            stale_reuse_allowed: true,
         };
         cache
             .state

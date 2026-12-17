@@ -1227,11 +1227,17 @@ pub(super) async fn build_blocked_set_metadata(
                     requested_versions.iter().map(String::as_str).collect();
                 if is_lpm {
                     match lpm_common::PackageName::parse(name) {
-                        Ok(pkg_name) => client
-                            .get_package_metadata(&pkg_name)
-                            .await
-                            .ok()
-                            .map(|full| blocked_metadata_for_versions(full, &version_refs)),
+                        Ok(pkg_name) => {
+                            let fresh_client = client
+                                .prefer_offline()
+                                .then(|| client.clone_with_config().with_prefer_offline(false));
+                            let meta_client = fresh_client.as_ref().unwrap_or(client);
+                            meta_client
+                                .get_package_metadata(&pkg_name)
+                                .await
+                                .ok()
+                                .map(|full| blocked_metadata_for_versions(full, &version_refs))
+                        }
                         Err(_) => None,
                     }
                 } else {
