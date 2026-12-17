@@ -18,6 +18,7 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
         "verify-deps-before-run" => {
             crate::verify_deps_config::VerifyDepsMode::parse_str(value).is_some()
         }
+        "pm-on-fail" => crate::package_manager_policy::PmOnFailMode::parse_str(value).is_some(),
         "resolution-mode" => lpm_resolver::ResolutionMode::parse_str(value).is_ok(),
         "engine-strict"
         | "strict-peer-dependencies"

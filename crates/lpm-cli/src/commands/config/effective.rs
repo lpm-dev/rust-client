@@ -1215,6 +1215,43 @@ fn add_install_entries(
         GROUP_INSTALL,
     ));
 
+    let (pm_on_fail, pm_on_fail_source) = if let Some(value) =
+        crate::package_manager_policy::read_pm_on_fail_env()?
+    {
+        (value, crate::package_manager_policy::PM_ON_FAIL_ENV)
+    } else if let Some(value) =
+        crate::package_manager_policy::read_pm_on_fail_from_table(project_toml, project_toml_path)?
+    {
+        (value, PROJECT_TOML_SOURCE)
+    } else if project_toml_path
+        .parent()
+        .zip(workspace_toml_path.parent())
+        .is_none_or(|(project_dir, workspace_dir)| {
+            !lpm_workspace::is_same_directory(project_dir, workspace_dir)
+        })
+        && let Some(value) = crate::package_manager_policy::read_pm_on_fail_from_table(
+            workspace_toml,
+            workspace_toml_path,
+        )?
+    {
+        (value, "workspace lpm.toml")
+    } else if let Some(value) =
+        crate::package_manager_policy::read_pm_on_fail_from_table(global.table(), global_path)?
+    {
+        (value, user_source)
+    } else {
+        (
+            crate::package_manager_policy::PmOnFailMode::Warn,
+            DEFAULT_SOURCE,
+        )
+    };
+    entries.push(EffectiveConfigEntry::new(
+        crate::package_manager_policy::PM_ON_FAIL_KEY,
+        pm_on_fail.as_str(),
+        pm_on_fail_source,
+        GROUP_INSTALL,
+    ));
+
     let lpm = package.lpm.as_ref();
     let global_strict_peers = read_optional_bool(global, "strict-peer-dependencies", global_path)?;
     let strict_peers = lpm

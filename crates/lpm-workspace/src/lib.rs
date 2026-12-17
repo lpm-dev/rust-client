@@ -61,9 +61,9 @@ pub use package_json::{
     NamedQueryConfig, NamedQueryRule, PackageJson, PatchedDependencyEntry, PeerDependencyMeta,
     PeerDependencyRules, PeerDepsResult, PnpmRaw, WorkspaceInjection, WorkspacesConfig,
     manifest_bytes_may_contain_bin, package_json_from_value, parse_bin_field,
-    parse_name_and_bin_field, parse_named_queries_object, parse_named_query_config,
-    parse_peer_dependencies, parse_unshadowed_peer_dependencies, read_package_json,
-    read_peer_dependencies,
+    parse_dev_engines_package_manager, parse_name_and_bin_field, parse_named_queries_object,
+    parse_named_query_config, parse_peer_dependencies, parse_unshadowed_peer_dependencies,
+    read_package_json, read_peer_dependencies,
 };
 pub use protocols::{
     CatalogProtocolError, CatalogProtocolResolution, resolve_catalog_protocol,

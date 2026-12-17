@@ -865,6 +865,35 @@ pub(super) fn command_allows_background_update(command: &Commands) -> bool {
     }
 }
 
+pub(super) fn command_bypasses_package_manager_check(command: &Commands) -> bool {
+    match command {
+        Commands::Install(args) => args.global,
+        Commands::Uninstall(args) => args.global,
+        Commands::Global(_)
+        | Commands::Migrate(_)
+        | Commands::Doctor(_)
+        | Commands::SelfUpdate(_)
+        | Commands::Config(_)
+        | Commands::Security(_)
+        | Commands::Init(_)
+        | Commands::Completions(_)
+        | Commands::Schema(_)
+        | Commands::InternalUpdateCheck
+        | Commands::InternalHostsFile(_)
+        | Commands::InternalProxyService(_)
+        | Commands::InternalSecurityPolicy(_)
+        | Commands::InternalCertStore(_)
+        | Commands::InternalTsTransform(_)
+        | Commands::InternalNestedPm(_)
+        | Commands::InternalPackageSignals(_)
+        | Commands::InternalSessionsMenu
+        | Commands::InternalCronTick(_)
+        | Commands::InternalCronRun(_)
+        | Commands::InternalVerifyRelease(_) => true,
+        _ => false,
+    }
+}
+
 /// spawn a detached child process to refresh the update cache.
 ///
 /// The child re-execs the current binary with `internal-update-check`.

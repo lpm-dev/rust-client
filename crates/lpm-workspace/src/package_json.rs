@@ -349,6 +349,28 @@ fn parse_dev_engine_list(
     out
 }
 
+pub fn parse_dev_engines_package_manager(
+    value: Option<&serde_json::Value>,
+) -> (Vec<DevEngineEntry>, Vec<String>) {
+    let Some(value) = value else {
+        return (Vec::new(), Vec::new());
+    };
+    if value.is_null() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut invalid_fields = Vec::new();
+    let Some(obj) = value.as_object() else {
+        invalid_fields.push("devEngines must be an object".to_string());
+        return (Vec::new(), invalid_fields);
+    };
+    let entries = parse_dev_engine_list(
+        "packageManager",
+        obj.get("packageManager"),
+        &mut invalid_fields,
+    );
+    (entries, invalid_fields)
+}
+
 fn dev_engines_from_value(value: Option<&serde_json::Value>) -> Option<Box<DevEngines>> {
     let value = value?;
     if value.is_null() {

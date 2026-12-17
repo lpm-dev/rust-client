@@ -1796,6 +1796,7 @@ fn config_list_json_reports_every_known_effective_key() {
             "fetch-lpm-security-insights",
             "engine-strict",
             "runtime-auto-download",
+            "pm-on-fail",
             "strict-peer-dependencies",
             "auto-install-peers",
             "skills.lpm-dev-packages",

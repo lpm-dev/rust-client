@@ -26,7 +26,8 @@ use super::helpers::{
     adds_no_secrets_to_the_lpm_home, argv_fast_internal_nested_pm,
     argv_fast_internal_sessions_menu, argv_fast_internal_ts_transform,
     argv_requests_top_level_version, build_install_global_overrides_with_excludes,
-    cli_script_policy_override, command_allows_background_update, command_may_exchange_for_reads,
+    cli_script_policy_override, command_allows_background_update,
+    command_bypasses_package_manager_check, command_may_exchange_for_reads,
     command_needs_global_state, install_omit_policy_from_cli, maybe_emit_network_fs_warning,
     npmrc_project_dir, package_root_for, print_version_with_notice, project_relative_path,
     project_root_for, project_root_for_state, remove_created_manifest, resolve_install_project_dir,
@@ -164,6 +165,14 @@ pub(crate) fn run() -> Result<()> {
                 .as_deref()
                 .is_some_and(install_state::is_workspace_root_content)
                 || install_state::has_pnpm_workspace_yaml(&cwd);
+
+            if let Err(error) = crate::package_manager_policy::enforce_on_install_fast_lane(
+                &cwd,
+                pkg_content_opt.as_deref(),
+                workspace_root_install,
+            ) {
+                exit_with_lpm_error(&error, fast_lane.json);
+            }
 
             if workspace_root_install {
                 match commands::install::sync_noop::try_workspace_up_to_date(
@@ -443,6 +452,13 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             std::process::exit(1);
         }
         std::process::exit(0);
+    }
+
+    if !command_bypasses_package_manager_check(command)
+        && let Ok(cwd) = std::env::current_dir()
+        && let Err(error) = crate::package_manager_policy::enforce_for_invocation_dir(&cwd)
+    {
+        exit_with_lpm_error(&error, cli.json);
     }
 
     let sync_eligible = match command {
