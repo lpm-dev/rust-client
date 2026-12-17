@@ -320,6 +320,7 @@ pub async fn run(
             manifest_finalizer: None,
             skip_root_lifecycle: false,
             resolution_mode_override: Some(source_resolution_mode),
+            before_cutoff_nanos: None,
         }),
         lpm_common::LpmRoot::from_dir(plan.output_dir.join(".lpm")),
     )

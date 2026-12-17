@@ -22,6 +22,7 @@ pub async fn run(
     project_dir: &Path,
     packages: &[String],
     resolution_mode: ResolutionMode,
+    before_cutoff_nanos: Option<i128>,
     json_output: bool,
 ) -> Result<(), LpmError> {
     debug_assert!(!packages.is_empty(), "clap requires at least one package");
@@ -69,7 +70,9 @@ pub async fn run(
         ));
     }
     let context = prepare_routed_read_context(client, project_dir, &top_level_specs, json_output)?;
-    let policy = ResolverPolicy::default().with_resolution_mode(resolution_mode);
+    let policy = ResolverPolicy::default()
+        .with_resolution_mode(resolution_mode)
+        .with_before_cutoff_nanos(before_cutoff_nanos);
     let result = resolve_dependencies_routed_with_policy(
         Arc::new(context.client.clone_with_config()),
         deps,

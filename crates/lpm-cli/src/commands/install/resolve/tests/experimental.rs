@@ -170,6 +170,7 @@ fn benchmark_admission() -> ExperimentalResolverAdmission {
         script_policy_is_default: true,
         has_trusted_dependencies: false,
         strict_release_age_replay: false,
+        before_cutoff_active: false,
         allow_new: false,
         is_add_invocation: false,
         has_direct_versions_out: false,

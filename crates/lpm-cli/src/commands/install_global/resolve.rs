@@ -47,13 +47,24 @@ pub(super) async fn pre_resolve(
     // (`eslint`, `@types/node`, `@scope/foo`) is fetched via the npm
     // upstream proxy. This matches what the project install pipeline
     // does — global install just lifts the same dispatch.
-    let mut metadata = if lpm_common::package_name::is_lpm_package(&name) {
+    let is_lpm = lpm_common::package_name::is_lpm_package(&name);
+    let mut metadata = if is_lpm {
         let pkg_name = lpm_common::PackageName::parse(&name)?;
         registry.get_package_metadata(&pkg_name).await?
     } else {
-        registry
+        let mut meta = registry
             .get_npm_metadata_routed(&name, route.clone())
-            .await?
+            .await?;
+        if policy.has_time_cutoff() {
+            crate::release_age_selection::hydrate_release_times_if_needed(
+                registry,
+                &mut meta,
+                policy,
+                crate::release_age_selection::ReleaseTimeMetadataSource::Routed(&route),
+            )
+            .await?;
+        }
+        meta
     };
 
     // Pick a concrete version that satisfies `intent`. Under `--prefer-offline`,
@@ -67,16 +78,26 @@ pub(super) async fn pre_resolve(
     ) {
         Ok(version) => version,
         Err(_) if registry.prefer_offline() => {
-            metadata = if lpm_common::package_name::is_lpm_package(&name) {
+            metadata = if is_lpm {
                 let pkg_name = lpm_common::PackageName::parse(&name)?;
                 registry
                     .revalidate_package_metadata_with_timings(&pkg_name)
                     .await?
                     .metadata
             } else {
-                registry
+                let mut meta = registry
                     .revalidate_npm_metadata_routed(&name, route.clone())
-                    .await?
+                    .await?;
+                if policy.has_time_cutoff() {
+                    crate::release_age_selection::hydrate_release_times_if_needed(
+                        registry,
+                        &mut meta,
+                        policy,
+                        crate::release_age_selection::ReleaseTimeMetadataSource::Routed(&route),
+                    )
+                    .await?;
+                }
+                meta
             };
             pick_version_with_policy(
                 &metadata,

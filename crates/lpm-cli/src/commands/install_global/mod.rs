@@ -71,11 +71,12 @@ pub async fn run(
     // propagate into the inner project-shaped install.
     let registry = client.clone_with_metadata_memory_cache();
     let release_age_policy =
-        crate::release_age_selection::resolver_policy_for_project_with_excludes(
+        crate::release_age_selection::resolver_policy_for_project_with_excludes_and_before(
             &root.global_root(),
             overrides.min_release_age_override,
             &overrides.min_release_age_exclude,
             overrides.allow_new,
+            overrides.before_cutoff_nanos,
             json_output,
         )?;
 

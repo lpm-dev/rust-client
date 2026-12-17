@@ -17,22 +17,26 @@ pub(crate) fn resolver_policy_for_project(
     allow_new: bool,
     json_output: bool,
 ) -> Result<ResolverPolicy, LpmError> {
-    resolver_policy_for_project_with_excludes(
+    resolver_policy_for_project_with_excludes_and_before(
         project_dir,
         min_release_age_override,
         &[],
         allow_new,
+        None,
         json_output,
     )
 }
 
-pub(crate) fn resolver_policy_for_project_with_excludes(
+pub(crate) fn resolver_policy_for_project_with_excludes_and_before(
     project_dir: &Path,
     min_release_age_override: Option<u64>,
     min_release_age_exclude: &[String],
     allow_new: bool,
+    before_cutoff_nanos: Option<i128>,
     json_output: bool,
 ) -> Result<ResolverPolicy, LpmError> {
+    let effective_before =
+        crate::before_config::resolve_effective_before_cutoff_nanos(before_cutoff_nanos)?;
     let config = crate::release_age_config::ReleaseAgeResolver::resolve_config(
         project_dir,
         min_release_age_override,
@@ -52,7 +56,8 @@ pub(crate) fn resolver_policy_for_project_with_excludes(
         minimum_release_age_secs,
         TrustPolicyMode::Off,
         excludes,
-    ))
+    )
+    .with_before_cutoff_nanos(effective_before))
 }
 
 #[cfg(test)]
@@ -73,12 +78,23 @@ pub(crate) fn latest_allowed_version(
 
     let mut versions = parse_versions(metadata);
     versions.sort();
-    versions
-        .into_iter()
-        .rev()
-        .filter(|version| latest.as_ref().is_none_or(|latest| version <= latest))
-        .map(|version| version.to_string())
-        .find(|version| version_allowed_by_policy(&canonical, metadata, version, policy))
+    let prefer_stable = latest.as_ref().is_none_or(|v| !v.is_prerelease());
+    let find_allowed = |require_stable: bool| {
+        versions
+            .iter()
+            .rev()
+            .filter(|version| {
+                (!require_stable || !version.is_prerelease())
+                    && latest.as_ref().is_none_or(|latest| *version <= latest)
+            })
+            .map(ToString::to_string)
+            .find(|version| version_allowed_by_policy(&canonical, metadata, version, policy))
+    };
+    if prefer_stable {
+        find_allowed(true).or_else(|| find_allowed(false))
+    } else {
+        find_allowed(false)
+    }
 }
 
 pub(crate) fn latest_allowed_version_or_policy_error(
@@ -237,7 +253,12 @@ fn resolve_range_against_versions(
     let req = VersionReq::parse(spec).map_err(|e| {
         LpmError::InvalidVersionRange(format!("could not parse version token '{spec}': {e}"))
     })?;
-    if let Some(version) = allowed.iter().rev().find(|version| req.matches(version)) {
+    let matched = if policy.resolution_mode() == lpm_resolver::ResolutionMode::LowestDirect {
+        allowed.iter().find(|version| req.matches(version))
+    } else {
+        allowed.iter().rev().find(|version| req.matches(version))
+    };
+    if let Some(version) = matched {
         return Ok(version.to_string());
     }
     if let Some(blocked) = newest_published_version(metadata, |version| req.matches(version)) {
@@ -325,12 +346,17 @@ impl AllowedVersions {
             None
         };
 
+        let check_policy = policy.time_cutoff_applies_to_package(canonical)
+            && !(policy.before_cutoff_nanos().is_none()
+                && metadata.time.is_empty()
+                && !policy
+                    .metadata_may_need_release_times(canonical, metadata.modified.as_deref()));
         let mut versions = Vec::with_capacity(metadata.versions.len());
         for version in metadata.versions.keys() {
             let Ok(parsed) = Version::parse(version) else {
                 continue;
             };
-            if version_allowed_by_policy(canonical, metadata, version, policy) {
+            if !check_policy || version_allowed_by_policy(canonical, metadata, version, policy) {
                 versions.push(parsed);
             }
         }
@@ -361,15 +387,24 @@ pub(crate) fn allowed_version_index(
         .filter(|version| version_allowed_by_policy(&canonical, metadata, version, policy))
         .map(str::to_string)
         .or_else(|| {
-            versions
-                .iter()
-                .rev()
-                .find(|version| {
-                    tagged_latest
-                        .as_ref()
-                        .is_none_or(|latest| *version <= latest)
-                })
-                .map(ToString::to_string)
+            let prefer_stable = tagged_latest.as_ref().is_none_or(|v| !v.is_prerelease());
+            let find_below_latest = |require_stable: bool| {
+                versions
+                    .iter()
+                    .rev()
+                    .find(|version| {
+                        (!require_stable || !version.is_prerelease())
+                            && tagged_latest
+                                .as_ref()
+                                .is_none_or(|latest| *version <= latest)
+                    })
+                    .map(ToString::to_string)
+            };
+            if prefer_stable {
+                find_below_latest(true).or_else(|| find_below_latest(false))
+            } else {
+                find_below_latest(false)
+            }
         });
     if let Some(latest) = latest {
         return Ok(AllowedVersionIndex { latest, versions });
@@ -467,10 +502,11 @@ pub(crate) async fn hydrate_release_times_if_needed(
             .map(|(k, v)| (k.clone(), v.clone())),
     );
 
-    if let Some(version) = metadata
-        .versions
-        .keys()
-        .find(|version| !metadata.time.contains_key(*version))
+    if policy.before_cutoff_nanos().is_none()
+        && let Some(version) = metadata
+            .versions
+            .keys()
+            .find(|version| !metadata.time.contains_key(*version))
     {
         return Err(LpmError::Registry(format!(
             "registry returned incomplete release-time metadata for '{}@{version}'",
@@ -540,15 +576,21 @@ fn version_allowed_by_policy(
     version: &str,
     policy: &ResolverPolicy,
 ) -> bool {
+    if !policy.time_cutoff_applies_to_package(canonical) {
+        return true;
+    }
     let Ok(parsed_version) = lpm_resolver::NpmVersion::parse(version) else {
         return false;
     };
+    let published_at = metadata.time.get(version).map(String::as_str);
+    if published_at.is_none()
+        && policy.before_cutoff_nanos().is_none()
+        && !policy.metadata_may_need_release_times(canonical, metadata.modified.as_deref())
+    {
+        return true;
+    }
     matches!(
-        policy.release_time_status_for_package_version(
-            canonical,
-            &parsed_version,
-            metadata.time.get(version).map(String::as_str)
-        ),
+        policy.release_time_status_for_package_version(canonical, &parsed_version, published_at),
         ReleaseTimeStatus::Allowed
     )
 }
@@ -585,6 +627,28 @@ fn policy_blocked_error(
             "published too recently for minimumReleaseAge; {remaining_secs}s remaining (minimumReleaseAge={}s)",
             policy.minimum_release_age_secs()
         ),
+        ReleaseTimeStatus::BeforeMissingTime => format!(
+            "missing publish time for --before {}",
+            lpm_resolver::format_before_cutoff_nanos_rfc3339(
+                policy.before_cutoff_nanos().unwrap_or_default()
+            )
+        ),
+        ReleaseTimeStatus::AfterBefore { published_unix } => {
+            let published_str = metadata
+                .time
+                .get(version)
+                .and_then(|raw| lpm_resolver::parse_npm_time_nanos(raw))
+                .map_or_else(
+                    || lpm_resolver::format_before_cutoff_rfc3339(published_unix),
+                    lpm_resolver::format_before_cutoff_nanos_rfc3339,
+                );
+            format!(
+                "published at {published_str} after --before {}",
+                lpm_resolver::format_before_cutoff_nanos_rfc3339(
+                    policy.before_cutoff_nanos().unwrap_or_default()
+                )
+            )
+        }
     };
     resolution_error(
         metadata,
@@ -875,5 +939,35 @@ mod tests {
         )
         .await
         .expect("direct specs with existing times must not trigger network hydration");
+    }
+
+    #[test]
+    fn bare_before_fallback_prefers_stable_release_over_newer_prerelease_below_blocked_latest() {
+        let metadata: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "stable-fallback",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": {
+                "1.9.0": { "name": "stable-fallback", "version": "1.9.0" },
+                "2.0.0-rc.1": { "name": "stable-fallback", "version": "2.0.0-rc.1" },
+                "2.0.0": { "name": "stable-fallback", "version": "2.0.0" }
+            },
+            "time": {
+                "1.9.0": "2025-01-01T00:00:00.000Z",
+                "2.0.0-rc.1": "2025-06-01T00:00:00.000Z",
+                "2.0.0": "2026-06-01T00:00:00.000Z"
+            }
+        }))
+        .unwrap();
+        let cutoff = lpm_resolver::parse_before_cutoff_nanos("2026-01-01").unwrap();
+        let policy = ResolverPolicy::default().with_before_cutoff_nanos(Some(cutoff));
+
+        assert_eq!(
+            latest_allowed_version(&metadata, &policy).as_deref(),
+            Some("1.9.0")
+        );
+        assert_eq!(
+            latest_allowed_version_or_policy_error(&metadata, &policy).unwrap(),
+            "1.9.0"
+        );
     }
 }

@@ -326,6 +326,7 @@ async fn install_dlx_target(
             manifest_finalizer: None,
             skip_root_lifecycle: false,
             resolution_mode_override: Some(lpm_resolver::ResolutionMode::Highest),
+            before_cutoff_nanos: None,
         }),
         lpm_common::LpmRoot::from_env()?,
     )

@@ -9,6 +9,7 @@ use miette::Result;
 mod added_sources_state;
 mod auth;
 mod auth_storage_notice;
+mod before_config;
 pub mod build_state;
 mod build_version;
 pub mod capability;

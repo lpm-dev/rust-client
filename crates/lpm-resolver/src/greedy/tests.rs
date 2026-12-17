@@ -417,6 +417,9 @@ fn picked(p: VersionPick) -> NpmVersion {
         VersionPick::BlockedByReleaseAge { version, .. } => {
             panic!("expected Picked, got release-age block for {version}")
         }
+        VersionPick::BlockedByBeforeCutoff { version, .. } => {
+            panic!("expected Picked, got --before block for {version}")
+        }
         VersionPick::BlockedByTrustPolicy { version, reason } => {
             panic!("expected Picked, got trust-policy block for {version}: {reason}")
         }

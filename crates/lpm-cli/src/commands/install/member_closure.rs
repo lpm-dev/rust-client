@@ -45,6 +45,7 @@ pub(super) struct MemberClosureOptions<'a> {
     pub(super) audit_after_install: bool,
     pub(super) skip_root_lifecycle: bool,
     pub(super) resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
+    pub(super) before_cutoff_nanos: Option<i128>,
 }
 
 impl MemberClosureOptions<'_> {
@@ -82,6 +83,7 @@ impl MemberClosureOptions<'_> {
             firewall_bypass_report: None,
             skip_root_lifecycle: self.skip_root_lifecycle,
             resolution_mode_override: self.resolution_mode_override,
+            before_cutoff_nanos: self.before_cutoff_nanos,
         }
     }
 }

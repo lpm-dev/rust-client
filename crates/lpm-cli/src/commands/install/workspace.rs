@@ -1743,7 +1743,11 @@ fn workspace_member_cache_info(
         peer_dependencies: Vec::new(),
         node_engine: None,
         platform: None,
-        dist: lpm_resolver::CachedDistInfo::default(),
+        dist: lpm_resolver::CachedDistInfo {
+            published_at: Some("1970-01-01T00:00:00.000Z".to_string()),
+            published_at_unix: Some(0),
+            ..lpm_resolver::CachedDistInfo::default()
+        },
     };
     Some(lpm_resolver::CachedPackageInfo::from_manifest_versions(
         Some("1970-01-01T00:00:00.000Z".to_string()),

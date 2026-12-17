@@ -902,6 +902,18 @@ async fn run_locked(
             }
         };
     }
+    if let AddTarget::Npm { spec } = &target
+        && resolver_policy.has_time_cutoff()
+    {
+        let route = route_table.route_for_package(spec);
+        crate::release_age_selection::hydrate_release_times_if_needed(
+            client,
+            &mut metadata,
+            &resolver_policy,
+            crate::release_age_selection::ReleaseTimeMetadataSource::Routed(&route),
+        )
+        .await?;
+    }
     let version = if let Some(v) = &version_spec {
         crate::release_age_selection::resolve_version_spec_with_policy(
             &metadata,

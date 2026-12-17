@@ -422,6 +422,10 @@ pub(crate) struct CiArgs {
     )]
     pub(crate) resolution_mode: Option<lpm_resolver::ResolutionMode>,
 
+    /// Require all locked registry versions to have been published at or before this ISO-8601 date (`YYYY-MM-DD`) or RFC 3339 timestamp.
+    #[arg(long, value_name = "ISO-8601")]
+    pub(crate) before: Option<String>,
+
     /// Skip the provenance-drift check for this package name.
     #[arg(long, value_name = "PKG")]
     pub(crate) ignore_provenance_drift: Vec<String>,

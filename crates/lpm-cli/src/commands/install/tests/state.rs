@@ -597,6 +597,7 @@ fn the_up_to_date_check_refuses_a_lockfile_whose_roots_miss_the_manifest() {
         min_release_age: None,
         min_release_age_exclude: Vec::new(),
         resolution_mode: None,
+        before: None,
         linker: None,
         no_engine_strict: false,
     };
@@ -631,6 +632,7 @@ fn the_up_to_date_check_compares_catalog_dependencies_with_the_lockfiles_catalog
         min_release_age: None,
         min_release_age_exclude: Vec::new(),
         resolution_mode: None,
+        before: None,
         linker: None,
         no_engine_strict: false,
     };
@@ -716,6 +718,7 @@ fn the_up_to_date_check_accepts_a_catalog_override_of_a_transitive_dependency() 
         min_release_age: None,
         min_release_age_exclude: Vec::new(),
         resolution_mode: None,
+        before: None,
         linker: None,
         no_engine_strict: false,
     };
@@ -782,6 +785,7 @@ fn the_up_to_date_check_accepts_an_unapplied_catalog_override_of_a_direct_depend
         min_release_age: None,
         min_release_age_exclude: Vec::new(),
         resolution_mode: None,
+        before: None,
         linker: None,
         no_engine_strict: false,
     };
@@ -817,6 +821,7 @@ fn sync_noop_bails_out_when_global_config_enables_strict_release_age() {
         min_release_age: None,
         min_release_age_exclude: Vec::new(),
         resolution_mode: None,
+        before: None,
         linker: None,
         no_engine_strict: false,
     };
@@ -853,6 +858,7 @@ fn sync_noop_bails_out_when_global_config_enables_strict_release_age() {
         &[],
         false,
         lpm_resolver::ResolutionMode::Highest,
+        None,
     )
     .unwrap();
     let hash_path = project.path().join(".lpm/install-hash");
