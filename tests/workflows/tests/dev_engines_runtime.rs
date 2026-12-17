@@ -1360,6 +1360,116 @@ fn dev_engines_runtime_direct_sync_warn_fallback_inherits_workspace_root_pin() {
         String::from_utf8_lossy(&warn_direct.stdout),
         String::from_utf8_lossy(&warn_direct.stderr)
     );
+
+    // Sync-to-async warn fallback must not emit duplicate "Using Node.js" lines
+    // when a sibling runtime is already ready on the initial sync pass.
+    ws.write_file(
+        "packages/w2/package.json",
+        r#"{
+            "name": "pkg-w2",
+            "version": "1.0.0",
+            "scripts": { "check": "node -v" },
+            "devEngines": {
+                "runtime": [
+                    { "name": "bun", "version": ">=99.0.0", "onFail": "download" },
+                    { "name": "node", "version": ">=99.0.0", "onFail": "warn" }
+                ]
+            }
+        }"#,
+    );
+    ws.write_file("packages/w2/.nvmrc", "22\n");
+    let single_using = lpm(&ws)
+        .current_dir(ws.path().join("packages/w2"))
+        .env("LPM_HOME", lpm_home.path())
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .env("PATH", &test_path)
+        .args(["run", "check"])
+        .output()
+        .expect("spawn direct warn fallback with ready sibling");
+    assert!(
+        single_using.status.success(),
+        "warn fallback with ready sibling must succeed: {}",
+        String::from_utf8_lossy(&single_using.stderr)
+    );
+    let using_count = String::from_utf8_lossy(&single_using.stderr)
+        .matches("Using Node.js")
+        .count();
+    assert_eq!(
+        using_count,
+        1,
+        "sync-to-async warn fallback must print `Using Node.js` exactly once, got stderr: {}",
+        String::from_utf8_lossy(&single_using.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dev_engines_runtime_cold_incompatible_root_pin_keeps_member_download_when_auto_install_enabled()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let lpm_home = tempfile::tempdir().unwrap();
+    let managed_ver = "22.16.0";
+    let bin_dir = lpm_home
+        .path()
+        .join("runtimes/node")
+        .join(managed_ver)
+        .join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let managed_node = bin_dir.join("node");
+    std::fs::write(&managed_node, format!("#!/bin/sh\necho v{managed_ver}\n")).unwrap();
+    std::fs::set_permissions(&managed_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cold_ws = TempProject::empty(
+        r#"{
+            "name": "ws-cold-enabled",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    cold_ws.write_file(".nvmrc", "18\n");
+    cold_ws.write_file(
+        "packages/a/package.json",
+        r#"{
+            "name": "pkg-a",
+            "version": "1.0.0",
+            "scripts": { "check": "node -v" },
+            "devEngines": {
+                "runtime": [
+                    { "name": "node", "version": ">=22.0.0", "onFail": "download" },
+                    { "name": "bun", "version": ">=99.0.0", "onFail": "error" }
+                ]
+            }
+        }"#,
+    );
+    let fake_sys = tempfile::tempdir().unwrap();
+    let sys_node = fake_sys.path().join("node");
+    std::fs::write(&sys_node, "#!/bin/sh\necho v22.0.0\n").unwrap();
+    std::fs::set_permissions(&sys_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let test_path = format!(
+        "{}:{}",
+        fake_sys.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let out = lpm(&cold_ws)
+        .current_dir(cold_ws.path().join("packages/a"))
+        .env("LPM_HOME", lpm_home.path())
+        .env("PATH", &test_path)
+        .args(["run", "check"])
+        .output()
+        .expect("spawn direct run with auto-install enabled and cold incompatible root pin");
+    assert!(
+        out.status.success(),
+        "cold incompatible root .nvmrc must keep member >=22 selector and use managed 22.16.0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("v22.16.0"),
+        "expected managed v22.16.0 instead of system v22.0.0 or incompatible root 18, got stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[cfg(unix)]

@@ -127,10 +127,14 @@ fn selector_spec_provably_satisfies_constraint(
     }
 
     let trimmed = selector_spec.trim();
-    let (range_op, rest) = if let Some(rest) = trimmed.strip_prefix('^') {
+    let (range_op, rest) = if let Some(rest) = trimmed.strip_prefix("~>") {
+        (Some('~'), rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix('^') {
         (Some('^'), rest.trim())
     } else if let Some(rest) = trimmed.strip_prefix('~') {
         (Some('~'), rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix('=') {
+        (None, rest.trim())
     } else {
         (None, trimmed)
     };
@@ -155,7 +159,7 @@ fn selector_spec_provably_satisfies_constraint(
                 Ok(true)
             );
         }
-        (None | Some('^'), None, None, None) => {
+        (None | Some('^') | Some('~'), None, None, None) => {
             (format!("{major}.0.0"), format!("{major}.9999.9999"))
         }
         (None | Some('~'), Some(minor_str), None, None) => {
@@ -1656,7 +1660,8 @@ mod tests {
     }
 
     #[test]
-    fn selector_spec_provably_satisfies_constraint_handles_ranges_disjunctions_and_locked_pins() {
+    fn selector_spec_provably_satisfies_constraint_proves_ranges_and_rejects_non_convex_disjunctions()
+     {
         let node = lpm_runtime::detect::RuntimeKind::Node;
         let bun = lpm_runtime::detect::RuntimeKind::Bun;
         assert!(selector_spec_provably_satisfies_constraint(
@@ -1666,6 +1671,18 @@ mod tests {
             node, "^22.1.0", ">=22.0.0", None
         ));
         assert!(selector_spec_provably_satisfies_constraint(
+            node, "~22", ">=20.0.0", None
+        ));
+        assert!(selector_spec_provably_satisfies_constraint(
+            node, "~>22", ">=20.0.0", None
+        ));
+        assert!(selector_spec_provably_satisfies_constraint(
+            node, "~>22.1.0", ">=20.0.0", None
+        ));
+        assert!(selector_spec_provably_satisfies_constraint(
+            node, "=22.1.0", ">=22.0.0", None
+        ));
+        assert!(selector_spec_provably_satisfies_constraint(
             bun,
             "bun-v1.1.0",
             ">=1.0.0",
@@ -1673,6 +1690,12 @@ mod tests {
         ));
         assert!(!selector_spec_provably_satisfies_constraint(
             node, "^22", "^20.0.0", None
+        ));
+        assert!(!selector_spec_provably_satisfies_constraint(
+            node, "~22", "^20.0.0", None
+        ));
+        assert!(!selector_spec_provably_satisfies_constraint(
+            node, "~>22.1.0", ">=22.2.0", None
         ));
         // Non-convex disjunctions must not be assumed convex from endpoints alone.
         assert!(!selector_spec_provably_satisfies_constraint(
