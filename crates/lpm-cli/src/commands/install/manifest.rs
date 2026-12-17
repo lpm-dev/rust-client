@@ -1517,6 +1517,7 @@ pub(crate) struct AddInstallOptions {
     pub(crate) linker_override: Option<lpm_linker::LinkerMode>,
     pub(crate) no_security_summary: bool,
     pub(crate) auto_build: bool,
+    pub(crate) before_cutoff_unix: Option<i64>,
 }
 
 /// Install specific packages: add them to package.json then run full install.
@@ -1771,16 +1772,16 @@ pub async fn run_add_packages(
             // does not suppress a needed re-resolve.
             let mut direct_versions: HashMap<String, lpm_semver::Version> = HashMap::new();
             let finalized_in_pipeline = std::sync::atomic::AtomicBool::new(false);
-            let caller_context = InstallCallerContext::from(route_table).with_manifest_finalizer(
-                AddManifestFinalizer {
+            let caller_context = InstallCallerContext::from(route_table)
+                .with_before_cutoff_unix(install_options.before_cutoff_unix)
+                .with_manifest_finalizer(AddManifestFinalizer {
                     staged: &staged,
                     save_flags,
                     save_config,
                     catalog_policy: &catalog_policy,
                     cleanup_unused_catalogs: true,
                     finalized: &finalized_in_pipeline,
-                },
-            );
+                });
             let installed = run_with_options_with_lpm_root(
                 client,
                 project_dir,
@@ -2522,6 +2523,7 @@ pub async fn run_install_filtered_add(
                                 HashMap::new();
                             let capture = json_output.then(report_capture::new_capture);
                             let caller_context = InstallCallerContext::from(route_table_cloned)
+                                .with_before_cutoff_unix(install_options.before_cutoff_unix)
                                 .with_manifest_finalizer(AddManifestFinalizer {
                                     staged: staged.as_ref(),
                                     save_flags,
@@ -2660,6 +2662,7 @@ pub async fn run_install_filtered_add(
                     let mut direct_versions: HashMap<String, lpm_semver::Version> = HashMap::new();
                     let capture = json_output.then(report_capture::new_capture);
                     let caller_context = InstallCallerContext::from(route_table.clone())
+                        .with_before_cutoff_unix(install_options.before_cutoff_unix)
                         .with_manifest_finalizer(AddManifestFinalizer {
                             staged,
                             save_flags,
@@ -2757,6 +2760,7 @@ pub async fn run_install_filtered_add(
                     verbose,
                     audit_after_install,
                     skip_root_lifecycle: false,
+                    before_cutoff_unix: install_options.before_cutoff_unix,
                 };
                 super::member_closure::install_graph_linked_members(
                     active_client,

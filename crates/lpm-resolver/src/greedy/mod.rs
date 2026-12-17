@@ -104,6 +104,12 @@ pub enum ExperimentalVersionSelection {
         remaining_secs: u64,
         minimum_secs: u64,
     },
+    BlockedByBeforeCutoff {
+        version: NpmVersion,
+        before_cutoff_unix: i64,
+        published_unix: Option<i64>,
+        missing_time: bool,
+    },
     BlockedByTrustPolicy {
         version: NpmVersion,
         reason: String,
@@ -158,6 +164,17 @@ impl From<version::VersionPick> for ExperimentalVersionSelection {
                 version,
                 remaining_secs,
                 minimum_secs,
+            },
+            version::VersionPick::BlockedByBeforeCutoff {
+                version,
+                before_cutoff_unix,
+                published_unix,
+                missing_time,
+            } => Self::BlockedByBeforeCutoff {
+                version,
+                before_cutoff_unix,
+                published_unix,
+                missing_time,
             },
             version::VersionPick::BlockedByTrustPolicy { version, reason } => {
                 Self::BlockedByTrustPolicy { version, reason }

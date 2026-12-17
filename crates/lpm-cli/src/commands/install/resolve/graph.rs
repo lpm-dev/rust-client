@@ -344,6 +344,46 @@ fn select_version_from_info(
                 ))
             }
         }
+        lpm_resolver::ExperimentalVersionSelection::BlockedByBeforeCutoff {
+            version,
+            before_cutoff_unix,
+            published_unix,
+            missing_time,
+        } => {
+            if request.optional {
+                Ok(None)
+            } else {
+                let reason = if missing_time {
+                    format!(
+                        "experimental resolver: {}@{} missing publish time for --before {}",
+                        request.target_name,
+                        version,
+                        lpm_resolver::format_before_cutoff_rfc3339(before_cutoff_unix),
+                    )
+                } else {
+                    match published_unix {
+                        Some(published) => format!(
+                            "experimental resolver: {}@{} published at {} after --before {}",
+                            request.target_name,
+                            version,
+                            lpm_resolver::format_before_cutoff_rfc3339(published),
+                            lpm_resolver::format_before_cutoff_rfc3339(before_cutoff_unix),
+                        ),
+                        None => format!(
+                            "experimental resolver: {}@{} published after --before {}",
+                            request.target_name,
+                            version,
+                            lpm_resolver::format_before_cutoff_rfc3339(before_cutoff_unix),
+                        ),
+                    }
+                };
+                Err(request_resolution_error(
+                    request,
+                    ResolutionFailureKind::PolicyBlocked,
+                    reason,
+                ))
+            }
+        }
         lpm_resolver::ExperimentalVersionSelection::BlockedByTrustPolicy { version, reason } => {
             if request.optional {
                 Ok(None)

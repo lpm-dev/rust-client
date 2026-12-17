@@ -2834,23 +2834,31 @@ pub(crate) fn release_age_freshness_key(
     policy: crate::release_age_config::ReleaseAgePolicy,
     excludes: &[String],
     allow_new: bool,
+    before_cutoff_unix: Option<i64>,
 ) -> Option<String> {
-    if !policy.is_strict() || min_age_secs == 0 || allow_new {
-        return None;
+    let strict_part = if !policy.is_strict() || min_age_secs == 0 || allow_new {
+        None
+    } else {
+        let mut normalized: Vec<&str> = excludes.iter().map(String::as_str).collect();
+        normalized.sort_unstable();
+        normalized.dedup();
+        let mut hasher = Sha256::new();
+        for selector in normalized {
+            hasher.update(selector.as_bytes());
+            hasher.update(b"\x00");
+        }
+        let digest = hasher.finalize();
+        Some(format!(
+            "strict:{min_age_secs}:{}",
+            hex::encode(&digest[..8])
+        ))
+    };
+    match (strict_part, before_cutoff_unix) {
+        (Some(strict), Some(before)) => Some(format!("{strict}:before:{before}")),
+        (Some(strict), None) => Some(strict),
+        (None, Some(before)) => Some(format!("before:{before}")),
+        (None, None) => None,
     }
-    let mut normalized: Vec<&str> = excludes.iter().map(String::as_str).collect();
-    normalized.sort_unstable();
-    normalized.dedup();
-    let mut hasher = Sha256::new();
-    for selector in normalized {
-        hasher.update(selector.as_bytes());
-        hasher.update(b"\x00");
-    }
-    let digest = hasher.finalize();
-    Some(format!(
-        "strict:{min_age_secs}:{}",
-        hex::encode(&digest[..8])
-    ))
 }
 
 /// The libc answers the recorded tree was built with, from its `c:` line.

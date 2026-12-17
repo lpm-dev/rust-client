@@ -3057,7 +3057,7 @@ fn release_age_names_from_root_deps(
     root_deps: &HashMap<String, String>,
     policy: &ResolverPolicy,
 ) -> Vec<String> {
-    if !policy.release_age_active() {
+    if !policy.has_time_cutoff() {
         return Vec::new();
     }
     let mut names: Vec<String> = root_deps
@@ -3070,7 +3070,7 @@ fn release_age_names_from_root_deps(
             // versions past the cutoff for the packages named here, so only
             // packages the age is enforced on may be named.
             if matches!(&canonical, CanonicalKey::Npm { .. })
-                && policy.release_age_applies_to_package(&canonical)
+                && policy.time_cutoff_applies_to_package(&canonical)
             {
                 Some(candidate)
             } else {
@@ -3757,7 +3757,7 @@ pub(super) async fn resolve_fused_pass(
     } else {
         release_age_names_from_root_deps(&state.root_deps, &policy)
     };
-    let release_age_cutoff_unix = policy.release_age_cutoff_unix();
+    let release_age_cutoff_unix = policy.effective_global_time_cutoff_unix();
     let mut tree_status_cache = super::tree_policy::TreeStatusCache::default();
     // Hydration runs once per request, and once more when other answers merge
     // in versions it hadn't seen; a request that still lacks the metadata a

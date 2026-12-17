@@ -179,6 +179,7 @@ pub async fn run(
     dry_run: bool,
     interactive: bool,
     yes: bool,
+    before_cutoff_unix: Option<i64>,
     json_output: bool,
 ) -> Result<(), LpmError> {
     let started_at = Instant::now();
@@ -293,12 +294,17 @@ pub async fn run(
         LpmError::PackageJson(format!("failed to parse package overrides: {error}"))
     })?;
 
-    let release_age_policy = crate::release_age_selection::resolver_policy_for_project(
-        project_dir,
-        None,
-        false,
-        json_output,
-    )?;
+    let effective_before =
+        crate::before_config::resolve_effective_before_cutoff_unix(before_cutoff_unix)?;
+    let release_age_policy =
+        crate::release_age_selection::resolver_policy_for_project_with_excludes_and_before(
+            project_dir,
+            None,
+            &[],
+            false,
+            effective_before,
+            json_output,
+        )?;
     // Read lockfile ONCE
     let lockfile = read_optional_project_lockfile(project_dir)?;
     let roots = LockfileRootIndex::new(lockfile.as_ref());
@@ -853,7 +859,8 @@ pub async fn run(
                     Some(
                         crate::commands::install::InstallCallerContext::reporting_firewall_bypasses(
                             std::sync::Arc::clone(&firewall_bypass_report),
-                        ),
+                        )
+                        .with_before_cutoff_unix(effective_before),
                     ),
                     lpm_root,
                     ),

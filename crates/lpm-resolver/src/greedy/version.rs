@@ -15,6 +15,13 @@ pub(super) enum VersionPick {
         remaining_secs: u64,
         minimum_secs: u64,
     },
+    /// A satisfying version exists but is blocked by `--before`.
+    BlockedByBeforeCutoff {
+        version: NpmVersion,
+        before_cutoff_unix: i64,
+        published_unix: Option<i64>,
+        missing_time: bool,
+    },
     /// The selected candidate would reduce publisher/provenance trust.
     BlockedByTrustPolicy { version: NpmVersion, reason: String },
 }
@@ -85,6 +92,28 @@ fn find_best_version_with_policy_impl(
                         version: v.clone(),
                         remaining_secs,
                         minimum_secs: policy.minimum_release_age_secs(),
+                    });
+                }
+                continue;
+            }
+            ReleaseTimeStatus::BeforeMissingTime { before_cutoff_unix } => {
+                return VersionPick::BlockedByBeforeCutoff {
+                    version: v.clone(),
+                    before_cutoff_unix,
+                    published_unix: None,
+                    missing_time: true,
+                };
+            }
+            ReleaseTimeStatus::AfterBefore {
+                before_cutoff_unix,
+                published_unix,
+            } => {
+                if first_policy_block.is_none() {
+                    first_policy_block = Some(VersionPick::BlockedByBeforeCutoff {
+                        version: v.clone(),
+                        before_cutoff_unix,
+                        published_unix,
+                        missing_time: false,
                     });
                 }
                 continue;

@@ -1207,7 +1207,7 @@ impl CachedPackageInfo {
         package: &CanonicalKey,
         policy: &ResolverPolicy,
     ) -> bool {
-        if !policy.release_age_active() || policy.release_age_excluded(package) {
+        if !policy.release_times_needed_for_package(package) {
             return false;
         }
         if self.release_metadata_complete {

@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use crate::npm_version::NpmVersion;
 use crate::package::CanonicalKey;
-use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use time::{Date, Month, OffsetDateTime};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PackagePolicyExclusion {
@@ -247,6 +247,7 @@ const RELEASE_AGE_CACHE_CLOCK_MARGIN: Duration = Duration::from_secs(5 * 60);
 pub struct ResolverPolicy {
     minimum_release_age_secs: u64,
     cutoff_unix: Option<i64>,
+    before_cutoff_unix: Option<i64>,
     minimum_release_age_exclude: HashSet<ReleaseAgeExclusion>,
     minimum_release_age_packages: Option<HashSet<CanonicalKey>>,
     /// Packages whose release times the resolver loads although the release
@@ -270,6 +271,7 @@ impl Default for ResolverPolicy {
         Self {
             minimum_release_age_secs: 0,
             cutoff_unix: None,
+            before_cutoff_unix: None,
             minimum_release_age_exclude: HashSet::new(),
             minimum_release_age_packages: None,
             release_time_only_packages: None,
@@ -311,9 +313,10 @@ impl ResolverPolicy {
         };
         let package_extensions_key = self.package_extensions_fingerprint().unwrap_or("");
         format!(
-            "{}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}",
+            "{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}",
             self.minimum_release_age_secs,
             self.cutoff_unix,
+            self.before_cutoff_unix,
             self.trust_policy,
             self.ignore_missing_release_time,
             excludes.join("\0"),
@@ -436,6 +439,7 @@ impl ResolverPolicy {
         Self {
             minimum_release_age_secs,
             cutoff_unix,
+            before_cutoff_unix: None,
             minimum_release_age_exclude: excludes.into_iter().collect(),
             minimum_release_age_packages: packages,
             release_time_only_packages: None,
@@ -448,6 +452,12 @@ impl ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_before_cutoff_unix(mut self, before_cutoff_unix: Option<i64>) -> Self {
+        self.before_cutoff_unix = before_cutoff_unix;
+        self
     }
 
     #[must_use]
@@ -518,6 +528,7 @@ impl ResolverPolicy {
         Self {
             minimum_release_age_secs,
             cutoff_unix: (minimum_release_age_secs > 0).then_some(cutoff_unix),
+            before_cutoff_unix: None,
             minimum_release_age_exclude: HashSet::new(),
             minimum_release_age_packages: None,
             release_time_only_packages: None,
@@ -542,6 +553,7 @@ impl ResolverPolicy {
         Self {
             minimum_release_age_secs,
             cutoff_unix: (minimum_release_age_secs > 0).then_some(cutoff_unix),
+            before_cutoff_unix: None,
             minimum_release_age_exclude: HashSet::new(),
             minimum_release_age_packages: Some(packages.into_iter().collect()),
             release_time_only_packages: None,
@@ -566,6 +578,7 @@ impl ResolverPolicy {
         Self {
             minimum_release_age_secs,
             cutoff_unix: (minimum_release_age_secs > 0).then_some(cutoff_unix),
+            before_cutoff_unix: None,
             minimum_release_age_exclude: excludes.into_iter().map(Into::into).collect(),
             minimum_release_age_packages: None,
             release_time_only_packages: None,
@@ -591,8 +604,78 @@ impl ResolverPolicy {
     }
 
     #[inline]
+    pub fn before_cutoff_unix(&self) -> Option<i64> {
+        self.before_cutoff_unix
+    }
+
+    #[inline]
+    pub fn has_time_cutoff(&self) -> bool {
+        self.cutoff_unix.is_some() || self.before_cutoff_unix.is_some()
+    }
+
+    #[inline]
     pub fn release_age_cutoff_unix(&self) -> Option<i64> {
         self.cutoff_unix
+    }
+
+    /// Publish-time cutoff for Worker batch trimming. When `--before` is
+    /// combined with exclusions or direct-only `minimumReleaseAge`, falls back
+    /// to `before_cutoff_unix` so the Worker never trims a version allowed for
+    /// an excluded or transitive package.
+    #[inline]
+    pub fn effective_global_time_cutoff_unix(&self) -> Option<i64> {
+        match (self.before_cutoff_unix, self.cutoff_unix) {
+            (Some(before), Some(release_age))
+                if self.minimum_release_age_packages.is_none()
+                    && self.minimum_release_age_exclude.is_empty() =>
+            {
+                Some(before.min(release_age))
+            }
+            (Some(before), _) => Some(before),
+            (None, Some(release_age)) => Some(release_age),
+            (None, None) => None,
+        }
+    }
+
+    #[inline]
+    pub fn effective_time_cutoff_unix_for_package(&self, package: &CanonicalKey) -> Option<i64> {
+        let release_age = self
+            .release_age_applies_to_package(package)
+            .then_some(self.cutoff_unix)
+            .flatten();
+        match (self.before_cutoff_unix, release_age) {
+            (Some(before), Some(age)) => Some(before.min(age)),
+            (Some(before), None) => Some(before),
+            (None, Some(age)) => Some(age),
+            (None, None) => None,
+        }
+    }
+
+    #[inline]
+    pub fn time_cutoff_applies_to_package(&self, package: &CanonicalKey) -> bool {
+        self.before_cutoff_unix.is_some() || self.release_age_applies_to_package(package)
+    }
+
+    #[inline]
+    fn effective_release_times_cutoff_for_package(&self, package: &CanonicalKey) -> Option<i64> {
+        let release_age = if self.release_age_applies_to_package(package)
+            || (self.cutoff_unix.is_some()
+                && self
+                    .release_time_only_packages
+                    .as_ref()
+                    .is_some_and(|packages| packages.contains(package))
+                && !self.release_age_excluded(package))
+        {
+            self.cutoff_unix
+        } else {
+            None
+        };
+        match (self.before_cutoff_unix, release_age) {
+            (Some(before), Some(age)) => Some(before.min(age)),
+            (Some(before), None) => Some(before),
+            (None, Some(age)) => Some(age),
+            (None, None) => None,
+        }
     }
 
     #[inline]
@@ -632,15 +715,24 @@ impl ResolverPolicy {
     /// where the age doesn't apply, where a version exclusion could admit a
     /// version younger than it, or where no time is left past the margin.
     pub fn cached_metadata_window(&self, package: &CanonicalKey) -> Option<Duration> {
-        let cutoff_unix = self.cutoff_unix?;
-        if !self.cached_metadata_reuse || !self.release_age_applies_to_package(package) {
+        if !self.cached_metadata_reuse {
             return None;
         }
-        let version_excluded = self.minimum_release_age_exclude.iter().any(|exclusion| {
-            matches!(exclusion, ReleaseAgeExclusion::Version { package: excluded, .. } if excluded == package)
-        });
-        if version_excluded {
-            return None;
+        let cutoff_unix = self.effective_time_cutoff_unix_for_package(package)?;
+        // A version exclusion on `minimumReleaseAge` can admit a version
+        // younger than `cutoff_unix` only when `minimumReleaseAge` is the
+        // stricter cutoff; `--before` has no version exclusions.
+        let release_age_is_stricter = self.release_age_applies_to_package(package)
+            && self
+                .cutoff_unix
+                .is_some_and(|age| self.before_cutoff_unix.is_none_or(|before| age < before));
+        if release_age_is_stricter {
+            let version_excluded = self.minimum_release_age_exclude.iter().any(|exclusion| {
+                matches!(exclusion, ReleaseAgeExclusion::Version { package: excluded, .. } if excluded == package)
+            });
+            if version_excluded {
+                return None;
+            }
         }
         let since_cutoff = OffsetDateTime::now_utc()
             .unix_timestamp()
@@ -661,11 +753,13 @@ impl ResolverPolicy {
         self
     }
 
-    /// Whether the resolver loads `package`'s release times: wherever the
-    /// release age applies, and for the packages a caller judges afterwards.
+    /// Whether the resolver loads `package`'s release times: wherever `--before`
+    /// or `minimumReleaseAge` applies, and for the packages a caller judges
+    /// afterwards.
     #[inline]
     pub fn release_times_needed_for_package(&self, package: &CanonicalKey) -> bool {
-        self.release_age_applies_to_package(package)
+        self.before_cutoff_unix.is_some()
+            || self.release_age_applies_to_package(package)
             || (self.cutoff_unix.is_some()
                 && self
                     .release_time_only_packages
@@ -676,7 +770,8 @@ impl ResolverPolicy {
 
     #[inline]
     pub fn release_age_checks_all_packages(&self) -> bool {
-        self.cutoff_unix.is_some() && self.minimum_release_age_packages.is_none()
+        self.before_cutoff_unix.is_some()
+            || (self.cutoff_unix.is_some() && self.minimum_release_age_packages.is_none())
     }
 
     /// Return true when abbreviated metadata can hide release times newer than the cutoff.
@@ -783,7 +878,10 @@ impl ResolverPolicy {
     }
 
     pub fn release_time_status(&self, published_at: Option<&str>) -> ReleaseTimeStatus {
-        self.release_time_status_inner(published_at)
+        self.release_time_status_unix_with_flags(
+            published_at.and_then(parse_npm_time_unix),
+            self.cutoff_unix.is_some(),
+        )
     }
 
     pub fn release_time_status_for_package(
@@ -791,10 +889,14 @@ impl ResolverPolicy {
         package: &CanonicalKey,
         published_at: Option<&str>,
     ) -> ReleaseTimeStatus {
-        if !self.release_age_applies_to_package(package) {
+        let release_age_applies = self.release_age_applies_to_package(package);
+        if self.before_cutoff_unix.is_none() && !release_age_applies {
             return ReleaseTimeStatus::Allowed;
         }
-        self.release_time_status_inner(published_at)
+        self.release_time_status_unix_with_flags(
+            published_at.and_then(parse_npm_time_unix),
+            release_age_applies,
+        )
     }
 
     pub fn release_time_status_for_package_version(
@@ -803,12 +905,15 @@ impl ResolverPolicy {
         version: &NpmVersion,
         published_at: Option<&str>,
     ) -> ReleaseTimeStatus {
-        if self.release_age_version_excluded(package, version)
-            || !self.release_age_applies_to_package(package)
-        {
+        let release_age_applies = self.release_age_applies_to_package(package)
+            && !self.release_age_version_excluded(package, version);
+        if self.before_cutoff_unix.is_none() && !release_age_applies {
             return ReleaseTimeStatus::Allowed;
         }
-        self.release_time_status_inner(published_at)
+        self.release_time_status_unix_with_flags(
+            published_at.and_then(parse_npm_time_unix),
+            release_age_applies,
+        )
     }
 
     pub(crate) fn release_time_status_unix_for_package_version(
@@ -817,57 +922,58 @@ impl ResolverPolicy {
         version: &NpmVersion,
         published_unix: Option<i64>,
     ) -> ReleaseTimeStatus {
-        if self.release_age_version_excluded(package, version)
-            || !self.release_age_applies_to_package(package)
-        {
+        let release_age_applies = self.release_age_applies_to_package(package)
+            && !self.release_age_version_excluded(package, version);
+        if self.before_cutoff_unix.is_none() && !release_age_applies {
             return ReleaseTimeStatus::Allowed;
         }
-        self.release_time_status_unix_inner(published_unix)
+        self.release_time_status_unix_with_flags(published_unix, release_age_applies)
     }
 
-    fn release_time_status_inner(&self, published_at: Option<&str>) -> ReleaseTimeStatus {
-        let Some(cutoff_unix) = self.cutoff_unix else {
-            return ReleaseTimeStatus::Allowed;
-        };
-        let Some(published_at) = published_at else {
-            return if self.ignore_missing_release_time {
+    fn release_time_status_unix_with_flags(
+        &self,
+        published_unix: Option<i64>,
+        release_age_applies: bool,
+    ) -> ReleaseTimeStatus {
+        let release_age_cutoff = release_age_applies.then_some(self.cutoff_unix).flatten();
+        match (self.before_cutoff_unix, release_age_cutoff) {
+            (None, None) => ReleaseTimeStatus::Allowed,
+            (Some(before_cutoff), release_age_cutoff) => {
+                let Some(published_unix) = published_unix else {
+                    return ReleaseTimeStatus::BeforeMissingTime {
+                        before_cutoff_unix: before_cutoff,
+                    };
+                };
+                if published_unix > before_cutoff {
+                    return ReleaseTimeStatus::AfterBefore {
+                        before_cutoff_unix: before_cutoff,
+                        published_unix: Some(published_unix),
+                    };
+                }
+                if let Some(age_cutoff) = release_age_cutoff
+                    && published_unix > age_cutoff
+                {
+                    return ReleaseTimeStatus::TooNew {
+                        remaining_secs: (published_unix - age_cutoff) as u64,
+                    };
+                }
                 ReleaseTimeStatus::Allowed
-            } else {
-                ReleaseTimeStatus::Missing
-            };
-        };
-        let Some(published_unix) = parse_npm_time_unix(published_at) else {
-            return if self.ignore_missing_release_time {
-                ReleaseTimeStatus::Allowed
-            } else {
-                ReleaseTimeStatus::Missing
-            };
-        };
-        if published_unix <= cutoff_unix {
-            ReleaseTimeStatus::Allowed
-        } else {
-            ReleaseTimeStatus::TooNew {
-                remaining_secs: (published_unix - cutoff_unix) as u64,
             }
-        }
-    }
-
-    fn release_time_status_unix_inner(&self, published_unix: Option<i64>) -> ReleaseTimeStatus {
-        let Some(cutoff_unix) = self.cutoff_unix else {
-            return ReleaseTimeStatus::Allowed;
-        };
-        let Some(published_unix) = published_unix else {
-            return if self.ignore_missing_release_time {
-                ReleaseTimeStatus::Allowed
-            } else {
-                ReleaseTimeStatus::Missing
-            };
-        };
-        if published_unix <= cutoff_unix {
-            ReleaseTimeStatus::Allowed
-        } else {
-            ReleaseTimeStatus::TooNew {
-                remaining_secs: (published_unix - cutoff_unix) as u64,
+            (None, Some(age_cutoff)) => {
+                let Some(published_unix) = published_unix else {
+                    return if self.ignore_missing_release_time {
+                        ReleaseTimeStatus::Allowed
+                    } else {
+                        ReleaseTimeStatus::Missing
+                    };
+                };
+                if published_unix <= age_cutoff {
+                    ReleaseTimeStatus::Allowed
+                } else {
+                    ReleaseTimeStatus::TooNew {
+                        remaining_secs: (published_unix - age_cutoff) as u64,
+                    }
+                }
             }
         }
     }
@@ -878,18 +984,7 @@ impl ResolverPolicy {
         modified: Option<&str>,
         modified_unix: Option<i64>,
     ) -> bool {
-        if !self.release_times_needed_for_package(package) {
-            return false;
-        }
-        self.metadata_modified_after_cutoff(modified, modified_unix)
-    }
-
-    pub(crate) fn metadata_modified_after_cutoff(
-        &self,
-        modified: Option<&str>,
-        modified_unix: Option<i64>,
-    ) -> bool {
-        let Some(cutoff_unix) = self.cutoff_unix else {
+        let Some(cutoff_unix) = self.effective_release_times_cutoff_for_package(package) else {
             return false;
         };
         if modified.is_none() {
@@ -898,16 +993,13 @@ impl ResolverPolicy {
         modified_unix.is_none_or(|modified_unix| modified_unix > cutoff_unix)
     }
 
-    pub(crate) fn metadata_modified_before_or_at_cutoff_for_package(
+    pub fn metadata_modified_before_or_at_cutoff_for_package(
         &self,
         package: &CanonicalKey,
         modified: Option<&str>,
         modified_unix: Option<i64>,
     ) -> bool {
-        if !self.release_age_applies_to_package(package) {
-            return false;
-        }
-        let Some(cutoff_unix) = self.cutoff_unix else {
+        let Some(cutoff_unix) = self.effective_time_cutoff_unix_for_package(package) else {
             return false;
         };
         if modified.is_none() {
@@ -921,7 +1013,16 @@ impl ResolverPolicy {
 pub enum ReleaseTimeStatus {
     Allowed,
     Missing,
-    TooNew { remaining_secs: u64 },
+    TooNew {
+        remaining_secs: u64,
+    },
+    AfterBefore {
+        before_cutoff_unix: i64,
+        published_unix: Option<i64>,
+    },
+    BeforeMissingTime {
+        before_cutoff_unix: i64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -940,10 +1041,84 @@ impl TrustEvidence {
     }
 }
 
-pub(crate) fn parse_npm_time_unix(input: &str) -> Option<i64> {
+pub fn parse_npm_time_unix(input: &str) -> Option<i64> {
     OffsetDateTime::parse(input, &Rfc3339)
         .ok()
         .map(|dt| dt.unix_timestamp())
+}
+
+/// Parses a `--before` / `LPM_BEFORE` cutoff timestamp.
+///
+/// Accepts either a calendar date `YYYY-MM-DD` (interpreted as UTC start of day
+/// `00:00:00Z`) or a full RFC 3339 timestamp with an explicit timezone offset
+/// (`Z` or `±HH:MM`). Naive datetimes without a timezone offset are rejected.
+pub fn parse_before_cutoff_unix(input: &str) -> Result<i64, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "empty --before timestamp; expected YYYY-MM-DD or RFC 3339 with timezone offset (e.g. 2026-01-01T00:00:00Z)"
+                .to_string(),
+        );
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 10 && bytes[4] == b'-' && bytes[7] == b'-' {
+        if !bytes[..4].iter().all(u8::is_ascii_digit)
+            || !bytes[5..7].iter().all(u8::is_ascii_digit)
+            || !bytes[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return Err(format!(
+                "invalid --before date '{trimmed}'; expected YYYY-MM-DD or RFC 3339 with timezone offset"
+            ));
+        }
+        let year: i32 = trimmed[0..4]
+            .parse()
+            .map_err(|_| format!("invalid year in --before date '{trimmed}'"))?;
+        let month_num: u8 = trimmed[5..7]
+            .parse()
+            .map_err(|_| format!("invalid month in --before date '{trimmed}'"))?;
+        let day: u8 = trimmed[8..10]
+            .parse()
+            .map_err(|_| format!("invalid day in --before date '{trimmed}'"))?;
+        let month = Month::try_from(month_num)
+            .map_err(|_| format!("invalid month in --before date '{trimmed}'"))?;
+        let date = Date::from_calendar_date(year, month, day)
+            .map_err(|_| format!("invalid calendar date in --before '{trimmed}'"))?;
+        let dt = date
+            .with_hms(0, 0, 0)
+            .map_err(|_| format!("invalid time for --before date '{trimmed}'"))?
+            .assume_utc();
+        return Ok(dt.unix_timestamp());
+    }
+    if !trimmed.contains(['T', 't']) {
+        return Err(format!(
+            "invalid --before timestamp '{trimmed}'; expected YYYY-MM-DD or RFC 3339 with 'T' separator and timezone offset (e.g. 2026-01-01T00:00:00Z)"
+        ));
+    }
+    OffsetDateTime::parse(trimmed, &Rfc3339)
+        .map(|dt| dt.unix_timestamp())
+        .map_err(|_| {
+            format!(
+                "invalid --before timestamp '{trimmed}'; expected YYYY-MM-DD or RFC 3339 with explicit timezone offset (e.g. 2026-01-01T00:00:00Z)"
+            )
+        })
+}
+
+/// Formats a Unix timestamp as a canonical UTC RFC 3339 string for diagnostics.
+pub fn format_before_cutoff_rfc3339(unix: i64) -> String {
+    OffsetDateTime::from_unix_timestamp(unix).map_or_else(
+        |_| unix.to_string(),
+        |dt| {
+            format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                dt.year(),
+                u8::from(dt.month()),
+                dt.day(),
+                dt.hour(),
+                dt.minute(),
+                dt.second()
+            )
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1153,5 +1328,88 @@ mod tests {
             .expect_err("release-age exclusions must identify one exact release");
 
         assert!(error.contains("exact semantic version"), "got: {error}");
+    }
+
+    #[test]
+    fn parse_before_cutoff_accepts_calendar_dates_and_rfc3339_and_rejects_naive_or_invalid() {
+        assert_eq!(
+            parse_before_cutoff_unix("2026-01-01").unwrap(),
+            1_767_225_600
+        );
+        assert_eq!(
+            parse_before_cutoff_unix("2026-01-01T00:00:00Z").unwrap(),
+            1_767_225_600
+        );
+        assert_eq!(
+            parse_before_cutoff_unix("2026-01-01T02:00:00+02:00").unwrap(),
+            1_767_225_600
+        );
+        assert_eq!(
+            format_before_cutoff_rfc3339(1_767_225_600),
+            "2026-01-01T00:00:00Z"
+        );
+        assert!(parse_before_cutoff_unix("").is_err());
+        assert!(parse_before_cutoff_unix("2026-02-30").is_err());
+        assert!(parse_before_cutoff_unix("2026-01-01T12:00:00").is_err());
+        assert!(parse_before_cutoff_unix("2026-01-01 12:00:00Z").is_err());
+        assert!(parse_before_cutoff_unix("yesterday").is_err());
+    }
+
+    #[test]
+    fn before_cutoff_applies_universally_fails_closed_on_missing_time_and_composes_with_release_age()
+     {
+        let excluded = CanonicalKey::npm("excluded");
+        let transitive = CanonicalKey::npm("transitive");
+        let direct = CanonicalKey::npm("direct");
+        let before = parse_before_cutoff_unix("2026-01-01T00:00:00Z").unwrap();
+        let release_age_ref = before + 86_400;
+        let policy = ResolverPolicy::new_with_release_age_excludes_and_packages_at_unix(
+            3_600,
+            TrustPolicyMode::Off,
+            [ReleaseAgeExclusion::Package(excluded.clone())],
+            [direct.clone()],
+            release_age_ref,
+        )
+        .with_before_cutoff_unix(Some(before));
+
+        assert!(policy.release_times_needed_for_package(&excluded));
+        assert!(policy.release_times_needed_for_package(&transitive));
+        assert!(policy.release_age_checks_all_packages());
+
+        assert_eq!(
+            policy.release_time_status_for_package(&excluded, None),
+            ReleaseTimeStatus::BeforeMissingTime {
+                before_cutoff_unix: before
+            }
+        );
+        assert_eq!(
+            policy.release_time_status_for_package(&transitive, Some("2026-01-01T00:00:01Z")),
+            ReleaseTimeStatus::AfterBefore {
+                before_cutoff_unix: before,
+                published_unix: Some(before + 1),
+            }
+        );
+        assert_eq!(
+            policy.release_time_status_for_package(&transitive, Some("2026-01-01T00:00:00Z")),
+            ReleaseTimeStatus::Allowed
+        );
+
+        let stricter_age = ResolverPolicy::new_with_release_age_excludes_at_unix(
+            86_400,
+            TrustPolicyMode::Off,
+            [],
+            before + 3_600,
+        )
+        .with_before_cutoff_unix(Some(before));
+        assert!(matches!(
+            stricter_age.release_time_status_for_package(&direct, Some("2025-12-31T23:00:00Z")),
+            ReleaseTimeStatus::TooNew { .. }
+        ));
+        assert_ne!(
+            ResolverPolicy::default().workspace_resolution_key(),
+            ResolverPolicy::default()
+                .with_before_cutoff_unix(Some(before))
+                .workspace_resolution_key()
+        );
     }
 }

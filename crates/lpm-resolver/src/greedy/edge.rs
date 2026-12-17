@@ -159,7 +159,9 @@ pub(super) fn process_edge_with_preferred(
                         )
                     }
                     crate::provider::OverrideTargetRejection::MissingReleaseTime
-                    | crate::provider::OverrideTargetRejection::NewerThanKeptDocument => {
+                    | crate::provider::OverrideTargetRejection::NewerThanKeptDocument
+                    | crate::provider::OverrideTargetRejection::BeforeCutoff { .. }
+                    | crate::provider::OverrideTargetRejection::BeforeMissingTime { .. } => {
                         if edge_is_optional_in_context(edge, state) {
                             return Ok(());
                         }
@@ -333,6 +335,21 @@ pub(super) fn process_edge_with_preferred(
             },
             state,
         ),
+        VersionPick::BlockedByBeforeCutoff {
+            version,
+            before_cutoff_unix,
+            published_unix,
+            missing_time,
+        } => handle_policy_blocked(
+            edge,
+            PolicyBlock::BeforeCutoff {
+                version,
+                before_cutoff_unix,
+                published_unix,
+                missing_time,
+            },
+            state,
+        ),
         VersionPick::BlockedByTrustPolicy { version, reason } => {
             handle_policy_blocked(edge, PolicyBlock::TrustPolicy { version, reason }, state)
         }
@@ -457,6 +474,23 @@ fn process_edge_inner(
                         state,
                     );
                 }
+                VersionPick::BlockedByBeforeCutoff {
+                    version,
+                    before_cutoff_unix,
+                    published_unix,
+                    missing_time,
+                } => {
+                    return handle_policy_blocked(
+                        edge,
+                        PolicyBlock::BeforeCutoff {
+                            version,
+                            before_cutoff_unix,
+                            published_unix,
+                            missing_time,
+                        },
+                        state,
+                    );
+                }
                 VersionPick::BlockedByTrustPolicy { version, reason } => {
                     return handle_policy_blocked(
                         edge,
@@ -491,6 +525,33 @@ fn process_edge_inner(
                         version: target_version,
                         remaining_secs,
                         minimum_secs: state.policy.minimum_release_age_secs(),
+                    },
+                    state,
+                );
+            }
+            ReleaseTimeStatus::BeforeMissingTime { before_cutoff_unix } => {
+                return handle_policy_blocked(
+                    edge,
+                    PolicyBlock::BeforeCutoff {
+                        version: target_version,
+                        before_cutoff_unix,
+                        published_unix: None,
+                        missing_time: true,
+                    },
+                    state,
+                );
+            }
+            ReleaseTimeStatus::AfterBefore {
+                before_cutoff_unix,
+                published_unix,
+            } => {
+                return handle_policy_blocked(
+                    edge,
+                    PolicyBlock::BeforeCutoff {
+                        version: target_version,
+                        before_cutoff_unix,
+                        published_unix,
+                        missing_time: false,
                     },
                     state,
                 );

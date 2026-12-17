@@ -4526,7 +4526,7 @@ pub(super) fn pick_speculative_version_with_policy(
         return None;
     }
     let check_release_age =
-        !package_name.is_empty() && policy.release_age_applies_to_package(&canonical);
+        !package_name.is_empty() && policy.time_cutoff_applies_to_package(&canonical);
     if check_release_age && meta.info.needs_release_time_metadata(&canonical, policy) {
         return None;
     }
@@ -4546,7 +4546,14 @@ pub(super) fn pick_speculative_version_with_policy(
             lpm_resolver::ReleaseTimeStatus::Missing => {
                 !policy.metadata_may_need_release_times(&canonical, meta.info.modified.as_deref())
             }
-            lpm_resolver::ReleaseTimeStatus::TooNew { .. } => false,
+            lpm_resolver::ReleaseTimeStatus::BeforeMissingTime { .. } => policy
+                .metadata_modified_before_or_at_cutoff_for_package(
+                    &canonical,
+                    meta.info.modified.as_deref(),
+                    meta.info.modified_unix,
+                ),
+            lpm_resolver::ReleaseTimeStatus::TooNew { .. }
+            | lpm_resolver::ReleaseTimeStatus::AfterBefore { .. } => false,
         }
     };
 

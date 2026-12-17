@@ -1042,6 +1042,7 @@ async fn compute_parity_if_requested(
                 optional_registry_roots.clone(),
             )
             .with_workspace_specs(workspace_specs);
+            let before_cutoff = resolver_policy.before_cutoff_unix();
             let resolve_result =
                 lpm_resolver::resolve_greedy_fused_with_cache_options_and_policy_roots(
                     Arc::clone(&client),
@@ -1067,6 +1068,13 @@ async fn compute_parity_if_requested(
                 &resolve_result.cache,
                 RegistrySourceContext::new(&route_table, client.as_ref()),
             )?;
+            if let Some(before_cutoff) = before_cutoff {
+                super::super::lockfile::backfill_before_cutoff_published_at(
+                    &mut packages,
+                    &resolve_result.cache,
+                    before_cutoff,
+                );
+            }
             let optional_dependency_names =
                 optional_dependency_names_from_resolver_cache(&packages, &resolve_result.cache);
             normalize_install_package_optional_reachability(

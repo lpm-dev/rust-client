@@ -3886,3 +3886,31 @@ fn prefer_offline_flags_parse_and_conflict_with_offline_refresh_and_negation() {
         );
     }
 }
+
+#[test]
+fn before_flag_parses_on_install_ci_upgrade_and_resolve() {
+    let parsed = Cli::try_parse_from(["lpm", "install", "--before", "2026-01-01"]).unwrap();
+    let Some(Commands::Install(args)) = parsed.command else {
+        panic!("expected install");
+    };
+    assert_eq!(args.before.as_deref(), Some("2026-01-01"));
+
+    let parsed = Cli::try_parse_from(["lpm", "ci", "--before=2026-01-01T12:00:00Z"]).unwrap();
+    let Some(Commands::Ci(args)) = parsed.command else {
+        panic!("expected ci");
+    };
+    assert_eq!(args.before.as_deref(), Some("2026-01-01T12:00:00Z"));
+
+    let parsed = Cli::try_parse_from(["lpm", "upgrade", "--before", "2026-01-01"]).unwrap();
+    let Some(Commands::Upgrade(args)) = parsed.command else {
+        panic!("expected upgrade");
+    };
+    assert_eq!(args.before.as_deref(), Some("2026-01-01"));
+
+    let parsed =
+        Cli::try_parse_from(["lpm", "resolve", "lodash@^4.0.0", "--before", "2026-01-01"]).unwrap();
+    let Some(Commands::Resolve(args)) = parsed.command else {
+        panic!("expected resolve");
+    };
+    assert_eq!(args.before.as_deref(), Some("2026-01-01"));
+}

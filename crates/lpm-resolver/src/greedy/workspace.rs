@@ -1005,7 +1005,7 @@ fn projection_satisfies_release_age_policy(
 ) -> bool {
     result.packages.iter().all(|package| {
         let canonical = CanonicalKey::from(&package.package);
-        if !policy.release_age_applies_to_package(&canonical) {
+        if !policy.time_cutoff_applies_to_package(&canonical) {
             return true;
         }
         let status = match result.cache.get(&canonical) {

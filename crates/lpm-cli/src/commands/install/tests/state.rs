@@ -847,6 +847,7 @@ fn sync_noop_bails_out_when_global_config_enables_strict_release_age() {
         crate::release_age_config::ReleaseAgePolicy::Strict,
         &[],
         false,
+        None,
     )
     .unwrap();
     let hash_path = project.path().join(".lpm/install-hash");

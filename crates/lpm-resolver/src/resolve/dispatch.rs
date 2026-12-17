@@ -33,6 +33,31 @@ pub async fn resolve_dependencies_routed(
     .await
 }
 
+pub async fn resolve_dependencies_routed_with_policy(
+    client: Arc<RegistryClient>,
+    dependencies: HashMap<String, String>,
+    route_table: RouteTable,
+    policy: ResolverPolicy,
+) -> Result<ResolveResult, ResolveError> {
+    let shared_cache = Arc::new(dashmap::DashMap::new());
+    crate::greedy::resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
+        client,
+        RootDependencies::required(dependencies),
+        OverrideSet::empty(),
+        route_table,
+        crate::walker::DEFAULT_NPM_FANOUT,
+        None,
+        shared_cache,
+        true,
+        true,
+        policy,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
 /// Resolve with a fully-parsed [`OverrideSet`].
 ///
 /// **Path-selector wiring.** If the override set declares any path
