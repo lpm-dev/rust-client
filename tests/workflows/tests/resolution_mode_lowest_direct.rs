@@ -1039,3 +1039,184 @@ async fn config_list_reports_resolution_mode_and_winning_source() {
     assert_eq!(entry["value"].as_str(), Some("lowest-direct"));
     assert_eq!(entry["source"].as_str(), Some("lpm.toml"));
 }
+
+#[tokio::test]
+async fn deploy_honors_deployed_member_resolution_mode_when_run_from_workspace_root() {
+    let mock = MockRegistry::start().await;
+    mount_npm_package(
+        &mock,
+        "dep-leaf",
+        &[
+            ("1.0.0", "2024-01-01T00:00:00.000Z", serde_json::json!({})),
+            ("1.5.0", "2024-06-01T00:00:00.000Z", serde_json::json!({})),
+        ],
+        "1.5.0",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "deploy-ld-ws",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+  "name": "@ws/app",
+  "version": "1.0.0",
+  "dependencies": { "dep-leaf": "^1.0.0" },
+  "lpm": { "resolutionMode": "lowest-direct" }
+}"#,
+    );
+    project.write_file("packages/app/index.js", "module.exports = 1;\n");
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("workspace install");
+    assert_ok(&install, "workspace install");
+
+    let deploy_dir = tempfile::tempdir().expect("deploy output dir");
+    let out_dir = deploy_dir.path().join("out");
+    let deploy = lpm_with_registry(&project, &mock.url())
+        .args([
+            "deploy",
+            out_dir.to_str().unwrap(),
+            "--filter",
+            "@ws/app",
+            "--force",
+        ])
+        .output()
+        .expect("lpm deploy from workspace root");
+    assert_ok(&deploy, "lpm deploy from workspace root");
+
+    let deployed_lock_text =
+        std::fs::read_to_string(out_dir.join("lpm.lock")).expect("deployed lpm.lock");
+    let deployed_lock =
+        lpm_lockfile::Lockfile::from_toml(&deployed_lock_text).expect("parse deployed lpm.lock");
+    assert_eq!(
+        deployed_lock
+            .importers
+            .get(".")
+            .and_then(|imp| imp.resolution_mode.as_deref()),
+        Some("lowest-direct"),
+        "deployed lockfile must preserve member's lowest-direct mode"
+    );
+    let dep_leaf = deployed_lock
+        .packages
+        .iter()
+        .find(|pkg| pkg.name == "dep-leaf")
+        .expect("dep-leaf in deployed lockfile");
+    assert_eq!(
+        dep_leaf.version, "1.0.0",
+        "lpm deploy from highest workspace root must ship lowest-direct member's 1.0.0"
+    );
+}
+
+#[tokio::test]
+async fn empty_project_under_lowest_direct_stays_fresh_for_verify_deps() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "empty-ld",
+  "version": "1.0.0",
+  "scripts": { "hi": "node -e \"console.log('hi')\"" }
+}"#,
+    );
+    project.write_file("lpm.toml", "resolution-mode = \"lowest-direct\"\n");
+
+    let install = lpm_with_registry(&project, "http://127.0.0.1:9")
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("empty install under lowest-direct");
+    assert_ok(&install, "empty install under lowest-direct");
+
+    let run = lpm_with_registry(&project, "http://127.0.0.1:9")
+        .env("LPM_VERIFY_DEPS_BEFORE_RUN", "error")
+        .args(["run", "hi"])
+        .output()
+        .expect("lpm run with verify-deps=error on empty lowest-direct project");
+    assert_ok(
+        &run,
+        "lpm run with verify-deps=error on empty lowest-direct project",
+    );
+}
+
+#[tokio::test]
+async fn offline_replay_under_strict_release_age_does_not_bypass_online_release_age() {
+    let mock = MockRegistry::start().await;
+    mount_npm_package(
+        &mock,
+        "fresh-pkg",
+        &[
+            ("1.0.0", "2024-01-01T00:00:00.000Z", serde_json::json!({})),
+            ("1.5.0", "2099-01-01T00:00:00.000Z", serde_json::json!({})),
+        ],
+        "1.5.0",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"age-off","version":"1.0.0","dependencies":{"fresh-pkg":"^1.0.0"},"lpm":{"minimumReleaseAgePolicy":"strict"}}"#,
+    );
+    // 1. Initial install caches fresh-pkg@1.5.0 in the store and creates lpm.lock.
+    let first = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("initial install");
+    assert_ok(&first, "initial install");
+    assert_eq!(
+        locked_versions(&project)
+            .get("fresh-pkg")
+            .map(String::as_str),
+        Some("1.5.0")
+    );
+    // Record a future registry-published-at timestamp on fresh-pkg@1.5.0 in lpm.lock.
+    let mut lock = read_lockfile(&project);
+    lock.packages[0].registry_published_at = Some("2099-01-01T00:00:00.000Z".to_string());
+    lock.write_all(&project.path().join("lpm.lock"))
+        .expect("write lockfile with registry-published-at");
+
+    // 2. Remove node_modules and replay offline with strict release-age policy.
+    std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");
+    std::fs::remove_file(project.path().join(".lpm/install-hash")).expect("remove install-hash");
+    let offline = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--offline",
+            "--min-release-age",
+            "7d",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("offline replay under strict release age");
+    assert_ok(&offline, "offline replay under strict release age");
+    let install_hash_after_offline =
+        std::fs::read_to_string(project.path().join(".lpm/install-hash"))
+            .expect("install-hash after offline replay");
+    assert!(
+        !install_hash_after_offline.contains("g:strict:"),
+        "offline replay must not stamp strict release-age validation into .lpm/install-hash:\n{install_hash_after_offline}"
+    );
+
+    // 3. Online install under the same strict release-age policy must NOT treat
+    // the offline proof as having validated release age; it must block fresh-pkg@1.5.0.
+    let online = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--min-release-age",
+            "7d",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("online install under strict release age after offline replay");
+    assert!(
+        !online.status.success(),
+        "online install must still enforce strict release-age after offline replay, but succeeded:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&online.stdout),
+        String::from_utf8_lossy(&online.stderr),
+    );
+}

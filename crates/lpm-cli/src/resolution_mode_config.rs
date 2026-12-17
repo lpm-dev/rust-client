@@ -9,6 +9,7 @@ use crate::commands::config::GlobalConfig;
 pub(crate) const RESOLUTION_MODE_KEY: &str = "resolution-mode";
 pub(crate) const RESOLUTION_MODE_ENV: &str = "LPM_RESOLUTION_MODE";
 pub(crate) const RESOLUTION_MODE_JSON_KEY: &str = "resolutionMode";
+const PKG_JSON_RESOLUTION_MODE_LABEL: &str = "package.json > lpm.resolutionMode";
 
 pub(crate) fn parse_resolution_mode_cli(raw: &str) -> Result<ResolutionMode, String> {
     ResolutionMode::parse_str(raw)
@@ -209,7 +210,29 @@ impl WorkspaceResolutionModeBase {
         cli_override: Option<ResolutionMode>,
         global: Option<&GlobalConfig>,
     ) -> Result<Self, LpmError> {
+        if cli_override.is_some() {
+            return Ok(Self {
+                workspace_root: workspace_root.to_path_buf(),
+                cli_override,
+                env_override: None,
+                ws_package_json: None,
+                ws_pnpm_yaml: None,
+                ws_lpm_toml: None,
+                global: None,
+            });
+        }
         let env_override = read_resolution_mode_env()?;
+        if env_override.is_some() {
+            return Ok(Self {
+                workspace_root: workspace_root.to_path_buf(),
+                cli_override: None,
+                env_override,
+                ws_package_json: None,
+                ws_pnpm_yaml: None,
+                ws_lpm_toml: None,
+                global: None,
+            });
+        }
         let ws_pkg_label = format!(
             "{} > lpm.{RESOLUTION_MODE_JSON_KEY}",
             workspace_root.join("package.json").display()
@@ -223,8 +246,8 @@ impl WorkspaceResolutionModeBase {
         let global_mode = read_resolution_mode_from_global(global)?;
         Ok(Self {
             workspace_root: workspace_root.to_path_buf(),
-            cli_override,
-            env_override,
+            cli_override: None,
+            env_override: None,
             ws_package_json,
             ws_pnpm_yaml,
             ws_lpm_toml,
@@ -266,12 +289,13 @@ impl WorkspaceResolutionModeBase {
             }
             return Ok(self.global.unwrap_or(ResolutionMode::Highest));
         }
-        let pkg_label = format!("package.json > lpm.{RESOLUTION_MODE_JSON_KEY}");
         if let Some(pkg) = member_package {
-            if let Some(mode) = read_package_resolution_mode(pkg, &pkg_label)? {
+            if let Some(mode) = read_package_resolution_mode(pkg, PKG_JSON_RESOLUTION_MODE_LABEL)? {
                 return Ok(mode);
             }
-        } else if let Some(mode) = read_package_json_resolution_mode(member_dir, &pkg_label)? {
+        } else if let Some(mode) =
+            read_package_json_resolution_mode(member_dir, PKG_JSON_RESOLUTION_MODE_LABEL)?
+        {
             return Ok(mode);
         }
         if let Some(mode) = self.ws_package_json {

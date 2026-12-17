@@ -1635,6 +1635,8 @@ pub(super) struct EmptyDependencyInstallInput<'a> {
     pub(super) project_name: Option<&'a str>,
     pub(super) own_workspace_peers: &'a OwnWorkspacePeers,
     pub(super) omit_policy: InstallOmitPolicy,
+    pub(super) release_age_policy_key: Option<&'a str>,
+    pub(super) resolution_mode: lpm_resolver::ResolutionMode,
 }
 
 pub(super) async fn run_empty_dependency_install_phase(
@@ -1665,6 +1667,8 @@ pub(super) async fn run_empty_dependency_install_phase(
         project_name,
         own_workspace_peers,
         omit_policy,
+        release_age_policy_key,
+        resolution_mode,
     } = input;
 
     if cleanup_catalogs_in_pipeline {
@@ -1769,12 +1773,14 @@ pub(super) async fn run_empty_dependency_install_phase(
     // An install that left something out never records the project as up to
     // date, so the next default install links what it omitted.
     if omit_policy.is_default() {
-        write_post_install_hash(
+        write_post_install_hash_with_proof(
             project_dir,
             linker_mode,
             object_integrity_policy,
             security_analysis_policy,
             dependency_engine_policy,
+            release_age_policy_key,
+            None,
         );
         crate::verify_deps::remove_omit_install_state(project_dir);
     } else if !super::workspace::withhold_install_record(project_dir) {
@@ -1784,6 +1790,7 @@ pub(super) async fn run_empty_dependency_install_phase(
             linker_mode,
             object_integrity_policy,
             security_analysis_policy,
+            resolution_mode,
         );
     }
     Ok(())
@@ -1950,7 +1957,7 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) dependency_engine_policy: &'a crate::engine_check::DependencyEnginePolicy,
     pub(super) emit_install_report: bool,
     pub(super) current_importer_snapshot: &'a lpm_lockfile::ImporterSnapshot,
-    pub(super) release_age_policy_key: Option<&'a str>,
+    pub(super) resolution_mode: lpm_resolver::ResolutionMode,
     pub(super) firewall_bypass_report: Option<&'a super::FirewallBypassReport>,
 }
 
@@ -2012,7 +2019,7 @@ pub(super) async fn run_offline_install_phase(
         dependency_engine_policy,
         emit_install_report,
         current_importer_snapshot,
-        release_age_policy_key,
+        resolution_mode,
         firewall_bypass_report,
     } = input;
 
@@ -2473,13 +2480,18 @@ pub(super) async fn run_offline_install_phase(
                     .record_again(project_dir, dependency_engine_policy)
                     .map_err(LpmError::Io)?;
             } else {
+                // Offline replay does not run online release-age enforcement,
+                // so record only the resolution mode without claiming strict
+                // release-age validation succeeded.
+                let offline_mode_key =
+                    crate::install_state::resolution_mode_freshness_key(resolution_mode);
                 write_post_install_hash_with_proof(
                     project_dir,
                     linker_mode,
                     object_integrity_policy,
                     security_analysis_policy,
                     dependency_engine_policy,
-                    release_age_policy_key,
+                    offline_mode_key.as_deref(),
                     None,
                 );
             }
@@ -2491,6 +2503,7 @@ pub(super) async fn run_offline_install_phase(
                 linker_mode,
                 object_integrity_policy,
                 security_analysis_policy,
+                resolution_mode,
             );
         }
     }

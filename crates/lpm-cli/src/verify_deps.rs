@@ -66,6 +66,8 @@ struct OmitInstallState {
     store_version: String,
     #[serde(default)]
     platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolution_mode: Option<String>,
 }
 
 enum FreshnessDecision {
@@ -343,6 +345,7 @@ pub(crate) fn record_omit_install_state(
     linker_mode: lpm_linker::LinkerMode,
     object_integrity_policy: ObjectIntegrityPolicy,
     security_analysis_policy: SecurityAnalysisPolicy,
+    resolution_mode: lpm_resolver::ResolutionMode,
 ) {
     let Ok(pkg_content) = lpm_common::read_text_file_capped(
         &project_dir.join("package.json"),
@@ -370,6 +373,8 @@ pub(crate) fn record_omit_install_state(
         linker: linker_mode.as_str().to_string(),
         store_version: store_version.to_string(),
         platform: current_platform_key(),
+        resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)
+            .map(str::to_string),
     };
     if let Ok(bytes) = serde_json::to_vec(&state) {
         let path = omit_install_state_path(project_dir);
@@ -438,8 +443,28 @@ fn check_omit_install_state(
     } else {
         SecurityAnalysisPolicy::Disabled
     };
+    let workspace_hint = if workspace_detected {
+        crate::resolution_mode_config::WorkspaceRootHint::Discover
+    } else {
+        crate::resolution_mode_config::WorkspaceRootHint::Known(None)
+    };
+    let Ok(current_resolution_mode) =
+        crate::resolution_mode_config::resolve_resolution_mode_with_hint(
+            project_dir,
+            Some(pkg),
+            workspace_hint,
+            None,
+            Some(global),
+        )
+    else {
+        return Some((false, omit_policy));
+    };
+    let resolution_mode_ok =
+        crate::resolution_mode_config::lockfile_resolution_mode(current_resolution_mode)
+            == state.resolution_mode.as_deref();
     let store_version = lpm_store::StoreVersion::from_env();
-    let env_ok = (state.linker.is_empty() || state.linker == linker_mode.as_str())
+    let env_ok = resolution_mode_ok
+        && (state.linker.is_empty() || state.linker == linker_mode.as_str())
         && (state.store_version.is_empty() || state.store_version == store_version.to_string())
         && (state.platform.is_empty() || state.platform == current_platform_key());
     if !env_ok

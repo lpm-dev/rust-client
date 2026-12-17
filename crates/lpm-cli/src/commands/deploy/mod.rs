@@ -203,6 +203,14 @@ pub async fn run(
         return Ok(());
     }
 
+    let source_resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
+        &plan.member_dir,
+        None,
+        None,
+        None,
+        None,
+    )?;
+
     let deploy_progress = (!json_output).then(|| install_ui::spin_line(materialize_message));
 
     // validate_output_dir has already proven this path is outside the source
@@ -245,9 +253,6 @@ pub async fn run(
     let target_set: Vec<String> = vec![plan.output_dir.display().to_string()];
     let firewall_bypass_report =
         std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default());
-
-    let source_resolution_mode =
-        crate::resolution_mode_config::resolve_resolution_mode(cwd, None, None, None, None)?;
 
     let completion = crate::commands::install::run_with_options_with_lpm_root(
         client,

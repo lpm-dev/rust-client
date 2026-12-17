@@ -2359,6 +2359,8 @@ async fn run_with_options_under_store_lock(
             project_name: pkg.name.as_deref(),
             own_workspace_peers: &own_workspace_peers,
             omit_policy,
+            release_age_policy_key: release_age_policy_key.as_deref(),
+            resolution_mode,
         })
         .await?;
         return Ok(InstallCompletion::confirmed());
@@ -2510,7 +2512,7 @@ async fn run_with_options_under_store_lock(
             dependency_engine_policy: dependency_engine_policy.as_ref(),
             emit_install_report,
             current_importer_snapshot: &current_importer_snapshot,
-            release_age_policy_key: release_age_policy_key.as_deref(),
+            resolution_mode,
             firewall_bypass_report: expectations.firewall_bypass_report.as_deref(),
         })
         .await
@@ -3942,6 +3944,7 @@ async fn run_with_options_under_store_lock(
             linker_mode,
             object_integrity_policy,
             security_analysis_policy,
+            resolution_mode,
         );
     }
 
@@ -4030,9 +4033,18 @@ fn is_unbounded_lowest_direct_range(spec: &str) -> bool {
         if all_wild {
             return true;
         }
-        let has_lower_open = branch.contains('>');
-        let has_upper_bound = branch.contains('<');
-        has_lower_open && !has_upper_bound
+        // Under lowest-direct, a branch is lower-unbounded when it specifies
+        // only an upper comparator (`<1.5.0`, `<=2.0.0`) with no lower bound.
+        let has_upper = branch.contains('<');
+        let has_lower = branch.contains('>')
+            || branch.contains('^')
+            || branch.contains('~')
+            || branch.contains(" - ")
+            || branch.split_whitespace().any(|token| {
+                let token = token.trim_start_matches('=');
+                token.starts_with(|c: char| c.is_ascii_digit())
+            });
+        has_upper && !has_lower
     })
 }
 

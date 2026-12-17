@@ -1,23 +1,5 @@
 use super::*;
 
-pub(super) fn write_post_install_hash(
-    project_dir: &Path,
-    linker_mode: lpm_linker::LinkerMode,
-    object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
-    security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
-    dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
-) {
-    write_post_install_hash_with_proof(
-        project_dir,
-        linker_mode,
-        object_integrity_policy,
-        security_analysis_policy,
-        dependency_engine_policy,
-        None,
-        None,
-    );
-}
-
 pub(super) struct PostInstallSyncNoopProofContext<'a> {
     pub(super) routes: &'a lpm_registry::RouteTable,
     pub(super) auto_install_peers: bool,
@@ -855,12 +837,14 @@ pub(super) async fn run_install_freshness_phase(
             false
         };
         if catalogs_cleaned {
-            write_post_install_hash(
+            write_post_install_hash_with_proof(
                 input.project_dir,
                 input.linker_mode,
                 input.object_integrity_policy,
                 input.security_analysis_policy,
                 input.dependency_engine_policy,
+                input.release_age_policy_key,
+                None,
             );
         }
         let attribution = report_pool_install_attribution(

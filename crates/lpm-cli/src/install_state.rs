@@ -1338,7 +1338,7 @@ pub(crate) fn check_install_state_with_content_and_config(
     else {
         return invalid_integrity_state(project_dir, pkg_content, linker_mode);
     };
-    check_install_state_with_paths(
+    let mut install_state = check_install_state_with_paths(
         FreshnessPaths {
             project_dir,
             lockfile: None,
@@ -1357,7 +1357,27 @@ pub(crate) fn check_install_state_with_content_and_config(
         },
         true,
         None,
-    )
+    );
+    if install_state.up_to_date
+        && let Some(recorded) = state.as_deref()
+    {
+        let parsed_pkg = serde_json::from_str::<lpm_workspace::PackageJson>(
+            lpm_common::strip_utf8_bom_str(pkg_content),
+        )
+        .ok();
+        let recorded_mode = parse_recorded_resolution_mode(recorded);
+        let current_mode = crate::resolution_mode_config::resolve_resolution_mode(
+            project_dir,
+            parsed_pkg.as_ref(),
+            None,
+            None,
+            Some(cfg),
+        );
+        if current_mode.ok() != Some(recorded_mode) {
+            install_state.up_to_date = false;
+        }
+    }
+    install_state
 }
 
 /// Invalid-linker freshness signal. Shared by [`check_install_state`]
@@ -2924,6 +2944,17 @@ pub(crate) fn parse_libc_answers_line(content: &str) -> Option<&str> {
         found = Some(rest);
     }
     found
+}
+
+pub(crate) fn resolution_mode_freshness_key(
+    resolution_mode: lpm_resolver::ResolutionMode,
+) -> Option<String> {
+    match resolution_mode {
+        lpm_resolver::ResolutionMode::Highest => None,
+        lpm_resolver::ResolutionMode::LowestDirect => {
+            Some(format!("mode:{}", resolution_mode.as_str()))
+        }
+    }
 }
 
 pub(crate) fn parse_release_age_policy_line(content: &str) -> Option<&str> {

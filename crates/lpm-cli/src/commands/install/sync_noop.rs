@@ -1369,9 +1369,9 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         let lock_path = root.join(lpm_lockfile::LOCKFILE_NAME);
         let lockfile_stamp =
             FileStamp::from_path(&lock_path).ok_or_else(|| "missing lockfile stamp".to_string())?;
-        if lpm_lockfile::Lockfile::read_shared(&lock_path)
-            .is_ok_and(|lockfile| !lockfile.libc_verification_complete())
-        {
+        let committed_lockfile = lpm_lockfile::Lockfile::read_shared(&lock_path)
+            .map_err(|e| format!("read committed lockfile: {e}"))?;
+        if !committed_lockfile.libc_verification_complete() {
             return Err("lockfile has Linux native rows without verified libc".into());
         }
         let (mentions_lpm_scope, has_node_engines) =
@@ -1518,6 +1518,19 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             let target_mode = resolution_mode_base
                 .resolve_for_member(input.path, target_pkg)
                 .map_err(|e| format!("target resolution mode {}: {e}", input.path.display()))?;
+            let expected_mode =
+                crate::resolution_mode_config::lockfile_resolution_mode(target_mode);
+            let importer_key = rel_path.replace('\\', "/");
+            let committed_mode = committed_lockfile
+                .importers
+                .get(&importer_key)
+                .and_then(|importer| importer.resolution_mode.as_deref());
+            if committed_mode != expected_mode {
+                return Err(format!(
+                    "target resolution mode for {} changed after lockfile commit",
+                    input.path.display()
+                ));
+            }
             let (lpm_toml_stamp, pnpm_yaml_stamp) = if rel_path == "." {
                 (None, None)
             } else {
