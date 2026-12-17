@@ -203,6 +203,14 @@ pub async fn run(
         return Ok(());
     }
 
+    let source_resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
+        &plan.member_dir,
+        None,
+        None,
+        None,
+        None,
+    )?;
+
     let deploy_progress = (!json_output).then(|| install_ui::spin_line(materialize_message));
 
     // validate_output_dir has already proven this path is outside the source
@@ -228,6 +236,10 @@ pub async fn run(
         &plan.output_dir,
         dependency_mode,
         no_optional,
+    )?;
+    manifest_rewrite::preserve_deploy_resolution_mode_in_manifest(
+        &plan.output_dir,
+        source_resolution_mode,
     )?;
 
     let (
@@ -307,6 +319,8 @@ pub async fn run(
             firewall_bypass_report: Some(std::sync::Arc::clone(&firewall_bypass_report)),
             manifest_finalizer: None,
             skip_root_lifecycle: false,
+            resolution_mode_override: Some(source_resolution_mode),
+            before_cutoff_nanos: None,
         }),
         lpm_common::LpmRoot::from_dir(plan.output_dir.join(".lpm")),
     )

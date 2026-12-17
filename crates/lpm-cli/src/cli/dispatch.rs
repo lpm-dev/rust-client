@@ -901,7 +901,11 @@ async fn async_main(cli: Cli) -> Result<()> {
                 packages,
                 prefer_offline,
                 no_prefer_offline,
+                resolution_mode,
+                before,
             } = args;
+            let before_cutoff_nanos =
+                crate::before_config::resolve_before_cutoff_nanos(before.as_deref())?;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let config_dir = lpm_workspace::find_project_root(&cwd).unwrap_or_else(|| cwd.clone());
             let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
@@ -911,10 +915,25 @@ async fn async_main(cli: Cli) -> Result<()> {
                 false,
                 None,
             )?;
+            let eff_resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
+                &config_dir,
+                None,
+                None,
+                resolution_mode,
+                None,
+            )?;
             let prefer_offline_client = eff_prefer_offline
                 .then(|| client.clone_with_config().with_prefer_offline(true));
             let client = prefer_offline_client.as_ref().unwrap_or(&client);
-            commands::resolve::run(client, &cwd, &packages, cli.json).await
+            commands::resolve::run(
+                client,
+                &cwd,
+                &packages,
+                eff_resolution_mode,
+                before_cutoff_nanos,
+                cli.json,
+            )
+            .await
         }
         Commands::Install(args) => async {
             let lifecycle_args::InstallArgs {
@@ -937,6 +956,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 no_strict_peer_dependencies,
                 min_release_age,
                 min_release_age_exclude,
+                resolution_mode,
+                before,
                 ignore_provenance_drift,
                 ignore_provenance_drift_all,
                 unverified_provenance,
@@ -988,6 +1009,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                         .into(),
                 });
             }
+            let before_cutoff_nanos =
+                crate::before_config::resolve_before_cutoff_nanos(before.as_deref())?;
 
             // Route `lpm install --global` / `-g` to the persistent
             // IsolatedInstall pipeline. Supports fresh install, upgrade,
@@ -1051,6 +1074,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 overrides.strict_sandbox = strict_sandbox || paranoid;
                 overrides.no_sandbox = no_sandbox;
                 overrides.no_skills = no_skills;
+                overrides.before_cutoff_nanos = before_cutoff_nanos;
 
                 let eff_prefer_offline = !force
                     && crate::prefer_offline_config::resolve_prefer_offline_global(
@@ -1294,6 +1318,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 no_security_summary: no_security_summary
                     || cfg.get_bool("noSecuritySummary").unwrap_or(false),
                 auto_build: auto_build || cfg.get_bool("autoBuild").unwrap_or(false),
+                resolution_mode_override: resolution_mode,
+                before_cutoff_nanos,
             };
 
             let installed = if packages.is_empty() {
@@ -1395,6 +1421,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                                 advisor_override: advisor.clone(),
                                 min_release_age_override,
                                 min_release_age_exclude,
+                                resolution_mode_override: resolution_mode,
                                 drift_ignore_policy,
                                 verify_policy,
                                 omit_policy,
@@ -1406,6 +1433,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                                 workspace_concurrency,
                                 firewall_bypass_report: None,
                                 skip_root_lifecycle: false,
+                                before_cutoff_nanos,
                             },
                         ))
                         .await
@@ -1424,6 +1452,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                                 omit_policy,
                                 force,
                                 dev_preinstall_follows: root_lifecycle.has_dev_preinstall(),
+                                resolution_mode_override: resolution_mode,
                             },
                         )
                         .await?;
@@ -1465,6 +1494,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                             eff_audit_after_install,
                             eff_timing,
                             &[],
+                            resolution_mode,
+                            before_cutoff_nanos,
                         )
                         .await?;
 
@@ -2097,7 +2128,10 @@ async fn async_main(cli: Cli) -> Result<()> {
                 yes,
                 prefer_offline,
                 no_prefer_offline,
+                before,
             } = args;
+            let before_cutoff_nanos =
+                crate::before_config::resolve_before_cutoff_nanos(before.as_deref())?;
             let cwd = package_root_for(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
                 cli.json,
@@ -2120,6 +2154,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 dry_run,
                 interactive,
                 yes,
+                before_cutoff_nanos,
                 cli.json,
             )
             .await
@@ -3236,6 +3271,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 no_strict_peer_dependencies,
                 min_release_age,
                 min_release_age_exclude,
+                resolution_mode,
+                before,
                 ignore_provenance_drift,
                 ignore_provenance_drift_all,
                 unverified_provenance,
@@ -3256,6 +3293,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 paranoid,
                 no_sandbox,
             } = *args;
+            let before_cutoff_nanos =
+                crate::before_config::resolve_before_cutoff_nanos(before.as_deref())?;
             let cli_strict_peer_dependencies =
                 match (strict_peer_dependencies, no_strict_peer_dependencies) {
                     (true, false) => Some(true),
@@ -3407,6 +3446,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                         advisor_override: advisor.clone(),
                         min_release_age_override,
                         min_release_age_exclude,
+                        resolution_mode_override: resolution_mode,
                         drift_ignore_policy,
                         verify_policy,
                         omit_policy,
@@ -3418,6 +3458,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                         workspace_concurrency: None,
                         firewall_bypass_report: None,
                         skip_root_lifecycle: false,
+                        before_cutoff_nanos,
                     },
                 ))
                 .await
@@ -3435,6 +3476,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                         omit_policy,
                         force: false,
                         dev_preinstall_follows: root_lifecycle.has_dev_preinstall(),
+                        resolution_mode_override: resolution_mode,
                     },
                 )
                 .await?;
@@ -3476,6 +3518,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                         eff_audit_after_install,
                         false,
                         &[],
+                        resolution_mode,
+                        before_cutoff_nanos,
                     )
                     .await?;
 

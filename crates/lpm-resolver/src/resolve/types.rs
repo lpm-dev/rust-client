@@ -17,6 +17,12 @@ pub struct RootDependencies {
     /// unchanged while `"-"` overrides can remove promoted transitives and match
     /// parent-scoped selectors like `local-pkg@1>dead`.
     pub(crate) promoted_source_parents: HashMap<String, Vec<(String, Option<NpmVersion>)>>,
+    /// Registry roots promoted from non-registry sources (`file:`, `git:`,
+    /// tarball URLs, injected workspace copies) that were not declared directly
+    /// in the importer's own manifest. Kept separate from `undeclared_names`
+    /// and `promoted_source_parents` so `lowest-direct` treats them as
+    /// transitive even when no overrides are configured.
+    pub(crate) promoted_non_direct_names: HashSet<String>,
     /// For a workspace union, which importer declared each synthetic root.
     pub(crate) union_declarations: Option<UnionDeclarations>,
 }
@@ -75,6 +81,14 @@ impl RootDependencies {
         promoted_source_parents: HashMap<String, Vec<(String, Option<NpmVersion>)>>,
     ) -> Self {
         self.promoted_source_parents = promoted_source_parents;
+        self
+    }
+
+    pub fn with_promoted_non_direct_names(
+        mut self,
+        promoted_non_direct_names: HashSet<String>,
+    ) -> Self {
+        self.promoted_non_direct_names = promoted_non_direct_names;
         self
     }
 

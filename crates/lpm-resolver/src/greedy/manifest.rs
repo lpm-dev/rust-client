@@ -855,21 +855,23 @@ pub(super) fn stale_seed_dependencies(
     canonical: &CanonicalKey,
     range: &NpmRange,
     policy: &ResolverPolicy,
+    is_direct: bool,
 ) -> Vec<(CanonicalKey, NpmRange)> {
     let mut dependencies = Vec::new();
     match view {
         StaleSeedView::History(info) => {
-            let picked = match super::version::find_best_version_with_policy_unprofiled(
-                canonical, info, range, policy,
+            let picked = match super::version::find_best_version_with_policy_unprofiled_for_edge(
+                canonical, info, range, policy, is_direct,
             ) {
                 super::version::VersionPick::Picked(version) => Some(version),
                 // A version that only lacks release times to prove its age is
                 // still the likeliest pick.
-                _ => match super::version::find_best_version_with_policy_unprofiled(
+                _ => match super::version::find_best_version_with_policy_unprofiled_for_edge(
                     canonical,
                     info,
                     range,
-                    &ResolverPolicy::default(),
+                    &ResolverPolicy::default().with_resolution_mode(policy.resolution_mode()),
+                    is_direct,
                 ) {
                     super::version::VersionPick::Picked(version) => Some(version),
                     _ => None,

@@ -608,7 +608,7 @@ impl LpmDependencyProvider {
             return Arc::clone(&cached.versions);
         }
 
-        let versions = if !self.policy.release_age_active()
+        let versions = if !self.policy.has_time_cutoff()
             && !self.policy.trust_policy().is_no_downgrade()
         {
             Arc::clone(&info.versions)

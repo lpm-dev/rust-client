@@ -9,7 +9,9 @@ use crate::install_ui;
 use graph::{Graph, RenderLimits};
 use lpm_common::LpmError;
 use lpm_registry::RegistryClient;
-use lpm_resolver::{CompiledPeerRules, resolve_dependencies_routed};
+use lpm_resolver::{
+    CompiledPeerRules, ResolutionMode, ResolverPolicy, resolve_dependencies_routed_with_policy,
+};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,6 +21,8 @@ pub async fn run(
     client: &RegistryClient,
     project_dir: &Path,
     packages: &[String],
+    resolution_mode: ResolutionMode,
+    before_cutoff_nanos: Option<i128>,
     json_output: bool,
 ) -> Result<(), LpmError> {
     debug_assert!(!packages.is_empty(), "clap requires at least one package");
@@ -66,10 +70,14 @@ pub async fn run(
         ));
     }
     let context = prepare_routed_read_context(client, project_dir, &top_level_specs, json_output)?;
-    let result = resolve_dependencies_routed(
+    let policy = ResolverPolicy::default()
+        .with_resolution_mode(resolution_mode)
+        .with_before_cutoff_nanos(before_cutoff_nanos);
+    let result = resolve_dependencies_routed_with_policy(
         Arc::new(context.client.clone_with_config()),
         deps,
         context.route_table,
+        policy,
     )
     .await
     .map_err(crate::resolver_error::resolver_error_to_lpm)?;

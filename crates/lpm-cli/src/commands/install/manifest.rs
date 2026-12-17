@@ -9,6 +9,7 @@ use super::*;
 /// This string MUST be a valid `node_semver` range so the resolver
 /// accepts it. `*` is the canonical "any version" spec.
 pub(super) const STAGE_PLACEHOLDER: &str = "*";
+pub(super) const STAGE_PLACEHOLDER_LOWEST_DIRECT: &str = "latest";
 
 fn read_manifest_text(path: &Path) -> Result<String, LpmError> {
     match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
@@ -257,6 +258,7 @@ pub(crate) fn stage_packages_to_manifest(
         save_dev,
         flags,
         &CatalogSavePolicy::manual(),
+        STAGE_PLACEHOLDER,
     )
 }
 
@@ -266,6 +268,7 @@ fn stage_packages_with_catalog_policy(
     save_dev: bool,
     flags: crate::save_spec::SaveFlags,
     catalog_policy: &CatalogSavePolicy,
+    bare_placeholder: &str,
 ) -> Result<StagedManifest, LpmError> {
     use crate::save_spec::{UserSaveIntent, parse_user_save_intent};
 
@@ -368,7 +371,7 @@ fn stage_packages_with_catalog_policy(
         // Stage a placeholder; finalize will replace it after the resolver
         // returns the concrete version. The Done-block `+` list confirms
         // every staged package once the resolver lands a real version.
-        doc[dep_key][&name] = serde_json::Value::String(STAGE_PLACEHOLDER.to_string());
+        doc[dep_key][&name] = serde_json::Value::String(bare_placeholder.to_string());
         doc_mutated = true;
         entries.push(StagedEntry {
             name,
@@ -941,33 +944,73 @@ pub(super) async fn resolve_catalog_policy_candidate_version(
     workspace: Option<&lpm_workspace::Workspace>,
     package: &str,
     requested_spec: &str,
+    resolution_mode: lpm_resolver::ResolutionMode,
+    before_cutoff_nanos: Option<i128>,
 ) -> Result<lpm_semver::Version, LpmError> {
     if let Some(version) = matching_workspace_version(workspace, package, requested_spec) {
         return Ok(version);
     }
-    let metadata = if lpm_common::package_name::is_lpm_package(package) {
+    let prefer_lowest = resolution_mode == lpm_resolver::ResolutionMode::LowestDirect;
+    let is_lpm = lpm_common::package_name::is_lpm_package(package);
+    let before_policy = before_cutoff_nanos.map(|cutoff| {
+        lpm_resolver::ResolverPolicy::default()
+            .with_before_cutoff_nanos(Some(cutoff))
+            .with_resolution_mode(resolution_mode)
+    });
+    let route = (!is_lpm).then(|| route_table.route_for_package(package));
+    let mut metadata = if is_lpm {
         let pkg_name = lpm_common::PackageName::parse(package)?;
         client.get_package_metadata(&pkg_name).await?
     } else {
-        let route = route_table.route_for_package(package);
-        client.get_npm_metadata_routed(package, route).await?
+        let route = route.clone().expect("non-lpm package has route");
+        let mut meta = client
+            .get_npm_metadata_routed(package, route.clone())
+            .await?;
+        if let Some(policy) = before_policy.as_ref() {
+            crate::release_age_selection::hydrate_release_times_if_needed(
+                client,
+                &mut meta,
+                policy,
+                crate::release_age_selection::ReleaseTimeMetadataSource::Routed(&route),
+            )
+            .await?;
+        }
+        meta
     };
-    let resolved = match metadata.resolve_version_spec(requested_spec) {
+    let resolve_spec = |meta: &lpm_registry::PackageMetadata| match before_policy.as_ref() {
+        Some(policy) => crate::release_age_selection::resolve_version_spec_with_policy(
+            meta,
+            requested_spec,
+            policy,
+        ),
+        None => meta.resolve_version_spec_with_preference(requested_spec, prefer_lowest),
+    };
+    let resolved = match resolve_spec(&metadata) {
         Ok(version) => version,
         Err(_) if client.prefer_offline() => {
-            let refreshed = if lpm_common::package_name::is_lpm_package(package) {
+            metadata = if is_lpm {
                 let pkg_name = lpm_common::PackageName::parse(package)?;
                 client
                     .revalidate_package_metadata_with_timings(&pkg_name)
                     .await?
                     .metadata
             } else {
-                let route = route_table.route_for_package(package);
-                client
-                    .revalidate_npm_metadata_routed(package, route)
-                    .await?
+                let route = route.expect("non-lpm package has route");
+                let mut meta = client
+                    .revalidate_npm_metadata_routed(package, route.clone())
+                    .await?;
+                if let Some(policy) = before_policy.as_ref() {
+                    crate::release_age_selection::hydrate_release_times_if_needed(
+                        client,
+                        &mut meta,
+                        policy,
+                        crate::release_age_selection::ReleaseTimeMetadataSource::Routed(&route),
+                    )
+                    .await?;
+                }
+                meta
             };
-            refreshed.resolve_version_spec(requested_spec)?
+            resolve_spec(&metadata)?
         }
         Err(error) => return Err(error),
     };
@@ -984,6 +1027,8 @@ pub(super) async fn preflight_catalog_policy_rejection(
     route_table: &RouteTable,
     staged: &StagedManifest,
     catalog_policy: &CatalogSavePolicy,
+    resolution_mode: lpm_resolver::ResolutionMode,
+    before_cutoff_nanos: Option<i128>,
 ) -> Result<(), LpmError> {
     let mut candidate_cache = HashMap::new();
     preflight_catalog_policy_rejection_cached(
@@ -992,18 +1037,26 @@ pub(super) async fn preflight_catalog_policy_rejection(
         staged,
         catalog_policy,
         None,
+        resolution_mode,
+        before_cutoff_nanos,
         &mut candidate_cache,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn preflight_catalog_policy_rejection_cached(
     client: &RegistryClient,
     route_table: &RouteTable,
     staged: &StagedManifest,
     catalog_policy: &CatalogSavePolicy,
     preloaded_workspace: Option<&lpm_workspace::Workspace>,
-    candidate_cache: &mut HashMap<(String, String), lpm_semver::Version>,
+    resolution_mode: lpm_resolver::ResolutionMode,
+    before_cutoff_nanos: Option<i128>,
+    candidate_cache: &mut HashMap<
+        (String, String, lpm_resolver::ResolutionMode),
+        lpm_semver::Version,
+    >,
 ) -> Result<(), LpmError> {
     let forced_catalog = catalog_policy.forced_catalog.as_deref();
     let strict_mode = matches!(catalog_policy.mode, lpm_workspace::CatalogMode::Strict);
@@ -1048,7 +1101,7 @@ async fn preflight_catalog_policy_rejection_cached(
 
         if let Some(catalog_name) = forced_catalog {
             let catalog_range = catalog_policy.catalog_entry(catalog_name, &entry.name)?;
-            let cache_key = (entry.name.clone(), effective_spec.clone());
+            let cache_key = (entry.name.clone(), effective_spec.clone(), resolution_mode);
             let resolved = if let Some(cached) = candidate_cache.get(&cache_key) {
                 cached.clone()
             } else {
@@ -1058,6 +1111,8 @@ async fn preflight_catalog_policy_rejection_cached(
                     workspace,
                     &entry.name,
                     &effective_spec,
+                    resolution_mode,
+                    before_cutoff_nanos,
                 )
                 .await?;
                 candidate_cache.insert(cache_key, version.clone());
@@ -1083,7 +1138,7 @@ async fn preflight_catalog_policy_rejection_cached(
             )));
         };
 
-        let cache_key = (entry.name.clone(), effective_spec.clone());
+        let cache_key = (entry.name.clone(), effective_spec.clone(), resolution_mode);
         let resolved = if let Some(cached) = candidate_cache.get(&cache_key) {
             cached.clone()
         } else {
@@ -1093,6 +1148,8 @@ async fn preflight_catalog_policy_rejection_cached(
                 workspace,
                 &entry.name,
                 &effective_spec,
+                resolution_mode,
+                before_cutoff_nanos,
             )
             .await?;
             candidate_cache.insert(cache_key, version.clone());
@@ -1273,21 +1330,58 @@ pub(super) async fn resolve_lpm_install_preflight(
     client: &RegistryClient,
     package_name: &lpm_common::PackageName,
     range: &str,
+    before_cutoff_nanos: Option<i128>,
 ) -> Result<(lpm_registry::PackageMetadata, String), LpmError> {
+    let before_policy = before_cutoff_nanos.map(|cutoff| {
+        lpm_resolver::ResolverPolicy::default().with_before_cutoff_nanos(Some(cutoff))
+    });
+    let scoped_name = package_name.scoped();
+    let resolve_version = |metadata: &lpm_registry::PackageMetadata| match before_policy.as_ref() {
+        Some(policy) => {
+            metadata
+                .latest_version_tag()
+                .ok_or_else(|| lpm_install_unavailable_error(metadata, &scoped_name))?;
+            let resolved_version = if range == "*" {
+                crate::release_age_selection::latest_allowed_version_or_policy_error(
+                    metadata, policy,
+                )?
+            } else {
+                crate::release_age_selection::resolve_version_spec_with_policy(
+                    metadata, range, policy,
+                )?
+            };
+            metadata.version(&resolved_version).ok_or_else(|| {
+                LpmError::NotFound(format!(
+                    "version {resolved_version} not found for {scoped_name}. Run `lpm info {scoped_name}` to see its published versions."
+                ))
+            })?;
+            Ok(resolved_version)
+        }
+        None => resolve_lpm_install_metadata_version(metadata, package_name, range),
+    };
     let metadata = client.get_package_metadata(package_name).await?;
-    match resolve_lpm_install_metadata_version(&metadata, package_name, range) {
+    match resolve_version(&metadata) {
         Ok(version) => Ok((metadata, version)),
         Err(error)
             if error.is_not_found()
                 || matches!(
                     error,
                     LpmError::InvalidVersionRange(_) | LpmError::PublicationUnavailable(_)
+                )
+                || matches!(
+                    &error,
+                    LpmError::Registry(message) if message.contains("points to missing version")
+                )
+                || matches!(
+                    &error,
+                    LpmError::Resolution(ctx)
+                        if ctx.kind == lpm_common::ResolutionFailureKind::NoMatchingVersion
                 ) =>
         {
             let metadata = client
                 .refetch_package_metadata_after_missing_version(package_name)
                 .await?;
-            let version = resolve_lpm_install_metadata_version(&metadata, package_name, range)?;
+            let version = resolve_version(&metadata)?;
             Ok((metadata, version))
         }
         Err(error) => Err(error),
@@ -1449,6 +1543,7 @@ async fn route_explicit_packages(
     packages: &[String],
     save_flags: crate::save_spec::SaveFlags,
     source_targets: &[std::collections::HashSet<String>],
+    before_cutoff_nanos: Option<i128>,
 ) -> Result<(Vec<String>, Vec<RoutedSwiftPackage>), LpmError> {
     use futures::{StreamExt as _, TryStreamExt as _};
 
@@ -1467,7 +1562,8 @@ async fn route_explicit_packages(
             let package_name = lpm_common::PackageName::parse(&name)?;
             let range = intent_to_range_string(&intent);
             let (metadata, resolved_version) =
-                resolve_lpm_install_preflight(client, &package_name, &range).await?;
+                resolve_lpm_install_preflight(client, &package_name, &range, before_cutoff_nanos)
+                    .await?;
             let version_metadata = metadata.version(&resolved_version).ok_or_else(|| {
                 LpmError::NotFound(format!(
                     "version {resolved_version} not found for {name}. Run `lpm info {name}` to see its published versions.",
@@ -1483,8 +1579,12 @@ async fn route_explicit_packages(
                     lpm_common::sanitize_terminal_inline(&name),
                 )));
             }
-            let requirement =
-                swift_requirement_from_intent(&intent, &resolved_version, save_flags)?;
+            let requirement = swift_requirement_for_install(
+                &intent,
+                &resolved_version,
+                save_flags,
+                before_cutoff_nanos,
+            )?;
             Ok((
                 index,
                 RoutedExplicitPackage::Swift(Box::new(RoutedSwiftPackage {
@@ -1517,6 +1617,8 @@ pub(crate) struct AddInstallOptions {
     pub(crate) linker_override: Option<lpm_linker::LinkerMode>,
     pub(crate) no_security_summary: bool,
     pub(crate) auto_build: bool,
+    pub(crate) resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
+    pub(crate) before_cutoff_nanos: Option<i128>,
 }
 
 /// Install specific packages: add them to package.json then run full install.
@@ -1591,8 +1693,18 @@ pub async fn run_add_packages(
     // Route Swift packages to SE-0292 registry mode
     let manifests = [project_dir.join("package.json")];
     let source_targets = preserved_source_targets(&packages, &manifests, save_dev, save_flags)?;
-    let (js_packages, swift_packages) =
-        route_explicit_packages(client, &packages, save_flags, &source_targets).await?;
+    let effective_before_cutoff_nanos =
+        crate::before_config::resolve_effective_before_cutoff_nanos(
+            install_options.before_cutoff_nanos,
+        )?;
+    let (js_packages, swift_packages) = route_explicit_packages(
+        client,
+        &packages,
+        save_flags,
+        &source_targets,
+        effective_before_cutoff_nanos,
+    )
+    .await?;
 
     let mutation = async {
         validate_source_targets(&packages, &manifests, save_dev, save_flags, &source_targets)?;
@@ -1669,6 +1781,7 @@ pub async fn run_add_packages(
                     json_output,
                     audit_after_install,
                     client,
+                    before_cutoff_nanos: effective_before_cutoff_nanos,
                 },
             )
             .await?;
@@ -1747,17 +1860,38 @@ pub async fn run_add_packages(
             let save_config = crate::save_config::SaveConfigLoader::load_for_project(project_dir)?;
             let catalog_policy =
                 catalog_save_policy_for_project(project_dir, catalog_name_override)?;
+            let effective_resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
+                project_dir,
+                None,
+                None,
+                install_options.resolution_mode_override,
+                None,
+            )?;
+            let bare_placeholder =
+                if effective_resolution_mode == lpm_resolver::ResolutionMode::LowestDirect {
+                    STAGE_PLACEHOLDER_LOWEST_DIRECT
+                } else {
+                    STAGE_PLACEHOLDER
+                };
             let staged = stage_packages_with_catalog_policy(
                 &pkg_json_path,
                 &js_packages,
                 save_dev,
                 save_flags,
                 &catalog_policy,
+                bare_placeholder,
             )?;
             let route_table = load_install_route_table(project_dir, client)?;
             pin_staged_dist_tags_for_resolution(client, &route_table, &staged).await?;
-            preflight_catalog_policy_rejection(client, &route_table, &staged, &catalog_policy)
-                .await?;
+            preflight_catalog_policy_rejection(
+                client,
+                &route_table,
+                &staged,
+                &catalog_policy,
+                effective_resolution_mode,
+                effective_before_cutoff_nanos,
+            )
+            .await?;
             maybe_test_panic("after-stage");
 
             // 3. Run the full install pipeline, capturing the direct-dep version
@@ -1771,16 +1905,17 @@ pub async fn run_add_packages(
             // does not suppress a needed re-resolve.
             let mut direct_versions: HashMap<String, lpm_semver::Version> = HashMap::new();
             let finalized_in_pipeline = std::sync::atomic::AtomicBool::new(false);
-            let caller_context = InstallCallerContext::from(route_table).with_manifest_finalizer(
-                AddManifestFinalizer {
+            let caller_context = InstallCallerContext::from(route_table)
+                .with_resolution_mode_override(install_options.resolution_mode_override)
+                .with_before_cutoff_nanos(effective_before_cutoff_nanos)
+                .with_manifest_finalizer(AddManifestFinalizer {
                     staged: &staged,
                     save_flags,
                     save_config,
                     catalog_policy: &catalog_policy,
                     cleanup_unused_catalogs: true,
                     finalized: &finalized_in_pipeline,
-                },
-            );
+                });
             let installed = run_with_options_with_lpm_root(
                 client,
                 project_dir,
@@ -2059,8 +2194,18 @@ pub async fn run_install_filtered_add(
         save_dev,
         save_flags,
     )?;
-    let (js_packages, swift_packages) =
-        route_explicit_packages(client, &requested_packages, save_flags, &source_targets).await?;
+    let effective_before_cutoff_nanos =
+        crate::before_config::resolve_effective_before_cutoff_nanos(
+            install_options.before_cutoff_nanos,
+        )?;
+    let (js_packages, swift_packages) = route_explicit_packages(
+        client,
+        &requested_packages,
+        save_flags,
+        &source_targets,
+        effective_before_cutoff_nanos,
+    )
+    .await?;
 
     // 3. Multi-member confirmation prompt.
     //
@@ -2204,6 +2349,7 @@ pub async fn run_install_filtered_add(
             json_output,
             audit_after_install,
             client,
+            before_cutoff_nanos: effective_before_cutoff_nanos,
         };
         let mut completion = InstallCompletion::confirmed();
         let mut swift_reports = Vec::with_capacity(swift_locations.len());
@@ -2366,8 +2512,10 @@ pub async fn run_install_filtered_add(
             let mut staged_manifests: Vec<StagedManifest> =
                 Vec::with_capacity(targets.member_manifests.len());
             let mut dist_tag_cache: HashMap<(String, String), String> = HashMap::new();
-            let mut catalog_candidate_cache: HashMap<(String, String), lpm_semver::Version> =
-                HashMap::new();
+            let mut catalog_candidate_cache: HashMap<
+                (String, String, lpm_resolver::ResolutionMode),
+                lpm_semver::Version,
+            > = HashMap::new();
             let needs_catalog_preflight = catalog_policy.forced_catalog.is_some()
                 || matches!(catalog_policy.mode, lpm_workspace::CatalogMode::Strict);
             let preflight_workspace = if needs_catalog_preflight {
@@ -2376,14 +2524,39 @@ pub async fn run_install_filtered_add(
             } else {
                 None
             };
+            let resolution_mode_base =
+                crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
+                    &workspace_root_for_config,
+                    preflight_workspace
+                        .as_deref()
+                        .map(|ws| &ws.root_package),
+                    install_options.resolution_mode_override,
+                    None,
+                )?;
             let mut last_err: Option<LpmError> = None;
             for manifest_path in &targets.member_manifests {
+                let member_dir = manifest_path.parent().unwrap_or(&workspace_root_for_config);
+                let effective_resolution_mode =
+                    match resolution_mode_base.resolve_for_member(member_dir, None) {
+                        Ok(mode) => mode,
+                        Err(e) => {
+                            last_err = Some(e);
+                            break;
+                        }
+                    };
+                let bare_placeholder =
+                    if effective_resolution_mode == lpm_resolver::ResolutionMode::LowestDirect {
+                        STAGE_PLACEHOLDER_LOWEST_DIRECT
+                    } else {
+                        STAGE_PLACEHOLDER
+                    };
                 let staged = match stage_packages_with_catalog_policy(
                     manifest_path,
                     &packages,
                     save_dev,
                     save_flags,
                     &catalog_policy,
+                    bare_placeholder,
                 ) {
                     Ok(s) => s,
                     Err(e) => {
@@ -2410,6 +2583,8 @@ pub async fn run_install_filtered_add(
                     &staged,
                     &catalog_policy,
                     preflight_workspace.as_deref(),
+                    effective_resolution_mode,
+                    effective_before_cutoff_nanos,
                     &mut catalog_candidate_cache,
                 )
                 .await
@@ -2522,6 +2697,10 @@ pub async fn run_install_filtered_add(
                                 HashMap::new();
                             let capture = json_output.then(report_capture::new_capture);
                             let caller_context = InstallCallerContext::from(route_table_cloned)
+                                .with_resolution_mode_override(
+                                    install_options.resolution_mode_override,
+                                )
+                                .with_before_cutoff_nanos(effective_before_cutoff_nanos)
                                 .with_manifest_finalizer(AddManifestFinalizer {
                                     staged: staged.as_ref(),
                                     save_flags,
@@ -2660,6 +2839,8 @@ pub async fn run_install_filtered_add(
                     let mut direct_versions: HashMap<String, lpm_semver::Version> = HashMap::new();
                     let capture = json_output.then(report_capture::new_capture);
                     let caller_context = InstallCallerContext::from(route_table.clone())
+                        .with_resolution_mode_override(install_options.resolution_mode_override)
+                        .with_before_cutoff_nanos(effective_before_cutoff_nanos)
                         .with_manifest_finalizer(AddManifestFinalizer {
                             staged,
                             save_flags,
@@ -2757,6 +2938,8 @@ pub async fn run_install_filtered_add(
                     verbose,
                     audit_after_install,
                     skip_root_lifecycle: false,
+                    resolution_mode_override: install_options.resolution_mode_override,
+                    before_cutoff_nanos: effective_before_cutoff_nanos,
                 };
                 super::member_closure::install_graph_linked_members(
                     active_client,
@@ -2967,6 +3150,7 @@ pub(super) async fn refresh_finalized_manifest_lockfile_state(
             effective_workspace,
             catalogs.as_ref(),
             auto_install_peers,
+            current_importer_snapshot.resolution_mode.as_deref(),
         )?;
     if finalized_overrides.fingerprint() != override_set.fingerprint() {
         validate_installed_packages_against_finalized_overrides(
@@ -3075,12 +3259,17 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
         workspace.as_deref(),
         &mut lockfile,
     )?;
+    let resolution_mode = lockfile
+        .importers
+        .get(".")
+        .and_then(|importer| importer.resolution_mode.as_deref());
     let (importer, _, _) = finalized_importer_snapshot(
         project_dir,
         &package,
         workspace.as_deref(),
         catalogs,
         auto_install_peers,
+        resolution_mode,
     )?;
 
     if !catalogs_changed && lockfile.importers.get(".") == Some(&importer) {
@@ -3440,6 +3629,7 @@ fn finalized_importer_snapshot(
     workspace: Option<&lpm_workspace::Workspace>,
     catalogs: &HashMap<String, HashMap<String, String>>,
     auto_install_peers: bool,
+    resolution_mode: Option<&str>,
 ) -> Result<
     (
         lpm_lockfile::ImporterSnapshot,
@@ -3488,6 +3678,7 @@ fn finalized_importer_snapshot(
         patch_fingerprint.as_deref(),
         allow_unused_patches,
         overrides.package_extensions.fingerprint(),
+        resolution_mode,
         auto_install_peers,
     );
     Ok((snapshot, overrides.override_set, catalog_resolutions))

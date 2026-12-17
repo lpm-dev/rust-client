@@ -3,7 +3,24 @@ use super::policy::{PolicyBlock, handle_no_version, handle_policy_blocked};
 use super::prelude::*;
 use super::state::{ResolveState, ResolvedNodeBuilder};
 use super::types::{Edge, NodeId};
-use super::version::{VersionPick, find_best_version_with_policy};
+use super::version::{VersionPick, find_best_version_with_policy_for_edge};
+
+#[inline]
+pub(super) fn is_direct_manifest_edge(edge: &Edge, state: &ResolveState) -> bool {
+    edge.parent == 0
+        && !state.promoted_non_direct_names.contains(&edge.local_name)
+        && !state.promoted_source_parents.contains_key(&edge.local_name)
+        && !state.undeclared_root_names.contains(&edge.local_name)
+        && !state
+            .synthesized_ambient_peer_roots
+            .contains(&edge.local_name)
+}
+
+#[inline]
+pub(super) fn edge_prefers_lowest(edge: &Edge, state: &ResolveState) -> bool {
+    state.policy.resolution_mode() == crate::policy::ResolutionMode::LowestDirect
+        && is_direct_manifest_edge(edge, state)
+}
 
 /// Select or reuse an exact package identity, applying overrides before a
 /// missing natural candidate can fail or omit the edge.
@@ -117,7 +134,14 @@ pub(super) fn process_edge_with_preferred(
         None
     };
     if let Some(entry) = rescued_entry {
-        match select_override_target(&edge.canonical, info, &entry.target, &state.policy) {
+        let prefer_lowest = edge_prefers_lowest(edge, state);
+        match select_override_target_for_edge(
+            &edge.canonical,
+            info,
+            &entry.target,
+            &state.policy,
+            prefer_lowest,
+        ) {
             Ok(forced) => {
                 let hit = OverrideHit::changed_selection(
                     &entry,
@@ -159,7 +183,9 @@ pub(super) fn process_edge_with_preferred(
                         )
                     }
                     crate::provider::OverrideTargetRejection::MissingReleaseTime
-                    | crate::provider::OverrideTargetRejection::NewerThanKeptDocument => {
+                    | crate::provider::OverrideTargetRejection::NewerThanKeptDocument
+                    | crate::provider::OverrideTargetRejection::BeforeCutoff { .. }
+                    | crate::provider::OverrideTargetRejection::BeforeMissingTime { .. } => {
                         if edge_is_optional_in_context(edge, state) {
                             return Ok(());
                         }
@@ -208,7 +234,16 @@ pub(super) fn process_edge_with_preferred(
         }
     }
     let natural_pick = preferred.map_or_else(
-        || find_best_version_with_policy(&edge.canonical, info, &edge.range, &state.policy),
+        || {
+            let prefer_lowest = edge_prefers_lowest(edge, state);
+            find_best_version_with_policy_for_edge(
+                &edge.canonical,
+                info,
+                &edge.range,
+                &state.policy,
+                prefer_lowest,
+            )
+        },
         VersionPick::Picked,
     );
     let natural = match &natural_pick {
@@ -271,7 +306,14 @@ pub(super) fn process_edge_with_preferred(
             }
             return Ok(());
         }
-        match select_override_target(&edge.canonical, info, &entry.target, &state.policy) {
+        let prefer_lowest = edge_prefers_lowest(edge, state);
+        match select_override_target_for_edge(
+            &edge.canonical,
+            info,
+            &entry.target,
+            &state.policy,
+            prefer_lowest,
+        ) {
             Ok(forced) => {
                 if let Some(parents) = promoted_parents {
                     for (parent_name, pver) in parents {
@@ -333,6 +375,29 @@ pub(super) fn process_edge_with_preferred(
             },
             state,
         ),
+        VersionPick::BlockedByBeforeCutoff {
+            version,
+            published_unix,
+        } => {
+            let published_at = published_unix.map(|secs| {
+                info.published_at_unix_and_raw_for(&version)
+                    .1
+                    .and_then(crate::policy::parse_npm_time_nanos)
+                    .map_or_else(
+                        || crate::policy::format_before_cutoff_rfc3339(secs),
+                        crate::policy::format_before_cutoff_nanos_rfc3339,
+                    )
+            });
+            handle_policy_blocked(
+                edge,
+                PolicyBlock::BeforeCutoff {
+                    version,
+                    before_cutoff_nanos: state.policy.before_cutoff_nanos().unwrap_or_default(),
+                    published_at,
+                },
+                state,
+            )
+        }
         VersionPick::BlockedByTrustPolicy { version, reason } => {
             handle_policy_blocked(edge, PolicyBlock::TrustPolicy { version, reason }, state)
         }
@@ -432,11 +497,13 @@ fn process_edge_inner(
     let (target_version, override_selected, override_hit) = match selected {
         Some(selection) => selection,
         None => {
-            let version = match find_best_version_with_policy(
+            let prefer_lowest = edge_prefers_lowest(edge, state);
+            let version = match find_best_version_with_policy_for_edge(
                 &edge.canonical,
                 info,
                 &edge.range,
                 &state.policy,
+                prefer_lowest,
             ) {
                 VersionPick::Picked(v) => v,
                 VersionPick::NoSatisfying => {
@@ -453,6 +520,32 @@ fn process_edge_inner(
                             version,
                             remaining_secs,
                             minimum_secs,
+                        },
+                        state,
+                    );
+                }
+                VersionPick::BlockedByBeforeCutoff {
+                    version,
+                    published_unix,
+                } => {
+                    let published_at = published_unix.map(|secs| {
+                        info.published_at_unix_and_raw_for(&version)
+                            .1
+                            .and_then(crate::policy::parse_npm_time_nanos)
+                            .map_or_else(
+                                || crate::policy::format_before_cutoff_rfc3339(secs),
+                                crate::policy::format_before_cutoff_nanos_rfc3339,
+                            )
+                    });
+                    return handle_policy_blocked(
+                        edge,
+                        PolicyBlock::BeforeCutoff {
+                            version,
+                            before_cutoff_nanos: state
+                                .policy
+                                .before_cutoff_nanos()
+                                .unwrap_or_default(),
+                            published_at,
                         },
                         state,
                     );
@@ -491,6 +584,36 @@ fn process_edge_inner(
                         version: target_version,
                         remaining_secs,
                         minimum_secs: state.policy.minimum_release_age_secs(),
+                    },
+                    state,
+                );
+            }
+            ReleaseTimeStatus::BeforeMissingTime => {
+                return handle_policy_blocked(
+                    edge,
+                    PolicyBlock::BeforeCutoff {
+                        version: target_version,
+                        before_cutoff_nanos: state.policy.before_cutoff_nanos().unwrap_or_default(),
+                        published_at: None,
+                    },
+                    state,
+                );
+            }
+            ReleaseTimeStatus::AfterBefore { published_unix } => {
+                let published_at = info
+                    .published_at_unix_and_raw_for(&target_version)
+                    .1
+                    .and_then(crate::policy::parse_npm_time_nanos)
+                    .map_or_else(
+                        || crate::policy::format_before_cutoff_rfc3339(published_unix),
+                        crate::policy::format_before_cutoff_nanos_rfc3339,
+                    );
+                return handle_policy_blocked(
+                    edge,
+                    PolicyBlock::BeforeCutoff {
+                        version: target_version,
+                        before_cutoff_nanos: state.policy.before_cutoff_nanos().unwrap_or_default(),
+                        published_at: Some(published_at),
                     },
                     state,
                 );

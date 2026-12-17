@@ -58,6 +58,7 @@ pub(in crate::commands::install) struct ExperimentalResolverAdmission {
     pub(in crate::commands::install) script_policy_is_default: bool,
     pub(in crate::commands::install) has_trusted_dependencies: bool,
     pub(in crate::commands::install) strict_release_age_replay: bool,
+    pub(in crate::commands::install) before_cutoff_active: bool,
     pub(in crate::commands::install) allow_new: bool,
     pub(in crate::commands::install) is_add_invocation: bool,
     pub(in crate::commands::install) has_direct_versions_out: bool,
@@ -176,6 +177,9 @@ pub(super) fn unsupported_admission_reasons(
     }
     if admission.strict_release_age_replay {
         reasons.push("strict minimumReleaseAge lockfile replay is not supported");
+    }
+    if admission.before_cutoff_active {
+        reasons.push("--before cutoff is not supported");
     }
     if admission.allow_new {
         reasons.push("--allow-new is not supported");

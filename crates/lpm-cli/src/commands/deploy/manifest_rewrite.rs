@@ -312,6 +312,39 @@ pub(in crate::commands::deploy) fn apply_dependency_selection_to_deploy_manifest
     apply_dependency_selection_to_manifest_path(&output_dir.join("package.json"), mode, no_optional)
 }
 
+pub(in crate::commands::deploy) fn preserve_deploy_resolution_mode_in_manifest(
+    output_dir: &Path,
+    resolution_mode: lpm_resolver::ResolutionMode,
+) -> Result<(), LpmError> {
+    let manifest_path = output_dir.join("package.json");
+    let mut doc = read_manifest_value(&manifest_path)?;
+    let Some(root) = doc.as_object_mut() else {
+        return Ok(());
+    };
+    let existing_mode = root
+        .get("lpm")
+        .and_then(|lpm| lpm.get(crate::resolution_mode_config::RESOLUTION_MODE_JSON_KEY))
+        .and_then(serde_json::Value::as_str);
+    if resolution_mode == lpm_resolver::ResolutionMode::Highest {
+        if existing_mode.is_none() || existing_mode == Some(resolution_mode.as_str()) {
+            return Ok(());
+        }
+    } else if existing_mode == Some(resolution_mode.as_str()) {
+        return Ok(());
+    }
+    let lpm_entry = root
+        .entry("lpm".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let Some(lpm_obj) = lpm_entry.as_object_mut() else {
+        return Ok(());
+    };
+    lpm_obj.insert(
+        crate::resolution_mode_config::RESOLUTION_MODE_JSON_KEY.to_string(),
+        serde_json::Value::String(resolution_mode.as_str().to_string()),
+    );
+    write_manifest_value(&manifest_path, &doc)
+}
+
 fn workspace_dependencies_for_package(
     pkg: &lpm_workspace::PackageJson,
     mode: DependencyMode,

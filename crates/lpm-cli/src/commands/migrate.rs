@@ -596,6 +596,7 @@ async fn migrate_and_install(
                         advisor_override: None,
                         min_release_age_override: None,
                         min_release_age_exclude: Vec::new(),
+                        resolution_mode_override: None,
                         drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::default(),
                         verify_policy: crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
                         omit_policy: super::install::InstallOmitPolicy::default(),
@@ -609,6 +610,7 @@ async fn migrate_and_install(
                             &firewall_bypass_report,
                         )),
                         skip_root_lifecycle: false,
+                        before_cutoff_nanos: None,
                     },
                 )
                 .await

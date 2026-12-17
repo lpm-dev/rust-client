@@ -287,6 +287,13 @@ pub struct ImporterSnapshot {
         skip_serializing_if = "Option::is_none"
     )]
     pub package_extensions_fingerprint: Option<String>,
+    /// Non-default resolution mode used for this importer (omitted for default `highest`).
+    #[serde(
+        default,
+        rename = "resolution-mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resolution_mode: Option<String>,
     /// Resolved `lpm.autoInstallPeers` value used for this graph.
     #[serde(
         default,

@@ -318,6 +318,8 @@ pub async fn run_with_options(
     audit_after_install: bool,
     timing: bool,
     compatibility_bin_names: &[String],
+    resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
+    before_cutoff_nanos: Option<i128>,
 ) -> Result<InstallCompletion, LpmError> {
     let lpm_root = lpm_common::LpmRoot::from_env()?;
     run_with_options_with_lpm_root(
@@ -353,7 +355,10 @@ pub async fn run_with_options(
         compatibility_bin_names,
         true,
         false,
-        None,
+        (resolution_mode_override.is_some() || before_cutoff_nanos.is_some()).then(|| {
+            InstallCallerContext::for_resolution_mode(resolution_mode_override)
+                .with_before_cutoff_nanos(before_cutoff_nanos)
+        }),
         lpm_root,
     )
     .await
@@ -445,6 +450,7 @@ pub(crate) struct InstallExpectations {
     /// runs elsewhere on its behalf, as `lpm deploy` does.
     firewall_bypass_root: Option<PathBuf>,
     firewall_bypass_report: Option<Arc<FirewallBypassReport>>,
+    before_cutoff_nanos: Option<i128>,
 }
 
 impl InstallExpectations {
@@ -493,6 +499,10 @@ pub(crate) struct InstallCallerContext<'a> {
     /// Skip linked workspace member lifecycle hooks (`preinstall`, `postinstall`,
     /// `prepare`, `pnpm:devPreinstall`) during automatic installs.
     pub(crate) skip_root_lifecycle: bool,
+    /// Explicit CLI `--resolution-mode <highest|lowest-direct>` override.
+    pub(crate) resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
+    /// Optional `--before` publish-time cutoff (UTC Unix nanoseconds) parsed by the caller.
+    pub(crate) before_cutoff_nanos: Option<i128>,
 }
 
 impl From<RouteTable> for InstallCallerContext<'_> {
@@ -506,11 +516,30 @@ impl From<RouteTable> for InstallCallerContext<'_> {
             firewall_bypass_report: None,
             manifest_finalizer: None,
             skip_root_lifecycle: false,
+            resolution_mode_override: None,
+            before_cutoff_nanos: None,
         }
     }
 }
 
 impl<'a> InstallCallerContext<'a> {
+    pub(crate) fn for_resolution_mode(
+        resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
+    ) -> Self {
+        Self {
+            route_table: None,
+            policy_project_dir: None,
+            expected_root: None,
+            integrity_source: IntegritySource::Detect,
+            firewall_bypass_root: None,
+            firewall_bypass_report: None,
+            manifest_finalizer: None,
+            skip_root_lifecycle: false,
+            resolution_mode_override,
+            before_cutoff_nanos: None,
+        }
+    }
+
     /// A context that only collects what LPM Firewall bypass rules let
     /// through, for a command that runs an install of its own.
     pub(crate) fn reporting_firewall_bypasses(report: Arc<FirewallBypassReport>) -> Self {
@@ -523,11 +552,26 @@ impl<'a> InstallCallerContext<'a> {
             firewall_bypass_report: Some(report),
             manifest_finalizer: None,
             skip_root_lifecycle: false,
+            resolution_mode_override: None,
+            before_cutoff_nanos: None,
         }
+    }
+
+    pub(crate) fn with_before_cutoff_nanos(mut self, before_cutoff_nanos: Option<i128>) -> Self {
+        self.before_cutoff_nanos = before_cutoff_nanos;
+        self
     }
 
     pub(crate) fn with_skip_root_lifecycle(mut self, skip: bool) -> Self {
         self.skip_root_lifecycle = skip;
+        self
+    }
+
+    pub(crate) fn with_resolution_mode_override(
+        mut self,
+        mode: Option<lpm_resolver::ResolutionMode>,
+    ) -> Self {
+        self.resolution_mode_override = mode;
         self
     }
 
@@ -961,6 +1005,12 @@ pub(crate) async fn run_with_options_with_lpm_root(
         skip_root_lifecycle: caller_context
             .as_ref()
             .is_some_and(|context| context.skip_root_lifecycle),
+        resolution_mode_override: caller_context
+            .as_ref()
+            .and_then(|context| context.resolution_mode_override),
+        before_cutoff_nanos: caller_context
+            .as_ref()
+            .and_then(|context| context.before_cutoff_nanos),
     };
     member_closure::validate_frozen_member_install(
         project_dir,
@@ -970,6 +1020,7 @@ pub(crate) async fn run_with_options_with_lpm_root(
             force,
             // The caller runs the project's own hook, before this.
             dev_preinstall_follows: false,
+            resolution_mode_override: closure_options.resolution_mode_override,
         },
     )
     .await?;
@@ -1392,6 +1443,9 @@ async fn run_install_pipeline(
         .as_ref()
         .and_then(|context| context.policy_project_dir)
         .unwrap_or(project_dir);
+    let resolution_mode_override = caller_context
+        .as_ref()
+        .and_then(|context| context.resolution_mode_override);
     let (preloaded_route_table, manifest_finalizer, integrity_source, mut expectations) =
         caller_context
             .map(|context| {
@@ -1404,6 +1458,7 @@ async fn run_install_pipeline(
                         locked_integrities: None,
                         firewall_bypass_root: context.firewall_bypass_root.map(Path::to_path_buf),
                         firewall_bypass_report: context.firewall_bypass_report,
+                        before_cutoff_nanos: context.before_cutoff_nanos,
                     },
                 )
             })
@@ -1542,6 +1597,7 @@ async fn run_install_pipeline(
             advisor_override,
             min_release_age_override,
             min_release_age_exclude,
+            resolution_mode_override,
             drift_ignore_policy,
             verify_policy,
             omit_policy,
@@ -1870,6 +1926,7 @@ async fn run_with_options_under_store_lock(
     advisor_override: Option<String>,
     min_release_age_override: Option<u64>,
     min_release_age_exclude: &[String],
+    resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
     drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy,
     // see `run_with_options` for the contract.
     verify_policy: crate::provenance_fetch::VerifyPolicy,
@@ -1922,6 +1979,7 @@ async fn run_with_options_under_store_lock(
         trust_policy_ignore_after_secs,
         block_exotic_subdeps,
         minimum_release_age_exclude,
+        resolution_mode,
         auto_install_peers,
         strict_peer_dependencies,
         pubgrub_opt_out,
@@ -1944,6 +2002,7 @@ async fn run_with_options_under_store_lock(
         linker_override,
         min_release_age_override,
         min_release_age_exclude,
+        resolution_mode_override,
         timing,
     })?;
     if frozen_lockfile_active {
@@ -1988,11 +2047,16 @@ async fn run_with_options_under_store_lock(
     let mut slow_package_timings = SlowPackageTimings::default();
     let mut wf_tail_audit_after_install_ms = 0u128;
 
+    let before_cutoff_nanos = crate::before_config::resolve_effective_before_cutoff_nanos(
+        expectations.before_cutoff_nanos,
+    )?;
     let release_age_policy_key = crate::install_state::release_age_freshness_key(
         effective_min_age_secs,
         release_age_policy,
         &minimum_release_age_exclude,
         allow_new,
+        resolution_mode,
+        before_cutoff_nanos,
     );
     let InstallFreshnessResult {
         setup_install_state_ms: wf_setup_install_state_ms,
@@ -2006,6 +2070,7 @@ async fn run_with_options_under_store_lock(
         lockfile_path: &lockfile_path,
         package: &pkg,
         auto_install_peers,
+        resolution_mode,
         manifest_deps: &manifest_deps,
         root_optional_dependency_names: &root_optional_dependency_names,
         production_dependency_names: &production_dependency_names,
@@ -2253,6 +2318,7 @@ async fn run_with_options_under_store_lock(
         resolutions: resolutions.as_ref(),
         catalogs: override_catalogs,
         package_extensions_fingerprint: package_extensions.fingerprint(),
+        resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
         auto_install_peers,
         frozen_lockfile_active,
         force,
@@ -2362,6 +2428,8 @@ async fn run_with_options_under_store_lock(
             project_name: pkg.name.as_deref(),
             own_workspace_peers: &own_workspace_peers,
             omit_policy,
+            release_age_policy_key: release_age_policy_key.as_deref(),
+            resolution_mode,
         })
         .await?;
         return Ok(InstallCompletion::confirmed());
@@ -2451,7 +2519,9 @@ async fn run_with_options_under_store_lock(
     .with_trust_policy_excludes(trust_policy_exclude)
     .with_trust_policy_ignore_after_secs(trust_policy_ignore_after_secs, release_age_reference_unix)
     .with_block_exotic_subdeps(block_exotic_subdeps)
-    .with_package_extensions(Arc::clone(&package_extensions));
+    .with_package_extensions(Arc::clone(&package_extensions))
+    .with_resolution_mode(resolution_mode)
+    .with_before_cutoff_nanos(before_cutoff_nanos);
 
     if offline {
         return run_offline_install_phase(OfflineInstallInput {
@@ -2513,7 +2583,9 @@ async fn run_with_options_under_store_lock(
             dependency_engine_policy: dependency_engine_policy.as_ref(),
             emit_install_report,
             current_importer_snapshot: &current_importer_snapshot,
+            resolution_mode,
             firewall_bypass_report: expectations.firewall_bypass_report.as_deref(),
+            before_cutoff_nanos,
         })
         .await
         // An offline install sends no Pool report.
@@ -2544,6 +2616,7 @@ async fn run_with_options_under_store_lock(
         is_add_invocation,
         auto_install_peers,
         block_exotic_subdeps,
+        before_cutoff_nanos,
         workspace_members: all_workspace_members,
         json_output,
     })?;
@@ -2647,7 +2720,8 @@ async fn run_with_options_under_store_lock(
 
     let experimental_resolver_requested = experimental_resolver::enabled()
         && policy_project_dir == project_dir
-        && expectations.locked_integrities.is_none();
+        && expectations.locked_integrities.is_none()
+        && resolution_mode == lpm_resolver::ResolutionMode::Highest;
     let experimental_resolver_script_policy_is_default = if experimental_resolver_requested {
         let script_policy_cfg =
             crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(project_dir)?;
@@ -2701,6 +2775,7 @@ async fn run_with_options_under_store_lock(
                     .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty()),
                 strict_release_age_replay: release_age_policy.is_strict()
                     && effective_min_age_secs > 0,
+                before_cutoff_active: before_cutoff_nanos.is_some(),
                 allow_new,
                 is_add_invocation,
                 has_direct_versions_out: direct_versions_out.is_some(),
@@ -2931,6 +3006,13 @@ async fn run_with_options_under_store_lock(
         linker_mode,
         deferred_engine_check,
     } = online_resolution?;
+    if !used_lockfile && requested_add_count.is_none() {
+        warn_lowest_direct_unbounded_ranges(
+            &direct_dependency_snapshot,
+            resolution_mode,
+            json_output,
+        );
+    }
     if let Some(fingerprint) = workspace_root_peer_providers_fingerprint {
         current_importer_snapshot.workspace_root_peer_providers_fingerprint = Some(fingerprint);
     }
@@ -3943,6 +4025,7 @@ async fn run_with_options_under_store_lock(
             Some(PostInstallSyncNoopProofContext {
                 routes: &route_table,
                 auto_install_peers,
+                resolution_mode,
                 parsed_lockfile,
             })
         } else {
@@ -3965,6 +4048,7 @@ async fn run_with_options_under_store_lock(
             linker_mode,
             object_integrity_policy,
             security_analysis_policy,
+            resolution_mode,
         );
     }
 
@@ -4020,4 +4104,144 @@ where
         report_capture::emit_install_json(&report);
     }
     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+}
+
+fn is_unbounded_lowest_direct_range(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    let range_text = match lpm_resolver::ranges::parse_npm_alias(trimmed) {
+        Some(alias) => alias.range,
+        None => trimmed.to_string(),
+    };
+    let range_trimmed = range_text.trim();
+    if range_trimmed.is_empty() {
+        return true;
+    }
+    if range_trimmed.starts_with("workspace:")
+        || range_trimmed.starts_with("file:")
+        || range_trimmed.starts_with("link:")
+        || range_trimmed.starts_with("http://")
+        || range_trimmed.starts_with("https://")
+        || range_trimmed.starts_with("git+")
+        || range_trimmed.starts_with("github:")
+    {
+        return false;
+    }
+    range_trimmed.split("||").any(|branch| {
+        let branch = branch.trim();
+        if branch.is_empty() {
+            return true;
+        }
+        let all_wild = branch
+            .split('.')
+            .all(|part| part == "*" || part.eq_ignore_ascii_case("x"));
+        if all_wild {
+            return true;
+        }
+        // Under lowest-direct, a branch is lower-unbounded when it specifies
+        // only an upper comparator (`<1.5.0`, `< 1.5.0`, `<=2.0.0`) with no lower bound.
+        let has_upper = branch.contains('<');
+        let mut prev_is_upper_op = false;
+        let has_plain_version_bound = branch.split_whitespace().any(|token| {
+            if token == "<" || token == "<=" {
+                prev_is_upper_op = true;
+                return false;
+            }
+            if prev_is_upper_op {
+                prev_is_upper_op = false;
+                return false;
+            }
+            let token = token.trim_start_matches('=');
+            token.starts_with(|c: char| c.is_ascii_digit())
+        });
+        let has_lower = branch.contains('>')
+            || branch.contains('^')
+            || branch.contains('~')
+            || branch.contains(" - ")
+            || has_plain_version_bound;
+        has_upper && !has_lower
+    })
+}
+
+fn warn_lowest_direct_unbounded_ranges(
+    direct_deps: &HashMap<String, String>,
+    resolution_mode: lpm_resolver::ResolutionMode,
+    json_output: bool,
+) {
+    if resolution_mode != lpm_resolver::ResolutionMode::LowestDirect || json_output {
+        return;
+    }
+    let mut unbounded: Vec<(&str, &str)> = direct_deps
+        .iter()
+        .filter_map(|(name, spec)| {
+            let trimmed = spec.trim();
+            is_unbounded_lowest_direct_range(trimmed).then_some((name.as_str(), trimmed))
+        })
+        .collect();
+    if unbounded.is_empty() {
+        return;
+    }
+    unbounded.sort_unstable_by_key(|(name, _)| *name);
+    let preview = unbounded
+        .iter()
+        .take(5)
+        .map(|(name, spec)| format!("{name} ({spec})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let suffix = if unbounded.len() > 5 {
+        format!(" and {} more", unbounded.len() - 5)
+    } else {
+        String::new()
+    };
+    output::warn(&format!(
+        "resolution-mode=lowest-direct selects the lowest matching version for unbounded direct ranges: {preview}{suffix}"
+    ));
+}
+
+#[cfg(test)]
+mod lowest_direct_range_warning_tests {
+    use super::is_unbounded_lowest_direct_range;
+
+    #[test]
+    fn flags_lower_unbounded_and_spaced_upper_ranges_while_skipping_bounded_specs() {
+        for unbounded in [
+            "*",
+            "x",
+            "X",
+            "*.x",
+            "",
+            "<1.5.0",
+            "< 1.5.0",
+            "<=2",
+            "<= 2.0.0",
+            "^1.0.0 || <2.0.0",
+            "^1.0.0 || < 2.0.0",
+            "npm:pkg@< 2.0.0",
+        ] {
+            assert!(
+                is_unbounded_lowest_direct_range(unbounded),
+                "expected `{unbounded}` to be flagged as lower-unbounded"
+            );
+        }
+
+        for bounded in [
+            "^1.0.0",
+            "~1.2.0",
+            ">=1.0.0",
+            ">=1.0.0 <2.0.0",
+            ">= 1.0.0 < 2.0.0",
+            "1.x",
+            "1.0.0",
+            "=1.0.0",
+            "1.0.0 - 2.0.0",
+            "latest",
+            "next",
+            "workspace:*",
+            "file:./local",
+        ] {
+            assert!(
+                !is_unbounded_lowest_direct_range(bounded),
+                "expected `{bounded}` not to be flagged as lower-unbounded"
+            );
+        }
+    }
 }

@@ -605,7 +605,8 @@ const IMP_SUB_RESOLUTIONS: u32 = 1 << 14;
 const IMP_SUB_ROOT_ALIASES: u32 = 1 << 15;
 const IMP_PACKAGE_EXTENSIONS_FP: u32 = 1 << 16;
 const IMP_SUB_REMOVED_PEERS: u32 = 1 << 17;
-const IMP_ALLOW_UNUSED_PATCHES: u32 = 1 << 18;
+const IMP_RESOLUTION_MODE: u32 = 1 << 18;
+const IMP_ALLOW_UNUSED_PATCHES: u32 = 1 << 19;
 
 #[derive(Clone, Copy)]
 enum ImporterMapField {
@@ -1805,6 +1806,12 @@ impl ParserState {
                             Some(cursor.parse_string_value()?.into_owned());
                         Some(())
                     }
+                    "resolution-mode" => {
+                        mark_bit(&mut imp.seen, IMP_RESOLUTION_MODE)?;
+                        imp.snapshot.resolution_mode =
+                            Some(cursor.parse_string_value()?.into_owned());
+                        Some(())
+                    }
                     "auto-install-peers" => {
                         mark_bit(&mut imp.seen, IMP_AUTO_INSTALL_PEERS)?;
                         imp.snapshot.auto_install_peers = Some(cursor.parse_bool_value()?);
@@ -2091,6 +2098,7 @@ mod tests {
                 allow_unused_patches: Some(true),
                 peer_dependency_rules_fingerprint: Some("sha256-pdr".to_string()),
                 package_extensions_fingerprint: Some("sha256-ext".to_string()),
+                resolution_mode: Some("lowest-direct".to_string()),
                 auto_install_peers: Some(false),
                 workspace_root_peer_providers_fingerprint: Some("sha256-wrpp".to_string()),
                 locked_packages: vec!["sha256:0001".to_string(), "sha256:0002".to_string()],

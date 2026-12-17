@@ -799,6 +799,16 @@ pub struct LpmConfig {
         deserialize_with = "deserialize_present_json_value"
     )]
     pub verify_deps_before_run: Option<serde_json::Value>,
+
+    /// Direct-dependency version selection strategy (`highest` | `lowest-direct`).
+    /// Kept as raw JSON so malformed values fail closed when evaluated without
+    /// breaking unrelated commands.
+    #[serde(
+        default,
+        rename = "resolutionMode",
+        deserialize_with = "deserialize_present_json_value"
+    )]
+    pub resolution_mode: Option<serde_json::Value>,
 }
 
 fn deserialize_present_json_value<'de, D>(

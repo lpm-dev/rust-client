@@ -55,6 +55,7 @@ pub(super) struct LockfileValidationInput<'a> {
     pub(super) resolutions: &'a HashMap<String, String>,
     pub(super) catalogs: &'a HashMap<String, HashMap<String, String>>,
     pub(super) package_extensions_fingerprint: Option<&'a str>,
+    pub(super) resolution_mode: Option<&'a str>,
     pub(super) auto_install_peers: bool,
     pub(super) frozen_lockfile_active: bool,
     pub(super) force: bool,
@@ -143,6 +144,7 @@ pub(super) fn importer_snapshot_for_current_manifest(
     patches_fingerprint: Option<&str>,
     allow_unused_patches: bool,
     package_extensions_fingerprint: Option<&str>,
+    resolution_mode: Option<&str>,
     auto_install_peers: bool,
 ) -> lpm_lockfile::ImporterSnapshot {
     lpm_lockfile::ImporterSnapshot {
@@ -159,6 +161,7 @@ pub(super) fn importer_snapshot_for_current_manifest(
             .then_some(true),
         peer_dependency_rules_fingerprint: peer_rules_fingerprint(pkg),
         package_extensions_fingerprint: package_extensions_fingerprint.map(str::to_string),
+        resolution_mode: resolution_mode.map(str::to_string),
         auto_install_peers: Some(auto_install_peers),
         workspace_root_peer_providers_fingerprint: None,
         ..lpm_lockfile::ImporterSnapshot::default()
@@ -186,6 +189,7 @@ fn current_importer_state(
     resolutions: &HashMap<String, String>,
     catalogs: &HashMap<String, HashMap<String, String>>,
     package_extensions_fingerprint: Option<&str>,
+    resolution_mode: Option<&str>,
     auto_install_peers: bool,
 ) -> Result<CurrentImporterState, LpmError> {
     let patches: HashMap<String, PatchedDependencyEntry> = package
@@ -206,6 +210,7 @@ fn current_importer_state(
         importer_patch_fingerprint,
         allow_unused_patches,
         package_extensions_fingerprint,
+        resolution_mode,
         auto_install_peers,
     );
     Ok(CurrentImporterState {
@@ -255,6 +260,7 @@ pub(super) fn frozen_install_accepts_lockfile(
     workspace: Option<&lpm_workspace::Workspace>,
     lockfile: &lpm_lockfile::Lockfile,
     auto_install_peers: bool,
+    resolution_mode: lpm_resolver::ResolutionMode,
 ) -> Result<(), LpmError> {
     frozen_install_accepts_lockfile_and_force(
         project_dir,
@@ -263,6 +269,7 @@ pub(super) fn frozen_install_accepts_lockfile(
         workspace,
         lockfile,
         auto_install_peers,
+        resolution_mode,
         false,
     )
 }
@@ -270,6 +277,7 @@ pub(super) fn frozen_install_accepts_lockfile(
 /// [`frozen_install_accepts_lockfile`] for an install given `force`, which
 /// it refuses where the install does: after the patch records, before the
 /// importer snapshot.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn frozen_install_accepts_lockfile_and_force(
     project_dir: &Path,
     lockfile_path: &Path,
@@ -277,6 +285,7 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
     workspace: Option<&lpm_workspace::Workspace>,
     lockfile: &lpm_lockfile::Lockfile,
     auto_install_peers: bool,
+    resolution_mode: lpm_resolver::ResolutionMode,
     force: bool,
 ) -> Result<(), LpmError> {
     let mut catalog_resolutions = Vec::new();
@@ -294,6 +303,7 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
         overrides.resolutions.as_ref(),
         overrides.override_catalogs,
         overrides.package_extensions.fingerprint(),
+        crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
         auto_install_peers,
     )?
     .with_locked_root_providers(project_dir, Some(lockfile));
@@ -310,6 +320,7 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
     workspace_root: &lpm_workspace::PackageJson,
     locked: &lpm_lockfile::ImporterSnapshot,
     global_auto_install_peers: Option<bool>,
+    resolution_mode: lpm_resolver::ResolutionMode,
 ) -> Result<(), LpmError> {
     let mut catalog_resolutions = Vec::new();
     let overrides = prepare_override_resolution_state(OverrideResolutionInput {
@@ -340,6 +351,7 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
         importer_patch_fingerprint,
         allow_unused_patches,
         overrides.package_extensions.fingerprint(),
+        crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
         auto_install_peers,
     );
     // Root-provider fingerprint is resolved per member from the projected lockfile later.
@@ -387,6 +399,7 @@ pub(super) fn validate_install_lockfile_state(
         input.resolutions,
         input.catalogs,
         input.package_extensions_fingerprint,
+        input.resolution_mode,
         input.auto_install_peers,
     )?;
     let lockfile_for_validation = if workspace_lockfile::exists(input.lockfile_path)
@@ -713,6 +726,13 @@ fn first_importer_snapshot_diff(
                 "package extensions",
                 &current.package_extensions_fingerprint,
                 &locked.package_extensions_fingerprint,
+            )
+        })
+        .or_else(|| {
+            compare_option(
+                "resolution mode",
+                &current.resolution_mode,
+                &locked.resolution_mode,
             )
         })
         .or_else(|| {
