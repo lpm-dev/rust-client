@@ -289,6 +289,9 @@ impl ManifestTransaction {
         let mut in_memory_snapshot_bytes = 0;
 
         for path in required {
+            if snapshot_indices.contains_key(*path) {
+                continue;
+            }
             let metadata = std::fs::symlink_metadata(path)?;
             if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
                 return Err(std::io::Error::new(
@@ -341,6 +344,9 @@ impl ManifestTransaction {
         let invalidate = invalidate.iter().map(|p| p.to_path_buf()).collect();
 
         for (path, expected) in required {
+            if snapshot_indices.contains_key(*path) {
+                continue;
+            }
             let metadata = std::fs::symlink_metadata(path)?;
             if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
                 return Err(std::io::Error::new(
@@ -543,6 +549,23 @@ impl ManifestTransaction {
             )
         })?;
         self.snapshots[idx].restore_guard = Some(current);
+        Ok(())
+    }
+
+    pub(crate) fn verify_guarded_path(&self, path: &Path) -> std::io::Result<()> {
+        let Some(&idx) = self.snapshot_indices.get(path) else {
+            return Ok(());
+        };
+        let entry = &self.snapshots[idx];
+        let Some(expected) = entry.restore_guard else {
+            return Ok(());
+        };
+        if !expected.matches_path(&entry.path)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} changed during the transaction", entry.path.display()),
+            ));
+        }
         Ok(())
     }
 

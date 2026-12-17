@@ -140,8 +140,8 @@ impl JsonDocument {
             seen_paths.insert(path, value);
 
             let mut current = &root;
+            let mut enclosing: Option<&JsonObject> = None;
             let mut inherited_colon = root_colon_sep;
-            let mut enclosing_single_line = root_is_compact;
             let mut depth = 0usize;
             while depth + 1 < path.len() {
                 let segment = path[depth];
@@ -153,7 +153,7 @@ impl JsonDocument {
                             if !current.entries.is_empty() {
                                 inherited_colon = detect_colon_sep(&self.raw, current);
                             }
-                            enclosing_single_line = is_single_line_non_empty(&self.raw, current);
+                            enclosing = Some(current);
                             current = child;
                             depth += 1;
                         }
@@ -199,7 +199,9 @@ impl JsonDocument {
                         object: current,
                         depth,
                         inherited_colon,
-                        enclosing_single_line,
+                        enclosing_single_line: enclosing.map_or(root_is_compact, |parent| {
+                            is_single_line_non_empty(&self.raw, parent)
+                        }),
                         tree: BTreeMap::new(),
                     });
             insert_into_tree(&mut entry_ins.tree, remaining, value)?;
@@ -520,10 +522,13 @@ enum JsonNode {
     Other,
 }
 
+const MAX_JSON_NESTING_DEPTH: usize = 128;
+
 struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -532,7 +537,22 @@ impl<'a> Parser<'a> {
             src,
             bytes: src.as_bytes(),
             pos: start,
+            depth: 0,
         }
+    }
+
+    fn enter_nested(&mut self) -> Result<(), JsonEditError> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_NESTING_DEPTH {
+            return Err(JsonEditError::new(
+                "JSON nesting depth exceeds recursion limit".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn leave_nested(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn skip_ws(&mut self) {
@@ -549,6 +569,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<JsonObject, JsonEditError> {
+        self.enter_nested()?;
+        let result = self.parse_object_inner();
+        self.leave_nested();
+        result
+    }
+
+    fn parse_object_inner(&mut self) -> Result<JsonObject, JsonEditError> {
         self.skip_ws();
         let open_brace = self.pos;
         if self.peek() != Some(b'{') {
@@ -645,6 +672,13 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_object(&mut self) -> Result<(), JsonEditError> {
+        self.enter_nested()?;
+        let result = self.skip_object_inner();
+        self.leave_nested();
+        result
+    }
+
+    fn skip_object_inner(&mut self) -> Result<(), JsonEditError> {
         self.pos += 1; // '{'
         self.skip_ws();
         if self.peek() == Some(b'}') {
@@ -677,6 +711,13 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_array(&mut self) -> Result<(), JsonEditError> {
+        self.enter_nested()?;
+        let result = self.skip_array_inner();
+        self.leave_nested();
+        result
+    }
+
+    fn skip_array_inner(&mut self) -> Result<(), JsonEditError> {
         self.pos += 1; // '['
         self.skip_ws();
         if self.peek() == Some(b']') {
@@ -920,5 +961,24 @@ mod tests {
             doc2.as_str(),
             "{\n  \"catalogs\": {\"default\": {\"react\": \"^18.0.0\"}}\n}\n"
         );
+    }
+
+    #[test]
+    fn rejects_deeply_nested_json_without_stack_overflow() {
+        let depth = 500;
+        let mut raw = String::from("{\"nested\":");
+        for _ in 0..depth {
+            raw.push('[');
+        }
+        for _ in 0..depth {
+            raw.push(']');
+        }
+        raw.push('}');
+        let mut doc = JsonDocument::parse(&raw).unwrap();
+        let err = doc
+            .set_string_at_path(&["dependencies", "react"], "^18.0.0")
+            .unwrap_err();
+        assert!(err.to_string().contains("recursion limit"));
+        assert_eq!(doc.as_str(), raw);
     }
 }

@@ -177,7 +177,19 @@ pub(super) fn run_migrate(
                 ))
             },
         )?;
-    let lock_dir = ProjectLockDirectory::open_or_create(&project_directory, &canonical_root)?;
+    let lock_dir = if apply_writes {
+        Some(ProjectLockDirectory::open_or_create(
+            &project_directory,
+            &canonical_root,
+        )?)
+    } else if project_directory
+        .symlink_metadata(lpm_common::PROJECT_STATE_DIR)
+        .is_ok()
+    {
+        ProjectLockDirectory::open_or_create(&project_directory, &canonical_root).ok()
+    } else {
+        None
+    };
     let operation = || {
         crate::release_plan::ensure_no_pending_release_transaction(&canonical_root)?;
         if crate::install_recovery::pending(&canonical_root) {
@@ -194,9 +206,15 @@ pub(super) fn run_migrate(
         )
     };
     if apply_writes {
-        with_project_exclusive_lock(lock_dir, ProjectLockKind::Install, operation)
-    } else {
+        with_project_exclusive_lock(
+            lock_dir.expect("lock_dir opened for apply"),
+            ProjectLockKind::Install,
+            operation,
+        )
+    } else if let Some(lock_dir) = lock_dir {
         with_project_shared_lock(lock_dir, ProjectLockKind::Install, operation)
+    } else {
+        operation()
     }
 }
 
@@ -493,6 +511,7 @@ fn run_migrate_inner(
     // Validate root `package.json` raw catalogs structure and prepare batched
     // format-preserving edits ONLY for manifests that actually need changes.
     let mut edited_manifests: Vec<(&WorkspaceTarget<'_>, String, String)> = Vec::new();
+    let mut unedited_root_guard: Option<(PathBuf, String)> = None;
     for target in &targets {
         let is_root = target.importer == ".";
         let has_catalog_writes = is_root && !planned_catalog_writes.is_empty();
@@ -526,12 +545,10 @@ fn run_migrate_inner(
                     ))
                 })?;
         }
-        if validate_root_only {
-            continue;
-        }
 
         // Verify the freshly read manifest still matches the discovered dependency
-        // state before editing so concurrent external changes are never overwritten.
+        // state before editing so concurrent external changes (including catalog
+        // deletions) are never overwritten or turned into dangling references.
         let fresh_pkg: lpm_workspace::PackageJson = serde_json::from_str(
             lpm_common::strip_utf8_bom_str(&raw_content),
         )
@@ -551,15 +568,32 @@ fn run_migrate_inner(
                 target.rel_manifest_path
             )));
         }
-        if is_root && let Some(fresh_cat) = fresh_pkg.catalogs.get(target_catalog) {
-            for (pkg, spec) in fresh_cat {
-                if existing_target_catalog.get(pkg) != Some(spec) {
-                    return Err(LpmError::PackageJson(format!(
-                        "concurrent modification detected in {} (`catalogs.{target_catalog}.{pkg}`) before applying catalog migration; re-run `lpm catalog migrate`",
-                        target.rel_manifest_path
-                    )));
+        if is_root {
+            let fresh_cat = fresh_pkg.catalogs.get(target_catalog);
+            if let Some(fresh_cat) = fresh_cat {
+                for (pkg, spec) in fresh_cat {
+                    if existing_target_catalog.get(pkg) != Some(spec) {
+                        return Err(LpmError::PackageJson(format!(
+                            "concurrent modification detected in {} (`catalogs.{target_catalog}.{pkg}`) before applying catalog migration; re-run `lpm catalog migrate`",
+                            target.rel_manifest_path
+                        )));
+                    }
                 }
             }
+            if !pnpm_defines_catalogs {
+                for (pkg, expected_spec) in &existing_target_catalog {
+                    if fresh_cat.and_then(|map| map.get(pkg)) != Some(expected_spec) {
+                        return Err(LpmError::PackageJson(format!(
+                            "concurrent modification detected in {} (`catalogs.{target_catalog}.{pkg}` was removed or changed) before applying catalog migration; re-run `lpm catalog migrate`",
+                            target.rel_manifest_path
+                        )));
+                    }
+                }
+            }
+        }
+        if validate_root_only {
+            unedited_root_guard = Some((target.abs_manifest_path.clone(), raw_content));
+            continue;
         }
 
         let mut owned_paths: Vec<(Vec<&str>, &str)> = Vec::new();
@@ -667,6 +701,9 @@ fn run_migrate_inner(
                 (target.abs_manifest_path.as_path(), raw_content.as_bytes())
             })
             .collect();
+        if let Some((ref root_path, ref root_bytes)) = unedited_root_guard {
+            required.push((root_path.as_path(), root_bytes.as_bytes()));
+        }
         if let LockfilePlan::Update { original_bytes, .. } = &lockfile_plan {
             required.push((lock_path.as_path(), original_bytes.as_slice()));
         }
@@ -701,7 +738,7 @@ fn run_migrate_inner(
         let rollback_targets = invalidate_targets.clone();
         tx.on_rollback(move || {
             for (dir, filename) in rollback_targets {
-                remove_lpm_cache_file_nofollow(&dir, filename);
+                lpm_common::remove_project_state_file_nofollow(&dir, filename);
             }
         });
 
@@ -716,13 +753,23 @@ fn run_migrate_inner(
                     ))
                 })?;
         }
-        tx.verify_guarded_paths().map_err(|error| {
-            LpmError::PackageJson(format!(
-                "concurrent modification detected before writing catalog migrate changes: {error}"
-            ))
-        })?;
+
+        if overwrote_existing_catalog {
+            // Clear stale fast-lane caches before modifying the root catalog so an
+            // abrupt crash mid-write never leaves unedited catalog consumers fresh.
+            for (dir, filename) in &invalidate_targets {
+                lpm_common::remove_project_state_file_nofollow(dir, filename);
+            }
+        }
 
         for (target, _, updated_text) in &edited_manifests {
+            tx.verify_guarded_path(&target.abs_manifest_path)
+                .map_err(|error| {
+                    LpmError::PackageJson(format!(
+                        "concurrent modification detected before writing {}: {error}",
+                        target.rel_manifest_path
+                    ))
+                })?;
             lpm_common::write_file_atomic(&target.abs_manifest_path, updated_text.as_bytes())
                 .map_err(|error| {
                     LpmError::PackageJson(format!(
@@ -739,6 +786,12 @@ fn run_migrate_inner(
                 })?;
         }
         if let LockfilePlan::Update { updated_toml, .. } = &lockfile_plan {
+            tx.verify_guarded_path(&lock_path).map_err(|error| {
+                LpmError::Lockfile(format!(
+                    "concurrent modification detected before updating {}: {error}",
+                    lock_path.display()
+                ))
+            })?;
             lpm_common::write_file_atomic(&lock_path, updated_toml.as_bytes()).map_err(
                 |error| {
                     LpmError::Lockfile(format!("failed to update {}: {error}", lock_path.display()))
@@ -762,7 +815,7 @@ fn run_migrate_inner(
 
         // Explicitly invalidate stale fast-lane caches now that manifests/lockfile changed.
         for (dir, filename) in &invalidate_targets {
-            remove_lpm_cache_file_nofollow(dir, filename);
+            lpm_common::remove_project_state_file_nofollow(dir, filename);
         }
     }
 
@@ -853,31 +906,12 @@ fn catalog_name_from_ref(spec: &str) -> Option<&str> {
     }
 }
 
-fn remove_lpm_cache_file_nofollow(target_dir: &Path, filename: &str) {
-    let Ok(dir) = cap_std::fs::Dir::open_ambient_dir(target_dir, cap_std::ambient_authority())
-    else {
-        return;
-    };
-    let Ok(lpm_meta) = dir.symlink_metadata(".lpm") else {
-        return;
-    };
-    if !lpm_meta.file_type().is_dir() || lpm_meta.file_type().is_symlink() {
-        return;
-    }
-    let Ok(lpm_dir) = dir.open_dir(".lpm") else {
-        return;
-    };
-    let Ok(file_meta) = lpm_dir.symlink_metadata(filename) else {
-        return;
-    };
-    if file_meta.file_type().is_file() && !file_meta.file_type().is_symlink() {
-        let _ = lpm_dir.remove_file(filename);
-    }
-}
-
 fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
-    haystack.len() >= suffix.len()
-        && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    let haystack_bytes = haystack.as_bytes();
+    let suffix_bytes = suffix.as_bytes();
+    haystack_bytes.len() >= suffix_bytes.len()
+        && haystack_bytes[haystack_bytes.len() - suffix_bytes.len()..]
+            .eq_ignore_ascii_case(suffix_bytes)
 }
 
 fn is_migratable_registry_spec(spec: &str) -> bool {
@@ -1599,6 +1633,8 @@ mod tests {
             "unknown:package",
             "user/repo#main",
             "not a valid range?token=secret",
+            "ééa",
+            "αβγδ",
         ] {
             assert!(
                 !is_migratable_registry_spec(rejected),

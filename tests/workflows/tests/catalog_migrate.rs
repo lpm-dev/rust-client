@@ -1125,6 +1125,30 @@ async fn catalog_migrate_skips_lockfile_sync_when_workspace_root_peer_provider_f
         "expected initial lockfile to record workspace-root-peer-providers-fingerprint"
     );
 
+    let dry_run = lpm(&project)
+        .args(["--json", "catalog", "migrate", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        dry_run.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_run.stdout).unwrap();
+    assert_eq!(dry_json["lockfile_updated"], false);
+    assert_eq!(
+        dry_json["lockfile_skipped_reason"],
+        "root_peer_providers_changed"
+    );
+    assert!(
+        !dry_json["files_modified"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "lpm.lock"),
+        "dry-run must not promise lpm.lock update when apply will skip it"
+    );
+
     let migrated = lpm(&project)
         .args(["--json", "catalog", "migrate"])
         .output()
@@ -1145,4 +1169,158 @@ async fn catalog_migrate_skips_lockfile_sync_when_workspace_root_peer_provider_f
         std::fs::read_to_string(project.path().join("lpm.lock")).unwrap(),
         lock_before
     );
+}
+
+#[test]
+fn catalog_migrate_refuses_when_member_install_recovery_is_pending_and_dry_run_creates_no_lpm_dir()
+{
+    let project = TempProject::empty(
+        r#"{
+  "name": "member-recovery-ws",
+  "private": true,
+  "workspaces": ["packages/*"]
+}
+"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{ "name": "@ws/a", "dependencies": { "shared-dep": "^1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{ "name": "@ws/b", "dependencies": { "shared-dep": "^1.0.0" } }"#,
+    );
+
+    // Dry-run on a fresh workspace with no `.lpm/` must not create `.lpm/`.
+    let dry_run = lpm(&project)
+        .args(["--json", "catalog", "migrate", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(dry_run.status.success());
+    assert!(
+        !project.path().join(".lpm").exists(),
+        "--dry-run must not create .lpm/ on a workspace without existing .lpm/"
+    );
+
+    // Member-level pending install recovery must block both dry-run and apply.
+    project.write_file("packages/a/.lpm/install-recovery/journal.json", "{}");
+    let blocked = lpm(&project)
+        .args(["--json", "catalog", "migrate"])
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&blocked.stdout),
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    assert!(
+        combined.contains("install recovery is pending"),
+        "unexpected error: {combined}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_migrate_cache_invalidation_does_not_follow_symlinked_member_lpm_dir() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "symlink-cache-ws",
+  "private": true,
+  "workspaces": ["packages/*"]
+}
+"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{ "name": "@ws/a", "dependencies": { "shared-dep": "^1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{ "name": "@ws/b", "dependencies": { "shared-dep": "^1.0.0" } }"#,
+    );
+
+    let outside_dir = tempfile::tempdir().unwrap();
+    let victim = outside_dir.path().join("install-hash");
+    std::fs::write(&victim, "must-survive").unwrap();
+    std::os::unix::fs::symlink(outside_dir.path(), project.path().join("packages/a/.lpm")).unwrap();
+
+    let migrated = lpm(&project)
+        .args(["--json", "catalog", "migrate"])
+        .output()
+        .unwrap();
+    assert!(
+        migrated.status.success(),
+        "migrate failed: {}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    assert!(
+        victim.exists(),
+        "cache invalidation must never follow a symlinked member .lpm directory"
+    );
+}
+
+#[tokio::test]
+async fn catalog_migrate_skips_lockfile_sync_when_higher_precedence_optional_dep_was_removed() {
+    let mock = MockRegistry::start().await;
+    mount_pkg(&mock, "shadow-pkg", "1.0.0").await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "section-drift-ws",
+  "private": true,
+  "workspaces": ["packages/*"]
+}
+"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "dependencies": {
+    "shadow-pkg": "^1.0.0"
+  },
+  "optionalDependencies": {
+    "shadow-pkg": "^1.0.0"
+  }
+}
+"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+  "name": "@ws/b",
+  "dependencies": {
+    "shadow-pkg": "^1.0.0"
+  }
+}
+"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(install.status.success());
+
+    // Remove the higher-precedence optionalDependencies entry without re-running install.
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "dependencies": {
+    "shadow-pkg": "^1.0.0"
+  }
+}
+"#,
+    );
+
+    let migrated = lpm(&project)
+        .args(["--json", "catalog", "migrate"])
+        .output()
+        .unwrap();
+    assert!(migrated.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&migrated.stdout).unwrap();
+    assert_eq!(json["lockfile_updated"], false);
+    assert_eq!(json["lockfile_skipped_reason"], "stale_importers");
 }

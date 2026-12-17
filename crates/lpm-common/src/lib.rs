@@ -162,7 +162,7 @@ pub use project_state::{
     is_project_state_name, keep_existing_lpm_home_ignored, keep_existing_project_state_ignored,
     keep_lpm_home_ignored, keep_lpm_home_ignored_in, keep_lpm_home_private,
     keep_lpm_home_private_in, keep_state_dir_ignored_or_warn, project_package_dirs,
-    project_state_dir,
+    project_state_dir, remove_project_state_file_nofollow,
 };
 pub use provenance::{ProvenanceSnapshot, ProvenanceStatus, npm_package_purl};
 pub use registry_http::{

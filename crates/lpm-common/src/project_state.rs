@@ -587,6 +587,36 @@ pub fn keep_existing_project_state_ignored(project_dir: &Path) {
     keep_state_dir_ignored_or_warn(&directory, &state_display);
 }
 
+/// Remove a regular file inside `<project_dir>/.lpm` without following symlinks
+/// or directory reparse points. Silently ignores missing directories/files or
+/// links so cache invalidation can never delete targets outside `.lpm`.
+pub fn remove_project_state_file_nofollow(project_dir: &Path, filename: &str) {
+    use cap_fs_ext::DirExt as _;
+
+    let Ok(root) = cap_std::fs::Dir::open_ambient_dir(project_dir, cap_std::ambient_authority())
+    else {
+        return;
+    };
+    let Ok(directory) = root.open_dir_nofollow(PROJECT_STATE_DIR) else {
+        return;
+    };
+    let Ok(dir_meta) = directory.dir_metadata() else {
+        return;
+    };
+    if !dir_meta.is_dir() || crate::paths::capability_metadata_is_link_or_reparse(&dir_meta) {
+        return;
+    }
+    let Ok(file_meta) = directory.symlink_metadata(filename) else {
+        return;
+    };
+    if file_meta.file_type().is_file()
+        && !file_meta.file_type().is_symlink()
+        && !crate::paths::capability_metadata_is_link_or_reparse(&file_meta)
+    {
+        let _ = directory.remove_file(filename);
+    }
+}
+
 /// Makes the open state directory's `.gitignore` ignore everything in it,
 /// rewriting one that doesn't. One that is a link or not a regular file, or
 /// that its owner keeps from being written (read-only, or on Unix another
