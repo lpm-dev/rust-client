@@ -337,14 +337,14 @@ pub(super) fn process_edge_with_preferred(
         ),
         VersionPick::BlockedByBeforeCutoff {
             version,
-            before_cutoff_unix,
+            before_cutoff_nanos,
             published_unix,
             missing_time,
         } => handle_policy_blocked(
             edge,
             PolicyBlock::BeforeCutoff {
                 version,
-                before_cutoff_unix,
+                before_cutoff_nanos,
                 published_unix,
                 missing_time,
             },
@@ -476,7 +476,7 @@ fn process_edge_inner(
                 }
                 VersionPick::BlockedByBeforeCutoff {
                     version,
-                    before_cutoff_unix,
+                    before_cutoff_nanos,
                     published_unix,
                     missing_time,
                 } => {
@@ -484,7 +484,7 @@ fn process_edge_inner(
                         edge,
                         PolicyBlock::BeforeCutoff {
                             version,
-                            before_cutoff_unix,
+                            before_cutoff_nanos,
                             published_unix,
                             missing_time,
                         },
@@ -529,28 +529,25 @@ fn process_edge_inner(
                     state,
                 );
             }
-            ReleaseTimeStatus::BeforeMissingTime { before_cutoff_unix } => {
+            ReleaseTimeStatus::BeforeMissingTime => {
                 return handle_policy_blocked(
                     edge,
                     PolicyBlock::BeforeCutoff {
                         version: target_version,
-                        before_cutoff_unix,
+                        before_cutoff_nanos: state.policy.before_cutoff_nanos().unwrap_or_default(),
                         published_unix: None,
                         missing_time: true,
                     },
                     state,
                 );
             }
-            ReleaseTimeStatus::AfterBefore {
-                before_cutoff_unix,
-                published_unix,
-            } => {
+            ReleaseTimeStatus::AfterBefore { published_unix } => {
                 return handle_policy_blocked(
                     edge,
                     PolicyBlock::BeforeCutoff {
                         version: target_version,
-                        before_cutoff_unix,
-                        published_unix,
+                        before_cutoff_nanos: state.policy.before_cutoff_nanos().unwrap_or_default(),
+                        published_unix: Some(published_unix),
                         missing_time: false,
                     },
                     state,

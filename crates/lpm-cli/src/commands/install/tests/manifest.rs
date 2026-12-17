@@ -31,7 +31,7 @@ async fn lpm_install_preflight_refetches_when_requested_version_is_missing_from_
         .await;
 
     let (metadata, resolved_version) =
-        resolve_lpm_install_preflight(&client, &package_name, "1.0.1")
+        resolve_lpm_install_preflight(&client, &package_name, "1.0.1", None)
             .await
             .unwrap();
 

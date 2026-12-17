@@ -43,7 +43,7 @@ pub(super) struct InnerGlobalInstallOptions<'a> {
     pub(super) script_policy_override: Option<ScriptPolicy>,
     pub(super) min_release_age_override: Option<u64>,
     pub(super) min_release_age_exclude: &'a [String],
-    pub(super) before_cutoff_unix: Option<i64>,
+    pub(super) before_cutoff_nanos: Option<i128>,
     pub(super) drift_ignore_policy: DriftIgnorePolicy,
     pub(super) verify_policy: VerifyPolicy,
 }
@@ -131,7 +131,7 @@ async fn install_into_global_root(
             crate::commands::install::InstallCallerContext::reporting_firewall_bypasses(
                 std::sync::Arc::clone(firewall_bypass_report),
             )
-            .with_before_cutoff_unix(options.before_cutoff_unix),
+            .with_before_cutoff_nanos(options.before_cutoff_nanos),
         ),
         lpm_common::LpmRoot::from_env()?,
     )

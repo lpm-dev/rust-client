@@ -39,21 +39,25 @@ pub async fn resolve_dependencies_routed_with_policy(
     route_table: RouteTable,
     policy: ResolverPolicy,
 ) -> Result<ResolveResult, ResolveError> {
-    let shared_cache = Arc::new(dashmap::DashMap::new());
-    crate::greedy::resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
+    use crate::provider::WalkerDone;
+    use dashmap::DashMap;
+    use std::sync::atomic::AtomicBool;
+    let shared_cache: SharedCache = Arc::new(DashMap::new());
+    let notify_map: NotifyMap = Arc::new(DashMap::new());
+    let walker_done: WalkerDone = Arc::new(AtomicBool::new(false));
+    resolve_with_shared_cache_options_and_policy(
         client,
-        RootDependencies::required(dependencies),
+        dependencies,
         OverrideSet::empty(),
-        route_table,
-        crate::walker::DEFAULT_NPM_FANOUT,
-        None,
         shared_cache,
+        notify_map,
+        walker_done,
+        Duration::ZERO,
+        route_table,
+        StreamingBfsMetrics::new(),
         true,
         true,
         policy,
-        None,
-        None,
-        None,
     )
     .await
 }

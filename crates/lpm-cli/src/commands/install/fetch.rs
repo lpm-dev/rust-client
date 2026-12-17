@@ -4530,36 +4530,45 @@ pub(super) fn pick_speculative_version_with_policy(
     if check_release_age && meta.info.needs_release_time_metadata(&canonical, policy) {
         return None;
     }
-    let version_allowed = |v_str: &str| {
+    let modified_clears_release_age = check_release_age
+        && policy.before_cutoff_nanos().is_none()
+        && policy.metadata_modified_before_or_at_cutoff_for_package(
+            &canonical,
+            meta.info.modified.as_deref(),
+            meta.info.modified_unix,
+        );
+    let version_allowed_parsed = |parsed: &lpm_resolver::NpmVersion| -> bool {
         if !check_release_age {
             return true;
         }
-        let Ok(parsed) = lpm_resolver::NpmVersion::parse(v_str) else {
-            return false;
-        };
-        let published_at = meta.info.published_at(v_str);
-        if published_at.is_none() && meta.info.undated_versions_postdate_release_times() {
-            return false;
-        }
-        match policy.release_time_status_for_package_version(&canonical, &parsed, published_at) {
-            lpm_resolver::ReleaseTimeStatus::Allowed => true,
-            lpm_resolver::ReleaseTimeStatus::Missing => {
-                !policy.metadata_may_need_release_times(&canonical, meta.info.modified.as_deref())
+        let published_unix = meta.info.published_at_unix_for_version(parsed);
+        let published_raw = meta.info.published_at_for_version(parsed);
+        if published_unix.is_none() {
+            if meta.info.undated_versions_postdate_release_times() {
+                return false;
             }
-            lpm_resolver::ReleaseTimeStatus::BeforeMissingTime { .. } => policy
-                .metadata_modified_before_or_at_cutoff_for_package(
-                    &canonical,
-                    meta.info.modified.as_deref(),
-                    meta.info.modified_unix,
-                ),
-            lpm_resolver::ReleaseTimeStatus::TooNew { .. }
-            | lpm_resolver::ReleaseTimeStatus::AfterBefore { .. } => false,
+            if modified_clears_release_age {
+                return true;
+            }
         }
+        let release_age_applies = policy.release_age_applies_to_package(&canonical)
+            && !policy.release_age_version_excluded(&canonical, parsed);
+        matches!(
+            policy.release_time_status_with_cached_and_raw(
+                published_unix,
+                published_raw,
+                release_age_applies,
+            ),
+            lpm_resolver::ReleaseTimeStatus::Allowed
+        )
     };
 
     // dist-tag path (e.g. "latest", "next", "beta")
     if let Some(pinned) = meta.dist_tags.get(range_str)
-        && version_allowed(pinned)
+        && (!check_release_age
+            || lpm_resolver::NpmVersion::parse(pinned)
+                .ok()
+                .is_some_and(|parsed| version_allowed_parsed(&parsed)))
         && let Some(url) = meta.info.tarball_url(pinned)
     {
         return Some((
@@ -4570,16 +4579,17 @@ pub(super) fn pick_speculative_version_with_policy(
     }
 
     let range = lpm_resolver::NpmRange::parse(range_str).ok()?;
-    let version =
-        meta.info
-            .latest_version
-            .as_ref()
-            .filter(|version| range.satisfies(version) && version_allowed(&version.to_string()))
-            .or_else(|| {
-                meta.info.versions.iter().find(|version| {
-                    range.satisfies(version) && version_allowed(&version.to_string())
-                })
-            })?;
+    let version = meta
+        .info
+        .latest_version
+        .as_ref()
+        .filter(|version| range.satisfies(version) && version_allowed_parsed(version))
+        .or_else(|| {
+            meta.info
+                .versions
+                .iter()
+                .find(|version| range.satisfies(version) && version_allowed_parsed(version))
+        })?;
     let v_str = version.to_string();
     let url = meta.info.tarball_url(&v_str)?.to_owned();
     let integrity = meta.info.integrity(&v_str).map(str::to_owned);

@@ -778,10 +778,20 @@ impl CachedPackageInfo {
         Some(self.release.strings.get(record.published_at))
     }
 
+    pub fn published_at_for_version(&self, version: &NpmVersion) -> Option<&str> {
+        let version = self.version_id_for(version)? as u32;
+        let record = find_version_record(&self.release.records, version, |record| record.version)?;
+        Some(self.release.strings.get(record.published_at))
+    }
+
     pub fn published_at_unix(&self, version: &str) -> Option<i64> {
         let version = self.core.version_id(version)? as u32;
         find_version_record(&self.release.records, version, |record| record.version)?
             .published_at_unix
+    }
+
+    pub fn published_at_unix_for_version(&self, version: &NpmVersion) -> Option<i64> {
+        self.published_at_unix_for(version)
     }
 
     pub fn trust_evidence(&self, version: &str) -> Option<TrustEvidence> {

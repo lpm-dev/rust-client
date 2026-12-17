@@ -315,18 +315,21 @@ async fn before_fails_closed_when_publish_time_is_missing_for_recent_packument()
 }
 
 #[tokio::test]
-async fn before_round_trips_through_ci_frozen_and_offline_when_packument_modified_predates_cutoff()
+async fn before_round_trips_through_ci_frozen_and_offline_recording_real_publish_time_not_modified()
 {
     let mock = MockRegistry::start().await;
+    // Version 1.0.0 was published in Jan 2025, while packument `modified` was
+    // updated in Mar 2025 (both before the Apr 2025 cutoff). Lockfile must
+    // record the real Jan publish time, never the Mar packument modified time.
     mount_timed_npm_package(
         &mock,
         "old-pkg",
         &[(
             "1.0.0",
-            Some("2025-01-01T00:00:00.000Z"),
+            Some("2025-01-15T00:00:00.000Z"),
             serde_json::json!({}),
         )],
-        "2025-01-01T00:00:00.000Z",
+        "2025-03-15T00:00:00.000Z",
     )
     .await;
 
@@ -337,7 +340,7 @@ async fn before_round_trips_through_ci_frozen_and_offline_when_packument_modifie
         .args([
             "install",
             "--before",
-            "2026-01-01",
+            "2025-04-01",
             "--no-security-summary",
             "--no-skills",
         ])
@@ -347,21 +350,29 @@ async fn before_round_trips_through_ci_frozen_and_offline_when_packument_modifie
 
     let lock_text = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
     assert!(
-        lock_text.contains("registry-published-at"),
-        "lpm.lock must record registry-published-at so frozen/offline --before round-trips:\n{lock_text}"
+        lock_text.contains("2025-01-15T00:00:00.000Z"),
+        "lpm.lock must record the real version publish time (Jan 2025), not modified (Mar 2025):\n{lock_text}"
+    );
+    assert!(
+        !lock_text.contains("2025-03-15T00:00:00.000Z"),
+        "lpm.lock must NOT record packument modified as registry-published-at:\n{lock_text}"
     );
 
-    let ci_ok = lpm_with_registry(&project, &mock.url())
+    // Tightening to Feb 2025 must STILL pass because the real publish time was Jan 2025.
+    let ci_feb = lpm_with_registry(&project, &mock.url())
         .args([
             "ci",
             "--before",
-            "2026-01-01",
+            "2025-02-01",
             "--no-security-summary",
             "--no-skills",
         ])
         .output()
-        .expect("lpm ci --before");
-    assert_ok(&ci_ok, "lpm ci --before matching cutoff");
+        .expect("lpm ci --before 2025-02-01");
+    assert_ok(
+        &ci_feb,
+        "lpm ci --before 2025-02-01 against real Jan publish time",
+    );
 
     let offline_ok = lpm_with_registry(&project, &mock.url())
         .args([
@@ -369,7 +380,7 @@ async fn before_round_trips_through_ci_frozen_and_offline_when_packument_modifie
             "--frozen-lockfile",
             "--offline",
             "--before",
-            "2026-01-01",
+            "2025-02-01",
             "--no-security-summary",
             "--no-skills",
         ])
@@ -384,7 +395,7 @@ async fn before_round_trips_through_ci_frozen_and_offline_when_packument_modifie
         .args([
             "ci",
             "--before",
-            "2024-06-01",
+            "2025-01-01",
             "--no-security-summary",
             "--no-skills",
         ])
@@ -392,7 +403,7 @@ async fn before_round_trips_through_ci_frozen_and_offline_when_packument_modifie
         .expect("lpm ci --before tighter cutoff");
     assert!(
         !ci_tighter.status.success(),
-        "lpm ci --before 2024-06-01 must reject locked 2025-01-01 package"
+        "lpm ci --before 2025-01-01 must reject locked 2025-01-15 package"
     );
 }
 
@@ -728,4 +739,273 @@ async fn workspace_recursive_install_and_ci_enforce_before_cutoff() {
         !ci_tighter.status.success(),
         "workspace lpm ci --before 2025-01-01 must reject locked 2025-05-01 ws-dep"
     );
+}
+
+#[tokio::test]
+async fn before_enforces_subsecond_precision_on_resolution_lockfile_replay_and_freshness() {
+    let mock = MockRegistry::start().await;
+    mount_timed_npm_package(
+        &mock,
+        "subsec-pkg",
+        &[
+            (
+                "1.0.0",
+                Some("2026-01-01T00:00:00.000Z"),
+                serde_json::json!({}),
+            ),
+            (
+                "1.1.0",
+                Some("2026-01-01T00:00:00.500Z"),
+                serde_json::json!({}),
+            ),
+            (
+                "1.2.0",
+                Some("2026-01-01T00:00:00.900Z"),
+                serde_json::json!({}),
+            ),
+        ],
+        "2026-01-01T00:00:00.900Z",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"subsec-app","version":"1.0.0","dependencies":{"subsec-pkg":"^1.0.0"}}"#,
+    );
+
+    // Calendar date 2026-01-01 is exact 00:00:00.000Z: .500Z and .900Z must NOT leak past it.
+    let midnight = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--before",
+            "2026-01-01",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("install --before 2026-01-01");
+    assert_ok(&midnight, "install --before 2026-01-01");
+    assert_eq!(
+        locked_versions(&project)
+            .get("subsec-pkg")
+            .map(String::as_str),
+        Some("1.0.0")
+    );
+
+    // Install at .600Z picks 1.1.0 (.500Z) and excludes 1.2.0 (.900Z).
+    let half_sec = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--before",
+            "2026-01-01T00:00:00.600Z",
+            "--force",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("install --before .600Z");
+    assert_ok(&half_sec, "install --before .600Z");
+    assert_eq!(
+        locked_versions(&project)
+            .get("subsec-pkg")
+            .map(String::as_str),
+        Some("1.1.0")
+    );
+
+    // Tightening within the SAME second (.200Z < .500Z) must fail lpm ci and
+    // invalidate sync_noop on mutable install.
+    let ci_tight = lpm_with_registry(&project, &mock.url())
+        .args([
+            "ci",
+            "--before",
+            "2026-01-01T00:00:00.200Z",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("ci --before .200Z");
+    assert!(
+        !ci_tight.status.success(),
+        "lpm ci --before .200Z must reject 1.1.0 published at .500Z"
+    );
+
+    let re_resolved = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--before",
+            "2026-01-01T00:00:00.200Z",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("install --before .200Z");
+    assert_ok(&re_resolved, "install --before .200Z");
+    assert_eq!(
+        locked_versions(&project)
+            .get("subsec-pkg")
+            .map(String::as_str),
+        Some("1.0.0")
+    );
+}
+
+#[tokio::test]
+async fn before_transitive_undated_candidate_falls_back_to_older_dated_version() {
+    let mock = MockRegistry::start().await;
+    mount_timed_npm_package(
+        &mock,
+        "trans-child",
+        &[
+            (
+                "1.0.0",
+                Some("2025-06-01T00:00:00.000Z"),
+                serde_json::json!({}),
+            ),
+            ("2.0.0", None, serde_json::json!({})),
+        ],
+        "2026-06-01T00:00:00.000Z",
+    )
+    .await;
+    mount_timed_npm_package(
+        &mock,
+        "trans-parent",
+        &[(
+            "1.0.0",
+            Some("2025-07-01T00:00:00.000Z"),
+            serde_json::json!({ "trans-child": "*" }),
+        )],
+        "2025-07-01T00:00:00.000Z",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"trans-app","version":"1.0.0","dependencies":{"trans-parent":"^1.0.0"}}"#,
+    );
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--before",
+            "2026-01-01",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("install with transitive undated candidate");
+    assert_ok(&out, "install with transitive undated candidate");
+    assert_eq!(
+        locked_versions(&project)
+            .get("trans-child")
+            .map(String::as_str),
+        Some("1.0.0")
+    );
+}
+
+#[tokio::test]
+async fn global_install_hydrates_npm_release_times_and_honors_before_cutoff() {
+    let mock = MockRegistry::start().await;
+    let name = "global-cli-tool";
+    let mut versions_map = serde_json::Map::new();
+    let mut time_map = serde_json::Map::new();
+    for (version, published_at) in [
+        ("1.0.0", "2025-06-01T00:00:00.000Z"),
+        ("2.0.0", "2026-06-01T00:00:00.000Z"),
+    ] {
+        let tarball = make_tarball_from_pkg_json(
+            serde_json::json!({
+                "name": name,
+                "version": version,
+                "bin": { "global-cli-tool": "cli.js" },
+            }),
+            &[("cli.js", b"#!/usr/bin/env node\nconsole.log('ok');\n")],
+        );
+        let single = mock.package_metadata(name, version, &tarball);
+        let mut version_doc = single["versions"][version].clone();
+        version_doc["bin"] = serde_json::json!({ "global-cli-tool": "cli.js" });
+        versions_map.insert(version.to_string(), version_doc);
+        time_map.insert(version.to_string(), serde_json::Value::from(published_at));
+        Mock::given(method("GET"))
+            .and(path(MockRegistry::tarball_path(name, version)))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(tarball)
+                    .insert_header("content-type", "application/octet-stream"),
+            )
+            .mount(mock.server())
+            .await;
+    }
+    let metadata = serde_json::json!({
+        "name": name,
+        "dist-tags": { "latest": "2.0.0" },
+        "versions": versions_map,
+        "time": time_map,
+    });
+    mock.with_npm_package_documents(
+        &metadata,
+        "2026-06-01T00:00:00.000Z",
+        PackumentRanges::Ignored,
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"global-host","version":"1.0.0"}"#);
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "--json",
+            "install",
+            "-g",
+            "global-cli-tool",
+            "--before",
+            "2026-01-01",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run lpm install -g --before");
+    assert_ok(&out, "lpm install -g global-cli-tool --before 2026-01-01");
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("install -g --json output");
+    assert_eq!(json["version"].as_str(), Some("1.0.0"));
+}
+
+#[tokio::test]
+async fn resolve_with_pubgrub_and_before_honors_cutoff() {
+    let mock = MockRegistry::start().await;
+    mount_timed_npm_package(
+        &mock,
+        "pubgrub-pkg",
+        &[
+            (
+                "1.0.0",
+                Some("2025-06-01T00:00:00.000Z"),
+                serde_json::json!({}),
+            ),
+            (
+                "1.5.0",
+                Some("2026-06-01T00:00:00.000Z"),
+                serde_json::json!({}),
+            ),
+        ],
+        "2026-06-01T00:00:00.000Z",
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"pg-app","version":"1.0.0"}"#);
+    let out = lpm_with_registry(&project, &mock.url())
+        .env("LPM_RESOLVER", "pubgrub")
+        .args([
+            "--json",
+            "resolve",
+            "pubgrub-pkg@^1.0.0",
+            "--before",
+            "2026-01-01",
+        ])
+        .output()
+        .expect("run lpm resolve --before under pubgrub");
+    assert_ok(&out, "lpm resolve --before under LPM_RESOLVER=pubgrub");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid resolve JSON");
+    let versions: Vec<&str> = json["packages"]
+        .as_array()
+        .expect("packages array")
+        .iter()
+        .filter(|p| p["package"] == "pubgrub-pkg")
+        .filter_map(|p| p["version"].as_str())
+        .collect();
+    assert_eq!(versions, vec!["1.0.0"]);
 }

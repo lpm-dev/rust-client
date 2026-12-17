@@ -1428,7 +1428,7 @@ async fn run_auto_install(
                 workspace_concurrency: None,
                 firewall_bypass_report: Some(Arc::clone(&firewall_bypass_report)),
                 skip_root_lifecycle: true,
-                before_cutoff_unix: None,
+                before_cutoff_nanos: None,
             };
             crate::commands::install::run_recursive_workspace_install(
                 client,

@@ -1354,13 +1354,6 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 peers.dedup();
                             }
                         }
-                        if let Some(before_cutoff) = resolver_policy.before_cutoff_unix() {
-                            super::super::lockfile::backfill_before_cutoff_published_at(
-                                &mut packages,
-                                &resolve_result.cache,
-                                before_cutoff,
-                            );
-                        }
                         if !peer_warnings.is_empty() {
                             resolver_providers.extend(packages.iter().map(install_pkg_key));
                         }

@@ -89,7 +89,7 @@ pub(crate) struct RecursiveInstallOptions {
     /// `postinstall`, `prepare`, `pnpm:devPreinstall`). Used by automatic
     /// `verifyDepsBeforeRun` installs so member hooks do not run silently.
     pub(crate) skip_root_lifecycle: bool,
-    pub(crate) before_cutoff_unix: Option<i64>,
+    pub(crate) before_cutoff_nanos: Option<i128>,
 }
 
 #[cfg(test)]
@@ -123,7 +123,7 @@ pub(super) fn test_options() -> RecursiveInstallOptions {
         workspace_concurrency: None,
         firewall_bypass_report: None,
         skip_root_lifecycle: false,
-        before_cutoff_unix: None,
+        before_cutoff_nanos: None,
     }
 }
 
@@ -1485,7 +1485,7 @@ async fn run_workspace_target_install(
         firewall_bypass_report: options.firewall_bypass_report.clone(),
         manifest_finalizer: None,
         skip_root_lifecycle: options.skip_root_lifecycle,
-        before_cutoff_unix: options.before_cutoff_unix,
+        before_cutoff_nanos: options.before_cutoff_nanos,
     });
     let install = super::boxed_future(|| {
         assert_send(super::defer_dependency_skills(
@@ -1594,7 +1594,6 @@ fn maybe_spawn_workspace_replay_prefetch(
     if !lockfile_replay_ready
         || targets.len() <= 1
         || options.offline
-        || options.before_cutoff_unix.is_some()
         || !options.omit_policy.is_default()
         || !super::fetch_overlap::lockfile_fetch_overlap_enabled(options.force)
         || locked_integrities.is_some()
@@ -1678,13 +1677,23 @@ fn maybe_spawn_workspace_replay_prefetch(
         ),
     );
     let gate_stats = Arc::new(super::GateStats::default());
+    let Ok(effective_before) =
+        crate::before_config::resolve_effective_before_cutoff_nanos(options.before_cutoff_nanos)
+    else {
+        return None;
+    };
     let prefetch_packages = workspace_lockfile_coordinator.unique_replay_packages_for_prefetch(
         client,
         &route_table,
         &gate_stats,
         &dependency_engine_policy,
     );
-    if prefetch_packages.is_empty() {
+    if prefetch_packages.is_empty()
+        || super::lockfile::locked_packages_violate_before_cutoff(
+            &prefetch_packages,
+            effective_before,
+        )
+    {
         return None;
     }
     // Probe the top largest packages before spawning: if they already exist in

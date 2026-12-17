@@ -12,11 +12,11 @@ pub(crate) enum OverrideTargetRejection {
     },
     MissingReleaseTime,
     BeforeCutoff {
-        before_cutoff_unix: i64,
+        before_cutoff_nanos: i128,
         published_unix: Option<i64>,
     },
     BeforeMissingTime {
-        before_cutoff_unix: i64,
+        before_cutoff_nanos: i128,
     },
     TrustPolicy(String),
     PlatformIncompatible,
@@ -40,10 +40,10 @@ impl std::fmt::Display for OverrideTargetRejection {
                 "blocked because strict minimumReleaseAge policy requires publish-time metadata",
             ),
             Self::BeforeCutoff {
-                before_cutoff_unix,
+                before_cutoff_nanos,
                 published_unix,
             } => {
-                let cutoff = crate::policy::format_before_cutoff_rfc3339(*before_cutoff_unix);
+                let cutoff = crate::policy::format_before_cutoff_nanos_rfc3339(*before_cutoff_nanos);
                 match published_unix {
                     Some(ts) => write!(
                         formatter,
@@ -53,10 +53,12 @@ impl std::fmt::Display for OverrideTargetRejection {
                     None => write!(formatter, "blocked by --before {cutoff}"),
                 }
             }
-            Self::BeforeMissingTime { before_cutoff_unix } => write!(
+            Self::BeforeMissingTime {
+                before_cutoff_nanos,
+            } => write!(
                 formatter,
                 "blocked by --before {}: registry metadata is missing publish timestamp",
-                crate::policy::format_before_cutoff_rfc3339(*before_cutoff_unix)
+                crate::policy::format_before_cutoff_nanos_rfc3339(*before_cutoff_nanos)
             ),
             Self::TrustPolicy(reason) => {
                 write!(formatter, "blocked by trust-policy no-downgrade: {reason}")
@@ -84,7 +86,7 @@ pub(crate) fn release_age_status_for_version(
         !matches!(status, ReleaseTimeStatus::Allowed),
         matches!(
             status,
-            ReleaseTimeStatus::Missing | ReleaseTimeStatus::BeforeMissingTime { .. }
+            ReleaseTimeStatus::Missing | ReleaseTimeStatus::BeforeMissingTime
         ),
     );
     status
@@ -98,15 +100,19 @@ pub(crate) fn release_age_status_for_version_unprofiled(
 ) -> ReleaseTimeStatus {
     let release_age_applies = policy.release_age_applies_to_package(package)
         && !policy.release_age_version_excluded(package, version);
-    if policy.before_cutoff_unix().is_none() && !release_age_applies {
+    if policy.before_cutoff_nanos().is_none() && !release_age_applies {
         return ReleaseTimeStatus::Allowed;
     }
-    let published_unix = if info.release_records_empty() {
-        None
+    let (published_unix, published_raw) = if info.release_records_empty() {
+        (None, None)
     } else {
-        info.published_at_unix_for(version)
+        (
+            info.published_at_unix_for(version),
+            info.published_at_for_version(version),
+        )
     };
     if published_unix.is_none()
+        && policy.before_cutoff_nanos().is_none()
         && policy.metadata_modified_before_or_at_cutoff_for_package(
             package,
             info.modified.as_deref(),
@@ -116,13 +122,10 @@ pub(crate) fn release_age_status_for_version_unprofiled(
         return ReleaseTimeStatus::Allowed;
     }
     // Published after the registry's time map was made: treat it as just
-    // published.
+    // published under minimumReleaseAge, or missing time under --before.
     if published_unix.is_none() && info.release_times_predate_packument {
-        if let Some(before_cutoff) = policy.before_cutoff_unix() {
-            return ReleaseTimeStatus::AfterBefore {
-                before_cutoff_unix: before_cutoff,
-                published_unix: info.modified_unix,
-            };
+        if policy.before_cutoff_nanos().is_some() {
+            return ReleaseTimeStatus::BeforeMissingTime;
         }
         // Published no later than the packument's last change, so it clears
         // the release age no later than that change does.
@@ -134,7 +137,11 @@ pub(crate) fn release_age_status_for_version_unprofiled(
             });
         return ReleaseTimeStatus::TooNew { remaining_secs };
     }
-    policy.release_time_status_unix_for_package_version(package, version, published_unix)
+    policy.release_time_status_with_cached_and_raw(
+        published_unix,
+        published_raw,
+        release_age_applies,
+    )
 }
 
 pub(crate) fn trust_downgrade_violation(
@@ -232,17 +239,16 @@ pub(crate) fn select_override_target(
             ReleaseTimeStatus::Missing => {
                 return Some(OverrideTargetRejection::MissingReleaseTime);
             }
-            ReleaseTimeStatus::AfterBefore {
-                before_cutoff_unix,
-                published_unix,
-            } => {
+            ReleaseTimeStatus::AfterBefore { published_unix } => {
                 return Some(OverrideTargetRejection::BeforeCutoff {
-                    before_cutoff_unix,
-                    published_unix,
+                    before_cutoff_nanos: policy.before_cutoff_nanos().unwrap_or_default(),
+                    published_unix: Some(published_unix),
                 });
             }
-            ReleaseTimeStatus::BeforeMissingTime { before_cutoff_unix } => {
-                return Some(OverrideTargetRejection::BeforeMissingTime { before_cutoff_unix });
+            ReleaseTimeStatus::BeforeMissingTime => {
+                return Some(OverrideTargetRejection::BeforeMissingTime {
+                    before_cutoff_nanos: policy.before_cutoff_nanos().unwrap_or_default(),
+                });
             }
         }
         if policy.trust_policy().is_no_downgrade()

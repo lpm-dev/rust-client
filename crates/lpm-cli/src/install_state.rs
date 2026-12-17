@@ -2834,7 +2834,7 @@ pub(crate) fn release_age_freshness_key(
     policy: crate::release_age_config::ReleaseAgePolicy,
     excludes: &[String],
     allow_new: bool,
-    before_cutoff_unix: Option<i64>,
+    before_cutoff_nanos: Option<i128>,
 ) -> Option<String> {
     let strict_part = if !policy.is_strict() || min_age_secs == 0 || allow_new {
         None
@@ -2853,7 +2853,7 @@ pub(crate) fn release_age_freshness_key(
             hex::encode(&digest[..8])
         ))
     };
-    match (strict_part, before_cutoff_unix) {
+    match (strict_part, before_cutoff_nanos) {
         (Some(strict), Some(before)) => Some(format!("{strict}:before:{before}")),
         (Some(strict), None) => Some(strict),
         (None, Some(before)) => Some(format!("before:{before}")),
@@ -3199,6 +3199,8 @@ pub struct FastLaneMode {
     pub(crate) min_release_age: Option<String>,
     /// Raw `--min-release-age-exclude` arguments forwarded to release-age validation.
     pub(crate) min_release_age_exclude: Vec<String>,
+    /// Raw `--before` argument forwarded to publish-time cutoff validation.
+    pub(crate) before: Option<String>,
     /// Explicit `--linker <hoisted|isolated>` override, if passed.
     pub(crate) linker: Option<lpm_linker::LinkerMode>,
     /// `--no-engine-strict`: skip fatal `engines` mismatches.
@@ -3229,6 +3231,7 @@ fn fast_lane_mode_from_args(args: &[&str]) -> Option<FastLaneMode> {
     let mut no_skills = false;
     let mut min_release_age: Option<String> = None;
     let mut min_release_age_exclude: Vec<String> = Vec::new();
+    let mut before: Option<String> = None;
     let mut linker: Option<lpm_linker::LinkerMode> = None;
     let mut policy_seen = false;
     let mut no_engine_strict = false;
@@ -3299,6 +3302,26 @@ fn fast_lane_mode_from_args(args: &[&str]) -> Option<FastLaneMode> {
                     return None;
                 }
                 min_release_age_exclude.push(value.to_string());
+                i += 2;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--before=") {
+                if before.is_some() {
+                    return None;
+                }
+                before = Some(value.to_string());
+                i += 1;
+                continue;
+            }
+            if arg == "--before" {
+                if before.is_some() {
+                    return None;
+                }
+                let value = *args.get(i + 1)?;
+                if value.starts_with('-') {
+                    return None;
+                }
+                before = Some(value.to_string());
                 i += 2;
                 continue;
             }
@@ -3422,6 +3445,7 @@ fn fast_lane_mode_from_args(args: &[&str]) -> Option<FastLaneMode> {
         no_skills,
         min_release_age,
         min_release_age_exclude,
+        before,
         linker,
         no_engine_strict,
     })
@@ -3553,6 +3577,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                before: None,
                 linker: None,
                 no_engine_strict: false,
             })
@@ -3578,6 +3603,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                before: None,
                 linker: Some(lpm_linker::LinkerMode::Hoisted),
                 no_engine_strict: true,
             })
@@ -3591,6 +3617,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                before: None,
                 linker: Some(lpm_linker::LinkerMode::Isolated),
                 no_engine_strict: false,
             })
@@ -3635,6 +3662,7 @@ mod tests {
                 no_skills: true,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                before: None,
                 linker: None,
                 no_engine_strict: true,
             })
@@ -3648,6 +3676,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                before: None,
                 linker: None,
                 no_engine_strict: false,
             })
@@ -3691,6 +3720,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: Some("7d".to_string()),
                 min_release_age_exclude: vec!["lodash".to_string(), "@types/*".to_string()],
+                before: None,
                 linker: None,
                 no_engine_strict: false,
             })
@@ -3704,6 +3734,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: Some("3d".to_string()),
                 min_release_age_exclude: Vec::new(),
+                before: None,
                 linker: None,
                 no_engine_strict: false,
             })
@@ -5987,6 +6018,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                before: None,
                 linker: None,
                 no_engine_strict: false,
             })
@@ -6000,6 +6032,7 @@ mod tests {
                 no_skills: true,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                before: None,
                 linker: None,
                 no_engine_strict: false,
             })

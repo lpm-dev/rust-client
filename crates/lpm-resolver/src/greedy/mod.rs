@@ -106,7 +106,7 @@ pub enum ExperimentalVersionSelection {
     },
     BlockedByBeforeCutoff {
         version: NpmVersion,
-        before_cutoff_unix: i64,
+        before_cutoff_nanos: i128,
         published_unix: Option<i64>,
         missing_time: bool,
     },
@@ -167,12 +167,12 @@ impl From<version::VersionPick> for ExperimentalVersionSelection {
             },
             version::VersionPick::BlockedByBeforeCutoff {
                 version,
-                before_cutoff_unix,
+                before_cutoff_nanos,
                 published_unix,
                 missing_time,
             } => Self::BlockedByBeforeCutoff {
                 version,
-                before_cutoff_unix,
+                before_cutoff_nanos,
                 published_unix,
                 missing_time,
             },

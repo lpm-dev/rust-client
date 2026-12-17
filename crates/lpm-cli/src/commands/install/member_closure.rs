@@ -44,7 +44,7 @@ pub(super) struct MemberClosureOptions<'a> {
     pub(super) verbose: bool,
     pub(super) audit_after_install: bool,
     pub(super) skip_root_lifecycle: bool,
-    pub(super) before_cutoff_unix: Option<i64>,
+    pub(super) before_cutoff_nanos: Option<i128>,
 }
 
 impl MemberClosureOptions<'_> {
@@ -81,7 +81,7 @@ impl MemberClosureOptions<'_> {
             workspace_concurrency: None,
             firewall_bypass_report: None,
             skip_root_lifecycle: self.skip_root_lifecycle,
-            before_cutoff_unix: self.before_cutoff_unix,
+            before_cutoff_nanos: self.before_cutoff_nanos,
         }
     }
 }

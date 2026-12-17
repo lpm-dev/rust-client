@@ -346,34 +346,30 @@ fn select_version_from_info(
         }
         lpm_resolver::ExperimentalVersionSelection::BlockedByBeforeCutoff {
             version,
-            before_cutoff_unix,
+            before_cutoff_nanos,
             published_unix,
             missing_time,
         } => {
             if request.optional {
                 Ok(None)
             } else {
+                let cutoff = lpm_resolver::format_before_cutoff_nanos_rfc3339(before_cutoff_nanos);
                 let reason = if missing_time {
                     format!(
-                        "experimental resolver: {}@{} missing publish time for --before {}",
-                        request.target_name,
-                        version,
-                        lpm_resolver::format_before_cutoff_rfc3339(before_cutoff_unix),
+                        "experimental resolver: {}@{} missing publish time for --before {cutoff}",
+                        request.target_name, version,
                     )
                 } else {
                     match published_unix {
                         Some(published) => format!(
-                            "experimental resolver: {}@{} published at {} after --before {}",
+                            "experimental resolver: {}@{} published at {} after --before {cutoff}",
                             request.target_name,
                             version,
                             lpm_resolver::format_before_cutoff_rfc3339(published),
-                            lpm_resolver::format_before_cutoff_rfc3339(before_cutoff_unix),
                         ),
                         None => format!(
-                            "experimental resolver: {}@{} published after --before {}",
-                            request.target_name,
-                            version,
-                            lpm_resolver::format_before_cutoff_rfc3339(before_cutoff_unix),
+                            "experimental resolver: {}@{} published after --before {cutoff}",
+                            request.target_name, version,
                         ),
                     }
                 };

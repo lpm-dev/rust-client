@@ -32,11 +32,9 @@ pub(crate) fn resolver_policy_for_project_with_excludes_and_before(
     min_release_age_override: Option<u64>,
     min_release_age_exclude: &[String],
     allow_new: bool,
-    before_cutoff_unix: Option<i64>,
+    before_cutoff_nanos: Option<i128>,
     json_output: bool,
 ) -> Result<ResolverPolicy, LpmError> {
-    let effective_before =
-        crate::before_config::resolve_effective_before_cutoff_unix(before_cutoff_unix)?;
     let config = crate::release_age_config::ReleaseAgeResolver::resolve_config(
         project_dir,
         min_release_age_override,
@@ -57,7 +55,7 @@ pub(crate) fn resolver_policy_for_project_with_excludes_and_before(
         TrustPolicyMode::Off,
         excludes,
     )
-    .with_before_cutoff_unix(effective_before))
+    .with_before_cutoff_nanos(before_cutoff_nanos))
 }
 
 #[cfg(test)]
@@ -330,12 +328,17 @@ impl AllowedVersions {
             None
         };
 
+        let check_policy = policy.time_cutoff_applies_to_package(canonical)
+            && !(policy.before_cutoff_nanos().is_none()
+                && metadata.time.is_empty()
+                && !policy
+                    .metadata_may_need_release_times(canonical, metadata.modified.as_deref()));
         let mut versions = Vec::with_capacity(metadata.versions.len());
         for version in metadata.versions.keys() {
             let Ok(parsed) = Version::parse(version) else {
                 continue;
             };
-            if version_allowed_by_policy(canonical, metadata, version, policy) {
+            if !check_policy || version_allowed_by_policy(canonical, metadata, version, policy) {
                 versions.push(parsed);
             }
         }
@@ -545,11 +548,15 @@ fn version_allowed_by_policy(
     version: &str,
     policy: &ResolverPolicy,
 ) -> bool {
+    if !policy.time_cutoff_applies_to_package(canonical) {
+        return true;
+    }
     let Ok(parsed_version) = lpm_resolver::NpmVersion::parse(version) else {
         return false;
     };
     let published_at = metadata.time.get(version).map(String::as_str);
     if published_at.is_none()
+        && policy.before_cutoff_nanos().is_none()
         && !policy.metadata_may_need_release_times(canonical, metadata.modified.as_deref())
     {
         return true;
@@ -592,24 +599,19 @@ fn policy_blocked_error(
             "published too recently for minimumReleaseAge; {remaining_secs}s remaining (minimumReleaseAge={}s)",
             policy.minimum_release_age_secs()
         ),
-        ReleaseTimeStatus::BeforeMissingTime { before_cutoff_unix } => format!(
+        ReleaseTimeStatus::BeforeMissingTime => format!(
             "missing publish time for --before {}",
-            lpm_resolver::format_before_cutoff_rfc3339(before_cutoff_unix)
+            lpm_resolver::format_before_cutoff_nanos_rfc3339(
+                policy.before_cutoff_nanos().unwrap_or_default()
+            )
         ),
-        ReleaseTimeStatus::AfterBefore {
-            before_cutoff_unix,
-            published_unix,
-        } => match published_unix {
-            Some(published) => format!(
-                "published at {} after --before {}",
-                lpm_resolver::format_before_cutoff_rfc3339(published),
-                lpm_resolver::format_before_cutoff_rfc3339(before_cutoff_unix)
-            ),
-            None => format!(
-                "published after --before {}",
-                lpm_resolver::format_before_cutoff_rfc3339(before_cutoff_unix)
-            ),
-        },
+        ReleaseTimeStatus::AfterBefore { published_unix } => format!(
+            "published at {} after --before {}",
+            lpm_resolver::format_before_cutoff_rfc3339(published_unix),
+            lpm_resolver::format_before_cutoff_nanos_rfc3339(
+                policy.before_cutoff_nanos().unwrap_or_default()
+            )
+        ),
     };
     resolution_error(
         metadata,

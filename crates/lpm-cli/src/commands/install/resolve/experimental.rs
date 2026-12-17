@@ -58,6 +58,7 @@ pub(in crate::commands::install) struct ExperimentalResolverAdmission {
     pub(in crate::commands::install) script_policy_is_default: bool,
     pub(in crate::commands::install) has_trusted_dependencies: bool,
     pub(in crate::commands::install) strict_release_age_replay: bool,
+    pub(in crate::commands::install) before_cutoff_active: bool,
     pub(in crate::commands::install) allow_new: bool,
     pub(in crate::commands::install) is_add_invocation: bool,
     pub(in crate::commands::install) has_direct_versions_out: bool,
@@ -176,6 +177,9 @@ pub(super) fn unsupported_admission_reasons(
     }
     if admission.strict_release_age_replay {
         reasons.push("strict minimumReleaseAge lockfile replay is not supported");
+    }
+    if admission.before_cutoff_active {
+        reasons.push("--before cutoff is not supported");
     }
     if admission.allow_new {
         reasons.push("--allow-new is not supported");
@@ -1042,7 +1046,6 @@ async fn compute_parity_if_requested(
                 optional_registry_roots.clone(),
             )
             .with_workspace_specs(workspace_specs);
-            let before_cutoff = resolver_policy.before_cutoff_unix();
             let resolve_result =
                 lpm_resolver::resolve_greedy_fused_with_cache_options_and_policy_roots(
                     Arc::clone(&client),
@@ -1068,13 +1071,6 @@ async fn compute_parity_if_requested(
                 &resolve_result.cache,
                 RegistrySourceContext::new(&route_table, client.as_ref()),
             )?;
-            if let Some(before_cutoff) = before_cutoff {
-                super::super::lockfile::backfill_before_cutoff_published_at(
-                    &mut packages,
-                    &resolve_result.cache,
-                    before_cutoff,
-                );
-            }
             let optional_dependency_names =
                 optional_dependency_names_from_resolver_cache(&packages, &resolve_result.cache);
             normalize_install_package_optional_reachability(

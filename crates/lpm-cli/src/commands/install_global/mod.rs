@@ -76,7 +76,7 @@ pub async fn run(
             overrides.min_release_age_override,
             &overrides.min_release_age_exclude,
             overrides.allow_new,
-            overrides.before_cutoff_unix,
+            overrides.before_cutoff_nanos,
             json_output,
         )?;
 
