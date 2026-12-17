@@ -4075,6 +4075,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "lpm-pg-broker"
+version = "0.90.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "hex",
+ "libc",
+ "lpm-broker-protocol",
+ "lpm-env-companion",
+ "parking_lot 0.13.0",
+ "rand 0.10.5",
+ "rcgen",
+ "rustls",
+ "socket2",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "unicode-normalization",
+ "webpki-root-certs",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
 name = "lpm-plugin"
 version = "0.90.0"
 dependencies = [

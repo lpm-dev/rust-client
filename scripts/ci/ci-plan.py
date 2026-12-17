@@ -171,7 +171,7 @@ def select_pr(paths, metadata):
             return 'pr', []
         affected.add(owners[match[1]])
 
-    if 'lpm-windows-bindgen' in affected:
+    if affected & {'lpm-windows-bindgen', 'lpm-pg-broker'}:
         return 'pr', []
     # Inventory tests read workspace sources, and workflow tests execute lpm-rs
     # without a Cargo dependency on the CLI.
