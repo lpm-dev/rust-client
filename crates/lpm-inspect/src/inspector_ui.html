@@ -326,10 +326,18 @@ function connectSSE() {
 
 // ── API ────────────────────────────────────────────────
 async function loadAll() {
-	const resp = await fetch("/api/requests")
-	if (!resp.ok) { toast("Inspector database could not be read. Check .lpm/inspector.db."); return }
-	const data = await resp.json()
-	requests = data.items || []; renderList(); updateCount()
+	try {
+		const resp = await fetch("/api/requests")
+		if (!resp.ok) { toast("Inspector database could not be read. Check .lpm/inspector.db."); return }
+		const data = await resp.json()
+		const fetched = data.items || []
+		const seen = new Set(fetched.map(r => r.id))
+		const liveAhead = requests.filter(r => r && !seen.has(r.id))
+		requests = [...liveAhead, ...fetched].slice(0, 1000)
+		renderList(); updateCount()
+	} catch {
+		toast("Inspector database could not be read. Check .lpm/inspector.db.")
+	}
 }
 // False only when the server refused the key; the bootstrap has then shown
 // how to open the inspector. Any other failure leaves the rest to retry.
@@ -802,14 +810,26 @@ window.addEventListener("lpm-inspector-unauthorized", () => {
 	showAccessNotice()
 })
 
+function selectDeepLinkedRequest(id) {
+	if (!window.lpmInspectorHasToken || typeof id !== "string" || !id) return
+	diffSelectMode = false; diffFirstId = null
+	if (currentView !== "http") switchView("http")
+	selectRequest(id)
+}
+
 window.addEventListener("lpm-inspector-select-request", e => {
-	if (e && typeof e.detail === "string" && e.detail) selectRequest(e.detail)
+	if (e && typeof e.detail === "string" && e.detail) selectDeepLinkedRequest(e.detail)
 })
 
 async function startInspector() {
 	if (!(await loadStatus())) return
-	await loadAll(); loadSessions(); connectSSE()
-	if (window.lpmInspectorInitialRequest) selectRequest(window.lpmInspectorInitialRequest)
+	const listed = loadAll(); loadSessions(); connectSSE()
+	await listed
+	if (window.lpmInspectorInitialRequest) {
+		const initial = window.lpmInspectorInitialRequest
+		window.lpmInspectorInitialRequest = null
+		selectDeepLinkedRequest(initial)
+	}
 }
 
 // ── Init ───────────────────────────────────────────────

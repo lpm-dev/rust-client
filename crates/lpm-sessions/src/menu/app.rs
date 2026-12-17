@@ -192,12 +192,22 @@ enum RowAction {
         title: String,
     },
     ClosePhone,
-    SelectPhoneDestination(usize),
+    SelectPhoneDestination {
+        index: usize,
+        url: String,
+    },
     TogglePhoneTokenQr,
-    CopyDirect(String),
+    CopyDirect {
+        text: String,
+        notice: Option<String>,
+        secret: bool,
+    },
     OpenExternalUrl(&'static str),
     OpenInspectorUrl(String),
-    ToggleTunnelPrompt(DevSessionId),
+    ToggleTunnelPrompt {
+        id: DevSessionId,
+        generation: u64,
+    },
     StartManagedTunnel {
         id: DevSessionId,
         generation: u64,
@@ -213,6 +223,7 @@ enum RowAction {
 struct PhoneViewState {
     plan: PhonePlan,
     selected: usize,
+    selected_url: Option<String>,
 }
 
 impl PhoneViewState {
@@ -256,6 +267,13 @@ impl PhoneViewState {
     }
 }
 
+struct LiveTunnelWidgets {
+    requests: Retained<NSTextField>,
+    error_button: Option<Retained<NSButton>>,
+    error_label: Option<Retained<NSTextField>>,
+    websockets: Option<Retained<NSTextField>>,
+}
+
 struct Ui {
     status_item: Retained<NSStatusItem>,
     popover: Retained<NSPopover>,
@@ -268,6 +286,9 @@ struct Ui {
     refresh_button: RefCell<Option<Retained<NSButton>>>,
     /// The rows' scroll view, whose position survives a re-render.
     scroll: RefCell<Option<Retained<NSScrollView>>>,
+    /// Retained metric labels for expanded live tunnel cards, updated in place
+    /// so request bursts never tear down buttons or drop clicks.
+    live_tunnels: RefCell<HashMap<DevSessionId, LiveTunnelWidgets>>,
 }
 
 #[derive(Default)]
@@ -276,7 +297,7 @@ struct ViewState {
     favicons: HashMap<PathBuf, Arc<[u8]>>,
     phone: Option<PhoneViewState>,
     /// Explicit opt-in inside the phone view to encode a menubar-owned
-    /// protected tunnel's `?auth=` access link; always reset on close/wake.
+    /// protected tunnel's `?__tunnel_auth=` access link; always reset on close/wake.
     phone_reveal_token: bool,
     /// Incremented whenever the phone view opens, closes, or the popover
     /// hides/wakes, so late worker replies cannot resurrect a dismissed view.
@@ -285,8 +306,8 @@ struct ViewState {
     saved_scroll_origin: Option<NSPoint>,
     /// Menubar-managed tunnels keyed by `DevSessionId` with their `run_id`.
     managed_tunnels: HashMap<DevSessionId, (u64, ManagedTunnel)>,
-    /// Session currently showing the inline Start Protected / Public chooser.
-    tunnel_prompt_for: Option<DevSessionId>,
+    /// Session `(id, generation)` currently showing the inline Start Protected / Public chooser.
+    tunnel_prompt_for: Option<(DevSessionId, u64)>,
     /// Sessions whose live tunnel card (or upgrade/failure card) is expanded.
     expanded_tunnel_cards: HashSet<DevSessionId>,
     notice: Option<String>,
@@ -302,6 +323,19 @@ struct ViewState {
     phase: PopoverPhase,
     /// A click or reveal that came while the popover was closing.
     show_when_closed: bool,
+}
+
+impl ViewState {
+    fn close_phone(&mut self, preserve_saved_scroll: bool) -> bool {
+        let had_phone = self.phone.take().is_some();
+        self.phone_reveal_token = false;
+        self.phone_request_id = self.phone_request_id.wrapping_add(1);
+        if !preserve_saved_scroll {
+            self.saved_scroll_origin = None;
+        }
+        QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
+        had_phone
+    }
 }
 
 /// Where the popover is, from its delegate's calls. `isShown` stays true
@@ -412,12 +446,8 @@ define_class!(
             let mut state = self.ivars().state.borrow_mut();
             state.phase = PopoverPhase::Closing;
             state.closed_at = Some(std::time::Instant::now());
-            state.phone = None;
-            state.phone_reveal_token = false;
-            state.phone_request_id = state.phone_request_id.wrapping_add(1);
-            state.saved_scroll_origin = None;
+            state.close_phone(false);
             state.tunnel_prompt_for = None;
-            QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
         }
 
         #[unsafe(method(popoverDidClose:))]
@@ -476,13 +506,7 @@ define_class!(
 
         #[unsafe(method(workspaceDidWake:))]
         fn workspace_did_wake(&self, _notification: &NSNotification) {
-            let had_phone = {
-                let mut state = self.ivars().state.borrow_mut();
-                state.phone_request_id = state.phone_request_id.wrapping_add(1);
-                state.phone_reveal_token = false;
-                QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
-                state.phone.take().is_some()
-            };
+            let had_phone = self.ivars().state.borrow_mut().close_phone(false);
             if had_phone && self.popover_shown() {
                 self.render();
             }
@@ -1059,6 +1083,7 @@ impl Controller {
             summary: RefCell::new(None),
             refresh_button: RefCell::new(None),
             scroll: RefCell::new(None),
+            live_tunnels: RefCell::new(HashMap::new()),
         });
         self.ivars().ready.borrow_mut().ready();
         if std::mem::take(&mut self.ivars().state.borrow_mut().reveal_pending) {
@@ -1133,9 +1158,14 @@ impl Controller {
 
     fn records_changed(&self) {
         self.keep_reachable();
-        self.ivars().state.borrow_mut().refresh.changed();
-        // A closed popover scans and renders when it next opens.
-        if self.popover_shown() {
+        let has_live_tunnel = {
+            let mut state = self.ivars().state.borrow_mut();
+            state.refresh.changed();
+            state.managed_tunnels.values().any(|(_, m)| m.is_live())
+        };
+        // Keep scanning even while the popover is closed if a managed tunnel is
+        // live, so stopping or restarting `lpm dev` terminates its tunnel promptly.
+        if self.popover_shown() || has_live_tunnel {
             self.request_refresh();
         }
     }
@@ -1173,6 +1203,40 @@ impl Controller {
         }
     }
 
+    fn update_live_tunnel_metrics(
+        &self,
+        session_id: &DevSessionId,
+        requests: u64,
+        server_errors: u64,
+        open_websockets: u64,
+    ) {
+        let ui = self.ivars().ui.borrow();
+        let Some(ui) = ui.as_ref() else {
+            return;
+        };
+        let widgets = ui.live_tunnels.borrow();
+        let Some(entry) = widgets.get(session_id) else {
+            return;
+        };
+        let req_text = format_request_count(requests);
+        entry
+            .requests
+            .setStringValue(&NSString::from_str(&req_text));
+        if server_errors > 0 {
+            let err_text = format_error_count(server_errors);
+            if let Some(button) = entry.error_button.as_ref() {
+                button.setTitle(&NSString::from_str(&err_text));
+            } else if let Some(field) = entry.error_label.as_ref() {
+                field.setStringValue(&NSString::from_str(&err_text));
+            }
+        }
+        if open_websockets > 0
+            && let Some(ws_field) = entry.websockets.as_ref()
+        {
+            ws_field.setStringValue(&NSString::from_str(&format_ws_count(open_websockets)));
+        }
+    }
+
     fn receive(&self, message: MainMessage) {
         match message {
             MainMessage::Snapshot(result) => {
@@ -1196,85 +1260,128 @@ impl Controller {
                         favicons_changed = true;
                     }
                     let mut phone_invalidated = false;
+                    let mut tunnels_pruned = false;
                     let mut phone_refresh = None;
-                    let ViewState {
-                        refresh,
-                        expanded,
-                        phone,
-                        phone_request_id,
-                        notice,
-                        managed_tunnels,
-                        expanded_tunnel_cards,
-                        tunnel_prompt_for,
-                        ..
-                    } = &mut *state;
-                    if refresh.error.is_some() && phone.is_some() {
-                        *phone = None;
-                        *phone_request_id = phone_request_id.wrapping_add(1);
-                        *notice = Some(
+                    if state.refresh.error.is_some() && state.phone.is_some() {
+                        state.close_phone(false);
+                        state.notice = Some(
                             "Couldn't refresh sessions, so the phone QR view was closed."
                                 .to_string(),
                         );
                         phone_invalidated = true;
-                    } else if let Some(snapshot) = refresh.snapshot.as_ref() {
-                        if !expanded.is_empty() {
-                            let current: HashSet<String> =
-                                snapshot.sessions.iter().map(session_key).collect();
-                            expanded.retain(|key| current.contains(key));
+                    } else if state.refresh.snapshot.is_some() {
+                        let ViewState {
+                            refresh,
+                            expanded,
+                            managed_tunnels,
+                            expanded_tunnel_cards,
+                            tunnel_prompt_for,
+                            notice,
+                            ..
+                        } = &mut *state;
+                        if let Some(snapshot) = refresh.snapshot.as_ref() {
+                            if !expanded.is_empty() {
+                                let current: HashSet<String> =
+                                    snapshot.sessions.iter().map(session_key).collect();
+                                expanded.retain(|key| current.contains(key));
+                            }
+                            if finished.accepted_snapshot {
+                                let discovery_complete = snapshot.discovery.complete();
+                                let mut dead_live: Vec<DevSessionId> = Vec::new();
+                                let mut stale_failed: Vec<DevSessionId> = Vec::new();
+                                for (sid, (_, managed)) in managed_tunnels.iter() {
+                                    let matching = snapshot
+                                        .sessions
+                                        .iter()
+                                        .find(|s| s.id.as_ref() == Some(sid));
+                                    let ended = match matching {
+                                        Some(session) => {
+                                            session.generation != Some(managed.generation)
+                                        }
+                                        None => discovery_complete,
+                                    };
+                                    if ended {
+                                        if managed.is_live() {
+                                            dead_live.push(sid.clone());
+                                        } else {
+                                            stale_failed.push(sid.clone());
+                                        }
+                                    }
+                                }
+                                if !dead_live.is_empty() {
+                                    let mut supervisor = self.ivars().tunnels.borrow_mut();
+                                    for sid in dead_live {
+                                        supervisor.stop(&sid);
+                                        managed_tunnels.remove(&sid);
+                                        expanded_tunnel_cards.remove(&sid);
+                                    }
+                                    *notice = Some(
+                                        "A dev session ended, so its tunnel was stopped."
+                                            .to_string(),
+                                    );
+                                    tunnels_pruned = true;
+                                }
+                                if !stale_failed.is_empty() {
+                                    for sid in stale_failed {
+                                        managed_tunnels.remove(&sid);
+                                        expanded_tunnel_cards.remove(&sid);
+                                    }
+                                    tunnels_pruned = true;
+                                }
+                                if let Some((prompt_id, prompt_gen)) = tunnel_prompt_for.as_ref() {
+                                    let still_valid = match snapshot
+                                        .sessions
+                                        .iter()
+                                        .find(|s| s.id.as_ref() == Some(prompt_id))
+                                    {
+                                        Some(session) => session.generation == Some(*prompt_gen),
+                                        None => !discovery_complete,
+                                    };
+                                    if !still_valid {
+                                        *tunnel_prompt_for = None;
+                                        tunnels_pruned = true;
+                                    }
+                                }
+                            }
                         }
-                        if finished.accepted_snapshot {
-                            let mut dead_tunnels: Vec<DevSessionId> = Vec::new();
-                            for (sid, (_, managed)) in managed_tunnels.iter() {
-                                if !managed.is_live() {
-                                    continue;
+                        let phone_check =
+                            match (state.phone.as_ref(), state.refresh.snapshot.as_ref()) {
+                                (Some(active), Some(snapshot)) => {
+                                    if active.still_matches(snapshot) {
+                                        Some(Ok((
+                                            active.plan.session_id.clone(),
+                                            active.plan.generation,
+                                            active.plan.title.clone(),
+                                        )))
+                                    } else {
+                                        Some(Err(()))
+                                    }
                                 }
-                                let alive = snapshot.sessions.iter().any(|s| {
-                                    s.id.as_ref() == Some(sid)
-                                        && s.generation == Some(managed.generation)
-                                        && s.state == SessionState::Ready
-                                });
-                                if !alive {
-                                    dead_tunnels.push(sid.clone());
-                                }
-                            }
-                            if !dead_tunnels.is_empty() {
-                                let mut supervisor = self.ivars().tunnels.borrow_mut();
-                                for sid in dead_tunnels {
-                                    supervisor.stop(&sid);
-                                    managed_tunnels.remove(&sid);
-                                    expanded_tunnel_cards.remove(&sid);
-                                }
-                            }
-                            if let Some(prompt_id) = tunnel_prompt_for.as_ref()
-                                && !snapshot
-                                    .sessions
-                                    .iter()
-                                    .any(|s| s.id.as_ref() == Some(prompt_id))
-                            {
-                                *tunnel_prompt_for = None;
-                            }
-                        }
-                        if let Some(active) = phone.as_ref() {
-                            if !active.still_matches(snapshot) {
-                                *phone = None;
-                                *phone_request_id = phone_request_id.wrapping_add(1);
-                                *notice = Some(
+                                _ => None,
+                            };
+                        match phone_check {
+                            Some(Err(())) => {
+                                state.close_phone(false);
+                                state.notice = Some(
                                     "The session changed, so the phone QR view was closed."
                                         .to_string(),
                                 );
                                 phone_invalidated = true;
-                            } else {
-                                *phone_request_id = phone_request_id.wrapping_add(1);
-                                phone_refresh = Some((
-                                    active.plan.session_id.clone(),
-                                    active.plan.generation,
-                                    active.plan.title.clone(),
-                                    *phone_request_id,
-                                ));
                             }
+                            Some(Ok((session_id, generation, title))) => {
+                                state.phone_request_id = state.phone_request_id.wrapping_add(1);
+                                phone_refresh =
+                                    Some((session_id, generation, title, state.phone_request_id));
+                            }
+                            None => {}
                         }
                     }
-                    (finished, favicons_changed, phone_invalidated, phone_refresh)
+                    (
+                        finished,
+                        favicons_changed || tunnels_pruned,
+                        phone_invalidated,
+                        phone_refresh,
+                    )
                 };
                 if let Some((id, generation, title, request_id)) = phone_refresh
                     && self.popover_shown()
@@ -1355,18 +1462,26 @@ impl Controller {
                             {
                                 true
                             } else {
-                                let selected = state
-                                    .phone
-                                    .as_ref()
-                                    .and_then(|prev| prev.plan.destinations.get(prev.selected))
-                                    .and_then(|prev_dest| {
-                                        plan.destinations
-                                            .iter()
-                                            .position(|dest| dest.url == prev_dest.url)
+                                let prev_url = state.phone.as_ref().and_then(|prev| {
+                                    prev.selected_url.clone().or_else(|| {
+                                        prev.plan
+                                            .destinations
+                                            .get(prev.selected)
+                                            .map(|d| d.url.clone())
+                                    })
+                                });
+                                let selected = prev_url
+                                    .as_deref()
+                                    .and_then(|url| {
+                                        plan.destinations.iter().position(|dest| dest.url == url)
                                     })
                                     .unwrap_or(0);
                                 state.notice = None;
-                                state.phone = Some(PhoneViewState { plan, selected });
+                                state.phone = Some(PhoneViewState {
+                                    plan,
+                                    selected,
+                                    selected_url: prev_url,
+                                });
                                 false
                             }
                         };
@@ -1385,8 +1500,7 @@ impl Controller {
                         if state.phone_request_id != request_id {
                             return;
                         }
-                        state.phone = None;
-                        state.saved_scroll_origin = None;
+                        state.close_phone(false);
                         state.notice = Some(lpm_common::sanitize_server_text(error.message(), 200));
                         drop(state);
                         self.request_refresh();
@@ -1395,41 +1509,109 @@ impl Controller {
                 }
             }
             MainMessage::TunnelEvent(session_id, run_id, event) => {
-                let changed =
-                    {
-                        let mut state = self.ivars().state.borrow_mut();
-                        let matches_run = state
-                            .managed_tunnels
-                            .get(&session_id)
-                            .is_some_and(|(active_run, _)| *active_run == run_id);
-                        if !matches_run {
-                            false
-                        } else {
-                            let stopped = state
-                                .managed_tunnels
-                                .get_mut(&session_id)
-                                .is_some_and(|(_, managed)| managed.apply(event));
-                            if stopped {
-                                state.managed_tunnels.remove(&session_id);
-                                state.expanded_tunnel_cards.remove(&session_id);
-                                self.ivars()
-                                    .tunnels
-                                    .borrow_mut()
-                                    .forget_if_run(&session_id, run_id);
-                            } else if state.managed_tunnels.get(&session_id).is_some_and(
-                                |(_, m)| matches!(m.phase, ManagedTunnelPhase::Failed(_)),
-                            ) {
-                                self.ivars()
-                                    .tunnels
-                                    .borrow_mut()
-                                    .forget_if_run(&session_id, run_id);
-                                state.expanded_tunnel_cards.insert(session_id);
+                enum TunnelUiUpdate {
+                    None,
+                    Rebuild,
+                    InPlaceMetrics {
+                        requests: u64,
+                        server_errors: u64,
+                        open_websockets: u64,
+                    },
+                }
+                let update = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    let matches_run = state
+                        .managed_tunnels
+                        .get(&session_id)
+                        .is_some_and(|(active_run, _)| *active_run == run_id);
+                    if !matches_run {
+                        TunnelUiUpdate::None
+                    } else {
+                        let outcome = state.managed_tunnels.get_mut(&session_id).map_or(
+                            crate::tunnel::ApplyOutcome {
+                                changed: false,
+                                structural: false,
+                                remove: false,
+                                stop_child: false,
+                            },
+                            |(_, managed)| managed.apply(event),
+                        );
+                        let phone_for_session = state
+                            .phone
+                            .as_ref()
+                            .is_some_and(|p| p.plan.session_id == session_id);
+                        if outcome.remove {
+                            state.managed_tunnels.remove(&session_id);
+                            state.expanded_tunnel_cards.remove(&session_id);
+                            if phone_for_session {
+                                state.phone_reveal_token = false;
+                                QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
                             }
-                            true
+                            self.ivars()
+                                .tunnels
+                                .borrow_mut()
+                                .forget_if_run(&session_id, run_id);
+                        } else if outcome.stop_child {
+                            self.ivars().tunnels.borrow_mut().stop(&session_id);
+                            state.expanded_tunnel_cards.insert(session_id.clone());
+                            if phone_for_session {
+                                state.phone_reveal_token = false;
+                                QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
+                            }
+                        } else if let Some((_, managed)) = state.managed_tunnels.get(&session_id) {
+                            match &managed.phase {
+                                ManagedTunnelPhase::Failed(_) => {
+                                    self.ivars()
+                                        .tunnels
+                                        .borrow_mut()
+                                        .forget_if_run(&session_id, run_id);
+                                    state.expanded_tunnel_cards.insert(session_id.clone());
+                                    if phone_for_session {
+                                        state.phone_reveal_token = false;
+                                        QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
+                                    }
+                                }
+                                ManagedTunnelPhase::Reconnecting(_) if phone_for_session => {
+                                    state.phone_reveal_token = false;
+                                    QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
+                                }
+                                _ => {}
+                            }
                         }
-                    };
-                if changed && self.popover_shown() {
-                    self.render();
+
+                        if !outcome.changed {
+                            TunnelUiUpdate::None
+                        } else if outcome.structural {
+                            TunnelUiUpdate::Rebuild
+                        } else if state.phone.is_none()
+                            && state.expanded_tunnel_cards.contains(&session_id)
+                            && let Some((_, managed)) = state.managed_tunnels.get(&session_id)
+                        {
+                            TunnelUiUpdate::InPlaceMetrics {
+                                requests: managed.requests,
+                                server_errors: managed.server_errors,
+                                open_websockets: managed.open_websockets,
+                            }
+                        } else {
+                            TunnelUiUpdate::None
+                        }
+                    }
+                };
+                if self.popover_shown() {
+                    match update {
+                        TunnelUiUpdate::None => {}
+                        TunnelUiUpdate::Rebuild => self.render(),
+                        TunnelUiUpdate::InPlaceMetrics {
+                            requests,
+                            server_errors,
+                            open_websockets,
+                        } => self.update_live_tunnel_metrics(
+                            &session_id,
+                            requests,
+                            server_errors,
+                            open_websockets,
+                        ),
+                    }
                 }
             }
             MainMessage::FolderChecked(Ok(path)) => reveal_in_finder(&path),
@@ -1486,15 +1668,29 @@ impl Controller {
                     title: title.clone(),
                 },
                 Some(RowAction::ClosePhone) => RowAction::ClosePhone,
-                Some(RowAction::SelectPhoneDestination(dest)) => {
-                    RowAction::SelectPhoneDestination(*dest)
+                Some(RowAction::SelectPhoneDestination { index, url }) => {
+                    RowAction::SelectPhoneDestination {
+                        index: *index,
+                        url: url.clone(),
+                    }
                 }
                 Some(RowAction::TogglePhoneTokenQr) => RowAction::TogglePhoneTokenQr,
-                Some(RowAction::CopyDirect(text)) => RowAction::CopyDirect(text.clone()),
+                Some(RowAction::CopyDirect {
+                    text,
+                    notice,
+                    secret,
+                }) => RowAction::CopyDirect {
+                    text: text.clone(),
+                    notice: notice.clone(),
+                    secret: *secret,
+                },
                 Some(RowAction::OpenExternalUrl(url)) => RowAction::OpenExternalUrl(url),
                 Some(RowAction::OpenInspectorUrl(url)) => RowAction::OpenInspectorUrl(url.clone()),
-                Some(RowAction::ToggleTunnelPrompt(id)) => {
-                    RowAction::ToggleTunnelPrompt(id.clone())
+                Some(RowAction::ToggleTunnelPrompt { id, generation }) => {
+                    RowAction::ToggleTunnelPrompt {
+                        id: id.clone(),
+                        generation: *generation,
+                    }
                 }
                 Some(RowAction::StartManagedTunnel {
                     id,
@@ -1566,19 +1762,17 @@ impl Controller {
             RowAction::ClosePhone => {
                 {
                     let mut state = self.ivars().state.borrow_mut();
-                    state.phone = None;
-                    state.phone_reveal_token = false;
-                    state.phone_request_id = state.phone_request_id.wrapping_add(1);
+                    state.close_phone(true);
                     state.notice = None;
-                    QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
                 }
                 self.render();
             }
-            RowAction::SelectPhoneDestination(dest) => {
+            RowAction::SelectPhoneDestination { index, url } => {
                 {
                     let mut state = self.ivars().state.borrow_mut();
                     if let Some(phone) = state.phone.as_mut() {
-                        phone.selected = dest;
+                        phone.selected = index;
+                        phone.selected_url = Some(url);
                         state.phone_reveal_token = false;
                         state.notice = None;
                     }
@@ -1595,14 +1789,24 @@ impl Controller {
                 }
                 self.render();
             }
-            RowAction::CopyDirect(text) => {
-                let is_secret = text.contains("?auth=");
-                let notice = if copy_text(&text) {
-                    if is_secret {
-                        "Copied protected tunnel access link".to_string()
-                    } else {
-                        format!("Copied {text}")
-                    }
+            RowAction::CopyDirect {
+                text,
+                notice: custom_notice,
+                secret,
+            } => {
+                let copied = if secret {
+                    copy_secret_text(&text)
+                } else {
+                    copy_text(&text)
+                };
+                let notice = if copied {
+                    custom_notice.unwrap_or_else(|| {
+                        if secret {
+                            "Copied protected tunnel access link".to_string()
+                        } else {
+                            format!("Copied {text}")
+                        }
+                    })
                 } else {
                     "macOS could not copy the link.".to_string()
                 };
@@ -1627,13 +1831,13 @@ impl Controller {
                     self.render();
                 }
             }
-            RowAction::ToggleTunnelPrompt(id) => {
+            RowAction::ToggleTunnelPrompt { id, generation } => {
                 {
                     let mut state = self.ivars().state.borrow_mut();
-                    if state.tunnel_prompt_for.as_ref() == Some(&id) {
+                    if state.tunnel_prompt_for.as_ref().map(|(pid, _)| pid) == Some(&id) {
                         state.tunnel_prompt_for = None;
                     } else {
-                        state.tunnel_prompt_for = Some(id);
+                        state.tunnel_prompt_for = Some((id, generation));
                     }
                 }
                 self.render();
@@ -1652,8 +1856,7 @@ impl Controller {
                 {
                     let mut state = self.ivars().state.borrow_mut();
                     state.tunnel_prompt_for = None;
-                    state.phone = None;
-                    state.phone_reveal_token = false;
+                    state.close_phone(true);
                     state.notice = None;
                     match started {
                         Ok(run_id) => {
@@ -1671,6 +1874,7 @@ impl Controller {
                                 ManagedTunnel::starting(id.clone(), generation, !public);
                             failed.phase = ManagedTunnelPhase::Failed(TunnelFailure::Other {
                                 message: lpm_common::sanitize_server_text(&error, 200),
+                                retryable: true,
                             });
                             state.managed_tunnels.insert(id.clone(), (0, failed));
                             state.expanded_tunnel_cards.insert(id);
@@ -1775,6 +1979,7 @@ impl Controller {
             summary: None,
             refresh_button: None,
             scroll: None,
+            live_tunnels: HashMap::new(),
             scroller_style: NSScroller::preferredScrollerStyle(mtm),
             row_width: LINE_WIDTH,
         };
@@ -1816,6 +2021,7 @@ impl Controller {
         *ui.summary.borrow_mut() = builder.summary;
         *ui.refresh_button.borrow_mut() = builder.refresh_button;
         *ui.scroll.borrow_mut() = builder.scroll;
+        *ui.live_tunnels.borrow_mut() = builder.live_tunnels;
     }
 }
 
@@ -1829,6 +2035,7 @@ struct ViewBuilder<'a> {
     summary: Option<Retained<NSTextField>>,
     refresh_button: Option<Retained<NSButton>>,
     scroll: Option<Retained<NSScrollView>>,
+    live_tunnels: HashMap<DevSessionId, LiveTunnelWidgets>,
     /// How a scrolling list shows its scroller: an always-shown one takes
     /// its width from the rows.
     scroller_style: NSScrollerStyle,
@@ -1888,6 +2095,7 @@ impl ViewBuilder<'_> {
                 if scrolls && self.scroller_style == NSScrollerStyle::Legacy {
                     // Built again narrower, so the scroller fits beside them.
                     self.actions.truncate(actions_before);
+                    self.live_tunnels.clear();
                     self.row_width = LINE_WIDTH
                         - NSScroller::scrollerWidthForControlSize_scrollerStyle(
                             NSControlSize::Regular,
@@ -2104,7 +2312,7 @@ impl ViewBuilder<'_> {
                 pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
             if accent {
-                pill.setContentTintColor(Some(&NSColor::controlAccentColor()));
+                pill.setBezelColor(Some(&NSColor::controlAccentColor()));
             }
             first.push(as_view(&pill));
         } else if let Some(tunnel) = &session.tunnel {
@@ -2133,11 +2341,13 @@ impl ViewBuilder<'_> {
                 pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
             first.push(as_view(&pill));
-        } else if can_manage_tunnel && let Some(id) = session.id.clone() {
+        } else if can_manage_tunnel
+            && let (Some(id), Some(generation)) = (session.id.clone(), session.generation)
+        {
             let pill = self.pill(
                 "Tunnel…",
                 &format!("Start an LPM tunnel for {title}"),
-                RowAction::ToggleTunnelPrompt(id),
+                RowAction::ToggleTunnelPrompt { id, generation },
             );
             if let Some(image) = symbol("link", "Tunnel") {
                 image.setTemplate(true);
@@ -2185,13 +2395,18 @@ impl ViewBuilder<'_> {
         row.addArrangedSubview(&summary);
 
         if let (Some(id), Some(generation)) = (session.id.as_ref(), session.generation) {
-            if state.tunnel_prompt_for.as_ref() == Some(id) && managed.is_none() {
+            if state
+                .tunnel_prompt_for
+                .as_ref()
+                .is_some_and(|(pid, pgen)| pid == id && *pgen == generation)
+                && managed.is_none()
+            {
                 row.addArrangedSubview(&self.tunnel_prompt_card(id, generation, &title));
             }
             if let Some(managed_tunnel) = managed
                 && state.expanded_tunnel_cards.contains(id)
             {
-                row.addArrangedSubview(&self.managed_tunnel_card(managed_tunnel));
+                row.addArrangedSubview(&self.managed_tunnel_card(managed_tunnel, generation));
             }
         }
 
@@ -2217,7 +2432,7 @@ impl ViewBuilder<'_> {
         title: &str,
     ) -> Retained<NSView> {
         let mtm = self.mtm;
-        let inner_width = (self.row_width - 24.0).max(200.0);
+        let inner_width = (self.row_width - 26.0).max(200.0);
         let content = vertical(mtm, 8.0);
         content.addArrangedSubview(&label(
             mtm,
@@ -2226,7 +2441,7 @@ impl ViewBuilder<'_> {
         ));
         content.addArrangedSubview(&wrapping_to(
             mtm,
-            "Protected tunnels require a per-session access token. Captured requests stay in the local inspector on this Mac.",
+            "Protected tunnels require a per-session access token. Captured requests (headers and bodies) are saved in this project's .lpm/inspector.db.",
             Tone::Secondary,
             inner_width,
         ));
@@ -2250,7 +2465,14 @@ impl ViewBuilder<'_> {
             },
             None,
         );
-        let cancel = self.action_button("Cancel", RowAction::ToggleTunnelPrompt(id.clone()), None);
+        let cancel = self.action_button(
+            "Cancel",
+            RowAction::ToggleTunnelPrompt {
+                id: id.clone(),
+                generation,
+            },
+            None,
+        );
         content.addArrangedSubview(&fixed_width(
             horizontal(
                 mtm,
@@ -2263,9 +2485,13 @@ impl ViewBuilder<'_> {
         card_box(mtm, &content, self.row_width)
     }
 
-    fn managed_tunnel_card(&mut self, tunnel: &ManagedTunnel) -> Retained<NSView> {
+    fn managed_tunnel_card(
+        &mut self,
+        tunnel: &ManagedTunnel,
+        session_generation: u64,
+    ) -> Retained<NSView> {
         let mtm = self.mtm;
-        let inner_width = (self.row_width - 24.0).max(200.0);
+        let inner_width = (self.row_width - 26.0).max(200.0);
         let content = vertical(mtm, 8.0);
 
         match &tunnel.phase {
@@ -2288,17 +2514,22 @@ impl ViewBuilder<'_> {
                 ));
             }
             ManagedTunnelPhase::Active | ManagedTunnelPhase::Reconnecting(_) => {
-                let domain_text = tunnel.domain.as_deref().unwrap_or("Tunnel active");
+                let is_reconnecting = matches!(tunnel.phase, ManagedTunnelPhase::Reconnecting(_));
+                let domain_text = tunnel.domain.as_deref().unwrap_or(if is_reconnecting {
+                    "Reconnecting tunnel…"
+                } else {
+                    "Tunnel active"
+                });
                 let domain_label = label(mtm, domain_text, Tone::Strong);
                 gives_way(&domain_label, NAME_GIVES_WAY);
-                let status_text = match &tunnel.phase {
-                    ManagedTunnelPhase::Reconnecting(_) => "Reconnecting…",
-                    _ => "Live",
-                };
                 let status_label = label(
                     mtm,
-                    status_text,
-                    if matches!(tunnel.phase, ManagedTunnelPhase::Reconnecting(_)) {
+                    if is_reconnecting {
+                        "Reconnecting…"
+                    } else {
+                        "Live"
+                    },
+                    if is_reconnecting {
                         Tone::Warning
                     } else {
                         Tone::Secondary
@@ -2310,39 +2541,36 @@ impl ViewBuilder<'_> {
                     inner_width,
                 ));
 
-                // Metrics row: "42 requests · 1 server error ↗ · 2 WebSockets"
-                let req_text = if tunnel.requests == 1 {
-                    "1 request".to_string()
-                } else {
-                    format!("{} requests", tunnel.requests)
-                };
-                let mut metrics: Vec<Retained<NSView>> =
-                    vec![as_view(&label(mtm, &req_text, Tone::Secondary))];
+                let req_field = label(mtm, &format_request_count(tunnel.requests), Tone::Secondary);
+                let mut metrics: Vec<Retained<NSView>> = vec![as_view(&req_field)];
+                let mut error_button: Option<Retained<NSButton>> = None;
+                let mut error_label: Option<Retained<NSTextField>> = None;
                 if tunnel.server_errors > 0 {
-                    let err_text = if tunnel.server_errors == 1 {
-                        "1 server error ↗".to_string()
-                    } else {
-                        format!("{} server errors ↗", tunnel.server_errors)
-                    };
+                    let err_text = format_error_count(tunnel.server_errors);
                     if let Some(err_url) = tunnel.error_inspector_url() {
                         let err_btn = self.pill(
                             &err_text,
                             "Open the latest 5xx server error in the local Inspector",
                             RowAction::OpenInspectorUrl(err_url),
                         );
-                        err_btn.setContentTintColor(Some(&NSColor::systemRedColor()));
+                        err_btn.setBezelColor(Some(&NSColor::systemRedColor()));
                         metrics.push(as_view(&err_btn));
+                        error_button = Some(err_btn);
                     } else {
-                        metrics.push(as_view(&label(mtm, &err_text, Tone::Warning)));
+                        let field = label(mtm, &err_text, Tone::Warning);
+                        metrics.push(as_view(&field));
+                        error_label = Some(field);
                     }
                 }
+                let mut ws_field: Option<Retained<NSTextField>> = None;
                 if tunnel.open_websockets > 0 {
-                    let ws_text = if tunnel.open_websockets == 1 {
-                        "· 1 WebSocket".to_string()
-                    } else {
-                        format!("· {} WebSockets", tunnel.open_websockets)
-                    };
-                    metrics.push(as_view(&label(mtm, &ws_text, Tone::Secondary)));
+                    let field = label(
+                        mtm,
+                        &format_ws_count(tunnel.open_websockets),
+                        Tone::Secondary,
+                    );
+                    metrics.push(as_view(&field));
+                    ws_field = Some(field);
                 }
                 metrics.push(spacer(mtm));
                 let metric_refs: Vec<&NSView> = metrics.iter().map(|v| &**v).collect();
@@ -2350,18 +2578,33 @@ impl ViewBuilder<'_> {
                     horizontal(mtm, 6.0, &metric_refs),
                     inner_width,
                 ));
+                self.live_tunnels.insert(
+                    tunnel.session_id.clone(),
+                    LiveTunnelWidgets {
+                        requests: req_field,
+                        error_button,
+                        error_label,
+                        websockets: ws_field,
+                    },
+                );
 
-                // Actions row: Stop tunnel | spacer | Copy URL | Open Inspector ↗
                 let stop = self.action_button(
                     "Stop tunnel",
                     RowAction::StopManagedTunnel(tunnel.session_id.clone()),
                     None,
                 );
-                stop.setContentTintColor(Some(&NSColor::systemRedColor()));
+                stop.setHasDestructiveAction(true);
                 let mut actions: Vec<Retained<NSView>> = vec![as_view(&stop), spacer(mtm)];
-                if let Some(url) = tunnel.tunnel_url.as_ref() {
-                    let copy =
-                        self.action_button("Copy URL", RowAction::CopyDirect(url.clone()), None);
+                if !is_reconnecting && let Some(url) = tunnel.tunnel_url.as_ref() {
+                    let copy = self.action_button(
+                        "Copy URL",
+                        RowAction::CopyDirect {
+                            text: url.clone(),
+                            notice: None,
+                            secret: false,
+                        },
+                        None,
+                    );
                     actions.push(as_view(&copy));
                 }
                 if let Some(inspector_url) = tunnel.inspector_url.as_ref() {
@@ -2381,22 +2624,32 @@ impl ViewBuilder<'_> {
                     inner_width,
                 ));
 
-                if tunnel.protected
+                if !is_reconnecting
+                    && tunnel.protected
                     && let Some(access_url) = tunnel.access_url.as_ref()
                 {
-                    let note = label(
-                        mtm,
-                        "Protected: share the access link for token login.",
-                        Tone::Secondary,
-                    );
+                    let note = label(mtm, "Protected · token required", Tone::Secondary);
                     gives_way(&note, NAME_GIVES_WAY);
                     let copy_access = self.action_button(
                         "Copy access link",
-                        RowAction::CopyDirect(access_url.clone()),
+                        RowAction::CopyDirect {
+                            text: access_url.clone(),
+                            notice: Some("Copied protected tunnel access link".to_string()),
+                            secret: true,
+                        },
                         None,
                     );
                     content.addArrangedSubview(&fixed_width(
                         horizontal(mtm, 6.0, &[&note, &spacer(mtm), &copy_access]),
+                        inner_width,
+                    ));
+                }
+
+                for warning in &tunnel.capture_warnings {
+                    content.addArrangedSubview(&wrapping_to(
+                        mtm,
+                        warning,
+                        Tone::Warning,
                         inner_width,
                     ));
                 }
@@ -2406,6 +2659,7 @@ impl ViewBuilder<'_> {
                     TunnelFailure::UpgradeToPro { .. } => "Pro plan required for tunnels",
                     TunnelFailure::BillingInactive { .. } => "Billing subscription inactive",
                     TunnelFailure::AuthRequired { .. } => "Sign in required",
+                    TunnelFailure::Other { .. } if tunnel.was_active => "Tunnel stopped",
                     TunnelFailure::Other { .. } => "Could not start tunnel",
                 };
                 content.addArrangedSubview(&label(mtm, heading, Tone::Strong));
@@ -2441,23 +2695,28 @@ impl ViewBuilder<'_> {
                     TunnelFailure::AuthRequired { .. } => {
                         let copy_login = self.action_button(
                             "Copy lpm login",
-                            RowAction::CopyDirect("lpm login".to_string()),
+                            RowAction::CopyDirect {
+                                text: "lpm login".to_string(),
+                                notice: None,
+                                secret: false,
+                            },
                             None,
                         );
                         buttons.push(as_view(&copy_login));
                     }
-                    TunnelFailure::Other { .. } => {
+                    TunnelFailure::Other { .. } if failure.is_retryable() => {
                         let retry = self.action_button(
                             "Retry",
                             RowAction::StartManagedTunnel {
                                 id: tunnel.session_id.clone(),
-                                generation: tunnel.generation,
+                                generation: session_generation,
                                 public: !tunnel.protected,
                             },
                             None,
                         );
                         buttons.push(as_view(&retry));
                     }
+                    TunnelFailure::Other { .. } => {}
                 }
                 buttons.push(spacer(mtm));
                 let dismiss = self.action_button(
@@ -2488,19 +2747,15 @@ impl ViewBuilder<'_> {
         )));
         container.addArrangedSubview(&wrapping(mtm, &phone.plan.title, Tone::Secondary));
 
-        let managed_tunnel = state
+        let managed_entry = state
             .managed_tunnels
             .get(&phone.plan.session_id)
-            .map(|(_, t)| t)
-            .filter(|t| {
-                matches!(
-                    t.phase,
-                    ManagedTunnelPhase::Active | ManagedTunnelPhase::Reconnecting(_)
-                )
-            });
+            .map(|(_, t)| t);
+        let active_managed_tunnel =
+            managed_entry.filter(|t| matches!(t.phase, ManagedTunnelPhase::Active));
 
         let mut destinations = phone.plan.destinations.clone();
-        if let Some(managed) = managed_tunnel
+        if let Some(managed) = active_managed_tunnel
             && let (Some(domain), Some(tunnel_url)) =
                 (managed.domain.as_ref(), managed.tunnel_url.as_ref())
             && !destinations.iter().any(|d| d.url == *tunnel_url)
@@ -2539,17 +2794,47 @@ impl ViewBuilder<'_> {
             };
             container.addArrangedSubview(&wrapping(mtm, headline, Tone::Primary));
 
-            let start_tunnel = self.action_button(
-                "Start Protected Tunnel",
-                RowAction::StartManagedTunnel {
-                    id: phone.plan.session_id.clone(),
-                    generation: phone.plan.generation,
-                    public: false,
-                },
-                None,
-            );
-            start_tunnel.setBezelColor(Some(&NSColor::controlAccentColor()));
-            container.addArrangedSubview(&start_tunnel);
+            match managed_entry.map(|t| &t.phase) {
+                Some(ManagedTunnelPhase::Starting) => {
+                    let status = label(mtm, "Starting protected tunnel…", Tone::Secondary);
+                    let cancel = self.action_button(
+                        "Cancel",
+                        RowAction::StopManagedTunnel(phone.plan.session_id.clone()),
+                        None,
+                    );
+                    container.addArrangedSubview(&full_width(horizontal(
+                        mtm,
+                        8.0,
+                        &[&status, &spacer(mtm), &cancel],
+                    )));
+                }
+                Some(ManagedTunnelPhase::Reconnecting(_)) => {
+                    let status = label(mtm, "Tunnel is reconnecting…", Tone::Warning);
+                    let stop = self.action_button(
+                        "Stop tunnel",
+                        RowAction::StopManagedTunnel(phone.plan.session_id.clone()),
+                        None,
+                    );
+                    container.addArrangedSubview(&full_width(horizontal(
+                        mtm,
+                        8.0,
+                        &[&status, &spacer(mtm), &stop],
+                    )));
+                }
+                _ => {
+                    let start_tunnel = self.action_button(
+                        "Start Protected Tunnel",
+                        RowAction::StartManagedTunnel {
+                            id: phone.plan.session_id.clone(),
+                            generation: phone.plan.generation,
+                            public: false,
+                        },
+                        None,
+                    );
+                    start_tunnel.setBezelColor(Some(&NSColor::controlAccentColor()));
+                    container.addArrangedSubview(&start_tunnel);
+                }
+            }
 
             if let Some(cmd) = phone.plan.network_hint_command.as_deref() {
                 container.addArrangedSubview(&wrapping(
@@ -2560,7 +2845,11 @@ impl ViewBuilder<'_> {
                 let cmd_label = label(mtm, cmd, Tone::Strong);
                 let copy = self.action_button(
                     "Copy command",
-                    RowAction::CopyDirect(cmd.to_string()),
+                    RowAction::CopyDirect {
+                        text: cmd.to_string(),
+                        notice: None,
+                        secret: false,
+                    },
                     None,
                 );
                 container.addArrangedSubview(&full_width(horizontal(
@@ -2572,7 +2861,11 @@ impl ViewBuilder<'_> {
             return container;
         }
 
-        let selected = phone.selected.min(destinations.len().saturating_sub(1));
+        let selected = phone
+            .selected_url
+            .as_deref()
+            .and_then(|url| destinations.iter().position(|d| d.url == url))
+            .unwrap_or_else(|| phone.selected.min(destinations.len().saturating_sub(1)));
 
         if destinations.len() > 1 {
             // Pack pills by measured intrinsic width against `LINE_WIDTH - PILL_GAP`
@@ -2593,7 +2886,14 @@ impl ViewBuilder<'_> {
                 } else {
                     format!("{}, {}", dest.label, dest.url)
                 };
-                let pill = self.pill(&text, &description, RowAction::SelectPhoneDestination(idx));
+                let pill = self.pill(
+                    &text,
+                    &description,
+                    RowAction::SelectPhoneDestination {
+                        index: idx,
+                        url: dest.url.clone(),
+                    },
+                );
                 let measured_width = pill.intrinsicContentSize().width;
                 let pill_width = measured_width.min(row_budget);
                 if measured_width > row_budget {
@@ -2627,18 +2927,22 @@ impl ViewBuilder<'_> {
         }
 
         if let Some(dest) = destinations.get(selected) {
-            let owned_access_url = managed_tunnel
+            let owned_access_url = active_managed_tunnel
                 .filter(|t| t.protected && t.tunnel_url.as_deref() == Some(dest.url.as_str()))
                 .and_then(|t| t.access_url.as_deref());
-            let qr_target_url = if state.phone_reveal_token
+            let (qr_target_url, qr_a11y_label, cacheable) = if state.phone_reveal_token
                 && let Some(access_url) = owned_access_url
             {
-                access_url
+                (
+                    access_url,
+                    "QR code for the protected tunnel access link".to_string(),
+                    false,
+                )
             } else {
-                dest.url.as_str()
+                (dest.url.as_str(), format!("QR code for {}", dest.url), true)
             };
 
-            if let Some(qr_view) = qr_image_view(mtm, qr_target_url) {
+            if let Some(qr_view) = qr_image_view(mtm, qr_target_url, &qr_a11y_label, cacheable) {
                 container.addArrangedSubview(&full_width(horizontal(
                     mtm,
                     0.0,
@@ -2654,8 +2958,15 @@ impl ViewBuilder<'_> {
 
             let url_label = label(mtm, &dest.url, Tone::Strong);
             gives_way(&url_label, NAME_GIVES_WAY);
-            let copy =
-                self.action_button("Copy URL", RowAction::CopyDirect(dest.url.clone()), None);
+            let copy = self.action_button(
+                "Copy URL",
+                RowAction::CopyDirect {
+                    text: dest.url.clone(),
+                    notice: None,
+                    secret: false,
+                },
+                None,
+            );
             container.addArrangedSubview(&full_width(horizontal(
                 mtm,
                 8.0,
@@ -3329,24 +3640,60 @@ fn project_icon_tile(
     container
 }
 
-fn qr_image_view(mtm: MainThreadMarker, url: &str) -> Option<Retained<NSView>> {
-    let image = QR_IMAGE_CACHE.with(|cache| {
-        if let Some((cached_url, cached_image)) = cache.borrow().as_ref()
-            && cached_url == url
-        {
-            return Some(cached_image.clone());
-        }
+fn format_request_count(requests: u64) -> String {
+    if requests == 1 {
+        "1 request".to_string()
+    } else {
+        format!("{requests} requests")
+    }
+}
+
+fn format_error_count(server_errors: u64) -> String {
+    if server_errors == 1 {
+        "1 server error ↗".to_string()
+    } else {
+        format!("{server_errors} server errors ↗")
+    }
+}
+
+fn format_ws_count(open_websockets: u64) -> String {
+    if open_websockets == 1 {
+        "· 1 WebSocket".to_string()
+    } else {
+        format!("· {open_websockets} WebSockets")
+    }
+}
+
+fn qr_image_view(
+    mtm: MainThreadMarker,
+    url: &str,
+    accessibility_label: &str,
+    cacheable: bool,
+) -> Option<Retained<NSView>> {
+    let build = || -> Option<Retained<NSImage>> {
         let matrix = lpm_network::qr::encode_qr_matrix(url).ok()?;
         let module_px = recommended_qr_module_px(matrix.width, 4, (QR_IMAGE_SIZE as u32) * 2);
         let bmp = encode_qr_bmp(&matrix, module_px, 4)?;
         let decoded = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&bmp))
             .filter(|img| img.isValid() && !img.representations().is_empty())?;
         decoded.setSize(NSSize::new(QR_IMAGE_SIZE, QR_IMAGE_SIZE));
-        decoded
-            .setAccessibilityDescription(Some(&NSString::from_str(&format!("QR code for {url}"))));
-        *cache.borrow_mut() = Some((url.to_owned(), decoded.clone()));
+        decoded.setAccessibilityDescription(Some(&NSString::from_str(accessibility_label)));
         Some(decoded)
-    })?;
+    };
+    let image = if cacheable {
+        QR_IMAGE_CACHE.with(|cache| {
+            if let Some((cached_url, cached_image)) = cache.borrow().as_ref()
+                && cached_url == url
+            {
+                return Some(cached_image.clone());
+            }
+            let decoded = build()?;
+            *cache.borrow_mut() = Some((url.to_owned(), decoded.clone()));
+            Some(decoded)
+        })?
+    } else {
+        build()?
+    };
     let view = NSImageView::imageViewWithImage(&image, mtm);
     view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
     view.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -3513,6 +3860,30 @@ fn copy_text(text: &str) -> bool {
     )
 }
 
+/// Copies a secret link with `org.nspasteboard.ConcealedType` and
+/// `org.nspasteboard.TransientType` markers so clipboard managers and
+/// Universal Clipboard avoid persisting or syncing it.
+fn copy_secret_text(text: &str) -> bool {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    let ok = pasteboard.setString_forType(
+        &NSString::from_str(text),
+        &NSString::from_str(PASTEBOARD_STRING_TYPE),
+    );
+    if ok {
+        let empty = NSData::new();
+        let _ = pasteboard.setData_forType(
+            Some(&empty),
+            &NSString::from_str("org.nspasteboard.ConcealedType"),
+        );
+        let _ = pasteboard.setData_forType(
+            Some(&empty),
+            &NSString::from_str("org.nspasteboard.TransientType"),
+        );
+    }
+    ok
+}
+
 fn reveal_in_finder(path: &std::path::Path) {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     NSWorkspace::sharedWorkspace()
@@ -3554,6 +3925,7 @@ pub(super) fn render_png(
         summary: None,
         refresh_button: None,
         scroll: None,
+        live_tunnels: HashMap::new(),
         scroller_style: if legacy_scrollers {
             NSScrollerStyle::Legacy
         } else {
@@ -4155,6 +4527,7 @@ mod tests {
                 network_hint_command: None,
             },
             selected: 0,
+            selected_url: None,
         };
 
         let make_snapshot = |s: SessionView| Snapshot {
@@ -4173,6 +4546,7 @@ mod tests {
                 ..phone.plan.clone()
             },
             selected: 0,
+            selected_url: None,
         };
         assert!(empty_lan_phone.still_matches(&make_snapshot(session.clone())));
 

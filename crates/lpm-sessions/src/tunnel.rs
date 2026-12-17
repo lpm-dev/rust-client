@@ -9,19 +9,24 @@ use lpm_runner::dev_session::DevSessionId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Hidden CLI subcommand that hosts one menubar-managed tunnel.
 pub const INTERNAL_TUNNEL_ARGUMENT: &str = "internal-session-tunnel";
+/// Query parameter accepted by the tunnel relay for protected access links.
+pub const TUNNEL_AUTH_QUERY_PARAM: &str = "__tunnel_auth";
 /// Upgrade URL shown when the relay rejects a tunnel with `plan_required`.
 pub const PRICING_URL: &str = "https://lpm.dev/pricing";
 /// Billing URL shown when the relay rejects a tunnel with `billing_inactive`.
 pub const BILLING_URL: &str = "https://lpm.dev/dashboard/settings/billing";
 
 const MAX_EVENT_LINE_BYTES: usize = 16 * 1024;
+const MAX_CAPTURE_WARNINGS: usize = 4;
 
 /// Single-line JSON events emitted over the private stdout pipe from
 /// `lpm internal-session-tunnel` to the menubar process.
@@ -33,7 +38,7 @@ pub enum SessionTunnelEvent {
         domain: String,
         tunnel_url: String,
         protected: bool,
-        /// Token-bearing visitor URL when `protected` is true; kept in memory only.
+        /// Token-bearing visitor URL (`/?__tunnel_auth=...`) when `protected` is true; kept in memory only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         access_url: Option<String>,
         /// Authenticated loopback Inspector URL (`http://127.0.0.1:<port>/#token=...`).
@@ -41,6 +46,9 @@ pub enum SessionTunnelEvent {
         inspector_url: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan: Option<String>,
+        /// Actionable persistence warnings (tracked by git, unignored, or open to other users).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capture_warnings: Vec<String>,
     },
     Stats {
         requests: u64,
@@ -70,6 +78,7 @@ impl fmt::Debug for SessionTunnelEvent {
                 access_url,
                 inspector_url,
                 plan,
+                capture_warnings,
             } => f
                 .debug_struct("Ready")
                 .field("domain", domain)
@@ -81,6 +90,7 @@ impl fmt::Debug for SessionTunnelEvent {
                     &inspector_url.as_ref().map(|_| "<redacted>"),
                 )
                 .field("plan", plan)
+                .field("capture_warnings", &capture_warnings.len())
                 .finish(),
             Self::Stats {
                 requests,
@@ -108,7 +118,7 @@ impl fmt::Debug for SessionTunnelEvent {
     }
 }
 
-/// Classified failure surfaced in the Sessions popover when a tunnel cannot start.
+/// Classified failure surfaced in the Sessions popover when a tunnel cannot start or stops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TunnelFailure {
     UpgradeToPro {
@@ -124,6 +134,7 @@ pub enum TunnelFailure {
     },
     Other {
         message: String,
+        retryable: bool,
     },
 }
 
@@ -154,13 +165,28 @@ impl TunnelFailure {
                     message
                 },
             },
-            _ => Self::Other {
-                message: if message.is_empty() {
-                    "Could not start the tunnel.".to_string()
-                } else {
-                    message
-                },
-            },
+            _ => {
+                let retryable = !matches!(
+                    code,
+                    "https_target"
+                        | "non_loopback_target"
+                        | "session_not_running"
+                        | "session_ended"
+                        | "session_changed"
+                        | "duplicate_session"
+                        | "contested_port"
+                        | "invalid_session_id"
+                        | "invalid_relay_url"
+                );
+                Self::Other {
+                    message: if message.is_empty() {
+                        "Could not start the tunnel.".to_string()
+                    } else {
+                        message
+                    },
+                    retryable,
+                }
+            }
         }
     }
 
@@ -169,8 +195,18 @@ impl TunnelFailure {
             Self::UpgradeToPro { message, .. }
             | Self::BillingInactive { message, .. }
             | Self::AuthRequired { message }
-            | Self::Other { message } => message,
+            | Self::Other { message, .. } => message,
         }
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Other {
+                retryable: true,
+                ..
+            }
+        )
     }
 }
 
@@ -194,6 +230,19 @@ impl fmt::Debug for ManagedTunnelPhase {
     }
 }
 
+/// Effect of applying a [`SessionTunnelEvent`] to a [`ManagedTunnel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyOutcome {
+    /// Whether any state field changed.
+    pub changed: bool,
+    /// Whether controls/layout changed (requiring a full view rebuild rather than an in-place metric update).
+    pub structural: bool,
+    /// Whether the tunnel stopped cleanly and its entry should be removed.
+    pub remove: bool,
+    /// Whether the tunnel entered a client-rejected failure state and its child should be stopped.
+    pub stop_child: bool,
+}
+
 /// In-memory view state for a tunnel started from the Sessions menu.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ManagedTunnel {
@@ -201,12 +250,14 @@ pub struct ManagedTunnel {
     pub generation: u64,
     pub protected: bool,
     pub phase: ManagedTunnelPhase,
+    pub was_active: bool,
     pub domain: Option<String>,
     pub tunnel_url: Option<String>,
-    /// Secret-bearing `?auth=` URL (kept in memory only; never persisted or logged).
+    /// Secret-bearing `/?__tunnel_auth=` URL (kept in memory only; never persisted or logged).
     pub access_url: Option<String>,
     /// Secret-bearing `#token=` loopback Inspector URL (kept in memory only; never persisted or logged).
     pub inspector_url: Option<String>,
+    pub capture_warnings: Vec<String>,
     pub requests: u64,
     pub server_errors: u64,
     pub open_websockets: u64,
@@ -220,6 +271,7 @@ impl fmt::Debug for ManagedTunnel {
             .field("generation", &self.generation)
             .field("protected", &self.protected)
             .field("phase", &self.phase)
+            .field("was_active", &self.was_active)
             .field("domain", &self.domain)
             .field("tunnel_url", &self.tunnel_url)
             .field(
@@ -230,6 +282,7 @@ impl fmt::Debug for ManagedTunnel {
                 "inspector_url",
                 &self.inspector_url.as_ref().map(|_| "<redacted>"),
             )
+            .field("capture_warnings", &self.capture_warnings.len())
             .field("requests", &self.requests)
             .field("server_errors", &self.server_errors)
             .field("open_websockets", &self.open_websockets)
@@ -245,10 +298,12 @@ impl ManagedTunnel {
             generation,
             protected,
             phase: ManagedTunnelPhase::Starting,
+            was_active: false,
             domain: None,
             tunnel_url: None,
             access_url: None,
             inspector_url: None,
+            capture_warnings: Vec::new(),
             requests: 0,
             server_errors: 0,
             open_websockets: 0,
@@ -266,14 +321,35 @@ impl ManagedTunnel {
     }
 
     /// Applies an event emitted by the child tunnel process.
-    /// Returns `true` if the tunnel has stopped and should be removed.
-    pub fn apply(&mut self, event: SessionTunnelEvent) -> bool {
+    pub fn apply(&mut self, event: SessionTunnelEvent) -> ApplyOutcome {
+        // Once in `Failed`, keep the failure visible until the user dismisses,
+        // retries, or the owning session exits/restarts.
+        if matches!(self.phase, ManagedTunnelPhase::Failed(_)) {
+            return ApplyOutcome {
+                changed: false,
+                structural: false,
+                remove: false,
+                stop_child: false,
+            };
+        }
+
         match event {
             SessionTunnelEvent::Connecting => {
-                if !matches!(self.phase, ManagedTunnelPhase::Active) {
+                if !matches!(self.phase, ManagedTunnelPhase::Starting) {
                     self.phase = ManagedTunnelPhase::Starting;
+                    return ApplyOutcome {
+                        changed: true,
+                        structural: true,
+                        remove: false,
+                        stop_child: false,
+                    };
                 }
-                false
+                ApplyOutcome {
+                    changed: false,
+                    structural: false,
+                    remove: false,
+                    stop_child: false,
+                }
             }
             SessionTunnelEvent::Ready {
                 domain,
@@ -281,36 +357,73 @@ impl ManagedTunnel {
                 protected,
                 access_url,
                 inspector_url,
+                capture_warnings,
                 ..
             } => {
-                let Some(safe_domain) = crate::qr::safe_public_domain(&domain) else {
-                    self.phase = ManagedTunnelPhase::Failed(TunnelFailure::Other {
-                        message: "The relay returned an invalid tunnel domain.".to_string(),
-                    });
-                    self.domain = None;
-                    self.tunnel_url = None;
-                    self.access_url = None;
-                    self.inspector_url = None;
-                    return false;
+                let Some((safe_domain, canonical_url)) =
+                    canonical_tunnel_origin(&domain, &tunnel_url)
+                else {
+                    self.fail_closed("The relay returned an invalid tunnel URL.");
+                    return ApplyOutcome {
+                        changed: true,
+                        structural: true,
+                        remove: false,
+                        stop_child: true,
+                    };
                 };
-                let Some(valid_url) = validate_https_tunnel_url(&tunnel_url) else {
-                    self.phase = ManagedTunnelPhase::Failed(TunnelFailure::Other {
-                        message: "The relay returned an invalid tunnel URL.".to_string(),
-                    });
-                    self.domain = None;
-                    self.tunnel_url = None;
-                    self.access_url = None;
-                    self.inspector_url = None;
-                    return false;
+                let valid_access = match (protected, access_url.as_deref()) {
+                    (true, Some(raw)) => match validate_access_url(&safe_domain, raw) {
+                        Some(valid) => Some(valid),
+                        None => {
+                            self.fail_closed("The tunnel returned an invalid access link.");
+                            return ApplyOutcome {
+                                changed: true,
+                                structural: true,
+                                remove: false,
+                                stop_child: true,
+                            };
+                        }
+                    },
+                    (true, None) => {
+                        self.fail_closed("Protected tunnel did not provide an access link.");
+                        return ApplyOutcome {
+                            changed: true,
+                            structural: true,
+                            remove: false,
+                            stop_child: true,
+                        };
+                    }
+                    (false, None) => None,
+                    (false, Some(_)) => {
+                        self.fail_closed("Public tunnel unexpectedly included an access link.");
+                        return ApplyOutcome {
+                            changed: true,
+                            structural: true,
+                            remove: false,
+                            stop_child: true,
+                        };
+                    }
                 };
                 self.protected = protected;
-                self.domain = Some(safe_domain.to_string());
-                self.tunnel_url = Some(valid_url);
-                self.access_url = access_url.and_then(|u| validate_https_tunnel_url(&u));
+                self.was_active = true;
+                self.domain = Some(safe_domain);
+                self.tunnel_url = Some(canonical_url);
+                self.access_url = valid_access;
                 self.inspector_url =
                     inspector_url.and_then(|u| validate_loopback_inspector_url(&u));
+                self.capture_warnings = capture_warnings
+                    .into_iter()
+                    .take(MAX_CAPTURE_WARNINGS)
+                    .map(|w| lpm_common::sanitize_server_text(&w, 240))
+                    .filter(|w| !w.is_empty())
+                    .collect();
                 self.phase = ManagedTunnelPhase::Active;
-                false
+                ApplyOutcome {
+                    changed: true,
+                    structural: true,
+                    remove: false,
+                    stop_child: false,
+                }
             }
             SessionTunnelEvent::Stats {
                 requests,
@@ -318,30 +431,83 @@ impl ManagedTunnel {
                 open_websockets,
                 latest_error_id,
             } => {
+                let valid_error_id = latest_error_id.filter(|id| is_valid_capture_id(id));
+                let next_error_id = valid_error_id.or_else(|| self.latest_error_id.clone());
+                let changed = self.requests != requests
+                    || self.server_errors != server_errors
+                    || self.open_websockets != open_websockets
+                    || self.latest_error_id != next_error_id;
+                if !changed {
+                    return ApplyOutcome {
+                        changed: false,
+                        structural: false,
+                        remove: false,
+                        stop_child: false,
+                    };
+                }
+                let structural = (self.server_errors == 0) != (server_errors == 0)
+                    || (self.open_websockets == 0) != (open_websockets == 0)
+                    || (server_errors > 0 && self.latest_error_id != next_error_id);
                 self.requests = requests;
                 self.server_errors = server_errors;
                 self.open_websockets = open_websockets;
-                if let Some(id) = latest_error_id
-                    && is_valid_capture_id(&id)
-                {
-                    self.latest_error_id = Some(id);
+                self.latest_error_id = next_error_id;
+                ApplyOutcome {
+                    changed: true,
+                    structural,
+                    remove: false,
+                    stop_child: false,
                 }
-                false
             }
             SessionTunnelEvent::Reconnecting { message } => {
+                // Drop visitor URLs while disconnected: a reconnect may assign
+                // a new domain, so sharing or scanning the previous URL is stale.
+                // Local Inspector stays reachable independently.
+                self.domain = None;
+                self.tunnel_url = None;
+                self.access_url = None;
+                self.open_websockets = 0;
                 self.phase = ManagedTunnelPhase::Reconnecting(lpm_common::sanitize_server_text(
                     &message, 160,
                 ));
-                false
+                ApplyOutcome {
+                    changed: true,
+                    structural: true,
+                    remove: false,
+                    stop_child: false,
+                }
             }
             SessionTunnelEvent::Error { code, message } => {
                 self.phase = ManagedTunnelPhase::Failed(TunnelFailure::classify(&code, &message));
+                self.domain = None;
+                self.tunnel_url = None;
                 self.access_url = None;
                 self.inspector_url = None;
-                false
+                ApplyOutcome {
+                    changed: true,
+                    structural: true,
+                    remove: false,
+                    stop_child: false,
+                }
             }
-            SessionTunnelEvent::Stopped => true,
+            SessionTunnelEvent::Stopped => ApplyOutcome {
+                changed: true,
+                structural: true,
+                remove: true,
+                stop_child: false,
+            },
         }
+    }
+
+    fn fail_closed(&mut self, message: &str) {
+        self.phase = ManagedTunnelPhase::Failed(TunnelFailure::Other {
+            message: message.to_string(),
+            retryable: false,
+        });
+        self.domain = None;
+        self.tunnel_url = None;
+        self.access_url = None;
+        self.inspector_url = None;
     }
 
     /// Builds the authenticated Inspector deep-link to the latest 5xx capture,
@@ -357,36 +523,77 @@ impl ManagedTunnel {
     }
 }
 
-/// Validates that `raw` is a loopback HTTP Inspector launch URL (`http://127.0.0.1:<port>/#token=...`).
-pub fn validate_loopback_inspector_url(raw: &str) -> Option<String> {
-    let rest = raw.strip_prefix("http://")?;
-    let (host_port, tail) = rest.split_once('/')?;
-    let (host, port_str) = host_port.rsplit_once(':')?;
-    if host != "127.0.0.1" && host != "localhost" {
+/// Validates that `domain` is a safe public domain and `tunnel_url` is strictly
+/// the canonical HTTPS origin `https://<domain>` (allowing at most one trailing `/`).
+/// Returns `(normalized_domain, "https://<normalized_domain>")`.
+pub fn canonical_tunnel_origin(domain: &str, tunnel_url: &str) -> Option<(String, String)> {
+    let safe_domain = crate::qr::safe_public_domain(domain)?;
+    if !tunnel_url.is_ascii()
+        || tunnel_url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return None;
     }
-    let port: u16 = port_str.parse().ok()?;
-    if port == 0 {
+    let rest = tunnel_url.strip_prefix("https://")?;
+    let host_only = rest.strip_suffix('/').unwrap_or(rest);
+    if host_only.contains(['/', '?', '#', '@', ':']) {
         return None;
     }
-    if !tail.starts_with("#token=") {
+    let url_domain = crate::qr::safe_public_domain(host_only)?;
+    if !url_domain.eq_ignore_ascii_case(safe_domain) {
         return None;
     }
-    let token = &tail["#token=".len()..];
-    if token.is_empty() || token.len() > 128 || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    let normalized = safe_domain.to_ascii_lowercase();
+    Some((normalized.clone(), format!("https://{normalized}")))
+}
+
+/// Builds a canonical protected visitor access URL `https://<domain>/?__tunnel_auth=<hex>`.
+pub fn build_protected_access_url(canonical_origin: &str, token_hex: &str) -> Option<String> {
+    let domain = canonical_origin.strip_prefix("https://")?;
+    let safe_domain = crate::qr::safe_public_domain(domain)?;
+    if !is_valid_auth_token(token_hex) {
+        return None;
+    }
+    let url = format!(
+        "https://{}/?{}={}",
+        safe_domain.to_ascii_lowercase(),
+        TUNNEL_AUTH_QUERY_PARAM,
+        token_hex
+    );
+    validate_access_url(safe_domain, &url)
+}
+
+/// Validates that `raw` is strictly `https://<safe_domain>/?__tunnel_auth=<ascii-hex>`.
+pub fn validate_access_url(safe_domain: &str, raw: &str) -> Option<String> {
+    let expected_prefix = format!(
+        "https://{}/?{}=",
+        safe_domain.to_ascii_lowercase(),
+        TUNNEL_AUTH_QUERY_PARAM
+    );
+    let token = raw.strip_prefix(&expected_prefix)?;
+    if !is_valid_auth_token(token) {
         return None;
     }
     Some(raw.to_string())
 }
 
-fn validate_https_tunnel_url(raw: &str) -> Option<String> {
-    let rest = raw.strip_prefix("https://")?;
-    let host_part = rest.split(['/', '?', '#']).next()?;
-    crate::qr::safe_public_domain(host_part)?;
-    if raw
-        .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
+fn is_valid_auth_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 128 && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validates that `raw` is a pinned IPv4 loopback HTTP Inspector launch URL
+/// (`http://127.0.0.1:<port>/#token=...`). `localhost` is rejected because
+/// `lpm-inspect` binds only `127.0.0.1` and `localhost` can resolve to `::1`.
+pub fn validate_loopback_inspector_url(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix("http://127.0.0.1:")?;
+    let (port_str, tail) = rest.split_once('/')?;
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let token = tail.strip_prefix("#token=")?;
+    if token.is_empty() || token.len() > 128 || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
     Some(raw.to_string())
@@ -409,13 +616,21 @@ pub fn inspector_error_url(inspector_url: &str, request_id: &str) -> Option<Stri
     Some(format!("{valid}&request={request_id}"))
 }
 
-/// Reads one bounded line (`<= MAX_EVENT_LINE_BYTES`) from `reader`, returning
-/// `Ok(None)` on EOF and skipping oversized lines safely without OOM.
-pub fn read_bounded_event_line(reader: &mut impl BufRead) -> std::io::Result<Option<String>> {
-    let mut buf = Vec::new();
+/// Reads one bounded line (`<= MAX_EVENT_LINE_BYTES`) from `reader` into `buf`,
+/// retrying `EINTR`, returning `Ok(None)` on EOF, and discarding oversized lines
+/// safely without OOM.
+pub fn read_bounded_event_line_into(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
     let mut oversized = false;
     loop {
-        let available = reader.fill_buf()?;
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
         if available.is_empty() {
             if buf.is_empty() && !oversized {
                 return Ok(None);
@@ -446,7 +661,7 @@ pub fn read_bounded_event_line(reader: &mut impl BufRead) -> std::io::Result<Opt
     while buf.last().is_some_and(|&b| b == b'\r') {
         buf.pop();
     }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }
 
 struct RunningTunnel {
@@ -459,14 +674,17 @@ struct RunningTunnel {
 /// Manages child `lpm internal-session-tunnel` processes for the macOS menu.
 pub struct ManagedTunnelSupervisor {
     root: LpmRoot,
+    exe: Option<PathBuf>,
     next_run_id: u64,
     running: HashMap<DevSessionId, RunningTunnel>,
 }
 
 impl ManagedTunnelSupervisor {
     pub fn new(root: LpmRoot) -> Self {
+        let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
         Self {
             root,
+            exe,
             next_run_id: 0,
             running: HashMap::new(),
         }
@@ -484,9 +702,12 @@ impl ManagedTunnelSupervisor {
     ) -> Result<u64, String> {
         self.stop(&session_id);
 
-        let exe = std::env::current_exe()
-            .and_then(std::fs::canonicalize)
-            .map_err(|error| format!("could not locate the lpm executable: {error}"))?;
+        let exe = match &self.exe {
+            Some(path) => path.clone(),
+            None => std::env::current_exe()
+                .and_then(std::fs::canonicalize)
+                .map_err(|error| format!("could not locate the lpm executable: {error}"))?,
+        };
 
         let mut command = Command::new(&exe);
         command
@@ -499,7 +720,9 @@ impl ManagedTunnelSupervisor {
             command.arg("--public");
         }
         command
+            .current_dir("/")
             .env("LPM_HOME", self.root.root())
+            .env_remove("LPM_SESSIONS_READY_FD")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -535,8 +758,10 @@ impl ManagedTunnelSupervisor {
             .name("lpm-sessions-tunnel-reader".to_string())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
+                let mut line_buf = Vec::with_capacity(512);
                 let mut saw_error = false;
-                while let Ok(Some(line)) = read_bounded_event_line(&mut reader) {
+                while let Ok(Some(line)) = read_bounded_event_line_into(&mut reader, &mut line_buf)
+                {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -548,10 +773,11 @@ impl ManagedTunnelSupervisor {
                         on_event(event_session_id.clone(), run_id, event);
                     }
                 }
-                let exit_ok = reader_child
+                let taken = reader_child
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take()
+                    .take();
+                let exit_ok = taken
                     .and_then(|mut child| child.wait().ok())
                     .is_some_and(|status| status.success());
                 if !saw_error {
@@ -585,10 +811,38 @@ impl ManagedTunnelSupervisor {
         }
     }
 
-    /// Stops every managed tunnel process (called on menu exit).
+    /// Stops every managed tunnel process and waits boundedly for clean shutdown
+    /// before returning (used during menu exit so live tunnels are not orphaned).
     pub fn stop_all(&mut self) {
-        for (_, running) in self.running.drain() {
-            terminate_in_background(running);
+        let mut active: Vec<Child> = Vec::new();
+        for (_, mut running) in self.running.drain() {
+            running.stopped_by_supervisor.store(true, Ordering::Release);
+            drop(running.stdin.take());
+            if let Some(child) = running
+                .child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                active.push(child);
+            }
+        }
+        if active.is_empty() {
+            return;
+        }
+        let stdin_deadline = Instant::now() + Duration::from_millis(600);
+        wait_children_until(&mut active, stdin_deadline);
+        if active.is_empty() {
+            return;
+        }
+        for child in &active {
+            send_sigterm(child);
+        }
+        let term_deadline = Instant::now() + Duration::from_millis(900);
+        wait_children_until(&mut active, term_deadline);
+        for mut child in active {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 
@@ -610,6 +864,33 @@ impl Drop for ManagedTunnelSupervisor {
     }
 }
 
+fn send_sigterm(child: &Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            // SAFETY: `pid` is the live child PID owned by this handle (not yet reaped).
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child;
+    }
+}
+
+fn wait_children_until(active: &mut Vec<Child>, deadline: Instant) {
+    while !active.is_empty() {
+        active.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        if active.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn terminate_in_background(mut running: RunningTunnel) {
     running.stopped_by_supervisor.store(true, Ordering::Release);
     // Closing stdin immediately signals the child's stdin-EOF watcher to cancel cleanly.
@@ -627,26 +908,28 @@ fn terminate_in_background(mut running: RunningTunnel) {
                     return;
                 };
                 drop(guard);
-                #[cfg(unix)]
-                {
-                    let pid = child.id() as libc::pid_t;
-                    if pid > 0 {
-                        // SAFETY: `pid` is the live child PID owned by this handle (not yet waited).
-                        unsafe {
-                            libc::kill(pid, libc::SIGTERM);
-                        }
+
+                // Give stdin-EOF graceful shutdown a short head start before sending SIGTERM
+                // so capture flushes can complete without racing signal delivery.
+                let stdin_grace = Instant::now() + Duration::from_millis(1_500);
+                while Instant::now() < stdin_grace {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => return,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
                     }
                 }
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+
+                send_sigterm(&child);
+                let kill_deadline = Instant::now() + Duration::from_secs(5);
                 loop {
                     match child.try_wait() {
                         Ok(Some(_)) | Err(_) => return,
-                        Ok(None) if std::time::Instant::now() >= deadline => {
+                        Ok(None) if Instant::now() >= kill_deadline => {
                             let _ = child.kill();
                             let _ = child.wait();
                             return;
                         }
-                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
                     }
                 }
             }
@@ -662,23 +945,30 @@ fn terminate_in_background(mut running: RunningTunnel) {
     }
 }
 
-/// Reads until stdin reaches EOF (parent died or closed pipe), then runs `on_eof`.
-pub fn watch_stdin_eof(on_eof: impl FnOnce() + Send + 'static) {
-    let _ = std::thread::Builder::new()
+/// Spawns a watcher thread that reads until stdin reaches EOF (parent died or
+/// closed pipe), retrying `EINTR`, then runs `on_eof`.
+pub fn watch_stdin_eof(on_eof: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new()
         .name("lpm-session-tunnel-stdin".to_string())
         .spawn(move || {
             let mut stdin = std::io::stdin().lock();
             let mut buf = [0u8; 64];
             loop {
                 match stdin.read(&mut buf) {
-                    Ok(0) | Err(_) => {
+                    Ok(0) => {
                         on_eof();
                         return;
                     }
                     Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        on_eof();
+                        return;
+                    }
                 }
             }
-        });
+        })
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -695,27 +985,58 @@ mod tests {
             domain: "docs.lpm.fyi".to_string(),
             tunnel_url: "https://docs.lpm.fyi".to_string(),
             protected: true,
-            access_url: Some("https://docs.lpm.fyi?auth=supersecrettoken123".to_string()),
+            access_url: Some(
+                "https://docs.lpm.fyi/?__tunnel_auth=0123456789abcdef0123456789abcdef".to_string(),
+            ),
             inspector_url: Some("http://127.0.0.1:54321/#token=inspectorsecret456".to_string()),
             plan: Some("pro".to_string()),
+            capture_warnings: Vec::new(),
         };
         let event_debug = format!("{ready:?}");
-        assert!(!event_debug.contains("supersecrettoken123"));
+        assert!(!event_debug.contains("0123456789abcdef0123456789abcdef"));
         assert!(!event_debug.contains("inspectorsecret456"));
 
         let mut managed = ManagedTunnel::starting(sample_id(), 1, true);
         managed.apply(ready);
         let managed_debug = format!("{managed:?}");
-        assert!(!managed_debug.contains("supersecrettoken123"));
+        assert!(!managed_debug.contains("0123456789abcdef0123456789abcdef"));
         assert!(!managed_debug.contains("inspectorsecret456"));
     }
 
     #[test]
-    fn inspector_error_url_validates_loopback_origin_and_safe_capture_id() {
+    fn protected_access_url_uses_relay_tunnel_auth_query_param() {
+        let origin = "https://docs.lpm.fyi";
+        let token = "deadbeef0123456789abcdef";
+        let built = build_protected_access_url(origin, token).expect("valid protected access URL");
+        assert_eq!(
+            built,
+            "https://docs.lpm.fyi/?__tunnel_auth=deadbeef0123456789abcdef"
+        );
+        assert!(validate_access_url("docs.lpm.fyi", &built).is_some());
+        assert!(
+            validate_access_url("docs.lpm.fyi", "https://docs.lpm.fyi?auth=deadbeef").is_none(),
+            "legacy ?auth= query param must be rejected"
+        );
+        assert!(
+            validate_access_url(
+                "docs.lpm.fyi",
+                "https://evil.example/?__tunnel_auth=deadbeef"
+            )
+            .is_none(),
+            "mismatched host in access_url must be rejected"
+        );
+    }
+
+    #[test]
+    fn inspector_error_url_pins_127_0_0_1_and_safe_capture_id() {
         let base = "http://127.0.0.1:54321/#token=0123456789abcdef";
         assert_eq!(
             inspector_error_url(base, "req_42-abc").as_deref(),
             Some("http://127.0.0.1:54321/#token=0123456789abcdef&request=req_42-abc")
+        );
+        assert!(
+            inspector_error_url("http://localhost:54321/#token=abcd", "req_1").is_none(),
+            "localhost must be rejected to prevent ::1 hijack"
         );
         assert!(inspector_error_url("https://evil.example/#token=abcd", "req_1").is_none());
         assert!(inspector_error_url("http://127.0.0.1:0/#token=abcd", "req_1").is_none());
@@ -724,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_tunnel_error_routes_plan_required_to_pricing_and_billing_to_billing() {
+    fn classify_tunnel_error_distinguishes_upgrade_billing_auth_and_retryability() {
         assert_eq!(
             TunnelFailure::classify("plan_required", "Upgrade needed"),
             TunnelFailure::UpgradeToPro {
@@ -743,28 +1064,70 @@ mod tests {
             TunnelFailure::classify("auth_required", "Please log in"),
             TunnelFailure::AuthRequired { .. }
         ));
+        assert!(!TunnelFailure::classify("https_target", "HTTPS not supported").is_retryable());
+        assert!(!TunnelFailure::classify("session_ended", "Session ended").is_retryable());
+        assert!(TunnelFailure::classify("tunnel_error", "Transient disconnect").is_retryable());
     }
 
     #[test]
-    fn read_bounded_event_line_skips_oversized_lines_without_oom() {
-        let huge = format!(
+    fn read_bounded_event_line_skips_oversized_lines_and_retries_eintr() {
+        struct EintrOnceReader {
+            inner: std::io::Cursor<Vec<u8>>,
+            interrupted: bool,
+        }
+        impl Read for EintrOnceReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::new(ErrorKind::Interrupted, "eintr"));
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        let payload = format!(
             "{}\n{{\"event\":\"connecting\"}}\n",
             "x".repeat(MAX_EVENT_LINE_BYTES + 100)
         );
-        let mut cursor = std::io::Cursor::new(huge.into_bytes());
+        let mut reader = BufReader::new(EintrOnceReader {
+            inner: std::io::Cursor::new(payload.into_bytes()),
+            interrupted: false,
+        });
+        let mut buf = Vec::new();
         assert_eq!(
-            read_bounded_event_line(&mut cursor).unwrap().as_deref(),
+            read_bounded_event_line_into(&mut reader, &mut buf)
+                .unwrap()
+                .as_deref(),
             Some("")
         );
         assert_eq!(
-            read_bounded_event_line(&mut cursor).unwrap().as_deref(),
+            read_bounded_event_line_into(&mut reader, &mut buf)
+                .unwrap()
+                .as_deref(),
             Some("{\"event\":\"connecting\"}")
         );
-        assert_eq!(read_bounded_event_line(&mut cursor).unwrap(), None);
+        assert_eq!(
+            read_bounded_event_line_into(&mut reader, &mut buf).unwrap(),
+            None
+        );
     }
 
     #[test]
-    fn session_tunnel_event_round_trips_jsonl() {
+    fn session_tunnel_ready_and_stats_round_trip_jsonl() {
+        let ready = SessionTunnelEvent::Ready {
+            domain: "docs.lpm.fyi".to_string(),
+            tunnel_url: "https://docs.lpm.fyi".to_string(),
+            protected: true,
+            access_url: Some("https://docs.lpm.fyi/?__tunnel_auth=abcd1234".to_string()),
+            inspector_url: Some("http://127.0.0.1:54321/#token=abcd1234".to_string()),
+            plan: Some("pro".to_string()),
+            capture_warnings: vec!["git tracks .lpm/inspector.db".to_string()],
+        };
+        let encoded = serde_json::to_string(&ready).unwrap();
+        assert!(!encoded.contains('\n'));
+        let decoded: SessionTunnelEvent = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, ready);
+
         let stats = SessionTunnelEvent::Stats {
             requests: 42,
             server_errors: 1,
@@ -772,68 +1135,130 @@ mod tests {
             latest_error_id: Some("cap-99".to_string()),
         };
         let encoded = serde_json::to_string(&stats).unwrap();
-        assert!(!encoded.contains('\n'));
         let decoded: SessionTunnelEvent = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, stats);
     }
 
     #[test]
-    fn managed_tunnel_ready_rejects_non_public_or_http_urls_and_fails_closed() {
-        let mut managed = ManagedTunnel::starting(sample_id(), 1, true);
-        managed.apply(SessionTunnelEvent::Ready {
-            domain: "localhost".to_string(),
-            tunnel_url: "https://localhost".to_string(),
-            protected: true,
-            access_url: Some("https://localhost?auth=secret".to_string()),
+    fn managed_tunnel_ready_enforces_canonical_host_binding_and_stays_failed_after_rejection() {
+        let mut mismatched = ManagedTunnel::starting(sample_id(), 1, false);
+        let outcome = mismatched.apply(SessionTunnelEvent::Ready {
+            domain: "docs.lpm.fyi".to_string(),
+            tunnel_url: "https://evil.example".to_string(),
+            protected: false,
+            access_url: None,
             inspector_url: Some("http://127.0.0.1:54321/#token=abcd".to_string()),
             plan: None,
+            capture_warnings: Vec::new(),
         });
-        assert!(matches!(managed.phase, ManagedTunnelPhase::Failed(_)));
-        assert!(managed.tunnel_url.is_none());
-        assert!(managed.access_url.is_none());
+        assert!(outcome.stop_child);
+        assert!(matches!(mismatched.phase, ManagedTunnelPhase::Failed(_)));
 
-        let mut http_managed = ManagedTunnel::starting(sample_id(), 1, false);
-        http_managed.apply(SessionTunnelEvent::Ready {
+        // Subsequent Stopped or Reconnecting events must not clear or resurrect the Failed card.
+        let after_stop = mismatched.apply(SessionTunnelEvent::Stopped);
+        assert!(!after_stop.remove);
+        assert!(!after_stop.changed);
+        assert!(matches!(mismatched.phase, ManagedTunnelPhase::Failed(_)));
+
+        let mut query_bearing = ManagedTunnel::starting(sample_id(), 1, false);
+        let outcome = query_bearing.apply(SessionTunnelEvent::Ready {
             domain: "docs.lpm.fyi".to_string(),
-            tunnel_url: "http://docs.lpm.fyi".to_string(),
+            tunnel_url: "https://docs.lpm.fyi/?injected=1".to_string(),
             protected: false,
             access_url: None,
             inspector_url: None,
             plan: None,
+            capture_warnings: Vec::new(),
         });
-        assert!(matches!(http_managed.phase, ManagedTunnelPhase::Failed(_)));
-        assert!(http_managed.tunnel_url.is_none());
+        assert!(outcome.stop_child);
+        assert!(matches!(query_bearing.phase, ManagedTunnelPhase::Failed(_)));
     }
 
     #[test]
-    fn managed_tunnel_stats_ignores_invalid_capture_ids_and_falls_back_to_base_inspector_url() {
+    fn reconnecting_clears_visitor_urls_while_preserving_local_inspector_access() {
         let mut managed = ManagedTunnel::starting(sample_id(), 1, true);
         managed.apply(SessionTunnelEvent::Ready {
             domain: "docs.lpm.fyi".to_string(),
             tunnel_url: "https://docs.lpm.fyi".to_string(),
             protected: true,
-            access_url: Some("https://docs.lpm.fyi?auth=tok123".to_string()),
+            access_url: Some("https://docs.lpm.fyi/?__tunnel_auth=abcdef012345".to_string()),
             inspector_url: Some("http://127.0.0.1:54321/#token=0123456789abcdef".to_string()),
             plan: Some("pro".to_string()),
+            capture_warnings: Vec::new(),
         });
-        managed.apply(SessionTunnelEvent::Stats {
+        assert!(managed.was_active);
+        assert!(managed.tunnel_url.is_some());
+        assert!(managed.access_url.is_some());
+
+        let outcome = managed.apply(SessionTunnelEvent::Reconnecting {
+            message: "reconnecting in 2s".to_string(),
+        });
+        assert!(outcome.structural);
+        assert!(managed.domain.is_none());
+        assert!(managed.tunnel_url.is_none());
+        assert!(managed.access_url.is_none());
+        assert_eq!(
+            managed.inspector_url.as_deref(),
+            Some("http://127.0.0.1:54321/#token=0123456789abcdef")
+        );
+        assert!(managed.was_active);
+    }
+
+    #[test]
+    fn managed_tunnel_stats_distinguishes_in_place_metric_updates_from_structural_changes() {
+        let mut managed = ManagedTunnel::starting(sample_id(), 1, true);
+        managed.apply(SessionTunnelEvent::Ready {
+            domain: "docs.lpm.fyi".to_string(),
+            tunnel_url: "https://docs.lpm.fyi".to_string(),
+            protected: true,
+            access_url: Some("https://docs.lpm.fyi/?__tunnel_auth=abcdef012345".to_string()),
+            inspector_url: Some("http://127.0.0.1:54321/#token=0123456789abcdef".to_string()),
+            plan: Some("pro".to_string()),
+            capture_warnings: Vec::new(),
+        });
+
+        // Ordinary request count increment: changed but non-structural (no rebuild needed).
+        let req_only = managed.apply(SessionTunnelEvent::Stats {
             requests: 5,
+            server_errors: 0,
+            open_websockets: 0,
+            latest_error_id: None,
+        });
+        assert!(req_only.changed);
+        assert!(!req_only.structural);
+
+        // Identical stats: no change at all.
+        let dup = managed.apply(SessionTunnelEvent::Stats {
+            requests: 5,
+            server_errors: 0,
+            open_websockets: 0,
+            latest_error_id: None,
+        });
+        assert!(!dup.changed);
+        assert!(!dup.structural);
+
+        // First server error (0 -> 1) is structural (adds clickable error badge).
+        let first_err = managed.apply(SessionTunnelEvent::Stats {
+            requests: 6,
             server_errors: 1,
             open_websockets: 0,
             latest_error_id: Some("../../escape".to_string()),
         });
+        assert!(first_err.changed);
+        assert!(first_err.structural);
         assert!(managed.latest_error_id.is_none());
         assert_eq!(
             managed.error_inspector_url().as_deref(),
             Some("http://127.0.0.1:54321/#token=0123456789abcdef")
         );
 
-        managed.apply(SessionTunnelEvent::Stats {
-            requests: 6,
+        let valid_err = managed.apply(SessionTunnelEvent::Stats {
+            requests: 7,
             server_errors: 2,
-            open_websockets: 1,
+            open_websockets: 0,
             latest_error_id: Some("cap_2".to_string()),
         });
+        assert!(valid_err.structural);
         assert_eq!(
             managed.error_inspector_url().as_deref(),
             Some("http://127.0.0.1:54321/#token=0123456789abcdef&request=cap_2")

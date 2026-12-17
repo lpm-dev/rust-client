@@ -5,19 +5,25 @@
 //! [`lpm_sessions::tunnel::SessionTunnelEvent`] messages over stdout.
 
 use super::{
-    finish_capture_session, inspector_write_error, open_inspector_db, settle_local_target,
-    wait_for_stop_signal,
+    CaptureStore, capture_git_state, capture_warnings, finish_capture_session,
+    ignore_file_git_skips, inspector_write_error, open_inspector_db, wait_for_stop_signal,
 };
-use lpm_common::{LpmError, LpmRoot};
+use lpm_common::{LocalScheme, LocalTarget, LpmError, LpmRoot};
 use lpm_registry::RegistryClient;
-use lpm_runner::dev_session::{DevSessionId, DevSessionState};
-use lpm_sessions::tunnel::SessionTunnelEvent;
+use lpm_runner::dev_session::{DevSessionId, DevSessionState, ObservedDevSession};
+use lpm_sessions::open::OpenError;
+use lpm_sessions::tunnel::{
+    SessionTunnelEvent, build_protected_access_url, canonical_tunnel_origin,
+};
 use std::collections::HashSet;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const STATS_DEBOUNCE: Duration = Duration::from_millis(150);
+const STATS_DEBOUNCE: Duration = Duration::from_millis(500);
+const SESSION_LIVENESS_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_TRACKED_WEBSOCKETS: usize = 4096;
 
 fn emit_event(event: &SessionTunnelEvent) {
     if let Ok(line) = serde_json::to_string(event) {
@@ -27,9 +33,15 @@ fn emit_event(event: &SessionTunnelEvent) {
     }
 }
 
-/// Emits a structured `SessionTunnelEvent::Error` on stdout for `error`.
-pub(crate) fn emit_internal_tunnel_error(error: &LpmError) {
-    let (code, message) = match error {
+fn emit_coded_error(code: &str, message: impl Into<String>) {
+    emit_event(&SessionTunnelEvent::Error {
+        code: code.to_string(),
+        message: message.into(),
+    });
+}
+
+fn classify_lpm_error(error: &LpmError) -> (&str, String) {
+    match error {
         LpmError::TunnelAccess { code, message, .. } => (code.as_str(), message.clone()),
         LpmError::AuthRequired => (
             "auth_required",
@@ -40,11 +52,40 @@ pub(crate) fn emit_internal_tunnel_error(error: &LpmError) {
             "Your LPM session expired. Run `lpm login` in your terminal.".to_string(),
         ),
         other => ("tunnel_error", other.to_string()),
-    };
-    emit_event(&SessionTunnelEvent::Error {
-        code: code.to_string(),
-        message,
-    });
+    }
+}
+
+/// Emits a structured `SessionTunnelEvent::Error` on stdout for `error`.
+pub(crate) fn emit_internal_tunnel_error(error: &LpmError) {
+    let (code, message) = classify_lpm_error(error);
+    emit_coded_error(code, message);
+}
+
+enum BridgeError {
+    Coded { code: &'static str, message: String },
+    Lpm(LpmError),
+}
+
+impl From<LpmError> for BridgeError {
+    fn from(error: LpmError) -> Self {
+        Self::Lpm(error)
+    }
+}
+
+impl BridgeError {
+    fn coded(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Coded {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn emit(&self) {
+        match self {
+            Self::Coded { code, message } => emit_coded_error(code, message.clone()),
+            Self::Lpm(error) => emit_internal_tunnel_error(error),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -54,36 +95,194 @@ struct LiveCounters {
     websockets: HashSet<String>,
     latest_error_id: Option<String>,
     dirty: bool,
-    last_emitted: Option<Instant>,
 }
 
 impl LiveCounters {
-    fn snapshot_event(&mut self) -> SessionTunnelEvent {
+    fn record_http(&mut self, status: u16, id: &str) {
+        self.requests = self.requests.saturating_add(1);
+        if status >= 500 {
+            self.server_errors = self.server_errors.saturating_add(1);
+            self.latest_error_id = Some(id.to_string());
+        }
+        self.dirty = true;
+    }
+
+    fn record_ws_connected(&mut self, connection_id: &str) {
+        if self.websockets.len() < MAX_TRACKED_WEBSOCKETS
+            && self.websockets.insert(connection_id.to_string())
+        {
+            self.dirty = true;
+        }
+    }
+
+    fn record_ws_closed(&mut self, connection_id: &str) {
+        if self.websockets.remove(connection_id) {
+            self.dirty = true;
+        }
+    }
+
+    fn reset_websockets(&mut self) {
+        if !self.websockets.is_empty() {
+            self.websockets.clear();
+            self.dirty = true;
+        }
+    }
+
+    fn take_snapshot(&mut self) -> Option<SessionTunnelEvent> {
+        if !self.dirty {
+            return None;
+        }
         self.dirty = false;
-        self.last_emitted = Some(Instant::now());
-        SessionTunnelEvent::Stats {
+        Some(SessionTunnelEvent::Stats {
             requests: self.requests,
             server_errors: self.server_errors,
             open_websockets: self.websockets.len() as u64,
             latest_error_id: self.latest_error_id.clone(),
-        }
+        })
+    }
+}
+
+struct VerifiedSession {
+    project_dir: PathBuf,
+    local_target: LocalTarget,
+}
+
+fn validate_session_target(target: &LocalTarget) -> Result<(), BridgeError> {
+    if target.port == 0 {
+        return Err(BridgeError::coded(
+            "non_loopback_target",
+            "The session's local target port is invalid.",
+        ));
+    }
+    if !target.is_loopback() {
+        return Err(BridgeError::coded(
+            "non_loopback_target",
+            format!(
+                "Refusing to forward a tunnel to non-loopback target {}.",
+                target.url()
+            ),
+        ));
+    }
+    if target.scheme == LocalScheme::Https {
+        return Err(BridgeError::coded(
+            "https_target",
+            "Tunnels require a plain HTTP dev server; disable framework HTTPS and let LPM terminate TLS with `lpm dev --https`.",
+        ));
+    }
+    Ok(())
+}
+
+fn find_unique_session<'a>(
+    sessions: &'a [ObservedDevSession],
+    session_id: &DevSessionId,
+    generation: u64,
+) -> Result<&'a ObservedDevSession, BridgeError> {
+    let mut matches = sessions.iter().filter(|observed| {
+        observed
+            .launch()
+            .is_some_and(|launch| launch.session_id == *session_id)
+    });
+    let observed = matches.next().ok_or_else(|| {
+        BridgeError::coded(
+            "session_not_running",
+            "The selected session is no longer running.",
+        )
+    })?;
+    if matches.next().is_some() {
+        return Err(BridgeError::coded(
+            "duplicate_session",
+            "More than one session record matches this ID; refusing to start a tunnel.",
+        ));
+    }
+    let launch = observed.launch().ok_or_else(|| {
+        BridgeError::coded(
+            "session_not_running",
+            "The selected session has no launch metadata.",
+        )
+    })?;
+    if launch.generation != generation {
+        return Err(BridgeError::coded(
+            "session_changed",
+            "The session restarted since it was listed. Refresh and try again.",
+        ));
+    }
+    Ok(observed)
+}
+
+fn verify_session_for_start(
+    root: &LpmRoot,
+    session_id: &DevSessionId,
+    generation: u64,
+) -> Result<VerifiedSession, BridgeError> {
+    let observation = lpm_runner::dev_session::observe_sessions_with_id(root, session_id.as_str())?;
+    let observed = find_unique_session(observation.sessions(), session_id, generation)?;
+    if observed.state() != DevSessionState::Active {
+        return Err(BridgeError::coded(
+            "session_not_running",
+            "The session's server is not listening right now.",
+        ));
     }
 
-    fn maybe_emit_now(&mut self) -> Option<SessionTunnelEvent> {
-        let should_emit = self
-            .last_emitted
-            .is_none_or(|last| last.elapsed() >= STATS_DEBOUNCE);
-        if should_emit {
-            Some(self.snapshot_event())
-        } else {
-            self.dirty = true;
-            None
-        }
+    let session = observed.session();
+    validate_session_target(&session.target)?;
+
+    let owners: Vec<u32> = std::iter::once(session.lpm_pid)
+        .chain(session.owner_pid)
+        .collect();
+    let preferred = (!session.target.any_loopback_family).then_some(session.target.address);
+    let verified_ip =
+        lpm_sessions::open::verified_loopback_ip(&owners, session.target.port, preferred).map_err(
+            |error| match error {
+                OpenError::Contested { port } => BridgeError::coded(
+                    "contested_port",
+                    format!("Another process may also answer on port {port}; refusing to forward."),
+                ),
+                _ => BridgeError::coded(
+                    "session_not_running",
+                    "Could not verify the session's local listener.",
+                ),
+            },
+        )?;
+
+    // Pin the verified loopback family and disable unauthenticated sibling failover.
+    let local_target = LocalTarget {
+        scheme: LocalScheme::Http,
+        address: verified_ip,
+        port: session.target.port,
+        base_path: session.target.base_path.clone(),
+        any_loopback_family: false,
+    };
+
+    Ok(VerifiedSession {
+        project_dir: session.project_dir.clone(),
+        local_target,
+    })
+}
+
+fn check_session_still_alive(
+    root: &LpmRoot,
+    session_id: &DevSessionId,
+    generation: u64,
+) -> Result<(), BridgeError> {
+    let observation = lpm_runner::dev_session::observe_sessions_with_id(root, session_id.as_str())?;
+    let complete = !observation.truncated()
+        && observation.skipped().is_empty()
+        && observation.unreadable_entries() == 0;
+    match find_unique_session(observation.sessions(), session_id, generation) {
+        Ok(_) => Ok(()),
+        Err(BridgeError::Coded {
+            code: "session_not_running",
+            ..
+        }) if !complete => Ok(()),
+        Err(_) => Err(BridgeError::coded(
+            "session_ended",
+            "The dev session ended, so the tunnel was stopped.",
+        )),
     }
 }
 
 /// Runs a managed tunnel for one verified running dev session until stopped via
-/// SIGTERM/SIGINT, stdin EOF, or relay disconnect.
+/// SIGTERM/SIGINT, stdin EOF, session exit, or relay disconnect.
 pub(crate) async fn run_internal_session_tunnel(
     client: &RegistryClient,
     token: Option<&str>,
@@ -99,7 +298,7 @@ pub(crate) async fn run_internal_session_tunnel(
             0
         }
         Err(error) => {
-            emit_internal_tunnel_error(&error);
+            error.emit();
             1
         }
     }
@@ -112,61 +311,88 @@ async fn run_inner(
     session_id_raw: &str,
     generation: u64,
     public: bool,
-) -> Result<(), LpmError> {
+) -> Result<(), BridgeError> {
+    // Keep SIGTERM/SIGINT handled across startup and cleanup so capture flushes
+    // are not killed by the default signal action once the relay loop exits.
+    let _handled_signals = lpm_common::termination::HandledSignals::enter(&[
+        lpm_common::termination::Signal::Terminate,
+        lpm_common::termination::Signal::Interrupt,
+    ]);
+    let tunnel_cancel = tokio_util::sync::CancellationToken::new();
+
+    // Establish parent-death supervision immediately before any blocking or
+    // network startup work, aborting if the watcher thread cannot start.
+    let eof_cancel = tunnel_cancel.clone();
+    lpm_sessions::tunnel::watch_stdin_eof(move || {
+        eof_cancel.cancel();
+    })
+    .map_err(|error| {
+        BridgeError::coded(
+            "supervision_failed",
+            format!("Could not start parent-liveness watcher: {error}"),
+        )
+    })?;
+
+    let signal_cancel = tunnel_cancel.clone();
+    let signal_task = tokio::spawn(async move {
+        tokio::select! {
+            () = signal_cancel.cancelled() => {}
+            () = wait_for_stop_signal() => {
+                signal_cancel.cancel();
+            }
+        }
+    });
+
+    let result = run_supervised(
+        client,
+        token,
+        relay_url,
+        session_id_raw,
+        generation,
+        public,
+        tunnel_cancel.clone(),
+    )
+    .await;
+
+    tunnel_cancel.cancel();
+    let _ = signal_task.await;
+    result
+}
+
+async fn run_supervised(
+    client: &RegistryClient,
+    token: Option<&str>,
+    relay_url: &str,
+    session_id_raw: &str,
+    generation: u64,
+    public: bool,
+    tunnel_cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), BridgeError> {
     let token = token.ok_or(LpmError::AuthRequired)?;
     let session_id = DevSessionId::try_from(session_id_raw.to_string())
-        .map_err(|_| LpmError::Tunnel("invalid session ID".to_string()))?;
+        .map_err(|_| BridgeError::coded("invalid_session_id", "Invalid session ID."))?;
 
     let root = LpmRoot::from_env()?;
-    let observation =
-        lpm_runner::dev_session::observe_sessions_with_id(&root, session_id.as_str())?;
-    let mut matches = observation.sessions().iter().filter(|observed| {
-        observed
-            .launch()
-            .is_some_and(|launch| launch.session_id == session_id)
-    });
-    let observed = matches.next().ok_or_else(|| {
-        LpmError::Tunnel("The selected session is no longer running.".to_string())
-    })?;
-    if matches.next().is_some() {
-        return Err(LpmError::Tunnel(
-            "More than one session record matches this ID; refusing to start a tunnel.".to_string(),
-        ));
-    }
-    let launch = observed.launch().ok_or_else(|| {
-        LpmError::Tunnel("The selected session has no launch metadata.".to_string())
-    })?;
-    if launch.generation != generation {
-        return Err(LpmError::Tunnel(
-            "The session restarted since it was listed. Refresh and try again.".to_string(),
-        ));
-    }
-    if observed.state() != DevSessionState::Active {
-        return Err(LpmError::Tunnel(
-            "The session's server is not listening right now.".to_string(),
-        ));
+    let verified = {
+        let root_for_start = root.clone();
+        let id_for_start = session_id.clone();
+        let verify_handle = tokio::task::spawn_blocking(move || {
+            verify_session_for_start(&root_for_start, &id_for_start, generation)
+        });
+        tokio::select! {
+            () = tunnel_cancel.cancelled() => return Ok(()),
+            joined = verify_handle => joined.map_err(|e| {
+                BridgeError::coded("tunnel_error", format!("Session verification task failed: {e}"))
+            })??,
+        }
+    };
+
+    if tunnel_cancel.is_cancelled() {
+        return Ok(());
     }
 
-    let project_dir = observed.session().project_dir.clone();
-    let target = observed.session().target.clone();
-    if target.port == 0 {
-        return Err(LpmError::Tunnel(
-            "The session's local target port is invalid.".to_string(),
-        ));
-    }
-    if !target.is_loopback() {
-        return Err(LpmError::Tunnel(format!(
-            "Refusing to forward a tunnel to non-loopback target {}.",
-            target.url()
-        )));
-    }
-    if target.scheme == lpm_common::LocalScheme::Https {
-        return Err(LpmError::Tunnel(
-            "Tunnels require a plain HTTP dev server; disable framework HTTPS and let LPM terminate TLS with `lpm dev --https`."
-                .to_string(),
-        ));
-    }
-    let local_target = settle_local_target(target, true).await;
+    let project_dir = verified.project_dir;
+    let local_target = verified.local_target;
 
     let tunnel_auth_token = if public {
         None
@@ -179,6 +405,7 @@ async fn run_inner(
     };
 
     let inspector_db = open_inspector_db(&project_dir)?;
+    let capture_store = CaptureStore::of(&inspector_db);
     let inspector_state =
         lpm_inspect::state::InspectorState::with_db_for_target(local_target.clone(), inspector_db);
     let project_dir_for_mask = project_dir.clone();
@@ -198,6 +425,27 @@ async fn run_inner(
         }
     }
 
+    let actionable_capture_warnings = {
+        let git_state = capture_git_state(&project_dir).await;
+        let all_warnings = capture_warnings(
+            git_state.as_ref(),
+            ignore_file_git_skips(&project_dir),
+            capture_store,
+        );
+        let safe_default = capture_store == CaptureStore::OwnerOnly
+            && git_state.as_ref().is_some_and(|s| s.kept_out())
+            && all_warnings.len() <= 1;
+        if safe_default {
+            Vec::new()
+        } else {
+            all_warnings
+        }
+    };
+
+    if tunnel_cancel.is_cancelled() {
+        return Ok(());
+    }
+
     let inspector_handle = lpm_inspect::start(inspector_state.clone(), 0).await.ok();
     let inspector_url = inspector_handle.as_ref().map(|h| h.url.clone());
 
@@ -214,22 +462,13 @@ async fn run_inner(
     let webhook_consumer = tokio::spawn(async move {
         while let Some(captured) = webhook_rx.recv().await {
             let webhook = inspector_for_http.push_captured(captured).await;
-            let immediate = {
+            {
                 let mut state = counters_http
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state.requests += 1;
-                if webhook.response_status >= 500 {
-                    state.server_errors += 1;
-                    state.latest_error_id = Some(webhook.id.clone());
-                }
-                state.maybe_emit_now()
-            };
-            if let Some(event) = immediate {
-                emit_event(&event);
-            } else {
-                notify_http.notify_one();
+                state.record_http(webhook.response_status, &webhook.id);
             }
+            notify_http.notify_one();
         }
     });
 
@@ -240,30 +479,30 @@ async fn run_inner(
         use lpm_tunnel::ws_capture::WsEvent;
         while let Some(event) = ws_rx.recv().await {
             let event = inspector_for_ws.push_ws_event(event).await;
-            let immediate = {
+            let changed = {
                 let mut state = counters_ws
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 match &*event {
                     WsEvent::Connected { connection_id, .. } => {
-                        state.websockets.insert(connection_id.clone());
+                        state.record_ws_connected(connection_id);
+                        state.dirty
                     }
                     WsEvent::Closed { connection_id, .. } => {
-                        state.websockets.remove(connection_id);
+                        state.record_ws_closed(connection_id);
+                        state.dirty
                     }
-                    _ => continue,
+                    _ => false,
                 }
-                state.maybe_emit_now()
             };
-            if let Some(event) = immediate {
-                emit_event(&event);
-            } else {
+            if changed {
                 notify_ws.notify_one();
             }
         }
     });
 
-    let tunnel_cancel = tokio_util::sync::CancellationToken::new();
+    // Serialize all `Stats` emissions through a single debounced task so stdout
+    // lines never race out of order and shutdown never blocks on a timer sleep.
     let flusher_cancel = tunnel_cancel.clone();
     let counters_flush = Arc::clone(&counters);
     let notify_flush = Arc::clone(&stats_notify);
@@ -272,12 +511,15 @@ async fn run_inner(
             tokio::select! {
                 () = flusher_cancel.cancelled() => break,
                 () = notify_flush.notified() => {
-                    tokio::time::sleep(STATS_DEBOUNCE).await;
+                    tokio::select! {
+                        () = flusher_cancel.cancelled() => break,
+                        () = tokio::time::sleep(STATS_DEBOUNCE) => {}
+                    }
                     let pending = {
                         let mut state = counters_flush
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.dirty.then(|| state.snapshot_event())
+                        state.take_snapshot()
                     };
                     if let Some(event) = pending {
                         emit_event(&event);
@@ -287,10 +529,33 @@ async fn run_inner(
         }
     });
 
-    // Shut down immediately if the parent menu process closes our stdin pipe or exits.
-    let eof_cancel = tunnel_cancel.clone();
-    lpm_sessions::tunnel::watch_stdin_eof(move || {
-        eof_cancel.cancel();
+    // Continuously enforce that the tunnel never outlives its verified session
+    // and generation, even while the macOS popover is closed.
+    let liveness_error: Arc<Mutex<Option<BridgeError>>> = Arc::new(Mutex::new(None));
+    let liveness_cancel = tunnel_cancel.clone();
+    let liveness_err_slot = Arc::clone(&liveness_error);
+    let liveness_root = root.clone();
+    let liveness_session_id = session_id.clone();
+    let session_liveness_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = liveness_cancel.cancelled() => break,
+                () = tokio::time::sleep(SESSION_LIVENESS_INTERVAL) => {}
+            }
+            let check_root = liveness_root.clone();
+            let check_id = liveness_session_id.clone();
+            let check = tokio::task::spawn_blocking(move || {
+                check_session_still_alive(&check_root, &check_id, generation)
+            })
+            .await;
+            if let Ok(Err(err)) = check {
+                *liveness_err_slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(err);
+                liveness_cancel.cancel();
+                break;
+            }
+        }
     });
 
     let token_provider = crate::tunnel_session_auth::refresh_backed_provider(client, relay_url)?;
@@ -301,7 +566,7 @@ async fn run_inner(
         token_provider,
         pin_provider: Some(crate::relay_trust::pin_provider()),
         local_target,
-        live_local_target: Some(inspector_state.local_target_slot()),
+        live_local_target: None,
         domain: None,
         tunnel_auth: tunnel_auth_token.clone(),
         webhook_tx: Some(webhook_tx),
@@ -315,39 +580,71 @@ async fn run_inner(
     let inspector_for_connect = inspector_state.clone();
     let inspector_url_for_connect = inspector_url.clone();
     let auth_for_connect = tunnel_auth_token.clone();
+    let warnings_for_connect = actionable_capture_warnings;
+    let connect_root = root.clone();
+    let connect_session_id = session_id.clone();
+    let counters_reconnect = Arc::clone(&counters);
 
     let connect_result = {
         let connect = lpm_tunnel::client::connect_with_usage_fallible(
             &options,
             move |session| {
-                let url = session.tunnel_url.clone();
-                let sid = session.session_id.clone();
-                let domain = Some(session.domain.clone());
-                let local = session.local_port;
+                // Re-verify session ownership before accepting initial or reconnected forwarding.
+                check_session_still_alive(&connect_root, &connect_session_id, generation).map_err(
+                    |_| {
+                        LpmError::Tunnel(
+                            "The dev session ended, so the tunnel was stopped.".to_string(),
+                        )
+                    },
+                )?;
+
+                let (safe_domain, canonical_url) = canonical_tunnel_origin(
+                    &session.domain,
+                    &session.tunnel_url,
+                )
+                .ok_or_else(|| {
+                    LpmError::Tunnel("The relay returned an invalid tunnel URL.".to_string())
+                })?;
+                let access_url = match auth_for_connect.as_deref() {
+                    Some(auth) => Some(
+                        build_protected_access_url(&canonical_url, auth).ok_or_else(|| {
+                            LpmError::Tunnel(
+                                "Could not build a valid protected access link.".to_string(),
+                            )
+                        })?,
+                    ),
+                    None => None,
+                };
+
                 let state = inspector_for_connect.clone();
                 state
-                    .start_session_immediate(sid, domain, local, None)
+                    .start_session_immediate(
+                        session.session_id.clone(),
+                        Some(safe_domain.clone()),
+                        session.local_port,
+                        None,
+                    )
                     .map_err(|error| {
                         inspector_write_error("persist inspector session start", error)
                     })?;
-                tokio::spawn(async move {
-                    state.set_tunnel_url(url).await;
-                });
+                state.set_tunnel_url_immediate(canonical_url.clone());
 
-                let access_url = auth_for_connect
-                    .as_deref()
-                    .map(|auth| format!("{}?auth={auth}", session.tunnel_url));
                 emit_event(&SessionTunnelEvent::Ready {
-                    domain: session.domain.clone(),
-                    tunnel_url: session.tunnel_url.clone(),
+                    domain: safe_domain,
+                    tunnel_url: canonical_url,
                     protected: auth_for_connect.is_some(),
                     access_url,
                     inspector_url: inspector_url_for_connect.clone(),
                     plan: session.plan.clone(),
+                    capture_warnings: warnings_for_connect.clone(),
                 });
                 Ok(())
             },
-            |msg| {
+            move |msg| {
+                counters_reconnect
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .reset_websockets();
                 emit_event(&SessionTunnelEvent::Reconnecting {
                     message: lpm_common::sanitize_terminal_inline(msg).into_owned(),
                 });
@@ -355,25 +652,146 @@ async fn run_inner(
             |_usage, _update| {},
         );
 
-        tokio::pin!(connect);
-        tokio::select! {
-            result = &mut connect => result,
-            () = wait_for_stop_signal() => {
-                tunnel_cancel.cancel();
-                connect.await
-            }
-        }
+        connect.await
     };
 
     tunnel_cancel.cancel();
     drop(options);
-    let _ = webhook_consumer.await;
-    let _ = ws_consumer.await;
+    let webhook_result = webhook_consumer
+        .await
+        .map_err(|error| LpmError::Tunnel(format!("capture task failed: {error}")));
+    let websocket_result = ws_consumer
+        .await
+        .map_err(|error| LpmError::Tunnel(format!("WebSocket capture task failed: {error}")));
     let _ = stats_flusher.await;
-    let _ = finish_capture_session(&inspector_state).await;
-    if let Some(handle) = inspector_handle {
-        let _ = handle.shutdown().await;
+    let _ = session_liveness_task.await;
+    let (session_result, flush_result) = finish_capture_session(&inspector_state).await;
+    let inspector_result = match inspector_handle {
+        Some(handle) => handle.shutdown().await,
+        None => Ok(()),
+    };
+
+    let cleanup_result = webhook_result
+        .and(websocket_result)
+        .and(session_result)
+        .and(flush_result)
+        .and(inspector_result);
+
+    if let Some(ended) = liveness_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        return Err(ended);
     }
 
-    connect_result
+    match (connect_result, cleanup_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(cleanup_error)) => Err(BridgeError::Lpm(cleanup_error)),
+        (Err(primary), Ok(())) => Err(BridgeError::Lpm(primary)),
+        (Err(primary), Err(cleanup_error)) => {
+            tracing::warn!("tunnel capture cleanup failed: {cleanup_error}");
+            Err(BridgeError::Lpm(primary))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn classify_lpm_error_preserves_auth_and_plan_codes() {
+        assert_eq!(
+            classify_lpm_error(&LpmError::AuthRequired).0,
+            "auth_required"
+        );
+        assert_eq!(
+            classify_lpm_error(&LpmError::SessionExpired).0,
+            "session_expired"
+        );
+        let plan_err = LpmError::TunnelAccess {
+            code: "plan_required".to_string(),
+            message: "Upgrade to Pro".to_string(),
+            help: String::new(),
+        };
+        assert_eq!(classify_lpm_error(&plan_err).0, "plan_required");
+    }
+
+    #[test]
+    fn validate_session_target_rejects_https_non_loopback_and_zero_port() {
+        let https_target = LocalTarget {
+            scheme: LocalScheme::Https,
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 3000,
+            base_path: "/".to_string(),
+            any_loopback_family: false,
+        };
+        assert!(matches!(
+            validate_session_target(&https_target),
+            Err(BridgeError::Coded {
+                code: "https_target",
+                ..
+            })
+        ));
+
+        let lan_target = LocalTarget {
+            scheme: LocalScheme::Http,
+            address: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+            port: 3000,
+            base_path: "/".to_string(),
+            any_loopback_family: false,
+        };
+        assert!(matches!(
+            validate_session_target(&lan_target),
+            Err(BridgeError::Coded {
+                code: "non_loopback_target",
+                ..
+            })
+        ));
+
+        let valid_target = LocalTarget {
+            scheme: LocalScheme::Http,
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 3000,
+            base_path: "/".to_string(),
+            any_loopback_family: false,
+        };
+        assert!(validate_session_target(&valid_target).is_ok());
+    }
+
+    #[test]
+    fn live_counters_track_http_errors_and_reset_websockets_on_reconnect() {
+        let mut counters = LiveCounters::default();
+        assert!(counters.take_snapshot().is_none());
+
+        counters.record_http(200, "req_1");
+        counters.record_http(502, "req_2");
+        counters.record_ws_connected("ws_a");
+        counters.record_ws_connected("ws_b");
+        counters.record_ws_closed("ws_a");
+
+        assert_eq!(
+            counters.take_snapshot(),
+            Some(SessionTunnelEvent::Stats {
+                requests: 2,
+                server_errors: 1,
+                open_websockets: 1,
+                latest_error_id: Some("req_2".to_string()),
+            })
+        );
+        assert!(counters.take_snapshot().is_none());
+
+        counters.reset_websockets();
+        assert_eq!(
+            counters.take_snapshot(),
+            Some(SessionTunnelEvent::Stats {
+                requests: 2,
+                server_errors: 1,
+                open_websockets: 0,
+                latest_error_id: Some("req_2".to_string()),
+            })
+        );
+    }
 }
