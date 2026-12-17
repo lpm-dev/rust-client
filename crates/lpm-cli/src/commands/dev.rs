@@ -4257,17 +4257,12 @@ fn dev_deps_freshness(
     if let Ok(content) = lpm_common::read_text_file_capped(
         &project_dir.join("package.json"),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    ) && let Ok(package) =
-        serde_json::from_str::<lpm_workspace::PackageJson>(lpm_common::strip_utf8_bom_str(&content))
-    {
-        let (ws_root, _) = crate::verify_deps::resolve_workspace_ownership(project_dir, false);
+    ) {
         let global = crate::verify_deps_config::load_global_config_lenient();
-        let state = crate::install_state::check_install_state_with_parsed_manifest(
+        let state = crate::install_state::check_install_state_with_content_and_config(
             project_dir,
             &content,
-            &package,
             &global,
-            ws_root.is_some(),
         );
         return (
             !state.up_to_date,
@@ -7867,9 +7862,9 @@ mod tests {
             &lines[expected_lines - 2..],
             [
                 format!("v:{}", lpm_store::StoreVersion::from_env()).as_str(),
-                "o:{}"
+                r#"o:{"script-policy":"deny"}"#
             ],
-            "the record ends with the store generation and the install's own options, none here"
+            "the record ends with the store generation and automatic install's deny script policy"
         );
         if cfg!(any(unix, windows)) {
             assert!(
