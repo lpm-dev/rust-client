@@ -1201,6 +1201,7 @@ pub(super) fn record_locked_runtimes(
             found
         };
 
+        let preserved_prior_version = prior.is_some_and(|r| r.version == version);
         let mut checksums = prior
             .filter(|r| r.version == version)
             .map(|r| r.checksums.clone())
@@ -1224,8 +1225,8 @@ pub(super) fn record_locked_runtimes(
                         .eq_ignore_ascii_case(normalize_sha256_hex(&sha))
                     {
                         return Err(LpmError::Runtime(format!(
-                            "installed {}@{version} checksum for {filename} ({sha}) conflicts with lpm.lock ({existing}); reinstall with `lpm use --remove {}@{version}` then `lpm use {}@{version}`",
-                            entry.runtime, entry.runtime, entry.runtime
+                            "installed {}@{version} checksum for {filename} ({sha}) conflicts with lpm.lock ({existing}); remove it with `lpm use --remove {}@{version}` and rerun to reinstall against the locked checksum",
+                            entry.runtime, entry.runtime
                         )));
                     }
                 } else {
@@ -1236,10 +1237,10 @@ pub(super) fn record_locked_runtimes(
             for (filename, sha) in meta.platform_checksums {
                 merge_checksum(filename, sha)?;
             }
-            let own_sha = format!("sha256-{}", meta.sha256);
+            let own_sha = format!("sha256-{}", normalize_sha256_hex(&meta.sha256));
             merge_checksum(meta.filename, own_sha)?;
         }
-        if !checksums.is_empty() {
+        if !checksums.is_empty() || preserved_prior_version {
             out.insert(
                 runtime_key.to_string(),
                 lpm_lockfile::LockfileRuntime { version, checksums },

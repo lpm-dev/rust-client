@@ -487,27 +487,30 @@ async fn prepare_runner_runtime(
         if selected.is_empty() {
             root_hint.clone()
         } else {
-            let runtimes = selected
-                .iter()
-                .map(|entry| entry.runtime)
-                .collect::<Vec<_>>();
-            let locked_runtimes = match cached_locked_runtimes.as_ref() {
-                Some(cached) => cached,
-                None => {
-                    let loaded = super::run::load_locked_runtimes_for_project(boundary)?;
-                    cached_locked_runtimes.insert(loaded)
+            let member_owned_locked;
+            let locked_runtimes = if project_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file() {
+                member_owned_locked = super::run::load_locked_runtimes_for_project(project_dir)?;
+                &member_owned_locked
+            } else {
+                match cached_locked_runtimes.as_ref() {
+                    Some(cached) => cached,
+                    None => {
+                        let loaded = super::run::load_locked_runtimes_for_project(boundary)?;
+                        cached_locked_runtimes.insert(loaded)
+                    }
                 }
             };
-            super::run::ensure_detected_runtimes_with_locked(
+            super::run::ensure_member_runtimes_with_root(
                 project_dir,
                 selected,
+                root_hint,
                 locked_runtimes,
-                None,
-                Some(node_versions),
-                Some(bun_versions),
+                Some(root_dev_engine_constraints),
+                Some(boundary),
+                node_versions,
+                bun_versions,
             )
             .await?
-            .inherit_unselected_from(root_hint, &runtimes)
         }
     };
     let requirements =
@@ -523,16 +526,12 @@ async fn prepare_runner_runtime(
     } else {
         &own_constraints
     };
-    let active_constraints: &[lpm_runtime::detect::DetectedRuntimeVersion] = if !constraints
-        .is_empty()
-        && !constraints
-            .last()
-            .is_some_and(|e| e.on_fail == Some(lpm_runtime::detect::RuntimeOnFail::Ignore))
-    {
-        constraints
-    } else {
-        &[]
-    };
+    let active_constraints: &[lpm_runtime::detect::DetectedRuntimeVersion] =
+        if super::run::dev_engine_constraints_require_probe(constraints) {
+            constraints
+        } else {
+            &[]
+        };
     if requirements.is_empty() && active_constraints.is_empty() {
         return Ok(hint);
     }

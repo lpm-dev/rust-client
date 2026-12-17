@@ -487,9 +487,43 @@ fn dev_engines_runtime_array_honors_ignore_and_last_on_fail_and_skips_download_w
         String::from_utf8_lossy(&ignore_first_out.stdout),
         String::from_utf8_lossy(&ignore_first_out.stderr)
     );
+    let ignore_first_stderr = String::from_utf8_lossy(&ignore_first_out.stderr);
+    assert!(
+        ignore_first_stderr.contains("devEngines.runtime") && ignore_first_stderr.contains("Bun"),
+        "expected Bun devEngines.runtime error, got: {ignore_first_stderr}"
+    );
     assert!(
         !String::from_utf8_lossy(&ignore_first_out.stdout).contains("should-not-run-ignore-first")
     );
+
+    // Array ending in `onFail: "warn"` after an unsatisfied `download` entry
+    // must warn and continue rather than aborting when auto-download is disabled.
+    dir.write_file(
+        "package.json",
+        r#"{
+            "name": "dev-engines-npm-array-semantics",
+            "version": "1.0.0",
+            "scripts": { "check": "echo ok-download-then-warn" },
+            "devEngines": {
+                "runtime": [
+                    { "name": "node", "version": ">=99.0.0", "onFail": "ignore" },
+                    { "name": "bun", "version": "99.0.0", "onFail": "download" },
+                    { "name": "node", "version": ">=99.0.0", "onFail": "warn" }
+                ]
+            }
+        }"#,
+    );
+    let download_then_warn = lpm(&dir)
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .args(["run", "check"])
+        .output()
+        .expect("spawn lpm run check download-then-warn");
+    assert!(
+        download_then_warn.status.success(),
+        "unsatisfied [ignore, download, warn] array must warn and proceed under LPM_NO_AUTO_INSTALL=1: {}",
+        String::from_utf8_lossy(&download_then_warn.stderr)
+    );
+    assert!(String::from_utf8_lossy(&download_then_warn.stdout).contains("ok-download-then-warn"));
 }
 
 #[test]
@@ -594,21 +628,32 @@ fn dev_engines_runtime_locked_checksum_conflict_refuses_overwrite_and_missing_si
         "diagnostic must not suggest nonexistent `--force` flag: {missing_stderr}"
     );
 
-    // 1b. Mixed TOML header styles (`[runtimes.node]` + `["runtimes".node.checksums]`)
-    // must still enforce the locked checksums rather than silently skipping them.
-    let mixed_lock_text = format!(
-        "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n\n[runtimes.node]\nversion = \"{version}\"\n\n[\"runtimes\".node.checksums]\n\"node-v{version}-darwin-arm64.tar.gz\" = \"{locked_sha}\"\n"
-    );
-    project.write_file("lpm.lock", &mixed_lock_text);
-    let mixed_missing = lpm(&project)
-        .env("LPM_HOME", lpm_home.path())
-        .args(["run", "check"])
-        .output()
-        .expect("spawn lpm run mixed toml headers");
-    assert!(
-        !mixed_missing.status.success(),
-        "mixed TOML header styles in lpm.lock must still enforce runtime checksums"
-    );
+    // 1b. Mixed and escaped TOML header styles (`["runtimes".node.checksums]`
+    // and `["runt\u0069mes".node.checksums]`) must still enforce the locked
+    // checksums rather than silently skipping them.
+    for header in [
+        "[\"runtimes\".node.checksums]",
+        "[\"runt\\u0069mes\".node.checksums]",
+    ] {
+        let mixed_lock_text = format!(
+            "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n\n[runtimes.node]\nversion = \"{version}\"\n\n{header}\n\"node-v{version}-darwin-arm64.tar.gz\" = \"{locked_sha}\"\n"
+        );
+        project.write_file("lpm.lock", &mixed_lock_text);
+        let mixed_missing = lpm(&project)
+            .env("LPM_HOME", lpm_home.path())
+            .args(["run", "check"])
+            .output()
+            .expect("spawn lpm run mixed toml headers");
+        assert!(
+            !mixed_missing.status.success(),
+            "non-canonical TOML header `{header}` in lpm.lock must still enforce runtime checksums"
+        );
+        assert!(
+            String::from_utf8_lossy(&mixed_missing.stderr).contains(".lpm-archive.json"),
+            "expected missing sidecar diagnostic for header `{header}`, got: {}",
+            String::from_utf8_lossy(&mixed_missing.stderr)
+        );
+    }
     project.write_file("lpm.lock", &lock_text);
 
     // 2. Conflicting sidecar must NOT be silently overwritten by `lpm install`.
@@ -716,7 +761,7 @@ fn dev_engines_runtime_empty_workspace_lockfile_does_not_override_member_local_r
     let version = "22.14.0";
     let version_dir = lpm_home.path().join("runtimes/node").join(version);
     let bin_dir = if cfg!(windows) {
-        version_dir.clone()
+        version_dir
     } else {
         version_dir.join("bin")
     };
@@ -740,10 +785,11 @@ fn dev_engines_runtime_empty_workspace_lockfile_does_not_override_member_local_r
             "workspaces": ["packages/*"]
         }"#,
     );
-    // Workspace root lockfile has no matching importer for packages/a.
+    // Workspace root lockfile has no matching importer for packages/a (only a
+    // commented header, which must never count as a declared importer).
     ws.write_file(
         "lpm.lock",
-        "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n",
+        "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n# [importers.\"packages/a\"]\n",
     );
     ws.write_file(
         "packages/a/package.json",
@@ -770,11 +816,135 @@ fn dev_engines_runtime_empty_workspace_lockfile_does_not_override_member_local_r
         .expect("spawn lpm run in workspace member");
     assert!(
         !out.status.success(),
-        "empty workspace lockfile without member importer must not shadow member local lpm.lock runtime checksums"
+        "empty workspace lockfile with commented importer header must not shadow member local lpm.lock runtime checksums"
     );
     assert!(
         String::from_utf8_lossy(&out.stderr).contains(".lpm-archive.json"),
         "expected missing sidecar failure from member local lockfile, got: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+
+    let ws_all = lpm(&ws)
+        .env("LPM_HOME", lpm_home.path())
+        .args(["run", "check", "--all"])
+        .output()
+        .expect("spawn lpm run --all");
+    assert!(
+        !ws_all.status.success(),
+        "workspace `lpm run --all` must also enforce member-local lpm.lock runtime checksums"
+    );
+    assert!(
+        String::from_utf8_lossy(&ws_all.stderr).contains(".lpm-archive.json"),
+        "expected missing sidecar failure from member local lockfile under --all, got: {}",
+        String::from_utf8_lossy(&ws_all.stderr)
+    );
+
+    // Conversely, a newly added member WITHOUT its own local lpm.lock must
+    // still inherit root `[runtimes]` pins from the workspace lockfile.
+    ws.write_file(
+        "lpm.lock",
+        &format!(
+            "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n\n[runtimes.node]\nversion = \"{version}\"\n\n[runtimes.node.checksums]\n\"node-v{version}-darwin-arm64.tar.gz\" = \"{locked_sha}\"\n"
+        ),
+    );
+    ws.write_file(
+        "packages/c/package.json",
+        r#"{
+            "name": "pkg-c",
+            "version": "1.0.0",
+            "scripts": { "check": "echo should-not-run-c" }
+        }"#,
+    );
+    ws.write_file("packages/c/.nvmrc", "22\n");
+    let member_c = lpm(&ws)
+        .current_dir(ws.path().join("packages/c"))
+        .env("LPM_HOME", lpm_home.path())
+        .args(["run", "check"])
+        .output()
+        .expect("spawn lpm run in unlisted member without local lockfile");
+    assert!(
+        !member_c.status.success(),
+        "workspace member without local lpm.lock must inherit workspace root [runtimes] checksums"
+    );
+    assert!(
+        String::from_utf8_lossy(&member_c.stderr).contains(".lpm-archive.json"),
+        "expected missing sidecar failure from workspace root lockfile, got: {}",
+        String::from_utf8_lossy(&member_c.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dev_engines_runtime_workspace_root_pin_preserved_when_member_download_selector_filtered() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let lpm_home = tempfile::tempdir().unwrap();
+    let version = "22.14.0";
+    let bin_dir = lpm_home
+        .path()
+        .join("runtimes/node")
+        .join(version)
+        .join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let node_bin = bin_dir.join("node");
+    std::fs::write(&node_bin, "#!/bin/sh\necho v22.14.0\n").unwrap();
+    std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ws = TempProject::empty(
+        r#"{
+            "name": "ws-root-pin-preserve",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    ws.write_file(".nvmrc", "22\n");
+    ws.write_file(
+        "packages/a/package.json",
+        r#"{
+            "name": "pkg-a",
+            "version": "1.0.0",
+            "scripts": { "check": "node -v" },
+            "devEngines": {
+                "runtime": [
+                    { "name": "node", "version": "^22.0.0", "onFail": "download" },
+                    { "name": "bun", "version": ">=99.0.0", "onFail": "error" }
+                ]
+            }
+        }"#,
+    );
+
+    let direct = lpm(&ws)
+        .current_dir(ws.path().join("packages/a"))
+        .env("LPM_HOME", lpm_home.path())
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .args(["run", "check"])
+        .output()
+        .expect("spawn direct member lpm run");
+    assert!(
+        direct.status.success(),
+        "direct member run must keep inherited root Node 22.14.0 on PATH when download alternative is satisfied: {}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&direct.stdout).contains("v22.14.0"),
+        "expected managed v22.14.0 output, got: {}",
+        String::from_utf8_lossy(&direct.stdout)
+    );
+
+    let ws_all = lpm(&ws)
+        .env("LPM_HOME", lpm_home.path())
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .args(["run", "check", "--all"])
+        .output()
+        .expect("spawn workspace lpm run --all");
+    assert!(
+        ws_all.status.success(),
+        "workspace `lpm run --all` must keep inherited root Node 22.14.0 on PATH: {}",
+        String::from_utf8_lossy(&ws_all.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ws_all.stdout).contains("v22.14.0"),
+        "expected managed v22.14.0 output under --all, got: {}",
+        String::from_utf8_lossy(&ws_all.stdout)
     );
 }

@@ -190,14 +190,18 @@ pub(crate) fn verify_locked_expected_sha256(
     let Some(expected_raw) = expected_sha256 else {
         return Ok(());
     };
-    let expected = expected_raw
-        .trim()
-        .strip_prefix("sha256-")
-        .or_else(|| expected_raw.trim().strip_prefix("sha256:"))
-        .unwrap_or(expected_raw.trim());
-    if !expected.eq_ignore_ascii_case(actual_sha256) {
+    fn normalize_sha256_hex(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        trimmed
+            .strip_prefix("sha256-")
+            .or_else(|| trimmed.strip_prefix("sha256:"))
+            .unwrap_or(trimmed)
+    }
+    let expected = normalize_sha256_hex(expected_raw);
+    let actual = normalize_sha256_hex(actual_sha256);
+    if !expected.eq_ignore_ascii_case(actual) {
         return Err(LpmError::Runtime(format!(
-            "checksum mismatch for runtime archive {filename}: lpm.lock expects sha256-{expected}, got sha256-{actual_sha256}"
+            "checksum mismatch for runtime archive {filename}: lpm.lock expects sha256-{expected}, got sha256-{actual}"
         )));
     }
     Ok(())
@@ -213,7 +217,7 @@ pub(crate) fn verify_installed_sidecar_against_expected_sha256(
     };
     let sidecar = read_installed_runtime_checksums(runtime, version).ok_or_else(|| {
         LpmError::Runtime(format!(
-            "lpm.lock pins {runtime}@{version} with checksums, but the installed runtime is missing a valid .lpm-archive.json checksum record — reinstall with `lpm use --remove {runtime}@{version}` then `lpm use {runtime}@{version}`"
+            "lpm.lock pins {runtime}@{version} with checksums, but the installed runtime is missing a valid .lpm-archive.json checksum record — remove it with `lpm use --remove {runtime}@{version}` and rerun to reinstall against the locked checksum"
         ))
     })?;
     verify_locked_expected_sha256(Some(expected), &sidecar.sha256, &sidecar.filename)
@@ -2371,6 +2375,18 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  *bun-linux-x64
             "node-v22.14.0-darwin-arm64.tar.gz",
         )
         .unwrap();
+        verify_locked_expected_sha256(
+            Some(&format!("sha256-{actual}")),
+            &format!("sha256-{actual}"),
+            "node-v22.14.0-darwin-arm64.tar.gz",
+        )
+        .unwrap();
+        verify_locked_expected_sha256(
+            Some(actual),
+            &format!("sha256:{}", actual.to_uppercase()),
+            "node-v22.14.0-darwin-arm64.tar.gz",
+        )
+        .unwrap();
 
         let mismatched = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
         let err = verify_locked_expected_sha256(
@@ -2383,5 +2399,12 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  *bun-linux-x64
             err.to_string().contains("checksum mismatch"),
             "expected checksum mismatch error, got: {err}"
         );
+        assert!(is_locked_checksum_or_sidecar_error(&err));
+        assert!(is_locked_checksum_or_sidecar_error(&LpmError::Runtime(
+            "missing a valid .lpm-archive.json checksum record".into()
+        )));
+        assert!(!is_locked_checksum_or_sidecar_error(&LpmError::Runtime(
+            "network timeout".into()
+        )));
     }
 }

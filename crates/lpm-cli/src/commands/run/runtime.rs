@@ -82,7 +82,7 @@ fn find_parent_workspace_root(project_dir: &Path) -> Option<std::path::PathBuf> 
         .filter(|root| !lpm_workspace::is_same_directory(root, project_dir))
 }
 
-fn dev_engine_constraints_require_probe(
+pub(crate) fn dev_engine_constraints_require_probe(
     constraints: &[lpm_runtime::detect::DetectedRuntimeVersion],
 ) -> bool {
     !constraints.is_empty()
@@ -91,6 +91,15 @@ fn dev_engine_constraints_require_probe(
             .is_some_and(|entry| entry.on_fail == Some(lpm_runtime::detect::RuntimeOnFail::Ignore))
 }
 
+fn dev_engine_constraints_warn_only(
+    constraints: &[lpm_runtime::detect::DetectedRuntimeVersion],
+) -> bool {
+    constraints
+        .last()
+        .is_some_and(|entry| entry.on_fail == Some(lpm_runtime::detect::RuntimeOnFail::Warn))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn filter_redundant_dev_engine_download_selectors(
     project_dir: &Path,
     mut selectors: Vec<lpm_runtime::detect::DetectedRuntimeVersion>,
@@ -101,6 +110,8 @@ fn filter_redundant_dev_engine_download_selectors(
             lpm_runtime::LockedRuntimePin,
         >,
     >,
+    preloaded_root_hint: Option<&ManagedRuntimeHint>,
+    path_boundary: Option<&Path>,
     node_versions: &mut PathNodeVersionCache,
     bun_versions: &mut PathBunVersionCache,
 ) -> Vec<lpm_runtime::detect::DetectedRuntimeVersion> {
@@ -114,22 +125,12 @@ fn filter_redundant_dev_engine_download_selectors(
     {
         return selectors;
     }
-    if !dev_engine_constraints_require_probe(constraints) {
-        selectors.retain(|s| {
-            !matches!(
-                s.source,
-                lpm_runtime::detect::VersionSource::DevEnginesRuntime
-            )
-        });
-        return selectors;
-    }
-    if constraints.len() <= 1 {
-        return selectors;
-    }
-    // Include any already-installed non-devEngines managed runtimes (e.g.
-    // `.nvmrc`, `lpm.json`, or inherited workspace root pins) so an installed
-    // managed alternative prevents downloading a fallback `devEngines` runtime.
-    let mut non_dev_selectors: Vec<_> = selectors
+
+    // Collect any inherited workspace-root non-devEngines selectors when a
+    // pre-resolved `root_hint` was not supplied, so if we drop a member's
+    // `devEngines` download selector we restore the inherited root pin onto
+    // the member's effective PATH instead of falling back to system runtimes.
+    let mut own_non_dev_selectors: Vec<_> = selectors
         .iter()
         .filter(|s| {
             !matches!(
@@ -139,7 +140,9 @@ fn filter_redundant_dev_engine_download_selectors(
         })
         .cloned()
         .collect();
-    if let Some(ws_root) = find_parent_workspace_root(project_dir)
+    let mut inherited_root_non_dev = Vec::new();
+    if preloaded_root_hint.is_none()
+        && let Some(ws_root) = find_parent_workspace_root(project_dir)
         && let Ok(root_selectors) = lpm_runtime::detect::detect_runtime_versions(&ws_root)
     {
         for inherited in root_selectors {
@@ -147,24 +150,56 @@ fn filter_redundant_dev_engine_download_selectors(
                 inherited.source,
                 lpm_runtime::detect::VersionSource::DevEnginesRuntime
             ) && inherited.is_runtime_selector()
-                && !non_dev_selectors
+                && !own_non_dev_selectors
                     .iter()
                     .any(|own| own.runtime == inherited.runtime)
             {
-                non_dev_selectors.push(inherited);
+                inherited_root_non_dev.push(inherited);
             }
         }
     }
-    let non_dev_hint = if non_dev_selectors.is_empty() {
+
+    let drop_dev_engines_and_restore_inherited =
+        |selectors: &mut Vec<lpm_runtime::detect::DetectedRuntimeVersion>,
+         inherited_root_non_dev: Vec<lpm_runtime::detect::DetectedRuntimeVersion>| {
+            selectors.retain(|s| {
+                !matches!(
+                    s.source,
+                    lpm_runtime::detect::VersionSource::DevEnginesRuntime
+                )
+            });
+            for inherited in inherited_root_non_dev {
+                if !selectors.iter().any(|own| own.runtime == inherited.runtime) {
+                    selectors.push(inherited);
+                }
+            }
+        };
+
+    if !dev_engine_constraints_require_probe(constraints) {
+        drop_dev_engines_and_restore_inherited(&mut selectors, inherited_root_non_dev);
+        return selectors;
+    }
+    if constraints.len() <= 1 {
+        return selectors;
+    }
+
+    // Resolve already-installed non-devEngines runtimes without triggering any
+    // downloads (`allow_auto_download: false` ensures one uninstalled sibling
+    // never hides another already-installed managed runtime).
+    let own_non_dev_runtimes: Vec<_> = own_non_dev_selectors.iter().map(|s| s.runtime).collect();
+    if preloaded_root_hint.is_none() {
+        own_non_dev_selectors.extend(inherited_root_non_dev.iter().cloned());
+    }
+    let own_non_dev_hint = if own_non_dev_selectors.is_empty() {
         ManagedRuntimeHint::Absent
     } else {
         let warm_options = lpm_runtime::RuntimeEnsureOptions {
-            allow_auto_download: true,
+            allow_auto_download: false,
             locked_runtimes: locked_runtimes.cloned().unwrap_or_default(),
         };
         let mut bin_dirs = Vec::new();
         if let Some(statuses) = lpm_runtime::try_ensure_detected_runtimes_sync_with_options(
-            &non_dev_selectors,
+            &own_non_dev_selectors,
             &warm_options,
         ) {
             for status in statuses {
@@ -189,9 +224,22 @@ fn filter_redundant_dev_engine_download_selectors(
             ManagedRuntimeHint::Resolved(bin_dirs)
         }
     };
-    let Ok(script_path) =
-        lpm_runner::bin_path::build_path_with_bins_pre_resolved(project_dir, &non_dev_hint)
-    else {
+    let probe_hint = match preloaded_root_hint {
+        Some(root_hint) => {
+            own_non_dev_hint.inherit_unselected_from(root_hint, &own_non_dev_runtimes)
+        }
+        None => own_non_dev_hint,
+    };
+    let script_path = match path_boundary {
+        Some(boundary) => {
+            lpm_runner::bin_path::build_path_with_bins_bounded(project_dir, boundary, &probe_hint)
+                .ok()
+        }
+        None => {
+            lpm_runner::bin_path::build_path_with_bins_pre_resolved(project_dir, &probe_hint).ok()
+        }
+    };
+    let Some(script_path) = script_path else {
         return selectors;
     };
     let mut cached_node: Option<Option<String>> = None;
@@ -221,12 +269,7 @@ fn filter_redundant_dev_engine_download_selectors(
         )
     });
     if already_satisfied {
-        selectors.retain(|s| {
-            !matches!(
-                s.source,
-                lpm_runtime::detect::VersionSource::DevEnginesRuntime
-            )
-        });
+        drop_dev_engines_and_restore_inherited(&mut selectors, inherited_root_non_dev);
     }
     selectors
 }
@@ -300,6 +343,8 @@ pub fn try_prepare_runtime_sync(
             raw_detected,
             &constraints,
             Some(&locked_runtimes),
+            None,
+            None,
             &mut node_versions,
             &mut bun_versions,
         );
@@ -321,7 +366,10 @@ pub fn try_prepare_runtime_sync(
     } else {
         Vec::new()
     };
-    let hint = finalize_runtime_statuses(statuses)?;
+    let hint = finalize_runtime_statuses_with_warn_fallback(
+        statuses,
+        dev_engine_constraints_warn_only(&constraints),
+    )?;
     validate_runtime_with_constraints_and_caches(
         project_dir,
         &hint,
@@ -359,6 +407,8 @@ pub(crate) fn try_prepare_root_lifecycle_runtime_sync(
             raw_selectors,
             &constraints,
             Some(&locked_runtimes),
+            None,
+            None,
             &mut node_versions,
             &mut bun_versions,
         );
@@ -380,7 +430,10 @@ pub(crate) fn try_prepare_root_lifecycle_runtime_sync(
     } else {
         Vec::new()
     };
-    let hint = finalize_runtime_statuses(statuses)?;
+    let hint = finalize_runtime_statuses_with_warn_fallback(
+        statuses,
+        dev_engine_constraints_warn_only(&constraints),
+    )?;
     if dev_engine_constraints_require_probe(&constraints) {
         validate_runtime_with_constraints_and_caches(
             project_dir,
@@ -422,6 +475,8 @@ pub(crate) fn prepare_root_lifecycle_runtime_sync(
             raw_detected,
             &constraints,
             Some(&options.locked_runtimes),
+            None,
+            None,
             &mut node_versions,
             &mut bun_versions,
         );
@@ -436,7 +491,10 @@ pub(crate) fn prepare_root_lifecycle_runtime_sync(
         } else {
             Vec::new()
         };
-        let hint = finalize_runtime_statuses(statuses)?;
+        let hint = finalize_runtime_statuses_with_warn_fallback(
+            statuses,
+            dev_engine_constraints_warn_only(&constraints),
+        )?;
         if dev_engine_constraints_require_probe(&constraints) {
             validate_runtime_with_constraints_and_caches(
                 project_dir,
@@ -803,6 +861,84 @@ pub(crate) async fn ensure_detected_runtimes_with_locked(
     node_versions: Option<&mut PathNodeVersionCache>,
     bun_versions: Option<&mut PathBunVersionCache>,
 ) -> Result<ManagedRuntimeHint, LpmError> {
+    let (hint, _) = ensure_detected_runtimes_inner(
+        project_dir,
+        detected,
+        locked_runtimes,
+        preloaded_constraints,
+        None,
+        None,
+        node_versions,
+        bun_versions,
+    )
+    .await?;
+    Ok(hint)
+}
+
+/// Ensure a workspace member's (or `lpm dev` service's) managed runtimes while
+/// reusing the workspace root's already-resolved [`ManagedRuntimeHint`] and
+/// inheriting root runtimes for any runtime whose selector was filtered out.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ensure_member_runtimes_with_root(
+    member_dir: &Path,
+    detected: Vec<lpm_runtime::detect::DetectedRuntimeVersion>,
+    root_hint: &ManagedRuntimeHint,
+    locked_runtimes: &std::collections::BTreeMap<
+        lpm_runtime::detect::RuntimeKind,
+        lpm_runtime::LockedRuntimePin,
+    >,
+    root_constraints: Option<&[lpm_runtime::detect::DetectedRuntimeVersion]>,
+    path_boundary: Option<&Path>,
+    node_versions: &mut PathNodeVersionCache,
+    bun_versions: &mut PathBunVersionCache,
+) -> Result<ManagedRuntimeHint, LpmError> {
+    let owned_constraints;
+    let effective_constraints: Option<&[lpm_runtime::detect::DetectedRuntimeVersion]> =
+        if detected.iter().any(|entry| {
+            matches!(
+                entry.source,
+                lpm_runtime::detect::VersionSource::DevEnginesRuntime
+            )
+        }) {
+            let own = lpm_runtime::detect::detect_dev_engine_runtime_constraints(member_dir, None)?;
+            if !own.is_empty() {
+                owned_constraints = own;
+                Some(&owned_constraints)
+            } else {
+                root_constraints
+            }
+        } else {
+            None
+        };
+    let (member_hint, surviving_runtimes) = ensure_detected_runtimes_inner(
+        member_dir,
+        detected,
+        locked_runtimes,
+        effective_constraints,
+        Some(root_hint),
+        path_boundary,
+        Some(node_versions),
+        Some(bun_versions),
+    )
+    .await?;
+    Ok(member_hint.inherit_unselected_from(root_hint, &surviving_runtimes))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_detected_runtimes_inner(
+    project_dir: &Path,
+    detected: Vec<lpm_runtime::detect::DetectedRuntimeVersion>,
+    locked_runtimes: &std::collections::BTreeMap<
+        lpm_runtime::detect::RuntimeKind,
+        lpm_runtime::LockedRuntimePin,
+    >,
+    preloaded_constraints: Option<&[lpm_runtime::detect::DetectedRuntimeVersion]>,
+    preloaded_root_hint: Option<&ManagedRuntimeHint>,
+    path_boundary: Option<&Path>,
+    node_versions: Option<&mut PathNodeVersionCache>,
+    bun_versions: Option<&mut PathBunVersionCache>,
+) -> Result<(ManagedRuntimeHint, Vec<lpm_runtime::detect::RuntimeKind>), LpmError> {
+    let mut warn_only = false;
     let detected = if detected.iter().any(|entry| {
         matches!(
             entry.source,
@@ -818,6 +954,7 @@ pub(crate) async fn ensure_detected_runtimes_with_locked(
                 &owned_constraints
             }
         };
+        warn_only = dev_engine_constraints_warn_only(constraints);
         let mut local_node;
         let node_cache = match node_versions {
             Some(cache) => cache,
@@ -839,14 +976,21 @@ pub(crate) async fn ensure_detected_runtimes_with_locked(
             detected,
             constraints,
             Some(locked_runtimes),
+            preloaded_root_hint,
+            path_boundary,
             node_cache,
             bun_cache,
         )
     } else {
         detected
     };
-    if !detected.iter().any(|entry| entry.is_runtime_selector()) {
-        return Ok(ManagedRuntimeHint::Absent);
+    let surviving_runtimes: Vec<_> = detected
+        .iter()
+        .filter(|entry| entry.is_runtime_selector())
+        .map(|entry| entry.runtime)
+        .collect();
+    if surviving_runtimes.is_empty() {
+        return Ok((ManagedRuntimeHint::Absent, surviving_runtimes));
     }
     let warm_options = lpm_runtime::RuntimeEnsureOptions {
         allow_auto_download: true,
@@ -855,18 +999,21 @@ pub(crate) async fn ensure_detected_runtimes_with_locked(
     if let Some(statuses) =
         lpm_runtime::try_ensure_detected_runtimes_sync_with_options(&detected, &warm_options)
     {
-        return finalize_runtime_statuses(statuses);
+        let hint = finalize_runtime_statuses_with_warn_fallback(statuses, warn_only)?;
+        return Ok((hint, surviving_runtimes));
     }
     let options = lpm_runtime::RuntimeEnsureOptions {
         allow_auto_download: load_allow_auto_download()?,
         locked_runtimes: warm_options.locked_runtimes,
     };
     let statuses = lpm_runtime::ensure_detected_runtimes_with_options(detected, &options).await;
-    finalize_runtime_statuses(statuses)
+    let hint = finalize_runtime_statuses_with_warn_fallback(statuses, warn_only)?;
+    Ok((hint, surviving_runtimes))
 }
 
-fn finalize_runtime_statuses(
+fn finalize_runtime_statuses_with_warn_fallback(
     statuses: Vec<lpm_runtime::RuntimeStatus>,
+    dev_engines_warn_only: bool,
 ) -> Result<ManagedRuntimeHint, LpmError> {
     if statuses.is_empty() {
         return Ok(ManagedRuntimeHint::Absent);
@@ -935,6 +1082,17 @@ fn finalize_runtime_statuses(
                 source,
                 reason,
             } => {
+                let is_security_error = reason.contains("checksum mismatch")
+                    || reason.contains(".lpm-archive.json")
+                    || reason.contains("lpm.lock pins");
+                if dev_engines_warn_only
+                    && source.starts_with("package.json > devEngines.runtime")
+                    && !is_security_error
+                {
+                    // Final `devEngines.runtime` policy is `warn`, so let
+                    // downstream validation emit the warning without aborting.
+                    continue;
+                }
                 return Err(LpmError::Runtime(format!(
                     "{source} requires {} {spec}: {reason}",
                     runtime_display_name(runtime.as_str()),

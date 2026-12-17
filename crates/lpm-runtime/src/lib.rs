@@ -127,7 +127,7 @@ fn verify_installed_runtime_against_lock(
     }
     let sidecar = download::read_installed_runtime_checksums(runtime, version).ok_or_else(|| {
         format!(
-            "lpm.lock pins {runtime}@{version} with checksums, but the installed runtime is missing a valid .lpm-archive.json checksum record — reinstall with `lpm use --remove {runtime}@{version}` then `lpm use {runtime}@{version}`"
+            "lpm.lock pins {runtime}@{version} with checksums, but the installed runtime is missing a valid .lpm-archive.json checksum record — remove it with `lpm use --remove {runtime}@{version}` and rerun to reinstall against the locked checksum"
         )
     })?;
     let expected = download::expected_locked_sha256_for_archive(

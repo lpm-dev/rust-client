@@ -1088,11 +1088,18 @@ async fn prepare_service_runtime_hints(
             let hint = if selectors.is_empty() {
                 root_hint.clone()
             } else {
-                let selected_runtimes: Vec<_> =
-                    selectors.iter().map(|selector| selector.runtime).collect();
-                super::run::ensure_detected_runtimes_for_project(&service_dir, selectors)
-                    .await?
-                    .inherit_unselected_from(root_hint, &selected_runtimes)
+                let locked_runtimes = super::run::load_locked_runtimes_for_project(&service_dir)?;
+                super::run::ensure_member_runtimes_with_root(
+                    &service_dir,
+                    selectors,
+                    root_hint,
+                    &locked_runtimes,
+                    None,
+                    None,
+                    &mut node_versions,
+                    &mut bun_versions,
+                )
+                .await?
             };
             super::run::validate_runtime_with_cache_and_bun(
                 &service_dir,

@@ -103,24 +103,79 @@ impl Lockfile {
                 let ws_content = read_authoritative_toml(&ws_path)?;
                 let relative = project_root.strip_prefix(&ws_root).ok();
                 let importer = relative.and_then(importer_path);
-                let ws_declares_importer = importer.as_deref().is_some_and(|imp| {
-                    let exact_header = format!("[importers.\"{imp}\"]");
-                    let bare_header = format!("[importers.{imp}]");
-                    ws_content.contains(&exact_header)
-                        || ws_content.contains(&bare_header)
-                        || (ws_content.contains("importers")
-                            && Self::from_toml_shared(&ws_content)
-                                .is_ok_and(|lf| lf.importers.contains_key(imp)))
-                });
+                let ws_declares_importer = if let Some(imp) = importer.as_deref() {
+                    let quoted_table = format!("[importers.\"{imp}\"]");
+                    let quoted_subtable = format!("[importers.\"{imp}\".");
+                    let bare_table = format!("[importers.{imp}]");
+                    let bare_subtable = format!("[importers.{imp}.");
+                    let mut matched = false;
+                    let mut saw_non_canonical_importers = false;
+                    let mut seen_any_table = false;
+                    for line in ws_content.lines() {
+                        let trimmed = line.trim_start();
+                        if trimmed.is_empty() || trimmed.starts_with('#') {
+                            continue;
+                        }
+                        if trimmed.starts_with('[') {
+                            seen_any_table = true;
+                            let header = trimmed.split('#').next().unwrap_or(trimmed).trim();
+                            if header == quoted_table
+                                || header == bare_table
+                                || header.starts_with(&quoted_subtable)
+                                || header.starts_with(&bare_subtable)
+                            {
+                                matched = true;
+                                break;
+                            }
+                            let inner = header
+                                .strip_prefix('[')
+                                .and_then(|s| s.strip_suffix(']'))
+                                .map(str::trim);
+                            if let Some(inner) = inner {
+                                let first_seg = inner
+                                    .trim_start_matches('[')
+                                    .trim()
+                                    .split(['.', ' ', '\t', ']'])
+                                    .next()
+                                    .unwrap_or("");
+                                if first_seg.contains('\\')
+                                    || (first_seg != "importers"
+                                        && first_seg.trim_matches(['"', '\'']) == "importers")
+                                    || (first_seg == "importers" && inner.contains('\\'))
+                                {
+                                    saw_non_canonical_importers = true;
+                                }
+                            }
+                        } else if !seen_any_table {
+                            let first_seg =
+                                trimmed.split(['=', '.', ' ', '\t']).next().unwrap_or("");
+                            if first_seg.contains('\\')
+                                || first_seg.trim_matches(['"', '\'']) == "importers"
+                            {
+                                saw_non_canonical_importers = true;
+                            }
+                        }
+                    }
+                    if matched {
+                        true
+                    } else if saw_non_canonical_importers {
+                        Self::from_toml_shared(&ws_content)?
+                            .importers
+                            .contains_key(imp)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 if ws_declares_importer {
                     ws_content
                 } else if local_lock.is_file() {
                     read_authoritative_toml(&local_lock)?
                 } else {
-                    return Err(LockfileError::NotFound(format!(
-                        "no {LOCKFILE_NAME} found for {}",
-                        project_root.display()
-                    )));
+                    // Member is declared by the workspace root and has no local
+                    // lockfile yet — inherit workspace-level `[runtimes]` pins.
+                    ws_content
                 }
             }
         } else if local_lock.is_file() {
@@ -131,9 +186,6 @@ impl Lockfile {
                 project_root.display()
             )));
         };
-        if !content.contains("runtimes") {
-            return Ok(crate::LockfileRuntimes::new());
-        }
         let mut section = String::new();
         let mut in_runtimes = false;
         let mut seen_any_table = false;
@@ -150,20 +202,21 @@ impl Lockfile {
                 in_runtimes =
                     inner.is_some_and(|key| key == "runtimes" || key.starts_with("runtimes."));
                 if !in_runtimes {
-                    let first_seg = inner
+                    let raw_first_seg = inner
                         .map(|key| key.trim_start_matches('[').trim())
                         .and_then(|key| key.split(['.', ' ', '\t', ']']).next())
-                        .map(|seg| seg.trim_matches(['"', '\'']));
-                    if first_seg == Some("runtimes") {
+                        .unwrap_or("");
+                    if raw_first_seg.contains('\\')
+                        || raw_first_seg.trim_matches(['"', '\'']) == "runtimes"
+                    {
                         saw_non_canonical = true;
                     }
                 }
             } else if !seen_any_table && !trimmed.is_empty() && !trimmed.starts_with('#') {
-                let first_seg = trimmed
-                    .split(['=', '.', ' ', '\t'])
-                    .next()
-                    .map(|seg| seg.trim_matches(['"', '\'']));
-                if first_seg == Some("runtimes") {
+                let raw_first_seg = trimmed.split(['=', '.', ' ', '\t']).next().unwrap_or("");
+                if raw_first_seg.contains('\\')
+                    || raw_first_seg.trim_matches(['"', '\'']) == "runtimes"
+                {
                     saw_non_canonical = true;
                 }
             }
@@ -187,8 +240,8 @@ impl Lockfile {
             return Ok(parsed.runtimes);
         }
         // Handles non-canonical or mixed valid TOML spellings such as
-        // `["runtimes".node.checksums]` or dotted `runtimes.node.version = ...`
-        // without re-reading disk.
+        // `["runtimes".node.checksums]`, `["runt\u0069mes".node.checksums]`, or
+        // dotted `runtimes.node.version = ...` without re-reading disk.
         let shared = Self::from_toml_shared(&content)?;
         Ok(shared.runtimes.clone())
     }

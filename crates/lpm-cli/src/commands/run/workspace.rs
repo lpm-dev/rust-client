@@ -535,29 +535,31 @@ pub async fn run_workspace(
         let member_dir = &ws_graph.members[idx].path;
         let member_selectors = lpm_runtime::detect::detect_runtime_versions(member_dir)?;
         if !member_selectors.is_empty() {
-            let selected_runtimes: Vec<_> = member_selectors
-                .iter()
-                .map(|selector| selector.runtime)
-                .collect();
-            let locked_runtimes = match cached_locked_runtimes.as_ref() {
-                Some(cached) => cached,
-                None => {
-                    let loaded = super::load_locked_runtimes_for_project(&workspace.root)?;
-                    cached_locked_runtimes.insert(loaded)
+            let member_owned_locked;
+            let locked_runtimes = if member_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file() {
+                member_owned_locked = super::load_locked_runtimes_for_project(member_dir)?;
+                &member_owned_locked
+            } else {
+                match cached_locked_runtimes.as_ref() {
+                    Some(cached) => cached,
+                    None => {
+                        let loaded = super::load_locked_runtimes_for_project(&workspace.root)?;
+                        cached_locked_runtimes.insert(loaded)
+                    }
                 }
             };
-            let member_hint = super::ensure_detected_runtimes_with_locked(
+            let member_hint = super::ensure_member_runtimes_with_root(
                 member_dir,
                 member_selectors,
+                root_hint.as_ref(),
                 locked_runtimes,
+                Some(&root_dev_engine_constraints),
                 None,
-                Some(&mut node_versions),
-                Some(&mut bun_versions),
+                &mut node_versions,
+                &mut bun_versions,
             )
             .await?;
-            member_runtime_hints[idx] = Arc::new(
-                member_hint.inherit_unselected_from(root_hint.as_ref(), &selected_runtimes),
-            );
+            member_runtime_hints[idx] = Arc::new(member_hint);
             validate_runtime_requirements_with_cache_and_root_constraints(
                 member_dir,
                 member_runtime_hints[idx].as_ref(),
