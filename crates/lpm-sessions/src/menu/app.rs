@@ -12,8 +12,12 @@ use crate::model::{
     CacheBadge, LanAccess, SessionState, SessionView, Snapshot, ago, now_ms, snapshot_and_prune,
 };
 use crate::qr::{
-    HTTPS_TRUST_DOCS_URL, HttpsTrustHint, PhoneAccess, PhonePlan, PhoneResolveError, encode_qr_bmp,
-    recommended_qr_module_px, resolve_phone_plan,
+    HTTPS_TRUST_DOCS_URL, HttpsTrustHint, PhoneAccess, PhoneDestination, PhonePlan,
+    PhoneResolveError, encode_qr_bmp, recommended_qr_module_px, resolve_phone_plan,
+};
+use crate::tunnel::{
+    ManagedTunnel, ManagedTunnelPhase, ManagedTunnelSupervisor, SessionTunnelEvent, TunnelFailure,
+    validate_loopback_inspector_url,
 };
 use lpm_common::LpmRoot;
 use lpm_runner::dev_session::{DevSessionId, ReadinessEvidence, TunnelAccess};
@@ -163,6 +167,8 @@ enum MainMessage {
     /// Verified phone-reachable destinations, tagged with its presentation
     /// request ID so stale replies after closing or switching are discarded.
     PhoneResolved(Result<PhonePlan, PhoneResolveError>, CheckedAt, u64, bool),
+    /// Status or telemetry update from a menubar-managed tunnel child.
+    TunnelEvent(DevSessionId, u64, SessionTunnelEvent),
     FolderChecked(Result<PathBuf, String>),
     /// Acknowledge through the sender, then show the popover.
     Reveal(Ticket, Option<std::time::Duration>),
@@ -187,8 +193,19 @@ enum RowAction {
     },
     ClosePhone,
     SelectPhoneDestination(usize),
+    TogglePhoneTokenQr,
     CopyDirect(String),
     OpenExternalUrl(&'static str),
+    OpenInspectorUrl(String),
+    ToggleTunnelPrompt(DevSessionId),
+    StartManagedTunnel {
+        id: DevSessionId,
+        generation: u64,
+        public: bool,
+    },
+    StopManagedTunnel(DevSessionId),
+    ToggleTunnelCard(DevSessionId),
+    DismissTunnelFailure(DevSessionId),
     RevealFolder(PathBuf),
     ToggleDetails(String),
 }
@@ -258,11 +275,20 @@ struct ViewState {
     refresh: RefreshState,
     favicons: HashMap<PathBuf, Arc<[u8]>>,
     phone: Option<PhoneViewState>,
+    /// Explicit opt-in inside the phone view to encode a menubar-owned
+    /// protected tunnel's `?auth=` access link; always reset on close/wake.
+    phone_reveal_token: bool,
     /// Incremented whenever the phone view opens, closes, or the popover
     /// hides/wakes, so late worker replies cannot resurrect a dismissed view.
     phone_request_id: u64,
     /// Scroll offset saved when entering `phone_view` so returning restores it.
     saved_scroll_origin: Option<NSPoint>,
+    /// Menubar-managed tunnels keyed by `DevSessionId` with their `run_id`.
+    managed_tunnels: HashMap<DevSessionId, (u64, ManagedTunnel)>,
+    /// Session currently showing the inline Start Protected / Public chooser.
+    tunnel_prompt_for: Option<DevSessionId>,
+    /// Sessions whose live tunnel card (or upgrade/failure card) is expanded.
+    expanded_tunnel_cards: HashSet<DevSessionId>,
     notice: Option<String>,
     expanded: HashSet<String>,
     actions: Vec<RowAction>,
@@ -342,6 +368,7 @@ fn split_action_tag(tag: isize) -> (u32, usize) {
 
 pub(super) struct Ivars {
     worker: mpsc::Sender<WorkerRequest>,
+    tunnels: RefCell<ManagedTunnelSupervisor>,
     control: RefCell<Option<std::sync::Arc<crate::control::ServedControl>>>,
     ready: RefCell<ReadySignal>,
     ui: RefCell<Option<Ui>>,
@@ -367,6 +394,7 @@ define_class!(
 
         #[unsafe(method(applicationWillTerminate:))]
         fn application_will_terminate(&self, _notification: &NSNotification) {
+            self.ivars().tunnels.borrow_mut().stop_all();
             drop(self.ivars().control.borrow_mut().take());
         }
     }
@@ -385,8 +413,11 @@ define_class!(
             state.phase = PopoverPhase::Closing;
             state.closed_at = Some(std::time::Instant::now());
             state.phone = None;
+            state.phone_reveal_token = false;
             state.phone_request_id = state.phone_request_id.wrapping_add(1);
             state.saved_scroll_origin = None;
+            state.tunnel_prompt_for = None;
+            QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
         }
 
         #[unsafe(method(popoverDidClose:))]
@@ -448,6 +479,8 @@ define_class!(
             let had_phone = {
                 let mut state = self.ivars().state.borrow_mut();
                 state.phone_request_id = state.phone_request_id.wrapping_add(1);
+                state.phone_reveal_token = false;
+                QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
                 state.phone.take().is_some()
             };
             if had_phone && self.popover_shown() {
@@ -579,8 +612,9 @@ pub(super) fn run(
         return 1;
     }
     let sessions_dir = root.dev_sessions_dir();
+    let tunnel_root = root.clone();
     let worker = spawn_worker(root);
-    let controller = Controller::new(mtm, worker, ready);
+    let controller = Controller::new(mtm, worker, tunnel_root, ready);
     CONTROLLER.with(|slot| *slot.borrow_mut() = Some(controller.clone()));
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
 
@@ -965,10 +999,12 @@ impl Controller {
     fn new(
         mtm: MainThreadMarker,
         worker: mpsc::Sender<WorkerRequest>,
+        tunnel_root: LpmRoot,
         ready: ReadySignal,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
             worker,
+            tunnels: RefCell::new(ManagedTunnelSupervisor::new(tunnel_root)),
             control: RefCell::new(None),
             ready: RefCell::new(ready),
             ui: RefCell::new(None),
@@ -1167,6 +1203,9 @@ impl Controller {
                         phone,
                         phone_request_id,
                         notice,
+                        managed_tunnels,
+                        expanded_tunnel_cards,
+                        tunnel_prompt_for,
                         ..
                     } = &mut *state;
                     if refresh.error.is_some() && phone.is_some() {
@@ -1182,6 +1221,38 @@ impl Controller {
                             let current: HashSet<String> =
                                 snapshot.sessions.iter().map(session_key).collect();
                             expanded.retain(|key| current.contains(key));
+                        }
+                        if finished.accepted_snapshot {
+                            let mut dead_tunnels: Vec<DevSessionId> = Vec::new();
+                            for (sid, (_, managed)) in managed_tunnels.iter() {
+                                if !managed.is_live() {
+                                    continue;
+                                }
+                                let alive = snapshot.sessions.iter().any(|s| {
+                                    s.id.as_ref() == Some(sid)
+                                        && s.generation == Some(managed.generation)
+                                        && s.state == SessionState::Ready
+                                });
+                                if !alive {
+                                    dead_tunnels.push(sid.clone());
+                                }
+                            }
+                            if !dead_tunnels.is_empty() {
+                                let mut supervisor = self.ivars().tunnels.borrow_mut();
+                                for sid in dead_tunnels {
+                                    supervisor.stop(&sid);
+                                    managed_tunnels.remove(&sid);
+                                    expanded_tunnel_cards.remove(&sid);
+                                }
+                            }
+                            if let Some(prompt_id) = tunnel_prompt_for.as_ref()
+                                && !snapshot
+                                    .sessions
+                                    .iter()
+                                    .any(|s| s.id.as_ref() == Some(prompt_id))
+                            {
+                                *tunnel_prompt_for = None;
+                            }
                         }
                         if let Some(active) = phone.as_ref() {
                             if !active.still_matches(snapshot) {
@@ -1323,6 +1394,44 @@ impl Controller {
                     }
                 }
             }
+            MainMessage::TunnelEvent(session_id, run_id, event) => {
+                let changed =
+                    {
+                        let mut state = self.ivars().state.borrow_mut();
+                        let matches_run = state
+                            .managed_tunnels
+                            .get(&session_id)
+                            .is_some_and(|(active_run, _)| *active_run == run_id);
+                        if !matches_run {
+                            false
+                        } else {
+                            let stopped = state
+                                .managed_tunnels
+                                .get_mut(&session_id)
+                                .is_some_and(|(_, managed)| managed.apply(event));
+                            if stopped {
+                                state.managed_tunnels.remove(&session_id);
+                                state.expanded_tunnel_cards.remove(&session_id);
+                                self.ivars()
+                                    .tunnels
+                                    .borrow_mut()
+                                    .forget_if_run(&session_id, run_id);
+                            } else if state.managed_tunnels.get(&session_id).is_some_and(
+                                |(_, m)| matches!(m.phase, ManagedTunnelPhase::Failed(_)),
+                            ) {
+                                self.ivars()
+                                    .tunnels
+                                    .borrow_mut()
+                                    .forget_if_run(&session_id, run_id);
+                                state.expanded_tunnel_cards.insert(session_id);
+                            }
+                            true
+                        }
+                    };
+                if changed && self.popover_shown() {
+                    self.render();
+                }
+            }
             MainMessage::FolderChecked(Ok(path)) => reveal_in_finder(&path),
             MainMessage::FolderChecked(Err(error)) => {
                 self.ivars().state.borrow_mut().notice = Some(error);
@@ -1380,8 +1489,27 @@ impl Controller {
                 Some(RowAction::SelectPhoneDestination(dest)) => {
                     RowAction::SelectPhoneDestination(*dest)
                 }
+                Some(RowAction::TogglePhoneTokenQr) => RowAction::TogglePhoneTokenQr,
                 Some(RowAction::CopyDirect(text)) => RowAction::CopyDirect(text.clone()),
                 Some(RowAction::OpenExternalUrl(url)) => RowAction::OpenExternalUrl(url),
+                Some(RowAction::OpenInspectorUrl(url)) => RowAction::OpenInspectorUrl(url.clone()),
+                Some(RowAction::ToggleTunnelPrompt(id)) => {
+                    RowAction::ToggleTunnelPrompt(id.clone())
+                }
+                Some(RowAction::StartManagedTunnel {
+                    id,
+                    generation,
+                    public,
+                }) => RowAction::StartManagedTunnel {
+                    id: id.clone(),
+                    generation: *generation,
+                    public: *public,
+                },
+                Some(RowAction::StopManagedTunnel(id)) => RowAction::StopManagedTunnel(id.clone()),
+                Some(RowAction::ToggleTunnelCard(id)) => RowAction::ToggleTunnelCard(id.clone()),
+                Some(RowAction::DismissTunnelFailure(id)) => {
+                    RowAction::DismissTunnelFailure(id.clone())
+                }
                 Some(RowAction::RevealFolder(path)) => RowAction::RevealFolder(path.clone()),
                 Some(RowAction::ToggleDetails(key)) => RowAction::ToggleDetails(key.clone()),
                 None => return,
@@ -1416,6 +1544,7 @@ impl Controller {
                     {
                         state.saved_scroll_origin = Some(scroll.contentView().bounds().origin);
                     }
+                    state.phone_reveal_token = false;
                     state.phone_request_id = state.phone_request_id.wrapping_add(1);
                     state.phone_request_id
                 };
@@ -1438,28 +1567,44 @@ impl Controller {
                 {
                     let mut state = self.ivars().state.borrow_mut();
                     state.phone = None;
+                    state.phone_reveal_token = false;
                     state.phone_request_id = state.phone_request_id.wrapping_add(1);
                     state.notice = None;
+                    QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
                 }
                 self.render();
             }
             RowAction::SelectPhoneDestination(dest) => {
                 {
                     let mut state = self.ivars().state.borrow_mut();
-                    if let Some(phone) = state.phone.as_mut()
-                        && dest < phone.plan.destinations.len()
-                    {
+                    if let Some(phone) = state.phone.as_mut() {
                         phone.selected = dest;
+                        state.phone_reveal_token = false;
                         state.notice = None;
                     }
                 }
                 self.render();
             }
+            RowAction::TogglePhoneTokenQr => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.phone_reveal_token = !state.phone_reveal_token;
+                    if !state.phone_reveal_token {
+                        QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
+                    }
+                }
+                self.render();
+            }
             RowAction::CopyDirect(text) => {
+                let is_secret = text.contains("?auth=");
                 let notice = if copy_text(&text) {
-                    format!("Copied {text}")
+                    if is_secret {
+                        "Copied protected tunnel access link".to_string()
+                    } else {
+                        format!("Copied {text}")
+                    }
                 } else {
-                    format!("macOS could not copy {text}.")
+                    "macOS could not copy the link.".to_string()
                 };
                 self.ivars().state.borrow_mut().notice = Some(notice);
                 self.render();
@@ -1470,6 +1615,103 @@ impl Controller {
                         Some(format!("macOS could not open {url}."));
                     self.render();
                 }
+            }
+            RowAction::OpenInspectorUrl(url) => {
+                let valid = url.split_once("&request=").map_or_else(
+                    || validate_loopback_inspector_url(&url).is_some(),
+                    |(base, req)| crate::tunnel::inspector_error_url(base, req).is_some(),
+                );
+                if !valid || !open_url(&url) {
+                    self.ivars().state.borrow_mut().notice =
+                        Some("Could not open the local Inspector.".to_string());
+                    self.render();
+                }
+            }
+            RowAction::ToggleTunnelPrompt(id) => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.tunnel_prompt_for.as_ref() == Some(&id) {
+                        state.tunnel_prompt_for = None;
+                    } else {
+                        state.tunnel_prompt_for = Some(id);
+                    }
+                }
+                self.render();
+            }
+            RowAction::StartManagedTunnel {
+                id,
+                generation,
+                public,
+            } => {
+                let started = self.ivars().tunnels.borrow_mut().start(
+                    id.clone(),
+                    generation,
+                    public,
+                    |sid, run_id, event| post(MainMessage::TunnelEvent(sid, run_id, event)),
+                );
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.tunnel_prompt_for = None;
+                    state.phone = None;
+                    state.phone_reveal_token = false;
+                    state.notice = None;
+                    match started {
+                        Ok(run_id) => {
+                            state.managed_tunnels.insert(
+                                id.clone(),
+                                (
+                                    run_id,
+                                    ManagedTunnel::starting(id.clone(), generation, !public),
+                                ),
+                            );
+                            state.expanded_tunnel_cards.insert(id);
+                        }
+                        Err(error) => {
+                            let mut failed =
+                                ManagedTunnel::starting(id.clone(), generation, !public);
+                            failed.phase = ManagedTunnelPhase::Failed(TunnelFailure::Other {
+                                message: lpm_common::sanitize_server_text(&error, 200),
+                            });
+                            state.managed_tunnels.insert(id.clone(), (0, failed));
+                            state.expanded_tunnel_cards.insert(id);
+                        }
+                    }
+                }
+                self.render();
+            }
+            RowAction::StopManagedTunnel(id) => {
+                self.ivars().tunnels.borrow_mut().stop(&id);
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.managed_tunnels.remove(&id);
+                    state.expanded_tunnel_cards.remove(&id);
+                    state.phone_reveal_token = false;
+                    QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
+                }
+                self.render();
+            }
+            RowAction::ToggleTunnelCard(id) => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if !state.expanded_tunnel_cards.remove(&id) {
+                        state.expanded_tunnel_cards.insert(id);
+                    }
+                }
+                self.render();
+            }
+            RowAction::DismissTunnelFailure(id) => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state
+                        .managed_tunnels
+                        .get(&id)
+                        .is_some_and(|(_, m)| matches!(m.phase, ManagedTunnelPhase::Failed(_)))
+                    {
+                        state.managed_tunnels.remove(&id);
+                    }
+                    state.expanded_tunnel_cards.remove(&id);
+                }
+                self.render();
             }
             RowAction::RevealFolder(path) => {
                 if self
@@ -1614,7 +1856,7 @@ impl ViewBuilder<'_> {
             root.addArrangedSubview(&wrapping(self.mtm, notice, Tone::Secondary));
         }
         if let Some(phone) = state.phone.as_ref() {
-            root.addArrangedSubview(&self.phone_view(phone));
+            root.addArrangedSubview(&self.phone_view(phone, state));
             root.addArrangedSubview(&separator(self.mtm, LINE_WIDTH));
             root.addArrangedSubview(&self.footer(state));
             return root;
@@ -1771,33 +2013,15 @@ impl ViewBuilder<'_> {
         );
         first.push(as_view(&disclosure));
         first.push(spacer(mtm));
-        if let Some(tunnel) = &session.tunnel {
-            let domain = tunnel.domain.as_deref().unwrap_or("an unreadable domain");
-            let (text, symbol_name, description) = match tunnel.access {
-                TunnelAccess::Protected => (
-                    "Protected",
-                    "lock.fill",
-                    format!("Tunnel at {domain} that needs its access token"),
-                ),
-                TunnelAccess::Public => (
-                    "Public",
-                    "globe",
-                    format!("Public tunnel at {domain} that anyone can open"),
-                ),
-                TunnelAccess::Unknown => (
-                    "Tunnel",
-                    "network",
-                    format!("Tunnel at {domain}, with access this LPM version can't describe"),
-                ),
-            };
-            let pill = self.pill(text, &description, RowAction::ToggleDetails(key.clone()));
-            if let Some(image) = symbol(symbol_name, text) {
-                image.setTemplate(true);
-                pill.setImage(Some(&image));
-                pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
-            }
-            first.push(as_view(&pill));
-        }
+        let managed = session
+            .id
+            .as_ref()
+            .and_then(|id| state.managed_tunnels.get(id))
+            .map(|(_, tunnel)| tunnel);
+        let can_manage_tunnel = session.verified_preview().is_some()
+            && session.id.is_some()
+            && session.generation.is_some();
+
         if session.verified_preview().is_some()
             && let (Some(id), Some(generation)) = (session.id.clone(), session.generation)
         {
@@ -1838,6 +2062,90 @@ impl ViewBuilder<'_> {
             RowAction::RevealFolder(session.project_dir.clone()),
         );
         first.push(as_view(&reveal));
+
+        if let Some(managed_tunnel) = managed {
+            let sid = managed_tunnel.session_id.clone();
+            let (text, symbol_name, description, accent) = match &managed_tunnel.phase {
+                ManagedTunnelPhase::Starting => (
+                    "Connecting…",
+                    "arrow.triangle.2.circlepath",
+                    "Opening tunnel for this session".to_string(),
+                    false,
+                ),
+                ManagedTunnelPhase::Active | ManagedTunnelPhase::Reconnecting(_) => {
+                    let dom = managed_tunnel.domain.as_deref().unwrap_or("tunnel");
+                    if managed_tunnel.protected {
+                        (
+                            "Protected",
+                            "lock.fill",
+                            format!("Protected tunnel at {dom}. Click to show tunnel controls."),
+                            true,
+                        )
+                    } else {
+                        (
+                            "Public",
+                            "globe",
+                            format!("Public tunnel at {dom}. Click to show tunnel controls."),
+                            true,
+                        )
+                    }
+                }
+                ManagedTunnelPhase::Failed(_) => (
+                    "Tunnel…",
+                    "link",
+                    format!("Tunnel failed for {title}. Click to view details."),
+                    false,
+                ),
+            };
+            let pill = self.pill(text, &description, RowAction::ToggleTunnelCard(sid));
+            if let Some(image) = symbol(symbol_name, text) {
+                image.setTemplate(true);
+                pill.setImage(Some(&image));
+                pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+            }
+            if accent {
+                pill.setContentTintColor(Some(&NSColor::controlAccentColor()));
+            }
+            first.push(as_view(&pill));
+        } else if let Some(tunnel) = &session.tunnel {
+            let domain = tunnel.domain.as_deref().unwrap_or("an unreadable domain");
+            let (text, symbol_name, description) = match tunnel.access {
+                TunnelAccess::Protected => (
+                    "Protected",
+                    "lock.fill",
+                    format!("Tunnel at {domain} that needs its access token"),
+                ),
+                TunnelAccess::Public => (
+                    "Public",
+                    "globe",
+                    format!("Public tunnel at {domain} that anyone can open"),
+                ),
+                TunnelAccess::Unknown => (
+                    "Tunnel",
+                    "network",
+                    format!("Tunnel at {domain}, with access this LPM version can't describe"),
+                ),
+            };
+            let pill = self.pill(text, &description, RowAction::ToggleDetails(key.clone()));
+            if let Some(image) = symbol(symbol_name, text) {
+                image.setTemplate(true);
+                pill.setImage(Some(&image));
+                pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+            }
+            first.push(as_view(&pill));
+        } else if can_manage_tunnel && let Some(id) = session.id.clone() {
+            let pill = self.pill(
+                "Tunnel…",
+                &format!("Start an LPM tunnel for {title}"),
+                RowAction::ToggleTunnelPrompt(id),
+            );
+            if let Some(image) = symbol("link", "Tunnel") {
+                image.setTemplate(true);
+                pill.setImage(Some(&image));
+                pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+            }
+            first.push(as_view(&pill));
+        }
         let first_refs: Vec<&NSView> = first.iter().map(|view| &**view).collect();
 
         let address = label(mtm, &session.display_address(), Tone::Secondary);
@@ -1876,6 +2184,17 @@ impl ViewBuilder<'_> {
         ));
         row.addArrangedSubview(&summary);
 
+        if let (Some(id), Some(generation)) = (session.id.as_ref(), session.generation) {
+            if state.tunnel_prompt_for.as_ref() == Some(id) && managed.is_none() {
+                row.addArrangedSubview(&self.tunnel_prompt_card(id, generation, &title));
+            }
+            if let Some(managed_tunnel) = managed
+                && state.expanded_tunnel_cards.contains(id)
+            {
+                row.addArrangedSubview(&self.managed_tunnel_card(managed_tunnel));
+            }
+        }
+
         if expanded {
             let details = vertical(mtm, 3.0);
             for line in detail_lines(session, observed_at_ms) {
@@ -1891,7 +2210,271 @@ impl ViewBuilder<'_> {
         row
     }
 
-    fn phone_view(&mut self, phone: &PhoneViewState) -> Retained<NSStackView> {
+    fn tunnel_prompt_card(
+        &mut self,
+        id: &DevSessionId,
+        generation: u64,
+        title: &str,
+    ) -> Retained<NSView> {
+        let mtm = self.mtm;
+        let inner_width = (self.row_width - 24.0).max(200.0);
+        let content = vertical(mtm, 8.0);
+        content.addArrangedSubview(&label(
+            mtm,
+            &format!("Start tunnel for {title}"),
+            Tone::Strong,
+        ));
+        content.addArrangedSubview(&wrapping_to(
+            mtm,
+            "Protected tunnels require a per-session access token. Captured requests stay in the local inspector on this Mac.",
+            Tone::Secondary,
+            inner_width,
+        ));
+
+        let start_protected = self.action_button(
+            "Start Protected",
+            RowAction::StartManagedTunnel {
+                id: id.clone(),
+                generation,
+                public: false,
+            },
+            None,
+        );
+        start_protected.setBezelColor(Some(&NSColor::controlAccentColor()));
+        let start_public = self.action_button(
+            "Start Public",
+            RowAction::StartManagedTunnel {
+                id: id.clone(),
+                generation,
+                public: true,
+            },
+            None,
+        );
+        let cancel = self.action_button("Cancel", RowAction::ToggleTunnelPrompt(id.clone()), None);
+        content.addArrangedSubview(&fixed_width(
+            horizontal(
+                mtm,
+                6.0,
+                &[&start_protected, &start_public, &spacer(mtm), &cancel],
+            ),
+            inner_width,
+        ));
+
+        card_box(mtm, &content, self.row_width)
+    }
+
+    fn managed_tunnel_card(&mut self, tunnel: &ManagedTunnel) -> Retained<NSView> {
+        let mtm = self.mtm;
+        let inner_width = (self.row_width - 24.0).max(200.0);
+        let content = vertical(mtm, 8.0);
+
+        match &tunnel.phase {
+            ManagedTunnelPhase::Starting => {
+                let heading = label(mtm, "Starting tunnel…", Tone::Strong);
+                let cancel = self.action_button(
+                    "Cancel",
+                    RowAction::StopManagedTunnel(tunnel.session_id.clone()),
+                    None,
+                );
+                content.addArrangedSubview(&fixed_width(
+                    horizontal(mtm, 8.0, &[&heading, &spacer(mtm), &cancel]),
+                    inner_width,
+                ));
+                content.addArrangedSubview(&wrapping_to(
+                    mtm,
+                    "Connecting to the LPM relay and starting the local Inspector…",
+                    Tone::Secondary,
+                    inner_width,
+                ));
+            }
+            ManagedTunnelPhase::Active | ManagedTunnelPhase::Reconnecting(_) => {
+                let domain_text = tunnel.domain.as_deref().unwrap_or("Tunnel active");
+                let domain_label = label(mtm, domain_text, Tone::Strong);
+                gives_way(&domain_label, NAME_GIVES_WAY);
+                let status_text = match &tunnel.phase {
+                    ManagedTunnelPhase::Reconnecting(_) => "Reconnecting…",
+                    _ => "Live",
+                };
+                let status_label = label(
+                    mtm,
+                    status_text,
+                    if matches!(tunnel.phase, ManagedTunnelPhase::Reconnecting(_)) {
+                        Tone::Warning
+                    } else {
+                        Tone::Secondary
+                    },
+                );
+                holds(&status_label);
+                content.addArrangedSubview(&fixed_width(
+                    horizontal(mtm, 8.0, &[&domain_label, &spacer(mtm), &status_label]),
+                    inner_width,
+                ));
+
+                // Metrics row: "42 requests · 1 server error ↗ · 2 WebSockets"
+                let req_text = if tunnel.requests == 1 {
+                    "1 request".to_string()
+                } else {
+                    format!("{} requests", tunnel.requests)
+                };
+                let mut metrics: Vec<Retained<NSView>> =
+                    vec![as_view(&label(mtm, &req_text, Tone::Secondary))];
+                if tunnel.server_errors > 0 {
+                    let err_text = if tunnel.server_errors == 1 {
+                        "1 server error ↗".to_string()
+                    } else {
+                        format!("{} server errors ↗", tunnel.server_errors)
+                    };
+                    if let Some(err_url) = tunnel.error_inspector_url() {
+                        let err_btn = self.pill(
+                            &err_text,
+                            "Open the latest 5xx server error in the local Inspector",
+                            RowAction::OpenInspectorUrl(err_url),
+                        );
+                        err_btn.setContentTintColor(Some(&NSColor::systemRedColor()));
+                        metrics.push(as_view(&err_btn));
+                    } else {
+                        metrics.push(as_view(&label(mtm, &err_text, Tone::Warning)));
+                    }
+                }
+                if tunnel.open_websockets > 0 {
+                    let ws_text = if tunnel.open_websockets == 1 {
+                        "· 1 WebSocket".to_string()
+                    } else {
+                        format!("· {} WebSockets", tunnel.open_websockets)
+                    };
+                    metrics.push(as_view(&label(mtm, &ws_text, Tone::Secondary)));
+                }
+                metrics.push(spacer(mtm));
+                let metric_refs: Vec<&NSView> = metrics.iter().map(|v| &**v).collect();
+                content.addArrangedSubview(&fixed_width(
+                    horizontal(mtm, 6.0, &metric_refs),
+                    inner_width,
+                ));
+
+                // Actions row: Stop tunnel | spacer | Copy URL | Open Inspector ↗
+                let stop = self.action_button(
+                    "Stop tunnel",
+                    RowAction::StopManagedTunnel(tunnel.session_id.clone()),
+                    None,
+                );
+                stop.setContentTintColor(Some(&NSColor::systemRedColor()));
+                let mut actions: Vec<Retained<NSView>> = vec![as_view(&stop), spacer(mtm)];
+                if let Some(url) = tunnel.tunnel_url.as_ref() {
+                    let copy =
+                        self.action_button("Copy URL", RowAction::CopyDirect(url.clone()), None);
+                    actions.push(as_view(&copy));
+                }
+                if let Some(inspector_url) = tunnel.inspector_url.as_ref() {
+                    let open_inspector = self.action_button(
+                        "Open Inspector ↗",
+                        RowAction::OpenInspectorUrl(inspector_url.clone()),
+                        None,
+                    );
+                    open_inspector
+                        .setAccessibilityLabel(Some(&NSString::from_str("Open Inspector")));
+                    open_inspector.setBezelColor(Some(&NSColor::controlAccentColor()));
+                    actions.push(as_view(&open_inspector));
+                }
+                let action_refs: Vec<&NSView> = actions.iter().map(|v| &**v).collect();
+                content.addArrangedSubview(&fixed_width(
+                    horizontal(mtm, 6.0, &action_refs),
+                    inner_width,
+                ));
+
+                if tunnel.protected
+                    && let Some(access_url) = tunnel.access_url.as_ref()
+                {
+                    let note = label(
+                        mtm,
+                        "Protected: share the access link for token login.",
+                        Tone::Secondary,
+                    );
+                    gives_way(&note, NAME_GIVES_WAY);
+                    let copy_access = self.action_button(
+                        "Copy access link",
+                        RowAction::CopyDirect(access_url.clone()),
+                        None,
+                    );
+                    content.addArrangedSubview(&fixed_width(
+                        horizontal(mtm, 6.0, &[&note, &spacer(mtm), &copy_access]),
+                        inner_width,
+                    ));
+                }
+            }
+            ManagedTunnelPhase::Failed(failure) => {
+                let heading = match failure {
+                    TunnelFailure::UpgradeToPro { .. } => "Pro plan required for tunnels",
+                    TunnelFailure::BillingInactive { .. } => "Billing subscription inactive",
+                    TunnelFailure::AuthRequired { .. } => "Sign in required",
+                    TunnelFailure::Other { .. } => "Could not start tunnel",
+                };
+                content.addArrangedSubview(&label(mtm, heading, Tone::Strong));
+                content.addArrangedSubview(&wrapping_to(
+                    mtm,
+                    failure.message(),
+                    Tone::Secondary,
+                    inner_width,
+                ));
+
+                let mut buttons: Vec<Retained<NSView>> = Vec::with_capacity(3);
+                match failure {
+                    TunnelFailure::UpgradeToPro { pricing_url, .. } => {
+                        let upgrade = self.action_button(
+                            "Upgrade to Pro ↗",
+                            RowAction::OpenExternalUrl(pricing_url),
+                            None,
+                        );
+                        upgrade.setAccessibilityLabel(Some(&NSString::from_str("Upgrade to Pro")));
+                        upgrade.setBezelColor(Some(&NSColor::controlAccentColor()));
+                        buttons.push(as_view(&upgrade));
+                    }
+                    TunnelFailure::BillingInactive { billing_url, .. } => {
+                        let billing = self.action_button(
+                            "Manage billing ↗",
+                            RowAction::OpenExternalUrl(billing_url),
+                            None,
+                        );
+                        billing.setAccessibilityLabel(Some(&NSString::from_str("Manage billing")));
+                        billing.setBezelColor(Some(&NSColor::controlAccentColor()));
+                        buttons.push(as_view(&billing));
+                    }
+                    TunnelFailure::AuthRequired { .. } => {
+                        let copy_login = self.action_button(
+                            "Copy lpm login",
+                            RowAction::CopyDirect("lpm login".to_string()),
+                            None,
+                        );
+                        buttons.push(as_view(&copy_login));
+                    }
+                    TunnelFailure::Other { .. } => {
+                        let retry = self.action_button(
+                            "Retry",
+                            RowAction::StartManagedTunnel {
+                                id: tunnel.session_id.clone(),
+                                generation: tunnel.generation,
+                                public: !tunnel.protected,
+                            },
+                            None,
+                        );
+                        buttons.push(as_view(&retry));
+                    }
+                }
+                buttons.push(spacer(mtm));
+                let dismiss = self.action_button(
+                    "Dismiss",
+                    RowAction::DismissTunnelFailure(tunnel.session_id.clone()),
+                    None,
+                );
+                buttons.push(as_view(&dismiss));
+                let refs: Vec<&NSView> = buttons.iter().map(|v| &**v).collect();
+                content.addArrangedSubview(&fixed_width(horizontal(mtm, 6.0, &refs), inner_width));
+            }
+        }
+
+        card_box(mtm, &content, self.row_width)
+    }
+
+    fn phone_view(&mut self, phone: &PhoneViewState, state: &ViewState) -> Retained<NSStackView> {
         let mtm = self.mtm;
         let container = vertical(mtm, 10.0);
 
@@ -1905,17 +2488,73 @@ impl ViewBuilder<'_> {
         )));
         container.addArrangedSubview(&wrapping(mtm, &phone.plan.title, Tone::Secondary));
 
-        if phone.plan.destinations.is_empty() {
+        let managed_tunnel = state
+            .managed_tunnels
+            .get(&phone.plan.session_id)
+            .map(|(_, t)| t)
+            .filter(|t| {
+                matches!(
+                    t.phase,
+                    ManagedTunnelPhase::Active | ManagedTunnelPhase::Reconnecting(_)
+                )
+            });
+
+        let mut destinations = phone.plan.destinations.clone();
+        if let Some(managed) = managed_tunnel
+            && let (Some(domain), Some(tunnel_url)) =
+                (managed.domain.as_ref(), managed.tunnel_url.as_ref())
+            && !destinations.iter().any(|d| d.url == *tunnel_url)
+        {
+            let (label, access, requires_tunnel_token) = if managed.protected {
+                (
+                    "Protected tunnel".to_string(),
+                    PhoneAccess::ProtectedTunnel {
+                        domain: domain.clone(),
+                    },
+                    true,
+                )
+            } else {
+                (
+                    "Public tunnel".to_string(),
+                    PhoneAccess::PublicTunnel {
+                        domain: domain.clone(),
+                    },
+                    false,
+                )
+            };
+            destinations.push(PhoneDestination {
+                label,
+                url: tunnel_url.clone(),
+                access,
+                https_trust_hint: HttpsTrustHint::None,
+                requires_tunnel_token,
+            });
+        }
+
+        if destinations.is_empty() {
             let headline = if phone.plan.loopback_only {
                 "This server only listens on this Mac (localhost), so a phone can't reach it directly."
             } else {
                 "No reachable local network address was found for this server right now."
             };
             container.addArrangedSubview(&wrapping(mtm, headline, Tone::Primary));
+
+            let start_tunnel = self.action_button(
+                "Start Protected Tunnel",
+                RowAction::StartManagedTunnel {
+                    id: phone.plan.session_id.clone(),
+                    generation: phone.plan.generation,
+                    public: false,
+                },
+                None,
+            );
+            start_tunnel.setBezelColor(Some(&NSColor::controlAccentColor()));
+            container.addArrangedSubview(&start_tunnel);
+
             if let Some(cmd) = phone.plan.network_hint_command.as_deref() {
                 container.addArrangedSubview(&wrapping(
                     mtm,
-                    "Start it with local network access so devices on the same Wi-Fi can open it:",
+                    "Or restart with local network access for same Wi-Fi:",
                     Tone::Secondary,
                 ));
                 let cmd_label = label(mtm, cmd, Tone::Strong);
@@ -1933,15 +2572,17 @@ impl ViewBuilder<'_> {
             return container;
         }
 
-        if phone.plan.destinations.len() > 1 {
+        let selected = phone.selected.min(destinations.len().saturating_sub(1));
+
+        if destinations.len() > 1 {
             // Pack pills by measured intrinsic width against `LINE_WIDTH - PILL_GAP`
             // (reserving the trailing spacer's gap) and cap any single pill to `row_budget`.
             const PILL_GAP: CGFloat = 6.0;
             let row_budget = LINE_WIDTH - PILL_GAP;
             let mut current_row: Vec<Retained<NSView>> = Vec::new();
             let mut current_width: CGFloat = 0.0;
-            for (idx, dest) in phone.plan.destinations.iter().enumerate() {
-                let is_selected = idx == phone.selected;
+            for (idx, dest) in destinations.iter().enumerate() {
+                let is_selected = idx == selected;
                 let text = if is_selected {
                     format!("● {}", dest.label)
                 } else {
@@ -1985,11 +2626,19 @@ impl ViewBuilder<'_> {
             }
         }
 
-        let selected = phone
-            .selected
-            .min(phone.plan.destinations.len().saturating_sub(1));
-        if let Some(dest) = phone.plan.destinations.get(selected) {
-            if let Some(qr_view) = qr_image_view(mtm, &dest.url) {
+        if let Some(dest) = destinations.get(selected) {
+            let owned_access_url = managed_tunnel
+                .filter(|t| t.protected && t.tunnel_url.as_deref() == Some(dest.url.as_str()))
+                .and_then(|t| t.access_url.as_deref());
+            let qr_target_url = if state.phone_reveal_token
+                && let Some(access_url) = owned_access_url
+            {
+                access_url
+            } else {
+                dest.url.as_str()
+            };
+
+            if let Some(qr_view) = qr_image_view(mtm, qr_target_url) {
                 container.addArrangedSubview(&full_width(horizontal(
                     mtm,
                     0.0,
@@ -2012,6 +2661,23 @@ impl ViewBuilder<'_> {
                 8.0,
                 &[&url_label, &spacer(mtm), &copy],
             )));
+
+            if owned_access_url.is_some() {
+                let toggle_label = if state.phone_reveal_token {
+                    "Hide access token in QR"
+                } else {
+                    "Include access token in QR"
+                };
+                let toggle = self.action_button(toggle_label, RowAction::TogglePhoneTokenQr, None);
+                container.addArrangedSubview(&toggle);
+                if state.phone_reveal_token {
+                    container.addArrangedSubview(&wrapping(
+                        mtm,
+                        "Caution: anyone who scans this QR code gains access to your local server. It clears when you leave this view.",
+                        Tone::Warning,
+                    ));
+                }
+            }
 
             let access_summary = match &dest.access {
                 PhoneAccess::PublicTunnel { domain } => {
@@ -2042,7 +2708,9 @@ impl ViewBuilder<'_> {
                     Tone::Warning,
                 ));
             }
-            if dest.requires_tunnel_token {
+            if dest.requires_tunnel_token
+                && !(state.phone_reveal_token && owned_access_url.is_some())
+            {
                 container.addArrangedSubview(&wrapping(
                     mtm,
                     "This QR opens the tunnel hostname only; visitors still need the tunnel's access token.",
@@ -2798,6 +3466,23 @@ fn spacer(mtm: MainThreadMarker) -> Retained<NSView> {
     view
 }
 
+fn card_box(mtm: MainThreadMarker, content: &NSStackView, width: CGFloat) -> Retained<NSView> {
+    let box_view = NSBox::new(mtm);
+    box_view.setBoxType(NSBoxType::Custom);
+    box_view.setCornerRadius(8.0);
+    box_view.setBorderWidth(1.0);
+    box_view.setBorderColor(&NSColor::separatorColor());
+    box_view.setFillColor(&NSColor::controlBackgroundColor());
+    box_view.setContentViewMargins(NSSize::new(12.0, 10.0));
+    box_view.setTranslatesAutoresizingMaskIntoConstraints(false);
+    box_view
+        .widthAnchor()
+        .constraintEqualToConstant(width)
+        .setActive(true);
+    box_view.setContentView(Some(content));
+    as_view(&box_view)
+}
+
 fn separator(mtm: MainThreadMarker, width: CGFloat) -> Retained<NSView> {
     let line = NSBox::new(mtm);
     line.setBoxType(NSBoxType::Separator);
@@ -2850,7 +3535,7 @@ pub(super) fn render_png(
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let (worker, _requests) = mpsc::channel();
-    let controller = Controller::new(mtm, worker, ReadySignal::none());
+    let controller = Controller::new(mtm, worker, LpmRoot::from_dir("/tmp"), ReadySignal::none());
     let expanded = expanded
         .iter()
         .filter_map(|index| snapshot.sessions.get(*index))

@@ -458,3 +458,16 @@ pub(crate) struct InternalProxyServiceArgs {
     #[arg(last = true)]
     pub(crate) args: Vec<std::ffi::OsString>,
 }
+
+#[derive(Args)]
+pub(crate) struct InternalSessionTunnelArgs {
+    /// Exact dev session ID (`DevSessionId`, 32 lowercase hex chars) to share.
+    #[arg(long)]
+    pub(crate) session_id: String,
+    /// Expected launch generation for the target session.
+    #[arg(long)]
+    pub(crate) generation: u64,
+    /// Open without per-session tunnel authentication (default is Protected).
+    #[arg(long)]
+    pub(crate) public: bool,
+}

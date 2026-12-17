@@ -3908,6 +3908,28 @@ async fn async_main(cli: Cli) -> Result<()> {
             update_check::refresh_cache_now().await;
             std::process::exit(0);
         }
+        Commands::InternalSessionTunnel(args) => {
+            let relay_url = lpm_tunnel::resolve_relay_url();
+            let token = match resolve_tunnel_bearer(client.session().map(|s| s.as_ref()), &relay_url)
+                .await
+            {
+                Ok(token) => token,
+                Err(error) => {
+                    commands::tunnel::emit_internal_tunnel_error(&error);
+                    std::process::exit(1);
+                }
+            };
+            let code = commands::tunnel::run_internal_session_tunnel(
+                &client,
+                token.as_deref(),
+                &relay_url,
+                &args.session_id,
+                args.generation,
+                args.public,
+            )
+            .await;
+            std::process::exit(code);
+        }
         Commands::InternalTsTransform(_)
         | Commands::InternalNestedPm(_)
         | Commands::InternalSessionsMenu

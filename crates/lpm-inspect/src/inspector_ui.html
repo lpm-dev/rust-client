@@ -362,7 +362,9 @@ async function searchRequests(q, provider, status, method) {
 	const data = await resp.json(); requests = data.items || []; renderList(); updateCount()
 }
 async function loadDetail(id) {
-	const resp = await fetch(`/api/requests/${enc(id)}`); if (!resp.ok) return
+	const resp = await fetch(`/api/requests/${enc(id)}`)
+	if (resp.status === 404) { toast("That capture is no longer in the inspector history."); return }
+	if (!resp.ok) return
 	const data = await resp.json(); currentDetailTags = data.tags || []; renderDetail(data)
 	const dResp = await fetch(`/api/requests/${enc(id)}/diagnose`)
 	if (dResp.status === 200) renderDiagnosis(await dResp.json())
@@ -800,9 +802,14 @@ window.addEventListener("lpm-inspector-unauthorized", () => {
 	showAccessNotice()
 })
 
+window.addEventListener("lpm-inspector-select-request", e => {
+	if (e && typeof e.detail === "string" && e.detail) selectRequest(e.detail)
+})
+
 async function startInspector() {
 	if (!(await loadStatus())) return
-	loadAll(); loadSessions(); connectSSE()
+	await loadAll(); loadSessions(); connectSSE()
+	if (window.lpmInspectorInitialRequest) selectRequest(window.lpmInspectorInitialRequest)
 }
 
 // ── Init ───────────────────────────────────────────────

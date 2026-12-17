@@ -857,6 +857,7 @@ pub(super) fn command_allows_background_update(command: &Commands) -> bool {
         Commands::Ci(args) => !args.offline,
         Commands::Doctor(_)
         | Commands::Sessions(_)
+        | Commands::InternalSessionTunnel(_)
         | Commands::Cron(_)
         | Commands::InternalCronTick(_)
         | Commands::InternalCronRun(_) => false,
@@ -1979,6 +1980,39 @@ mod tests {
         assert_eq!(
             package_root_below(&package, Some(&home), true),
             home.join("package")
+        );
+    }
+
+    #[test]
+    fn internal_session_tunnel_parses_flags_and_stays_hidden_from_help() {
+        use clap::{CommandFactory, Parser};
+
+        let parsed = super::super::args::Cli::try_parse_from([
+            "lpm",
+            "internal-session-tunnel",
+            "--session-id",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--generation",
+            "7",
+            "--public",
+        ])
+        .expect("internal-session-tunnel should parse valid flags");
+
+        match parsed.command {
+            Some(Commands::InternalSessionTunnel(args)) => {
+                assert_eq!(args.session_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                assert_eq!(args.generation, 7);
+                assert!(args.public);
+            }
+            _ => panic!("expected InternalSessionTunnel command"),
+        }
+
+        let help = super::super::args::Cli::command()
+            .render_long_help()
+            .to_string();
+        assert!(
+            !help.contains("internal-session-tunnel"),
+            "hidden internal subcommand must not appear in top-level --help"
         );
     }
 }
