@@ -16,6 +16,50 @@ pub(super) fn process_edge(
     process_edge_with_preferred(edge, info, None, state)
 }
 
+pub(super) fn match_promoted_override<'a>(
+    overrides: &'a OverrideSet,
+    canonical_name: &str,
+    natural: Option<&NpmVersion>,
+    parents: &'a [(String, Option<NpmVersion>)],
+) -> Option<(&'a crate::overrides::OverrideEntry, Option<&'a str>)> {
+    if parents.is_empty() {
+        return overrides
+            .find_match_with_parent_version(canonical_name, natural, None, None)
+            .map(|entry| (entry, None));
+    }
+    let mut all_removed = true;
+    let mut first_removed = None;
+    let mut first_non_removed = None;
+    for (parent_name, parent_version) in parents {
+        match overrides.find_match_with_parent_version(
+            canonical_name,
+            natural,
+            Some(parent_name.as_str()),
+            parent_version.as_ref(),
+        ) {
+            Some(entry) if entry.target.is_remove() => {
+                if first_removed.is_none() {
+                    first_removed = Some((entry, Some(parent_name.as_str())));
+                }
+            }
+            Some(entry) => {
+                all_removed = false;
+                if first_non_removed.is_none() {
+                    first_non_removed = Some((entry, Some(parent_name.as_str())));
+                }
+            }
+            None => {
+                all_removed = false;
+            }
+        }
+    }
+    if all_removed {
+        first_removed
+    } else {
+        first_non_removed
+    }
+}
+
 pub(super) fn process_edge_with_preferred(
     edge: &Edge,
     info: &CachedPackageInfo,
@@ -164,14 +208,20 @@ pub(super) fn process_edge_with_preferred(
         VersionPick::Picked(version) => Some(version),
         _ => None,
     };
-    if let Some(entry) = state.overrides.find_match_with_parent_version(
-        &canonical,
-        natural,
-        parent.as_deref(),
-        parent_version,
-    ) {
+    let promoted_parents = (edge.parent == 0)
+        .then(|| state.promoted_source_parents.get(&edge.local_name))
+        .flatten();
+    let matched = if let Some(parents) = promoted_parents {
+        match_promoted_override(&state.overrides, &canonical, natural, parents)
+    } else {
+        state
+            .overrides
+            .find_match_with_parent_version(&canonical, natural, parent.as_deref(), parent_version)
+            .map(|entry| (entry, parent.as_deref()))
+    };
+    if let Some((entry, hit_parent)) = matched {
         if entry.target.is_remove() {
-            if edge.parent == 0 && !state.undeclared_root_names.contains(&edge.local_name) {
+            if edge.parent == 0 && promoted_parents.is_none() {
                 return Err(ResolveError::Resolution(Box::new(
                     state.edge_resolution_context(
                         edge,
@@ -185,8 +235,7 @@ pub(super) fn process_edge_with_preferred(
                     ),
                 )));
             }
-            let hit =
-                OverrideHit::removed(entry, canonical.into_owned(), natural, parent.as_deref());
+            let hit = OverrideHit::removed(entry, canonical.into_owned(), natural, hit_parent);
             state.overrides.record_hit(hit);
             return Ok(());
         }
@@ -197,7 +246,7 @@ pub(super) fn process_edge_with_preferred(
                     canonical.into_owned(),
                     natural,
                     &forced,
-                    parent.as_deref(),
+                    hit_parent,
                 );
                 return process_edge_inner(edge, info, Some((forced, true, hit)), state);
             }

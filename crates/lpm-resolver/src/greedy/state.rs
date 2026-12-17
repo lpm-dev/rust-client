@@ -454,6 +454,9 @@ pub(super) struct ResolveState {
     pub(super) workspace_specs: Option<Arc<crate::resolve::WorkspaceSpecs>>,
     /// See [`crate::resolve::RootDependencies::with_undeclared_names`].
     pub(super) undeclared_root_names: HashSet<String>,
+    /// Registry dependencies promoted from `file:`/`git:`/`tarball:` packages
+    /// alongside their immediate source parent `(name, version)` contexts.
+    pub(super) promoted_source_parents: HashMap<String, Vec<(String, Option<NpmVersion>)>>,
     pub(super) union_declarations: Option<crate::resolve::UnionDeclarations>,
     pub(super) work_stats: ResolveWorkStats,
     pub(super) peer_work_stats: PeerWorkStats,
@@ -521,6 +524,7 @@ impl ResolveState {
             optional_names: optional_root_names,
             workspace_specs,
             undeclared_names: undeclared_root_names,
+            promoted_source_parents,
             union_declarations,
         } = root_dependencies;
         ResolveState {
@@ -558,6 +562,7 @@ impl ResolveState {
             policy,
             workspace_specs,
             undeclared_root_names,
+            promoted_source_parents,
             union_declarations,
             work_stats: ResolveWorkStats::default(),
             peer_work_stats: PeerWorkStats::default(),
@@ -752,16 +757,25 @@ impl ResolveState {
             })?;
             if self.overrides.has_removals() {
                 let canonical_name = canonical.as_canonical_cow();
-                if let Some(entry) =
-                    self.overrides
-                        .find_unconditional_removal(&canonical_name, None, None)
-                {
-                    if self.undeclared_root_names.contains(name) {
-                        let hit =
-                            OverrideHit::removed(entry, canonical_name.into_owned(), None, None);
+                if let Some(parents) = self.promoted_source_parents.get(name) {
+                    if let Some((entry, parent_name)) = Self::match_promoted_unconditional_removal(
+                        &self.overrides,
+                        &canonical_name,
+                        parents,
+                    ) {
+                        let hit = OverrideHit::removed(
+                            entry,
+                            canonical_name.into_owned(),
+                            None,
+                            parent_name,
+                        );
                         self.overrides.record_hit(hit);
                         continue;
                     }
+                } else if let Some(entry) =
+                    self.overrides
+                        .find_unconditional_removal(&canonical_name, None, None)
+                {
                     return Err(ResolveError::Resolution(Box::new(ResolutionErrorContext {
                         package: canonical_name.into_owned(),
                         requested: range.to_string(),
@@ -790,6 +804,30 @@ impl ResolveState {
             });
         }
         Ok(())
+    }
+
+    fn match_promoted_unconditional_removal<'a>(
+        overrides: &'a OverrideSet,
+        canonical_name: &str,
+        parents: &'a [(String, Option<NpmVersion>)],
+    ) -> Option<(&'a crate::overrides::OverrideEntry, Option<&'a str>)> {
+        if parents.is_empty() {
+            return overrides
+                .find_unconditional_removal(canonical_name, None, None)
+                .map(|entry| (entry, None));
+        }
+        let mut first = None;
+        for (parent_name, parent_version) in parents {
+            let entry = overrides.find_unconditional_removal(
+                canonical_name,
+                Some(parent_name.as_str()),
+                parent_version.as_ref(),
+            )?;
+            if first.is_none() {
+                first = Some((entry, Some(parent_name.as_str())));
+            }
+        }
+        first
     }
 
     pub(super) fn root_resolutions(&self) -> HashMap<String, RootResolution> {

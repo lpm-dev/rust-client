@@ -2309,19 +2309,19 @@ fn removal_hits_for_missing_target<'a>(
         return recorded;
     }
 
-    // On clean lockfile replays where `.lpm/overrides-state.json` has no cold-resolve
-    // apply trace yet, synthesize removal explanations from declared `"-"` rules that
-    // match the target (and an installed parent for path selectors).
+    // Only synthesize fallback removal explanations on clean lockfile replays
+    // where `.lpm/overrides-state.json` has no cold-resolve apply trace at all.
+    if !state.applied.is_empty() {
+        return Vec::new();
+    }
+
     let mut fallback = Vec::new();
     for entry in &state.parsed {
         if entry.target != "-" {
             continue;
         }
         match &entry.selector {
-            crate::overrides_state::SelectorView::Name { name }
-            | crate::overrides_state::SelectorView::NameRange { name, .. }
-                if name == target_name =>
-            {
+            crate::overrides_state::SelectorView::Name { name } if name == target_name => {
                 fallback.push(lpm_resolver::OverrideHit {
                     raw_key: entry.raw_key.clone(),
                     source: entry.source,
@@ -2335,11 +2335,15 @@ fn removal_hits_for_missing_target<'a>(
                 parent,
                 parent_range,
                 name,
-                ..
+                range: None,
             } if name == target_name => {
-                let parsed_parent_range = parent_range
-                    .as_deref()
-                    .and_then(|raw| lpm_resolver::NpmRangeMatcher::parse(raw).ok());
+                let parsed_parent_range = match parent_range.as_deref() {
+                    Some(raw) => match lpm_resolver::NpmRangeMatcher::parse(raw) {
+                        Ok(range) => Some(range),
+                        Err(_) => continue,
+                    },
+                    None => None,
+                };
                 let parent_present = nodes.clone().any(|(node_name, node_version)| {
                     node_name == parent.as_str()
                         && parsed_parent_range.as_ref().is_none_or(|range| {

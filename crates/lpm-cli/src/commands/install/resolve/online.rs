@@ -458,13 +458,60 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                         } else {
                             None
                         };
-                        let mut undeclared_root_names = promoted_workspace_registry_roots.clone();
-                        for name in constrained_deps.keys() {
-                            if !pkg.dependencies.contains_key(name)
-                                && !pkg.dev_dependencies.contains_key(name)
-                                && !pkg.optional_dependencies.contains_key(name)
-                            {
-                                undeclared_root_names.insert(name.clone());
+                        let mut promoted_source_parents: HashMap<
+                            String,
+                            Vec<(String, Option<lpm_resolver::NpmVersion>)>,
+                        > = HashMap::new();
+                        if !tarball_url_install_pkgs.is_empty() && !override_set.is_empty() {
+                            let source_pkg_by_source: HashMap<
+                                &str,
+                                (&str, Option<lpm_resolver::NpmVersion>),
+                            > = tarball_url_install_pkgs
+                                .iter()
+                                .map(|p| {
+                                    (
+                                        p.source.as_str(),
+                                        (
+                                            p.name.as_str(),
+                                            lpm_resolver::NpmVersion::parse(&p.version).ok(),
+                                        ),
+                                    )
+                                })
+                                .collect();
+                            for (source, sdeps) in &non_registry_source_deps {
+                                if let Some(&(parent_name, ref parent_ver)) =
+                                    source_pkg_by_source.get(source.as_str())
+                                {
+                                    for sdep in sdeps {
+                                        if !pkg.dependencies.contains_key(&sdep.local_name)
+                                            && !pkg.dev_dependencies.contains_key(&sdep.local_name)
+                                            && !pkg
+                                                .optional_dependencies
+                                                .contains_key(&sdep.local_name)
+                                            && !promoted_workspace_registry_roots
+                                                .contains(&sdep.local_name)
+                                            && constrained_deps.contains_key(&sdep.local_name)
+                                        {
+                                            let entry = promoted_source_parents
+                                                .entry(sdep.local_name.clone())
+                                                .or_default();
+                                            let pair =
+                                                (parent_name.to_string(), parent_ver.clone());
+                                            if !entry.contains(&pair) {
+                                                entry.push(pair);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for name in constrained_deps.keys() {
+                                if !pkg.dependencies.contains_key(name)
+                                    && !pkg.dev_dependencies.contains_key(name)
+                                    && !pkg.optional_dependencies.contains_key(name)
+                                    && !promoted_workspace_registry_roots.contains(name)
+                                {
+                                    promoted_source_parents.entry(name.clone()).or_default();
+                                }
                             }
                         }
                         let resolver_root_dependencies =
@@ -473,7 +520,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 optional_registry_roots,
                             )
                             .with_workspace_specs(workspace_specs)
-                            .with_undeclared_names(undeclared_root_names);
+                            .with_undeclared_names(promoted_workspace_registry_roots.clone())
+                            .with_promoted_source_parents(promoted_source_parents);
 
                         let (resolve_res, initial_batch_ms_measured, union_release): (
                             Result<lpm_resolver::ResolveResult, LpmError>,
@@ -838,20 +886,20 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 walker_done.store(true, std::sync::atomic::Ordering::Release);
                                 tokio::spawn(async { Ok(lpm_resolver::WalkerSummary::default()) })
                             } else {
-                                tokio::spawn(
-                                    BfsWalker::new(
-                                        arc_client.clone(),
-                                        shared_cache.clone(),
-                                        notify_map.clone(),
-                                        walker_done.clone(),
-                                        spec_tx,
-                                        roots_ready_tx,
-                                        dep_names.clone(),
-                                        route_table.clone(),
-                                    )
-                                    .with_overrides(Arc::new(override_set.clone()))
-                                    .run(),
-                                )
+                                let mut walker = BfsWalker::new(
+                                    arc_client.clone(),
+                                    shared_cache.clone(),
+                                    notify_map.clone(),
+                                    walker_done.clone(),
+                                    spec_tx,
+                                    roots_ready_tx,
+                                    dep_names.clone(),
+                                    route_table.clone(),
+                                );
+                                if override_set.has_removals() {
+                                    walker = walker.with_overrides(Arc::new(override_set.clone()));
+                                }
+                                tokio::spawn(walker.run())
                             };
 
                             let walker_handle =

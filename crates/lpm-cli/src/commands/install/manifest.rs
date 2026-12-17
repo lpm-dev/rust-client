@@ -2861,6 +2861,7 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
     current_importer_snapshot: &mut lpm_lockfile::ImporterSnapshot,
     catalog_resolutions: &mut Vec<lpm_workspace::CatalogProtocolResolution>,
     dependency_catalog_resolution_count: &mut usize,
+    override_set: &mut OverrideSet,
 ) -> Result<(), LpmError> {
     let package_json = lpm_common::read_text_file_capped(
         package_json_path,
@@ -2945,8 +2946,21 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
         }
     }
 
-    let mut finalized_importer =
-        finalized_importer_snapshot(&package, effective_workspace, catalogs, auto_install_peers)?;
+    let (mut finalized_importer, finalized_overrides) = finalized_importer_snapshot(
+        project_dir,
+        &package,
+        effective_workspace,
+        catalogs,
+        auto_install_peers,
+    )?;
+    if finalized_overrides.fingerprint() != override_set.fingerprint() {
+        validate_installed_packages_against_finalized_overrides(
+            packages_for_lockfile,
+            override_set,
+            &finalized_overrides,
+        )?;
+        *override_set = finalized_overrides;
+    }
     finalized_importer.workspace_root_peer_providers_fingerprint = current_importer_snapshot
         .workspace_root_peer_providers_fingerprint
         .take();
@@ -3040,8 +3054,13 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
         workspace.as_deref(),
         &mut lockfile,
     )?;
-    let importer =
-        finalized_importer_snapshot(&package, workspace.as_deref(), catalogs, auto_install_peers)?;
+    let (importer, _) = finalized_importer_snapshot(
+        project_dir,
+        &package,
+        workspace.as_deref(),
+        catalogs,
+        auto_install_peers,
+    )?;
 
     if !catalogs_changed && lockfile.importers.get(".") == Some(&importer) {
         return Ok(());
@@ -3117,16 +3136,100 @@ fn reconcile_finalized_dependency_catalog_snapshots(
     Ok(changed)
 }
 
+fn validate_installed_packages_against_finalized_overrides(
+    packages: &[InstallPackage],
+    previous: &OverrideSet,
+    finalized: &OverrideSet,
+) -> Result<(), LpmError> {
+    let previous_targets: HashMap<(lpm_resolver::OverrideSource, &str), &str> = previous
+        .entries()
+        .map(|entry| ((entry.source, entry.raw_key.as_str()), entry.target.raw()))
+        .collect();
+    for entry in finalized.entries() {
+        if previous_targets.get(&(entry.source, entry.raw_key.as_str()))
+            == Some(&entry.target.raw())
+        {
+            continue;
+        }
+        let target_name = entry.selector.target_name();
+        for pkg in packages.iter().filter(|pkg| pkg.name == target_name) {
+            let Ok(version) = lpm_resolver::NpmVersion::parse(&pkg.version) else {
+                continue;
+            };
+            let applies = match &entry.selector {
+                lpm_resolver::OverrideSelector::Name { .. } => true,
+                lpm_resolver::OverrideSelector::NameRange { range, .. } => {
+                    range.satisfies(&version)
+                }
+                lpm_resolver::OverrideSelector::Path {
+                    parent,
+                    parent_range,
+                    range,
+                    ..
+                } => {
+                    let parent_matches = packages.iter().any(|candidate_parent| {
+                        candidate_parent.name == *parent
+                            && parent_range.as_ref().is_none_or(|pr| {
+                                lpm_resolver::NpmVersion::parse(&candidate_parent.version)
+                                    .is_ok_and(|pv| pr.satisfies(&pv))
+                            })
+                            && pkg.instance_id.is_some_and(|id| {
+                                candidate_parent
+                                    .dependency_targets
+                                    .values()
+                                    .chain(candidate_parent.peer_targets.values())
+                                    .any(|target_id| *target_id == id)
+                            })
+                    });
+                    parent_matches && range.as_ref().is_none_or(|r| r.satisfies(&version))
+                }
+            };
+            if !applies {
+                continue;
+            }
+            let satisfied = match &entry.target {
+                lpm_resolver::OverrideTarget::PinnedVersion { version: pin, .. } => &version == pin,
+                lpm_resolver::OverrideTarget::Range { range, .. } => range.satisfies(&version),
+                lpm_resolver::OverrideTarget::Remove => false,
+            };
+            if !satisfied {
+                return Err(LpmError::PackageJson(format!(
+                    "finalized override `{}` (`{}`) does not match installed `{}@{}`; run `lpm install` to re-resolve",
+                    entry.raw_key,
+                    entry.target.raw(),
+                    pkg.name,
+                    pkg.version,
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn finalized_importer_snapshot(
+    project_dir: &Path,
     package: &lpm_workspace::PackageJson,
     workspace: Option<&lpm_workspace::Workspace>,
     catalogs: &HashMap<String, HashMap<String, String>>,
     auto_install_peers: bool,
-) -> Result<lpm_lockfile::ImporterSnapshot, LpmError> {
+) -> Result<(lpm_lockfile::ImporterSnapshot, OverrideSet), LpmError> {
+    let workspace_root_for_overrides: Option<std::borrow::Cow<'_, lpm_workspace::PackageJson>> =
+        workspace.map(|ws| {
+            if ws.root == project_dir {
+                let mut root_pkg = ws.root_package.clone();
+                root_pkg.dependencies = package.dependencies.clone();
+                root_pkg.dev_dependencies = package.dev_dependencies.clone();
+                root_pkg.optional_dependencies = package.optional_dependencies.clone();
+                root_pkg.peer_dependencies = package.peer_dependencies.clone();
+                std::borrow::Cow::Owned(root_pkg)
+            } else {
+                std::borrow::Cow::Borrowed(&ws.root_package)
+            }
+        });
     let mut catalog_resolutions = Vec::new();
     let overrides = prepare_override_resolution_state(OverrideResolutionInput {
         package,
-        workspace_root: workspace.map(|workspace| &workspace.root_package),
+        workspace_root: workspace_root_for_overrides.as_deref(),
         catalog_resolutions: &mut catalog_resolutions,
     })?;
     let current_patches = package
@@ -3138,7 +3241,7 @@ fn finalized_importer_snapshot(
     let patch_fingerprint =
         (!current_patches.is_empty()).then(|| patch_state::compute_fingerprint(&current_patches));
 
-    Ok(validation::importer_snapshot_for_current_manifest(
+    let snapshot = validation::importer_snapshot_for_current_manifest(
         package,
         &overrides.lpm_overrides,
         overrides.overrides.as_ref(),
@@ -3147,5 +3250,6 @@ fn finalized_importer_snapshot(
         patch_fingerprint.as_deref(),
         overrides.package_extensions.fingerprint(),
         auto_install_peers,
-    ))
+    );
+    Ok((snapshot, overrides.override_set))
 }

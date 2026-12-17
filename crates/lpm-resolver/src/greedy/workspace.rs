@@ -105,9 +105,14 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
         )));
     }
     if overrides.has_removals() || overrides.has_parent_ranges() {
+        let reason = if overrides.has_removals() {
+            "override-removals"
+        } else {
+            "override-parent-ranges"
+        };
         tracing::debug!(
             importers = roots.len(),
-            reason = "override-removals",
+            reason,
             "workspace union resolution retained isolated importer fallbacks"
         );
         return Ok(WorkspaceResolveOutcome::RequiresIsolatedResolution);

@@ -278,17 +278,16 @@ async fn migrate_and_install(
     let pkg_json_path = cwd.join("package.json");
     let pkg = lpm_workspace::read_package_json(&pkg_json_path)
         .map_err(|e| LpmError::Workspace(format!("failed to read package.json: {e}")))?;
-    let overrides_plan = super::migrate_overrides::build_plan(&pkg)?;
+    let effective_root_pkg = lpm_workspace::read_workspace_root_package(cwd).ok();
+    let workspace_root_pkg = effective_root_pkg
+        .as_ref()
+        .or(workspace.as_ref().map(|ws| &ws.root_package));
+    let overrides_plan = super::migrate_overrides::build_plan_with_root(&pkg, workspace_root_pkg)?;
     let patches_plan = super::migrate_patches::build_plan(&pkg, cwd, &result.lockfile)?;
     let peer_rules_plan = super::migrate_peer_rules::build_plan(&pkg)?;
     let audit_config_plan = super::migrate_audit_config::build_plan(&pkg);
-    let effective_root_pkg = lpm_workspace::read_workspace_root_package(cwd).ok();
-    let package_extensions_plan = super::migrate_package_extensions::build_plan(
-        &pkg,
-        effective_root_pkg
-            .as_ref()
-            .or(workspace.as_ref().map(|ws| &ws.root_package)),
-    );
+    let package_extensions_plan =
+        super::migrate_package_extensions::build_plan(&pkg, workspace_root_pkg);
 
     if overrides_plan.has_blocking_errors() {
         render_overrides_plan_errors(&overrides_plan, json);

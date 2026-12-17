@@ -2879,15 +2879,19 @@ fn resolve_override_targets_in_map<'a>(
             } else {
                 root_trimmed.to_string()
             };
-            if expanded == "-"
-                || expanded.starts_with('$')
-                || lpm_resolver::exotic_subdep_kind(&expanded).is_some()
+            if expanded == "-" || expanded.starts_with('$') {
+                return Err(LpmError::PackageJson(format!(
+                    "invalid override `{raw_key}`: referenced `${ref_name}` resolves to unsupported specifier `{}` which cannot be used as an override target",
+                    lpm_resolver::spec_without_url_secrets(&expanded)
+                )));
+            }
+            if lpm_resolver::exotic_subdep_kind(&expanded).is_some()
                 || expanded.starts_with("workspace:")
                 || expanded.starts_with("npm:")
                 || expanded.starts_with("jsr:")
             {
                 return Err(LpmError::PackageJson(format!(
-                    "invalid override `{raw_key}`: referenced `${ref_name}` resolves to unsupported specifier `{}` which cannot be used as an override target",
+                    "invalid override `{raw_key}`: referenced `${ref_name}` resolves to non-registry specifier `{}` which cannot be used as an override target",
                     lpm_resolver::spec_without_url_secrets(&expanded)
                 )));
             }

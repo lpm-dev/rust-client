@@ -124,6 +124,11 @@ impl PnpmOverridesPlan {
     }
 }
 
+#[cfg(test)]
+pub fn build_plan(pkg: &PackageJson) -> Result<PnpmOverridesPlan, LpmError> {
+    build_plan_with_root(pkg, None)
+}
+
 /// Build the override-translation plan from a parsed `PackageJson`.
 ///
 /// Pure function: reads only the in-memory struct, never the
@@ -133,7 +138,10 @@ impl PnpmOverridesPlan {
 /// are non-fatal at the plan-construction layer — they're surfaced as
 /// blocking errors via the plan's `unsupported_shapes` / `parse_errors`
 /// fields so the caller can render all problems together.
-pub fn build_plan(pkg: &PackageJson) -> Result<PnpmOverridesPlan, LpmError> {
+pub fn build_plan_with_root(
+    pkg: &PackageJson,
+    workspace_root: Option<&PackageJson>,
+) -> Result<PnpmOverridesPlan, LpmError> {
     let pnpm = match pkg.pnpm.as_ref() {
         Some(p) => p,
         None => return Ok(PnpmOverridesPlan::default()),
@@ -157,6 +165,9 @@ pub fn build_plan(pkg: &PackageJson) -> Result<PnpmOverridesPlan, LpmError> {
         .unwrap_or_default();
 
     let mut plan = PnpmOverridesPlan::default();
+    let root_manifest = workspace_root.unwrap_or(pkg);
+    let catalogs = workspace_root.map_or(&pkg.catalogs, |root| &root.catalogs);
+    let mut validated_expanded: HashMap<String, String> = HashMap::new();
 
     for (key, value) in entries {
         let target = match value.as_str() {
@@ -176,8 +187,8 @@ pub fn build_plan(pkg: &PackageJson) -> Result<PnpmOverridesPlan, LpmError> {
         let single = HashMap::from([(key.clone(), target.clone())]);
         let expanded = match crate::commands::install::expand_override_map_references(
             &single,
-            pkg,
-            &pkg.catalogs,
+            root_manifest,
+            catalogs,
         ) {
             Ok(expanded) => expanded,
             Err(e) => {
@@ -198,6 +209,9 @@ pub fn build_plan(pkg: &PackageJson) -> Result<PnpmOverridesPlan, LpmError> {
             });
             continue;
         }
+        if let Some(expanded_target) = expanded.get(key) {
+            validated_expanded.insert(key.clone(), expanded_target.clone());
+        }
 
         // Conflict check at the raw key level.
         if let Some(existing) = lpm_overrides.get(key) {
@@ -214,6 +228,35 @@ pub fn build_plan(pkg: &PackageJson) -> Result<PnpmOverridesPlan, LpmError> {
         }
 
         plan.to_apply.insert(key.clone(), target);
+    }
+
+    // Also validate all migrated + existing `lpm.overrides` together so
+    // distinct raw keys that normalize to the same selector with conflicting
+    // targets (e.g. `foo@1>bar` vs `foo@1 > bar`) fail during migration
+    // rather than producing a manifest `lpm install` will reject.
+    if !validated_expanded.is_empty() {
+        let mut combined = validated_expanded;
+        if let Ok(expanded_existing) = crate::commands::install::expand_override_map_references(
+            &lpm_overrides,
+            root_manifest,
+            catalogs,
+        ) {
+            for (k, v) in expanded_existing.as_ref() {
+                combined.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        let empty = HashMap::new();
+        if let Err(e) = OverrideSet::parse(&combined, &empty, &empty) {
+            let (conflict_key, conflict_target) = plan.to_apply.iter().next().map_or_else(
+                || ("pnpm.overrides".to_string(), String::new()),
+                |(k, v)| (k.clone(), v.clone()),
+            );
+            plan.parse_errors.push(OverridesParseError {
+                key: conflict_key,
+                target: conflict_target,
+                error: e.to_string(),
+            });
+        }
     }
 
     Ok(plan)

@@ -974,3 +974,319 @@ async fn dollar_ref_to_latest_dist_tag_honors_latest_tag_ceiling() {
         "tagged-lib@2.0.0 exceeds latest dist-tag and must not be installed:\n{lockfile}"
     );
 }
+
+#[tokio::test]
+async fn file_dependency_with_conflicting_peer_requirement_installs_without_overrides() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "rx",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "plugin",
+            "version": "1.0.0",
+            "peerDependencies": { "rx": "^2.0.0" }
+        }),
+        &[],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "file-dep-peer-no-override",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-pkg": "file:./local-pkg",
+                "plugin": "^1.0.0"
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-pkg/package.json",
+        r#"{
+            "name": "local-pkg",
+            "version": "1.0.0",
+            "dependencies": { "rx": "1.0.0" }
+        }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install file dep with peer conflict");
+    assert!(
+        out.status.success(),
+        "install must succeed without lockfile validation failure:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn parent_ranged_path_removal_matches_promoted_file_dependency() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "kept-dep", "version": "1.0.0" }),
+        &[],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "file-dep-parent-ranged-removal",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-pkg": "file:./local-pkg"
+            },
+            "lpm": {
+                "overrides": {
+                    "local-pkg@1>dead-dep": "-"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-pkg/package.json",
+        r#"{
+            "name": "local-pkg",
+            "version": "1.0.0",
+            "dependencies": {
+                "dead-dep": "^1.0.0",
+                "kept-dep": "^1.0.0"
+            }
+        }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated"])
+        .output()
+        .expect("install with parent-ranged removal on file dep");
+    assert!(
+        out.status.success(),
+        "local-pkg@1>dead-dep: '-' must remove promoted dep from file:./local-pkg:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lockfile = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(lockfile.contains("name = \"kept-dep\""));
+    assert!(!lockfile.contains("name = \"dead-dep\""));
+}
+
+#[tokio::test]
+async fn uninstall_prunes_removed_peers_without_leaving_dangling_lockfile_entries() {
+    let mock = MockRegistry::start().await;
+    publish_versions(&mock, "legacy-peer", &[("1.0.0", serde_json::json!({}))]).await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "plugin-host",
+            "version": "1.0.0",
+            "peerDependencies": { "legacy-peer": "^1.0.0" }
+        }),
+        &[],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "other-dep", "version": "1.0.0" }),
+        &[],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "uninstall-removed-peers-test",
+            "version": "1.0.0",
+            "dependencies": {
+                "plugin-host": "^1.0.0",
+                "other-dep": "^1.0.0"
+            },
+            "lpm": {
+                "overrides": {
+                    "plugin-host>legacy-peer@1": "-"
+                }
+            }
+        }"#,
+    );
+
+    let install_out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated", "--strict-peer-dependencies"])
+        .output()
+        .expect("initial install");
+    assert!(install_out.status.success());
+
+    let uninstall_out = lpm_with_registry(&project, &mock.url())
+        .args(["uninstall", "plugin-host"])
+        .output()
+        .expect("uninstall plugin-host");
+    assert!(
+        uninstall_out.status.success(),
+        "uninstall must prune removed-peers cleanly:\n{}",
+        String::from_utf8_lossy(&uninstall_out.stderr)
+    );
+    let lockfile = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(!lockfile.contains("[removed-peers]"), "{lockfile}");
+
+    // Removing the final dependency must also clear removed-peers cleanly.
+    let uninstall_all = lpm_with_registry(&project, &mock.url())
+        .args(["uninstall", "other-dep"])
+        .output()
+        .expect("uninstall remaining dep");
+    assert!(
+        uninstall_all.status.success(),
+        "uninstalling final dep must succeed:\n{}",
+        String::from_utf8_lossy(&uninstall_all.stderr)
+    );
+}
+
+#[tokio::test]
+async fn tampered_removed_peers_without_manifest_override_fails_strict_peer_replay() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "plugin-host",
+            "version": "1.0.0",
+            "peerDependencies": { "missing-peer": "^1.0.0" }
+        }),
+        &[],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "tampered-removed-peers-test",
+            "version": "1.0.0",
+            "dependencies": {
+                "plugin-host": "^1.0.0"
+            },
+            "lpm": {
+                "autoInstallPeers": false
+            }
+        }"#,
+    );
+
+    let install_out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated"])
+        .output()
+        .expect("non-strict install");
+    assert!(
+        install_out.status.success(),
+        "non-strict install must succeed:\n{}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+
+    // Tamper lpm.lock to add `[removed-peers]` for `plugin-host` even though the
+    // manifest declares NO `"-"` override.
+    let lock_path = project.path().join("lpm.lock");
+    let mut lockfile =
+        lpm_lockfile::Lockfile::from_toml(&std::fs::read_to_string(&lock_path).unwrap()).unwrap();
+    let host_id = lockfile
+        .packages
+        .iter()
+        .find(|p| p.name == "plugin-host")
+        .and_then(|p| p.instance_id)
+        .expect("plugin-host instance id");
+    lockfile
+        .removed_peers
+        .insert(host_id, vec!["missing-peer".to_string()]);
+    std::fs::write(&lock_path, lockfile.to_toml().unwrap()).unwrap();
+
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let replay = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args([
+            "--offline",
+            "--frozen-lockfile",
+            "--linker",
+            "isolated",
+            "--strict-peer-dependencies",
+        ])
+        .output()
+        .expect("offline strict peer replay with tampered removed-peers");
+    assert!(
+        !replay.status.success(),
+        "tampered removed-peers without manifest override must fail strict replay"
+    );
+}
+
+#[tokio::test]
+async fn upgrade_dry_run_supports_pnpm_workspace_yaml_catalog_overrides() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "shared-lib",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("1.2.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+    publish_versions(
+        &mock,
+        "app-dep",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("1.1.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-yaml-catalog-upgrade",
+            "version": "1.0.0",
+            "dependencies": {
+                "app-dep": "1.0.0"
+            },
+            "overrides": {
+                "shared-lib": "catalog:"
+            }
+        }"#,
+    );
+    project.write_file(
+        "pnpm-workspace.yaml",
+        "packages:\n  - \"packages/*\"\ncatalog:\n  shared-lib: \"^1.0.0\"\n",
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{ "name": "member-a", "version": "1.0.0" }"#,
+    );
+
+    let install_out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("initial install");
+    assert!(
+        install_out.status.success(),
+        "initial install must succeed:\n{}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "ws-yaml-catalog-upgrade",
+            "version": "1.0.0",
+            "dependencies": {
+                "app-dep": "^1.0.0"
+            },
+            "overrides": {
+                "shared-lib": "catalog:"
+            }
+        }"#,
+    );
+
+    let upgrade_out = lpm_with_registry(&project, &mock.url())
+        .args(["upgrade", "--dry-run", "--json"])
+        .output()
+        .expect("upgrade --dry-run with pnpm-workspace.yaml catalog override");
+    assert!(
+        upgrade_out.status.success(),
+        "upgrade --dry-run must read pnpm-workspace.yaml catalogs:\n{}",
+        String::from_utf8_lossy(&upgrade_out.stderr)
+    );
+}

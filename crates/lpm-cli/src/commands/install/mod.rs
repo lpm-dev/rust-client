@@ -2154,6 +2154,19 @@ async fn run_with_options_under_store_lock(
         .into_iter()
         .collect();
 
+    let workspace_root_for_overrides: Option<std::borrow::Cow<'_, lpm_workspace::PackageJson>> =
+        workspace.as_deref().map(|ws| {
+            if ws.root == project_dir {
+                let mut root_pkg = ws.root_package.clone();
+                root_pkg.dependencies = pkg.dependencies.clone();
+                root_pkg.dev_dependencies = pkg.dev_dependencies.clone();
+                root_pkg.optional_dependencies = pkg.optional_dependencies.clone();
+                root_pkg.peer_dependencies = pkg.peer_dependencies.clone();
+                std::borrow::Cow::Owned(root_pkg)
+            } else {
+                std::borrow::Cow::Borrowed(&ws.root_package)
+            }
+        });
     let OverrideResolutionState {
         lpm_overrides,
         overrides,
@@ -2165,9 +2178,7 @@ async fn run_with_options_under_store_lock(
         package_extensions,
     } = prepare_override_resolution_state(OverrideResolutionInput {
         package: &pkg,
-        workspace_root: workspace
-            .as_deref()
-            .map(|workspace| &workspace.root_package),
+        workspace_root: workspace_root_for_overrides.as_deref(),
         catalog_resolutions: &mut catalog_resolutions,
     })?;
 
@@ -3517,29 +3528,8 @@ async fn run_with_options_under_store_lock(
                 &mut current_importer_snapshot,
                 &mut catalog_resolutions,
                 &mut dependency_catalog_resolution_count,
+                &mut override_set,
             )?;
-            let finalized_lpm_overrides: HashMap<String, String> = current_importer_snapshot
-                .lpm_overrides
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            let finalized_overrides: HashMap<String, String> = current_importer_snapshot
-                .overrides
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            let finalized_resolutions: HashMap<String, String> = current_importer_snapshot
-                .resolutions
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            if let Ok(refreshed_overrides) = OverrideSet::parse(
-                &finalized_lpm_overrides,
-                &finalized_overrides,
-                &finalized_resolutions,
-            ) {
-                override_set = refreshed_overrides;
-            }
         }
         finalized_in_pipeline = true;
         finalizer

@@ -658,7 +658,7 @@ pub struct Lockfile {
     pub ambient_peer_installs: Vec<String>,
     /// Peer requirements removed by `"-"` overrides, keyed by consumer package
     /// instance ID. Persisted so offline and frozen peer replay honors
-    /// range-qualified and source-backed peer removals without re-resolving.
+    /// range-qualified peer removals without re-resolving.
     #[serde(
         default,
         rename = "removed-peers",

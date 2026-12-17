@@ -90,7 +90,7 @@ fn is_semver_comparator_operand(token: &str) -> bool {
             return false;
         }
     }
-    if count == 0 || (prerelease.is_some() && count != 3) {
+    if count == 0 || (count == 1 && saw_wildcard) || (prerelease.is_some() && count != 3) {
         return false;
     }
     if let Some(pre) = prerelease
@@ -128,6 +128,14 @@ mod tests {
         assert_eq!(
             split_override_selector_segments("foo@1 > 7zip-bin"),
             vec!["foo@1 ", " 7zip-bin"]
+        );
+        assert_eq!(
+            split_override_selector_segments("foo@1 > x"),
+            vec!["foo@1 ", " x"]
+        );
+        assert_eq!(
+            split_override_selector_segments("foo@<2 > 1.x>bar"),
+            vec!["foo@<2 > 1.x", "bar"]
         );
     }
 }

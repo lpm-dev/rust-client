@@ -202,6 +202,18 @@ impl OverrideTarget {
     pub fn is_remove(&self) -> bool {
         matches!(self, OverrideTarget::Remove)
     }
+
+    pub(crate) fn semantically_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                OverrideTarget::PinnedVersion { version: a, .. },
+                OverrideTarget::PinnedVersion { version: b, .. },
+            ) => a == b,
+            (OverrideTarget::Range { raw: a, .. }, OverrideTarget::Range { raw: b, .. }) => a == b,
+            (OverrideTarget::Remove, OverrideTarget::Remove) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Wrapper around [`NpmRange`] that adds `Clone + Eq` based on the raw
@@ -221,12 +233,20 @@ impl NpmRangeMatcher {
             input: input.to_string(),
             detail: e,
         })?;
-        // Use StrictVersionReq when it parses so contradictory conjunctions like
-        // `>=1.0.0 <1.0.0` evaluate empty rather than falling back to `*`.
-        let strict = if inner.dist_tag().is_some() {
+        // Only engage StrictVersionReq when CompactRange hit its node-semver
+        // fallback path: fast-path comparators never suffer from node-semver's
+        // contradictory-conjunction `*` fallback, and staying on CompactRange
+        // avoids per-check node_semver conversions on the hot path.
+        let strict = if inner.dist_tag().is_some() || !inner.is_fallback() {
             None
         } else {
-            lpm_semver::StrictVersionReq::parse(input.trim()).ok()
+            let trimmed = input.trim();
+            lpm_semver::StrictVersionReq::parse(trimmed)
+                .ok()
+                .or_else(|| {
+                    let normalized = normalize_loose_range_for_strict(trimmed);
+                    lpm_semver::StrictVersionReq::parse(&normalized).ok()
+                })
         };
         Ok(NpmRangeMatcher {
             raw: input.to_string(),
@@ -460,7 +480,7 @@ impl OverrideSet {
                     normalized_selector_key(&entry.selector),
                 );
                 if let Some(existing) = parsed.get(&key) {
-                    if existing.target != entry.target {
+                    if !existing.target.semantically_eq(&entry.target) {
                         return Err(OverrideError::ConflictingSelectors {
                             origin: source.display().to_string(),
                             first_key: existing.raw_key.clone(),
@@ -759,6 +779,40 @@ impl OverrideSet {
         Some(entry)
     }
 
+    /// True if any declared `"-"` override rule could apply to `(canonical_name,
+    /// parent_canonical, parent_version)`, ignoring leaf version filters (which
+    /// cannot be re-evaluated offline once the peer has been removed).
+    pub fn has_any_removal_matching(
+        &self,
+        canonical_name: &str,
+        parent_canonical: Option<&str>,
+        parent_version: Option<&NpmVersion>,
+    ) -> bool {
+        if !self.has_removals || !self.may_match_package(canonical_name) {
+            return false;
+        }
+        self.entries.iter().any(|entry| {
+            entry.target.is_remove()
+                && match &entry.selector {
+                    OverrideSelector::Name { name } | OverrideSelector::NameRange { name, .. } => {
+                        name == canonical_name
+                    }
+                    OverrideSelector::Path {
+                        parent,
+                        parent_range,
+                        name,
+                        ..
+                    } => {
+                        name == canonical_name
+                            && parent_canonical.is_some_and(|p| p == parent)
+                            && parent_range
+                                .as_ref()
+                                .is_none_or(|pr| parent_version.is_some_and(|pv| pr.satisfies(pv)))
+                    }
+                }
+        })
+    }
+
     /// Record an applied override. Called from `choose_version` after
     /// the resolver changed the selected version. Unchanged selections are
     /// omitted because reporting them as applied work is misleading.
@@ -855,6 +909,54 @@ pub enum OverrideError {
 }
 
 // ── Internal parser helpers ──────────────────────────────────────────
+
+/// Normalize loose npm range tokens (`V1.0.0`, `02.0.0`) so `StrictVersionReq`
+/// can evaluate contradictory conjunctions without falling back to `node_semver`'s `*`.
+fn normalize_loose_range_for_strict(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (idx, token) in input.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if matches!(token, "||" | "-") {
+            out.push_str(token);
+            continue;
+        }
+        let prefix_len = token
+            .bytes()
+            .take_while(|b| matches!(b, b'>' | b'<' | b'=' | b'~' | b'^'))
+            .count();
+        let (op, rest) = token.split_at(prefix_len);
+        out.push_str(op);
+        let rest = rest.strip_prefix(['v', 'V']).unwrap_or(rest);
+        let (without_build, build) = rest
+            .split_once('+')
+            .map_or((rest, None), |(a, b)| (a, Some(b)));
+        let (core, pre) = without_build
+            .split_once('-')
+            .map_or((without_build, None), |(a, b)| (a, Some(b)));
+        for (p_idx, part) in core.split('.').enumerate() {
+            if p_idx > 0 {
+                out.push('.');
+            }
+            if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+                let trimmed = part.trim_start_matches('0');
+                out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
+            } else {
+                out.push_str(part);
+            }
+        }
+        if let Some(pre) = pre {
+            out.push('-');
+            out.push_str(pre);
+        }
+        if let Some(build) = build {
+            out.push('+');
+            out.push_str(build);
+        }
+    }
+    out
+}
 
 /// Parse a single `(raw_key, raw_target)` pair into an [`OverrideEntry`].
 fn parse_one(

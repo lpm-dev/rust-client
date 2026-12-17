@@ -218,6 +218,13 @@ impl CompactRange {
         })
     }
 
+    /// Whether this range fell back to `node_semver::Range` instead of the
+    /// zero-allocation fast path.
+    #[inline]
+    pub fn is_fallback(&self) -> bool {
+        matches!(self.matcher, RangeMatcher::Fallback(_))
+    }
+
     /// Check if `version` satisfies this range.
     #[inline]
     pub fn matches(&self, version: &Version) -> bool {

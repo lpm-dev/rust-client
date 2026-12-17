@@ -211,53 +211,76 @@ pub async fn run(
         .map(|config| config.patched_dependencies.clone())
         .unwrap_or_default();
     let empty_overrides = HashMap::new();
-    let workspace_root_pkg = crate::workspace_discovery_cache::discover_workspace(project_dir)
+    let discovered_workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
         .ok()
-        .flatten()
-        .and_then(|ws| lpm_workspace::read_package_json(&ws.root.join("package.json")).ok());
-    let root_manifest = workspace_root_pkg.as_ref().unwrap_or(&package_json);
-    let override_catalogs = &root_manifest.catalogs;
-    let raw_lpm_overrides = package_json
-        .lpm
+        .flatten();
+    let is_root_manifest = discovered_workspace
         .as_ref()
-        .map_or(&empty_overrides, |config| &config.overrides);
+        .is_none_or(|ws| ws.root == project_dir);
+    let workspace_root_pkg = discovered_workspace.as_ref().map(|ws| &ws.root_package);
+    let root_manifest = if is_root_manifest {
+        &package_json
+    } else {
+        workspace_root_pkg.unwrap_or(&package_json)
+    };
+    let override_catalogs = workspace_root_pkg.map_or(&package_json.catalogs, |ws| &ws.catalogs);
+    let merge_override_source = |pkg_map: &HashMap<String, String>,
+                                 root_map: Option<&HashMap<String, String>>|
+     -> HashMap<String, String> {
+        let mut merged = root_map.cloned().unwrap_or_default();
+        merged.extend(pkg_map.iter().map(|(k, v)| (k.clone(), v.clone())));
+        merged
+    };
+    let raw_lpm_overrides = merge_override_source(
+        package_json
+            .lpm
+            .as_ref()
+            .map_or(&empty_overrides, |config| &config.overrides),
+        workspace_root_pkg
+            .and_then(|root| root.lpm.as_ref())
+            .map(|lpm| &lpm.overrides),
+    );
+    let raw_npm_overrides = merge_override_source(
+        &package_json.overrides,
+        workspace_root_pkg.map(|root| &root.overrides),
+    );
+    let raw_resolutions = merge_override_source(
+        &package_json.resolutions,
+        workspace_root_pkg.map(|root| &root.resolutions),
+    );
     let mut root_ref_overrides: HashMap<(lpm_resolver::OverrideSource, String), String> =
         HashMap::new();
-    for (source, map) in [
-        (
-            lpm_resolver::OverrideSource::LpmOverrides,
-            raw_lpm_overrides,
-        ),
-        (
-            lpm_resolver::OverrideSource::Overrides,
-            &package_json.overrides,
-        ),
-        (
-            lpm_resolver::OverrideSource::Resolutions,
-            &package_json.resolutions,
-        ),
-    ] {
-        for (raw_key, raw_target) in map {
-            if let Some(ref_name) = raw_target.trim().strip_prefix('$')
-                && !ref_name.is_empty()
-                && !ref_name.starts_with('$')
-            {
-                root_ref_overrides.insert((source, raw_key.clone()), ref_name.to_string());
+    if is_root_manifest {
+        for (source, map) in [
+            (
+                lpm_resolver::OverrideSource::LpmOverrides,
+                &raw_lpm_overrides,
+            ),
+            (lpm_resolver::OverrideSource::Overrides, &raw_npm_overrides),
+            (lpm_resolver::OverrideSource::Resolutions, &raw_resolutions),
+        ] {
+            for (raw_key, raw_target) in map {
+                if let Some(ref_name) = raw_target.trim().strip_prefix('$')
+                    && !ref_name.is_empty()
+                    && !ref_name.starts_with('$')
+                {
+                    root_ref_overrides.insert((source, raw_key.clone()), ref_name.to_string());
+                }
             }
         }
     }
     let expanded_lpm_overrides = crate::commands::install::expand_override_map_references(
-        raw_lpm_overrides,
+        &raw_lpm_overrides,
         root_manifest,
         override_catalogs,
     )?;
     let expanded_overrides = crate::commands::install::expand_override_map_references(
-        &package_json.overrides,
+        &raw_npm_overrides,
         root_manifest,
         override_catalogs,
     )?;
     let expanded_resolutions = crate::commands::install::expand_override_map_references(
-        &package_json.resolutions,
+        &raw_resolutions,
         root_manifest,
         override_catalogs,
     )?;
