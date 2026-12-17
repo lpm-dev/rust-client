@@ -1221,10 +1221,7 @@ pub(crate) fn list_listening_ports_for_pids_direct_until(
         return Some(PidListeners::default());
     }
     #[cfg(target_os = "linux")]
-    let scan = {
-        let _ = deadline;
-        list_listening_ports_linux_for_pids(pids)?
-    };
+    let scan = list_listening_ports_linux_for_pids(pids, deadline)?;
     #[cfg(target_os = "macos")]
     let scan = query_listening_ports_macos_for_pids(pids, deadline);
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -1371,6 +1368,24 @@ impl ProcessIdentity {
         &self.0
     }
 
+    /// Whether `self` and `other` identify the same OS process even if it
+    /// replaced its image with `exec`, which bumps `id_version` on macOS while
+    /// keeping `unique_id` unchanged.
+    pub(crate) fn same_process_across_exec(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        let parse_macos = |raw: &str| -> Option<(u64, i32)> {
+            let rest = raw.strip_prefix("macos:")?;
+            let (unique_id, id_version) = rest.split_once(':')?;
+            Some((unique_id.parse().ok()?, id_version.parse().ok()?))
+        };
+        match (parse_macos(&self.0), parse_macos(&other.0)) {
+            (Some((a_uid, _)), Some((b_uid, _))) => a_uid == b_uid,
+            _ => false,
+        }
+    }
+
     /// Whether another platform's CLI recorded this identity, so its
     /// process is not one of this system's.
     pub(crate) fn recorded_on_another_platform(&self) -> bool {
@@ -1415,6 +1430,14 @@ impl DescendantProcessSnapshot {
 
     pub(crate) fn contains(&self, pid: u32) -> bool {
         self.identities.contains_key(&pid)
+    }
+
+    pub(crate) fn identity(&self, pid: u32) -> Option<&ProcessIdentity> {
+        self.identities.get(&pid).and_then(Option::as_ref)
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        !self.uncertain_descendants
     }
 
     pub(crate) fn contains_same_process(
@@ -3409,8 +3432,7 @@ fn query_listening_ports_unix_for_pids(
 ) -> Vec<ListeningPort> {
     #[cfg(target_os = "linux")]
     {
-        let _ = deadline;
-        list_listening_ports_linux_for_pids(pids).map_or_else(Vec::new, |scan| scan.rows)
+        list_listening_ports_linux_for_pids(pids, deadline).map_or_else(Vec::new, |scan| scan.rows)
     }
     #[cfg(target_os = "macos")]
     {
@@ -4070,8 +4092,14 @@ fn list_listening_ports_linux() -> Vec<ListeningPort> {
 
 #[cfg(target_os = "linux")]
 /// The listeners of `pids`; `None` when a TCP table that exists couldn't be
-/// read.
-fn list_listening_ports_linux_for_pids(pids: &HashSet<u32>) -> Option<PidListeners> {
+/// read or `deadline` elapsed before reading started.
+fn list_listening_ports_linux_for_pids(
+    pids: &HashSet<u32>,
+    deadline: std::time::Instant,
+) -> Option<PidListeners> {
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
     let by_inode = linux_listening_socket_index_from(&LINUX_TCP_TABLES)?;
     if by_inode.is_empty() {
         return Some(PidListeners::default());
@@ -4087,7 +4115,13 @@ fn list_listening_ports_linux_for_pids(pids: &HashSet<u32>) -> Option<PidListene
     let mut seen = HashSet::<ListeningSocketIdentity>::with_capacity(pids.len());
     let mut matched_inodes = HashSet::with_capacity(pids.len());
     let mut proc_dir = PathBuf::with_capacity(16);
+    let mut timed_out = false;
     for &pid in pids {
+        if timed_out || std::time::Instant::now() >= deadline {
+            timed_out = true;
+            scan.unread.insert(pid);
+            continue;
+        }
         proc_dir.clear();
         proc_dir.push("/proc");
         proc_dir.push(pid.to_string());
@@ -5732,6 +5766,21 @@ mod tests {
 
         assert_eq!(token.values[5], 42);
         assert_eq!(token.values[7], 7);
+    }
+
+    #[test]
+    fn process_identity_matches_same_macos_unique_id_across_exec_version_bump() {
+        let before_exec = ProcessIdentity("macos:9001:7".to_string());
+        let after_exec = ProcessIdentity("macos:9001:8".to_string());
+        let reused_pid = ProcessIdentity("macos:9002:8".to_string());
+        let linux_a = ProcessIdentity("linux:boot:100".to_string());
+        let linux_b = ProcessIdentity("linux:boot:101".to_string());
+
+        assert!(before_exec.same_process_across_exec(&before_exec));
+        assert!(before_exec.same_process_across_exec(&after_exec));
+        assert!(!before_exec.same_process_across_exec(&reused_pid));
+        assert!(linux_a.same_process_across_exec(&linux_a));
+        assert!(!linux_a.same_process_across_exec(&linux_b));
     }
 
     #[cfg(all(unix, not(target_os = "linux")))]

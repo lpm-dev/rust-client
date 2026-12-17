@@ -553,7 +553,11 @@ fn parse_loopback_authority(authority: &str, scheme: LocalScheme) -> Option<(Vec
     Some((addresses, port))
 }
 
-fn loopback_targets(scheme: LocalScheme, port: u16, base_path: &str) -> Vec<LocalTarget> {
+pub(crate) fn loopback_targets(
+    scheme: LocalScheme,
+    port: u16,
+    base_path: &str,
+) -> Vec<LocalTarget> {
     loopback_targets_from(
         vec![
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -608,7 +612,7 @@ fn push_unique_target(targets: &mut Vec<LocalTarget>, candidate: LocalTarget) {
     }
 }
 
-fn target_is_reachable(target: &LocalTarget) -> bool {
+pub(crate) fn target_is_reachable(target: &LocalTarget) -> bool {
     TcpStream::connect_timeout(
         &std::net::SocketAddr::new(target.address, target.port),
         Duration::from_millis(200),
@@ -616,11 +620,14 @@ fn target_is_reachable(target: &LocalTarget) -> bool {
     .is_ok()
 }
 
-fn listener_matches_target(listener: &ports::ListeningPort, target: &LocalTarget) -> bool {
+pub(crate) fn listener_matches_target(
+    listener: &ports::ListeningPort,
+    target: &LocalTarget,
+) -> bool {
     listener.listens_on(target.address, target.port)
 }
 
-fn listener_remains_owned_after_reachability(
+pub(crate) fn listener_remains_owned_after_reachability(
     initial_listener: &ports::ListeningPort,
     target: &LocalTarget,
     reachability: impl FnOnce() -> bool,

@@ -231,12 +231,16 @@ pub(super) fn non_empty_env(name: &str) -> Option<String> {
 pub(crate) fn remote_cache_requested(
     lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
 ) -> bool {
+    remote_cache_requested_from_config(lpm_config.and_then(|cfg| cfg.remote_cache.as_ref()))
+}
+
+fn remote_cache_requested_from_config(
+    remote_config: Option<&lpm_runner::lpm_json::RemoteCacheConfig>,
+) -> bool {
     if let Some(enabled) = env_flag("LPM_REMOTE_CACHE") {
         return enabled;
     }
-    lpm_config
-        .and_then(|cfg| cfg.remote_cache.as_ref())
-        .is_some_and(|remote| remote.enabled)
+    remote_config.is_some_and(|remote| remote.enabled)
 }
 
 pub(super) fn resolve_base_url(
@@ -309,30 +313,56 @@ pub(crate) fn session_task_cache_policy(
     lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     personal_overrides: bool,
 ) -> lpm_runner::dev_session::TaskCachePolicy {
-    use lpm_runner::dev_session::RemoteTaskCachePolicy;
-
     let cacheable_tasks = lpm_config.is_some_and(|config| {
         config
             .tasks
             .values()
             .any(|task| task.cache && !task.outputs.is_empty())
     });
-    let remote = if !remote_cache_requested(lpm_config) {
+    session_task_cache_policy_from_parts(
+        home,
+        cacheable_tasks,
+        lpm_config.and_then(|cfg| cfg.remote_cache.as_ref()),
+        personal_overrides,
+    )
+}
+
+pub(crate) fn session_task_cache_policy_from_snapshot(
+    home: &LpmRoot,
+    snapshot: Option<&lpm_runner::passive_session::PassiveTaskCacheConfig>,
+    personal_overrides: bool,
+) -> lpm_runner::dev_session::TaskCachePolicy {
+    session_task_cache_policy_from_parts(
+        home,
+        snapshot.is_some_and(|snapshot| snapshot.cacheable_tasks),
+        snapshot.and_then(|snapshot| snapshot.remote_cache.as_ref()),
+        personal_overrides,
+    )
+}
+
+fn session_task_cache_policy_from_parts(
+    home: &LpmRoot,
+    cacheable_tasks: bool,
+    remote_config: Option<&lpm_runner::lpm_json::RemoteCacheConfig>,
+    personal_overrides: bool,
+) -> lpm_runner::dev_session::TaskCachePolicy {
+    use lpm_runner::dev_session::RemoteTaskCachePolicy;
+
+    let remote = if !remote_cache_requested_from_config(remote_config) {
         RemoteTaskCachePolicy::Off
     } else {
-        let config = lpm_config.and_then(|cfg| cfg.remote_cache.as_ref());
-        match resolve_provider(config) {
+        match resolve_provider(remote_config) {
             Err(_) => RemoteTaskCachePolicy::Invalid,
             Ok(provider) if personal_overrides => RemoteTaskCachePolicy::LocalOnly {
                 provider: provider.as_str().to_owned(),
             },
             Ok(provider) => {
-                let config = config_for_provider(config, provider);
+                let config = config_for_provider(remote_config, provider);
                 let config = config.as_deref();
                 // A checkout `lpm run` would refuse never borrows another
                 // checkout's healthy check of the same account.
                 match check_offline(config, provider, None)
-                    .and_then(|()| session_cache_account(home, lpm_config))
+                    .and_then(|()| session_cache_account_from_remote_config(home, remote_config))
                 {
                     Ok(account) => RemoteTaskCachePolicy::Remote {
                         provider: provider.as_str().to_owned(),
@@ -365,9 +395,18 @@ pub(crate) fn session_cache_account(
     root: &LpmRoot,
     lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
 ) -> Result<String, String> {
+    session_cache_account_from_remote_config(
+        root,
+        lpm_config.and_then(|cfg| cfg.remote_cache.as_ref()),
+    )
+}
+
+fn session_cache_account_from_remote_config(
+    root: &LpmRoot,
+    config: Option<&lpm_runner::lpm_json::RemoteCacheConfig>,
+) -> Result<String, String> {
     use lpm_sessions::cache_check::{AccountScope, account_key};
 
-    let config = lpm_config.and_then(|cfg| cfg.remote_cache.as_ref());
     let provider = resolve_provider(config)?;
     let own_config = config_for_provider(config, provider);
     let own_config = own_config.as_deref();

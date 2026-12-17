@@ -22,6 +22,7 @@ expression: listed
         "path": "[PATH]"
       },
       "service": null,
+      "script": null,
       "state": "ready",
       "readiness": "listener",
       "started_at_ms": "[TIME]",

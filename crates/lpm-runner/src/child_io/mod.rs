@@ -227,18 +227,33 @@ pub fn run_with_signals(
     signals: &ExecutionSignals,
     arg0: Option<&OsStr>,
 ) -> Result<ExitStatus, LpmError> {
+    run_with_signals_observed(command, signals, arg0, None)
+}
+
+pub(crate) fn run_with_signals_observed(
+    command: &mut Command,
+    signals: &ExecutionSignals,
+    arg0: Option<&OsStr>,
+    on_spawn: Option<&mut dyn FnMut(u32, bool)>,
+) -> Result<ExitStatus, LpmError> {
     if !lpm_common::secret_mask::has_active_patterns() {
-        return run_inherited_fast_path_with_signals(command, signals);
+        return run_inherited_fast_path_with_signals(command, signals, on_spawn);
     }
     let merged = lpm_common::secret_mask::active_merged_pattern_set();
     if merged.is_empty() {
-        return run_inherited_fast_path_with_signals(command, signals);
+        return run_inherited_fast_path_with_signals(command, signals, on_spawn);
     }
     let options = ChildIoOptions {
         arg0,
         timers: InterposerTimers::default(),
     };
-    run_interposed(command, merged, StopControl::Signals(signals), options)
+    run_interposed(
+        command,
+        merged,
+        StopControl::Signals(signals),
+        options,
+        on_spawn,
+    )
 }
 
 /// Runs `command` in the foreground with cancellation polled via
@@ -260,7 +275,13 @@ pub fn run_cancellable(
         arg0,
         timers: InterposerTimers::default(),
     };
-    run_interposed(command, merged, StopControl::Flag(stop_requested), options)
+    run_interposed(
+        command,
+        merged,
+        StopControl::Flag(stop_requested),
+        options,
+        None,
+    )
 }
 
 /// Runs `command` through the interposer with an explicit pattern slice
@@ -273,14 +294,21 @@ pub fn run_with_patterns(
 ) -> Result<ExitStatus, LpmError> {
     let merged = PatternSet::merge(patterns);
     if merged.is_empty() {
-        return run_inherited_fast_path_with_signals(command, signals);
+        return run_inherited_fast_path_with_signals(command, signals, None);
     }
-    run_interposed(command, merged, StopControl::Signals(signals), options)
+    run_interposed(
+        command,
+        merged,
+        StopControl::Signals(signals),
+        options,
+        None,
+    )
 }
 
 fn run_inherited_fast_path_with_signals(
     command: &mut Command,
     signals: &ExecutionSignals,
+    on_spawn: Option<&mut dyn FnMut(u32, bool)>,
 ) -> Result<ExitStatus, LpmError> {
     let wait = signals.prepare_wait()?;
     command
@@ -289,7 +317,16 @@ fn run_inherited_fast_path_with_signals(
         .stderr(std::process::Stdio::inherit());
     let _directory = crate::shell::reach_directory_through_drive(command)?;
     let mut child = crate::env_access::spawn(command)?;
-    wait.wait(&mut child)
+    if let Some(notify) = on_spawn {
+        let mut on_long_lived = |pid: u32| notify(pid, true);
+        wait.wait_with_long_lived_hook(
+            &mut child,
+            crate::passive_session::INITIAL_DELAY,
+            &mut on_long_lived,
+        )
+    } else {
+        wait.wait(&mut child)
+    }
 }
 
 fn run_inherited_fast_path_cancellable(
@@ -323,14 +360,15 @@ fn run_interposed(
     patterns: Arc<PatternSet>,
     stop: StopControl<'_>,
     options: ChildIoOptions<'_>,
+    on_spawn: Option<&mut dyn FnMut(u32, bool)>,
 ) -> Result<ExitStatus, LpmError> {
     #[cfg(unix)]
     {
-        unix::run(command, patterns, stop, options, None)
+        unix::run(command, patterns, stop, options, None, on_spawn)
     }
     #[cfg(not(unix))]
     {
-        fallback::run(command, patterns, stop, options)
+        fallback::run(command, patterns, stop, options, on_spawn)
     }
 }
 

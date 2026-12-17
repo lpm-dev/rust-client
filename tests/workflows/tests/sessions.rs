@@ -242,10 +242,7 @@ fn sessions_list_reports_an_explicit_empty_state() {
     assert!(human.status.success());
     let stdout = String::from_utf8_lossy(&human.stdout);
     assert!(stdout.contains("0 running"), "{stdout}");
-    assert!(
-        stdout.contains("No lpm dev sessions are running"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("No sessions are running"), "{stdout}");
 }
 
 #[test]
@@ -603,7 +600,7 @@ fn sessions_list_reports_unreadable_records_as_partial_discovery_and_keeps_them(
         .expect("failed to run lpm sessions list");
     let stdout = String::from_utf8_lossy(&human.stdout);
     assert!(
-        !stdout.contains("No lpm dev sessions are running"),
+        !stdout.contains("No sessions are running"),
         "a list that could not read every record said none run: {stdout}"
     );
     let stderr = String::from_utf8_lossy(&human.stderr);
@@ -656,4 +653,491 @@ fn sessions_without_a_terminal_lists_instead_of_opening_the_menu() {
         menu_files.is_empty(),
         "lpm sessions with piped output started the menu: {menu_files:?}"
     );
+}
+
+fn start_script_server(
+    project: &TempProject,
+    directory: &Path,
+    port: u16,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> DevServer {
+    let mut command = lpm_spawnable(project);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    command
+        .current_dir(directory)
+        .args(args)
+        .env("PORT", port.to_string())
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITLAB_CI")
+        .env_remove("BUILDKITE")
+        .env_remove("CIRCLECI")
+        .env_remove("LPM_NO_SESSION")
+        .env_remove("LPM_SCRIPT_CHILD")
+        .env_remove("LPM_REMOTE_CACHE");
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let child = command
+        .spawn()
+        .expect("failed to start script server via lpm");
+    DevServer {
+        child: Some(child),
+        sessions_dir: project.home().join(".lpm").join("dev-sessions"),
+    }
+}
+
+fn wait_for_port_open(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "server did not start listening on port {port}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn script_shortcut_start_publishes_a_verified_session_with_script_label_and_cleans_up_on_exit() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("api");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(
+        checkout.join("package.json"),
+        r#"{"name":"storefront-api","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    )
+    .unwrap();
+    let stoppable_server_js = r#"
+const fs = require("fs");
+const net = require("net");
+const server = net.createServer();
+server.listen(Number(process.env.PORT), "127.0.0.1", () => {
+  const timer = setInterval(() => {
+    if (fs.existsSync("stop.flag")) {
+      clearInterval(timer);
+      server.close(() => process.exit(0));
+    }
+  }, 50);
+  setTimeout(() => {
+    clearInterval(timer);
+    server.close(() => process.exit(0));
+  }, 20000);
+});
+"#;
+    std::fs::write(checkout.join("server.js"), stoppable_server_js).unwrap();
+    let port = free_port();
+
+    let mut server = start_script_server(&project, &checkout, port, &["start"], &[]);
+    let listed = wait_for_ready_sessions(&project, 1);
+    let session = &listed["sessions"][0];
+    assert_eq!(session["service"], serde_json::Value::Null);
+    assert_eq!(session["script"], "start");
+    assert_eq!(session["readiness"], "listener");
+    assert_eq!(
+        session["preview"]["url"],
+        format!("http://127.0.0.1:{port}/")
+    );
+    assert_eq!(session["preview"]["listening"], true);
+
+    let human = lpm(&project)
+        .args(["sessions", "list"])
+        .output()
+        .expect("failed to run lpm sessions list");
+    assert!(human.status.success());
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.contains("· start"),
+        "expected script name in terminal list:\n{stdout}"
+    );
+
+    // Signal the server to exit cleanly so `lpm start` unwinds normally on all
+    // platforms (including Windows, where `DevServer::drop` hard-kills).
+    std::fs::write(checkout.join("stop.flag"), "stop").unwrap();
+    let child = server.child.as_mut().unwrap();
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "expected clean exit from lpm start, got {status}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "lpm start did not exit after stop.flag was written"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(server);
+
+    // Assert the `.json` record file itself was removed on disk (not merely
+    // pruned during `lpm sessions list`).
+    let sessions_dir = project.home().join(".lpm").join("dev-sessions");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining: Vec<_> = std::fs::read_dir(&sessions_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
+            .collect();
+        if remaining.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "passive session record file remained on disk after lpm start exited: {remaining:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn explicit_lpm_run_preview_publishes_a_verified_session_with_script_label() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("web");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(
+        checkout.join("package.json"),
+        r#"{"name":"web-app","version":"1.0.0","scripts":{"preview":"node server.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(checkout.join("server.js"), SERVER_JS).unwrap();
+    let port = free_port();
+
+    let _server = start_script_server(&project, &checkout, port, &["run", "preview"], &[]);
+    let listed = wait_for_ready_sessions(&project, 1);
+    let session = &listed["sessions"][0];
+    assert_eq!(session["script"], "preview");
+    assert_eq!(session["service"], serde_json::Value::Null);
+    assert_eq!(
+        session["preview"]["url"],
+        format!("http://127.0.0.1:{port}/")
+    );
+}
+
+#[test]
+fn one_shot_build_and_excluded_test_scripts_do_not_publish_sessions() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("app");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(
+        checkout.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","scripts":{"build":"node -e \"setTimeout(() => {}, 900)\"","test":"node server.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(checkout.join("server.js"), SERVER_JS).unwrap();
+
+    let build = lpm(&project)
+        .current_dir(&checkout)
+        .arg("build")
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITLAB_CI")
+        .env_remove("BUILDKITE")
+        .env_remove("CIRCLECI")
+        .env_remove("LPM_NO_SESSION")
+        .env_remove("LPM_SCRIPT_CHILD")
+        .output()
+        .expect("failed to run lpm build");
+    assert!(build.status.success());
+    assert_eq!(sessions_json(&project)["count"], 0);
+
+    let port = free_port();
+    let _test_server = start_script_server(&project, &checkout, port, &["run", "test"], &[]);
+    wait_for_port_open(port);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        sessions_json(&project)["count"],
+        0,
+        "excluded test script should not publish a passive session"
+    );
+}
+
+#[test]
+fn ci_and_lpm_no_session_suppress_passive_script_session_publishing() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("app");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(
+        checkout.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(checkout.join("server.js"), SERVER_JS).unwrap();
+
+    for (key, value) in [("LPM_NO_SESSION", "1"), ("CI", "true")] {
+        let port = free_port();
+        let _server = start_script_server(&project, &checkout, port, &["start"], &[(key, value)]);
+        wait_for_port_open(port);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(
+            sessions_json(&project)["count"],
+            0,
+            "{key}={value} should suppress passive script session publishing"
+        );
+    }
+}
+
+#[test]
+fn nested_script_invocation_publishes_only_one_session() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("nested");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let lpm_bin = support::lpm_binary();
+    let start_cmd = format!("\"{}\" run serve", lpm_bin.display());
+    let pkg = serde_json::json!({
+        "name": "nested-app",
+        "version": "1.0.0",
+        "scripts": {
+            "start": start_cmd,
+            "serve": "node server.js"
+        }
+    });
+    std::fs::write(
+        checkout.join("package.json"),
+        serde_json::to_string_pretty(&pkg).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(checkout.join("server.js"), SERVER_JS).unwrap();
+    let port = free_port();
+
+    let _server = start_script_server(&project, &checkout, port, &["start"], &[]);
+    let listed = wait_for_ready_sessions(&project, 1);
+    std::thread::sleep(Duration::from_millis(1200));
+    let listed_again = sessions_json(&project);
+
+    assert_eq!(listed["count"], 1);
+    assert_eq!(
+        listed_again["count"], 1,
+        "nested script invocation published duplicate sessions: {listed_again:#}"
+    );
+    assert_eq!(listed_again["sessions"][0]["script"], "start");
+}
+
+#[test]
+fn passive_discovery_never_opens_an_unsolicited_tcp_connection_to_a_single_client_server() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("single-client");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let single_client_js = r#"
+const net = require("net");
+let connections = 0;
+const server = net.createServer((socket) => {
+  connections += 1;
+  socket.end();
+  server.close(() => process.exit(42));
+});
+server.listen(Number(process.env.PORT), "127.0.0.1", () => {
+  setTimeout(() => server.close(() => process.exit(connections === 0 ? 0 : 42)), 20000);
+});
+"#;
+    std::fs::write(
+        checkout.join("package.json"),
+        r#"{"name":"single-client","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(checkout.join("server.js"), single_client_js).unwrap();
+    let port = free_port();
+
+    let mut server = start_script_server(&project, &checkout, port, &["start"], &[]);
+    let listed = wait_for_ready_sessions(&project, 1);
+    assert_eq!(listed["sessions"][0]["script"], "start");
+
+    // Child must still be alive (not killed by an unsolicited TCP probe).
+    assert!(
+        server.child.as_mut().unwrap().try_wait().unwrap().is_none(),
+        "single-client server exited because passive discovery opened a TCP connection"
+    );
+}
+
+#[test]
+fn script_wrapping_lpm_dev_publishes_only_the_native_dev_session() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("wrapped-dev");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let lpm_bin = support::lpm_binary();
+    let port = free_port();
+    let start_cmd = format!(
+        "\"{}\" dev --no-install --no-open --port {port}",
+        lpm_bin.display()
+    );
+    let pkg = serde_json::json!({
+        "name": "wrapped-dev",
+        "version": "1.0.0",
+        "scripts": {
+            "start": start_cmd,
+            "dev": "node server.js"
+        }
+    });
+    std::fs::write(
+        checkout.join("package.json"),
+        serde_json::to_string_pretty(&pkg).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(checkout.join("server.js"), SERVER_JS).unwrap();
+
+    let _server = start_script_server(&project, &checkout, port, &["start"], &[]);
+    let listed = wait_for_ready_sessions(&project, 1);
+    std::thread::sleep(Duration::from_millis(1200));
+    let listed_again = sessions_json(&project);
+
+    assert_eq!(listed["count"], 1);
+    assert_eq!(
+        listed_again["count"], 1,
+        "wrapping lpm dev published duplicate sessions: {listed_again:#}"
+    );
+    assert_eq!(
+        listed_again["sessions"][0]["script"],
+        serde_json::Value::Null
+    );
+}
+
+#[test]
+fn json_output_mode_also_publishes_passive_script_session() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("json-start");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(
+        checkout.join("package.json"),
+        r#"{"name":"json-start","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(checkout.join("server.js"), SERVER_JS).unwrap();
+    let port = free_port();
+
+    let _server = start_script_server(&project, &checkout, port, &["--json", "run", "start"], &[]);
+    let listed = wait_for_ready_sessions(&project, 1);
+    assert_eq!(listed["sessions"][0]["script"], "start");
+    assert_eq!(
+        listed["sessions"][0]["preview"]["url"],
+        format!("http://127.0.0.1:{port}/")
+    );
+}
+
+#[test]
+fn parallel_stream_scripts_publish_one_session_per_server() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("parallel-app");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let port_api = free_port();
+    let port_web = free_port();
+    let argv_server_js = r#"
+const net = require("net");
+const port = Number(process.argv[2] || process.env.PORT);
+const server = net.createServer();
+server.listen(port, "127.0.0.1", () => {
+  setTimeout(() => server.close(() => process.exit(0)), 20000);
+});
+"#;
+    let pkg = serde_json::json!({
+        "name": "parallel-app",
+        "version": "1.0.0",
+        "scripts": {
+            "api": format!("node server.js {port_api}"),
+            "web": format!("node server.js {port_web}")
+        }
+    });
+    std::fs::write(
+        checkout.join("package.json"),
+        serde_json::to_string_pretty(&pkg).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(checkout.join("server.js"), argv_server_js).unwrap();
+
+    let _server = start_script_server(
+        &project,
+        &checkout,
+        port_api,
+        &["run", "api", "web", "--parallel", "--stream"],
+        &[],
+    );
+    let listed = wait_for_ready_sessions(&project, 2);
+    let mut scripts: Vec<&str> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["script"].as_str())
+        .collect();
+    scripts.sort_unstable();
+    assert_eq!(scripts, vec!["api", "web"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn lpm_json_fifo_created_after_launch_never_hangs_script_exit() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("fifo-app");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let port = free_port();
+    // Start a short-lived server that listens for ~1.5s, while we replace
+    // `lpm.json` with an unread FIFO immediately after spawn.
+    let short_server_js = r#"
+const net = require("net");
+const server = net.createServer();
+server.listen(Number(process.env.PORT), "127.0.0.1", () => {
+  setTimeout(() => server.close(() => process.exit(0)), 1400);
+});
+"#;
+    std::fs::write(
+        checkout.join("package.json"),
+        r#"{"name":"fifo-app","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(checkout.join("server.js"), short_server_js).unwrap();
+
+    let mut server = start_script_server(&project, &checkout, port, &["start"], &[]);
+    wait_for_port_open(port);
+
+    let fifo_path = checkout.join("lpm.json");
+    let fifo_c = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `fifo_c` is a valid NUL-terminated path in a private tempdir.
+    let mkfifo_rc = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+    assert_eq!(mkfifo_rc, 0, "failed to create test FIFO");
+
+    let child = server.child.as_mut().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "lpm start hung on exit because observer blocked reading lpm.json FIFO"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "expected clean exit, got {status}");
+}
+
+#[cfg(unix)]
+#[test]
+fn dual_stack_node_script_publishes_localhost_preview_url_and_reports_listening() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("dual-stack");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(
+        checkout.join("package.json"),
+        r#"{"name":"dual-stack","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(checkout.join("server.js"), DUAL_STACK_SERVER_JS).unwrap();
+    let port = free_port();
+
+    let _server = start_script_server(&project, &checkout, port, &["start"], &[]);
+    let listed = wait_for_ready_sessions(&project, 1);
+    let session = &listed["sessions"][0];
+    assert_eq!(session["script"], "start");
+    assert_eq!(
+        session["preview"]["url"],
+        format!("http://localhost:{port}/")
+    );
+    assert_eq!(session["preview"]["listening"], true);
 }

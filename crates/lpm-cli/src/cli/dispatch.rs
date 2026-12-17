@@ -53,6 +53,9 @@ pub(crate) fn run() -> Result<()> {
     lpm_common::termination::install();
 
     lpm_runner::node_gyp::offer_to_scripts();
+    lpm_runner::passive_session::register_task_cache_policy_resolver(
+        commands::remote_cache::session_task_cache_policy_from_snapshot,
+    );
 
     // Color policy must initialize BEFORE any styled output, including
     // the `--version` fast path (which prints an `update_check` notice)

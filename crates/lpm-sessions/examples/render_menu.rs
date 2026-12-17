@@ -30,6 +30,7 @@ fn main() {
         show_folder: false,
         distinct_folder: None,
         service: None,
+        script: None,
         state: SessionState::Ready,
         readiness: Some(ReadinessEvidence::Listener),
         started_at_ms: Some(now - 42 * 60_000),

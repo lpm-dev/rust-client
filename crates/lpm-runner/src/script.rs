@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Global flag to skip env schema validation (set by `--no-env-check`).
 static SKIP_ENV_VALIDATION: AtomicBool = AtomicBool::new(false);
 
-const LPM_SCRIPT_CHILD_ENV: &str = "LPM_SCRIPT_CHILD";
+pub(crate) const LPM_SCRIPT_CHILD_ENV: &str = "LPM_SCRIPT_CHILD";
 
 /// Set the global flag to skip env schema validation.
 ///
@@ -1020,6 +1020,7 @@ pub fn run_script_with_envs_config_and_package(
         stage: lpm_env::EnvStage::for_script(script_name),
         service: None,
     };
+    let loaded_env_name = loaded.env_name.clone();
     print_env_context(&loaded);
     let mut env_vars = loaded.layers.take_child_env()?;
     for (key, value) in extra_envs {
@@ -1099,13 +1100,23 @@ pub fn run_script_with_envs_config_and_package(
         assemble_shell_command(&script_cmd, extra_args, project_dir, &path, env_vars.vars())?;
 
     // Run the main script
-    let status = shell::spawn_shell(&ShellCommand {
-        command: &full_cmd,
-        cwd: project_dir,
-        path: &path,
-        envs: env_vars.vars(),
-        remove_envs: env_vars.stripped_vault_keys(),
-    })?;
+    let passive_session = crate::passive_session::passive_config_if_eligible(
+        project_dir,
+        script_name,
+        loaded_env_name.as_deref().or(env_mode),
+        || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
+        config,
+    );
+    let status = shell::spawn_shell_observed(
+        &ShellCommand {
+            command: &full_cmd,
+            cwd: project_dir,
+            path: &path,
+            envs: env_vars.vars(),
+            remove_envs: env_vars.stripped_vault_keys(),
+        },
+        passive_session,
+    )?;
 
     if !status.success() {
         return Err(LpmError::ExitCode(shell::exit_code(&status)));
@@ -1442,7 +1453,10 @@ pub fn run_script_captured_with_reserved_stdout(
         extra_args,
         env_mode,
         bin_hint,
-        |command| shell::spawn_shell_tee_with_reserved_stdout(command, reserve_stdout),
+        true,
+        |command, passive| {
+            shell::spawn_shell_tee_with_reserved_stdout(command, reserve_stdout, passive)
+        },
     )
     .map_err(without_echoed_output)
 }
@@ -1477,7 +1491,8 @@ pub fn run_script_buffered(
         extra_args,
         env_mode,
         bin_hint,
-        shell::spawn_shell_capture,
+        true,
+        shell::spawn_shell_capture_observed,
     )
 }
 
@@ -1487,7 +1502,11 @@ fn run_script_with_output(
     extra_args: &[String],
     env_mode: Option<&str>,
     bin_hint: &ManagedRuntimeHint,
-    mut spawn: impl FnMut(&ShellCommand<'_>) -> Result<shell::CapturedOutput, LpmError>,
+    observe_passive: bool,
+    mut spawn: impl FnMut(
+        &ShellCommand<'_>,
+        Option<crate::passive_session::PassiveSessionConfig>,
+    ) -> Result<shell::CapturedOutput, LpmError>,
 ) -> Result<ScriptOutput, LpmError> {
     let path = bin_path::build_path_with_bins_pre_resolved(project_dir, bin_hint)?;
     run_script_with_output_at_path(
@@ -1496,6 +1515,7 @@ fn run_script_with_output(
         extra_args,
         env_mode,
         &path,
+        observe_passive,
         &mut spawn,
     )
 }
@@ -1513,25 +1533,33 @@ pub fn run_package_script_bounded(
 ) -> Result<ScriptOutput, LpmError> {
     let mut capture_session = lpm_common::process_output::CaptureSession::default();
     let path = bin_path::build_path_with_bins_bounded(project_dir, boundary, bin_hint)?;
-    run_script_with_output_at_path(project_dir, script_name, extra_args, None, &path, |spec| {
-        let mut command = shell::shell_process(spec.command)?;
-        shell::strip_inherited_env_hooks(&mut command);
-        shell::strip_command_env_keys(&mut command, spec.remove_envs);
-        command
-            .current_dir(spec.cwd)
-            .envs(spec.envs)
-            .env("PATH", spec.path);
-        if capture {
-            signals.capture_in_session(&mut command, &mut capture_session)
-        } else {
-            let status = signals.run_with_arg0(&mut command, shell::shell_arg0())?;
-            Ok(shell::CapturedOutput {
-                status,
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-        }
-    })
+    run_script_with_output_at_path(
+        project_dir,
+        script_name,
+        extra_args,
+        None,
+        &path,
+        false,
+        |spec, _| {
+            let mut command = shell::shell_process(spec.command)?;
+            shell::strip_inherited_env_hooks(&mut command);
+            shell::strip_command_env_keys(&mut command, spec.remove_envs);
+            command
+                .current_dir(spec.cwd)
+                .envs(spec.envs)
+                .env("PATH", spec.path);
+            if capture {
+                signals.capture_in_session(&mut command, &mut capture_session)
+            } else {
+                let status = signals.run_with_arg0(&mut command, shell::shell_arg0())?;
+                Ok(shell::CapturedOutput {
+                    status,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        },
+    )
 }
 
 fn run_script_with_output_at_path(
@@ -1540,7 +1568,11 @@ fn run_script_with_output_at_path(
     extra_args: &[String],
     env_mode: Option<&str>,
     path: &str,
-    spawn: impl FnMut(&ShellCommand<'_>) -> Result<shell::CapturedOutput, LpmError>,
+    observe_passive: bool,
+    spawn: impl FnMut(
+        &ShellCommand<'_>,
+        Option<crate::passive_session::PassiveSessionConfig>,
+    ) -> Result<shell::CapturedOutput, LpmError>,
 ) -> Result<ScriptOutput, LpmError> {
     let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     run_script_with_output_at_path_and_config(
@@ -1550,10 +1582,15 @@ fn run_script_with_output_at_path(
         env_mode,
         path,
         config.as_ref(),
+        observe_passive,
         spawn,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper carries script arguments, resolved config, and passive observation flag"
+)]
 fn run_script_with_output_at_path_and_config(
     project_dir: &Path,
     script_name: &str,
@@ -1561,7 +1598,11 @@ fn run_script_with_output_at_path_and_config(
     env_mode: Option<&str>,
     path: &str,
     config: Option<&lpm_json::LpmJsonConfig>,
-    mut spawn: impl FnMut(&ShellCommand<'_>) -> Result<shell::CapturedOutput, LpmError>,
+    observe_passive: bool,
+    mut spawn: impl FnMut(
+        &ShellCommand<'_>,
+        Option<crate::passive_session::PassiveSessionConfig>,
+    ) -> Result<shell::CapturedOutput, LpmError>,
 ) -> Result<ScriptOutput, LpmError> {
     let validate_schema = !should_skip_env_validation();
     let validator = config
@@ -1592,6 +1633,7 @@ fn run_script_with_output_at_path_and_config(
         stage: lpm_env::EnvStage::for_script(script_name),
         service: None,
     };
+    let loaded_env_name = loaded.env_name.clone();
     let mut environment = loaded.layers.take_child_env()?;
     dotenv::announce_personal_overrides(
         &environment,
@@ -1666,13 +1708,27 @@ fn run_script_with_output_at_path_and_config(
         } else {
             declared_command
         };
-        let captured = match spawn(&ShellCommand {
-            command,
-            cwd: project_dir,
-            path,
-            envs: environment.vars(),
-            remove_envs: environment.stripped_vault_keys(),
-        }) {
+        let passive_session = if observe_passive && phase == script_name {
+            crate::passive_session::passive_config_if_eligible(
+                project_dir,
+                script_name,
+                loaded_env_name.as_deref().or(env_mode),
+                || environment.override_count() > 0 || environment.overrides_identity().is_some(),
+                config,
+            )
+        } else {
+            None
+        };
+        let captured = match spawn(
+            &ShellCommand {
+                command,
+                cwd: project_dir,
+                path,
+                envs: environment.vars(),
+                remove_envs: environment.stripped_vault_keys(),
+            },
+            passive_session,
+        ) {
             Ok(captured) => captured,
             Err(LpmError::ExitCode(code)) => {
                 return Err(LpmError::ScriptPhase {
@@ -1812,8 +1868,9 @@ fn run_command_buffered_named_with_config(
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
+    let loaded_env_name = loaded.env_name.clone();
     let mut env_vars = loaded.layers.take_child_env()?;
-    dotenv::announce_personal_overrides(&env_vars, loaded.env_name.as_deref().unwrap_or("default"));
+    dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     for (key, value) in extra_envs {
         env_vars.insert_runtime(key.clone(), value.clone());
     }
@@ -1856,13 +1913,23 @@ fn run_command_buffered_named_with_config(
     let full_cmd =
         assemble_shell_command(command, extra_args, project_dir, &path, env_vars.vars())?;
 
-    let captured = shell::spawn_shell_capture(&ShellCommand {
-        command: &full_cmd,
-        cwd: project_dir,
-        path: &path,
-        envs: env_vars.vars(),
-        remove_envs: env_vars.stripped_vault_keys(),
-    })?;
+    let passive_session = crate::passive_session::passive_config_if_eligible(
+        project_dir,
+        task_name,
+        loaded_env_name.as_deref().or(env_mode),
+        || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
+        config,
+    );
+    let captured = shell::spawn_shell_capture_observed(
+        &ShellCommand {
+            command: &full_cmd,
+            cwd: project_dir,
+            path: &path,
+            envs: env_vars.vars(),
+            remove_envs: env_vars.stripped_vault_keys(),
+        },
+        passive_session,
+    )?;
 
     if !captured.status.success() {
         return Err(LpmError::ScriptWithOutput {
@@ -1894,7 +1961,8 @@ pub fn run_script_prefixed(
         extra_args,
         env_mode,
         bin_hint,
-        |command| shell::spawn_shell_prefixed(command, prefix, color),
+        true,
+        |command, passive| shell::spawn_shell_prefixed(command, prefix, color, passive),
     )
 }
 
@@ -2009,8 +2077,9 @@ fn run_command_prefixed_named_with_config(
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
+    let loaded_env_name = loaded.env_name.clone();
     let mut env_vars = loaded.layers.take_child_env()?;
-    dotenv::announce_personal_overrides(&env_vars, loaded.env_name.as_deref().unwrap_or("default"));
+    dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     if !task_name.is_empty() {
         env_vars.apply_npm_context(
             &NpmScriptContext::load(project_dir, &std::env::current_dir()?)?,
@@ -2050,6 +2119,13 @@ fn run_command_prefixed_named_with_config(
     let full_cmd =
         assemble_shell_command(command, extra_args, project_dir, &path, env_vars.vars())?;
 
+    let passive_session = crate::passive_session::passive_config_if_eligible(
+        project_dir,
+        task_name,
+        loaded_env_name.as_deref().or(env_mode),
+        || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
+        config,
+    );
     let captured = shell::spawn_shell_prefixed(
         &ShellCommand {
             command: &full_cmd,
@@ -2060,6 +2136,7 @@ fn run_command_prefixed_named_with_config(
         },
         prefix,
         color,
+        passive_session,
     )?;
 
     if !captured.status.success() {
@@ -2195,8 +2272,9 @@ fn run_command_named_with_envs_and_config(
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
+    let loaded_env_name = loaded.env_name.clone();
     let mut env_vars = loaded.layers.take_child_env()?;
-    dotenv::announce_personal_overrides(&env_vars, loaded.env_name.as_deref().unwrap_or("default"));
+    dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     for (key, value) in extra_envs {
         env_vars.insert_runtime(key.clone(), value.clone());
     }
@@ -2239,13 +2317,23 @@ fn run_command_named_with_envs_and_config(
     let full_cmd =
         assemble_shell_command(command, extra_args, project_dir, &path, env_vars.vars())?;
 
-    let status = shell::spawn_shell(&ShellCommand {
-        command: &full_cmd,
-        cwd: project_dir,
-        path: &path,
-        envs: env_vars.vars(),
-        remove_envs: env_vars.stripped_vault_keys(),
-    })?;
+    let passive_session = crate::passive_session::passive_config_if_eligible(
+        project_dir,
+        task_name,
+        loaded_env_name.as_deref().or(env_mode),
+        || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
+        config,
+    );
+    let status = shell::spawn_shell_observed(
+        &ShellCommand {
+            command: &full_cmd,
+            cwd: project_dir,
+            path: &path,
+            envs: env_vars.vars(),
+            remove_envs: env_vars.stripped_vault_keys(),
+        },
+        passive_session,
+    )?;
 
     if !status.success() {
         return Err(LpmError::ExitCode(shell::exit_code(&status)));
@@ -2797,8 +2885,9 @@ fn run_command_captured_named_with_config(
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
+    let loaded_env_name = loaded.env_name.clone();
     let mut env_vars = loaded.layers.take_child_env()?;
-    dotenv::announce_personal_overrides(&env_vars, loaded.env_name.as_deref().unwrap_or("default"));
+    dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     if !task_name.is_empty() {
         env_vars.apply_npm_context(
             &NpmScriptContext::load(project_dir, &std::env::current_dir()?)?,
@@ -2838,6 +2927,13 @@ fn run_command_captured_named_with_config(
     let full_cmd =
         assemble_shell_command(command, extra_args, project_dir, &path, env_vars.vars())?;
 
+    let passive_session = crate::passive_session::passive_config_if_eligible(
+        project_dir,
+        task_name,
+        loaded_env_name.as_deref().or(env_mode),
+        || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
+        config,
+    );
     let captured = shell::spawn_shell_tee_with_reserved_stdout(
         &ShellCommand {
             command: &full_cmd,
@@ -2847,6 +2943,7 @@ fn run_command_captured_named_with_config(
             remove_envs: env_vars.stripped_vault_keys(),
         },
         reserve_stdout,
+        passive_session,
     )?;
 
     if !captured.status.success() {
@@ -3165,6 +3262,10 @@ pub fn run_script_with_config(
     run_script_with_envs_and_config(project_dir, name, args, mode, &[], hint, config)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper carries script arguments, output policy, and passive observation flag"
+)]
 fn run_script_output_with_config(
     project_dir: &Path,
     name: &str,
@@ -3172,10 +3273,23 @@ fn run_script_output_with_config(
     mode: Option<&str>,
     hint: &ManagedRuntimeHint,
     config: Option<&lpm_json::LpmJsonConfig>,
-    spawn: impl FnMut(&ShellCommand<'_>) -> Result<shell::CapturedOutput, LpmError>,
+    observe_passive: bool,
+    spawn: impl FnMut(
+        &ShellCommand<'_>,
+        Option<crate::passive_session::PassiveSessionConfig>,
+    ) -> Result<shell::CapturedOutput, LpmError>,
 ) -> Result<ScriptOutput, LpmError> {
     let path = bin_path::build_path_with_bins_pre_resolved(project_dir, hint)?;
-    run_script_with_output_at_path_and_config(project_dir, name, args, mode, &path, config, spawn)
+    run_script_with_output_at_path_and_config(
+        project_dir,
+        name,
+        args,
+        mode,
+        &path,
+        config,
+        observe_passive,
+        spawn,
+    )
 }
 
 pub fn run_script_captured_with_config(
@@ -3187,9 +3301,18 @@ pub fn run_script_captured_with_config(
     reserve_stdout: bool,
     config: Option<&lpm_json::LpmJsonConfig>,
 ) -> Result<ScriptOutput, LpmError> {
-    run_script_output_with_config(project_dir, name, args, mode, hint, config, |command| {
-        shell::spawn_shell_tee_with_reserved_stdout(command, reserve_stdout)
-    })
+    run_script_output_with_config(
+        project_dir,
+        name,
+        args,
+        mode,
+        hint,
+        config,
+        true,
+        |command, passive| {
+            shell::spawn_shell_tee_with_reserved_stdout(command, reserve_stdout, passive)
+        },
+    )
     .map_err(without_echoed_output)
 }
 pub fn run_script_buffered_with_config(
@@ -3207,7 +3330,8 @@ pub fn run_script_buffered_with_config(
         mode,
         hint,
         config,
-        shell::spawn_shell_capture,
+        true,
+        shell::spawn_shell_capture_observed,
     )
 }
 #[expect(
@@ -3224,9 +3348,16 @@ pub fn run_script_prefixed_with_config(
     hint: &ManagedRuntimeHint,
     config: Option<&lpm_json::LpmJsonConfig>,
 ) -> Result<ScriptOutput, LpmError> {
-    run_script_output_with_config(project_dir, name, args, mode, hint, config, |command| {
-        shell::spawn_shell_prefixed(command, prefix, color)
-    })
+    run_script_output_with_config(
+        project_dir,
+        name,
+        args,
+        mode,
+        hint,
+        config,
+        true,
+        |command, passive| shell::spawn_shell_prefixed(command, prefix, color, passive),
+    )
 }
 pub fn run_task_command_with_config(
     project_dir: &Path,
@@ -3923,8 +4054,14 @@ mod tests {
         )
         .unwrap();
         let mut calls = 0;
-        let result =
-            run_script_with_output_at_path(dir.path(), "test", &[], None, "/usr/bin:/bin", |_| {
+        let result = run_script_with_output_at_path(
+            dir.path(),
+            "test",
+            &[],
+            None,
+            "/usr/bin:/bin",
+            false,
+            |_, _| {
                 calls += 1;
                 if calls == 1 {
                     Ok(shell::CapturedOutput {
@@ -3935,7 +4072,8 @@ mod tests {
                 } else {
                     Err(LpmError::ExitCode(143))
                 }
-            });
+            },
+        );
         match result {
             Err(LpmError::ScriptPhase {
                 code,

@@ -96,6 +96,7 @@ impl LaunchRecorder {
                     environment.personal_overrides,
                 )
             }),
+            script: None,
         })
     }
 }
