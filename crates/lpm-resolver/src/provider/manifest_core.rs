@@ -773,6 +773,7 @@ impl CachedPackageInfo {
         Some(self.release.strings.get(record.published_at))
     }
 
+    #[inline]
     pub fn published_at_unix_and_raw_for(
         &self,
         version: &NpmVersion,

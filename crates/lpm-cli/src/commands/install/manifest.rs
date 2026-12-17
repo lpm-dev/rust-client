@@ -1354,6 +1354,10 @@ pub(super) async fn resolve_lpm_install_preflight(
                 )
                 || matches!(
                     &error,
+                    LpmError::Registry(message) if message.contains("points to missing version")
+                )
+                || matches!(
+                    &error,
                     LpmError::Resolution(ctx)
                         if ctx.kind == lpm_common::ResolutionFailureKind::NoMatchingVersion
                 ) =>
@@ -1559,11 +1563,12 @@ async fn route_explicit_packages(
                     lpm_common::sanitize_terminal_inline(&name),
                 )));
             }
-            let requirement = if before_cutoff_nanos.is_some() {
-                crate::swift_manifest::SwiftRequirement::Exact(resolved_version.clone())
-            } else {
-                swift_requirement_from_intent(&intent, &resolved_version, save_flags)?
-            };
+            let requirement = swift_requirement_for_install(
+                &intent,
+                &resolved_version,
+                save_flags,
+                before_cutoff_nanos,
+            )?;
             Ok((
                 index,
                 RoutedExplicitPackage::Swift(Box::new(RoutedSwiftPackage {

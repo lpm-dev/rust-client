@@ -159,6 +159,46 @@ async fn lpm_install_preflight_with_before_refetches_stale_cache_on_no_matching_
     assert_eq!(resolved_version, "2.0.0");
 }
 
+#[test]
+fn swift_requirement_for_install_pins_exact_when_before_cutoff_is_active() {
+    let cutoff = lpm_resolver::parse_before_cutoff_nanos("2026-01-01").unwrap();
+    let bare = swift_requirement_for_install(
+        &crate::save_spec::UserSaveIntent::Bare,
+        "1.2.0",
+        crate::save_spec::SaveFlags::default(),
+        Some(cutoff),
+    )
+    .unwrap();
+    assert_eq!(
+        bare,
+        crate::swift_manifest::SwiftRequirement::Exact("1.2.0".to_string())
+    );
+
+    let caret = swift_requirement_for_install(
+        &crate::save_spec::UserSaveIntent::Range("^1.0.0".to_string()),
+        "1.2.0",
+        crate::save_spec::SaveFlags::default(),
+        Some(cutoff),
+    )
+    .unwrap();
+    assert_eq!(
+        caret,
+        crate::swift_manifest::SwiftRequirement::Exact("1.2.0".to_string())
+    );
+
+    let normal_bare = swift_requirement_for_install(
+        &crate::save_spec::UserSaveIntent::Bare,
+        "1.2.0",
+        crate::save_spec::SaveFlags::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        normal_bare,
+        crate::swift_manifest::SwiftRequirement::UpToNextMajor("1.2.0".to_string())
+    );
+}
+
 // ── stage_packages_to_manifest behavior ─────────────────────
 //
 // These tests cover the stage step in isolation (no install pipeline,

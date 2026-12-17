@@ -78,12 +78,23 @@ pub(crate) fn latest_allowed_version(
 
     let mut versions = parse_versions(metadata);
     versions.sort();
-    versions
-        .into_iter()
-        .rev()
-        .filter(|version| latest.as_ref().is_none_or(|latest| version <= latest))
-        .map(|version| version.to_string())
-        .find(|version| version_allowed_by_policy(&canonical, metadata, version, policy))
+    let prefer_stable = latest.as_ref().is_none_or(|v| !v.is_prerelease());
+    let find_allowed = |require_stable: bool| {
+        versions
+            .iter()
+            .rev()
+            .filter(|version| {
+                (!require_stable || !version.is_prerelease())
+                    && latest.as_ref().is_none_or(|latest| *version <= latest)
+            })
+            .map(ToString::to_string)
+            .find(|version| version_allowed_by_policy(&canonical, metadata, version, policy))
+    };
+    if prefer_stable {
+        find_allowed(true).or_else(|| find_allowed(false))
+    } else {
+        find_allowed(false)
+    }
 }
 
 pub(crate) fn latest_allowed_version_or_policy_error(
@@ -371,15 +382,24 @@ pub(crate) fn allowed_version_index(
         .filter(|version| version_allowed_by_policy(&canonical, metadata, version, policy))
         .map(str::to_string)
         .or_else(|| {
-            versions
-                .iter()
-                .rev()
-                .find(|version| {
-                    tagged_latest
-                        .as_ref()
-                        .is_none_or(|latest| *version <= latest)
-                })
-                .map(ToString::to_string)
+            let prefer_stable = tagged_latest.as_ref().is_none_or(|v| !v.is_prerelease());
+            let find_below_latest = |require_stable: bool| {
+                versions
+                    .iter()
+                    .rev()
+                    .find(|version| {
+                        (!require_stable || !version.is_prerelease())
+                            && tagged_latest
+                                .as_ref()
+                                .is_none_or(|latest| *version <= latest)
+                    })
+                    .map(ToString::to_string)
+            };
+            if prefer_stable {
+                find_below_latest(true).or_else(|| find_below_latest(false))
+            } else {
+                find_below_latest(false)
+            }
         });
     if let Some(latest) = latest {
         return Ok(AllowedVersionIndex { latest, versions });
@@ -914,5 +934,35 @@ mod tests {
         )
         .await
         .expect("direct specs with existing times must not trigger network hydration");
+    }
+
+    #[test]
+    fn bare_before_fallback_prefers_stable_release_over_newer_prerelease_below_blocked_latest() {
+        let metadata: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "stable-fallback",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": {
+                "1.9.0": { "name": "stable-fallback", "version": "1.9.0" },
+                "2.0.0-rc.1": { "name": "stable-fallback", "version": "2.0.0-rc.1" },
+                "2.0.0": { "name": "stable-fallback", "version": "2.0.0" }
+            },
+            "time": {
+                "1.9.0": "2025-01-01T00:00:00.000Z",
+                "2.0.0-rc.1": "2025-06-01T00:00:00.000Z",
+                "2.0.0": "2026-06-01T00:00:00.000Z"
+            }
+        }))
+        .unwrap();
+        let cutoff = lpm_resolver::parse_before_cutoff_nanos("2026-01-01").unwrap();
+        let policy = ResolverPolicy::default().with_before_cutoff_nanos(Some(cutoff));
+
+        assert_eq!(
+            latest_allowed_version(&metadata, &policy).as_deref(),
+            Some("1.9.0")
+        );
+        assert_eq!(
+            latest_allowed_version_or_policy_error(&metadata, &policy).unwrap(),
+            "1.9.0"
+        );
     }
 }

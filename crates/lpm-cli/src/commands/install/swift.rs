@@ -633,10 +633,23 @@ async fn finish_swift_batch(
         .collect::<Vec<_>>();
     if let Some(before_cutoff_nanos) =
         crate::before_config::resolve_effective_before_cutoff_nanos(options.before_cutoff_nanos)?
-        && !coordinates.is_empty()
     {
-        validate_swift_resolved_before_cutoff(options.client, &coordinates, before_cutoff_nanos)
+        let mut cutoff_coordinates = coordinates.clone();
+        for container in containers {
+            let lockfile = container.lockfile();
+            if lockfile.exists() {
+                cutoff_coordinates
+                    .extend(extract_lpm_registry_pins_from_package_resolved(&lockfile)?);
+            }
+        }
+        if !cutoff_coordinates.is_empty() {
+            validate_swift_resolved_before_cutoff(
+                options.client,
+                &cutoff_coordinates,
+                before_cutoff_nanos,
+            )
             .await?;
+        }
     }
     let resolved_warnings = options.client.check_install_access(&coordinates).await?;
     if options.json_output {
@@ -749,50 +762,128 @@ async fn finish_swift_batch(
     Ok(SwiftInstalled { report, completion })
 }
 
+fn extract_lpm_registry_pins_from_package_resolved(
+    lockfile_path: &Path,
+) -> Result<Vec<lpm_registry::ManagedInstallRoot>, LpmError> {
+    let raw = std::fs::read_to_string(lockfile_path).map_err(|error| {
+        LpmError::Swift(format!(
+            "failed to read Swift lockfile '{}' for --before validation: {error}",
+            lockfile_path.display()
+        ))
+    })?;
+    let doc: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+        LpmError::Swift(format!(
+            "failed to parse Swift lockfile '{}' for --before validation: {error}",
+            lockfile_path.display()
+        ))
+    })?;
+    let pins = doc
+        .get("pins")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| {
+            doc.get("object")
+                .and_then(|obj| obj.get("pins"))
+                .and_then(serde_json::Value::as_array)
+        })
+        .ok_or_else(|| {
+            LpmError::Swift(format!(
+                "Swift lockfile '{}' is missing a pins array",
+                lockfile_path.display()
+            ))
+        })?;
+    let mut coordinates = Vec::new();
+    for pin in pins {
+        let Some(identity) = pin.get("identity").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let is_registry = pin
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|kind| kind == "registry");
+        if !is_registry {
+            continue;
+        }
+        let Some(identifier) = identity.strip_prefix("lpmdev.") else {
+            continue;
+        };
+        let (owner, pkg_name) = identifier.split_once('_').ok_or_else(|| {
+            LpmError::Swift(format!(
+                "Invalid LPM Swift registry pin identity '{identity}' in '{}'",
+                lockfile_path.display()
+            ))
+        })?;
+        let scoped =
+            lpm_common::PackageName::parse(&format!("@lpm.dev/{owner}.{pkg_name}"))?.scoped();
+        let version = pin
+            .get("state")
+            .and_then(|state| state.get("version"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                LpmError::Swift(format!(
+                    "Swift lockfile '{}' has an LPM registry pin '{scoped}' without a pinned version",
+                    lockfile_path.display()
+                ))
+            })?;
+        coordinates.push(lpm_registry::ManagedInstallRoot::new(scoped, version));
+    }
+    Ok(coordinates)
+}
+
 async fn validate_swift_resolved_before_cutoff(
     client: &RegistryClient,
     coordinates: &[lpm_registry::ManagedInstallRoot],
     before_cutoff_nanos: i128,
 ) -> Result<(), LpmError> {
+    use futures::{StreamExt as _, TryStreamExt as _};
+
     let mut versions_by_package: std::collections::BTreeMap<
-        &str,
-        std::collections::BTreeSet<&str>,
+        String,
+        std::collections::BTreeSet<String>,
     > = std::collections::BTreeMap::new();
     for coord in coordinates {
         versions_by_package
-            .entry(coord.name.as_str())
+            .entry(coord.name.clone())
             .or_default()
-            .insert(coord.version.as_str());
+            .insert(coord.version.clone());
     }
     let cutoff = lpm_resolver::format_before_cutoff_nanos_rfc3339(before_cutoff_nanos);
-    for (name, versions) in versions_by_package {
-        let package_name = lpm_common::PackageName::parse(name)?;
-        let mut metadata = client.get_package_metadata(&package_name).await?;
-        if versions
-            .iter()
-            .any(|version| !metadata.time.contains_key(*version))
-        {
-            metadata = client
-                .refetch_package_metadata_after_missing_version(&package_name)
-                .await?;
-        }
+    let concurrency = versions_by_package.len().clamp(1, 8);
+    let fetched = futures::stream::iter(versions_by_package)
+        .map(|(name, versions)| async move {
+            let package_name = lpm_common::PackageName::parse(&name)?;
+            let mut metadata = client.get_package_metadata(&package_name).await?;
+            if versions
+                .iter()
+                .any(|version| !metadata.time.contains_key(version))
+            {
+                metadata = client
+                    .refetch_package_metadata_after_missing_version(&package_name)
+                    .await?;
+            }
+            Ok::<_, LpmError>((name, versions, metadata))
+        })
+        .buffered(concurrency)
+        .try_collect::<Vec<_>>()
+        .await?;
+    for (name, versions, metadata) in fetched {
         for version in versions {
             let published_nanos = metadata
                 .time
-                .get(version)
+                .get(&version)
                 .and_then(|raw| lpm_resolver::parse_npm_time_nanos(raw));
             match published_nanos {
                 Some(published) if published <= before_cutoff_nanos => {}
                 Some(published) => {
                     return Err(LpmError::Resolution(Box::new(
                         lpm_common::ResolutionErrorContext {
-                            package: name.to_string(),
-                            requested: version.to_string(),
-                            dependency: name.to_string(),
+                            package: name.clone(),
+                            requested: version.clone(),
+                            dependency: name.clone(),
                             required_by: None,
                             kind: lpm_common::ResolutionFailureKind::PolicyBlocked,
                             reason: format!(
-                                "{name}@{version} published at {} after --before {cutoff}",
+                                "Swift resolved {name}@{version} published at {} after --before {cutoff}; pin transitive or existing Swift dependencies explicitly if needed",
                                 lpm_resolver::format_before_cutoff_nanos_rfc3339(published),
                             ),
                             available_versions: None,
@@ -804,13 +895,13 @@ async fn validate_swift_resolved_before_cutoff(
                 None => {
                     return Err(LpmError::Resolution(Box::new(
                         lpm_common::ResolutionErrorContext {
-                            package: name.to_string(),
-                            requested: version.to_string(),
-                            dependency: name.to_string(),
+                            package: name.clone(),
+                            requested: version.clone(),
+                            dependency: name.clone(),
                             required_by: None,
                             kind: lpm_common::ResolutionFailureKind::PolicyBlocked,
                             reason: format!(
-                                "{name}@{version} missing publish time for --before {cutoff}"
+                                "Swift resolved {name}@{version} missing publish time for --before {cutoff}; pin transitive or existing Swift dependencies explicitly if needed"
                             ),
                             available_versions: None,
                             newest_version: None,
@@ -846,6 +937,20 @@ pub(super) fn intent_to_range_string(intent: &crate::save_spec::UserSaveIntent) 
         | UserSaveIntent::DistTag(s)
         | UserSaveIntent::Workspace(s) => s.clone(),
     }
+}
+
+pub(super) fn swift_requirement_for_install(
+    intent: &crate::save_spec::UserSaveIntent,
+    resolved_version: &str,
+    save_flags: crate::save_spec::SaveFlags,
+    before_cutoff_nanos: Option<i128>,
+) -> Result<crate::swift_manifest::SwiftRequirement, LpmError> {
+    if before_cutoff_nanos.is_some() {
+        return Ok(crate::swift_manifest::SwiftRequirement::Exact(
+            resolved_version.to_string(),
+        ));
+    }
+    swift_requirement_from_intent(intent, resolved_version, save_flags)
 }
 
 pub(super) fn swift_requirement_from_intent(
@@ -1471,6 +1576,98 @@ exit 0
                     if ctx.kind == lpm_common::ResolutionFailureKind::PolicyBlocked
             ),
             "expected PolicyBlocked for undated node, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn xcode_package_resolved_extracts_lpm_registry_pins_and_rejects_post_cutoff_transitive_pins()
+     {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lockfile = dir.path().join("Package.resolved");
+        std::fs::write(
+            &lockfile,
+            serde_json::json!({
+                "version": 3,
+                "pins": [
+                    {
+                        "identity": "lpmdev.acme_swift-logger",
+                        "kind": "registry",
+                        "location": "",
+                        "state": { "version": "1.0.0" }
+                    },
+                    {
+                        "identity": "lpmdev.acme_swift-transitive",
+                        "kind": "registry",
+                        "location": "",
+                        "state": { "version": "2.0.0" }
+                    },
+                    {
+                        "identity": "swift-algorithms",
+                        "kind": "remoteSourceControl",
+                        "location": "https://github.com/apple/swift-algorithms.git",
+                        "state": { "version": "1.2.0" }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let pins = extract_lpm_registry_pins_from_package_resolved(&lockfile).unwrap();
+        assert_eq!(
+            pins,
+            vec![
+                lpm_registry::ManagedInstallRoot::new("@lpm.dev/acme.swift-logger", "1.0.0"),
+                lpm_registry::ManagedInstallRoot::new("@lpm.dev/acme.swift-transitive", "2.0.0"),
+            ]
+        );
+
+        let server = MockServer::start().await;
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_cache_dir(Some(cache_dir.path().to_path_buf()));
+
+        Mock::given(method("GET"))
+            .and(path("/api/registry/@lpm.dev/acme.swift-logger"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "@lpm.dev/acme.swift-logger",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": { "name": "@lpm.dev/acme.swift-logger", "version": "1.0.0", "ecosystem": "swift" }
+                },
+                "time": { "1.0.0": "2025-06-01T00:00:00.000Z" }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/registry/@lpm.dev/acme.swift-transitive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "@lpm.dev/acme.swift-transitive",
+                "dist-tags": { "latest": "2.0.0" },
+                "versions": {
+                    "2.0.0": { "name": "@lpm.dev/acme.swift-transitive", "version": "2.0.0", "ecosystem": "swift" }
+                },
+                "time": { "2.0.0": "2026-06-01T00:00:00.000Z" }
+            })))
+            .mount(&server)
+            .await;
+
+        let cutoff = lpm_resolver::parse_before_cutoff_nanos("2026-01-01").unwrap();
+        let err = validate_swift_resolved_before_cutoff(&client, &pins, cutoff)
+            .await
+            .expect_err("post-cutoff Xcode container transitive pin must be rejected");
+        assert!(
+            matches!(
+                &err,
+                LpmError::Resolution(ctx)
+                    if ctx.kind == lpm_common::ResolutionFailureKind::PolicyBlocked
+                        && ctx.package == "@lpm.dev/acme.swift-transitive"
+            ),
+            "expected PolicyBlocked for @lpm.dev/acme.swift-transitive, got {err:?}"
         );
     }
 }
