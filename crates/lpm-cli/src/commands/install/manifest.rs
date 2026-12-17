@@ -2872,12 +2872,13 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
             package_json_path.display(),
         ))
     })?;
-    let package: lpm_workspace::PackageJson = serde_json::from_str(&package_json).map_err(|e| {
-        LpmError::PackageJson(format!(
-            "failed to parse finalized {}: {e}",
-            package_json_path.display(),
-        ))
-    })?;
+    let mut package: lpm_workspace::PackageJson =
+        serde_json::from_str(&package_json).map_err(|e| {
+            LpmError::PackageJson(format!(
+                "failed to parse finalized {}: {e}",
+                package_json_path.display(),
+            ))
+        })?;
 
     let rediscovered_workspace = if catalogs_cleaned {
         crate::workspace_discovery_cache::discover_workspace(project_dir).map_err(|e| {
@@ -2893,6 +2894,13 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
     } else {
         workspace
     };
+    if effective_workspace.is_none() {
+        lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
+            project_dir,
+            &mut package,
+        )
+        .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
+    }
     let catalogs = match effective_workspace {
         Some(ws) if !catalogs_cleaned && ws.root == project_dir && !package.catalogs.is_empty() => {
             &package.catalogs
@@ -2938,7 +2946,7 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
     }
 
     let mut finalized_importer =
-        finalized_importer_snapshot(&package, catalogs, auto_install_peers)?;
+        finalized_importer_snapshot(&package, effective_workspace, catalogs, auto_install_peers)?;
     finalized_importer.workspace_root_peer_providers_fingerprint = current_importer_snapshot
         .workspace_root_peer_providers_fingerprint
         .take();
@@ -2991,12 +2999,13 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
             package_json_path.display(),
         ))
     })?;
-    let package: lpm_workspace::PackageJson = serde_json::from_str(&package_json).map_err(|e| {
-        LpmError::PackageJson(format!(
-            "failed to parse finalized {}: {e}",
-            package_json_path.display(),
-        ))
-    })?;
+    let mut package: lpm_workspace::PackageJson =
+        serde_json::from_str(&package_json).map_err(|e| {
+            LpmError::PackageJson(format!(
+                "failed to parse finalized {}: {e}",
+                package_json_path.display(),
+            ))
+        })?;
 
     let mut lockfile = workspace_lockfile::read_project(project_dir).map_err(|e| {
         LpmError::Lockfile(format!(
@@ -3015,6 +3024,13 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
                 "failed to rediscover workspace after finalizing package.json: {e}"
             ))
         })?;
+    if workspace.is_none() {
+        lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
+            project_dir,
+            &mut package,
+        )
+        .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
+    }
     let catalogs = workspace.as_ref().map_or(&package.catalogs, |workspace| {
         &workspace.root_package.catalogs
     });
@@ -3024,7 +3040,8 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
         workspace.as_deref(),
         &mut lockfile,
     )?;
-    let importer = finalized_importer_snapshot(&package, catalogs, auto_install_peers)?;
+    let importer =
+        finalized_importer_snapshot(&package, workspace.as_deref(), catalogs, auto_install_peers)?;
 
     if !catalogs_changed && lockfile.importers.get(".") == Some(&importer) {
         return Ok(());
@@ -3102,20 +3119,16 @@ fn reconcile_finalized_dependency_catalog_snapshots(
 
 fn finalized_importer_snapshot(
     package: &lpm_workspace::PackageJson,
+    workspace: Option<&lpm_workspace::Workspace>,
     catalogs: &HashMap<String, HashMap<String, String>>,
     auto_install_peers: bool,
 ) -> Result<lpm_lockfile::ImporterSnapshot, LpmError> {
-    let raw_lpm_overrides = package
-        .lpm
-        .as_ref()
-        .map(|lpm| &lpm.overrides)
-        .cloned()
-        .unwrap_or_default();
-    let (lpm_overrides, _) =
-        resolve_catalog_protocol_in_override_map(&raw_lpm_overrides, catalogs)?;
-    let (overrides, _) = resolve_catalog_protocol_in_override_map(&package.overrides, catalogs)?;
-    let (resolutions, _) =
-        resolve_catalog_protocol_in_override_map(&package.resolutions, catalogs)?;
+    let mut catalog_resolutions = Vec::new();
+    let overrides = prepare_override_resolution_state(OverrideResolutionInput {
+        package,
+        workspace_root: workspace.map(|workspace| &workspace.root_package),
+        catalog_resolutions: &mut catalog_resolutions,
+    })?;
     let current_patches = package
         .lpm
         .as_ref()
@@ -3127,11 +3140,12 @@ fn finalized_importer_snapshot(
 
     Ok(validation::importer_snapshot_for_current_manifest(
         package,
-        lpm_overrides.as_ref(),
-        overrides.as_ref(),
-        resolutions.as_ref(),
+        &overrides.lpm_overrides,
+        overrides.overrides.as_ref(),
+        overrides.resolutions.as_ref(),
         catalogs,
         patch_fingerprint.as_deref(),
+        overrides.package_extensions.fingerprint(),
         auto_install_peers,
     ))
 }

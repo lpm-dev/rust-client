@@ -2414,6 +2414,7 @@ fn target_lockfile_is_replay_ready(
         overrides.resolutions.as_ref(),
         overrides.override_catalogs,
         None,
+        overrides.package_extensions.fingerprint(),
         auto_install_peers,
     );
     let locked_uses_root_providers = lockfile
@@ -4634,6 +4635,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            None,
             None,
             true,
         );

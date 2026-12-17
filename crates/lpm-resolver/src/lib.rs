@@ -11,6 +11,7 @@ mod greedy;
 mod npm_version;
 mod overrides;
 mod package;
+mod package_extensions;
 mod policy;
 pub mod profile;
 mod provider;
@@ -51,6 +52,7 @@ pub use overrides::{
     OverrideSource, OverrideTarget, override_selector_target_name,
 };
 pub use package::{CanonicalKey, ResolverPackage};
+pub use package_extensions::{PackageExtensionError, PackageExtensionInput, PackageExtensionSet};
 pub use policy::{
     PackagePolicyExclusion, ReleaseAgeExclusion, ReleaseTimeStatus, ResolverPolicy, TrustEvidence,
     TrustPolicyExclusion, TrustPolicyMode,

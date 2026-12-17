@@ -124,7 +124,7 @@ pub(super) fn cleanup_unused_catalogs_after_install(project_dir: &Path) -> Resul
 
     let mut references = lpm_workspace::CatalogReferences::new();
     let root_pkg_path = root_dir.join("package.json");
-    let root_pkg = lpm_workspace::read_package_json(&root_pkg_path)
+    let root_pkg = lpm_workspace::read_workspace_root_package(&root_dir)
         .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
     lpm_workspace::collect_catalog_references(&root_pkg, &mut references);
 

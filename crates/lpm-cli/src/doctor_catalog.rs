@@ -2060,6 +2060,18 @@ pub static PNPM_AUDIT_CONFIG_DRIFT: CheckEntry = CheckEntry {
     auto_fix: None,
 };
 
+pub static PNPM_PACKAGE_EXTENSIONS_DRIFT: CheckEntry = CheckEntry {
+    code: lpm_workspace::PNPM_PACKAGE_EXTENSIONS_DRIFT_META.code,
+    name: lpm_workspace::PNPM_PACKAGE_EXTENSIONS_DRIFT_META.name,
+    category: Category::ManifestCompat,
+    tier: Tier::Extended,
+    description: lpm_workspace::PNPM_PACKAGE_EXTENSIONS_DRIFT_META.description,
+    when_fires: lpm_workspace::PNPM_PACKAGE_EXTENSIONS_DRIFT_META.when_fires,
+    remediation: lpm_workspace::PNPM_PACKAGE_EXTENSIONS_DRIFT_META.remediation,
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
 pub static ENGINES_NPM_IGNORED: CheckEntry = CheckEntry {
     code: lpm_workspace::ENGINES_NPM_IGNORED_META.code,
     name: lpm_workspace::ENGINES_NPM_IGNORED_META.name,
@@ -2213,6 +2225,7 @@ pub static MANIFEST_COMPAT_ENTRIES: &[&CheckEntry] = &[
     &PNPM_PATCHES_DRIFT,
     &PNPM_PEER_RULES_DRIFT,
     &PNPM_AUDIT_CONFIG_DRIFT,
+    &PNPM_PACKAGE_EXTENSIONS_DRIFT,
     &ENGINES_NPM_IGNORED,
     &ENGINES_PNPM_IGNORED,
     &ENGINES_YARN_IGNORED,

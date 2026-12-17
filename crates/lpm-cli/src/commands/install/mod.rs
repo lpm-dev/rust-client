@@ -37,6 +37,7 @@ mod lifecycle;
 mod linking;
 mod locked_integrity;
 mod lockfile;
+pub(crate) use lockfile::compile_package_extensions;
 mod lockfile_libc;
 mod manifest;
 mod member_closure;
@@ -2160,6 +2161,7 @@ async fn run_with_options_under_store_lock(
         override_catalog_resolutions,
         mut dependency_catalog_resolution_count,
         override_set,
+        package_extensions,
     } = prepare_override_resolution_state(OverrideResolutionInput {
         package: &pkg,
         workspace_root: workspace
@@ -2214,6 +2216,7 @@ async fn run_with_options_under_store_lock(
         overrides: overrides.as_ref(),
         resolutions: resolutions.as_ref(),
         catalogs: override_catalogs,
+        package_extensions_fingerprint: package_extensions.fingerprint(),
         auto_install_peers,
         frozen_lockfile_active,
         force,
@@ -2367,7 +2370,8 @@ async fn run_with_options_under_store_lock(
     }
     .with_trust_policy_excludes(trust_policy_exclude)
     .with_trust_policy_ignore_after_secs(trust_policy_ignore_after_secs, release_age_reference_unix)
-    .with_block_exotic_subdeps(block_exotic_subdeps);
+    .with_block_exotic_subdeps(block_exotic_subdeps)
+    .with_package_extensions(Arc::clone(&package_extensions));
 
     if offline {
         return run_offline_install_phase(OfflineInstallInput {
@@ -2383,6 +2387,7 @@ async fn run_with_options_under_store_lock(
             ),
             gate_stats: &gate_stats,
             override_set: &override_set,
+            package_extensions: &package_extensions,
             override_drift: &override_drift,
             current_patches: &current_patches,
             current_lockfile_patches: &current_lockfile_patches,
@@ -2578,6 +2583,7 @@ async fn run_with_options_under_store_lock(
     };
 
     if experimental_resolver_requested
+        && package_extensions.is_empty()
         && !workspace_resolution::active()
         && !root_versions::active(project_dir)
         && experimental_resolver::should_run(
@@ -3111,6 +3117,7 @@ async fn run_with_options_under_store_lock(
                 project_dir,
                 lpm_root,
                 store_version,
+                package_extensions: &package_extensions,
             },
         )
         .await?;

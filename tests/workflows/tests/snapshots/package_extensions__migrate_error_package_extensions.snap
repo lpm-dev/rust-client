@@ -1,0 +1,11 @@
+---
+source: tests/workflows/tests/package_extensions.rs
+expression: err_json
+---
+{
+  "success": false,
+  "error": "pnpm-package-extensions-translation",
+  "errors": [
+    "conflict for `packageExtensions` selector `consumer-pkg@^1.0.0`: `pnpm.packageExtensions` and `lpm.packageExtensions` declare different specs; reconcile them before migrating"
+  ]
+}

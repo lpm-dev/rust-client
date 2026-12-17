@@ -1668,7 +1668,8 @@ impl<'a> FreshnessPaths<'a> {
 }
 
 const SYNC_NOOP_PROOF_VERSION_V2: &str = "v2";
-const SYNC_NOOP_PROOF_VERSION: &str = "v3";
+const SYNC_NOOP_PROOF_VERSION_V3: &str = "v3";
+const SYNC_NOOP_PROOF_VERSION: &str = "v4";
 const SYNC_NOOP_FLAG_ELIGIBLE: u8 = 1 << 0;
 const SYNC_NOOP_FLAG_HAS_NODE_ENGINES: u8 = 1 << 1;
 const SYNC_NOOP_FLAG_AUTO_INSTALL_PEERS: u8 = 1 << 2;
@@ -2034,6 +2035,7 @@ pub(crate) struct SyncNoopLockfileProof {
     pub(crate) has_node_engines: bool,
     pub(crate) auto_install_peers: bool,
     pub(crate) frozen_ok: bool,
+    pub(crate) package_extensions_checked: bool,
     pub(crate) routes_fingerprint: String,
     pub(crate) pkg_stamp: Option<SyncNoopFileStamp>,
     pub(crate) lock_stamp: Option<SyncNoopFileStamp>,
@@ -2062,6 +2064,7 @@ impl SyncNoopLockfileProof {
             has_node_engines: input.has_node_engines,
             auto_install_peers: input.auto_install_peers,
             frozen_ok: input.frozen_ok,
+            package_extensions_checked: true,
             routes_fingerprint: input.routes_fingerprint.clone(),
             pkg_stamp: input.pkg_stamp,
             lock_stamp: input.lock_stamp,
@@ -2111,9 +2114,10 @@ impl SyncNoopLockfileProof {
             }
             let mut parts = rest.split(':');
             let version_tag = parts.next()?;
-            let is_v3 = match version_tag {
-                SYNC_NOOP_PROOF_VERSION => true,
-                SYNC_NOOP_PROOF_VERSION_V2 => false,
+            let (has_stamps, package_extensions_checked) = match version_tag {
+                SYNC_NOOP_PROOF_VERSION => (true, true),
+                SYNC_NOOP_PROOF_VERSION_V3 => (true, false),
+                SYNC_NOOP_PROOF_VERSION_V2 => (false, false),
                 _ => return None,
             };
             let lockfile_version = parts.next()?.parse::<u32>().ok()?;
@@ -2124,7 +2128,7 @@ impl SyncNoopLockfileProof {
             let lock_digest = parts.next()?;
             let flags = u8::from_str_radix(parts.next()?, 16).ok()?;
             let routes_fingerprint = parts.next()?;
-            let (pkg_stamp, lock_stamp) = if is_v3 {
+            let (pkg_stamp, lock_stamp) = if has_stamps {
                 let pkg = SyncNoopFileStamp::parse_compact(parts.next()?)?;
                 let lock = SyncNoopFileStamp::parse_compact(parts.next()?)?;
                 (Some(pkg), Some(lock))
@@ -2147,6 +2151,7 @@ impl SyncNoopLockfileProof {
                 has_node_engines: flags & SYNC_NOOP_FLAG_HAS_NODE_ENGINES != 0,
                 auto_install_peers: flags & SYNC_NOOP_FLAG_AUTO_INSTALL_PEERS != 0,
                 frozen_ok: flags & SYNC_NOOP_FLAG_FROZEN_OK != 0,
+                package_extensions_checked,
                 routes_fingerprint: routes_fingerprint.to_string(),
                 pkg_stamp,
                 lock_stamp,

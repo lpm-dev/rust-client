@@ -160,6 +160,9 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
         route_table: route_table.clone(),
         shared_cache: Arc::clone(&shared_cache),
         shared_fact_cache: shared_fact_cache.as_ref().map(Arc::clone),
+        extension_overlay: Arc::new(crate::package_extensions::ExtendedManifestOverlay::new(
+            union_policy.package_extensions().cloned(),
+        )),
         policy: union_policy.clone(),
         concurrency: npm_fanout.clamp(1, 16),
     };
@@ -351,6 +354,7 @@ struct PeerHistorySource {
     route_table: RouteTable,
     shared_cache: SharedCache,
     shared_fact_cache: Option<SharedCache>,
+    extension_overlay: Arc<crate::package_extensions::ExtendedManifestOverlay>,
     policy: ResolverPolicy,
     concurrency: usize,
 }
@@ -372,6 +376,7 @@ impl PeerHistorySource {
                 let route_table = self.route_table.clone();
                 let shared_cache = Arc::clone(&self.shared_cache);
                 let shared_fact_cache = self.shared_fact_cache.as_ref().map(Arc::clone);
+                let extension_overlay = Arc::clone(&self.extension_overlay);
                 let policy = self.policy.clone();
                 async move {
                     match super::manifest::fetch_metadata_for_resolver_with_trace_detail(
@@ -396,6 +401,7 @@ impl PeerHistorySource {
                                 canonical.clone(),
                                 fetched.info,
                             );
+                            let info = extension_overlay.apply(&canonical, info);
                             Some((canonical, info))
                         }
                         Err(error) => {

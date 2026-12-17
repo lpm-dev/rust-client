@@ -135,8 +135,23 @@ pub(super) fn prepare_install_setup_context(
         ));
     }
 
-    let pkg = lpm_workspace::read_package_json(&pkg_json_path)
+    let mut pkg = lpm_workspace::read_package_json(&pkg_json_path)
         .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
+    if input
+        .project_dir
+        .join("pnpm-workspace.yaml")
+        .symlink_metadata()
+        .is_ok()
+        && crate::workspace_discovery_cache::find_workspace_root(input.project_dir)
+            .map_err(|e| LpmError::Workspace(format!("failed to inspect workspace: {e}")))?
+            .is_none()
+    {
+        lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
+            input.project_dir,
+            &mut pkg,
+        )
+        .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
+    }
 
     let crate::npm_firewall_config::RuntimeFirewall {
         mode: npm_firewall_mode,

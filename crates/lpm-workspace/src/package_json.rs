@@ -504,6 +504,11 @@ pub struct PnpmRaw {
     /// `lpm.audit.ignore`.
     #[serde(default, rename = "auditConfig")]
     pub audit_config: serde_json::Value,
+
+    /// `pnpm.packageExtensions` — captured raw so `lpm doctor` drift detection
+    /// and `lpm migrate` can translate entries into `lpm.packageExtensions`.
+    #[serde(default, rename = "packageExtensions")]
+    pub package_extensions: serde_json::Value,
 }
 
 /// The `"bin"` field in package.json can be a string or an object.
@@ -765,6 +770,22 @@ pub struct LpmConfig {
     /// audited without breaking unrelated commands.
     #[serde(default, deserialize_with = "deserialize_present_json_value")]
     pub audit: Option<serde_json::Value>,
+
+    /// Additive dependency and peer-metadata extensions applied to third-party
+    /// packages during dependency resolution. Kept as raw JSON during manifest
+    /// deserialization so malformed entries fail closed during resolution and
+    /// migration without breaking unrelated commands.
+    #[serde(
+        default,
+        rename = "packageExtensions",
+        deserialize_with = "deserialize_present_json_value"
+    )]
+    pub package_extensions: Option<serde_json::Value>,
+
+    /// Raw `packageExtensions` value loaded from `pnpm-workspace.yaml` so both
+    /// YAML and `package.json` sources are validated independently before merge.
+    #[serde(skip)]
+    pub workspace_yaml_package_extensions: Option<serde_json::Value>,
 }
 
 fn deserialize_present_json_value<'de, D>(

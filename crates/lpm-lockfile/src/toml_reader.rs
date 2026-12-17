@@ -599,6 +599,7 @@ const IMP_SUB_LPM_OVERRIDES: u32 = 1 << 12;
 const IMP_SUB_OVERRIDES: u32 = 1 << 13;
 const IMP_SUB_RESOLUTIONS: u32 = 1 << 14;
 const IMP_SUB_ROOT_ALIASES: u32 = 1 << 15;
+const IMP_PACKAGE_EXTENSIONS_FP: u32 = 1 << 16;
 
 #[derive(Clone, Copy)]
 enum ImporterMapField {
@@ -1674,6 +1675,12 @@ impl ParserState {
                             Some(cursor.parse_string_value()?.into_owned());
                         Some(())
                     }
+                    "package-extensions-fingerprint" => {
+                        mark_bit(&mut imp.seen, IMP_PACKAGE_EXTENSIONS_FP)?;
+                        imp.snapshot.package_extensions_fingerprint =
+                            Some(cursor.parse_string_value()?.into_owned());
+                        Some(())
+                    }
                     "auto-install-peers" => {
                         mark_bit(&mut imp.seen, IMP_AUTO_INSTALL_PEERS)?;
                         imp.snapshot.auto_install_peers = Some(cursor.parse_bool_value()?);
@@ -1954,6 +1961,7 @@ mod tests {
                 )]),
                 patches_fingerprint: Some("sha256-pfp".to_string()),
                 peer_dependency_rules_fingerprint: Some("sha256-pdr".to_string()),
+                package_extensions_fingerprint: Some("sha256-ext".to_string()),
                 auto_install_peers: Some(false),
                 workspace_root_peer_providers_fingerprint: Some("sha256-wrpp".to_string()),
                 locked_packages: vec!["sha256:0001".to_string(), "sha256:0002".to_string()],

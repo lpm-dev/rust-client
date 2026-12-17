@@ -14,6 +14,7 @@ mod catalog;
 mod compat;
 mod discovery;
 mod error;
+mod package_extensions;
 mod package_json;
 mod protocols;
 mod trust;
@@ -31,8 +32,8 @@ pub use compat::{
     ENGINES_BUN_IGNORED_META, ENGINES_NPM_IGNORED_META, ENGINES_PNPM_IGNORED_META,
     ENGINES_YARN_IGNORED_META, MANIFEST_COMPAT_CATALOG, ManifestCompatCatalogEntry,
     ManifestCompatIssue, ManifestCompatSeverity, PNPM_AUDIT_CONFIG_DRIFT_META,
-    PNPM_OVERRIDES_DRIFT_META, PNPM_PATCHES_DRIFT_META, PNPM_PEER_RULES_DRIFT_META,
-    UNSUPPORTED_OVERRIDE_VALUES_META,
+    PNPM_OVERRIDES_DRIFT_META, PNPM_PACKAGE_EXTENSIONS_DRIFT_META, PNPM_PATCHES_DRIFT_META,
+    PNPM_PEER_RULES_DRIFT_META, UNSUPPORTED_OVERRIDE_VALUES_META,
 };
 pub use discovery::{
     DirectoryIdentity, LpmHomeAtProjectState, OpenWorkspaceRoot, PublishProjectionContext,
@@ -42,11 +43,17 @@ pub use discovery::{
     discover_workspace, discover_workspace_from_open_root, find_package_root,
     find_project_config_root, find_project_root, find_workspace_location, find_workspace_root,
     find_workspace_root_from_open_project, find_workspace_root_package, is_project_config_root,
-    is_same_directory, lpm_home_at_project_state, read_publish_projection_from_open_root,
+    is_same_directory, lpm_home_at_project_state,
+    merge_standalone_pnpm_workspace_package_extensions, read_publish_projection_from_open_root,
     read_workspace_root_package, workspace_declares_member, workspace_discovery_watch_dirs,
     workspace_manifest_paths_from_open_root,
 };
 pub use error::WorkspaceError;
+pub use package_extensions::{
+    PackageExtensionPeerMeta, PackageExtensionSpec, PackageExtensionsConfig,
+    merge_package_extensions, parse_package_extension_selector, parse_package_extensions,
+    resolve_package_extensions_catalogs,
+};
 pub use package_json::{
     BinConfig, CatalogMode, DependencyMeta, LpmConfig, NamedQueryConfig, NamedQueryRule,
     PackageJson, PatchedDependencyEntry, PeerDependencyMeta, PeerDependencyRules, PeerDepsResult,

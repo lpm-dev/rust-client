@@ -28,7 +28,7 @@ pub(crate) fn is_up_to_date(
     {
         return Ok(false);
     }
-    let Ok(package) = serde_json::from_str::<lpm_workspace::PackageJson>(package_json) else {
+    let Ok(mut package) = serde_json::from_str::<lpm_workspace::PackageJson>(package_json) else {
         return Ok(false);
     };
     let ancestors = scan_ancestors(project_dir)?;
@@ -109,6 +109,7 @@ pub(crate) fn is_up_to_date(
     )> = None;
     let fast_has_node_engines = if let Some(proof) = parsed_proof.as_ref()
         && proof.lockfile_eligible
+        && proof.package_extensions_checked
         && (!frozen
             || (package
                 .lpm
@@ -210,6 +211,14 @@ pub(crate) fn is_up_to_date(
     let full_lockfile = if fast_has_node_engines.is_some() {
         None
     } else {
+        if lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
+            project_dir,
+            &mut package,
+        )
+        .is_err()
+        {
+            return Ok(false);
+        }
         let Ok(project_lockfile) = lpm_lockfile::Lockfile::read_for_project(project_dir) else {
             return Ok(false);
         };
@@ -409,6 +418,7 @@ pub(crate) fn is_up_to_date(
         && let Some(project_lockfile) = full_lockfile.as_ref()
         && project_lockfile.path == lock_path
         && !ancestors.has_ancestor_lockfile
+        && !crate::install_state::has_pnpm_workspace_yaml(project_dir)
         && !crate::install_state::package_json_needs_slow_freshness(package_json)
         && let Ok((pkg_check, pkg_stamp)) =
             crate::install_state::read_text_regular_file_capped_with_stamp(
@@ -591,6 +601,13 @@ fn lockfile_roots_and_routes_match(
     else {
         return false;
     };
+    let locked_ext = lockfile
+        .importers
+        .get(".")
+        .and_then(|importer| importer.package_extensions_fingerprint.as_deref());
+    if locked_ext != catalog_resolutions.package_extensions_fingerprint() {
+        return false;
+    }
     let optional_root_names: std::collections::HashSet<String> =
         package.optional_dependencies.keys().cloned().collect();
     let locked_packages: Vec<&lpm_lockfile::LockedPackage> = lockfile.packages.iter().collect();
@@ -634,7 +651,7 @@ fn requires_install_access(lockfile: &lpm_lockfile::Lockfile) -> bool {
 }
 
 const WORKSPACE_SYNC_NOOP_FILENAME: &str = "workspace-sync-noop.json";
-const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 3;
+const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 4;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct FileStamp {
@@ -2289,7 +2306,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn sync_noop_upgrades_v2_proof_to_v3_and_read_with_stamp_captures_regular_file_stamp() {
+    fn sync_noop_replaces_v2_proof_with_v4_and_read_with_stamp_captures_regular_file_stamp() {
         let home = tempfile::tempdir().unwrap();
         let _env = crate::test_env::ScopedEnv::set([
             ("LPM_HOME", home.path().as_os_str().to_owned()),
@@ -2396,17 +2413,17 @@ mod tests {
 
         let after = std::fs::read_to_string(project.join(".lpm/install-hash")).unwrap();
         assert!(
-            after.lines().any(|line| line.starts_with("f:v3:")),
-            "verified v2 proof should upgrade in place to v3 stamps:\n{after}"
+            after.lines().any(|line| line.starts_with("f:v4:")),
+            "slow-path verification should replace v2 proof with v4 stamps:\n{after}"
         );
         let upgraded = crate::install_state::SyncNoopLockfileProof::parse_from_state(&after)
-            .expect("upgraded v3 proof must parse");
+            .expect("replaced v4 proof must parse");
         assert!(upgraded.pkg_stamp.is_some());
         assert_eq!(upgraded.lock_stamp, lock_stamp);
 
         // Force a same-tick collision between `.lpm/install-hash` and `lpm.lock`
         // (while keeping `node_modules` at or before `install-hash` so the mtime
-        // fast path enters and reaches the v3 stamp check): the verified digest
+        // fast path enters and reaches the v4 stamp check): the verified digest
         // fallback must rewrite `.lpm/install-hash` so the next call returns to
         // the strict stamp-only path.
         let hash_path = project.join(".lpm/install-hash");
@@ -2464,6 +2481,90 @@ mod tests {
         assert_eq!(
             err.to_string(),
             lpm_common::LpmError::Workspace(full_err.to_string()).to_string()
+        );
+    }
+
+    #[test]
+    fn slow_sync_noop_rejects_legacy_lockfile_missing_package_extensions_fingerprint() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().as_os_str().to_owned()),
+            ("HOME", home.path().as_os_str().to_owned()),
+            (
+                "NPM_CONFIG_USERCONFIG",
+                home.path().join(".npmrc").into_os_string(),
+            ),
+            ("LPM_LINKER", std::ffi::OsString::from("hoisted")),
+            ("CI", std::ffi::OsString::from("")),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let pkg_json = r#"{"name":"app","version":"1.0.0","dependencies":{"react":"^1.0.0"},"lpm":{"packageExtensions":{"react":{"dependencies":{"loose-envify":"^1.0.0"}}}}}"#;
+        let pkg_path = project.join("package.json");
+        std::fs::write(&pkg_path, pkg_json).unwrap();
+        std::fs::create_dir_all(project.join("node_modules")).unwrap();
+
+        // Simulate a lockfile produced before packageExtensions existed: root matches
+        // `react@^1.0.0`, install-hash matches current bytes, and `package_extensions_fingerprint`
+        // is absent.
+        let mut lockfile = lockfile_with_packages(&["react"]);
+        lockfile.root_resolutions.insert(
+            "react".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: None,
+                package: "react".to_string(),
+                version: "1.0.0".to_string(),
+                source: None,
+            },
+        );
+        let lock_path = project.join(lpm_lockfile::LOCKFILE_NAME);
+        lockfile.write_to_file(&lock_path).unwrap();
+
+        let lock_content = std::fs::read_to_string(&lock_path).unwrap();
+        let platform = lpm_store::v2::PlatformTuple::current();
+        let hash = crate::install_state::compute_install_hash_v10(
+            pkg_json,
+            &lock_content,
+            &[],
+            lpm_linker::LinkerMode::Hoisted,
+            lpm_store::v2::ObjectIntegrityPolicy::Source,
+            &platform,
+            crate::install_state::InstallHashContext {
+                dependency_engine_key: "none",
+                security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
+            },
+        );
+        crate::install_state::write_install_hash_with_known_runtime_state(
+            project,
+            &hash,
+            lpm_linker::LinkerMode::Hoisted,
+            lpm_store::v2::ObjectIntegrityPolicy::Source,
+            &platform,
+            "none",
+            crate::install_state::KnownInstallHashRuntimeState {
+                lockfile_path: &lock_path,
+                node_runtime_fingerprint: None,
+                security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
+                sync_noop_proof: None,
+                release_age_policy_key: None,
+                libc_answers_key: None,
+            },
+        )
+        .unwrap();
+
+        let mode = crate::install_state::FastLaneMode {
+            json: true,
+            timing: false,
+            frozen_lockfile: crate::commands::install::FrozenLockfileMode::Never,
+            no_skills: true,
+            min_release_age: None,
+            min_release_age_exclude: Vec::new(),
+            linker: None,
+            no_engine_strict: false,
+        };
+        assert!(
+            !super::is_up_to_date(project, pkg_json, &mode).unwrap(),
+            "slow sync-noop must reject a legacy lockfile missing package-extensions-fingerprint"
         );
     }
 }

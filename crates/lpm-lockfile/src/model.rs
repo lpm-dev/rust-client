@@ -252,6 +252,13 @@ pub struct ImporterSnapshot {
         skip_serializing_if = "Option::is_none"
     )]
     pub peer_dependency_rules_fingerprint: Option<String>,
+    /// Fingerprint for effective `packageExtensions` after workspace inheritance and catalog resolution.
+    #[serde(
+        default,
+        rename = "package-extensions-fingerprint",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub package_extensions_fingerprint: Option<String>,
     /// Resolved `lpm.autoInstallPeers` value used for this graph.
     #[serde(
         default,

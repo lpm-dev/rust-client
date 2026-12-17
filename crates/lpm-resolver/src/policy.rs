@@ -262,6 +262,7 @@ pub struct ResolverPolicy {
     block_exotic_subdeps: bool,
     /// Whether [`Self::cached_metadata_window`] may grant a window.
     cached_metadata_reuse: bool,
+    package_extensions: Option<Arc<crate::package_extensions::PackageExtensionSet>>,
 }
 
 impl Default for ResolverPolicy {
@@ -279,6 +280,7 @@ impl Default for ResolverPolicy {
             trust_policy_ignore_after_cutoff_unix: None,
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
+            package_extensions: None,
         }
     }
 }
@@ -307,8 +309,9 @@ impl ResolverPolicy {
         } else {
             "direct"
         };
+        let package_extensions_key = self.package_extensions_fingerprint().unwrap_or("");
         format!(
-            "{}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}",
+            "{}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}",
             self.minimum_release_age_secs,
             self.cutoff_unix,
             self.trust_policy,
@@ -318,6 +321,7 @@ impl ResolverPolicy {
             trust_excludes_key,
             self.trust_policy_ignore_after_cutoff_unix,
             self.block_exotic_subdeps,
+            package_extensions_key,
         )
     }
 
@@ -442,6 +446,7 @@ impl ResolverPolicy {
             trust_policy_ignore_after_cutoff_unix: None,
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
+            package_extensions: None,
         }
     }
 
@@ -476,6 +481,34 @@ impl ResolverPolicy {
         self
     }
 
+    #[must_use]
+    pub fn with_package_extensions(
+        mut self,
+        extensions: Arc<crate::package_extensions::PackageExtensionSet>,
+    ) -> Self {
+        self.package_extensions = (!extensions.is_empty()).then_some(extensions);
+        self
+    }
+
+    #[inline]
+    pub fn has_package_extensions(&self) -> bool {
+        self.package_extensions.is_some()
+    }
+
+    #[inline]
+    pub fn package_extensions(
+        &self,
+    ) -> Option<&Arc<crate::package_extensions::PackageExtensionSet>> {
+        self.package_extensions.as_ref()
+    }
+
+    #[inline]
+    pub fn package_extensions_fingerprint(&self) -> Option<&str> {
+        self.package_extensions
+            .as_deref()
+            .and_then(crate::package_extensions::PackageExtensionSet::fingerprint)
+    }
+
     #[cfg(test)]
     pub fn with_cutoff_unix(
         minimum_release_age_secs: u64,
@@ -495,6 +528,7 @@ impl ResolverPolicy {
             trust_policy_ignore_after_cutoff_unix: None,
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
+            package_extensions: None,
         }
     }
 
@@ -518,6 +552,7 @@ impl ResolverPolicy {
             trust_policy_ignore_after_cutoff_unix: None,
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
+            package_extensions: None,
         }
     }
 
@@ -541,6 +576,7 @@ impl ResolverPolicy {
             trust_policy_ignore_after_cutoff_unix: None,
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
+            package_extensions: None,
         }
     }
 

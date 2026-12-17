@@ -383,6 +383,8 @@ impl<'w> WorkspaceLinkGraph<'w> {
                 if !same_entries(&recorded.lpm_overrides, &current.lpm_overrides)
                     || !same_entries(&recorded.overrides, &current.overrides)
                     || !same_entries(&recorded.resolutions, &current.resolutions)
+                    || recorded.package_extensions_fingerprint
+                        != current.package_extensions_fingerprint
                 {
                     return Vec::new();
                 }
@@ -575,6 +577,10 @@ impl<'w> WorkspaceLinkGraph<'w> {
             lpm_overrides: state.lpm_overrides,
             overrides: state.overrides.into_owned(),
             resolutions: state.resolutions.into_owned(),
+            package_extensions_fingerprint: state
+                .package_extensions
+                .fingerprint()
+                .map(str::to_string),
             // The catalogs overrides resolve against: the root's.
             catalogs: &self.workspace.root_package.catalogs,
         })
@@ -724,6 +730,7 @@ struct ResolutionSettings<'w> {
     lpm_overrides: HashMap<String, String>,
     overrides: HashMap<String, String>,
     resolutions: HashMap<String, String>,
+    package_extensions_fingerprint: Option<String>,
     catalogs: &'w HashMap<String, HashMap<String, String>>,
 }
 
@@ -1066,9 +1073,19 @@ fn validate_frozen_project_install(
     }
     // A manifest or global config the install can't read fails the install
     // itself, with its own message.
-    let Ok(package) = lpm_workspace::read_package_json(&project_dir.join("package.json")) else {
+    let Ok(mut package) = lpm_workspace::read_package_json(&project_dir.join("package.json"))
+    else {
         return Ok(());
     };
+    if workspace.is_none()
+        && lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
+            project_dir,
+            &mut package,
+        )
+        .is_err()
+    {
+        return Ok(());
+    }
     let Ok(global_config) = crate::commands::config::GlobalConfig::load_checked() else {
         return Ok(());
     };

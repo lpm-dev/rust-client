@@ -416,6 +416,7 @@ impl CachedPackageInfo {
                 dependencies,
                 peers,
                 signatures,
+                extension_conflicts: Box::default(),
             }),
             release: Arc::new(ReleaseOverlay {
                 strings: release_strings,

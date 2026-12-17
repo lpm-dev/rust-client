@@ -95,13 +95,14 @@ pub(crate) struct TrustTimeline {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ManifestCore {
+pub(crate) struct ManifestCore {
     strings: StringPool,
     versions: Box<[VersionRecord]>,
     version_lookup: Box<[u32]>,
     dependencies: Box<[DependencyRecord]>,
     peers: Box<[PeerRecord]>,
     signatures: Box<[SignatureRecord]>,
+    extension_conflicts: Box<[(u32, StringId)]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,6 +380,7 @@ impl ManifestCore {
             dependencies: Box::default(),
             peers: Box::default(),
             signatures: Box::default(),
+            extension_conflicts: Box::default(),
         }
     }
 
@@ -1288,6 +1290,521 @@ impl CachedPackageInfo {
     ) -> bool {
         self.needs_policy_metadata(package, policy) || self.needs_platform_metadata()
     }
+
+    #[inline]
+    pub(crate) fn core_arc(&self) -> &Arc<ManifestCore> {
+        &self.core
+    }
+
+    pub(crate) fn with_core(&self, core: Arc<ManifestCore>) -> Self {
+        Self {
+            modified: self.modified.clone(),
+            modified_unix: self.modified_unix,
+            trust_metadata_complete: self.trust_metadata_complete,
+            release_metadata_complete: self.release_metadata_complete,
+            release_times_predate_packument: self.release_times_predate_packument,
+            versions_complete: self.versions_complete,
+            covered_ranges: self.covered_ranges.clone(),
+            workspace_versions: self.workspace_versions.clone(),
+            platform_metadata_complete: self.platform_metadata_complete,
+            platform_hydrated_versions: self.platform_hydrated_versions.clone(),
+            latest_version: self.latest_version.clone(),
+            latest_version_hint: self.latest_version_hint.clone(),
+            preferred_latest: self.preferred_latest.clone(),
+            versions: Arc::clone(&self.versions),
+            dist_tags: Arc::clone(&self.dist_tags),
+            core,
+            release: Arc::clone(&self.release),
+            platform: Arc::clone(&self.platform),
+            trust: Arc::clone(&self.trust),
+            trust_timeline: self.trust_timeline,
+            expired_within_release_age_window: self.expired_within_release_age_window,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn package_extension_conflict(&self, version: &NpmVersion) -> Option<&str> {
+        if self.core.extension_conflicts.is_empty() {
+            return None;
+        }
+        let version_id = u32::try_from(self.version_id_for(version)?).ok()?;
+        let index = self
+            .core
+            .extension_conflicts
+            .binary_search_by_key(&version_id, |(id, _)| *id)
+            .ok()?;
+        let (_, msg_id) = self.core.extension_conflicts[index];
+        Some(self.core.strings.get(msg_id))
+    }
+
+    /// Build an extended [`ManifestCore`] applying `rules` to matched non-workspace
+    /// versions while reusing the base string pool and untouched version records.
+    /// Returns `None` when no version matches or when matching rules produce neither
+    /// manifest changes nor conflicts.
+    pub(crate) fn build_extended_core(
+        &self,
+        package: &CanonicalKey,
+        rules: &[crate::package_extensions::CompiledPackageExtensionRule],
+    ) -> Option<Arc<ManifestCore>> {
+        if rules.is_empty() {
+            return None;
+        }
+        debug_assert_eq!(self.versions.len(), self.core.versions.len());
+        if self.versions.len() != self.core.versions.len() {
+            return None;
+        }
+        let any_match = self.versions.iter().any(|version| {
+            !self.workspace_versions.contains(version)
+                && rules.iter().any(|rule| rule.matches_version(version))
+        });
+        if !any_match {
+            return None;
+        }
+
+        let mut extra_string_bytes = 0usize;
+        let mut extra_spans = 0usize;
+        for rule in rules {
+            for dep in &rule.dependencies {
+                extra_string_bytes +=
+                    dep.name.len() + dep.range.len() + dep.alias.as_deref().map_or(0, str::len);
+                extra_spans += 2 + usize::from(dep.alias.is_some());
+            }
+            for peer in &rule.peer_dependencies {
+                extra_string_bytes +=
+                    peer.name.len() + peer.range.len() + peer.alias.as_deref().map_or(0, str::len);
+                extra_spans += 2 + usize::from(peer.alias.is_some());
+            }
+        }
+        let mut data = String::with_capacity(self.core.strings.data.len() + extra_string_bytes);
+        data.push_str(self.core.strings.data.as_ref());
+        let mut spans = Vec::with_capacity(self.core.strings.spans.len() + extra_spans);
+        spans.extend_from_slice(&self.core.strings.spans);
+        let mut added_strings: ahash::AHashMap<String, StringId> =
+            ahash::AHashMap::with_capacity(extra_spans);
+
+        struct PreInternedDep<'a> {
+            name: &'a str,
+            name_id: StringId,
+            range: &'a str,
+            range_id: StringId,
+            alias: Option<&'a str>,
+            alias_id: Option<StringId>,
+            optional: bool,
+        }
+        struct PreInternedPeer<'a> {
+            name: &'a str,
+            name_id: StringId,
+            range: &'a str,
+            range_id: StringId,
+            alias: Option<&'a str>,
+            alias_id: Option<StringId>,
+        }
+        struct PreInternedRule<'a> {
+            selector: &'a str,
+            deps: Vec<PreInternedDep<'a>>,
+            peers: Vec<PreInternedPeer<'a>>,
+            meta: Vec<(&'a str, bool)>,
+        }
+
+        let pre_rules: Vec<PreInternedRule<'_>> = rules
+            .iter()
+            .map(|rule| {
+                let deps = rule
+                    .dependencies
+                    .iter()
+                    .map(|dep| PreInternedDep {
+                        name: dep.name.as_str(),
+                        name_id: intern_append_str(
+                            &mut data,
+                            &mut spans,
+                            &mut added_strings,
+                            &dep.name,
+                        ),
+                        range: dep.range.as_str(),
+                        range_id: intern_append_str(
+                            &mut data,
+                            &mut spans,
+                            &mut added_strings,
+                            &dep.range,
+                        ),
+                        alias: dep.alias.as_deref(),
+                        alias_id: dep.alias.as_deref().map(|a| {
+                            intern_append_str(&mut data, &mut spans, &mut added_strings, a)
+                        }),
+                        optional: dep.optional,
+                    })
+                    .collect();
+                let peers = rule
+                    .peer_dependencies
+                    .iter()
+                    .map(|peer| PreInternedPeer {
+                        name: peer.name.as_str(),
+                        name_id: intern_append_str(
+                            &mut data,
+                            &mut spans,
+                            &mut added_strings,
+                            &peer.name,
+                        ),
+                        range: peer.range.as_str(),
+                        range_id: intern_append_str(
+                            &mut data,
+                            &mut spans,
+                            &mut added_strings,
+                            &peer.range,
+                        ),
+                        alias: peer.alias.as_deref(),
+                        alias_id: peer.alias.as_deref().map(|a| {
+                            intern_append_str(&mut data, &mut spans, &mut added_strings, a)
+                        }),
+                    })
+                    .collect();
+                let meta = rule
+                    .peer_dependencies_meta_optional
+                    .iter()
+                    .map(|(name, &opt)| (name.as_str(), opt))
+                    .collect();
+                PreInternedRule {
+                    selector: rule.selector.as_str(),
+                    deps,
+                    peers,
+                    meta,
+                }
+            })
+            .collect();
+
+        let mut version_records = self.core.versions.to_vec();
+        let mut dependencies = self.core.dependencies.to_vec();
+        let mut peers = self.core.peers.to_vec();
+        let mut extension_conflicts = Vec::new();
+        let mut any_modified = false;
+
+        let mut matched_indices: Vec<usize> = Vec::with_capacity(rules.len());
+        let mut scratch_deps: Vec<DependencyRecord> = Vec::new();
+        let mut scratch_peers: Vec<PeerRecord> = Vec::new();
+        let mut dep_index: ahash::AHashMap<&str, usize> = ahash::AHashMap::new();
+        let mut peer_index: ahash::AHashMap<&str, usize> = ahash::AHashMap::new();
+        let mut dep_rule_source: ahash::AHashMap<&str, &str> = ahash::AHashMap::new();
+        let mut peer_rule_source: ahash::AHashMap<&str, &str> = ahash::AHashMap::new();
+        let mut meta_rule_source: ahash::AHashMap<&str, (bool, &str)> = ahash::AHashMap::new();
+
+        for (version_id, version) in self.versions.iter().enumerate() {
+            if self.workspace_versions.contains(version) {
+                continue;
+            }
+            matched_indices.clear();
+            for (rule_idx, rule) in rules.iter().enumerate() {
+                if rule.matches_version(version) {
+                    matched_indices.push(rule_idx);
+                }
+            }
+            if matched_indices.is_empty() {
+                continue;
+            }
+
+            let multi_rule = matched_indices.len() > 1;
+            scratch_deps.clear();
+            scratch_peers.clear();
+            dep_index.clear();
+            peer_index.clear();
+            dep_rule_source.clear();
+            peer_rule_source.clear();
+            meta_rule_source.clear();
+
+            for &dep in self.core.dependency_records(version_id) {
+                let idx = scratch_deps.len();
+                scratch_deps.push(dep);
+                dep_index.insert(self.core.strings.get(dep.name), idx);
+            }
+            for &peer in self.core.peer_records(version_id) {
+                let idx = scratch_peers.len();
+                scratch_peers.push(peer);
+                peer_index.insert(self.core.strings.get(peer.name), idx);
+            }
+
+            let mut conflict: Option<String> = None;
+            let mut deps_changed = false;
+            let mut peers_changed = false;
+
+            for &rule_idx in &matched_indices {
+                let rule = &pre_rules[rule_idx];
+                for ext_dep in &rule.deps {
+                    if conflict.is_some() {
+                        break;
+                    }
+                    if let Some(&idx) = dep_index.get(ext_dep.name) {
+                        let existing = scratch_deps[idx];
+                        let existing_range = pool_slice(&data, &spans, existing.range);
+                        let existing_alias = existing.alias.map(|id| pool_slice(&data, &spans, id));
+                        if existing_range == ext_dep.range
+                            && existing_alias == ext_dep.alias
+                            && existing.optional == ext_dep.optional
+                        {
+                            continue;
+                        }
+                        if let Some(&prev_rule) = dep_rule_source.get(ext_dep.name) {
+                            conflict = Some(format!(
+                                "conflicting `packageExtensions` rules `{prev_rule}` and `{}` for `{package}@{version}` dependency `{}` (`{}` vs `{}`)",
+                                rule.selector,
+                                ext_dep.name,
+                                format_extension_dep_spec(
+                                    existing_range,
+                                    existing_alias,
+                                    existing.optional,
+                                ),
+                                format_extension_dep_spec(
+                                    ext_dep.range,
+                                    ext_dep.alias,
+                                    ext_dep.optional,
+                                ),
+                            ));
+                        } else {
+                            conflict = Some(format!(
+                                "packageExtensions rule `{}` cannot change existing dependency `{}` of `{package}@{version}` from `{}` to `{}`; use `lpm.overrides` to replace an existing dependency range",
+                                rule.selector,
+                                ext_dep.name,
+                                format_extension_dep_spec(
+                                    existing_range,
+                                    existing_alias,
+                                    existing.optional,
+                                ),
+                                format_extension_dep_spec(
+                                    ext_dep.range,
+                                    ext_dep.alias,
+                                    ext_dep.optional,
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                    if let Some(&idx) = peer_index.get(ext_dep.name) {
+                        let existing_peer = scratch_peers[idx];
+                        let existing_range = pool_slice(&data, &spans, existing_peer.range);
+                        let existing_alias =
+                            existing_peer.alias.map(|id| pool_slice(&data, &spans, id));
+                        if let Some(&prev_rule) = peer_rule_source.get(ext_dep.name) {
+                            conflict = Some(format!(
+                                "conflicting `packageExtensions` rules `{prev_rule}` and `{}` for `{package}@{version}`: `{}` cannot be declared as both a peerDependency and a dependency",
+                                rule.selector, ext_dep.name,
+                            ));
+                        } else {
+                            conflict = Some(format!(
+                                "packageExtensions rule `{}` cannot replace existing peerDependency `{}` (`{}`) of `{package}@{version}` with a dependency (`{}`); use `lpm.overrides` instead",
+                                rule.selector,
+                                ext_dep.name,
+                                format_extension_dep_spec(existing_range, existing_alias, false),
+                                format_extension_dep_spec(
+                                    ext_dep.range,
+                                    ext_dep.alias,
+                                    ext_dep.optional,
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                    let idx = scratch_deps.len();
+                    scratch_deps.push(DependencyRecord {
+                        name: ext_dep.name_id,
+                        range: ext_dep.range_id,
+                        alias: ext_dep.alias_id,
+                        optional: ext_dep.optional,
+                        bundled: false,
+                    });
+                    dep_index.insert(ext_dep.name, idx);
+                    dep_rule_source.insert(ext_dep.name, rule.selector);
+                    deps_changed = true;
+                }
+
+                for ext_peer in &rule.peers {
+                    if conflict.is_some() {
+                        break;
+                    }
+                    if let Some(&idx) = dep_index.get(ext_peer.name) {
+                        let existing_dep = scratch_deps[idx];
+                        let existing_range = pool_slice(&data, &spans, existing_dep.range);
+                        let existing_alias =
+                            existing_dep.alias.map(|id| pool_slice(&data, &spans, id));
+                        if let Some(&prev_rule) = dep_rule_source.get(ext_peer.name) {
+                            conflict = Some(format!(
+                                "conflicting `packageExtensions` rules `{prev_rule}` and `{}` for `{package}@{version}`: `{}` cannot be declared as both a dependency and a peerDependency",
+                                rule.selector, ext_peer.name,
+                            ));
+                        } else {
+                            conflict = Some(format!(
+                                "packageExtensions rule `{}` cannot add peerDependency `{}` (`{}`) to `{package}@{version}` because it already declares dependency `{}` (`{}`); use `lpm.overrides` instead",
+                                rule.selector,
+                                ext_peer.name,
+                                format_extension_dep_spec(ext_peer.range, ext_peer.alias, false),
+                                ext_peer.name,
+                                format_extension_dep_spec(
+                                    existing_range,
+                                    existing_alias,
+                                    existing_dep.optional,
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                    if let Some(&idx) = peer_index.get(ext_peer.name) {
+                        let existing_peer = scratch_peers[idx];
+                        let existing_range = pool_slice(&data, &spans, existing_peer.range);
+                        let existing_alias =
+                            existing_peer.alias.map(|id| pool_slice(&data, &spans, id));
+                        if existing_range == ext_peer.range && existing_alias == ext_peer.alias {
+                            continue;
+                        }
+                        if let Some(&prev_rule) = peer_rule_source.get(ext_peer.name) {
+                            conflict = Some(format!(
+                                "conflicting `packageExtensions` rules `{prev_rule}` and `{}` for `{package}@{version}` peerDependency `{}` (`{}` vs `{}`)",
+                                rule.selector,
+                                ext_peer.name,
+                                format_extension_dep_spec(existing_range, existing_alias, false),
+                                format_extension_dep_spec(ext_peer.range, ext_peer.alias, false),
+                            ));
+                        } else {
+                            conflict = Some(format!(
+                                "packageExtensions rule `{}` cannot change existing peerDependency `{}` of `{package}@{version}` from `{}` to `{}`; use `lpm.overrides` or `lpm.peerDependencyRules.allowedVersions` instead",
+                                rule.selector,
+                                ext_peer.name,
+                                format_extension_dep_spec(existing_range, existing_alias, false),
+                                format_extension_dep_spec(ext_peer.range, ext_peer.alias, false),
+                            ));
+                        }
+                        continue;
+                    }
+                    let idx = scratch_peers.len();
+                    scratch_peers.push(PeerRecord {
+                        name: ext_peer.name_id,
+                        range: ext_peer.range_id,
+                        alias: ext_peer.alias_id,
+                        optional: false,
+                    });
+                    peer_index.insert(ext_peer.name, idx);
+                    peer_rule_source.insert(ext_peer.name, rule.selector);
+                    peers_changed = true;
+                }
+            }
+
+            // `peerDependenciesMeta.optional` intentionally allows toggling optionality
+            // on both manifest-declared and extension-added peers (pnpm-compatible contract).
+            if conflict.is_none() {
+                for &rule_idx in &matched_indices {
+                    let rule = &pre_rules[rule_idx];
+                    for &(peer_name, optional) in &rule.meta {
+                        if multi_rule {
+                            if let Some(&(prev_optional, prev_rule)) =
+                                meta_rule_source.get(peer_name)
+                            {
+                                if prev_optional != optional {
+                                    conflict = Some(format!(
+                                        "conflicting `packageExtensions` rules `{prev_rule}` and `{}` for `{package}@{version}` peerDependenciesMeta `{peer_name}.optional` ({prev_optional} vs {optional})",
+                                        rule.selector,
+                                    ));
+                                    break;
+                                }
+                                continue;
+                            }
+                            meta_rule_source.insert(peer_name, (optional, rule.selector));
+                        }
+                        if let Some(&idx) = peer_index.get(peer_name)
+                            && scratch_peers[idx].optional != optional
+                        {
+                            scratch_peers[idx].optional = optional;
+                            peers_changed = true;
+                        }
+                    }
+                    if conflict.is_some() {
+                        break;
+                    }
+                }
+            }
+
+            if let Some(msg) = conflict {
+                let msg_id = intern_append_str(&mut data, &mut spans, &mut added_strings, &msg);
+                extension_conflicts.push((version_id as u32, msg_id));
+            }
+
+            if deps_changed {
+                scratch_deps.sort_unstable_by(|left, right| {
+                    pool_slice(&data, &spans, left.name).cmp(pool_slice(&data, &spans, right.name))
+                });
+                let dep_start = dependencies.len();
+                dependencies.extend_from_slice(&scratch_deps);
+                version_records[version_id].dependencies =
+                    RecordSpan::from_start_and_end(dep_start, dependencies.len());
+                any_modified = true;
+            }
+
+            if peers_changed {
+                scratch_peers.sort_unstable_by(|left, right| {
+                    pool_slice(&data, &spans, left.name).cmp(pool_slice(&data, &spans, right.name))
+                });
+                let peer_start = peers.len();
+                peers.extend_from_slice(&scratch_peers);
+                version_records[version_id].peers =
+                    RecordSpan::from_start_and_end(peer_start, peers.len());
+                any_modified = true;
+            }
+        }
+
+        if !any_modified && extension_conflicts.is_empty() {
+            return None;
+        }
+
+        Some(Arc::new(ManifestCore {
+            strings: StringPool {
+                data: data.into_boxed_str(),
+                spans: spans.into_boxed_slice(),
+            },
+            versions: version_records.into_boxed_slice(),
+            version_lookup: self.core.version_lookup.clone(),
+            dependencies: dependencies.into_boxed_slice(),
+            peers: peers.into_boxed_slice(),
+            signatures: self.core.signatures.clone(),
+            extension_conflicts: extension_conflicts.into_boxed_slice(),
+        }))
+    }
+}
+
+#[inline]
+fn pool_slice<'a>(data: &'a str, spans: &[TextSpan], id: StringId) -> &'a str {
+    let span = spans[id.index()];
+    let start = span.start as usize;
+    let end = start + span.len as usize;
+    &data[start..end]
+}
+
+fn intern_append_str(
+    data: &mut String,
+    spans: &mut Vec<TextSpan>,
+    added: &mut ahash::AHashMap<String, StringId>,
+    text: &str,
+) -> StringId {
+    if let Some(&id) = added.get(text) {
+        return id;
+    }
+    let start = u32::try_from(data.len())
+        .expect("metadata string bytes are bounded by the response size cap");
+    let len = u32::try_from(text.len())
+        .expect("metadata string length is bounded by the response size cap");
+    data.push_str(text);
+    let index = u32::try_from(spans.len())
+        .expect("metadata string count is bounded by the response size cap");
+    spans.push(TextSpan { start, len });
+    let id = StringId::from_index(index);
+    added.insert(text.to_owned(), id);
+    id
+}
+
+fn format_extension_dep_spec(range: &str, alias: Option<&str>, optional: bool) -> String {
+    let base = match alias {
+        Some(target) => format!("npm:{target}@{range}"),
+        None => range.to_owned(),
+    };
+    if optional {
+        format!("{base} (optional)")
+    } else {
+        base
+    }
 }
 
 impl ManifestCacheBuilder {
@@ -1771,6 +2288,7 @@ impl ManifestCacheBuilder {
                 dependencies: self.dependencies.into_boxed_slice(),
                 peers: self.peers.into_boxed_slice(),
                 signatures: self.signatures.into_boxed_slice(),
+                extension_conflicts: Box::default(),
             }),
             release,
             platform,

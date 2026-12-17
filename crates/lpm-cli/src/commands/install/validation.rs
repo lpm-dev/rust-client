@@ -53,6 +53,7 @@ pub(super) struct LockfileValidationInput<'a> {
     pub(super) overrides: &'a HashMap<String, String>,
     pub(super) resolutions: &'a HashMap<String, String>,
     pub(super) catalogs: &'a HashMap<String, HashMap<String, String>>,
+    pub(super) package_extensions_fingerprint: Option<&'a str>,
     pub(super) auto_install_peers: bool,
     pub(super) frozen_lockfile_active: bool,
     pub(super) force: bool,
@@ -117,6 +118,7 @@ fn peer_rules_fingerprint_for_rules(rules: &lpm_workspace::PeerDependencyRules) 
     format!("sha256-{}", hex::encode(Sha256::digest(bytes)))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn importer_snapshot_for_current_manifest(
     pkg: &lpm_workspace::PackageJson,
     lpm_overrides: &HashMap<String, String>,
@@ -124,6 +126,7 @@ pub(super) fn importer_snapshot_for_current_manifest(
     resolutions: &HashMap<String, String>,
     catalogs: &HashMap<String, HashMap<String, String>>,
     patches_fingerprint: Option<&str>,
+    package_extensions_fingerprint: Option<&str>,
     auto_install_peers: bool,
 ) -> lpm_lockfile::ImporterSnapshot {
     lpm_lockfile::ImporterSnapshot {
@@ -137,6 +140,7 @@ pub(super) fn importer_snapshot_for_current_manifest(
         catalogs: nested_btree_from_hash_map(catalogs),
         patches_fingerprint: patches_fingerprint.map(str::to_string),
         peer_dependency_rules_fingerprint: peer_rules_fingerprint(pkg),
+        package_extensions_fingerprint: package_extensions_fingerprint.map(str::to_string),
         auto_install_peers: Some(auto_install_peers),
         workspace_root_peer_providers_fingerprint: None,
         ..lpm_lockfile::ImporterSnapshot::default()
@@ -153,6 +157,7 @@ struct CurrentImporterState {
     importer_snapshot: lpm_lockfile::ImporterSnapshot,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn current_importer_state(
     project_dir: &Path,
     package: &lpm_workspace::PackageJson,
@@ -160,6 +165,7 @@ fn current_importer_state(
     overrides: &HashMap<String, String>,
     resolutions: &HashMap<String, String>,
     catalogs: &HashMap<String, HashMap<String, String>>,
+    package_extensions_fingerprint: Option<&str>,
     auto_install_peers: bool,
 ) -> Result<CurrentImporterState, LpmError> {
     let patches: HashMap<String, PatchedDependencyEntry> = package
@@ -177,6 +183,7 @@ fn current_importer_state(
         resolutions,
         catalogs,
         importer_patch_fingerprint,
+        package_extensions_fingerprint,
         auto_install_peers,
     );
     Ok(CurrentImporterState {
@@ -262,6 +269,7 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
         overrides.overrides.as_ref(),
         overrides.resolutions.as_ref(),
         overrides.override_catalogs,
+        overrides.package_extensions.fingerprint(),
         auto_install_peers,
     )?
     .with_locked_root_providers(project_dir, Some(lockfile));
@@ -305,6 +313,7 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
         overrides.resolutions.as_ref(),
         overrides.override_catalogs,
         importer_patch_fingerprint,
+        overrides.package_extensions.fingerprint(),
         auto_install_peers,
     );
     // Root-provider fingerprint is resolved per member from the projected lockfile later.
@@ -350,6 +359,7 @@ pub(super) fn validate_install_lockfile_state(
         input.overrides,
         input.resolutions,
         input.catalogs,
+        input.package_extensions_fingerprint,
         input.auto_install_peers,
     )?;
     let lockfile_for_validation = if workspace_lockfile::exists(input.lockfile_path)
@@ -636,6 +646,13 @@ fn first_importer_snapshot_diff(
                 "peer dependency rules",
                 &current.peer_dependency_rules_fingerprint,
                 &locked.peer_dependency_rules_fingerprint,
+            )
+        })
+        .or_else(|| {
+            compare_option(
+                "package extensions",
+                &current.package_extensions_fingerprint,
+                &locked.package_extensions_fingerprint,
             )
         })
         .or_else(|| {

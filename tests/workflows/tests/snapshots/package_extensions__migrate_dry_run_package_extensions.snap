@@ -1,0 +1,21 @@
+---
+source: tests/workflows/tests/package_extensions.rs
+expression: dry_json
+---
+{
+  "success": true,
+  "dry_run": true,
+  "source": "pnpm",
+  "source_version": 9,
+  "package_count": 1,
+  "integrity_count": 1,
+  "skipped_count": 0,
+  "warning_count": 0,
+  "workspace_members": 0,
+  "registry_changes": [],
+  "pnpm_overrides_to_translate": 0,
+  "pnpm_patches_to_translate": 0,
+  "pnpm_peer_rules_to_translate": 0,
+  "pnpm_audit_ignores_to_translate": 0,
+  "pnpm_package_extensions_to_translate": 1
+}

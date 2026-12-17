@@ -145,6 +145,17 @@ pub const PNPM_AUDIT_CONFIG_DRIFT_META: ManifestCompatCatalogEntry = ManifestCom
     possible_severities: &["warn"],
 };
 
+/// Catalog entry for `pnpm_package_extensions_drift`.
+pub const PNPM_PACKAGE_EXTENSIONS_DRIFT_META: ManifestCompatCatalogEntry =
+    ManifestCompatCatalogEntry {
+        code: "pnpm_package_extensions_drift",
+        name: "Manifest compat: pnpm.packageExtensions",
+        description: "Entries in `pnpm.packageExtensions` that LPM is not honoring via `lpm.packageExtensions`.",
+        when_fires: "Any `pnpm.packageExtensions` entry is missing from `lpm.packageExtensions` or declares different dependencies, peers, or peer metadata.",
+        remediation: "Run `lpm migrate` to translate them to `lpm.packageExtensions`, or copy entries under `lpm.packageExtensions`.",
+        possible_severities: &["warn"],
+    };
+
 /// Catalog entry for `engines_npm_ignored`.
 pub const ENGINES_NPM_IGNORED_META: ManifestCompatCatalogEntry = ManifestCompatCatalogEntry {
     code: "engines_npm_ignored",
@@ -199,6 +210,7 @@ pub static MANIFEST_COMPAT_CATALOG: &[ManifestCompatCatalogEntry] = &[
     PNPM_PATCHES_DRIFT_META,
     PNPM_PEER_RULES_DRIFT_META,
     PNPM_AUDIT_CONFIG_DRIFT_META,
+    PNPM_PACKAGE_EXTENSIONS_DRIFT_META,
     ENGINES_NPM_IGNORED_META,
     ENGINES_PNPM_IGNORED_META,
     ENGINES_YARN_IGNORED_META,
@@ -243,6 +255,9 @@ impl PackageJson {
             issues.push(i);
         }
         if let Some(i) = detect_pnpm_audit_config_drift(self) {
+            issues.push(i);
+        }
+        if let Some(i) = detect_pnpm_package_extensions_drift(self) {
             issues.push(i);
         }
         issues.extend(detect_engines_other_pm_ignored(self));
@@ -552,6 +567,85 @@ fn detect_pnpm_audit_config_drift(pkg: &PackageJson) -> Option<ManifestCompatIss
         ),
         remediation: "run `lpm migrate` to translate them to `lpm.audit.ignore`, or add structured \
                       ignore entries with `reason` and `expires` under `package.json > lpm.audit.ignore`."
+            .into(),
+        entries,
+    })
+}
+
+fn detect_pnpm_package_extensions_drift(pkg: &PackageJson) -> Option<ManifestCompatIssue> {
+    let pnpm_ext = pkg.pnpm.as_ref().map(|p| &p.package_extensions)?;
+    if pnpm_ext.is_null() {
+        return None;
+    }
+    let Some(pnpm_map) = pnpm_ext.as_object() else {
+        return Some(ManifestCompatIssue {
+            code: "pnpm_package_extensions_drift",
+            severity: ManifestCompatSeverity::Warn,
+            detail: "package.json has `pnpm.packageExtensions` with an unsupported non-object shape that LPM does not honor".into(),
+            remediation: "replace `pnpm.packageExtensions` with an object mapping package selectors to extension specs under `lpm.packageExtensions`.".into(),
+            entries: vec!["<wrong-shape>".into()],
+        });
+    };
+    if pnpm_map.is_empty() {
+        return None;
+    }
+
+    let lpm_parsed = {
+        let yaml_parsed = pkg
+            .lpm
+            .as_ref()
+            .and_then(|lpm| lpm.workspace_yaml_package_extensions.as_ref())
+            .and_then(|val| crate::package_extensions::parse_package_extensions(Some(val)).ok())
+            .unwrap_or_default();
+        let json_parsed = pkg
+            .lpm
+            .as_ref()
+            .and_then(|lpm| lpm.package_extensions.as_ref())
+            .and_then(|val| crate::package_extensions::parse_package_extensions(Some(val)).ok())
+            .unwrap_or_default();
+        crate::package_extensions::merge_package_extensions(&yaml_parsed, &json_parsed)
+    };
+
+    let mut entries = Vec::new();
+    for (selector, raw_spec) in pnpm_map {
+        let single_map = serde_json::Value::Object(serde_json::Map::from_iter([(
+            selector.clone(),
+            raw_spec.clone(),
+        )]));
+        let Ok(parsed_single) =
+            crate::package_extensions::parse_package_extensions(Some(&single_map))
+        else {
+            entries.push(selector.clone());
+            continue;
+        };
+        let Some(pnpm_spec) = parsed_single.entries.get(selector) else {
+            continue;
+        };
+        let covered = lpm_parsed
+            .entries
+            .get(selector)
+            .is_some_and(|lpm_spec| lpm_spec == pnpm_spec);
+        if !covered {
+            entries.push(selector.clone());
+        }
+    }
+
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort();
+
+    Some(ManifestCompatIssue {
+        code: "pnpm_package_extensions_drift",
+        severity: ManifestCompatSeverity::Warn,
+        detail: format!(
+            "package.json has {} `pnpm.packageExtensions` entr{} that LPM doesn't honor: {}",
+            entries.len(),
+            if entries.len() == 1 { "y" } else { "ies" },
+            preview(&entries),
+        ),
+        remediation: "run `lpm migrate` to translate them to `lpm.packageExtensions`, or copy \
+                      entries under `package.json > lpm.packageExtensions`."
             .into(),
         entries,
     })
@@ -1279,5 +1373,57 @@ mod tests {
                 "GHSA-scoped-only-2222".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn pnpm_package_extensions_drift_reports_uncovered_divergent_wrong_shape_and_unparseable() {
+        let dir = tempfile::tempdir().unwrap();
+        create_package_json(
+            dir.path(),
+            r#"{
+                "name": "my-app",
+                "pnpm": {
+                    "packageExtensions": {
+                        "covered-pkg": { "dependencies": { "a": "^1.0.0" } },
+                        "missing-pkg": { "dependencies": { "b": "^1.0.0" } },
+                        "divergent-pkg": { "dependencies": { "c": "^1.0.0" } },
+                        "bad-pkg": { "dependencies": null }
+                    }
+                },
+                "lpm": {
+                    "packageExtensions": {
+                        "covered-pkg": { "dependencies": { "a": "^1.0.0" } },
+                        "divergent-pkg": { "dependencies": { "c": "^2.0.0" } }
+                    }
+                }
+            }"#,
+        );
+        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
+        let issues = pkg.manifest_compat_issues();
+        let drift = issue_with_code(&issues, "pnpm_package_extensions_drift")
+            .expect("uncovered, divergent, and invalid pnpm.packageExtensions must warn");
+        assert_eq!(
+            drift.entries,
+            vec![
+                "bad-pkg".to_string(),
+                "divergent-pkg".to_string(),
+                "missing-pkg".to_string(),
+            ]
+        );
+
+        create_package_json(
+            dir.path(),
+            r#"{
+                "name": "my-app",
+                "pnpm": {
+                    "packageExtensions": ["not-an-object"]
+                }
+            }"#,
+        );
+        let wrong_shape = read_package_json(&dir.path().join("package.json")).unwrap();
+        let issues = wrong_shape.manifest_compat_issues();
+        let drift = issue_with_code(&issues, "pnpm_package_extensions_drift")
+            .expect("non-object pnpm.packageExtensions must warn");
+        assert_eq!(drift.entries, vec!["<wrong-shape>".to_string()]);
     }
 }

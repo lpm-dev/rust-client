@@ -603,6 +603,7 @@ fn is_eligible(input: &IncrementalResolutionInput<'_>) -> bool {
         || input.workspace_root_provider_state_changed
         || input.resolver_min_age_secs > 0
         || input.resolver_policy.requires_trust_history()
+        || input.resolver_policy.has_package_extensions()
         || !input.tarball_url_install_pkgs.is_empty()
         || !input.v2_workspace_root_pre_resolve.install_pkgs.is_empty()
         || !input.non_registry_source_deps.is_empty()
@@ -728,6 +729,10 @@ fn extract_kept_subgraph_spec_from_rows(
     if old_importer.auto_install_peers != Some(input.auto_install_peers)
         || !old_importer.overrides.is_empty()
         || old_importer.patches_fingerprint != input.current_importer_snapshot.patches_fingerprint
+        || old_importer.package_extensions_fingerprint
+            != input
+                .current_importer_snapshot
+                .package_extensions_fingerprint
     {
         return None;
     }
