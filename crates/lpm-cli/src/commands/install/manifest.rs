@@ -3180,7 +3180,7 @@ async fn validate_installed_packages_against_finalized_overrides(
         .entries()
         .map(|entry| ((entry.source, entry.raw_key.as_str()), entry.target.raw()))
         .collect();
-    type ParentEdge<'a> = (&'a str, Option<lpm_resolver::NpmVersion>, bool);
+    type ParentEdge<'a> = (&'a str, Option<lpm_resolver::NpmVersion>, bool, &'a str);
     let mut parents_by_instance: HashMap<lpm_common::PackageInstanceId, Vec<ParentEdge<'_>>> =
         HashMap::new();
     let mut parents_by_name_ver: HashMap<(&str, &str), Vec<ParentEdge<'_>>> = HashMap::new();
@@ -3200,20 +3200,17 @@ async fn validate_installed_packages_against_finalized_overrides(
                 | lpm_lockfile::Source::Git { .. }
                 | lpm_lockfile::Source::Tarball { .. })
         );
-        let parent_info = (
-            candidate_parent.name.as_str(),
-            parent_ver,
-            parent_is_source_backed,
-        );
-        for &target_id in candidate_parent
+        for (local, &target_id) in candidate_parent
             .dependency_targets
-            .values()
-            .chain(candidate_parent.peer_targets.values())
+            .iter()
+            .chain(candidate_parent.peer_targets.iter())
         {
-            parents_by_instance
-                .entry(target_id)
-                .or_default()
-                .push(parent_info.clone());
+            parents_by_instance.entry(target_id).or_default().push((
+                candidate_parent.name.as_str(),
+                parent_ver.clone(),
+                parent_is_source_backed,
+                local.as_str(),
+            ));
         }
         if needs_name_ver_index {
             for (local, ver) in &candidate_parent.dependencies {
@@ -3224,7 +3221,12 @@ async fn validate_installed_packages_against_finalized_overrides(
                 parents_by_name_ver
                     .entry((target_name, ver.as_str()))
                     .or_default()
-                    .push(parent_info.clone());
+                    .push((
+                        candidate_parent.name.as_str(),
+                        parent_ver.clone(),
+                        parent_is_source_backed,
+                        local.as_str(),
+                    ));
             }
         }
     }
@@ -3237,15 +3239,15 @@ async fn validate_installed_packages_against_finalized_overrides(
         parents.dedup();
     }
 
+    let root_declares_name = |name: &str| {
+        root_package.dependencies.contains_key(name)
+            || root_package.dev_dependencies.contains_key(name)
+            || root_package.optional_dependencies.contains_key(name)
+    };
     let root_manifest_declares = |pkg: &InstallPackage| {
-        let declared_name = |name: &str| {
-            root_package.dependencies.contains_key(name)
-                || root_package.dev_dependencies.contains_key(name)
-                || root_package.optional_dependencies.contains_key(name)
-        };
         pkg.root_link_names.as_ref().map_or_else(
-            || declared_name(&pkg.name),
-            |names| names.iter().any(|name| declared_name(name)),
+            || root_declares_name(&pkg.name),
+            |names| names.iter().any(|name| root_declares_name(name)),
         )
     };
 
@@ -3259,29 +3261,35 @@ async fn validate_installed_packages_against_finalized_overrides(
             continue;
         };
 
-        let mut edges: Vec<(Option<&str>, Option<lpm_resolver::NpmVersion>, bool)> = Vec::new();
+        type ValidationEdge<'a> = (
+            Option<&'a str>,
+            Option<lpm_resolver::NpmVersion>,
+            bool,
+            Option<&'a str>,
+        );
+        let mut edges: Vec<ValidationEdge<'_>> = Vec::new();
         if let Some(id) = pkg.instance_id {
             if let Some(parents) = parents_by_instance.get(&id) {
-                for (name, ver, is_source_backed) in parents {
-                    edges.push((Some(*name), ver.clone(), *is_source_backed));
+                for (name, ver, is_source_backed, local) in parents {
+                    edges.push((Some(*name), ver.clone(), *is_source_backed, Some(*local)));
                 }
             }
         } else if let Some(parents) =
             parents_by_name_ver.get(&(pkg.name.as_str(), pkg.version.as_str()))
         {
-            for (name, ver, is_source_backed) in parents {
-                edges.push((Some(*name), ver.clone(), *is_source_backed));
+            for (name, ver, is_source_backed, local) in parents {
+                edges.push((Some(*name), ver.clone(), *is_source_backed, Some(*local)));
             }
         }
         let is_declared_direct_root = pkg.is_direct && root_manifest_declares(pkg);
         if is_declared_direct_root || edges.is_empty() {
-            edges.push((None, None, false));
+            edges.push((None, None, false, None));
         }
 
         let is_registry_pkg =
             matches!(pkg.source_kind(), Ok(lpm_lockfile::Source::Registry { .. }));
 
-        for (parent_name, parent_ver, parent_is_source_backed) in edges {
+        for (parent_name, parent_ver, parent_is_source_backed, edge_local_name) in edges {
             let parent_ver_norm = parent_ver.as_ref().map(ToString::to_string);
             let mut natural_candidates: Vec<lpm_resolver::NpmVersion> = applied_overrides
                 .iter()
@@ -3297,7 +3305,18 @@ async fn validate_installed_packages_against_finalized_overrides(
                 .filter_map(|hit| hit.from_version.as_deref())
                 .filter_map(|v| lpm_resolver::NpmVersion::parse(v).ok())
                 .collect();
-            if natural_candidates.is_empty() && parent_is_source_backed && is_declared_direct_root {
+            let shares_declared_direct_root = parent_is_source_backed
+                && pkg.is_direct
+                && edge_local_name.is_some_and(|local| {
+                    root_declares_name(local)
+                        && pkg
+                            .root_link_names
+                            .as_ref()
+                            .map_or(pkg.name == local, |names| {
+                                names.iter().any(|name| name == local)
+                            })
+                });
+            if natural_candidates.is_empty() && shares_declared_direct_root {
                 natural_candidates.extend(
                     applied_overrides
                         .iter()

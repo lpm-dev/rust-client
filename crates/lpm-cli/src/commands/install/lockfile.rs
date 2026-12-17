@@ -2208,7 +2208,7 @@ pub(super) async fn run_offline_install_phase(
         .iter()
         .map(install_pkg_key)
         .collect::<HashSet<_>>();
-    let filtered_v2_source_deps = if override_set.has_removals() {
+    let filtered_v2_source_deps = if !member_keys.is_empty() && override_set.has_removals() {
         filter_v2_source_deps_for_locked_replay(&locked, &v2_workspace_root_pre_resolve.source_deps)
     } else {
         None
@@ -2223,6 +2223,7 @@ pub(super) async fn run_offline_install_phase(
                 .unwrap_or(&v2_workspace_root_pre_resolve.source_deps),
             (!override_set.is_empty()).then_some(override_set),
             &[],
+            None,
         )?;
     }
     filter_omitted_packages(

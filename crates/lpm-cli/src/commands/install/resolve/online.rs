@@ -316,6 +316,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     let mut auto_isolated_peer_conflicts = auto_isolated_peer_conflicts;
     let mut linker_mode = linker_mode;
     let resolve_ahead = workspace_resolution::active();
+    let mut synthetic_override_roots: HashSet<String> = HashSet::new();
 
     let (mut packages, resolve_ms, used_lockfile, mut platform_skipped, latest_versions) =
         match lockfile_result {
@@ -561,34 +562,28 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                                 {
                                                     continue;
                                                 }
-                                                let mut parent_matches_path_override = false;
-                                                let mut parent_matches_path_removal = false;
-                                                for entry in override_set.entries() {
-                                                    if matches!(
-                                                        &entry.selector,
-                                                        lpm_resolver::OverrideSelector::Path {
-                                                            parent,
-                                                            parent_range,
-                                                            name,
-                                                            ..
-                                                        } if name == target_name
-                                                            && parent == parent_name
-                                                            && parent_range.as_ref().is_none_or(
-                                                                |pr| {
-                                                                    parent_ver
-                                                                        .as_ref()
-                                                                        .is_some_and(|pv| {
-                                                                            pr.satisfies(pv)
-                                                                        })
-                                                                }
-                                                            )
-                                                    ) {
-                                                        parent_matches_path_override = true;
-                                                        if entry.target.is_remove() {
-                                                            parent_matches_path_removal = true;
-                                                        }
-                                                    }
-                                                }
+                                                let parent_matches_path_override =
+                                                    override_set.entries().any(|entry| {
+                                                        matches!(
+                                                            &entry.selector,
+                                                            lpm_resolver::OverrideSelector::Path {
+                                                                parent,
+                                                                parent_range,
+                                                                name,
+                                                                ..
+                                                            } if name == target_name
+                                                                && parent == parent_name
+                                                                && parent_range.as_ref().is_none_or(
+                                                                    |pr| {
+                                                                        parent_ver
+                                                                            .as_ref()
+                                                                            .is_some_and(|pv| {
+                                                                                pr.satisfies(pv)
+                                                                            })
+                                                                    }
+                                                                )
+                                                        )
+                                                    });
                                                 if !parent_matches_path_override {
                                                     continue;
                                                 }
@@ -605,10 +600,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                                     .copied()
                                                     .unwrap_or(0)
                                                     > 0;
-                                                if !(has_other_dep_consumer
-                                                    || (parent_matches_path_removal
-                                                        && has_peer_consumer))
-                                                {
+                                                if !(has_other_dep_consumer || has_peer_consumer) {
                                                     continue;
                                                 }
                                                 use sha2::{Digest, Sha256};
@@ -641,6 +633,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                                 deps.insert(key.clone(), request.clone());
                                                 constrained_deps.insert(key.clone(), request);
                                                 split_shared_names.insert(sdep.local_name.clone());
+                                                synthetic_override_roots.insert(key.clone());
                                                 sdep.registry_root = Some(key);
                                             }
                                         }
@@ -649,7 +642,31 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 if !non_registry_source_deps.is_empty() {
                                     split_source_map(&mut non_registry_source_deps);
                                 }
-                                if !v2_workspace_root_pre_resolve.source_deps.is_empty() {
+                                let v2_has_split_candidate = !v2_workspace_root_pre_resolve
+                                    .source_deps
+                                    .is_empty()
+                                    && v2_workspace_root_pre_resolve
+                                        .source_deps
+                                        .values()
+                                        .flatten()
+                                        .any(|sdep| {
+                                            if !matches!(sdep.kind, DepKind::Registry)
+                                                || !matches!(sdep.role, SourceDepRole::Dependency)
+                                                || sdep.registry_root.is_some()
+                                            {
+                                                return false;
+                                            }
+                                            let alias = lpm_resolver::ranges::parse_npm_alias(
+                                                &sdep.raw_spec,
+                                            );
+                                            let target_name = alias
+                                                .as_ref()
+                                                .map_or(sdep.local_name.as_str(), |a| {
+                                                    a.target.as_str()
+                                                });
+                                            override_set.split_targets().contains(target_name)
+                                        });
+                                if v2_has_split_candidate {
                                     let v2_map = bound_v2_source_deps.get_or_insert_with(|| {
                                         v2_workspace_root_pre_resolve.source_deps.clone()
                                     });
@@ -785,7 +802,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             for name in constrained_deps.keys() {
                                 if !direct_registry_root_names.contains(name)
                                     && (promoted_workspace_registry_roots.contains(name)
-                                        || is_synthetic_override_root(name))
+                                        || synthetic_override_roots.contains(name))
                                 {
                                     promoted_source_parents.entry(name.clone()).or_default();
                                 }
@@ -1361,6 +1378,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             &non_registry_source_deps,
                             (!override_set.is_empty()).then_some(&override_set),
                             &applied_overrides,
+                            (!synthetic_override_roots.is_empty())
+                                .then_some(&synthetic_override_roots),
                         )?;
                         (packages, ms, false, platform_skipped, latest)
                     }
@@ -1385,8 +1404,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
             filtered_v2_source_deps.as_ref().unwrap_or(v2_source_deps),
             (!override_set.is_empty()).then_some(&override_set),
             &applied_overrides,
+            (!synthetic_override_roots.is_empty()).then_some(&synthetic_override_roots),
         )?;
     }
+    strip_internal_source_override_roots(&mut packages, &synthetic_override_roots);
     if requested_v2_mode && !used_lockfile && !promoted_workspace_registry_roots.is_empty() {
         // Workspace-member registry dependencies were promoted into `deps` so the
         // resolver resolves them and `apply_post_resolve_directory_link_fixup` wires

@@ -1881,12 +1881,25 @@ async fn file_peer_consumer_alongside_file_dep_path_override_resolves_single_pro
         "file peer consumer must not fail with ambiguous providers:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let lock = std::fs::read_to_string(project.path().join("lpm.lock")).expect("read lpm.lock");
-    assert!(
-        lock.contains("name = \"child\"")
-            && lock.contains("version = \"1.0.0\"")
-            && !lock.contains("version = \"2.0.0\""),
-        "only child@1.0.0 should be installed:\n{lock}"
+    let local_dep = std::fs::canonicalize(project.path().join("node_modules/local-dep"))
+        .expect("canonicalize local-dep");
+    let local_peer = std::fs::canonicalize(project.path().join("node_modules/local-peer"))
+        .expect("canonicalize local-peer");
+    let dep_child: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(local_dep.parent().unwrap().join("child/package.json")).unwrap(),
+    )
+    .unwrap();
+    let peer_child: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(local_peer.parent().unwrap().join("child/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        dep_child["version"], "1.0.0",
+        "local-dep should receive its path-overridden version"
+    );
+    assert_eq!(
+        peer_child["version"], "2.0.0",
+        "local-peer should resolve its own natural provider without ambiguity or override leak"
     );
 }
 
@@ -3140,5 +3153,340 @@ async fn ranged_path_removal_with_peer_co_consumer_and_shared_finalize_validatio
         root_file_out.status.success(),
         "root + file finalize must succeed:\n{}",
         String::from_utf8_lossy(&root_file_out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn split_injected_member_with_peer_co_consumer_replays_cleanly_frozen_and_offline() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "split-member-peer-replay",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "member-a": "workspace:*",
+                "member-b": "workspace:*",
+                "member-peer": "workspace:*"
+            },
+            "dependenciesMeta": {
+                "member-a": { "injected": true },
+                "member-b": { "injected": true },
+                "member-peer": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "member-a>child": "2.0.0"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/member-a/package.json",
+        r#"{ "name": "member-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/member-b/package.json",
+        r#"{ "name": "member-b", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/member-peer/package.json",
+        r#"{ "name": "member-peer", "version": "1.0.0", "peerDependencies": { "child": "*" } }"#,
+    );
+
+    let cold = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("cold install split member + peer");
+    assert!(
+        cold.status.success(),
+        "cold install failed:\n{}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+
+    let verify = |root: &std::path::Path| {
+        let ma = std::fs::canonicalize(root.join("node_modules/member-a")).expect("member-a");
+        let mb = std::fs::canonicalize(root.join("node_modules/member-b")).expect("member-b");
+        let mp = std::fs::canonicalize(root.join("node_modules/member-peer")).expect("member-peer");
+        let read_ver = |dir: &std::path::Path| -> String {
+            let v: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.parent().unwrap().join("child/package.json"))
+                    .expect("read child"),
+            )
+            .expect("parse child");
+            v["version"].as_str().unwrap().to_string()
+        };
+        assert_eq!(read_ver(&ma), "2.0.0");
+        assert_eq!(read_ver(&mb), "1.0.0");
+        assert_eq!(read_ver(&mp), "1.0.0");
+    };
+    verify(project.path());
+
+    for mode in ["--frozen-lockfile", "--offline"] {
+        std::fs::remove_dir_all(project.path().join("node_modules")).expect("rm node_modules");
+        let replay = lpm_with_registry(&project, &mock.url())
+            .args(["install", mode, "--no-skills", "--no-audit-after-install"])
+            .output()
+            .expect("replay split member + peer");
+        assert!(
+            replay.status.success(),
+            "replay ({mode}) failed:\n{}",
+            String::from_utf8_lossy(&replay.stderr)
+        );
+        verify(project.path());
+    }
+}
+
+#[tokio::test]
+async fn file_split_override_keeps_injected_member_peer_unambiguous_on_cold_install() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "file-split-injected-peer",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "child": "1.0.0",
+                "local-a": "file:./local-a",
+                "member-peer": "workspace:*"
+            },
+            "dependenciesMeta": {
+                "member-peer": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "local-a>child": "2.0.0"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-a/package.json",
+        r#"{ "name": "local-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/member-peer/package.json",
+        r#"{ "name": "member-peer", "version": "1.0.0", "peerDependencies": { "child": "*" } }"#,
+    );
+
+    let cold = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("cold install file split + injected peer");
+    assert!(
+        cold.status.success(),
+        "cold install with file split + injected peer must succeed:\n{}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    let la = std::fs::canonicalize(project.path().join("node_modules/local-a")).expect("local-a");
+    let mp = std::fs::canonicalize(project.path().join("node_modules/member-peer"))
+        .expect("member-peer");
+    let la_ver: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(la.parent().unwrap().join("child/package.json")).unwrap(),
+    )
+    .unwrap();
+    let mp_ver: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(mp.parent().unwrap().join("child/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(la_ver["version"], "2.0.0");
+    assert_eq!(mp_ver["version"], "1.0.0");
+}
+
+#[tokio::test]
+async fn non_removal_path_override_does_not_break_workspace_member_peer_co_consumer() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.1.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "non-removal-split-peer-co-consumer",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "local-a": "file:./local-a",
+                "member-peer": "workspace:*"
+            },
+            "dependenciesMeta": {
+                "member-peer": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "local-a>child": "2.0.0"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-a/package.json",
+        r#"{ "name": "local-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/member-peer/package.json",
+        r#"{ "name": "member-peer", "version": "1.0.0", "peerDependencies": { "child": "^1.0.0" } }"#,
+    );
+
+    let cold = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("cold install file override + member peer");
+    assert!(
+        cold.status.success(),
+        "file path override must not break incompatible member peer:\n{}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    let la = std::fs::canonicalize(project.path().join("node_modules/local-a")).expect("local-a");
+    let mp = std::fs::canonicalize(project.path().join("node_modules/member-peer"))
+        .expect("member-peer");
+    let la_ver: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(la.parent().unwrap().join("child/package.json")).unwrap(),
+    )
+    .unwrap();
+    let mp_ver: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(mp.parent().unwrap().join("child/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(la_ver["version"], "2.0.0");
+    assert_eq!(mp_ver["version"], "1.1.0");
+}
+
+#[tokio::test]
+async fn workspace_union_cold_install_honors_injected_member_path_override_alongside_direct_root() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "workspace-union-injected-path-override",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "child": "1.0.0",
+                "member-a": "workspace:*"
+            },
+            "dependenciesMeta": {
+                "member-a": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "member-a>child": "2.0.0"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/member-a/package.json",
+        r#"{ "name": "member-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("normal cold workspace install");
+    assert!(
+        out.status.success(),
+        "workspace cold install failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let root_child: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(project.path().join("node_modules/child/package.json")).unwrap(),
+    )
+    .unwrap();
+    let ma = std::fs::canonicalize(project.path().join("node_modules/member-a")).expect("member-a");
+    let ma_child: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(ma.parent().unwrap().join("child/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(root_child["version"], "1.0.0");
+    assert_eq!(
+        ma_child["version"], "2.0.0",
+        "workspace union cold install must apply member-a>child: 2.0.0"
+    );
+}
+
+#[tokio::test]
+async fn finalize_rejects_stale_file_parent_when_direct_root_uses_different_alias_name() {
+    let mock = MockRegistry::start().await;
+    publish_versions(&mock, "anchor", &[("1.0.0", serde_json::json!({}))]).await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "aliased-root-file-parent-finalize",
+            "version": "1.0.0",
+            "dependencies": {
+                "old": "npm:child@^1.0.0",
+                "local-a": "file:./local-a"
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "2.0.0",
+                    "child": "$anchor"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-a/package.json",
+        r#"{ "name": "local-a", "version": "1.0.0", "dependencies": { "child": "^2.0.0" } }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "anchor",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install anchor with aliased root + file parent");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("finalized override"),
+        "root alias `old` hit must not mask stale file parent `child@^2.0.0`:\n{stderr}"
     );
 }
