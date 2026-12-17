@@ -42,7 +42,8 @@ pub use platform::{
 };
 pub(crate) use policy::{
     OverrideTargetRejection, release_age_status_for_version,
-    release_age_status_for_version_unprofiled, select_override_target, trust_downgrade_violation,
+    release_age_status_for_version_unprofiled, select_override_target,
+    select_override_target_for_edge, trust_downgrade_violation,
     trust_downgrade_violation_unprofiled, version_allowed_by_policy,
 };
 pub(crate) use pubgrub_impl::unusable_versions_of;
@@ -73,7 +74,8 @@ mod prelude {
     pub(super) use super::policy::{
         OverrideTargetRejection, release_age_status_for_version,
         release_age_status_for_version_unprofiled, select_override_target,
-        trust_downgrade_violation, trust_downgrade_violation_unprofiled, version_allowed_by_policy,
+        select_override_target_for_edge, trust_downgrade_violation,
+        trust_downgrade_violation_unprofiled, version_allowed_by_policy,
     };
     #[allow(unused_imports)]
     pub(super) use super::pubgrub_impl::deep_followup_enabled;

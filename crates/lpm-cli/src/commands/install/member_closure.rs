@@ -44,6 +44,8 @@ pub(super) struct MemberClosureOptions<'a> {
     pub(super) verbose: bool,
     pub(super) audit_after_install: bool,
     pub(super) skip_root_lifecycle: bool,
+    pub(super) resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
+    pub(super) before_cutoff_nanos: Option<i128>,
 }
 
 impl MemberClosureOptions<'_> {
@@ -81,6 +83,8 @@ impl MemberClosureOptions<'_> {
             firewall_bypass_report: None,
             skip_root_lifecycle: self.skip_root_lifecycle,
             dedupe_options: None,
+            resolution_mode_override: self.resolution_mode_override,
+            before_cutoff_nanos: self.before_cutoff_nanos,
         }
     }
 }
@@ -906,6 +910,7 @@ pub(crate) struct FrozenPreflight {
     /// Whether the project's own `pnpm:devPreinstall` runs after the check.
     /// The command's first check, made before that hook, knows.
     pub(crate) dev_preinstall_follows: bool,
+    pub(crate) resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
 }
 
 /// Before any lifecycle hook of a frozen install of the workspace project at
@@ -935,6 +940,7 @@ pub(crate) async fn validate_frozen_member_install(
         omit_policy,
         force,
         dev_preinstall_follows,
+        resolution_mode_override,
     } = preflight;
     if !frozen_can_apply(frozen_lockfile) || super::workspace::in_recursive_install() {
         return Ok(());
@@ -960,7 +966,13 @@ pub(crate) async fn validate_frozen_member_install(
         ProjectPlace::Declared(root) => root,
         ProjectPlace::Standalone => {
             if dev_preinstall_follows {
-                validate_frozen_project_install(project_dir, frozen_lockfile, force, None)?;
+                validate_frozen_project_install(
+                    project_dir,
+                    frozen_lockfile,
+                    force,
+                    None,
+                    resolution_mode_override,
+                )?;
             }
             passed();
             return Ok(());
@@ -978,6 +990,7 @@ pub(crate) async fn validate_frozen_member_install(
                     frozen_lockfile,
                     force,
                     workspace.as_deref(),
+                    resolution_mode_override,
                 )?;
                 if let Some(workspace) = workspace {
                     validate_frozen_folder_links(
@@ -986,6 +999,7 @@ pub(crate) async fn validate_frozen_member_install(
                         frozen_lockfile,
                         omit_policy,
                         force,
+                        resolution_mode_override,
                     )
                     .await?;
                 }
@@ -1046,7 +1060,11 @@ pub(crate) async fn validate_frozen_member_install(
             }
         })
         .collect();
-    super::workspace_lockfile::validate_frozen_preflight_for_projects(&workspace, &targets)?;
+    super::workspace_lockfile::validate_frozen_preflight_for_projects(
+        &workspace,
+        &targets,
+        resolution_mode_override,
+    )?;
     FROZEN_PREFLIGHT_PASSED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1067,6 +1085,7 @@ fn validate_frozen_project_install(
     frozen_lockfile: super::FrozenLockfileMode,
     force: bool,
     workspace: Option<&lpm_workspace::Workspace>,
+    resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
 ) -> Result<(), LpmError> {
     let lockfile_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
     if frozen_lockfile == super::FrozenLockfileMode::Auto
@@ -1106,6 +1125,13 @@ fn validate_frozen_project_install(
             ));
         }
     };
+    let resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
+        project_dir,
+        Some(&package),
+        workspace.map(|ws| ws.root.as_path()),
+        resolution_mode_override,
+        Some(&global_config),
+    )?;
     super::validation::frozen_install_accepts_lockfile_and_force(
         project_dir,
         &lockfile_path,
@@ -1113,6 +1139,7 @@ fn validate_frozen_project_install(
         workspace,
         &lockfile,
         super::setup::resolve_auto_install_peers(&package, &global_config),
+        resolution_mode,
         force,
     )
 }
@@ -1127,6 +1154,7 @@ async fn validate_frozen_folder_links(
     frozen_lockfile: super::FrozenLockfileMode,
     omit_policy: InstallOmitPolicy,
     force: bool,
+    resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
 ) -> Result<(), LpmError> {
     if frozen_lockfile == super::FrozenLockfileMode::Auto
         && !super::workspace_lockfile::decide_auto_frozen(
@@ -1162,7 +1190,11 @@ async fn validate_frozen_folder_links(
             }
         })
         .collect();
-    super::workspace_lockfile::validate_frozen_preflight_for_projects(workspace, &targets)
+    super::workspace_lockfile::validate_frozen_preflight_for_projects(
+        workspace,
+        &targets,
+        resolution_mode_override,
+    )
 }
 
 type MembersInstall<'a> = Pin<Box<dyn Future<Output = Result<(), LpmError>> + Send + 'a>>;
@@ -1216,6 +1248,7 @@ pub(super) async fn install_workspace_dependency_members(
             options.frozen_lockfile,
             options.force,
             Some(&workspace),
+            options.resolution_mode_override,
         )?;
     }
     install_projects(client, &workspace.root, dirs, options.recursive_options()).await
@@ -1341,6 +1374,7 @@ mod frozen_preflight_tests {
             omit_policy: InstallOmitPolicy::default(),
             force: false,
             dev_preinstall_follows,
+            resolution_mode_override: None,
         };
 
         // Without a hook in between, the install's own first check reads
@@ -1387,6 +1421,7 @@ mod frozen_preflight_tests {
                     omit_policy: InstallOmitPolicy::default(),
                     force: false,
                     dev_preinstall_follows: false,
+                    resolution_mode_override: None,
                 },
             )
             .await
@@ -1441,6 +1476,7 @@ mod frozen_preflight_tests {
                         omit_policy: InstallOmitPolicy::default(),
                         force: false,
                         dev_preinstall_follows: false,
+                        resolution_mode_override: None,
                     },
                 )
                 .await

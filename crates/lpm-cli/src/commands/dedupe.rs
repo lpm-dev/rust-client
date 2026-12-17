@@ -192,6 +192,7 @@ fn package_has_patches_or_local_file_deps(pkg: &lpm_workspace::PackageJson) -> b
 }
 
 fn lockfile_matches_current_manifests(
+    project_dir: &Path,
     workspace: Option<&lpm_workspace::Workspace>,
     standalone_pkg: Option<&lpm_workspace::PackageJson>,
     lockfile: &Lockfile,
@@ -205,6 +206,14 @@ fn lockfile_matches_current_manifests(
         if package_has_patches_or_local_file_deps(&ws.root_package) {
             return false;
         }
+        let Ok(mode_base) = crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
+            &ws.root,
+            Some(&ws.root_package),
+            None,
+            Some(global),
+        ) else {
+            return false;
+        };
         let mut expected_importers = BTreeSet::new();
         expected_importers.insert(".".to_string());
         let Some(root_locked) = lockfile.importers.get(".") else {
@@ -216,6 +225,7 @@ fn lockfile_matches_current_manifests(
             &ws.root_package,
             root_locked,
             global_auto_install_peers,
+            mode_base.root_resolution_mode(),
         ) {
             return false;
         }
@@ -235,12 +245,17 @@ fn lockfile_matches_current_manifests(
             let Some(locked) = lockfile.importers.get(&importer) else {
                 return false;
             };
+            let Ok(member_mode) = mode_base.resolve_for_member(&member.path, Some(&member.package))
+            else {
+                return false;
+            };
             if !crate::commands::install::importer_matches_manifest_preflight(
                 &importer,
                 &member.package,
                 &ws.root_package,
                 locked,
                 global_auto_install_peers,
+                member_mode,
             ) {
                 return false;
             }
@@ -257,6 +272,15 @@ fn lockfile_matches_current_manifests(
         let Some(locked) = lockfile.importers.get(".") else {
             return false;
         };
+        let Ok(resolution_mode) = crate::resolution_mode_config::resolve_resolution_mode(
+            project_dir,
+            Some(pkg),
+            None,
+            None,
+            Some(global),
+        ) else {
+            return false;
+        };
         lockfile.importers.len() == 1
             && crate::commands::install::importer_matches_manifest_preflight(
                 ".",
@@ -264,6 +288,7 @@ fn lockfile_matches_current_manifests(
                 pkg,
                 locked,
                 global_auto_install_peers,
+                resolution_mode,
             )
     }
 }
@@ -274,6 +299,9 @@ fn has_active_policy_requiring_full_check(
     standalone_pkg: Option<&lpm_workspace::PackageJson>,
     global: &GlobalConfig,
 ) -> bool {
+    if std::env::var_os("LPM_BEFORE").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
     let check_release_age = |dir: &Path, pkg: Option<&lpm_workspace::PackageJson>| {
         let resolved = crate::release_age_config::ReleaseAgeResolver::resolve_config_with_context(
             global,
@@ -498,6 +526,7 @@ pub(crate) async fn run(
                 &global,
             )
             && lockfile_matches_current_manifests(
+                &target_root,
                 workspace.as_deref(),
                 standalone_pkg.as_ref(),
                 &old_lockfile,
@@ -574,6 +603,7 @@ pub(crate) async fn run(
                 advisor_override: None,
                 min_release_age_override: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode_override: None,
                 drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::EnforceAll,
                 verify_policy: crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
                 omit_policy: InstallOmitPolicy::default(),
@@ -586,6 +616,7 @@ pub(crate) async fn run(
                 firewall_bypass_report: None,
                 skip_root_lifecycle: output_mode != InstallOutputMode::Full,
                 dedupe_options: Some(dedupe_options),
+                before_cutoff_nanos: None,
             };
             crate::workspace_discovery_cache::scope_discovery(
                 &ws.root,

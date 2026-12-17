@@ -822,6 +822,18 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             parents.sort();
                             parents.dedup();
                         }
+                        let promoted_non_direct_names: HashSet<String> = if resolver_policy
+                            .resolution_mode()
+                            == lpm_resolver::ResolutionMode::LowestDirect
+                        {
+                            constrained_deps
+                                .keys()
+                                .filter(|name| !direct_registry_root_names.contains(name.as_str()))
+                                .cloned()
+                                .collect()
+                        } else {
+                            HashSet::new()
+                        };
                         let resolver_root_dependencies =
                             lpm_resolver::RootDependencies::with_optional_names(
                                 constrained_deps,
@@ -829,7 +841,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             )
                             .with_workspace_specs(workspace_specs)
                             .with_undeclared_names(promoted_workspace_registry_roots.clone())
-                            .with_promoted_source_parents(promoted_source_parents);
+                            .with_promoted_source_parents(promoted_source_parents)
+                            .with_promoted_non_direct_names(promoted_non_direct_names);
 
                         let (resolve_res, initial_batch_ms_measured, union_release): (
                             Result<lpm_resolver::ResolveResult, LpmError>,

@@ -66,6 +66,8 @@ struct OmitInstallState {
     store_version: String,
     #[serde(default)]
     platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolution_mode: Option<String>,
 }
 
 enum FreshnessDecision {
@@ -133,13 +135,17 @@ fn file_mtime_size_tag(path: &Path) -> String {
 
 fn scope_freshness_stamp(canonical_root: &Path) -> String {
     let nm_exists = u8::from(canonical_root.join("node_modules").is_dir());
+    let env_mode =
+        std::env::var(crate::resolution_mode_config::RESOLUTION_MODE_ENV).unwrap_or_default();
     format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}",
         file_mtime_size_tag(&canonical_root.join("package.json")),
         file_mtime_size_tag(&canonical_root.join(lpm_lockfile::LOCKFILE_NAME)),
         file_mtime_size_tag(&canonical_root.join("pnpm-workspace.yaml")),
+        file_mtime_size_tag(&canonical_root.join("lpm.toml")),
         file_mtime_size_tag(&canonical_root.join(".lpm").join("workspace-sync-noop.json")),
         nm_exists,
+        env_mode,
     )
 }
 
@@ -339,6 +345,7 @@ pub(crate) fn record_omit_install_state(
     linker_mode: lpm_linker::LinkerMode,
     object_integrity_policy: ObjectIntegrityPolicy,
     security_analysis_policy: SecurityAnalysisPolicy,
+    resolution_mode: lpm_resolver::ResolutionMode,
 ) {
     let Ok(pkg_content) = lpm_common::read_text_file_capped(
         &project_dir.join("package.json"),
@@ -366,6 +373,8 @@ pub(crate) fn record_omit_install_state(
         linker: linker_mode.as_str().to_string(),
         store_version: store_version.to_string(),
         platform: current_platform_key(),
+        resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)
+            .map(str::to_string),
     };
     if let Ok(bytes) = serde_json::to_vec(&state) {
         let path = omit_install_state_path(project_dir);
@@ -434,8 +443,28 @@ fn check_omit_install_state(
     } else {
         SecurityAnalysisPolicy::Disabled
     };
+    let workspace_hint = if workspace_detected {
+        crate::resolution_mode_config::WorkspaceRootHint::Discover
+    } else {
+        crate::resolution_mode_config::WorkspaceRootHint::Known(None)
+    };
+    let Ok(current_resolution_mode) =
+        crate::resolution_mode_config::resolve_resolution_mode_with_hint(
+            project_dir,
+            Some(pkg),
+            workspace_hint,
+            None,
+            Some(global),
+        )
+    else {
+        return Some((false, omit_policy));
+    };
+    let resolution_mode_ok =
+        crate::resolution_mode_config::lockfile_resolution_mode(current_resolution_mode)
+            == state.resolution_mode.as_deref();
     let store_version = lpm_store::StoreVersion::from_env();
-    let env_ok = (state.linker.is_empty() || state.linker == linker_mode.as_str())
+    let env_ok = resolution_mode_ok
+        && (state.linker.is_empty() || state.linker == linker_mode.as_str())
         && (state.store_version.is_empty() || state.store_version == store_version.to_string())
         && (state.platform.is_empty() || state.platform == current_platform_key());
     if !env_ok
@@ -1417,6 +1446,7 @@ async fn run_auto_install(
                 advisor_override: None,
                 min_release_age_override: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode_override: None,
                 drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::default(),
                 verify_policy: crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
                 omit_policy,
@@ -1429,6 +1459,7 @@ async fn run_auto_install(
                 firewall_bypass_report: Some(Arc::clone(&firewall_bypass_report)),
                 skip_root_lifecycle: true,
                 dedupe_options: None,
+                before_cutoff_nanos: None,
             };
             crate::commands::install::run_recursive_workspace_install(
                 client,

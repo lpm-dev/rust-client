@@ -456,6 +456,7 @@ pub(super) async fn try_incremental_resolution(
         workspace_resolution::IncrementalDeltaKey {
             route,
             auto_install_peers: input.auto_install_peers,
+            resolution_mode: input.resolver_policy.resolution_mode(),
             deps,
             optional_roots,
         }
@@ -602,6 +603,7 @@ fn is_eligible(input: &IncrementalResolutionInput<'_>) -> bool {
         || input.overrides_changed
         || input.workspace_root_provider_state_changed
         || input.resolver_min_age_secs > 0
+        || input.resolver_policy.before_cutoff_nanos().is_some()
         || input.resolver_policy.requires_trust_history()
         || input.resolver_policy.has_package_extensions()
         || !input.tarball_url_install_pkgs.is_empty()
@@ -733,6 +735,7 @@ fn extract_kept_subgraph_spec_from_rows(
             != input
                 .current_importer_snapshot
                 .package_extensions_fingerprint
+        || old_importer.resolution_mode != input.current_importer_snapshot.resolution_mode
     {
         return None;
     }

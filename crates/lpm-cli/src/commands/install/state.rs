@@ -1,26 +1,9 @@
 use super::*;
 
-pub(super) fn write_post_install_hash(
-    project_dir: &Path,
-    linker_mode: lpm_linker::LinkerMode,
-    object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
-    security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
-    dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
-) {
-    write_post_install_hash_with_proof(
-        project_dir,
-        linker_mode,
-        object_integrity_policy,
-        security_analysis_policy,
-        dependency_engine_policy,
-        None,
-        None,
-    );
-}
-
 pub(super) struct PostInstallSyncNoopProofContext<'a> {
     pub(super) routes: &'a lpm_registry::RouteTable,
     pub(super) auto_install_peers: bool,
+    pub(super) resolution_mode: lpm_resolver::ResolutionMode,
     pub(super) parsed_lockfile: Option<(&'a lpm_lockfile::Lockfile, (u64, std::time::SystemTime))>,
 }
 
@@ -294,6 +277,7 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
             lock_raw,
             ctx.routes,
             ctx.auto_install_peers,
+            ctx.resolution_mode,
             pkg_stamp,
             lock_stamp,
         ))
@@ -477,6 +461,7 @@ pub(super) struct InstallFreshnessInput<'a> {
     pub(super) lockfile_path: &'a Path,
     pub(super) package: &'a lpm_workspace::PackageJson,
     pub(super) auto_install_peers: bool,
+    pub(super) resolution_mode: lpm_resolver::ResolutionMode,
     pub(super) manifest_deps: &'a HashMap<String, String>,
     pub(super) root_optional_dependency_names: &'a HashSet<String>,
     pub(super) production_dependency_names: &'a HashSet<String>,
@@ -555,22 +540,23 @@ pub(super) async fn run_install_freshness_phase(
             completed: None,
         });
     }
-    if input.release_age_policy_key.is_some() {
-        let cached_state = lpm_common::read_text_file_capped(
-            &input.project_dir.join(".lpm/install-hash"),
-            lpm_common::STATE_FILE_SIZE_CAP_BYTES,
-        )
-        .ok();
-        let stored_key = cached_state
-            .as_deref()
-            .and_then(crate::install_state::parse_release_age_policy_line);
-        if stored_key != input.release_age_policy_key {
-            return Ok(InstallFreshnessResult {
-                setup_install_state_ms: 0,
-                cleanup_catalogs_in_pipeline,
-                completed: None,
-            });
-        }
+    let cached_state = lpm_common::read_text_file_capped(
+        &input.project_dir.join(".lpm/install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .ok();
+    let stored_key = cached_state
+        .as_deref()
+        .and_then(crate::install_state::parse_release_age_policy_line);
+    if (input.release_age_policy_key.is_some()
+        || stored_key.is_some_and(|key| key.contains("mode:")))
+        && stored_key != input.release_age_policy_key
+    {
+        return Ok(InstallFreshnessResult {
+            setup_install_state_ms: 0,
+            cleanup_catalogs_in_pipeline,
+            completed: None,
+        });
     }
     let pkg_content_for_state = lpm_common::read_text_file_capped(
         input.pkg_json_path,
@@ -586,16 +572,16 @@ pub(super) async fn run_install_freshness_phase(
         input.lockfile_path,
         input.dependency_engine_policy,
     );
-    let install_state =
-        crate::install_state::check_install_state_with_linker_integrity_dependency_engine_and_security_analysis(
-            input.project_dir,
-            &pkg_content_for_state,
-            input.linker_mode,
-            input.object_integrity_policy,
-            &dependency_engine_key,
-            input.store_version,
-            input.security_analysis_policy,
-        );
+    let install_state = crate::install_state::check_install_state_with_recorded_state(
+        input.project_dir,
+        &pkg_content_for_state,
+        cached_state.as_deref(),
+        input.linker_mode,
+        input.object_integrity_policy,
+        &dependency_engine_key,
+        input.store_version,
+        input.security_analysis_policy,
+    );
     // The install record's mtime is the cutoff for changes in node_modules.
     // Only the install holding the project lock may advance it, after the check.
     if install_state.up_to_date
@@ -851,12 +837,14 @@ pub(super) async fn run_install_freshness_phase(
             false
         };
         if catalogs_cleaned {
-            write_post_install_hash(
+            write_post_install_hash_with_proof(
                 input.project_dir,
                 input.linker_mode,
                 input.object_integrity_policy,
                 input.security_analysis_policy,
                 input.dependency_engine_policy,
+                input.release_age_policy_key,
+                None,
             );
         }
         let attribution = report_pool_install_attribution(
@@ -1011,6 +999,7 @@ fn frozen_install_still_accepts_lockfile(input: &InstallFreshnessInput<'_>) -> b
         workspace.as_deref(),
         &lockfile,
         input.auto_install_peers,
+        input.resolution_mode,
     )
     .is_ok()
 }
@@ -1651,6 +1640,7 @@ mod workspace_freshness_tests {
             Some(PostInstallSyncNoopProofContext {
                 routes: &routes,
                 auto_install_peers: true,
+                resolution_mode: lpm_resolver::ResolutionMode::Highest,
                 parsed_lockfile: None,
             }),
         )

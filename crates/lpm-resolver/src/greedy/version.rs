@@ -15,9 +15,16 @@ pub(super) enum VersionPick {
         remaining_secs: u64,
         minimum_secs: u64,
     },
+    /// A satisfying version exists but is blocked by `--before`.
+    BlockedByBeforeCutoff {
+        version: NpmVersion,
+        published_unix: Option<i64>,
+    },
     /// The selected candidate would reduce publisher/provenance trust.
     BlockedByTrustPolicy { version: NpmVersion, reason: String },
 }
+
+const _: () = assert!(std::mem::size_of::<VersionPick>() <= 64);
 
 /// Detect a leaked `workspace:` specifier before [`NpmRange::parse`] gets
 /// to it. The implementation lives in [`crate::ranges::is_workspace_specifier`]
@@ -43,7 +50,17 @@ pub(super) fn find_best_version_with_policy(
     range: &NpmRange,
     policy: &ResolverPolicy,
 ) -> VersionPick {
-    find_best_version_with_policy_impl(canonical, info, range, policy, true)
+    find_best_version_with_policy_impl(canonical, info, range, policy, false, true)
+}
+
+pub(super) fn find_best_version_with_policy_for_edge(
+    canonical: &CanonicalKey,
+    info: &CachedPackageInfo,
+    range: &NpmRange,
+    policy: &ResolverPolicy,
+    is_direct: bool,
+) -> VersionPick {
+    find_best_version_with_policy_impl(canonical, info, range, policy, is_direct, true)
 }
 
 pub(super) fn find_best_version_with_policy_unprofiled(
@@ -52,34 +69,70 @@ pub(super) fn find_best_version_with_policy_unprofiled(
     range: &NpmRange,
     policy: &ResolverPolicy,
 ) -> VersionPick {
-    find_best_version_with_policy_impl(canonical, info, range, policy, false)
+    find_best_version_with_policy_impl(canonical, info, range, policy, false, false)
 }
 
+pub(super) fn find_best_version_with_policy_unprofiled_for_edge(
+    canonical: &CanonicalKey,
+    info: &CachedPackageInfo,
+    range: &NpmRange,
+    policy: &ResolverPolicy,
+    is_direct: bool,
+) -> VersionPick {
+    find_best_version_with_policy_impl(canonical, info, range, policy, is_direct, false)
+}
+
+#[inline]
 fn find_best_version_with_policy_impl(
     canonical: &CanonicalKey,
     info: &CachedPackageInfo,
     range: &NpmRange,
     policy: &ResolverPolicy,
+    is_direct: bool,
     record_policy_profile: bool,
 ) -> VersionPick {
+    let prefer_lowest = is_direct
+        && policy.resolution_mode() == crate::policy::ResolutionMode::LowestDirect
+        && range.dist_tag().is_none();
     if !policy.has_preferred_versions() {
-        return select_version_from_candidates(
+        return if prefer_lowest {
+            select_version_from_candidates(
+                canonical,
+                info,
+                policy,
+                record_policy_profile,
+                versions_by_lowest_preference(info, range),
+            )
+        } else {
+            select_version_from_candidates(
+                canonical,
+                info,
+                policy,
+                record_policy_profile,
+                versions_by_npm_preference(info, range),
+            )
+        };
+    }
+    if prefer_lowest {
+        select_version_from_candidates(
             canonical,
             info,
             policy,
             record_policy_profile,
-            versions_by_npm_preference(info, range),
-        );
+            versions_by_policy_lowest_preference(canonical, info, range, policy),
+        )
+    } else {
+        select_version_from_candidates(
+            canonical,
+            info,
+            policy,
+            record_policy_profile,
+            versions_by_policy_preference(canonical, info, range, policy),
+        )
     }
-    select_version_from_candidates(
-        canonical,
-        info,
-        policy,
-        record_policy_profile,
-        versions_by_policy_preference(canonical, info, range, policy),
-    )
 }
 
+#[inline]
 fn select_version_from_candidates<'a>(
     canonical: &CanonicalKey,
     info: &CachedPackageInfo,
@@ -88,31 +141,52 @@ fn select_version_from_candidates<'a>(
     candidates: impl Iterator<Item = &'a NpmVersion>,
 ) -> VersionPick {
     let mut first_policy_block: Option<VersionPick> = None;
+    let check_time_cutoff = policy.time_cutoff_applies_to_package(canonical);
     let check_trust = !info.trust_is_empty() && policy.trust_policy_applies_to_package(canonical);
     for v in candidates {
-        let release_age_status = if record_policy_profile {
-            release_age_status_for_version(canonical, info, v, policy)
-        } else {
-            release_age_status_for_version_unprofiled(canonical, info, v, policy)
-        };
-        match release_age_status {
-            ReleaseTimeStatus::Allowed => {}
-            ReleaseTimeStatus::Missing => {
-                return VersionPick::BlockedByReleaseAge {
-                    version: v.clone(),
-                    remaining_secs: policy.minimum_release_age_secs(),
-                    minimum_secs: policy.minimum_release_age_secs(),
-                };
-            }
-            ReleaseTimeStatus::TooNew { remaining_secs } => {
-                if first_policy_block.is_none() {
-                    first_policy_block = Some(VersionPick::BlockedByReleaseAge {
+        if check_time_cutoff {
+            let release_age_status = if record_policy_profile {
+                release_age_status_for_version(canonical, info, v, policy)
+            } else {
+                release_age_status_for_version_unprofiled(canonical, info, v, policy)
+            };
+            match release_age_status {
+                ReleaseTimeStatus::Allowed => {}
+                ReleaseTimeStatus::Missing => {
+                    return VersionPick::BlockedByReleaseAge {
                         version: v.clone(),
-                        remaining_secs,
+                        remaining_secs: policy.minimum_release_age_secs(),
                         minimum_secs: policy.minimum_release_age_secs(),
-                    });
+                    };
                 }
-                continue;
+                ReleaseTimeStatus::TooNew { remaining_secs } => {
+                    if first_policy_block.is_none() {
+                        first_policy_block = Some(VersionPick::BlockedByReleaseAge {
+                            version: v.clone(),
+                            remaining_secs,
+                            minimum_secs: policy.minimum_release_age_secs(),
+                        });
+                    }
+                    continue;
+                }
+                ReleaseTimeStatus::BeforeMissingTime => {
+                    if first_policy_block.is_none() {
+                        first_policy_block = Some(VersionPick::BlockedByBeforeCutoff {
+                            version: v.clone(),
+                            published_unix: None,
+                        });
+                    }
+                    continue;
+                }
+                ReleaseTimeStatus::AfterBefore { published_unix } => {
+                    if first_policy_block.is_none() {
+                        first_policy_block = Some(VersionPick::BlockedByBeforeCutoff {
+                            version: v.clone(),
+                            published_unix: Some(published_unix),
+                        });
+                    }
+                    continue;
+                }
             }
         }
         if check_trust
@@ -158,6 +232,30 @@ pub(super) fn versions_by_policy_preference<'a>(
     )
 }
 
+pub(super) fn versions_by_policy_lowest_preference<'a>(
+    canonical: &CanonicalKey,
+    info: &'a CachedPackageInfo,
+    range: &'a NpmRange,
+    policy: &'a ResolverPolicy,
+) -> impl Iterator<Item = &'a NpmVersion> {
+    let preferred_locked = range
+        .dist_tag()
+        .is_none()
+        .then(|| policy.preferred_versions_for(canonical))
+        .flatten();
+    let preferred_iter = preferred_locked
+        .into_iter()
+        .flat_map(|list| list.iter().rev())
+        .filter(move |version| {
+            info.contains_version(version) && info.range_satisfies(range, version)
+        });
+    preferred_iter.chain(
+        versions_by_lowest_preference(info, range)
+            .filter(move |version| !preferred_locked.is_some_and(|list| list.contains(*version))),
+    )
+}
+
+#[inline]
 pub(super) fn versions_by_npm_preference<'a>(
     info: &'a CachedPackageInfo,
     range: &'a NpmRange,
@@ -173,4 +271,15 @@ pub(super) fn versions_by_npm_preference<'a>(
         .chain(info.versions.iter().filter(move |version| {
             preferred_version != Some(*version) && info.range_satisfies(range, version)
         }))
+}
+
+#[inline]
+pub(super) fn versions_by_lowest_preference<'a>(
+    info: &'a CachedPackageInfo,
+    range: &'a NpmRange,
+) -> impl Iterator<Item = &'a NpmVersion> {
+    info.versions
+        .iter()
+        .rev()
+        .filter(move |version| info.range_satisfies(range, version))
 }

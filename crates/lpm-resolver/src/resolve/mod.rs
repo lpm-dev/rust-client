@@ -16,9 +16,9 @@ mod tests;
 
 #[allow(unused_imports)]
 pub use dispatch::{
-    resolve_dependencies, resolve_dependencies_routed, resolve_dependencies_with_overrides,
-    resolve_with_shared_cache, resolve_with_shared_cache_options,
-    resolve_with_shared_cache_options_and_policy,
+    resolve_dependencies, resolve_dependencies_routed, resolve_dependencies_routed_with_policy,
+    resolve_dependencies_with_overrides, resolve_with_shared_cache,
+    resolve_with_shared_cache_options, resolve_with_shared_cache_options_and_policy,
     resolve_with_shared_cache_options_and_policy_roots,
 };
 #[allow(unused_imports)]

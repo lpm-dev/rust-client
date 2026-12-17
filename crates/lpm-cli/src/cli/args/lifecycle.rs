@@ -28,6 +28,16 @@ pub(crate) struct ResolveArgs {
     /// Disable `--prefer-offline` for this invocation even if configured via env or config files.
     #[arg(long, conflicts_with = "prefer_offline")]
     pub(crate) no_prefer_offline: bool,
+    /// Direct-dependency resolution strategy (`highest` or `lowest-direct`).
+    #[arg(
+        long,
+        value_name = "MODE",
+        value_parser = crate::resolution_mode_config::parse_resolution_mode_cli
+    )]
+    pub(crate) resolution_mode: Option<lpm_resolver::ResolutionMode>,
+    /// Only resolve versions published at or before this ISO-8601 date (`YYYY-MM-DD`) or RFC 3339 timestamp.
+    #[arg(long, value_name = "ISO-8601")]
+    pub(crate) before: Option<String>,
 }
 
 #[derive(Args)]
@@ -150,6 +160,20 @@ pub(crate) struct InstallArgs {
     /// Repeatable. Alias selectors must use their canonical target name.
     #[arg(long, value_name = "SELECTOR")]
     pub(crate) min_release_age_exclude: Vec<String>,
+
+    /// Direct-dependency resolution strategy (`highest` or `lowest-direct`).
+    #[arg(
+        long,
+        value_name = "MODE",
+        value_parser = crate::resolution_mode_config::parse_resolution_mode_cli,
+        conflicts_with = "global"
+    )]
+    pub(crate) resolution_mode: Option<lpm_resolver::ResolutionMode>,
+
+    /// Only resolve or accept versions published at or before this ISO-8601 date (`YYYY-MM-DD`) or RFC 3339 timestamp.
+    /// Overrides `LPM_BEFORE`; never bypassed by `--allow-new` or `minimumReleaseAgeExclude`.
+    #[arg(long, value_name = "ISO-8601")]
+    pub(crate) before: Option<String>,
 
     /// Skip the provenance-drift check for this
     /// specific package name (repeatable). The drift gate blocks
@@ -748,6 +772,9 @@ pub(crate) struct UpgradeArgs {
     /// Disable `--prefer-offline` for this invocation even if configured via env or config files.
     #[arg(long, conflicts_with = "prefer_offline")]
     pub(crate) no_prefer_offline: bool,
+    /// Only upgrade to versions published at or before this ISO-8601 date (`YYYY-MM-DD`) or RFC 3339 timestamp.
+    #[arg(long, value_name = "ISO-8601")]
+    pub(crate) before: Option<String>,
 }
 
 #[derive(Args)]

@@ -286,6 +286,7 @@ pub(super) struct LockfileSelectionInput<'a> {
     pub(super) is_add_invocation: bool,
     pub(super) auto_install_peers: bool,
     pub(super) block_exotic_subdeps: bool,
+    pub(super) before_cutoff_nanos: Option<i128>,
     pub(super) workspace_members: &'a [WorkspaceMemberLink],
     pub(super) json_output: bool,
 }
@@ -460,6 +461,73 @@ pub(super) fn packages_have_non_direct_exotic_candidate(
         }
     }
     Ok(has_candidate)
+}
+
+pub(super) fn enforce_before_cutoff_on_install_packages(
+    packages: &[InstallPackage],
+    before_cutoff_nanos: Option<i128>,
+) -> Result<(), LpmError> {
+    let Some(cutoff) = before_cutoff_nanos else {
+        return Ok(());
+    };
+    for pkg in packages {
+        if !pkg.source.starts_with("registry+") {
+            continue;
+        }
+        match pkg.registry_published_at.as_deref() {
+            None => {
+                let cutoff_rfc3339 = lpm_resolver::format_before_cutoff_nanos_rfc3339(cutoff);
+                return Err(LpmError::Lockfile(format!(
+                    "Lockfile does not record a publish timestamp for {}@{}, required by --before {cutoff_rfc3339}\n  \
+                     lockfile    lpm.lock\n  \
+                     hint        run `lpm install --before {cutoff_rfc3339}` online to refresh lpm.lock with publish timestamps",
+                    pkg.name, pkg.version,
+                )));
+            }
+            Some(raw) => match lpm_resolver::parse_npm_time_nanos(raw) {
+                None => {
+                    let cutoff_rfc3339 = lpm_resolver::format_before_cutoff_nanos_rfc3339(cutoff);
+                    return Err(LpmError::Lockfile(format!(
+                        "Lockfile records an invalid publish timestamp `{raw}` for {}@{}, required by --before {cutoff_rfc3339}\n  \
+                         lockfile    lpm.lock\n  \
+                         hint        run `lpm install --before {cutoff_rfc3339}` online to refresh lpm.lock",
+                        pkg.name, pkg.version,
+                    )));
+                }
+                Some(published_nanos) if published_nanos > cutoff => {
+                    let cutoff_rfc3339 = lpm_resolver::format_before_cutoff_nanos_rfc3339(cutoff);
+                    return Err(LpmError::Lockfile(format!(
+                        "Locked package {}@{} was published at {}, which is after --before {cutoff_rfc3339}\n  \
+                         lockfile    lpm.lock\n  \
+                         hint        run `lpm install --before {cutoff_rfc3339}` online to resolve versions published at or before {cutoff_rfc3339}",
+                        pkg.name,
+                        pkg.version,
+                        lpm_resolver::format_before_cutoff_nanos_rfc3339(published_nanos),
+                    )));
+                }
+                Some(_) => {}
+            },
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn locked_packages_violate_before_cutoff(
+    packages: &[InstallPackage],
+    before_cutoff_nanos: Option<i128>,
+) -> bool {
+    let Some(cutoff) = before_cutoff_nanos else {
+        return false;
+    };
+    packages.iter().any(|pkg| {
+        if !pkg.source.starts_with("registry+") {
+            return false;
+        }
+        !pkg.registry_published_at
+            .as_deref()
+            .and_then(lpm_resolver::parse_npm_time_nanos)
+            .is_some_and(|published_nanos| published_nanos <= cutoff)
+    })
 }
 
 pub(super) fn enforce_block_exotic_subdeps_on_install_packages(
@@ -741,6 +809,7 @@ pub(super) fn select_lockfile_install_plan(
             input.workspace_members,
             input.block_exotic_subdeps,
         )?;
+        enforce_before_cutoff_on_install_packages(&candidate.packages, input.before_cutoff_nanos)?;
         return Ok(Some(candidate));
     }
 
@@ -828,6 +897,16 @@ pub(super) fn select_lockfile_install_plan(
             if !input.json_output {
                 output::info(
                     "Lockfile is in an older format; rebuilding to capture dependency engine constraints. Subsequent installs will be fast.",
+                );
+            }
+            Ok(None)
+        }
+        Some(fast)
+            if locked_packages_violate_before_cutoff(&fast.packages, input.before_cutoff_nanos) =>
+        {
+            if !input.json_output {
+                output::info(
+                    "Lockfile contains packages published after `--before` or missing publish timestamps; resolving again.",
                 );
             }
             Ok(None)
@@ -1675,6 +1754,8 @@ pub(super) struct EmptyDependencyInstallInput<'a> {
     pub(super) project_name: Option<&'a str>,
     pub(super) own_workspace_peers: &'a OwnWorkspacePeers,
     pub(super) omit_policy: InstallOmitPolicy,
+    pub(super) release_age_policy_key: Option<&'a str>,
+    pub(super) resolution_mode: lpm_resolver::ResolutionMode,
 }
 
 pub(super) async fn run_empty_dependency_install_phase(
@@ -1705,6 +1786,8 @@ pub(super) async fn run_empty_dependency_install_phase(
         project_name,
         own_workspace_peers,
         omit_policy,
+        release_age_policy_key,
+        resolution_mode,
     } = input;
 
     if cleanup_catalogs_in_pipeline {
@@ -1810,12 +1893,14 @@ pub(super) async fn run_empty_dependency_install_phase(
     // An install that left something out never records the project as up to
     // date, so the next default install links what it omitted.
     if omit_policy.is_default() {
-        write_post_install_hash(
+        write_post_install_hash_with_proof(
             project_dir,
             linker_mode,
             object_integrity_policy,
             security_analysis_policy,
             dependency_engine_policy,
+            release_age_policy_key,
+            None,
         );
         crate::verify_deps::remove_omit_install_state(project_dir);
     } else if !super::workspace::withhold_install_record(project_dir) {
@@ -1825,6 +1910,7 @@ pub(super) async fn run_empty_dependency_install_phase(
             linker_mode,
             object_integrity_policy,
             security_analysis_policy,
+            resolution_mode,
         );
     }
     Ok(wrote_lockfile)
@@ -1991,7 +2077,9 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) dependency_engine_policy: &'a crate::engine_check::DependencyEnginePolicy,
     pub(super) emit_install_report: bool,
     pub(super) current_importer_snapshot: &'a lpm_lockfile::ImporterSnapshot,
+    pub(super) resolution_mode: lpm_resolver::ResolutionMode,
     pub(super) firewall_bypass_report: Option<&'a super::FirewallBypassReport>,
+    pub(super) before_cutoff_nanos: Option<i128>,
 }
 
 pub(super) async fn run_offline_install_phase(
@@ -2052,7 +2140,9 @@ pub(super) async fn run_offline_install_phase(
         dependency_engine_policy,
         emit_install_report,
         current_importer_snapshot,
+        resolution_mode,
         firewall_bypass_report,
+        before_cutoff_nanos,
     } = input;
 
     if override_drift.changed() {
@@ -2146,6 +2236,7 @@ pub(super) async fn run_offline_install_phase(
         all_workspace_members,
         block_exotic_subdeps,
     )?;
+    enforce_before_cutoff_on_install_packages(&fast.packages, before_cutoff_nanos)?;
     let withheld_record = (!fast.linked_member_copies.is_empty()).then(|| {
         super::workspace::report_linked_member_copies(&fast.linked_member_copies, json_output);
         super::workspace::WithheldInstallRecord::new(project_dir)
@@ -2234,6 +2325,21 @@ pub(super) async fn run_offline_install_phase(
             )));
         }
         if locked_importer != current_importer_snapshot {
+            if locked_importer.resolution_mode != current_importer_snapshot.resolution_mode {
+                return Err(LpmError::Lockfile(format!(
+                    "{}: effective resolution-mode (`{}`) differs from this importer's lockfile (`{}`). Run `lpm install` online to reconcile{}.",
+                    offline_subject(),
+                    current_importer_snapshot
+                        .resolution_mode
+                        .as_deref()
+                        .unwrap_or("highest"),
+                    locked_importer
+                        .resolution_mode
+                        .as_deref()
+                        .unwrap_or("highest"),
+                    then_retry_offline(),
+                )));
+            }
             return Err(LpmError::Lockfile(format!(
                 "{}: package.json differs from this importer's lockfile. Run `lpm install` online to reconcile the manifest{}.",
                 offline_subject(),
@@ -2497,12 +2603,19 @@ pub(super) async fn run_offline_install_phase(
                     .record_again(project_dir, dependency_engine_policy)
                     .map_err(LpmError::Io)?;
             } else {
-                write_post_install_hash(
+                // Offline replay does not run online release-age enforcement,
+                // so record only the resolution mode without claiming strict
+                // release-age validation succeeded.
+                let offline_mode_key =
+                    crate::install_state::resolution_mode_freshness_key(resolution_mode);
+                write_post_install_hash_with_proof(
                     project_dir,
                     linker_mode,
                     object_integrity_policy,
                     security_analysis_policy,
                     dependency_engine_policy,
+                    offline_mode_key.as_deref(),
+                    None,
                 );
             }
             crate::verify_deps::remove_omit_install_state(project_dir);
@@ -2513,6 +2626,7 @@ pub(super) async fn run_offline_install_phase(
                 linker_mode,
                 object_integrity_policy,
                 security_analysis_policy,
+                resolution_mode,
             );
         }
     }

@@ -73,6 +73,7 @@ pub(crate) struct RecursiveInstallOptions {
     pub(crate) advisor_override: Option<String>,
     pub(crate) min_release_age_override: Option<u64>,
     pub(crate) min_release_age_exclude: Vec<String>,
+    pub(crate) resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
     pub(crate) drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy,
     pub(crate) verify_policy: crate::provenance_fetch::VerifyPolicy,
     pub(crate) omit_policy: InstallOmitPolicy,
@@ -90,6 +91,7 @@ pub(crate) struct RecursiveInstallOptions {
     /// `verifyDepsBeforeRun` installs so member hooks do not run silently.
     pub(crate) skip_root_lifecycle: bool,
     pub(crate) dedupe_options: Option<super::DedupeInstallOptions>,
+    pub(crate) before_cutoff_nanos: Option<i128>,
 }
 
 #[cfg(test)]
@@ -112,6 +114,7 @@ pub(super) fn test_options() -> RecursiveInstallOptions {
         advisor_override: None,
         min_release_age_override: None,
         min_release_age_exclude: Vec::new(),
+        resolution_mode_override: None,
         drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::EnforceAll,
         verify_policy: crate::provenance_fetch::VerifyPolicy::default(),
         omit_policy: crate::commands::install::InstallOmitPolicy::default(),
@@ -124,6 +127,7 @@ pub(super) fn test_options() -> RecursiveInstallOptions {
         firewall_bypass_report: None,
         skip_root_lifecycle: false,
         dedupe_options: None,
+        before_cutoff_nanos: None,
     }
 }
 
@@ -428,13 +432,17 @@ async fn run_selected_workspace_install(
                             .map(|package| (target.importer.as_str(), package))
                     })
                     .collect();
-                let global_auto_install_peers = crate::commands::config::GlobalConfig::load_checked()
-                    .ok()
+                let global_config = crate::commands::config::GlobalConfig::load_checked().ok();
+                let global_auto_install_peers = global_config
+                    .as_ref()
                     .and_then(|config| config.get_bool("auto-install-peers"));
                 workspace_lockfile_coordinator.validate_frozen_preflight_for_targets(
+                    &workspace.root,
                     &workspace.root_package,
                     &target_manifests,
                     global_auto_install_peers,
+                    options.resolution_mode_override,
+                    global_config.as_ref(),
                 )?;
             }
         } else if commits_lockfile {
@@ -1566,6 +1574,8 @@ async fn run_workspace_target_install(
                 .as_ref()
                 .is_some_and(|opts| opts.output_mode != super::InstallOutputMode::Full),
         dedupe_options: options.dedupe_options.clone(),
+        resolution_mode_override: options.resolution_mode_override,
+        before_cutoff_nanos: options.before_cutoff_nanos,
     });
     let install = super::boxed_future(|| {
         assert_send(super::defer_dependency_skills(
@@ -1709,6 +1719,7 @@ fn maybe_spawn_workspace_replay_prefetch(
         linker_override: options.linker_override,
         min_release_age_override: options.min_release_age_override,
         min_release_age_exclude: &options.min_release_age_exclude,
+        resolution_mode_override: options.resolution_mode_override,
         timing: options.timing,
     })
     .ok()?;
@@ -1757,13 +1768,23 @@ fn maybe_spawn_workspace_replay_prefetch(
         ),
     );
     let gate_stats = Arc::new(super::GateStats::default());
+    let Ok(effective_before) =
+        crate::before_config::resolve_effective_before_cutoff_nanos(options.before_cutoff_nanos)
+    else {
+        return None;
+    };
     let prefetch_packages = workspace_lockfile_coordinator.unique_replay_packages_for_prefetch(
         client,
         &route_table,
         &gate_stats,
         &dependency_engine_policy,
     );
-    if prefetch_packages.is_empty() {
+    if prefetch_packages.is_empty()
+        || super::lockfile::locked_packages_violate_before_cutoff(
+            &prefetch_packages,
+            effective_before,
+        )
+    {
         return None;
     }
     // Probe the top largest packages before spawning: if they already exist in
@@ -2396,11 +2417,20 @@ fn workspace_targets_are_lockfile_replay_ready(
     let Ok(members) = workspace::workspace_member_index(Some(workspace)) else {
         return false;
     };
+    let Ok(resolution_mode_base) = crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
+        &workspace.root,
+        Some(&workspace.root_package),
+        options.resolution_mode_override,
+        Some(&global_config),
+    ) else {
+        return false;
+    };
     let context = ReplayReadinessContext {
         client,
         workspace,
         members: &members,
         global_auto_install_peers,
+        resolution_mode_base: &resolution_mode_base,
         root_provider_fingerprint,
         root_route_table: &root_route_table,
     };
@@ -2425,6 +2455,7 @@ struct ReplayReadinessContext<'a> {
     /// The global `auto-install-peers` setting, which a target's lockfile
     /// records.
     global_auto_install_peers: Option<bool>,
+    resolution_mode_base: &'a crate::resolution_mode_config::WorkspaceResolutionModeBase,
     root_provider_fingerprint: Option<&'a str>,
     root_route_table: &'a RouteTable,
 }
@@ -2455,6 +2486,7 @@ fn target_lockfile_is_replay_ready(
         workspace,
         members,
         global_auto_install_peers,
+        resolution_mode_base,
         root_provider_fingerprint,
         root_route_table,
     } = context;
@@ -2499,6 +2531,10 @@ fn target_lockfile_is_replay_ready(
     }) else {
         return false;
     };
+    let Ok(resolution_mode) = resolution_mode_base.resolve_for_member(project_dir, Some(package))
+    else {
+        return false;
+    };
     let mut current_importer = validation::importer_snapshot_for_current_manifest(
         package,
         &overrides.lpm_overrides,
@@ -2507,6 +2543,7 @@ fn target_lockfile_is_replay_ready(
         overrides.override_catalogs,
         None,
         overrides.package_extensions.fingerprint(),
+        crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
         auto_install_peers,
     );
     let locked_uses_root_providers = lockfile
@@ -4425,6 +4462,14 @@ mod tests {
         let packages = lockfile.packages.iter().collect::<Vec<_>>();
 
         let root_route_table = RouteTable::from_env_and_filesystem(directory.path()).unwrap();
+        let resolution_mode_base =
+            crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
+                directory.path(),
+                Some(&package),
+                None,
+                None,
+            )
+            .unwrap();
         assert!(!target_lockfile_is_replay_ready(
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
@@ -4433,6 +4478,7 @@ mod tests {
                     workspace::all_workspace_members(Some(&workspace)).unwrap(),
                 ),
                 global_auto_install_peers: None,
+                resolution_mode_base: &resolution_mode_base,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
             },
@@ -4457,6 +4503,14 @@ mod tests {
         let lockfile = read_replay_ready_lockfile(directory.path());
         let packages = lockfile.packages.iter().collect::<Vec<_>>();
         let root_route_table = RouteTable::from_env_and_filesystem(directory.path()).unwrap();
+        let resolution_mode_base =
+            crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
+                directory.path(),
+                Some(&package),
+                None,
+                None,
+            )
+            .unwrap();
 
         assert!(target_lockfile_is_replay_ready(
             ReplayReadinessContext {
@@ -4466,6 +4520,7 @@ mod tests {
                     workspace::all_workspace_members(Some(&workspace)).unwrap(),
                 ),
                 global_auto_install_peers: None,
+                resolution_mode_base: &resolution_mode_base,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
             },
@@ -4499,6 +4554,14 @@ mod tests {
         let lockfile = read_replay_ready_lockfile(directory.path());
         let packages = lockfile.packages.iter().collect::<Vec<_>>();
         let root_route_table = RouteTable::from_env_and_filesystem(directory.path()).unwrap();
+        let resolution_mode_base =
+            crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
+                directory.path(),
+                Some(&package),
+                None,
+                None,
+            )
+            .unwrap();
         let replay_ready = |client: &RegistryClient| {
             target_lockfile_is_replay_ready(
                 ReplayReadinessContext {
@@ -4508,6 +4571,7 @@ mod tests {
                         workspace::all_workspace_members(Some(&workspace)).unwrap(),
                     ),
                     global_auto_install_peers: None,
+                    resolution_mode_base: &resolution_mode_base,
                     root_provider_fingerprint: None,
                     root_route_table: &root_route_table,
                 },
@@ -4545,6 +4609,14 @@ mod tests {
             .expect("project preloaded root importer");
         let packages = preloaded.packages.iter().collect::<Vec<_>>();
         let root_route_table = RouteTable::from_env_and_filesystem(directory.path()).unwrap();
+        let resolution_mode_base =
+            crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
+                directory.path(),
+                Some(&package),
+                None,
+                None,
+            )
+            .unwrap();
 
         assert!(target_lockfile_is_replay_ready(
             ReplayReadinessContext {
@@ -4554,6 +4626,7 @@ mod tests {
                     workspace::all_workspace_members(Some(&workspace)).unwrap(),
                 ),
                 global_auto_install_peers: None,
+                resolution_mode_base: &resolution_mode_base,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
             },
@@ -4727,6 +4800,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            None,
             None,
             None,
             true,
