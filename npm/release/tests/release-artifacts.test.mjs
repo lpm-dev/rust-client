@@ -106,17 +106,26 @@ test("Windows release builds keep enough timeout headroom for signing", () => {
   );
 });
 
-test("Apple Silicon release builds keep enough timeout headroom for cold builds", () => {
+test("macOS release builds allow five hours on Apple Silicon and four on Intel for both PGO passes", () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
   const releaseWorkflow = fs
     .readFileSync(path.join(repoRoot, ".github/workflows/release.yml"), "utf8")
     .replaceAll("\r\n", "\n");
-  const timeout = releaseTargetTimeout(releaseWorkflow, "aarch64-apple-darwin");
-
+  const build = releaseJobSource(releaseWorkflow, "build", "sign-macos");
   assert.ok(
-    timeout >= 60,
-    `Apple Silicon release timeout must be at least 60 minutes, found ${timeout}`,
+    build.includes("\n    timeout-minutes: ${{ matrix.timeout_minutes }}\n"),
+    "the build job must use its target-specific timeout",
   );
+  for (const [target, minimum] of [
+    ["aarch64-apple-darwin", 300],
+    ["x86_64-apple-darwin", 240],
+  ]) {
+    const timeout = releaseTargetTimeout(build, target);
+    assert.ok(
+      timeout >= minimum && timeout <= 360,
+      `${target} release timeout must be ${minimum}–360 minutes, found ${timeout}`,
+    );
+  }
 });
 
 test("macOS CLI releases use the shared LPM Vault Keychain access group", () => {
